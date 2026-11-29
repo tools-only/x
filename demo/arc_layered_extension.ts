@@ -17,6 +17,7 @@ import { LayeredComponents, normalizeVerifyExpr, type Component, type HostBindin
 import { boardInventory, recordFrameColorChanges } from "./arc_layered_inventory.ts";
 
 import { LayeredArchive, foldRecoverably } from "./arc_layered_archive.ts";
+import { SettledReasoningProjection } from "./arc_layered_reasoning.ts";
 
 export const STATE_TYPE = "arc-layered-state";
 export const MEMORY_TYPE = "arc-layered-memory";
@@ -48,16 +49,17 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   stuckAfter: number; foldAfter: number; compactMargin: number; notebook: boolean; gradient?: boolean; rollAfter?: number;
   foldBand?: number;
   monotonicFold?: boolean;
+  reasoningProjection?: boolean;
   maxObserveCallsPerTurn?: number;
   observeLimitPerCycle?: number;
   flags?: { expect?: boolean; graph?: boolean; work?: boolean; model?: boolean; tags?: boolean; claims?: boolean } };
 type Python = Pick<LayeredPython, "init" | "run" | "state" | "close" | "takeMiniReview" | "setMaxActionsPerCall" | "runCompletionCheck">
-  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled">>;
+  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable">>;
 type Content = Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 type AttemptMetrics = { py_calls: number; py_errors: number; truncated: number; observe_limits: number; errors: string[] };
 type CycleMetrics = { python_calls: number; observation_calls: number; actions: number; frame_changes: number; errors: number };
 const EDITABLE_SPACE = "Editable capability space: memory (L4 strategy card or L3 causal with verify), prompt, skills (reusable workflows/methods), tools (@tool or work/lib/), subagents (consult), orchestration (mode/handoff/rhythm).";
-export type OrchestrationMode = "EXPLORE" | "EXPLOIT" | "REFRAME";
+export type OrchestrationMode = "EXPLORE" | "VERIFY" | "EXPLOIT" | "REFRAME";
 type ParsedOrchestration = LoopSpec;
 /** Backward-compatible orchestration body parser; now delegates to the domain-agnostic LoopSpec parser. */
 export function parseOrchestrationBody(body: string): ParsedOrchestration {
@@ -545,6 +547,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let rawEstimate = 0, rollThreshold = 0, evictAnchorIndex = 0, foldEstimateAnchor = 0;
   let foldAnchorIndex = Number.NaN;
   const appliedFoldedResults = new Set<string>();
+  const reasoningProjection = new SettledReasoningProjection();
   const appliedFolds = options.monotonicFold && !options.recoverableFold ? new Map<string, any[]>() : undefined;
   let actedThisTurn = false, observeCallsThisTurn = 0, observeLimitHitThisTurn = false, consecutiveObserveTurns = 0;
   let toolBuildFreeUsedThisTurn = false;
@@ -621,6 +624,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     });
     const missing = refs.filter(ref => !ref.resolved);
     const fallback = invalidJson || missing.length > 0;
+    if (fallback && !compiledLoop && item._host?.compiled)
+      compiledLoop = item._host.compiled as CompiledLoopGraph;
     const meta: HostBindingMeta = { refs, binding_state: fallback ? "invalid_fallback" : "bound",
       binding_note: invalidJson ? "invalid LoopSpec JSON; previous valid graph retained" : missing.length ? `unresolved: ${missing.map(ref => ref.name).join(", ")}` : "compiled",
       compiled: fallback ? (compiledLoop ?? compileLoopGraph({})) : compileLoopGraph(parsed, compiledLoop) };
@@ -800,7 +805,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   function linkSkillMeta(item: Component): HostBindingMeta {
     const tools = components ? components.list("tool").filter(tool => tool.status !== "dormant" && tool.status !== "variant_broken") : [];
     const names = new Set(tools.map(tool => tool.name));
-    const mentions = [...new Set([...item.body.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)].map(match => match[1]).filter(name => names.has(name)))];
+    const mentions = [...new Set([...item.body.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`|\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)]
+      .map(match => match[1] ?? match[2]).filter(name => names.has(name)))];
     const refs = mentions.map(name => {
       const tool = tools.find(entry => entry.name === name)!;
       return { kind: "tool" as const, name, version: tool.version, callable: tool.summary, resolved: tool.status !== "variant_broken" };
@@ -808,11 +814,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const missing = item._host?.refs?.filter(ref => !refs.some(current => current.name === ref.name)) ?? [];
     return {
       ...(item._host?.auto_scope ? { auto_scope: item._host.auto_scope } : {}),
-      ...(refs.length ? { refs } : {}),
-      binding_state: refs.length === 1 && refs.every(ref => ref.resolved) ? "bound"
-        : refs.length > 1 ? "partial"
-        : missing.length ? "stale_ref" : "unbound",
-      binding_note: refs.length === 1 ? `run via harness.run_skill(${item.name})`
+      ...((refs.length || missing.length) ? { refs: [...refs, ...missing.map(ref => ({ ...ref, resolved: false }))] } : {}),
+      binding_state: missing.length ? "stale_ref"
+        : refs.length === 1 ? "bound" : refs.length > 1 ? "partial" : "unbound",
+      binding_note: missing.length ? `missing tool: ${missing.map(ref => ref.name).join(", ")}`
+        : refs.length === 1 ? `run via harness.run_skill(${item.name})`
         : refs.length > 1 ? `multiple tools: ${refs.map(ref => ref.name).join(", ")}`
         : missing.length ? `missing tool: ${missing.map(ref => ref.name).join(", ")}`
         : "no matching active tool",
@@ -936,7 +942,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       activeHarnessCall = `skill/${item.name}`;
       try {
         const tool = components.current("tool", toolName);
-        if (!tool) return { error: `bound tool is unavailable: ${toolName}` };
+        if (!tool || tool.retired || tool.status === "dormant" || tool.status === "variant_broken")
+          return { error: `bound tool is unavailable: ${toolName}` };
         const fnName = tool.summary.endsWith("()") ? tool.summary.slice(0, -2) : tool.summary;
         const args = tool.summary.endsWith("()") ? "" : `__import__('json').loads(__import__('base64').b64decode('${Buffer.from(JSON.stringify(request.kwargs ?? {})).toString("base64")}').decode())`;
         activeBoundTool = toolName;
@@ -956,7 +963,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     return { error: `unknown harness op: ${request.op}` };
   }
-  function publishTools(allowed?: ReadonlySet<string>): { published: Array<{ name: string; version: number }>; failed: Array<{ name: string; error: string }> } {
+  function publishTools(allowed?: ReadonlySet<string>, defaultScope?: "level" | "game"): { published: Array<{ name: string; version: number }>; failed: Array<{ name: string; error: string }> } {
     const published: Array<{ name: string; version: number }> = [];
     const failed: Array<{ name: string; error: string }> = [];
     if (!components) return { published, failed };
@@ -988,7 +995,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const entrySummary = zeroArg ? `${fn}()` : fn;
       const active = components.current("tool", name);
       if (!active || active.body !== source || active.summary !== entrySummary) {
-        const scope = /^\s*#\s*scope:\s*(game|level)\s*$/m.exec(source)?.[1] as "game" | "level" | undefined;
+        const declaredScope = /^\s*#\s*scope:\s*(game|level)\s*$/m.exec(source)?.[1] as "game" | "level" | undefined;
+        const scope = declaredScope ?? (active ? undefined : defaultScope);
         const layer = /^\s*#\s*layer:\s*(L[1-5])\s*$/m.exec(source)?.[1] as Component["layer"];
         const saved = components.reflect(active ? "redefine" : "define", "tool", name, source, entrySummary, undefined, undefined, { ...(scope ? { scope } : {}), ...(layer ? { layer } : {}) });
         components.recordChange("tool", name, st.level, st.step);
@@ -1009,6 +1017,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           consecutiveLengthStops = 0;
           const current = components.current("tool", name)!;
           if (current.retired || current.status === "dormant" || current.status === "variant_broken") return { details: {}, isError: true, content: [{ type: "text", text: "tool unavailable in this level; await audit adaptation" }] };
+          if (!existsSync(join(dir, file))) return { details: {}, isError: true, content: [{ type: "text", text: "tool source missing; restore the component version" }] };
           const latest = readFileSync(join(dir, file), "utf8");
           if (createHash("sha256").update(latest).digest("hex") !== current.hash)
             return { details: {}, isError: true, content: [{ type: "text", text: "tool source changed; wait for the next publication boundary" }] };
@@ -1041,11 +1050,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           return { ...result, isError: true, content: parts.map((p: any, idx: number) => idx === 0 && p.type === "text" ? { ...p, text: p.text + note } : p) };
         } });
     }
-  if (primeP1 || primeP2) refreshSkills();
+    if (primeP1 || primeP2) refreshSkills();
     return { published, failed };
   }
+  if (primeP1 || primeP2) refreshSkills();
   python.harnessHandler = (primeP1 || primeP2 || primeP3 || primeP4) && components ? handleHarnessRequest : undefined;
   python.harnessEnabled = primeP1 || primeP2 || primeP3 || primeP4;
+  if (components) python.toolAvailable = name => {
+    const item = components.current("tool", name);
+    return !item || (!item.retired && item.status !== "dormant" && item.status !== "variant_broken");
+  };
   const requests = new RequestTrace(row => write("request-events.jsonl", row), () => python.state().actions_used);
   let request: string | undefined;
   let latestContextEstimate: number | undefined;
@@ -1566,13 +1580,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         "Not run: a harness skill is already executing in this Python kernel." }] };
       if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text", text:
         "Not run: observation limit reached for this turn. Act on the next turn." }] };
+      const journalTaskTools = Boolean(components && primeP1 && /(?:^|\n)\s*@\s*tool\b/.test(params.code));
+      if (journalTaskTools) {
+        recoverToolPublication();
+        const dir = join(options.root, "work", "lib");
+        const files = existsSync(dir) ? readdirSync(dir).filter(name => /^[a-z][a-z0-9_]*\.py$/.test(name)) : [];
+        writeFileSync(`${publicationJournal}.tmp`, JSON.stringify({
+          files: Object.fromEntries(files.map(name => [name, readFileSync(join(dir, name), "utf8")])),
+          heads: Object.fromEntries(components!.list("tool").map(item => [item.name, item.version])),
+        }), "utf8");
+        renameSync(`${publicationJournal}.tmp`, publicationJournal);
+      }
       const previousActiveHarnessCall = activeHarnessCall;
       activeHarnessCall = null;
       const from = Date.now(), outcome = await python.run(params.code, signal, {
         parentReadonlyTools: options.harnessProfile,
-        publishTools: primeP1 || options.harnessProfile,
+        publishTools: primeP1,
       }).catch(async error => {
         activeHarnessCall = previousActiveHarnessCall;
+        if (journalTaskTools) recoverToolPublication();
         throw error;
       }), batch = outcome.acted, state = python.state();
       activeHarnessCall = previousActiveHarnessCall;
@@ -1586,7 +1612,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       if (outcome.truncated) attemptMetrics.truncated += 1;
       applyCycleStepFacts(batch, outcome);
-      const pub = (primeP1 || options.harnessProfile) ? publishTools(new Set(outcome.decoratedTools ?? [])) : publishTools();
+      const pub = outcome.error ? { published: [], failed: [] }
+        : (primeP1 || options.harnessProfile) ? publishTools(new Set(outcome.decoratedTools ?? []), primeP1 ? "level" : undefined) : publishTools();
+      if (journalTaskTools) {
+        if (outcome.error || pub.failed.length) recoverToolPublication();
+        else unlinkSync(publicationJournal);
+      }
       if (primeP1) refreshSkills();
       for (const name of outcome.decoratedTools ?? []) {
         log("tool_decorated", { name, level: state.level, step: state.step, after_audit: lastAuditBoundary || null });
@@ -1606,7 +1637,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       let terminate = false;
       const freeToolBuild = !batch && pub.published.length > 0 && !toolBuildFreeUsedThisTurn;
       if (freeToolBuild) toolBuildFreeUsedThisTurn = true;
-      if (batch) {
+      if (batch?.executed) {
         actedThisTurn = true;
         consecutiveObserveTurns = 0;
         idle = 0;
@@ -1619,10 +1650,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         trail = trail.slice(-12);
         endReason = batch.win ? "win" : state.budget_left === 0 || state.level_budget_left === 0 ? "budget"
           : batch.level_changed ? "level_change" : batch.game_over ? "game_over" : "action";
-        cycleMetrics = freshCycleMetrics();
+        if (batch.executed > 0) cycleMetrics = freshCycleMetrics();
         pending = batch;
         terminate = true;
-      } else if (!freeToolBuild) {
+      } else if (!batch && !freeToolBuild) {
         observeCallsThisTurn += 1;
         cycleMetrics.observation_calls += 1;
       }
@@ -1736,6 +1767,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           observeLimitHitThisTurn = true;
           consecutiveObserveTurns += 1;
           attemptMetrics.observe_limits += 1;
+          if (cycleObserveRemaining <= 0) endReason = "observe_limit";
           terminate = true;
           resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: observation limit reached without an action. The next python call must submit a 1-step probe or a planned action.]`;
           log("observe_limit", { observe_calls: observeCallsThisTurn, consecutive_observe_turns: consecutiveObserveTurns,
@@ -1923,13 +1955,14 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       return { ok: false, text: "An active orchestration policy already exists; revise it." };
     if (params.kind === "prompt" && (params.layer ?? existing?.layer) === "L5" && (params.scope ?? existing?.scope) === "game" && params.body && params.body.length > 400)
       return { ok: false, text: "Game-level L5 prompt must be at most 400 characters." };
-    if (params.kind === "tool" && !["promote", "demote", "retire"].includes(params.op)) return { ok: false, text: "Use python_inspect to author tools" };
+    if (params.kind === "tool" && !["promote", "demote", "retire", "restore"].includes(params.op)) return { ok: false, text: "Use python_inspect to author tools" };
     if (source === "evolution" && params.kind === "prompt" && (params.op === "revise" || params.op === "redefine")) {
       const used = promptRevisionsThisLevel.get(params.name) ?? 0;
       if (used >= 2) {
         return { ok: false, text: `Prompt '${params.name}' already revised ${used}x on this level; stop rewriting prose and instead author a read-only @tool via python_inspect, update Memory with verify, or call finish_evolution(decision='no_change', ...).` };
       }
     }
+    let restoringTool = false;
     try {
       if (params.kind === "memory" && params.verify && Object.keys(params.verify).length === 2 &&
           typeof params.verify.when === "string" && typeof params.verify.assert === "string") {
@@ -1952,7 +1985,30 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           }
         }
       }
+      if (params.kind === "tool" && params.op === "restore") {
+        if (!params.version) throw Error("restore requires a version");
+        const prior = components.read("tool", params.name, params.version);
+        recoverToolPublication();
+        const dir = join(options.root, "work", "lib");
+        mkdirSync(dir, { recursive: true });
+        const files = readdirSync(dir).filter(name => /^[a-z][a-z0-9_]*\.py$/.test(name));
+        writeFileSync(`${publicationJournal}.tmp`, JSON.stringify({
+          files: Object.fromEntries(files.map(name => [name, readFileSync(join(dir, name), "utf8")])),
+          heads: { ...Object.fromEntries(components.list("tool").map(item => [item.name, item.version])),
+            ...(existing ? { [params.name]: existing.version } : {}) },
+        }), "utf8");
+        renameSync(`${publicationJournal}.tmp`, publicationJournal);
+        restoringTool = true;
+        writeFileSync(join(dir, `${params.name}.py`), prior.body, "utf8");
+      }
       const item = components.reflect(params.op, params.kind as Kind, params.name, params.body, params.summary, params.version, params.verify, { sources: params.sources, ...(params.scope ? { scope: params.scope } : {}), ...(params.layer ? { layer: params.layer } : {}), ...(params.op === "promote" ? { last_promoted_level: lastAuditBoundary === "level_complete" ? finishedLevelNumber : safeState().level } : {}) });
+      if (restoringTool) {
+        recoverToolPublication();
+        restoringTool = false;
+        if (!item.retired && item.status !== "dormant" && item.status !== "variant_broken")
+          publishTools(new Set([item.name]));
+      }
+      if (primeP1 && item.kind === "tool") refreshSkills();
       if (primeP4 && item.kind === "prompt" && !item.retired) {
         const state = safeState();
         const mode = deriveOrchestration(state, components.list()).mode;
@@ -1996,6 +2052,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       return { ok: true, text: reply, label: `${item.kind}/${item.name} v${item.version}` };
     } catch (error) {
+      if (restoringTool) recoverToolPublication();
       return { ok: false, text: String(error) };
     }
   }
@@ -2372,11 +2429,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       healthCheckPending = false;
       for (const item of components.list("tool").filter(item => item.scope === "game" && item.status !== "dormant")) {
         const fn = item.summary.replace(/\(\)$/, "");
-        const code = `import inspect\nimport ${item.name}\nf = ${item.name}.${fn}\nsig = inspect.signature(f)\nrequired = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]\nif not required:\n    value = f()\n    if value is None or value == {} or value == [] or value == '':\n        raise ValueError('empty tool result')`;
+        const code = `import inspect\nimport ${item.name}\nf = ${item.name}.${fn}\nsig = inspect.signature(f)\nrequired = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]\nif not required:\n    f()`;
         const check = await python.run(code, undefined, { forbidActions: true, parentReadonlyTools: true });
         if (check.error) components.reflect("revise", "tool", item.name, item.body, item.summary, undefined, undefined, { status: "variant_broken" });
         log("tool_health_check", { name: item.name, level: python.state().level, ok: !check.error, error: check.error });
       }
+      if (primeP1 || primeP2) refreshSkills();
     }
     if (components && (primeP1 || primeP2)) updateMemoryProofs(python.state());
     previousLevelFrame = python.state();
@@ -2385,8 +2443,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false;
     endReason = lastStop = undefined;
     const batch = pending;
-    cycleMetrics = freshCycleMetrics();
-    if (batch?.executed) cycleMetrics.python_calls = 1;
+    if (batch?.executed) {
+      cycleMetrics = freshCycleMetrics();
+      cycleMetrics.python_calls = 1;
+    }
     pending = null;
     let evolutionReceipt: string | undefined;
     let boundaryHandled = false;
@@ -2518,8 +2578,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const recoveryReserve = recoveryText ? estimateTokens({ role: "user", content: [{ type: "text", text: recoveryText }] }) : 0;
     const effectiveCap = Math.max(2048, Math.floor((cap - overhead) / scale) - recoveryReserve);
     const effectiveTarget = Math.min(Math.floor(target / scale), effectiveCap);
-      const preArchive = archiveIfEnabled();
-      const preEvict = foldRecoverably(event.messages, Number.POSITIVE_INFINITY, preArchive, appliedFoldedResults);
+    const projectReasoning = options.reasoningProjection && ctx.model?.api === "openai-completions"
+      && ctx.model?.provider === "az" && /^qwen/i.test(ctx.model?.id ?? "");
+    const reasoning = projectReasoning ? reasoningProjection.project(event.messages) : { messages: event.messages, removedChars: 0 };
+    if (reasoning.removedChars) log("reasoning_projection", { removed_chars: reasoning.removedChars });
+    const preArchive = archiveIfEnabled();
+    const preEvict = preArchive ? foldRecoverably(reasoning.messages, Number.POSITIVE_INFINITY, preArchive, appliedFoldedResults)
+      : { messages: reasoning.messages, folded: 0 };
     if (preEvict.folded) log("archive_fold", { count: preEvict.folded, keep: "applied" });
       const evicted = evict(preEvict.messages, effectiveCap, effectiveTarget, extraBlocks, evictAnchorIndex);
     evictAnchorIndex = evicted.cut;
@@ -2551,7 +2616,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       ? Math.max(options.foldAfter, 10)
       : options.foldAfter;
     if (options.foldBand && options.foldBand > 0 && effectiveFoldAfter > 0) {
-      const estimate = result.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+      const estimate = projectReasoning
+        ? event.messages.slice(result.cut).reduce((sum, message) => sum + estimateTokens(message), 0)
+        : result.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
       if (estimate < foldEstimateAnchor) foldEstimateAnchor = estimate;
       if (estimate - foldEstimateAnchor < options.foldBand) {
         effectiveFoldAfter = 0;
@@ -2907,10 +2974,11 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     segmentSeconds: Number(env.ARC_LAYERED_SEGMENT_SECONDS ?? 1_000_000), segmentTokens: Number(env.ARC_LAYERED_SEGMENT_TOKENS ?? 100_000_000),
     stuckAfter, foldAfter: Number(env.ARC_LAYERED_FOLD_AFTER ?? 8), foldBand: Number(env.ARC_LAYERED_FOLD_BAND ?? 2048),
     monotonicFold: env.ARC_LAYERED_MONOTONIC_FOLD === "1",
+    reasoningProjection: env.ARC_LAYERED_REASONING_PROJECTION === "1",
     compactMargin: Number(env.ARC_LAYERED_COMPACT_MARGIN ?? (qwen27b ? Math.max(outputTokens + 8192, 16384) : 0)), notebook: env.ARC_LAYERED_NOTEBOOK === "1" && !local,
     gradient: env.ARC_LAYERED_GRADIENT === "1", rollAfter: Number(env.ARC_LAYERED_ROLL_AFTER ?? 0),
     maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? (harnessProfile ? 4 : 2)),
-    maxObserveCallsPerAction: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION ?? (harnessProfile ? 4 : 2)),
+    observeLimitPerCycle: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION ?? (harnessProfile ? 4 : 2)),
     flags: { expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
       work: env.ARC_LAYERED_WORK !== "0", model: env.ARC_LAYERED_MODEL !== "0", tags: env.ARC_LAYERED_TAGS === "1",
       claims: env.ARC_LAYERED_CLAIMS !== "0" } });

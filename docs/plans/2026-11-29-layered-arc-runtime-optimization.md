@@ -88,11 +88,48 @@ A0 不增加 Agent 操作。A1 的常驻成本为一次历史扫描及锚点维�
 
 | 证据层 | 本计划状态 | 后续验收 |
 | --- | --- | --- |
-| 功能正确 | 拟议改动未实现 | Node/Python 定向回归和实际序列化 |
-| 全链路可达 | 拟议路径未验证 | 生产 runner、Pi、bridge，脚本 provider 和 mock ARC SDK |
-| 自主采用 | 拟议改动未验证 | 授权后在 AZ/Qwen 与真实 ARC 的普通运行中核对决策 |
+| 功能正确 | 通过 | Node/Python 定向回归和实际序列化 |
+| 全链路可达 | 通过（脚本 provider） | 生产 runner、Pi、bridge，脚本 provider 和 mock ARC SDK |
+| 自主采用 | 未验证 | 授权后在 AZ/Qwen 与真实 ARC 的普通运行中核对决策 |
 | 净收益 | 未验证 | 授权后配对比较任务质量、父子总成本和延迟 |
 
 ## 交付决定与关联待办
 
 首个开发交付为 A0 的稳定工具结果折叠基线。A1 先确认 AZ 对旧 reasoning 的实际输入与用量行为，再根据批裁剪对缓存、成本、延迟和连续性的证据决定保留、修订或撤下。B 的动作代理边界关联延后事项 A。A 的跨压缩证据和 C 的跨关适用性关联 D。阶段成本沿用 C 中的父子合计口径，父子通信机制本次无需改动。各待办保持开放。 [延后事项](../deferred-research-todos.md)
+
+
+## 集成后动作周期边界（2026-11-29）
+
+发现存在动作回执对象但 `executed=0` 时，runtime 错误清空跨轮观察计数。现仅在实际执行动作时重置，并保留无动作 segment 的计数。定向 Node 测试覆盖零执行回执后继续观察与实际动作后重置。此检查使用模拟 Python/环境，只支持功能判断；生产 runner 全链路、真实 provider 自主采用与净收益尚未验证。A1 的网关校准与实现仍待完成。
+
+
+## A1 离线实现与集成证据（2026-11-29）
+
+`ARC_LAYERED_REASONING_PROJECTION=1` 显式开启 AZ/Qwen Chat Completions 父上下文的投影。只在实际动作回执后评估已配对且有后续 assistant 的工具交换，保留最近两笔，累计 12,000 字符时推进。已应用的投影在后续请求保持稳定，原始 session 不变。失败、未结算和签名块保留。`tests/arc_layered_reasoning.test.ts` 覆盖重试、阈值、签名、失败及 Pi 0.87 Chat Completions 序列化；扩展定向测试覆盖开关和 provider 限定。
+
+功能为局部通过，真实 provider 网关校准、完整 runner 链路、认知连续性、自主采用和净收益未验证。该开关保持默认关闭。下一步按本记录 A1 协议做固定前缀链路和授权预算内的网关校准，比较缓存、TTFT、父子成本与任务质量。
+
+Python 工具回归同环境 70 项中 12 项失败，12 项均在 49a7362 基线复现。扩展全量回归 96 项中 4 项失败，均在 Prime 来源快照复现。详见本地 `python-baseline.log` 与 `extension-after-a1.log`。
+
+`runs/reasoning-projection-smoke-20261129/` 使用生产 Pi 0.87 与 bridge、mock SDK 和注册为 az/qwen 的脚本 provider。7 个 mock 动作后预算停止，provider 收到的第 6 次请求中前两段各 7,002 字符的 thinking 被移除，最近三段保留，下一请求保持这一投影。真实 AZ 网关校准、自主采用、认知连续性和净收益仍未验证。
+
+对照脚本 `runs/reasoning-projection-control-20261129/` 同样使用 mock SDK 与脚本 provider。未开启 A1 时第 6、7 次请求分别保留 5、6 段 thinking；开启时分别保留 3、4 段。该对照只证明指定脚本的投影，不证明真实网关 token、缓存或认知效果。
+
+动作周期阈值的环境变量已接到实际选项，达到周期上限时结束当前 segment。`runs/cycle-limit-smoke-20261129-r2/` 使用生产 Pi/bridge、mock SDK 和脚本 provider，记录 segment 1 以 observe_limit 结束、runner 续跑后 segment 2 执行一次动作。真实 provider 自主行为与净收益未验证。
+
+
+## 三 session 联合集成验收（2026-11-30）
+
+联合 smoke 位于 `runs/joint-integration-20261130/`，使用 Pi 0.87、生产 layered bridge、mock ARC SDK 和注册为 `az/qwen3.8-27b` 的脚本 provider。启用 A1、Prime P1–P4、单调折叠和每动作周期 4 次观察上限，动作预算 12、墙钟上限 120 秒、两次 idle continuation。运行以 `idle` 停止，共 11 个 segment，包含 4 次 `action`、1 次 `observe_limit`、2 次后续 `action`、4 次 `idle`，执行 6 次动作和 11 次 Python 调用。Python 与 provider 错误均为 0，内核重启和上下文溢出均为 0，记录 11 次 fold。
+
+**TASK。** 6 次 Python 调用产生动作，动作均经 mock SDK 返回权威回执。`harness/layered.jsonl` 的 `observe_limit` 记录 segment 5 在 `cycle_observation_calls=4`、`cycle_limit=4`、`cycle_actions=0` 时结束。runner 随后进入 segment 6，执行一次动作，证明结算边界后可以恢复行动。该样本没有通关，0 个关卡完成，因此只证明指定脚本中的 loop 能执行、消费反馈并按预算边界继续，不证明任务质量。
+
+**A1 reasoning 投影。** `smoke-requests.jsonl` 的前 4 个请求各保留 7,015 个 thinking 字符，第 11 个请求中这些旧段降为 0，较新的受保护交换仍保留约 7,016 个字符。`harness/layered.jsonl` 在 segment 7 和 segment 8 分别记录 `removed_chars=42092` 和 `removed_chars=14032`。这证明 Pi 0.87 Chat Completions 序列化后的联合路径实际移除了旧 reasoning，且投影稳定；真实 AZ 网关的 cache、TTFT、计费与认知连续性未测。
+
+**Prime 组件。** segment 7 记录 `tool_published`，工具 `measure` 为 v1。随后同一关的 `lib_invocation` 记录 `ok=true`、`action_producing=true`、`level=1`、`step=6`。后续 provider 工具列表包含该工具。生命周期证据因此覆盖 Created、Shown、Called 与结果驱动的动作，但该调用顺序由脚本指定，不能据此判定模型会自主创建或采用工具。
+
+**回归。** 最终联合 Node 命令覆盖扩展、Python 桥、reasoning 与 loop 四套测试，合计 197 项，181 通过、16 失败。失败由 4 个扩展用例和 12 个 Python 用例组成。`49a7362` 基线上扩展为 79 项中 72 通过、7 失败，Python 为 70 项中 58 通过、12 失败。12 个 Python 失败在基线复现；4 个扩展失败来自 Prime 来源假设或过期期望文本，并非本次聚焦路径回归。reasoning 和 loop 的 15 项全部通过，pytest evolution、experiments 与 pi kernel 合计 31 项通过。一次观察到的 2 个 Python 时限失败在立即重跑后通过，说明这些用例对执行时序敏感。
+
+**四层结论。** 功能正确通过，定义、发布回滚、作用域、绑定、生命周期和测试覆盖均按组件契约成立。全链路可达通过，限定于生产 Pi/bridge、mock SDK 与脚本 provider。自主采用未验证，因为脚本指定了工具创建和调用顺序。净收益未验证，因为没有真实 provider 配对、无机制基线或成本与认知连续性对照。下一步应先用一个留出任务的真实 provider 普通运行，只检查 `measure` 的自主创建、调用及后续动作覆盖，不扩大付费预算。
+
+**关联待办。** 本记录涉及 [延后事项](../deferred-research-todos.md) 的 A（动作代理边界）与 D（压缩后认知连续性）。脚本证据只支持接线和局部连续性，不勾选这些质量问题；父子通信的 C 项在本机制中无需改动，继续保持开放状态。

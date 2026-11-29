@@ -8,7 +8,7 @@ import { scriptedProviderTransport } from "../tests/pi_scripted_provider_transpo
 
 const ACT = "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')] or [{'action': 'MOUSE', 'x': 10, 'y': 10}]\n" +
   "before = current_frame\nr = submit_actions(a[:2])\nprint(r['lines'], 'refreshed:', before is not current_frame)";
-const SCRIPT: Array<{ text?: string; code?: string; consult?: boolean; stop?: "length"; filler?: boolean }> = [
+const SCRIPT: Array<{ text?: string; code?: string; consult?: boolean; stop?: "length"; filler?: boolean; thinking?: string }> = [
   { code: "seg = current_frame.segmentation\nprint(len(seg['nodes']), valid_actions)" },
   { text: "World model: first guess\nPlan: try the first action", code: ACT },
   { text: "I will think about it." },
@@ -26,6 +26,46 @@ const READ_ACT_SCRIPT: typeof SCRIPT = [
       "if 'UP' in valid_actions:\n    r = submit_actions('UP')\n    print('POST_ACT', current_frame.step, len(history), r['executed_count'])" },
   { code: "print('NEXT_TURN', initial_step, current_frame.step, len(history))\nsubmit_actions('RIGHT')" },
 ];
+const CYCLE_SCRIPT: typeof SCRIPT = [
+  { code: "print('OBSERVATION_1', len(valid_actions))" },
+  { code: "print('OBSERVATION_2', len(valid_actions))" },
+  { code: "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\nif a: submit_actions(a[0])" },
+  { text: "done" },
+];
+const REASONING_SCRIPT: typeof SCRIPT = Array.from({ length: 7 }, (_, index) => ({
+  thinking: `${index}:` + "r".repeat(7000),
+  code: "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\nif a: submit_actions(a[0])",
+}));
+const JOINT_ACTION = "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\n" +
+  "if a: submit_actions(a[0])\n" +
+  "print('JOINT_ACTION', current_frame.step)";
+const JOINT_SCRIPT: typeof SCRIPT = [
+  ...Array.from({ length: 4 }, (_, index) => ({
+    thinking: `JOINT_ACTION_${index}:` + "r".repeat(7000),
+    code: JOINT_ACTION,
+  })),
+  { text: "switch to observation-only probes now" },
+  ...Array.from({ length: 4 }, (_, index) => ({
+    thinking: `JOINT_OBSERVE_${index}:` + "o".repeat(7000),
+    code: "print('JOINT_OBSERVE', " + index + ", len(valid_actions))",
+  })),
+  { code: "print('JOINT_AFTER_LIMIT', current_frame.step)\n" + JOINT_ACTION },
+  {
+    code: "@tool(scope='game')\n" +
+      "def measure(args):\n" +
+      "    return {'value': args['value'] + 1}\n" +
+      "print('JOINT_TOOL_DEFINED')",
+  },
+  {
+    code: "print('JOINT_PUBLISHED_RESULT', measure.measure({'value': 2}))\n" + JOINT_ACTION,
+  },
+  { text: "done" },
+];
+const PRIME_SCRIPT: typeof SCRIPT = [
+  { code: "@tool(scope='game')\ndef measure(args):\n    return {'value': args['value'] + 1}\nprint('TOOL_DEFINED')" },
+  { code: "print('TOOL_RESULT', measure.measure({'value': 2}))\na = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\nif a: submit_actions(a[0])" },
+  { text: "done" },
+];
 const CONSULT_SCRIPT: typeof SCRIPT = [
   { consult: true },
   { text: "Parent received the consultation.", code: "submit_actions('UP')" },
@@ -38,13 +78,18 @@ const EVO_WRITE_SCRIPT: typeof SCRIPT = [
 
 export default function arcLayeredSmokeProvider(pi: ExtensionAPI) {
   let step = 0;
-  pi.registerProvider("offline-arc-layered-smoke", {
+  const reasoningSmoke = ["reasoning", "joint"].includes(process.env.ARC_LAYERED_SMOKE_SCRIPT ?? "");
+  pi.registerProvider(reasoningSmoke ? "az" : "offline-arc-layered-smoke", {
     api: "openai-completions", apiKey: "offline", baseUrl: "http://unused.invalid",
-    models: [{ id: "scripted", name: "scripted", reasoning: false, input: ["text", "image"], contextWindow: 175000, maxTokens: 16384,
+    models: [{ id: reasoningSmoke ? "qwen3.8-27b" : "scripted", name: "scripted", reasoning: reasoningSmoke, input: ["text", "image"], contextWindow: 175000, maxTokens: 16384,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
     streamSimple: scriptedProviderTransport((model, context) => {
       const stream = createAssistantMessageEventStream();
-      const script = process.env.ARC_LAYERED_SMOKE_SCRIPT === "evo-write" ? EVO_WRITE_SCRIPT
+      const script = reasoningSmoke && process.env.ARC_LAYERED_SMOKE_SCRIPT === "joint" ? JOINT_SCRIPT
+        : reasoningSmoke ? REASONING_SCRIPT
+        : process.env.ARC_LAYERED_SMOKE_SCRIPT === "cycle" ? CYCLE_SCRIPT
+        : process.env.ARC_LAYERED_SMOKE_SCRIPT === "prime" ? PRIME_SCRIPT
+        : process.env.ARC_LAYERED_SMOKE_SCRIPT === "evo-write" ? EVO_WRITE_SCRIPT
         : process.env.ARC_LAYERED_SMOKE_SCRIPT === "read-act" ? READ_ACT_SCRIPT
         : process.env.ARC_LAYERED_SMOKE_SCRIPT === "consult" ? CONSULT_SCRIPT : SCRIPT;
       const messages: any[] = context.messages ?? [], system = String(context.systemPrompt || getCurrentSystemPrompt(messages as any) || "");
@@ -57,6 +102,7 @@ export default function arcLayeredSmokeProvider(pi: ExtensionAPI) {
       const users = talk.filter(message => message.role === "user");
       appendFileSync(join(process.env.ARC_RUN_ROOT!, "smoke-requests.jsonl"), JSON.stringify({ step, child, tools: tools.map(tool => tool.name),
         system_start: system.slice(0, 80), system_chars: system.length, roles: talk.map(message => message.role),
+        thinking_chars: talk.filter(message => message.role === "assistant").map(message => (message.content ?? []).filter((part: any) => part.type === "thinking").reduce((sum: number, part: any) => sum + part.thinking.length, 0)),
         images: talk.flatMap(parts).filter((part: any) => part.type === "image").length,
         calls: talk.filter(m => m.role === "assistant").flatMap(m => m.content.filter((p: any) => p.type === "toolCall").map((p: any) => p.id)),
         results: talk.filter(m => m.role === "toolResult").map(m => m.toolCallId),
@@ -67,6 +113,7 @@ export default function arcLayeredSmokeProvider(pi: ExtensionAPI) {
       stream.push({ type: "start", partial: output });
       if (child) output.content.push({ type: "text", text: "Two distinct explanations; probe with one action." });
       else if (row.text) output.content.push({ type: "text", text: row.text });
+      if (!child && row.thinking) output.content.push({ type: "thinking", thinking: row.thinking, thinkingSignature: "reasoning_content" });
       if (!child && row.code) output.content.push({ type: "toolCall", id: `call-${step}`, name: "python", arguments: { code: row.code } });
       if (!child && row.consult) output.content.push({ type: "toolCall", id: `call-${step}`, name: "consult", arguments: { name: "reframer", question: "What might explain the current frame?" } });
       stream.push({ type: "done", reason: output.stopReason as any, message: output });

@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "./pi_task_python.ts";
 import { PythonKernel, type KernelRequest } from "./pi_task_python_kernel.ts";
@@ -109,6 +109,7 @@ export class LayeredPython {
   memoryCheckStats: MemoryCheckStats = {};
   harnessHandler?: (request: Record<string, any>) => Promise<{ result?: unknown; error?: string }>;
   harnessEnabled = false;
+  toolAvailable?: (name: string) => boolean;
 
   constructor(private bridge: BridgeClient, private config: LayeredConfig) {
     const limits = { timeout_ms: config.timeoutMs };
@@ -229,10 +230,17 @@ export class LayeredPython {
     return existsSync(target) ? readFileSync(target, "utf8") : undefined;
   }
 
+  private inactiveTools(): string[] {
+    const dir = join(this.workDir, "lib");
+    return existsSync(dir) ? readdirSync(dir).filter(file => file.endsWith(".py") && this.toolAvailable?.(file.slice(0, -3)) === false)
+      .map(file => file.slice(0, -3)) : [];
+  }
+
   private scanLib(): Array<{ name: string; source: string }> {
     const dir = join(this.workDir, "lib");
     const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".py")).sort() : [];
-    return files.map(file => ({ name: file.slice(0, -3), source: readFileSync(join(dir, file), "utf8") }));
+    return files.filter(file => this.toolAvailable?.(file.slice(0, -3)) !== false)
+      .map(file => ({ name: file.slice(0, -3), source: readFileSync(join(dir, file), "utf8") }));
   }
 
   private startupSource(): string | undefined {
@@ -248,7 +256,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), transition_results: this.transitionResults };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     if (result.result.type_card) this.runtimeTypeCard = result.result.type_card;
@@ -264,7 +272,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), transition_results: this.transitionResults };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     return result.result.memory_checks ?? {};
@@ -277,7 +285,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), transition_results: this.transitionResults };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     if (result.result.type_card) this.runtimeTypeCard = result.result.type_card;
@@ -370,7 +378,7 @@ export class LayeredPython {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, data, "utf8");
     if (/^(?:model\.py|(?:claims|lib)\/[^/]+\.py)$/.test(relative)) {
-      return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib() } };
+      return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools() } };
     }
     return { data: null };
   }
@@ -391,10 +399,12 @@ export class LayeredPython {
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
       parent_readonly_tools: !!opts?.parentReadonlyTools,
+      inactive_tools: this.inactiveTools(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(), claims: claimSources, lib: this.scanLib(),
       memory_checks: this.memoryChecks, transition_results: this.transitionResults };
     this.sent = this.history.length;
     let toolWrite: string | undefined;
+    const stagedTools = new Map<string, string>();
     const onRequest = async (req: KernelRequest) => {
       if (req.t === "act") {
         if (forbidActions) return { stopped: "submit_actions is disabled during evolution review" };
@@ -409,6 +419,13 @@ export class LayeredPython {
           toolWrite = target;
         }
       }
+      if (req.t === "publish_tool") {
+        if (opts?.parentReadonlyTools && !opts.publishTools) return { error: "tool publication is disabled" };
+        const path = String(req.path);
+        if (!/^work\/lib\/[a-z][a-z0-9_]{0,40}\.py$/.test(path)) return { error: "invalid tool path" };
+        stagedTools.set(path, String(req.data ?? ""));
+        return { data: null };
+      }
       if (req.t === "harness") {
         if (!this.harnessHandler) return { error: "harness is not enabled" };
         return this.harnessHandler(req);
@@ -420,6 +437,24 @@ export class LayeredPython {
     let failedEditNote = "";
     try {
       run = await this.kernel.run(request, onRequest, signal);
+      if (!run.result.error && stagedTools.size) {
+        const previous = new Map<string, string | undefined>();
+        try {
+          for (const [path, source] of stagedTools) {
+            const target = resolve(this.workDir, path.slice("work/".length));
+            previous.set(target, existsSync(target) ? readFileSync(target, "utf8") : undefined);
+            const reply = this.file({ t: "file", op: "write", path, data: source }, false);
+            if (reply.error) throw new Error(reply.error);
+          }
+        } catch (problem) {
+          for (const [target, source] of previous) {
+            if (source === undefined) { if (existsSync(target)) unlinkSync(target); }
+            else writeFileSync(target, source, "utf8");
+          }
+          run.result.error = `tool publication failed: ${String((problem as Error).message ?? problem)}`;
+          run.result.decorated_tools = [];
+        }
+      }
       if (run.result.type_card) this.runtimeTypeCard = run.result.type_card;
       error = run.result.error ?? undefined;
       text = run.result.text + (error ? (run.result.text ? "\n" : "") + error : "");

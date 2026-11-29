@@ -23,7 +23,7 @@ const trace = (direction: "in" | "out", message: unknown) => {
 };
 
 /** What a cell asks the host mid-execution; the answer is returned to the guest as is. */
-export type KernelRequest = { t: "act" | "file" | "review" | "harness"; [key: string]: unknown };
+export type KernelRequest = { t: "act" | "file" | "review" | "harness" | "publish_tool"; [key: string]: unknown };
 export type KernelMetrics = { wall_ms: number; wait_ms: number; compute_ms: number; startup_ms?: number; compile_ms?: number };
 type Cell = { resolve(value: { result: any; metrics: KernelMetrics }): void; reject(error: Error): void;
   onRequest(request: KernelRequest): Promise<unknown> };

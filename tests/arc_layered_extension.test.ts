@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
@@ -643,16 +643,16 @@ test("memory survives a process restart through memory.json", async () => {
 });
 
 test("pure-observation calls are capped per turn and nudge mentions observe limit", async () => {
-  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, maxObserveCallsPerAction: 4 });
+  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 4 });
   await handlers.before_agent_start({});
   handlers.turn_start();
   const first = await call();
   assert.equal(first.terminate, undefined);
-  assert.match(first.content[0].text, /\[observe 1\/2; cycle 1\/2: no action taken/);
+  assert.match(first.content[0].text, /\[observe 1\/2; cycle 1\/4: no action taken/);
   const second = await call();
   assert.equal(second.terminate, true);
   assert.equal(second.details.observe_limit, true);
-  assert.match(second.content[0].text, /\[observe 2\/2; cycle 2\/2: observation limit reached/);
+  assert.match(second.content[0].text, /\[observe 2\/2; cycle 2\/4: observation limit reached/);
   const third = await call();
   assert.equal(third.terminate, true);
   assert.match(third.content[0].text, /Not run: observation limit reached/);
@@ -801,6 +801,7 @@ test("prime P1 publishes TASK @tool, binds the skill, and exposes harness RPC", 
   assert.match(first.content[0].text, /tool mounted: counter v1/);
   const publishedStore = new LayeredComponents(join(caseRoot, "harness", "components"));
   assert.equal(publishedStore.current("tool", "counter")?.version, 1);
+  assert.equal(publishedStore.current("tool", "counter")?.scope, "level");
   assert.equal(publishedStore.current("skill", "use_counter")?._host?.binding_state, "bound");
   assert.equal(readFileSync(join(caseRoot, "harness", "layered.jsonl"), "utf8").trim().split("\n")
     .map(line => JSON.parse(line)).filter(row => row.kind === "skill_binding").at(-1)?.state, "bound");
@@ -1480,13 +1481,16 @@ test("restart recovers an interrupted tool publication and preserves a committed
   const store = new LayeredComponents(join(harness, "components"));
   store.reflect("define", "tool", "saved", "def saved():\n    return 2\n", "saved()");
   writeFileSync(join(lib, "saved.py"), "def saved():\n    return 2\n");
+  store.reflect("define", "tool", "existing", "def existing():\n    return 1\n", "existing()");
+  writeFileSync(join(lib, "existing.py"), "def existing():\n    return 9\n");
   writeFileSync(join(lib, "pending.py"), "def pending():\n    return 9\n");
   writeFileSync(join(harness, "tool-publication-pending.json"), JSON.stringify({
-    files: { "saved.py": "def saved():\n    return 1\n" }, heads: {},
+    files: { "saved.py": "def saved():\n    return 1\n", "existing.py": "def existing():\n    return 1\n" }, heads: { existing: 1 },
   }));
   setup({ root, harnessProfile: true });
   assert.equal(readFileSync(join(lib, "saved.py"), "utf8"), "def saved():\n    return 2\n");
   assert.equal(existsSync(join(lib, "pending.py")), false);
+  assert.equal(readFileSync(join(lib, "existing.py"), "utf8"), "def existing():\n    return 1\n");
   assert.equal(existsSync(join(harness, "tool-publication-pending.json")), false);
 });
 
@@ -2512,4 +2516,300 @@ test("monotonic folding remains stable across repeated projections", async () =>
   assert.deepEqual(advanced[8], first[8]);
   assert.match(textOf(advanced[11].content), /\[folded \d+ chars\]/);
   assert.equal(rows("fold").length, 2);
+});
+
+
+test("rejected action does not reset the observation cycle", async () => {
+  const { handlers, call, python } = setup({ maxObserveCallsPerTurn: 4, observeLimitPerCycle: 3 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  await call();
+  python.next = batch({ executed: 0, actions: [] });
+  await call();
+  python.next = null;
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  assert.match((await call()).content[0].text, /cycle 2\/3/);
+});
+
+
+test("reasoning projection is restricted to opted-in AZ Qwen parent context", () => {
+  const messages: any[] = [];
+  for (let i = 0; i < 5; i++) {
+    messages.push({ role: "assistant", stopReason: "toolUse", content: [{ type: "thinking", thinking: "x".repeat(7000) }, { type: "toolCall", id: `p${i}`, name: "python" }] });
+    messages.push({ role: "toolResult", toolCallId: `p${i}`, details: { acted: i === 3 ? { executed: 1 } : null }, content: [{ type: "text", text: "ok" }] });
+  }
+  const model = { api: "openai-completions", provider: "az", id: "qwen3.8-27b", contextWindow: 1000000 };
+  const options = { contextCap: 900000, contextTarget: 800000, foldAfter: 0, compactMargin: 0 };
+  const disabled = setup(options).handlers.context({ messages }, { model }).messages;
+  assert.equal(disabled[0].content.length, 2);
+  const enabled = setup({ ...options, reasoningProjection: true }).handlers.context({ messages }, { model }).messages;
+  assert.equal(enabled[0].content.length, 1);
+  assert.equal(enabled[4].content.length, 2);
+  assert.equal(messages[0].content.length, 2);
+  const other = setup({ ...options, reasoningProjection: true }).handlers.context({ messages }, { model: { ...model, provider: "other" } }).messages;
+  assert.equal(other[0].content.length, 2);
+});
+
+
+test("failed TASK cell does not publish staged decorated tools", async () => {
+  const { root, handlers, python, tools } = setup({ harnessProfile: true, primeP1: true });
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "staged.py"), "def staged():\n    return 1\n");
+  python.run = async () => ({ text: "", error: "cell failed", truncated: false, acted: null, images: [], metrics: {}, decoratedTools: ["staged"] });
+  await handlers.before_agent_start({});
+  await tools.python.execute("failed", { code: "x" }, undefined, undefined, {});
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  assert.equal(store.current("tool", "staged"), undefined);
+});
+
+
+
+test("skill function references bind and remain stale after tool retirement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "skill-binding-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "helper", "def helper():\n    return 1\n", "helper()", undefined, undefined, { scope: "game" });
+  store.reflect("add", "skill", "method", "Call helper() to inspect the result.", "method", undefined, undefined, { scope: "game" });
+  const { handlers, tools, call } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("skill", "method")?._host?.binding_state, "bound");
+  await tools.reflect_component.execute("retire", { op: "retire", kind: "tool", name: "helper" }, undefined, undefined, {});
+  await call();
+  await call();
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("skill", "method")?._host?.binding_state, "stale_ref");
+  const restored: any = await tools.reflect_component.execute("restore", { op: "restore", kind: "tool", name: "helper", version: 1 }, undefined, undefined, {});
+  assert.equal(restored.isError, undefined);
+  const skill = new LayeredComponents(join(root, "harness", "components")).current("skill", "method");
+  assert.equal(skill?._host?.binding_state, "bound");
+  assert.equal(skill?._host?.refs?.[0]?.version, 3);
+});
+
+
+test("cross-level health check accepts an unknown result", async () => {
+  const root = mkdtempSync(join(tmpdir(), "variant-unknown-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "uncertain", "def uncertain(): return None", "uncertain()", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call, rows } = setup({ root, harnessProfile: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  python.run = async (code: string) => ({ text: "None", error: code.includes("empty tool result") ? "empty tool result" : undefined, acted: null, metrics: {}, images: [] });
+  await handlers.before_agent_start({});
+  const latest = new LayeredComponents(join(root, "harness", "components"));
+  assert.equal(latest.current("tool", "uncertain")?.status, "active");
+  assert.equal(rows("tool_health_check")[0].ok, true);
+});
+
+
+test("failed TASK tool publication restores the previous source and version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-publish-rollback-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const original = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", original, "helper()", undefined, undefined, { scope: "game" });
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "helper.py"), original);
+  const { handlers, python, tools } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  python.run = async () => {
+    writeFileSync(join(root, "work", "lib", "helper.py"), "def wrong():\n    return 2\n");
+    return { text: "", truncated: false, acted: null, images: [], metrics: {}, decoratedTools: ["helper"] };
+  };
+  const result: any = await tools.python.execute("failed", { code: "@tool\ndef helper():\n    return 2" }, undefined, undefined, {});
+  assert.match(result.content[0].text, /tool publish failed/);
+  assert.equal(readFileSync(join(root, "work", "lib", "helper.py"), "utf8"), original);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("tool", "helper")?.version, 1);
+});
+
+
+test("P1 off keeps TASK tool publication disabled in harness profile", async () => {
+  const { handlers, python, tools } = setup({ harnessProfile: true, primeP1: false });
+  await handlers.before_agent_start({});
+  let options: any;
+  python.run = async (_code: string, _signal: unknown, opts: any) => {
+    options = opts;
+    return { text: "", truncated: false, acted: null, images: [], metrics: {} };
+  };
+  await tools.python.execute("test", { code: "@tool\ndef helper():\n    return 1" }, undefined, undefined, {});
+  assert.equal(options.parentReadonlyTools, true);
+  assert.equal(options.publishTools, false);
+});
+
+
+test("P3 retains its last valid graph after restart with an invalid revision", async () => {
+  const root = mkdtempSync(join(tmpdir(), "loop-fallback-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "route", "{broken", "route", undefined, undefined, { scope: "game" });
+  store.refreshHostMeta("orchestration", "route", { binding_state: "invalid_fallback", compiled: { phases: ["EXPLORE", "EXPLOIT"], phase: "EXPLORE", goal: "retained goal" } });
+  const { handlers, python } = setup({ root, harnessProfile: true, primeP3: true });
+  await handlers.before_agent_start({});
+  const result = await python.harnessHandler({ op: "loop_state" });
+  assert.equal(result.result.binding_state, "invalid_fallback");
+  assert.equal(result.result.goal, "retained goal");
+});
+
+
+test("action-cycle limit settles the segment and permits an action after runner continuation", async () => {
+  const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 4, observeLimitPerCycle: 2 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  await call();
+  handlers.turn_start();
+  const limit = await call();
+  assert.equal(limit.details.observe_limit, true);
+  assert.equal(await handlers.agent_before_settle(settle), undefined);
+  handlers.agent_settled();
+  assert.equal(rows("segment_end").at(-1).reason, "observe_limit");
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  python.next = batch({ executed: 1 });
+  const action = await call();
+  assert.equal(action.details.acted.executed, 1);
+});
+
+test("failed publication preserves an already executed action receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-publish-rollback-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const original = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", original, "helper()", undefined, undefined, { scope: "game" });
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "helper.py"), original);
+  const { handlers, python, tools } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  python.run = async () => {
+    writeFileSync(join(root, "work", "lib", "helper.py"), "def wrong():\n    return 2\n");
+    return { text: "", truncated: false, acted: batch({ executed: 1 }), images: [], metrics: {}, decoratedTools: ["helper"] };
+  };
+  const result: any = await tools.python.execute("failed", { code: "@tool\ndef helper():\n    return 2" }, undefined, undefined, {});
+  assert.match(result.content[0].text, /tool publish failed/);
+  assert.equal(result.details.acted.executed, 1);
+  assert.equal(result.terminate, true);
+  assert.equal(readFileSync(join(root, "work", "lib", "helper.py"), "utf8"), original);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("tool", "helper")?.version, 1);
+});
+
+
+
+
+test("level transition disables local tools and keeps healthy game tools available", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tool-scope-transition-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "local", "def local(): return 1", "local()", undefined, undefined, { scope: "level" });
+  store.reflect("define", "tool", "shared", "def shared(): return 1", "shared()", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call } = setup({ root, harnessProfile: true, primeP1: true, evolution: false });
+  await handlers.before_agent_start({});
+  assert.equal(python.toolAvailable("local"), true);
+  assert.equal(python.toolAvailable("shared"), true);
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  assert.equal(python.toolAvailable("local"), false);
+  await handlers.before_agent_start({});
+  assert.equal(python.toolAvailable("shared"), true);
+  assert.equal(python.toolAvailable("local"), false);
+});
+
+
+test("restoring a tool version restores its runnable source", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tool-restore-source-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const oldSource = "def helper():\n    return 1\n";
+  const newSource = "def helper():\n    return 2\n";
+  store.reflect("define", "tool", "helper", oldSource, "helper()", undefined, undefined, { scope: "game" });
+  store.reflect("redefine", "tool", "helper", newSource, "helper()", undefined, undefined, { scope: "game" });
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "helper.py"), newSource);
+  const { handlers, tools } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  const result: any = await tools.reflect_component.execute("restore", { op: "restore", kind: "tool", name: "helper", version: 1 }, undefined, undefined, {});
+  assert.equal(result.isError, undefined);
+  assert.equal(readFileSync(join(root, "work", "lib", "helper.py"), "utf8"), oldSource);
+  assert.equal(typeof tools.helper?.execute, "function");
+  const invoked: any = await tools.helper.execute("call", {}, undefined, undefined, {});
+  assert.equal(invoked.isError, undefined);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).stats("tool", "helper")?.total.ok, 1);
+  writeFileSync(join(root, "work", "lib", "helper.py"), newSource);
+  const changed: any = await tools.helper.execute("changed", {}, undefined, undefined, {});
+  assert.equal(changed.isError, true);
+  assert.match(changed.content[0].text, /tool source changed/);
+  unlinkSync(join(root, "work", "lib", "helper.py"));
+  const absent: any = await tools.helper.execute("absent", {}, undefined, undefined, {});
+  assert.equal(absent.isError, true);
+  assert.match(absent.content[0].text, /tool source missing/);
+  writeFileSync(join(root, "work", "lib", "helper.py"), oldSource);
+  const missing: any = await tools.reflect_component.execute("missing", { op: "restore", kind: "tool", name: "helper", version: 99 }, undefined, undefined, {});
+  assert.equal(missing.isError, true);
+  assert.equal(readFileSync(join(root, "work", "lib", "helper.py"), "utf8"), oldSource);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("tool", "helper")?.version, 3);
+});
+
+
+test("a retired tool can restore an earlier active version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tool-retired-restore-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const body = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", body, "helper()", undefined, undefined, { scope: "game" });
+  store.reflect("retire", "tool", "helper");
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "helper.py"), body);
+  const { handlers, tools, python } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  assert.equal(python.toolAvailable("helper"), false);
+  const result: any = await tools.reflect_component.execute("restore", { op: "restore", kind: "tool", name: "helper", version: 1 }, undefined, undefined, {});
+  assert.equal(result.isError, undefined);
+  assert.equal(python.toolAvailable("helper"), true);
+  assert.equal(readFileSync(join(root, "work", "lib", "helper.py"), "utf8"), body);
+});
+
+
+test("interrupted restoration of a retired tool preserves its retired version", () => {
+  const root = mkdtempSync(join(tmpdir(), "retired-tool-recovery-"));
+  const lib = join(root, "work", "lib"), harness = join(root, "harness");
+  mkdirSync(lib, { recursive: true });
+  const store = new LayeredComponents(join(harness, "components"));
+  const body = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", body, "helper()", undefined, undefined, { scope: "game" });
+  store.reflect("retire", "tool", "helper");
+  writeFileSync(join(lib, "helper.py"), body);
+  writeFileSync(join(harness, "tool-publication-pending.json"), JSON.stringify({ files: {}, heads: { helper: 2 } }));
+  const { python } = setup({ root, harnessProfile: true, primeP1: true });
+  assert.equal(existsSync(join(lib, "helper.py")), false);
+  assert.equal(python.toolAvailable("helper"), false);
+  assert.equal(new LayeredComponents(join(harness, "components")).current("tool", "helper")?.version, 2);
+});
+
+
+test("restoring a retired tool version keeps it unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tool-restore-retired-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const body = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", body, "helper()", undefined, undefined, { scope: "game" });
+  store.reflect("retire", "tool", "helper");
+  store.reflect("restore", "tool", "helper", undefined, undefined, 1);
+  const { handlers, tools, python } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  const result: any = await tools.reflect_component.execute("restore", { op: "restore", kind: "tool", name: "helper", version: 2 }, undefined, undefined, {});
+  assert.equal(result.isError, undefined);
+  assert.equal(python.toolAvailable("helper"), false);
+  assert.equal(tools.helper, undefined);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("tool", "helper")?.retired, true);
+});
+
+
+test("a previously registered tool cannot run after retirement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "registered-tool-retire-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const body = "def helper():\n    return 1\n";
+  store.reflect("define", "tool", "helper", body, "helper()", undefined, undefined, { scope: "game" });
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  writeFileSync(join(root, "work", "lib", "helper.py"), body);
+  const { handlers, tools, python } = setup({ root, harnessProfile: true, primeP1: true });
+  await handlers.before_agent_start({});
+  await tools.reflect_component.execute("restore", { op: "restore", kind: "tool", name: "helper", version: 1 }, undefined, undefined, {});
+  const runsBefore = python.runs;
+  await tools.reflect_component.execute("retire", { op: "retire", kind: "tool", name: "helper" }, undefined, undefined, {});
+  const result: any = await tools.helper.execute("call", {}, undefined, undefined, {});
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /tool unavailable/);
+  assert.equal(python.runs, runsBefore);
 });

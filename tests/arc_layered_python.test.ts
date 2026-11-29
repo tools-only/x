@@ -1238,3 +1238,71 @@ test("work/model.py tracks current-level forward live accuracy separately from r
     python.close();
   }
 });
+
+
+test("@tool accepts explicit game scope and rejects invalid scope", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-tool-scope-")), "work");
+  const { python } = await session({ workDir });
+  try {
+    const result = await python.run("@tool(scope='game')\ndef helper(args):\n    return args['n'] + 1\nprint(helper({'n': 2}))", undefined, { parentReadonlyTools: true, publishTools: true });
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.decoratedTools, ["helper"]);
+    assert.match(readFileSync(join(workDir, "lib", "helper.py"), "utf8"), /# scope: game/);
+    const invalid = await python.run("@tool(scope='other')\ndef bad():\n    return 1", undefined, { publishTools: true });
+    assert.match(invalid.error ?? "", /scope/);
+    assert.deepEqual(invalid.decoratedTools, []);
+  } finally {
+    python.close();
+  }
+});
+
+
+test("inactive published tools leave the Python import namespace and can be restored", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-tool-active-")), "work");
+  const { python } = await session({ workDir });
+  let available = true;
+  python.toolAvailable = name => name !== "helper" || available;
+  try {
+    const created = await python.run("@tool\ndef helper():\n    return 7", undefined, { publishTools: true });
+    assert.equal(created.error, undefined);
+    assert.match((await python.run("saved_helper = helper\nprint(helper())")).text, /7/);
+    available = false;
+    const inactive = await python.run("helper()");
+    assert.match(inactive.error ?? "", /NameError/);
+    const aliased = await python.run("saved_helper()");
+    assert.match(aliased.error ?? "", /inactive tool/);
+    const afterSync = await python.run("open(\"work/claims/check.py\", \"w\").write(\"def check(t): return None\")\nsaved_helper()");
+    assert.match(afterSync.error ?? "", /inactive tool/);
+    const imported = await python.run("import helper");
+    assert.match(imported.error ?? "", /ModuleNotFoundError/);
+    available = true;
+    const restored = await python.run("print(helper())");
+    assert.equal(restored.error, undefined);
+    assert.match(restored.text, /7/);
+  } finally {
+    python.close();
+  }
+});
+
+
+test("multiple decorated tools roll back if publication fails partway", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-tool-rollback-")), "work");
+  const { python } = await session({ workDir });
+  try {
+    const old = await python.run("@tool\ndef first():\n    return 1", undefined, { parentReadonlyTools: true, publishTools: true });
+    assert.equal(old.error, undefined);
+    const originalFile = (python as any).file.bind(python);
+    (python as any).file = (request: any, ...args: any[]) => request.t === "file" && request.op === "write" && request.path === "work/lib/second.py"
+      ? { error: "simulated storage failure" } : originalFile(request, ...args);
+    const failed = await python.run("@tool\ndef first():\n    return 2\n@tool\ndef second():\n    return 3", undefined, { parentReadonlyTools: true, publishTools: true });
+    assert.match(failed.error ?? "", /simulated storage failure/);
+    assert.deepEqual(failed.decoratedTools, []);
+    assert.match(readFileSync(join(workDir, "lib", "first.py"), "utf8"), /return 1/);
+    assert.equal(existsSync(join(workDir, "lib", "second.py")), false);
+    const restored = await python.run("print(first())");
+    assert.equal(restored.error, undefined);
+    assert.match(restored.text, /1/);
+  } finally {
+    python.close();
+  }
+});

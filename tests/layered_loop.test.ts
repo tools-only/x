@@ -100,3 +100,23 @@ test("arcEnvAdapter.loopSignals maps batch/state into Loop gate signals", () => 
   assert.equal(arcEnvAdapter.loopSignals?.({ batch: { level_changed: true }, state: "NOT_FINISHED" })?.completed, true);
   assert.equal(arcEnvAdapter.loopSignals?.({ batch: null, state: "WIN" })?.completed, true);
 });
+
+
+test("compiled loop stays within its explicitly selected phases", () => {
+  const graph = compileLoopGraph({ phases: ["EXPLOIT"] });
+  assert.equal(graph.phase, "EXPLOIT");
+  const result = { pass: 1, max_iterations: 3, executed: 1, new_states: 0, failures: 1, surprises: 0, completed: false, no_progress: false, facts: [] };
+  assert.equal(advanceLoopGraph(graph, result, true).phase, "EXPLOIT");
+});
+
+
+test("explicit verify phase advances only when pass evidence supports progress", () => {
+  const graph = compileLoopGraph(parseLoopSpec("phases: explore -> verify -> exploit -> reframe"));
+  assert.deepEqual(graph.phases, ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"]);
+  const progress = { pass: 1, max_iterations: 3, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] };
+  const verify = advanceLoopGraph(graph, progress, false);
+  assert.equal(verify.phase, "VERIFY");
+  assert.equal(advanceLoopGraph(verify, { ...progress, new_states: 0 }, false).phase, "VERIFY");
+  assert.equal(advanceLoopGraph(verify, progress, false).phase, "EXPLOIT");
+  assert.equal(advanceLoopGraph(verify, progress, true).phase, "REFRAME");
+});

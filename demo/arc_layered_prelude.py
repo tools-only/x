@@ -106,6 +106,8 @@ def _wrap_lib_module(lib_name, module):
             continue
         def _make_wrapper(fn, name):
             def _wrapped(*args, **kwargs):
+                if name in _S.get("inactive_tools", set()):
+                    raise RuntimeError("inactive tool: " + name)
                 _S["called_lib"] = name
                 _S.setdefault("used_libs", set()).add(name)
                 if not _S.get("parent_readonly_tools"):
@@ -139,6 +141,13 @@ def _wrap_lib_module(lib_name, module):
 
 def _sync_work(req, rebuild=False):
     ns = _S["ns"]
+    inactive_tools = set(req.get("inactive_tools") or [])
+    _S["inactive_tools"] = inactive_tools
+    def scoped_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.split(".")[0] in inactive_tools:
+            raise ModuleNotFoundError("inactive tool: " + name)
+        return builtins.__import__(name, globals, locals, fromlist, level)
+    ns["__builtins__"]["__import__"] = scoped_import
     libs = _S.setdefault("lib", {})
     sources = {item["name"]: item["source"] for item in req.get("lib") or []}
     libs_changed = sources != {name: item["source"] for name, item in libs.items()}
@@ -983,6 +992,7 @@ def _load(path, source):
     module.__file__ = path
     module.__dict__.update(_API)
     module.__dict__.update(_live_globals())
+    module.__dict__["__builtins__"] = _S["ns"]["__builtins__"]
     exec(compile(source, path, "exec"), module.__dict__)
     return module
 
@@ -1163,7 +1173,11 @@ def _sync_memory(checks, force_rebacktest=False):
             del store[cid]
 
 
-def tool(fn):
+def tool(fn=None, *, scope=None):
+    if scope not in (None, "level", "game"):
+        raise ValueError("@tool scope must be level or game")
+    if fn is None:
+        return lambda decorated: decorated
     return fn
 
 
@@ -1323,8 +1337,21 @@ def _extract_decorated_tools(tree, code):
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef):
             continue
-        if not any(isinstance(d, ast.Name) and d.id == "tool" for d in node.decorator_list):
+        tool_decorators = [d for d in node.decorator_list
+                           if isinstance(d, ast.Name) and d.id == "tool"
+                           or isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "tool"]
+        if not tool_decorators:
             continue
+        if len(tool_decorators) != 1:
+            raise ValueError("@tool may appear only once")
+        decorator = tool_decorators[0]
+        scope = None
+        if isinstance(decorator, ast.Call):
+            if decorator.args or len(decorator.keywords) != 1 or decorator.keywords[0].arg != "scope" \
+                    or not isinstance(decorator.keywords[0].value, ast.Constant) \
+                    or decorator.keywords[0].value.value not in ("level", "game"):
+                raise ValueError("@tool requires scope=\"level\" or scope=\"game\"")
+            scope = decorator.keywords[0].value.value
         if not re.match(r"^[a-z][a-z0-9_]{0,40}$", node.name):
             raise ValueError("@tool function name must be lowercase letters, digits or underscore: %r" % node.name)
         a = node.args
@@ -1339,10 +1366,13 @@ def _extract_decorated_tools(tree, code):
         while idx >= 0 and src_lines[idx].strip().startswith("#"):
             leading_comments.insert(0, src_lines[idx])
             idx -= 1
+        if scope is not None:
+            leading_comments = [line for line in leading_comments if not re.match(r"^\s*#\s*scope\s*:", line)]
+            leading_comments.append("# scope: " + scope)
         comment_block = ("\n".join(leading_comments) + "\n") if leading_comments else ""
         other_decs = []
         for d in node.decorator_list:
-            if isinstance(d, ast.Name) and d.id == "tool":
+            if d is decorator:
                 continue
             dseg = ast.get_source_segment(code, d)
             if dseg:
@@ -1514,7 +1544,9 @@ def _cell(req):
             if ns.get("result") is not None:
                 value = ns["result"]
             for name, source, mod in staged:
-                _file("write", "work/lib/%s.py" % name, source)
+                reply = _rpc({"t": "publish_tool", "op": "write", "path": "work/lib/%s.py" % name, "data": source})
+                if "error" in reply:
+                    raise PermissionError(reply["error"])
                 _S.setdefault("lib", {})[name] = {
                     "source": source, "module": mod, "error": None,
                     "doc": _doc(mod.__doc__ or getattr(mod.__dict__.get(name), "__doc__", None)),

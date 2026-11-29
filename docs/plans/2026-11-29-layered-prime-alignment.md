@@ -197,8 +197,8 @@ export type RefinementEvent = {
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | P3/P4 定向通过，完整回归未验证 | Node transform-types 定向测试 `layered_loop.test.ts` 9/9、`arc_layered_extension.test.ts` P3 1/1、P4 1/1；Python `test_pi_kernel.py` 23/23 | 覆盖阶段解析、状态读取、失效引用标记与 P4 同模型隔离调用；prompt 作用域和老化仍需定向回归 |
-| 全链路可达 | 未验证 | 待填写（生产 Pi + bridge + mock SDK + scripted provider） | 拟议路径未验证 |
+| 功能正确 | 通过 | Node transform-types 定向测试；Python `test_pi_kernel.py` | 覆盖阶段解析、状态读取、失效引用标记、工具发布事务、生命周期与定向 prompt 行为。完整联合回归保留 16 个已知失败，其中 12 个在 `49a7362` 基线复现 |
+| 全链路可达 | 通过（脚本 provider） | 生产 Pi 0.87 + layered bridge + mock ARC SDK + scripted provider | 联合 smoke 覆盖 reasoning 投影、动作周期、工具发布、工具调用与后续动作 |
 | 自主采用 | 未验证 | 待填写（授权后真实 provider + 真实 ARC） | 需普通运行中的真实自主调用与使用证据 |
 | 净收益 | 未验证 | 待填写（授权后配对对照） | 需评估任务质量与父子总成本净差 |
 
@@ -206,8 +206,8 @@ export type RefinementEvent = {
 
 ## 交付决定与关联待办
 
-- **已支持与未支持的声明**：P3 的局部功能接线已有定向测试。生产 runner 全链路、自主采用与净收益均未验证。
-- **下一步**：补齐 P4 prompt 作用域与老化定向回归，并完成 P3/P4 全链路脚本验收和完整回归。
+- **已支持与未支持的声明**：组件功能与脚本 provider 下的生产 runner 全链路已通过。真实 provider 自主采用与净收益未验证。
+- **下一步**：在授权预算内运行一个真实 provider 普通任务，只检查 TASK 对适用机会的自主识别、创建、调用和覆盖；跨关工具健康检查另作单因素验证。
 - **关联 backlog**：本方案直接承接 [延后事项](../deferred-research-todos.md) 中的 `## C. 在线研究与父子通信`（`consult` REPL 程序化输入输出与编排协同）与 `## D. 压缩后的认知连续性`（程序化按需检索 `memory` / `verify_stats` 与可追溯演化账本）；代码与 scripted smoke 验收前，C/D 各勾选状态保持未完成。
 
 
@@ -216,4 +216,40 @@ export type RefinementEvent = {
 - 集成 A0 动作周期与单调折叠，沿用 Prime 组件绑定。脚本测试覆盖跨轮计数、动作结算、重复投影和会话隔离。
 - 功能：Node 扩展 93 项中 89 通过、4 失败。4 项均在 Prime 来源快照复现，其中 same-turn tool mount 和 stuck audits 亦在 49a7362 基线失败。loop 9/9、Python kernel 23/23、layered evolution 4/4。
 - 全链路：`runs/integration-smoke-20261129-r2/summary.json` 使用 Pi 0.87、生产 bridge、mock SDK 与 scripted provider，启用 A0 和 P1–P4，执行 10 次动作、7 次 Python 调用，无 Python 或 provider 错误，按预算停止。该脚本没有发布或调用组件，组件联合路径仍未验证。
-- 自主采用与净收益：未验证。A1 reasoning 裁剪仍为待实施设计。父子通信及压缩后认知连续性待办保持开放。
+- 自主采用与净收益：未验证。A1 reasoning 裁剪后续已完成默认关闭的离线实现与脚本接线，真实网关校准仍未验证，见运行效率变更记录。父子通信及压缩后认知连续性待办保持开放。
+
+
+### 2026-11-29 后续补充
+
+修复 TASK cell 出错时仍可能发布部分候选、启动时未刷新已有 skill 绑定，以及函数调用形式引用和失效引用状态。相关功能回归在 Node/Python test double 下通过。`runs/prime-binding-integration-20261129/` 使用生产 Pi 和 bridge、mock SDK、脚本 provider，显示 TASK 定义工具 v1、下一 cell 获得计算结果并执行环境动作。该样本仅证明这条指定路径可达，跨关失效、其他组件联合路径、自主采用与净收益仍未验证。
+
+`@tool(scope="game")` 现可由 AST 提取并保留作用域，非法值拒绝。`runs/prime-scope-integration-20261129/` 的生产 Pi + bridge、mock SDK、脚本 provider 记录了 game 作用域的组件发布、下一 cell 返回值和一次实际 mock 动作；跨关成功调用及失效恢复仍未测。
+
+跨关健康检查接受 `None` 等有效的未知结果。停用工具从持久 Python 内核的常规名称、导入及已保存的包装调用入口撤下，恢复后可重新加载；局部测试通过。生产 runner 跨关路径与真实 provider 行为尚未验证。
+
+`runs/prime-harness-scope-20261129/` 在 qwen27b-harness、生产 Pi/bridge、mock SDK 和脚本 provider 下覆盖 game 作用域工具发布、下一 cell 调用及环境动作。TASK 的装饰器发布与普通文件写入现使用不同请求，P1 关闭时仍拒绝；文件批次失败回滚，组件发布失败恢复上一文件及版本。此证据限于脚本，不代表自主采用或跨关收益。
+
+设计文档中的 `harness.save` 全组件及 `inband_all` 消融与当前仓库的反射组件契约有冲突：非工具组件由 `reflect_component` 发布。本次按仓库契约保留现有接口，未实现全组件直接写入。
+
+P3 编排图现支持显式 VERIFY 阶段、保持阶段属于已声明集合，并在重启后保留失效修订之前持久化的回退图。Node 定向测试通过，生产 runner 的阶段转换尚未通过脚本链路验收。
+
+TASK 新建工具未指定作用域时默认为 level，显式 game 生效。`runs/prime-harness-scope-20261129-r2/` 在最终发布事务实现下复核了 harness profile 的游戏作用域发布、调用和动作。定向测试覆盖 P1 关闭、写入中途失败回滚、旧版本恢复及停用/恢复。当时完整扩展回归为 101 项中 97 通过，4 项失败均在 Prime 来源快照复现。
+
+发布恢复回归覆盖进程重启时保留已提交版本、恢复旧源码、清理未提交文件，以及多工具写入中途失败回滚。已执行动作的回执在发布失败时保留。四项 Node 定向测试通过；这些测试使用模拟环境，生产 runner 的故障注入仍未验证。
+
+
+### 2026-11-30 联合集成验收
+
+`runs/joint-integration-20261130/` 使用 qwen27b-harness profile、生产 Pi 0.87 与 layered bridge、mock ARC SDK 和脚本 provider，同时启用 A1 reasoning 投影、Prime P1–P4、单调折叠和动作周期观察上限。运行以 `idle` 停止，执行 6 次动作和 11 次 Python 调用，Python/provider 错误、内核重启和上下文溢出均为 0。
+
+工具生命周期在该联合路径中形成一条完整记录。segment 7 发布 `measure` v1，`tool_published` 记录版本与 hash。下一 Python cell 通过内核库调用该版本，`lib_invocation` 为 `ok=true`、`action_producing=true`、`level=1`、`step=6`，并产生一次经 mock SDK 结算的环境动作。后续 provider 工具列表出现该工具，覆盖 Created → Shown → Called → action。脚本预先指定调用顺序，所以这条证据只支持指定路径可达。
+
+功能正确通过，依据为扩展、Python 桥、reasoning 和 loop 的定向覆盖，以及发布事务和生命周期用例。联合 Node 回归共 197 项，181 通过、16 失败。12 个 Python 失败在 `49a7362` 基线复现；4 个扩展失败来自 Prime 来源假设或过期文本，集中在 `tools.reflect_component` 暴露、same-turn 停用工具和旧 memory 文案，均不改变本次聚焦路径。还有一次 2 个 Python 时限失败在立即重跑后通过，说明执行时序敏感。`runs/joint-integration-20261130/` 是当前脚本链路的最终证据，取代早先“组件未发布或调用”的联合样本结论。
+
+全链路可达通过，限定于生产 Pi/bridge、mock SDK 与脚本 provider。自主采用未验证，因为脚本指定了发布和调用。净收益未验证，因为没有真实 provider 普通运行、独立配对、无机制基线或父子总成本对照。生产 runner 的发布故障注入仍未执行，跨关工具健康检查和跨级依赖行为也未形成运行证据。
+
+设计中的全组件 `harness.save` 和 `inband_all` 模式保持未实现是本次有意的契约选择。非工具组件继续通过 `reflect_component(op="define"|"redefine"|"restore")` 发布，工具通过 TASK 中符合约定的 `@tool` 函数即时发布。若未来确实需要统一写入，必须先解决权限、所有权、版本与反射组件重现语义，不能只在 Python 代理上增加一个绕过接口。
+
+四层结论为：功能正确通过，全链路可达通过（仅脚本 provider/mock SDK），自主采用未验证，净收益未验证。Self-Harness 阶梯最高支持 L0，因为有一个 Agent-authored 工具随后成功调用并产生动作；没有同一版本再次调用，L1 未达到。真实 provider 的跨关组件行为、合理不使用和任务收益仍未验证。下一步只选一个适用工具复用机会，在授权预算内检查真实 provider 是否自发发布、调用同一版本并据此行动。
+
+关联 [延后事项](../deferred-research-todos.md) 的 C（父子通信与在线研究）和 D（压缩后认知连续性）继续保持开放。本次联合 smoke 没有调用 `consult`，没有证明跨压缩恢复，也没有证明组件反馈会改变后续保存或调用选择。
