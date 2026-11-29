@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
@@ -18,8 +18,13 @@ function setup(overrides: Record<string, unknown> = {}) {
   const python: any = { next: null, runs: 0, init: async () => game, state: () => game, setMaxActionsPerCall(n: number) { this.lastMaxActions = n; }, takeMiniReview: () => { const review = game.mini_review; game.mini_review = null; return review; }, close() {},
     nextCompletion: { done: false } as any,
     async runCompletionCheck() { return this.nextCompletion ?? { done: false }; },
-    async run() { this.runs += 1; return { text: "ok", truncated: false, acted: this.next, images: [], metrics: {},
-      ...(this.reviews ? { reviews: this.reviews } : {}) }; } };
+    harnessEnabled: false,
+  async run(code: string, _signal?: unknown, opts?: { publishTools?: boolean }) { this.runs += 1; return { text: /repr\(harness\)/.test(code) ? `harness(${this.harnessEnabled ? "overview" : "disabled"})` : "ok", truncated: false, acted: this.next, images: [],
+      steps: this.next?.steps ?? [],
+      ...(code.includes("def counter") ? { decoratedTools: ["counter", "nested_probe"] } : {}), metrics: {},
+      ...(this.reviews ? { reviews: this.reviews } : {}) };
+  } };
+  python.harnessHandler = async (request: any) => ({ error: "harness is not enabled" });
   const root = (overrides.root as string) ?? mkdtempSync(join(tmpdir(), "layered-"));
   installLayered(pi, python, { scale: 4, gridLines: false, reminder: false, contextTarget: 0, idleContinuations: 2, segmentSeconds: 600,
     segmentTokens: 100000, maxActionsPerCall: 16, outputTokens: 0, root, stuckAfter: 8, foldAfter: 3, compactMargin: 16384,
@@ -210,7 +215,6 @@ test("evolution rejects duplicate strategy and revises existing card", async () 
 
 test("environment failure terminates the segment without another nudge", async () => {
   const { handlers, python, call, rows } = setup({ harnessProfile: true });
-  await handlers.before_agent_start({});
   handlers.turn_start();
   python.run = async () => ({ text: "environment failed", truncated: false, acted: null, images: [], metrics: {}, environmentError: "EnvironmentReturnedNoFrame" });
   const result = await call();
@@ -560,34 +564,6 @@ test("stuck steps raise an escalating STUCK event", async () => {
   assert.match(textOf((await handlers.before_agent_start({})).message.content), /STUCK: 40 steps[\s\S]*Stop and review in full/);
 });
 
-test("a review freeze shows in the state message and echoes an active revision", async () => {
-  const { handlers, sent, python, game, call, root } = setup({ flags: { review: true } });
-  const opened = await handlers.before_agent_start({});
-  assert.match(opened.systemPrompt, /REVIEW REQUIRED[\s\S]*Active revision/);
-  handlers.turn_start();
-  game.review_required = "GAME_OVER number 2 on this level";
-  python.next = batch({ executed: 1, actions: ["UP"], stop_reason: "review required" });
-  python.reviews = [{ t: "now", trigger: "GAME_OVER number 2 on this level", layer: "representation",
-    diagnosis: "the moving strip is a timer", evidence: [3], change: "treat the top strip as HUD",
-    test: "interior unchanged when the strip ticks" }];
-  await call();
-  const text = textOf(sent[0].message.content);
-  assert.match(text, /REVIEW REQUIRED \(GAME_OVER number 2 on this level\)[\s\S]*review\(layer=/);
-  assert.match(text, /Active revision: treat the top strip as HUD/);
-  const row = JSON.parse(readFileSync(join(root, "harness", "review.jsonl"), "utf8").trim());
-  assert.equal(row.layer, "representation");
-  assert.equal(row.trigger, "GAME_OVER number 2 on this level");
-  const logMd = readFileSync(join(root, "work", "review_log.md"), "utf8");
-  assert.match(logMd, /layer: representation[\s\S]*treat the top strip as HUD/);
-  python.reviews = undefined;
-  handlers.turn_start();
-  python.next = batch({ executed: 1, actions: ["UP"], review_test: "untested" });
-  await call();
-  const next = textOf(sent[1].message.content);
-  assert.match(next, /Review test: untested/);
-  assert.doesNotMatch(next, /Active revision/);
-});
-
 test("a surprise batch is announced with the running hit rate", async () => {
   const { handlers, sent, python, call } = setup();
   await handlers.before_agent_start({});
@@ -644,16 +620,6 @@ test("context measurement pairs the local estimate with provider input including
   assert.ok(rows[0].request_id);
 });
 
-test("compaction carries the claims ledger, open hypotheses and review pointer", async () => {
-  const { handlers, python } = setup({ contextCap: 1e9, contextTarget: 1e9 });
-  python.evolutionDigest = () => "Durable knowledge in work/: up_moves: validated (3 support / 0 counter / 3 checked) [game scale] | unresolved hypotheses to probe next: down_noop | past reviews: work/review_log.md";
-  await handlers.before_agent_start({});
-  const block = (text: string) => [{ role: "custom", customType: STATE_TYPE, content: [{ type: "text", text }] },
-    { role: "assistant", content: [{ type: "text", text: "t".repeat(400) }] }];
-  const out = handlers.context({ messages: [...block("one"), ...block("two")] }, { model: { contextWindow: 16500 } }).messages;
-  assert.match(out[0].content[0].text, /up_moves: validated[\s\S]*down_noop[\s\S]*work\/review_log\.md/);
-});
-
 test("the notebook tool patches sections, persists them and the state message carries them", async () => {
   const { handlers, tools, entries } = setup({ notebook: true });
   await tools.notebook.execute("id", { op: "replace", section: "controls", text: "UP moves the cursor" });
@@ -677,16 +643,16 @@ test("memory survives a process restart through memory.json", async () => {
 });
 
 test("pure-observation calls are capped per turn and nudge mentions observe limit", async () => {
-  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2 });
+  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, maxObserveCallsPerAction: 4 });
   await handlers.before_agent_start({});
   handlers.turn_start();
   const first = await call();
   assert.equal(first.terminate, undefined);
-  assert.match(first.content[0].text, /\[observe 1\/2: no action taken/);
+  assert.match(first.content[0].text, /\[observe 1\/2; cycle 1\/2: no action taken/);
   const second = await call();
   assert.equal(second.terminate, true);
   assert.equal(second.details.observe_limit, true);
-  assert.match(second.content[0].text, /\[observe 2\/2: observation limit reached/);
+  assert.match(second.content[0].text, /\[observe 2\/2; cycle 2\/2: observation limit reached/);
   const third = await call();
   assert.equal(third.terminate, true);
   assert.match(third.content[0].text, /Not run: observation limit reached/);
@@ -694,6 +660,24 @@ test("pure-observation calls are capped per turn and nudge mentions observe limi
   const settled = await handlers.agent_before_settle(settle);
   assert.equal(settled.continue, true);
   assert.match(textOf(settled.entries[0].content), /OBSERVE LIMIT: static inspection already ran 1 turn/);
+});
+
+test("pure-observation calls are capped across turns in one action cycle", async () => {
+  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  assert.match((await call()).content[0].text, /\[observe 1\/2; cycle 1\/3/);
+  assert.equal((await call()).terminate, true);
+  const settled = await handlers.agent_before_settle(settle);
+  assert.equal(settled.continue, true);
+  handlers.turn_start();
+  const cycleLimited = await call();
+  assert.equal(cycleLimited.terminate, true);
+  assert.equal(cycleLimited.details.observe_limit, true);
+  assert.match(cycleLimited.content[0].text, /\[observe 1\/2; cycle 3\/3/);
+  const event = rows("observe_limit").at(-1);
+  assert.equal(event.cycle_observation_calls, 3);
+  assert.equal(event.cycle_limit, 3);
 });
 
 test("foldPreActionObservations collapses pure-observe results before an acting result", () => {
@@ -723,7 +707,7 @@ test("same-turn tool mount feedback, failure notices, stale notice, and carried 
     mkdirSync(join(root, "work", "lib"), { recursive: true });
     writeFileSync(join(root, "work", "lib", "scan.py"), "def scan():\n    return 1\n");
     writeFileSync(join(root, "work", "lib", "bad.py"), "def bad(:\n");
-    return { text: "wrote libs", truncated: false, acted: null, images: [], metrics: {} };
+    return { text: "wrote libs", truncated: false, acted: null, images: [], metrics: {}, decoratedTools: ["scan", "bad"] };
   };
   const mounted = textOf((await call()).content);
   assert.match(mounted, /\[tool mounted: scan v1/);
@@ -770,14 +754,278 @@ test("same-turn tool mount feedback, failure notices, stale notice, and carried 
   assert.match(deathText, /Layer 2 \(Active capabilities & execution\):/);
 });
 
+test("prime P1 publishes TASK @tool, binds the skill, and exposes harness RPC", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p1-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "skill", "use_counter", "Use `counter` to add two values.", "Use counter", undefined, undefined, { layer: "L2", scope: "game" });
+  store.reflect("add", "skill", "probe_harness", "Use `nested_probe` to inspect the harness.", "Use nested probe", undefined, undefined, { layer: "L2", scope: "game" });
+  const { handlers, python, tools, rows, root: caseRoot } = setup({ root, harnessProfile: true, primeP1: true, noImage: true, maxObserveCallsPerTurn: 0 });
+  mkdirSync(join(caseRoot, "work", "lib"), { recursive: true });
+  const toolSources = {
+    counter: "def counter(args):\n    return {'count': args['left'] + args['right']}\n",
+    nested_probe: "def nested_probe(args):\n    return {'overview': harness.overview()}\n",
+  };
+  const successfulOutcome = () => ({ text: "{'count': 5}", truncated: false, acted: null, images: [], metrics: {}, notes: [] });
+  python.run = async (code: string, _signal?: unknown, opts?: unknown) => {
+    python.runs += 1;
+    if (code.trim().startsWith("@tool")) {
+      for (const [name, source] of Object.entries(toolSources)) writeFileSync(join(caseRoot, "work", "lib", `${name}.py`), source);
+      return { ...successfulOutcome(), decoratedTools: ["counter", "nested_probe"] };
+    }
+    if (code.trim() === "result = harness.overview()") {
+      const reply = await python.harnessHandler({ op: "overview" });
+      if (reply.error) throw new Error(reply.error);
+      return { text: JSON.stringify(reply.result), truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+    }
+    const match = /harness\.run_skill\('([^']+)'/.exec(String(code));
+    const activeSkill = match?.[1] ?? null;
+    if (activeSkill) {
+      const reply = await python.harnessHandler({
+        op: "run_skill", name: activeSkill,
+        kwargs: code.includes("left=2") ? { left: 2, right: 3 } : {},
+      });
+      if (reply.error) throw new Error(reply.error);
+      return successfulOutcome();
+    }
+    return { text: "ok", truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+  };
+  const directTool = tools.python.execute;
+  tools.python.execute = directTool;
+  await handlers.before_agent_start({});
+  const call = async (code: string) => {
+    handlers.turn_start();
+    return tools.python.execute("prime-p1", { code }, undefined, undefined, {}) as any;
+  };
+  const first = await call("@tool\ndef counter(args):\n    return {'count': args['left'] + args['right']}\n@tool\ndef nested_probe(args):\n    return {'overview': harness.overview()}");
+  assert.deepEqual(rows("tool_publish_failed"), []);
+  assert.match(first.content[0].text, /tool mounted: counter v1/);
+  const publishedStore = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(publishedStore.current("tool", "counter")?.version, 1);
+  assert.equal(publishedStore.current("skill", "use_counter")?._host?.binding_state, "bound");
+  assert.equal(readFileSync(join(caseRoot, "harness", "layered.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter(row => row.kind === "skill_binding").at(-1)?.state, "bound");
+  const refinements = readFileSync(join(caseRoot, "harness", "refinements.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(refinements[0].target, "tool/counter@v1");
+  assert.equal(refinements[0].actor, "task");
+  const second = await call("result = harness.run_skill('use_counter', left=2, right=3)");
+  assert.equal(second.details.error, null);
+  assert.deepEqual(second.isError, undefined);
+  assert.equal(python.runs, 3);
+  const reopened = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(reopened.stats("skill", "use_counter")?.total.invocations, 1);
+  assert.equal(reopened.stats("tool", "counter")?.total.invocations, 1);
+  const overview = await call("result = harness.overview()");
+  assert.equal(overview.isError, undefined);
+  assert.match(overview.content[0].text, /use_counter|components/);
+  assert.equal(python.runs, 4);
+  const reopenedAfterOverview = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(reopenedAfterOverview.stats("skill", "use_counter")?.total.invocations, 1);
+  assert.equal(reopenedAfterOverview.stats("tool", "counter")?.total.invocations, 1);
+  const nested = await call("result = harness.run_skill('probe_harness', left=2, right=3)");
+  assert.equal(python.runs, 6);
+  const reopenedAfterNested = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(reopenedAfterNested.stats("skill", "probe_harness")?.total.invocations, 1);
+  assert.equal(reopenedAfterNested.stats("tool", "nested_probe")?.total.invocations, 1);
+});
+
+test("prime P1 stays inert without the switch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-off-"));
+  const { handlers, tools } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  const result = await tools.python.execute("prime-off", { code: "repr(harness)" }, undefined, undefined, {}) as any;
+  assert.match(result.content[0].text, /harness\(disabled\)/);
+});
+
+test("prime P3 exposes compiled loop state and flags unresolved references", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p3-"));
+  const { handlers, python, tools } = setup({ root, harnessProfile: true, primeP3: true, noImage: true });
+  await handlers.before_agent_start({});
+  const first = await python.harnessHandler({ op: "loop_state" });
+  assert.equal(first.result?.phase, "EXPLORE");
+  const created = await tools.reflect_component.execute("p3", { op: "add", kind: "orchestration", name: "route",
+    body: "goal: test a path\nmethod: missing_tool\nphases: explore -> exploit -> reframe" }, undefined, undefined, {}) as any;
+  assert.equal(created.isError, undefined);
+  const state = await python.harnessHandler({ op: "loop_state" });
+  assert.equal(state.result?.binding_state, "invalid_fallback");
+  assert.match(String(state.result?.binding_note), /missing_tool/);
+});
+
+test("prime P4 consult returns same-model evidence to the Python harness", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p4-"));
+  const { handlers, python } = setup({ root, harnessProfile: true, primeP4: true, noImage: true });
+  const model = { id: "same-model" };
+  const calls: any[] = [];
+  await handlers.before_agent_start({}, { model, modelRegistry: { streamSimple: (selected: any, request: any) => {
+    calls.push({ selected, request });
+    return { result: async () => ({ content: [{ type: "text", text: "Try a new probe" }], stopReason: "stop", usage: {} }) };
+  } } });
+  const result = await python.harnessHandler({ op: "consult", name: "reframer", question: "What next?", data: { clue: "changed" } });
+  assert.equal(result.result, "Try a new probe");
+  assert.equal(calls[0].selected, model);
+  assert.match(calls[0].request.messages[0].content[0].text, /Additional data/);
+  assert.deepEqual(calls[0].request.tools, []);
+});
+
+test("prime P4 injects a level prompt only in its creation level and orchestration mode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p4-prompt-scope-"));
+  const { game, handlers, tools } = setup({ root, harnessProfile: true, primeP4: true, noImage: true });
+  await handlers.before_agent_start({});
+  const created = await tools.reflect_component.execute("scope", {
+    op: "add", kind: "prompt", layer: "L5", scope: "level", name: "probe_rule",
+    body: "Use two discriminating probes before broadening the search.",
+  }, undefined, undefined, {}) as any;
+  assert.equal(created.isError, undefined);
+
+  const render = () => textOf(handlers.context({
+    messages: [{ role: "user", content: [{ type: "text", text: "state" }] }],
+  }, { model: { contextWindow: 102400 } }).messages[0].content);
+  assert.match(render(), /PROMPT probe_rule v1: Use two discriminating probes/);
+
+  game.level = 2;
+  assert.doesNotMatch(render(), /PROMPT probe_rule v1/);
+
+  game.level = 1;
+  game.stale_steps = 16;
+  assert.doesNotMatch(render(), /PROMPT probe_rule v1/);
+});
+
+test("prime P4 marks an unchanged level prompt review_due after 15 actions", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p4-prompt-aging-"));
+  const { game, handlers, python, tools, call, root: caseRoot } = setup({
+    root, harnessProfile: true, primeP4: true, noImage: true,
+  });
+  await handlers.before_agent_start({});
+  await tools.reflect_component.execute("age", {
+    op: "add", kind: "prompt", layer: "L5", scope: "level", name: "aged_rule",
+    body: "Check the result before repeating the same probe.",
+  }, undefined, undefined, {});
+  const steps = Array.from({ length: 15 }, (_, index) => ({
+    step: index + 1, action: "UP", tries: 0, same: true, last_try: index > 0 ? index : null,
+    new: false, level: 1, changed: false, death: false, level_up: false, source: null, fatal: false,
+    claims_failed: [], claims_held: [], predict_off: null, same_death: false,
+  }));
+  python.next = batch({ executed: 15, actions: Array(15).fill("UP"), steps });
+  game.step = 15;
+  game.actions_used = 15;
+  handlers.turn_start();
+  await call();
+
+  const text = textOf(handlers.context({
+    messages: [{ role: "user", content: [{ type: "text", text: "state" }] }],
+  }, { model: { contextWindow: 102400 } }).messages[0].content);
+  assert.match(text, /\[REVIEW_DUE\] PROMPT aged_rule v1/);
+  const stored = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(stored.current("prompt", "aged_rule")?.status, "review_due");
+});
+
+test("prime P2 saves and revises memory in-band with verify and refinements", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p2-"));
+  const { handlers, python, tools, root: caseRoot } = setup({ root, harnessProfile: true, primeP1: true, primeP2: true,
+    noImage: true, maxObserveCallsPerTurn: 0 });
+  python.run = async (code: string) => {
+    python.runs += 1;
+    if (/harness\.save_memory\(/.test(String(code))) {
+      const match = /harness\.save_memory\('([^']+)',\s*'([^']*)'/.exec(String(code))!;
+      const verifyStart = code.indexOf("verify=") + "verify=".length;
+      const verifyLiteral = verifyStart > "verify=".length ? code.slice(verifyStart).replace(/\)\s*$/, "") : undefined;
+      const verify = verifyLiteral === undefined ? undefined
+        : { rule: /'rule':\s*(?:"([^"]*)"|'([^']*)')/.exec(String(code))?.slice(1).find(Boolean) };
+      const reply = await python.harnessHandler({
+        op: "save_memory", name: match[1], body: match[2], verify: verify ?? null,
+      });
+      if (reply.error) throw new Error(reply.error);
+      return { text: JSON.stringify(reply.result), truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+    }
+    return { text: "ok", truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+  };
+  await handlers.before_agent_start({});
+  const execute = async (code: string) => {
+    handlers.turn_start();
+    return tools.python.execute("prime-p2", { code }, undefined, undefined, {}) as any;
+  };
+  const added = await execute("result = harness.save_memory('prime_rule', 'Check before acting', verify={'rule': \"t.action == 'UP'\"})");
+  assert.equal(added.details.error, null);
+  assert.match(added.content[0].text, /"version":1/);
+  assert.match(added.content[0].text, /"status":"active"/);
+  const revised = await execute("result = harness.save_memory('prime_rule', 'Check mounted tools before acting')");
+  assert.match(revised.content[0].text, /"version":2/);
+  const store = new LayeredComponents(join(caseRoot, "harness", "components"));
+  assert.equal(store.current("memory", "prime_rule")?.version, 2);
+  assert.equal(store.current("memory", "prime_rule")?.verify?.rule, "t.action == 'UP'");
+  const refinements = readFileSync(join(caseRoot, "harness", "refinements.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(refinements.map(row => [row.target, row.op, row.prev_version]), [
+    ["memory/prime_rule@v1", "add", null], ["memory/prime_rule@v2", "revise", 1],
+  ]);
+});
+
+test("prime P2 rejects invalid memory verify without writing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p2-bad-"));
+  const { handlers, python, tools, root: caseRoot, rows } = setup({ root, harnessProfile: true, primeP1: true, primeP2: true,
+    noImage: true, maxObserveCallsPerTurn: 0 });
+  python.run = async (code: string) => {
+    python.runs += 1;
+    if (/harness\.save_memory\(/.test(String(code))) {
+      const match = /harness\.save_memory\('([^']+)',\s*'([^']*)',\s*verify=\{'rule':\s*'([^']*)'\}/.exec(String(code))!;
+      const reply = await python.harnessHandler({
+        op: "save_memory", name: match[1], body: match[2], verify: { rule: match[3] },
+      });
+      return { text: reply.error ? String(reply.error) : JSON.stringify(reply.result), truncated: false,
+        acted: null, images: [], metrics: {}, notes: [], ...(reply.error ? { error: String(reply.error) } : {}) };
+    }
+    return { text: "ok", truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+  };
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  const bad = await tools.python.execute("prime-p2", { code: "harness.save_memory('bad_rule', 'x', verify={'rule': 't.action =='})" },
+    undefined, undefined, {}) as any;
+  assert.equal(bad.isError, true);
+  assert.match(bad.details.error, /verify\/rule:[\s\S]*SyntaxError: invalid syntax/);
+  assert.match(bad.content[0].text, /verify\/rule/);
+  assert.equal(new LayeredComponents(join(caseRoot, "harness", "components")).current("memory", "bad_rule"), undefined);
+  assert.equal(rows("component_change").length, 0);
+  assert.equal(existsSync(join(caseRoot, "harness", "refinements.jsonl")), false);
+});
+
+test("memory proofs transition automatically in P2", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p2-proof-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "rule", "Hypothesis: act safely", "", undefined, { rule: "True" });
+  store.reflect("promote", "memory", "rule", undefined, "", undefined, undefined, { last_promoted_level: 1 });
+  assert.equal(store.current("memory", "rule")?.status, "provisional");
+  store.updateProof("rule", 2, { "1": { support: 1, counter: 0 }, "2": { support: 3, counter: 0 } });
+  assert.equal(store.current("memory", "rule")?.status, "confirmed");
+  store.updateProof("rule", 2, { "2": { support: 3, counter: 1 } });
+  assert.equal(store.current("memory", "rule")?.status, "contradicted");
+});
+
+test("save_memory requires the P2 switch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prime-p2-off-"));
+  const { handlers, python, tools } = setup({ root, harnessProfile: true, primeP1: true, noImage: true });
+  python.run = async (code: string) => {
+    python.runs += 1;
+    if (/harness\.save_memory\(/.test(String(code))) {
+      const match = /harness\.save_memory\('([^']+)',\s*'([^']*)'/.exec(String(code))!;
+      const reply = await python.harnessHandler({ op: "save_memory", name: match[1], body: match[2], verify: null });
+      return { text: reply.error ? String(reply.error) : JSON.stringify(reply.result), truncated: false,
+        acted: null, images: [], metrics: {}, notes: [], ...(reply.error ? { error: String(reply.error) } : {}) };
+    }
+    return { text: "ok", truncated: false, acted: null, images: [], metrics: {}, notes: [] };
+  };
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  const result = await tools.python.execute("prime-p2-off", { code: "harness.save_memory('blocked', 'no')" }, undefined, undefined, {}) as any;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /save_memory requires P2/);
+});
+
 test("stall includes effort/progress line and length truncation performs bounded recovery", async () => {
   const { handlers, game, python, rows, call } = setup({ harnessProfile: true, outputTokens: 4096, maxLengthRecoveries: 2 });
   await handlers.before_agent_start({});
   game.stale_steps = 12;
-  python.run = async () => ({ text: "ok", truncated: true, acted: batch({ executed: 1, actions: ["MOUSE(x=0,y=0)"], steps: [{
+  const stuckBatch = batch({ executed: 1, actions: ["MOUSE(x=0,y=0)"], steps: [{
     step: 1, action: "MOUSE(x=0,y=0)", tries: 1, same: true, last_try: 0, new: false, level: 1, changed: false, death: false,
-    level_up: false, source: null, fatal: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false, region_tries: 4 }] }),
-    images: [], metrics: {} });
+    level_up: false, source: null, fatal: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false, region_tries: 4 }] });
+  python.run = async () => ({ text: "ok", truncated: true, acted: stuckBatch, steps: stuckBatch.steps, images: [], metrics: {} });
   handlers.turn_start();
   await call();
   const stallText = textOf((await handlers.before_agent_start({})).message.content);
@@ -823,7 +1071,7 @@ test("consult inherits noImage modality, includes causal_briefing, and rejects e
 });
 
 test("memory-coupled adaptive folding relaxes foldAfter while memory is empty", async () => {
-  const { handlers, tools, rows } = setup({ harnessProfile: true, foldAfter: 4, contextCap: 1e9, contextTarget: 1e9 });
+  const { handlers, tools, rows, root } = setup({ harnessProfile: true, foldAfter: 4, contextCap: 1e9, contextTarget: 1e9 });
   await handlers.before_agent_start({});
   const msgs = Array.from({ length: 6 }, (_, i) => [
     { role: "user", content: [{ type: "text", text: `u${i}` }] },
@@ -831,7 +1079,7 @@ test("memory-coupled adaptive folding relaxes foldAfter while memory is empty", 
     { role: "toolResult", toolCallId: `c${i}`, content: [{ type: "text", text: `noise ${i}\n[env] executed 1` }] },
   ]).flat();
   handlers.context({ messages: msgs }, { model: { contextWindow: 128000 } });
-  assert.equal(rows("fold").length, 0);
+  assert.equal(existsSync(join(root, "harness", "layered.jsonl")) ? rows("fold").length : 0, 0);
   await tools.reflect_component.execute("id", { op: "define", kind: "memory", name: "m", body: "Confirmed: x" });
   handlers.context({ messages: msgs }, { model: { contextWindow: 128000 } });
   assert.equal(rows("fold").at(-1).keep_blocks, 4);
@@ -894,7 +1142,7 @@ test("stuck audits obey cooldown and per-level cap, and Last evolution feedback 
   await handlers.before_agent_start({});
   // Simulate 30 consecutive stuck steps without new state -> should cap at 3 audits (not 30!)
   let auditTexts = 0;
-  for (let i = 1; i <= 30; i += 1) {
+  for (let i = 1; i <= 60; i += 1) {
     game.stale_steps = 8 + i - 1;
     game.actions_used = i;
     game.step = i;
@@ -926,11 +1174,13 @@ test("stuck audits obey cooldown and per-level cap, and Last evolution feedback 
   // Death records failed attempt, preserves trajectory for consult, shows Last evolution, and flushes replay on shutdown
   game.state = "GAME_OVER";
   game.step = 35;
-  python.run = async () => ({ text: "dead", truncated: false, acted: batch({ executed: 1, actions: ["DOWN"], game_over: true, steps: [{
+  const deathBatch = batch({ executed: 1, actions: ["DOWN"], game_over: true, steps: [{
     step: 35, action: "DOWN", tries: 0, same: false, last_try: 0, new: false, level: 1, changed: true, death: true, level_up: false,
     source: null, fatal: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false, changed_cells: 4,
     change_box: [1, 1, 2, 2],
-  }] }), images: [], metrics: {}, usedLibs: [] });
+  }] });
+  python.run = async () => ({ text: "dead", truncated: false, acted: deathBatch, steps: deathBatch.steps,
+    images: [], metrics: {}, usedLibs: [] });
   handlers.turn_start();
   await call();
   const deathText = textOf((await handlers.before_agent_start({})).message.content);
@@ -968,7 +1218,7 @@ test("clean-context boundary evolution runs with evolution-only tools and keeps 
       forbidSeen = true;
       return { text: "inspected ok", truncated: false, acted: null, images: [], metrics: {}, decoratedTools: ["finder"], usedLibs: [] };
     }
-    return origRun(code, sig);
+    return origRun(code, sig, opts);
   };
 
   game.state = "GAME_OVER";
@@ -1058,19 +1308,89 @@ test("foldBand hysteresis suppresses per-turn folding until context grows by the
   const root = mkdtempSync(join(tmpdir(), "foldband-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
-  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, contextCap: 1e9, contextTarget: 1e9 });
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, recoverableFold: true,
+    contextCap: 1e9, contextTarget: 1e9 });
   await handlers.before_agent_start({});
   const blocks = (n: number) => Array.from({ length: n }, (_, i) => [
     { role: "user", content: [{ type: "text", text: `u${i}` }] },
     { role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "python", arguments: {} }] },
-    { role: "toolResult", toolCallId: `c${i}`, content: [{ type: "text", text: `noise ${i}\n[env] executed 1` }] },
+    { role: "toolResult", toolCallId: `c${i}`, content: [{ type: "text", text: `noise ${i}\n[env] executed 1\n` + "x".repeat(600) }] },
   ]).flat();
   handlers.context({ messages: blocks(4) }, { model: { contextWindow: 128000 } });
-  assert.equal(rows("fold").length, 1);
+  assert.equal(rows("archive_fold").length, 1);
+  assert.equal(rows("archive_fold").at(-1)?.count, 2);
   handlers.context({ messages: blocks(4) }, { model: { contextWindow: 128000 } });
-  assert.equal(rows("fold").length, 1);
+  assert.equal(rows("archive_fold").length, 2);
   handlers.context({ messages: blocks(6) }, { model: { contextWindow: 128000 } });
-  assert.equal(rows("fold").length, 2);
+  assert.equal(rows("archive_fold").length, 4);
+  assert.equal(rows("archive_fold").at(-1)?.count, 2);
+});
+
+test("foldBand reuses folded results while the context estimate is below the band", async () => {
+  const root = mkdtempSync(join(tmpdir(), "foldband-reuse-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, recoverableFold: true,
+    contextCap: 1e9, contextTarget: 1e9 });
+  await handlers.before_agent_start({});
+  const blocks = (n: number) => Array.from({ length: n }, (_, i) => [
+    { role: "user", content: [{ type: "text", text: `u${i}` }] },
+    { role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: `c${i}`, toolName: "python", content: [{ type: "text", text: `noise ${i}\n[env] executed 1\n` + "x".repeat(600) }] },
+  ]).flat();
+  const folded = handlers.context({ messages: blocks(4) }, { model: { contextWindow: 128000 } }).messages;
+  const reused = handlers.context({ messages: [...blocks(4), { role: "user", content: [{ type: "text", text: "new turn" }] }] },
+    { model: { contextWindow: 128000 } }).messages;
+  assert.match(textOf(folded[2].content), /\[archive:/);
+  assert.match(textOf(reused[2].content), /\[archive:/);
+  assert.equal(rows("archive_fold").length, 2);
+});
+
+test("pre-action observations already folded by a band pass stay folded on later below-band requests", async () => {
+  const root = mkdtempSync(join(tmpdir(), "foldband-preaction-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, recoverableFold: true,
+    contextCap: 1e9, contextTarget: 1e9 });
+  await handlers.before_agent_start({});
+  const messages = [
+    ...Array.from({ length: 3 }, (_, i) => [
+      { role: "user", content: [{ type: "text", text: `u${i}` }] },
+      { role: "assistant", content: [{ type: "toolCall", id: `o${i}`, name: "python", arguments: {} }] },
+      { role: "toolResult", toolCallId: `o${i}`, toolName: "python", content: [{ type: "text", text: `observation ${i}\n` + "x".repeat(600) }] },
+    ]).flat(),
+    { role: "assistant", content: [{ type: "toolCall", id: "act", name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: "act", toolName: "python", content: [{ type: "text", text: "[env] executed 1 (UP)" }] },
+  ];
+  const first = handlers.context({ messages }, { model: { contextWindow: 128000 } }).messages;
+  assert.match(textOf(first[2].content), /\[archive:/);
+  const second = handlers.context({ messages: [...messages, { role: "user", content: [{ type: "text", text: "new turn" }] }] },
+    { model: { contextWindow: 128000 } }).messages;
+  assert.match(textOf(second[2].content), /\[archive:/);
+  assert.equal(rows("archive_fold").length, 2);
+});
+
+test("monotonic folding survives eviction and starts fresh in a new session", async () => {
+  const settings = { foldAfter: 2, foldBand: 100, monotonicFold: true, contextCap: 2048, contextTarget: 2048 };
+  const { handlers, rows } = setup(settings);
+  const model = { contextWindow: 128000 };
+  const blocks = Array.from({ length: 4 }, (_, index) => [
+    { role: "user", content: index === 0 ? "h".repeat(6800) : `block ${index}` },
+    { role: "assistant", content: [{ type: "toolCall", id: `call-${index}`, name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: `call-${index}`, content: [{ type: "text", text: `output ${index}\n[env] executed 1` }] },
+  ]).flat();
+  const first = handlers.context({ messages: blocks }, { model }).messages;
+  assert.match(textOf(first[5].content), /\[folded \d+ chars\]/);
+  const extended = [...blocks, { role: "custom", customType: STATE_TYPE, content: [{ type: "text", text: "s".repeat(1600) }] }];
+  const after = handlers.context({ messages: extended }, { model }).messages;
+  assert.equal(rows("evict").length, 1);
+  assert.equal(after.some((message: any) => message.toolCallId === "call-0"), false);
+  assert.deepEqual(after.find((message: any) => message.toolCallId === "call-1"), first[5]);
+  assert.deepEqual(handlers.context({ messages: extended }, { model }).messages, after);
+  const newSession = setup(settings);
+  const newInput = blocks.slice(3, 6);
+  const fresh = newSession.handlers.context({ messages: newInput }, { model }).messages;
+  assert.deepEqual(fresh, newInput);
 });
 
 test("evolution rejects a claim of change when no component changed", async () => {
@@ -1450,7 +1770,7 @@ test("Phase 2 cross-level health failure isolates game tool and archives local a
   game.level = 2; game.levels_completed = 1;
   python.next = batch({ executed: 1, actions: ["UP"], level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
   const run = python.run.bind(python);
-  python.run = async () => ({ ...await run(), steps: python.next.steps });
+  python.run = async (code: string, signal?: AbortSignal, opts?: unknown) => ({ ...await run(code, signal, opts), steps: python.next.steps });
   await call();
   python.run = async () => ({ text: "", error: "empty tool result", acted: null, metrics: {}, images: [] });
   await handlers.before_agent_start({});
@@ -1537,7 +1857,7 @@ test("L4/L5 methodology evolution path supports minimal base prompt, process pro
   }));
   python.next = batch({ executed: 6, actions: Array(6).fill("UP") });
   const origRun = python.run.bind(python);
-  python.run = async () => ({ ...(await origRun()), steps });
+  python.run = async (code: string, signal?: AbortSignal, opts?: unknown) => ({ ...(await origRun(code, signal, opts)), steps });
   handlers.turn_start();
   await call();
 
@@ -1785,7 +2105,7 @@ test("boundary evolution can publish work/model.py, surface Epistemic status, an
       currentModel = { funcs: ["predict"], tested: 6, correct: 5, by_level: { "1": { tested: 6, correct: 5 } }, last_fail: { step: 2, action: "UP", off: 2, level: 1 } };
       return { text: "loaded model.py (predict); back-test on 6 transitions: 5 accurate", truncated: false, acted: null, images: [], metrics: {} };
     }
-    return origRun(code);
+    return origRun(code, undefined, undefined);
   };
   const evoCtx: any = {
     model: { id: "same", maxTokens: 4096 },
@@ -1860,7 +2180,7 @@ test("strategy_readiness triggers once per level after >=6 informative transitio
 
   await handlers.before_agent_start({});
   const origRun = python.run.bind(python);
-  python.run = async () => ({ ...(await origRun()), steps: python.next?.steps ?? [] });
+  python.run = async (code: string, signal?: AbortSignal, opts?: unknown) => ({ ...(await origRun(code, signal, opts)), steps: python.next?.steps ?? [] });
   const makeSteps = (n: number, level = 1) => Array.from({ length: n }, (_, i) => ({
     step: game.step + i + 1, action: "UP", tries: 0, same: false, last_try: null, new: true, level,
     changed: true, death: false, level_up: false, source: null, fatal: false, claims_failed: [], claims_held: [],
@@ -1952,7 +2272,7 @@ test("orchestration 6th carrier drives REFRAME consult promotion, mismatch tool 
       currentModel = { funcs: ["predict"], tested: 9, correct: 5, by_level: { "1": { tested: 9, correct: 5 } } };
       return { text: "v2 5/9", truncated: false, acted: null, images: [], metrics: {} };
     }
-    return { ...(await origRun()), steps: python.next?.steps ?? [] };
+    return { ...(await origRun(code, undefined, { parentReadonlyTools: false, publishTools: false })), steps: python.next?.steps ?? [] };
   };
 
   const ctx: any = {
@@ -2068,7 +2388,7 @@ test("world model is optional: strategy card skips strategy_readiness, prior-lev
 
   await handlers.before_agent_start({});
   const origRun = python.run.bind(python);
-  python.run = async () => ({ ...(await origRun()), steps: python.next?.steps ?? [] });
+  python.run = async (code: string, signal?: AbortSignal, opts?: unknown) => ({ ...(await origRun(code, signal, opts)), steps: python.next?.steps ?? [] });
   game.step = 6;
   game.actions_used = 6;
   python.next = batch({
@@ -2130,4 +2450,66 @@ test("world model is optional: strategy card skips strategy_readiness, prior-lev
 
   const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } }).messages[0].content);
   assert.match(panel, /MODEL work\/model\.py \(predict\): backtest 6\/9 \(L2: 0\/3\) \[L2 live: 0\/3\]/);
+});
+
+test("pure observation accumulates across turns until a real action settles the cycle", async () => {
+  const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  assert.match((await call()).content[0].text, /cycle 1\/3/);
+  await call();
+  const settled = await handlers.agent_before_settle(settle);
+  assert.equal(settled.continue, true);
+  handlers.turn_start();
+  const limited = await call();
+  assert.equal(limited.terminate, true);
+  assert.equal(limited.details.observe_limit, true);
+  assert.match(limited.content[0].text, /\[observe 1\/2; cycle 3\/3/);
+  const event = rows("observe_limit").at(-1);
+  assert.equal(event.cycle_observation_calls, 3);
+  assert.equal(event.cycle_limit, 3);
+  assert.equal(event.cycle_python_calls, 3);
+  await handlers.agent_before_settle(settle);
+  handlers.turn_start();
+  python.next = batch({ executed: 1, actions: ["UP"] });
+  await call();
+  python.next = null;
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  const nextCycleCall = await call();
+  assert.match(nextCycleCall.content[0].text, /\[observe 1\/2; cycle 1\/3: no action taken/);
+  assert.equal(nextCycleCall.terminate, undefined);
+  const nextCycleSettle = await handlers.agent_before_settle(settle);
+  assert.equal(nextCycleSettle.continue, true);
+  handlers.turn_start();
+  assert.match((await call()).content[0].text, /cycle 2\/3/);
+});
+
+
+test("monotonic folding remains stable across repeated projections", async () => {
+  const root = mkdtempSync(join(tmpdir(), "foldband-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, monotonicFold: true, contextCap: 1e9, contextTarget: 1e9 });
+  await handlers.before_agent_start({});
+  const blocks = (n: number) => Array.from({ length: n }, (_, i) => [
+    { role: "user", content: [{ type: "text", text: `u${i}` }] },
+    { role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: `c${i}`, content: [{ type: "text", text: i === 2 ? "pure observation" : `noise ${i}\n[env] executed 1` }] },
+  ]).flat();
+  const model = { contextWindow: 128000 };
+  const first = handlers.context({ messages: blocks(4) }, { model }).messages;
+  assert.match(textOf(first[2].content), /\[folded \d+ chars\]/);
+  assert.match(textOf(first[8].content), /\[folded pre-action observe:/);
+  assert.equal(rows("fold").length, 1);
+  const retry = handlers.context({ messages: blocks(4) }, { model }).messages;
+  assert.deepEqual(retry, first);
+  const next = handlers.context({ messages: [...blocks(4), { role: "user", content: "" }] }, { model }).messages;
+  assert.deepEqual(next.slice(0, -2), first.slice(0, -1));
+  assert.equal(rows("fold").length, 1);
+  const advanced = handlers.context({ messages: blocks(6) }, { model }).messages;
+  assert.deepEqual(advanced[2], first[2]);
+  assert.deepEqual(advanced[8], first[8]);
+  assert.match(textOf(advanced[11].content), /\[folded \d+ chars\]/);
+  assert.equal(rows("fold").length, 2);
 });

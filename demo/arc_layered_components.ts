@@ -1,11 +1,30 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type Kind = "memory" | "skill" | "prompt" | "subagent" | "tool" | "orchestration";
 export type VerifyRuleInput = string | { when: string; assert: string };
 export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "review_due" | "variant_broken" | "dormant";
-export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string };
+export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
+export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
+export type HostBindingMeta = {
+  refs?: Array<{ kind: Kind; name: string; version?: number; callable?: string; resolved: boolean }>;
+  binding_state?: BindingState;
+  binding_note?: string;
+  auto_scope?: Record<string, unknown>;
+  compiled?: Record<string, unknown>;
+};
+export type RefinementEvent = {
+  id: string;
+  t: string;
+  actor: "task" | "adapt" | "host_auto";
+  trigger: string;
+  target: string;
+  op: ReflectOp;
+  prev_version: number | null;
+  evidence?: string;
+  outcome?: { settled_step?: number; used?: boolean; changed_action?: boolean; delta_summary?: string };
+};
 export type ReflectOp = "define" | "redefine" | "restore" | "add" | "revise" | "retire" | "merge" | "promote" | "demote";
 export type StatsBucket = { invocations: number; ok: number; action_producing: number; reads: number; failures: number };
 export type ComponentStats = {
@@ -18,6 +37,7 @@ export type ComponentStats = {
 const LIMIT: Record<Kind, number> = { memory: 2400, skill: 4000, prompt: 600, subagent: 1500, tool: 10000, orchestration: 800 };
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
+const nowIso = () => new Date().toISOString();
 const digest = (body: string, verify?: Record<string, string>) => {
   const entries = verify ? Object.entries(verify).sort(([a], [b]) => a.localeCompare(b)) : [];
   const payload = entries.length ? `${body}\0${JSON.stringify(entries)}` : body;
@@ -106,12 +126,19 @@ const cleanVerify = (kind: Kind, verify?: Record<string, VerifyRuleInput>) => {
 export class LayeredComponents {
   private heads = new Map<string, number>();
   private metrics = new Map<string, ComponentStats>();
+  private refinementSeq = 0;
   constructor(private root: string) {
     mkdirSync(root, { recursive: true });
     const path = join(root, "HEAD.json");
     if (existsSync(path)) this.heads = new Map(Object.entries(JSON.parse(readFileSync(path, "utf8"))));
     const statsPath = join(root, "stats.json");
     if (existsSync(statsPath)) this.metrics = new Map(Object.entries(JSON.parse(readFileSync(statsPath, "utf8"))));
+    if (existsSync(this.refinementPath()))
+      for (const line of readFileSync(this.refinementPath(), "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        const match = /^refine_(\d+)$/.exec((JSON.parse(line) as RefinementEvent).id ?? "");
+        if (match) this.refinementSeq = Math.max(this.refinementSeq, Number(match[1]));
+      }
   }
   private key(kind: Kind, name: string) { return `${kind}/${name}`; }
   private path(kind: Kind, name: string, version: number) { return join(this.root, kind, name, `v${version}.json`); }
@@ -132,6 +159,30 @@ export class LayeredComponents {
   }
   stats(kind: Kind, name: string): ComponentStats | undefined { return this.metrics.get(this.key(kind, name)); }
   allStats(): Record<string, ComponentStats> { return Object.fromEntries(this.metrics); }
+  refinementPath() { return join(this.root, "..", "refinements.jsonl"); }
+  recordRefinement(input: Omit<RefinementEvent, "id" | "t">): RefinementEvent {
+    this.refinementSeq += 1;
+    const event: RefinementEvent = { id: `refine_${String(this.refinementSeq).padStart(4, "0")}`, t: nowIso(), ...input };
+    const file = this.refinementPath(), temp = `${file}.tmp`;
+    const previous = existsSync(file) ? readFileSync(file, "utf8") : "";
+    writeFileSync(temp, `${previous}${JSON.stringify(event)}\n`, "utf8");
+    renameSync(temp, file);
+    return event;
+  }
+  refreshHostMeta(kind: Kind, name: string, meta: HostBindingMeta): Component {
+    const current = this.current(kind, name);
+    if (!current) throw Error("component does not exist");
+    const component = { ...current, _host: meta };
+    writeFileSync(this.path(kind, name, current.version), JSON.stringify(component), "utf8");
+    return component;
+  }
+  markReviewDue(kind: Kind, name: string): Component {
+    const current = this.current(kind, name);
+    if (!current) throw Error("component does not exist");
+    const component = { ...current, status: "review_due" as const };
+    writeFileSync(this.path(kind, name, current.version), JSON.stringify(component), "utf8");
+    return component;
+  }
   recordChange(kind: Kind, name: string, level: number, step: number) {
     const entry = this.ensureStats(kind, name, level, step);
     entry.updated_level = level;
@@ -193,7 +244,7 @@ export class LayeredComponents {
     return { ...component, id: this.key(kind, name) };
   }
   list(kind?: Kind): Component[] {
-    return [...this.heads].filter(([key]) => !kind || key.startsWith(kind + "/"))
+    return [...this.heads.entries()].filter(([key]) => !kind || key.startsWith(kind + "/"))
       .map(([key, version]) => { const [k, name] = key.split("/"); return this.read(k as Kind, name, version); })
       .filter(component => !component.retired);
   }
@@ -215,7 +266,7 @@ export class LayeredComponents {
         { status: failed ? "contradicted" : "confirmed" });
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
-          verify?: Record<string, VerifyRuleInput>, metadata?: { layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[] }): Component {
+          verify?: Record<string, VerifyRuleInput>, metadata?: { layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
     if (!NAME.test(name)) throw Error("component name must be lowercase letters, digits or underscore");
     if (metadata?.scope && !["level", "game"].includes(metadata.scope)) throw Error("invalid component scope");
     if (metadata?.layer && !/^L[1-5]$/.test(metadata.layer)) throw Error("invalid component layer");

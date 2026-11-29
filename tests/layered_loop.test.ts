@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec } from "../demo/layered_loop.ts";
+import { advanceLoopGraph, compileLoopGraph, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec } from "../demo/layered_loop.ts";
 import { arcEnvAdapter } from "../demo/arc_env_adapter.ts";
+
+test("P3 compiles text phases and advances from pass evidence", () => {
+  const graph = compileLoopGraph(parseLoopSpec("goal: test a hypothesis\nphases: explore -> exploit -> reframe"));
+  assert.deepEqual(graph.phases, ["EXPLORE", "EXPLOIT", "REFRAME"]);
+  const result = { pass: 1, max_iterations: 3, executed: 2, new_states: 1, failures: 0,
+    surprises: 0, completed: false, no_progress: false, facts: [] };
+  assert.equal(advanceLoopGraph(graph, result, false).phase, "EXPLOIT");
+  assert.equal(advanceLoopGraph(graph, result, true).phase, "REFRAME");
+});
 
 test("parseLoopSpec reads JSON loop fields with clamping", () => {
   const spec = parseLoopSpec(JSON.stringify({

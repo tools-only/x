@@ -87,6 +87,9 @@ class Kernel:
             self.parent.write(json.dumps(message, ensure_ascii=True, allow_nan=False) + "\n")
 
     def next_cell(self):
+        return self._next_cell()
+
+    def _next_cell(self):
         message = self.incoming.get()
         if message.get("type") == "cell":
             self.budget = self.limits["timeout_ms"] / 1000
@@ -108,7 +111,7 @@ class Kernel:
                                    "wait_ms": round(self.waited * 1000),
                                    "compute_ms": round((self.limits["timeout_ms"] / 1000 - self.budget) * 1000)}})
             reply = self.next_cell()
-        elif kind in ("act", "file", "review"):
+        elif kind in ("act", "file", "review", "harness"):
             waited = time.monotonic()
             self.emit({"event": "request", "data": frame})
             message = self.incoming.get()
@@ -122,8 +125,9 @@ class Kernel:
     def run(self):
         error = None
         namespace = {"__name__": "__main__", "_rpc": self.rpc}
+        rpc = self.rpc
         try:
-            namespace["input"] = self.rpc({"t": "ready"})
+            namespace["input"] = rpc({"t": "ready"})
             exec(compile(self.source, "<kernel>", "exec"), namespace)
             error = "the kernel exited"
         except SystemExit as stop:

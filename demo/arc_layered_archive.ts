@@ -23,17 +23,20 @@ export class LayeredArchive {
   }
 }
 
-export function foldRecoverably(messages: any[], keepBlocks: number, archive: LayeredArchive) {
+export function foldRecoverably(messages: any[], keepBlocks: number, archive: LayeredArchive, appliedToolCallIds?: Set<string>) {
   const starts = messages.flatMap((message, index) => message.role === "user" || message.role === "custom" ? [index] : []);
   const cutoff = keepBlocks > 0 && starts.length > keepBlocks ? starts[starts.length - keepBlocks] : 0;
   let folded = 0;
   return { messages: messages.map((message, index) => {
-    if (index >= cutoff || message.role !== "toolResult" || !Array.isArray(message.content)) return message;
-    if (message.content.some((part: any) => part.type === "text" && part.text.includes("[archive:"))) return message;
+    const applied = typeof message.toolCallId === "string" && appliedToolCallIds?.has(message.toolCallId);
+    if (message.role !== "toolResult" || !Array.isArray(message.content)) return message;
+    if (index >= cutoff && !applied) return message;
+    if (message.content.some((part: any) => part.type === "text" && /\[folded |\[archive:/.test(part.text))) return message;
     const text = message.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n");
     if (text.length < 512 && !message.content.some((part: any) => part.type === "image")) return message;
     const id = archive.save(message.content);
     folded++;
+    if (typeof message.toolCallId === "string") appliedToolCallIds?.add(message.toolCallId);
     const receipt = text.split("\n").find((line: string) => line.startsWith("[env]")) ?? "Historical tool result";
     return { ...message, content: [{ type: "text", text: `${receipt}\n[archive:${id}] Historical evidence; read_archive(id, offset, limit) to recover. Archived advice may be obsolete.` }] };
   }), folded };

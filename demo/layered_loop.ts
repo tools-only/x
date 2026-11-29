@@ -3,6 +3,7 @@
 export type OrchestrationMode = "EXPLORE" | "EXPLOIT" | "REFRAME";
 
 export type LoopSpec = {
+  phases?: OrchestrationMode[];
   goal?: string;
   completion_check?: string;
   method?: string;
@@ -32,6 +33,21 @@ export type PassResult = {
   facts: string[];
 };
 
+export type CompiledLoopGraph = { phases: OrchestrationMode[]; phase: OrchestrationMode; goal?: string; method?: string; completion_check?: string };
+
+export function compileLoopGraph(spec: LoopSpec, previous?: CompiledLoopGraph): CompiledLoopGraph {
+  const phases: OrchestrationMode[] = spec.phases?.length ? spec.phases : spec.mode === "REFRAME" ? ["REFRAME"] : ["EXPLORE", "EXPLOIT", "REFRAME"];
+  const phase = previous && phases.includes(previous.phase) ? previous.phase : (spec.mode ?? "EXPLORE");
+  return { phases, phase, goal: spec.goal, method: spec.method, completion_check: spec.completion_check };
+}
+
+export function advanceLoopGraph(graph: CompiledLoopGraph, result: PassResult, verifyFailed: boolean): CompiledLoopGraph {
+  const phase = verifyFailed || result.failures > 0 || result.no_progress ? "REFRAME"
+    : result.completed ? "EXPLOIT"
+    : result.new_states > 0 && graph.phase === "EXPLORE" ? "EXPLOIT" : graph.phase;
+  return { ...graph, phase };
+}
+
 export const LOOP_LIMITS = {
   max_iterations: { min: 1, max: 10, default: 3 },
   max_actions_per_pass: { min: 2, max: 24, default: 12 },
@@ -56,6 +72,10 @@ export function parseLoopSpec(body: string): LoopSpec {
   if (!trimmed) return {};
   const parsed: LoopSpec = {};
   const read = (obj: Record<string, unknown>) => {
+    if (Array.isArray(obj.phases)) {
+      const phases = obj.phases.map(value => String(value).toUpperCase()).filter(value => value === "EXPLORE" || value === "EXPLOIT" || value === "REFRAME") as OrchestrationMode[];
+      if (phases.length) parsed.phases = phases;
+    }
     const goal = text(obj.goal, 280);
     if (goal) parsed.goal = goal;
     const completion = text(obj.completion_check, 120);
@@ -91,6 +111,11 @@ export function parseLoopSpec(body: string): LoopSpec {
     }
   }
   const modeMatch = /^\s*mode\s*[:=]\s*(EXPLORE|EXPLOIT|REFRAME)\b/mi.exec(trimmed);
+  const phasesMatch = /^\s*phases?\s*[:=]\s*(.+)$/mi.exec(trimmed);
+  if (phasesMatch) {
+    const phases = phasesMatch[1].toUpperCase().split(/\s*(?:->|,|>)\s*/).filter(value => value === "EXPLORE" || value === "EXPLOIT" || value === "REFRAME") as OrchestrationMode[];
+    if (phases.length) parsed.phases = phases;
+  }
   if (modeMatch) parsed.mode = modeMatch[1].toUpperCase() as OrchestrationMode;
   const handoffMatch = /^\s*handoff\s*[:=]\s*(.+)$/mi.exec(trimmed);
   if (handoffMatch) parsed.handoff = handoffMatch[1].trim().slice(0, 140);

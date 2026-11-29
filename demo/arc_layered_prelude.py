@@ -1164,9 +1164,45 @@ def _sync_memory(checks, force_rebacktest=False):
 
 
 def tool(fn):
-    if _S.get("parent_readonly_tools"):
-        raise PermissionError("Only boundary evolution can publish @tool")
     return fn
+
+
+class _Harness:
+    def __repr__(self):
+        return "harness(overview, search, get, verify_stats, save_memory, run_skill, loop_state, consult)" if _S.get("harness_enabled") \
+            else "harness(disabled)"
+
+    def _call(self, op, **params):
+        if not _S.get("harness_enabled"):
+            raise PermissionError("harness is disabled")
+        reply = _rpc({"t": "harness", "op": op, **params})
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply.get("result")
+
+    def overview(self):
+        return self._call("overview")
+
+    def search(self, query, kind=None, limit=5):
+        return self._call("search", query=str(query), kind=kind, limit=int(limit))
+
+    def get(self, kind, name):
+        return self._call("get", kind=str(kind), name=str(name))
+
+    def verify_stats(self):
+        return self._call("verify_stats")
+
+    def loop_state(self):
+        return self._call("loop_state")
+
+    def save_memory(self, name, body, verify=None):
+        return self._call("save_memory", name=str(name), body=str(body), verify=verify)
+
+    def run_skill(self, name, **kwargs):
+        return self._call("run_skill", name=str(name), kwargs=kwargs)
+
+    def consult(self, name, question, data=None):
+        return self._call("consult", name=str(name), question=str(question), data=data)
 
 
 # This is a guard against accidental side effects, not a CPython security sandbox.
@@ -1332,7 +1368,7 @@ _os_makedirs, _os_mkdir = os.makedirs, os.mkdir
 os.makedirs, os.mkdir = _makedirs, _mkdir
 _API = dict(open=_open, submit_actions=submit_actions, diff=diff, ascii=ascii, frames_of=frames_of,
             anim_summary=anim_summary, frame_diff=frame_diff, segment=segment, gameplay_changed=gameplay_changed,
-            tool=tool)
+            tool=tool, harness=_Harness())
 
 
 def _model_summary():
@@ -1392,6 +1428,8 @@ def _cell(req):
               skip_noops=bool(req.get("skip_noops")), expect_on=bool(req.get("expect_enabled")),
               graph_on=bool(req.get("graph_enabled")), harness=req.get("harness_state") or {},
               forbid_actions=bool(req.get("forbid_actions")),
+              harness_enabled=bool(req.get("harness_enabled")),
+              publish_tools=bool(req.get("publish_tools")),
               parent_readonly_tools=bool(req.get("parent_readonly_tools")))
     if req["reset_history"]:
         _H.clear()
@@ -1410,7 +1448,7 @@ def _cell(req):
         names = dict(vars(builtins), open=_open)
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
-                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at}
+                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness()}
         if _S["graph_on"]:
             _S["ns"].update(graph_summary=graph_summary, bfs_graph=bfs_graph, replay_to=replay_to)
         if not any(isinstance(finder, _WorkFinder) for finder in sys.meta_path):
@@ -1460,6 +1498,8 @@ def _cell(req):
     try:
         tree = ast.parse(req["code"], "<python>")
         decorated = _extract_decorated_tools(tree, req["code"])
+        if decorated and _S.get("parent_readonly_tools") and not _S.get("publish_tools"):
+            raise PermissionError("Only boundary evolution can publish @tool")
         prior_names = {name: (name in ns, ns.get(name)) for name, _ in decorated}
         prior_modules = {name: (name in sys.modules, sys.modules.get(name)) for name, _ in decorated}
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None

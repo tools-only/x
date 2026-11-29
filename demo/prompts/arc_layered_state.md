@@ -11,5 +11,5 @@ The image shows the latest frame.
 In one `python` call, inspect the needed variables, branch on the result, and call `submit_actions([...])` when ready.
 Read the refreshed variables after acting.{{tags_hint}}
 ## nudge
-You stopped without taking an action and the game is still running. Static inspection cannot reveal new causality on an
-unchanged board — act with `submit_actions` (even a 1-step probe) instead of re-inspecting.
+You stopped without taking an action and the game is still running. In the next Python script, finish the needed checks
+and call `submit_actions` (even a 1-step probe) — another pure observation of the same board is not useful.

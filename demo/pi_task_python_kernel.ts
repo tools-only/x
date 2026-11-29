@@ -7,14 +7,23 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appendFileSync } from "node:fs";
 import { assertTaskPythonRuntimeAvailable, TaskPythonError, type ValidatedTaskPythonProgram } from "./pi_task_python.ts";
 
 const host = fileURLToPath(new URL("./pi_task_python_kernel.py", import.meta.url));
 /** The kernel's memory lives as long as the kernel, so it gets the runtime's ceiling rather than one call's default. */
 const KERNEL_MEMORY_BYTES = 256 * 1024 * 1024;
+const TRACE_PATH = process.env.PI_KERNEL_TRACE;
+const trace = (direction: "in" | "out", message: unknown) => {
+  if (!TRACE_PATH) return;
+  appendFileSync(TRACE_PATH, JSON.stringify({
+    t: new Date().toISOString(), direction,
+    ...(typeof message === "object" && message ? message as any : { message }),
+  }) + "\n");
+};
 
 /** What a cell asks the host mid-execution; the answer is returned to the guest as is. */
-export type KernelRequest = { t: "act" | "file" | "review"; [key: string]: unknown };
+export type KernelRequest = { t: "act" | "file" | "review" | "harness"; [key: string]: unknown };
 export type KernelMetrics = { wall_ms: number; wait_ms: number; compute_ms: number; startup_ms?: number; compile_ms?: number };
 type Cell = { resolve(value: { result: any; metrics: KernelMetrics }): void; reject(error: Error): void;
   onRequest(request: KernelRequest): Promise<unknown> };
@@ -40,7 +49,7 @@ export class PythonKernel {
   private start(): Promise<{ compile_ms?: number }> {
     if (this.ready) return this.ready;
     assertTaskPythonRuntimeAvailable(this.program.runtime);
-    const child = spawn("python", ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false });
+      const child = spawn("python", ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false });
     this.child = child;
     this.stopping = undefined;
     const ready = new Promise<{ compile_ms?: number }>((resolve, reject) => {
@@ -66,22 +75,31 @@ export class PythonKernel {
           if (!line) continue;
           let message: any;
           try { message = JSON.parse(line); } catch { continue; }
-          if (message.event === "ready") { started = true; resolve({ compile_ms: message.compile_ms }); }
-          else if (message.event === "dead") { end(String(message.error ?? "the kernel ended")); child.kill(); }
+          if (message.event === "ready") { trace("out", message); started = true; resolve({ compile_ms: message.compile_ms }); }
+          else if (message.event === "dead") { trace("out", message); end(String(message.error ?? "the kernel ended")); child.kill(); }
           else if (message.event === "done") {
             const cell = this.cell; this.cell = undefined;
+            trace("out", { event: "done", result: message.result, metrics: message.metrics });
             cell?.resolve({ result: message.result, metrics: message.metrics });
           } else if (message.event === "request") {
+            trace("out", message);
             const cell = this.cell;
             const answer = cell ? cell.onRequest(message.data).catch((error: unknown) => ({ error: String((error as Error)?.message ?? error) }))
               : Promise.resolve({ error: "no cell is running" });
-            void answer.then(data => { if (this.child === child) child.stdin!.write(JSON.stringify({ type: "reply", data }) + "\n"); });
+            void answer.then(data => {
+              if (this.child !== child) return;
+              const reply = JSON.stringify({ type: "reply", data }) + "\n";
+              trace("in", { type: "reply", bytes: Buffer.byteLength(reply) });
+              child.stdin!.write(reply);
+            });
           }
         }
       });
     });
     const limits = { ...this.program.effective_limits, memory_bytes: KERNEL_MEMORY_BYTES };
-    child.stdin!.write(JSON.stringify({ source: this.program.source, limits, runtime: this.program.runtime }) + "\n");
+    const startMessage = JSON.stringify({ source: this.program.source, limits, runtime: this.program.runtime }) + "\n";
+    trace("in", { type: "start", bytes: Buffer.byteLength(startMessage) });
+    child.stdin!.write(startMessage);
     this.ready = ready;
     return ready;
   }
@@ -115,7 +133,9 @@ export class PythonKernel {
       try {
         const done = await new Promise<{ result: any; metrics: KernelMetrics }>((resolve, reject) => {
           this.cell = { resolve, reject, onRequest };
-          child.stdin!.write(JSON.stringify({ type: "cell", request }) + "\n");
+          const cellMessage = JSON.stringify({ type: "cell", request }) + "\n";
+          trace("in", { type: "cell", bytes: Buffer.byteLength(cellMessage), code_length: String(request.code ?? "").length });
+          child.stdin!.write(cellMessage);
         });
         return { ...done, metrics: { ...done.metrics, ...(fresh ? { startup_ms: Math.round(startup), compile_ms: ready.compile_ms } : {}) },
           fresh, ...(previousExit ? { previousExit } : {}) };
@@ -137,7 +157,11 @@ export class PythonKernel {
     const child = this.child;
     if (!child) return;
     this.stopping = "the kernel was closed";
-    try { child.stdin!.write(JSON.stringify({ type: "shutdown" }) + "\n"); } catch { /* already closed */ }
+    try {
+      const shutdownMessage = JSON.stringify({ type: "shutdown" }) + "\n";
+      trace("in", { type: "shutdown", bytes: Buffer.byteLength(shutdownMessage) });
+      child.stdin!.write(shutdownMessage);
+    } catch { /* already closed */ }
     child.kill();
   }
 }

@@ -2,6 +2,8 @@
 
 # 延后待办：ARC 边界与 Auto-Research 模式
 
+2026-11-29 Layered ARC 三阶段优化设计已修订。先单独验证工具结果折叠不会重新展开，再校准 AZ/Qwen 网关并评估按动作周期和水位批量裁剪 reasoning。D 仍待验证最终请求的前缀、缓存成本及假设和反证的连续性。动作周期结算与 TASK 内发布仍是独立阶段。A、D 保持开放。见[开发方案](plans/2026-11-29-layered-arc-runtime-optimization.md#a-在动作周期边界批量裁剪旧-thinking)。
+
 2026-11-26 layered/Qwen 27B 在线自进化切片已作本地实现与 scripted 接线检查。同轮写入 claim 后实际动作命中、驱逐滞回定向检查和过关复盘关号已留证；真实 provider 的跨压缩假设/反证保留、自主采用与净收益未测。A/C/D 保持开放，见[本轮变更记录](plans/2026-11-26-arc-qwen27b-online-self-evolution.md)。
 
 2026-11-18 通用 SelfRoot/runtime 同步到 ARC：从 evo-loop worktree 迁入共享 SelfRoot 编排编辑接口、META 执行回合、验证窗口语义，以及 Pi compaction/continuation/memory 原语与定向 fixture。ARC adapter 的 task_runtime 镜像与 action grant 保留；Python session 函数现在可经 reflect_component(session_ref, description) 导出为版本化工具；Pi runtime 原语尚未成为 ARC session owner 或唯一 memory 真值。详情见[迁移设计记录](plans/2026-11-18-evo-loop-design-migration.md)与[ARC 变更记录](plans/2026-11-18-arc-selfroot-migration.md)。跨压缩认知连续性、自主采用和净收益仍开放。
@@ -223,7 +225,7 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 - [ ] 明确 environment adapter、Agent runtime、Agent policy/research 的模块契约和依赖方向。
 - [ ] 将模型/provider 配置（如 `resolve_model_settings`）归入 runner/config。
-- [ ] 梳理 Pi ARC extension，将历史 frame 移除、重复状态读取投影、action-cycle 边界、checkpoint、session 恢复归入 Agent runtime。
+- [ ] 梳理 Pi ARC extension：重复状态读取投影与 action-cycle 边界已实现于 `demo/arc_layered_extension.ts`（2026-11-29）；`runs/a0-fold-real-20261129-r1/` 观测到机制生效但无对照收益（`docs/reports/2026-11-29-layered-a0-fold-cycle.md`）。历史 frame 移除、checkpoint 和 session 恢复仍待处理。
 - [ ] 将 self-harness prelude、treatment/control 工具策略归入 Agent 侧实验配置。
 - [ ] 将 connected components、shape signature、effect ledger、motion card 等派生特征归入 Agent 侧观测/研究能力，明确其不构成语义或因果证明。
 - [ ] 评估 trajectory projection 是否拆成独立只读 observation service；记录 canonical observation 与派生视图的区别。

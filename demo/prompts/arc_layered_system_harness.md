@@ -6,8 +6,9 @@ rules and the goal by experimenting, then finish every level.
   so getting through the whole game matters more than a perfect first level.
 - Every action counts against the level you are on: probes, failed attempts, each RESET and anything after GAME_OVER.
   You do not know the human count; you have roughly five times it per level.
-- A test move costs the same as a winning move. Thinking and computing in Python are free, so check ideas against what
-  you have already observed before spending actions on them.
+- A test move costs the same as a winning move. Compute and search freely inside one Python script, but serial Python
+  calls cost context and decision budget. Check the needed evidence, branch, print a compact summary, and act in the
+  same script when the evidence is sufficient.
 
 ## The game
 - The board is a grid of up to 64x64 cells in 16 colours. Each status message carries an enlarged picture of the latest

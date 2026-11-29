@@ -107,6 +107,8 @@ export class LayeredPython {
   private capabilityUsage: Record<string, { loaded: number; invoked: number; action_producing: number }> = {};
   private memoryChecks: Array<{ id: string; expr: string }> = [];
   memoryCheckStats: MemoryCheckStats = {};
+  harnessHandler?: (request: Record<string, any>) => Promise<{ result?: unknown; error?: string }>;
+  harnessEnabled = false;
 
   constructor(private bridge: BridgeClient, private config: LayeredConfig) {
     const limits = { timeout_ms: config.timeoutMs };
@@ -373,7 +375,7 @@ export class LayeredPython {
     return { data: null };
   }
 
-  async run(code: string, signal?: AbortSignal, opts?: { forbidActions?: boolean; parentReadonlyTools?: boolean; singleToolWrite?: boolean }): Promise<PythonOutcome> {
+  async run(code: string, signal?: AbortSignal, opts?: { forbidActions?: boolean; parentReadonlyTools?: boolean; publishTools?: boolean; singleToolWrite?: boolean }): Promise<PythonOutcome> {
     const forbidActions = Boolean(opts?.forbidActions);
     if (!this.kernel.alive) this.sent = 0;
     const batch: ActionBatch & { halt?: string; environmentError?: string } = { executed: 0, actions: [], lines: [], level_changed: false, game_over: false, win: false };
@@ -385,7 +387,10 @@ export class LayeredPython {
       numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
       skip_noops: !!this.config.skipNoops, expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
-      harness_state: this.harnessState(), forbid_actions: forbidActions, parent_readonly_tools: !!opts?.parentReadonlyTools,
+      harness_state: this.harnessState(), harness_enabled: this.harnessEnabled,
+      forbid_actions: forbidActions,
+      publish_tools: !!opts?.publishTools,
+      parent_readonly_tools: !!opts?.parentReadonlyTools,
       startup_source: this.startupSource(), model_source: this.scanModelSource(), claims: claimSources, lib: this.scanLib(),
       memory_checks: this.memoryChecks, transition_results: this.transitionResults };
     this.sent = this.history.length;
@@ -403,6 +408,10 @@ export class LayeredPython {
           if (toolWrite && target !== toolWrite) return { error: "One tool can be changed per audit" };
           toolWrite = target;
         }
+      }
+      if (req.t === "harness") {
+        if (!this.harnessHandler) return { error: "harness is not enabled" };
+        return this.harnessHandler(req);
       }
       return this.file(req, opts?.parentReadonlyTools);
     };
