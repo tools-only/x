@@ -253,3 +253,21 @@ TASK 新建工具未指定作用域时默认为 level，显式 game 生效。`ru
 四层结论为：功能正确通过，全链路可达通过（仅脚本 provider/mock SDK），自主采用未验证，净收益未验证。Self-Harness 阶梯最高支持 L0，因为有一个 Agent-authored 工具随后成功调用并产生动作；没有同一版本再次调用，L1 未达到。真实 provider 的跨关组件行为、合理不使用和任务收益仍未验证。下一步只选一个适用工具复用机会，在授权预算内检查真实 provider 是否自发发布、调用同一版本并据此行动。
 
 关联 [延后事项](../deferred-research-todos.md) 的 C（父子通信与在线研究）和 D（压缩后认知连续性）继续保持开放。本次联合 smoke 没有调用 `consult`，没有证明跨压缩恢复，也没有证明组件反馈会改变后续保存或调用选择。
+
+### 2026-11-30 真实 ARC 普通运行验收
+
+`runs/qwen27b-harness-real-arc-20261130/` 在官方 ARC 的 `su15` 上使用真实 AZ provider、`qwen3.8-27b`（medium thinking）、Pi `0.87.0`、生产 layered bridge 和 `qwen27b-harness` profile。`run-config.json` 的 `extension_env` 只记录了 `ARC_LAYERED_EVOLUTION=1` 与 `ARC_LAYERED_MONOTONIC_FOLD=1`。profile 启用了基础 layered components、evolution、consult 和 board inventory，但本次 run-config 未启用或记录显式 A1 reasoning 投影及 P1–P4 开关；下列观察描述实际可达路径，不能归因给这些未记录的显式开关。运行执行 227 个动作和 21 次 reset，耗时 8,509.6 秒，以 `budget_exhausted` 停止，终端状态 `NOT_FINISHED`。关卡动作数为 `17 210 0 0 0 0 0 0 0`，完成 1/9 关，ARC score 为 `2.2222222222222223`。`benchmark_only=true` 关闭 runner 的 token/墙钟上限，实际停止点是第 2 关的 210 动作预算，不能称为 token 预算耗尽。
+
+**TASK 与故障。** 227 个决策中，153 次画面改变、74 次未改变，53 次重复尝试，0 次死亡，1 次升级。Python 调用 185 次，其中 142 次产出动作，4 次响应截断，0 次内核重启。bridge stderr 为空，scorecard 已核验，ID 为 `8bbe72fd-fd5f-4703-8f65-8fe2b4b03014`。Python 共 3 个错误，step 2 的 `UNDO` 触发 `TypeError: 'Frame' object is not subscriptable`，step 17 的 `IndexError` 未产出动作，step 141 的 `MOUSE(x=1,y=1)` 触发 `ValueError: too many values to unpack (expected 2)`。step 17 是唯一非决策 Python 错误。另有 6 个 observe-limit segment 和 10 次 provider 长度截断/10 次 continuation 恢复。step 35 至 step 227 的 47 次 completion check 均因工具名 `current_frame.state != 'NOT_FINISHED'` 找不到而失败，这是本轮最重要的协议偏差，必须单独修正。
+
+**P1 工具生命周期。** `l2_state` v1 在 level 2 step 43 由 Agent 自主创建，记录 Created。随后 1 次绑定调用和 20 次库调用全部成功，记录 Shown → Called，其中 10 次调用产出动作，最后一次使用在 step 155。同一版本被重复使用，支持 Self-Harness **L1**；这仅证明复用，不证明任务收益或 L2。`ball_plan` 在 level 1 step 12 发布 v1，level 2 step 17 的跨关健康检查成功，之后以 v2 退役，但没有任何绑定或库调用，因此没有证明存在可复用机会，不能计入采用。两项结论只针对本次 `su15` 运行。
+
+**P2 与 P3。** `memory/strategy_l2` 依次为 v1（step 140）、v2（step 160）、v3（step 189）。v2 在 step 189 被显式读取，v3 将黄色方块列为主要未测试探针。`MOUSE(x=31,y=4)` 在 step 33 和 step 68 已经各执行过一次，当时均为 0 changed cells，step 223 只是又一次重复测试，同样没有改变任何 cell。这只能说明记忆读取与后续重复尝试存在时间关联，不能证明 v3 导致该动作或改善任务。`orchestration/loop_spec` v1 在 level 2 step 30 创建，live-injected 150 次，但显式调用为 0；注入不等于使用。7 轮 evolution 均成功，边界为 strategy readiness 2、level complete 1、loop brake 1、stall 3，但环路仍以 1/9 关结束。
+
+**P4 与组件反馈。** `subagent/reframer` 在 step 155 创建，一次 consult 成功，耗时 24,986 ms，返回 1,260 字符、thinking 2,673 字符，child token 下界为 2,852。没有证据表明该输出改变了下一动作，因此只能记为一次成功调用，不能记为有效采用。live injection 共 220 次，其中 memory 70 次、orchestration 150 次；archive reads、compactions 和 context overflow 均为 0。3 个 Python 错误中的 1 个非决策错误及全部 47 个 completion-check 协议失败仍需保留在验收记录中。
+
+**成本。** 226 条 usage 记录覆盖 222 个有计量请求。父 Agent 201 次尝试中 197 次完成、4 次失败，evolution 24/24，subagent 1/1。已知 token 为输入 7,834,288、输出 619,310（含 reasoning 560,951）、cache read 1,876,224，合计 10,329,822。cache write 为 0，cache-read rate 为 `1,876,224 / (7,834,288 + 1,876,224) = 19.3216%`。step 19、56、79、138 的失败请求没有成本，故总量是已知 token 下界；输出已经包含 reasoning，不能重复相加。summary 的 fold 计数为 139，实际 `kind=fold` 事件为 92，二者属于不同口径；另有 15 次 eviction，排除估算 3,585,328 token，不能把 eviction 与 fold 等同。
+
+**实际路径与四层证据。** 本次实际路径支持工具创建、绑定调用和同一版本复用，`l2_state` 是唯一有重复调用证据的组件。记忆读取和编排注入均显示了暴露，但没有形成可追溯的行为改变；`reframer` 的 consult 没有证明结果影响下一动作。`ball_plan` 的零调用既可能是机会不足，也可能是代价过高，本轮无法区分，不能计为负收益或失败采用。功能正确沿用既有测试证据，并保留 4 个扩展失败与 12 个在基线复现的 Python 失败。全链路可达通过真实 AZ/Qwen、生产 Pi/bridge、官方 ARC、环境动作、演化、组件发布和绑定工具调用。自主采用仅对 `l2_state` 在该单局单次运行中有限成立，不扩展到其他组件或游戏。净收益未验证，因为缺少控制臂、无机制基线、matched-prefix 比较和独立重复。
+
+Self-Harness 阶梯最高支持 **L1**。L2 需要新的真实 provider 证据证明常驻反馈明确改变了下一轮组件保存、调用或行动选择；当前黄色探针只是时间关联，不足以达到 L2。L3 未验证。下一次单一可证伪检查可采用相近游戏与预算，检查记忆或编排反馈是否在同一局内导致不同的后续保存/调用选择，并同时报告父子总成本和任务结果；该实验需要新的预算授权。C（父子通信与在线研究）和 D（压缩后认知连续性）继续保持开放。本次 `reframer` 调用没有行为改变证据，记忆与折叠也没有证明跨压缩恢复。既有脚本 smoke 的结论保留不变，本次真实运行只补充实际采用边界，不改写早先历史。
