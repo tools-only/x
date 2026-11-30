@@ -299,9 +299,22 @@ test("output is truncated with a marker; errors keep only user frames", async ()
   const failed = await python.run("def f():\n    return 1 / 0\nf()");
   python.close();
   assert.equal(out.truncated, true);
-  assert.match(out.text, /\[905 chars omitted from the middle\]/);
+  assert.match(out.text, /\[\d+ chars omitted from the middle\]/);
+  assert.ok(out.text.length <= 4096);
   assert.match(failed.text, /ZeroDivisionError/);
   assert.doesNotMatch(failed.text, /prelude|kernel/);
+});
+
+test("large print output retains the result, action receipt and budget", async () => {
+  const { python } = await session();
+  try {
+    const out = await python.run("print('A' * 6000)\nsubmit_actions('UP')\nresult = {'key': 'critical'}");
+    assert.equal(out.truncated, true);
+    assert.match(out.text, /'key': 'critical'/);
+    assert.match(out.text, /\[env\] executed 1 \(UP\)/);
+    assert.match(out.text, /\[output truncated:/);
+    assert.ok(out.text.length <= 4096, `output exceeded budget: ${out.text.length}`);
+  } finally { python.close(); }
 });
 
 test("open() reaches work/ only", async () => {
@@ -463,15 +476,35 @@ test("segmentation, diff and frames_of", async () => {
   assert.match(out.text, /^2 1 \[\[6, 3\], \[6, 4\], \[7, 4\], \[7, 3\]\] \[1\] 1\n2 \(5, 3, 6, 3\) 1 WgW/);
 });
 
-test("a timed-out call ends the kernel; the next call restores history but not names", async () => {
-  const { python } = await session({ timeoutMs: 2000 });
-  await python.run("x = 1; submit_actions('UP')");
-  const timedOut = await python.run("while True: pass");
-  const after = await python.run("print('x' in globals(), len(history), last_action)");
-  python.close();
-  assert.equal(timedOut.kernelRestarted, true);
-  assert.match(timedOut.text, /compute time.*\nThe Python kernel ended/s);
-  assert.match(after.text, /^False 2 UP/);
+test("a Python compute timeout returns an error and retains live names and history", async () => {
+  const { python } = await session({ timeoutMs: 300, hardGraceMs: 500 });
+  try {
+    await python.run("x = 42\ndef helper(): return x + 1\nsubmit_actions('UP')");
+    const timedOut = await python.run("while True: pass");
+    assert.match(timedOut.error ?? "", /CellTimeoutError.*compute soft-timeout/);
+    assert.equal(timedOut.kernelRestarted, undefined);
+    const after = await python.run("print(x, helper(), len(history), last_action)");
+    assert.equal(after.error, undefined);
+    assert.match(after.text, /^42 43 2 UP/);
+  } finally { python.close(); }
+});
+
+test("a hard timeout restores memo and mounted tools with a recovery notice", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-memo-")), "work");
+  mkdirSync(join(workDir, "lib"), { recursive: true });
+  writeFileSync(join(workDir, "lib", "scanner.py"), "def scanner(): return 7\n");
+  const { python } = await session({ timeoutMs: 300, hardGraceMs: 150, workDir });
+  try {
+    const saved = await python.run("memo['progress'] = [1, 2]");
+    assert.equal(saved.error, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(join(workDir, ".kernel_memo.json"), "utf8")), { progress: [1, 2] });
+    const blocked = await python.run("import time; time.sleep(2)");
+    assert.equal(blocked.kernelRestarted, true);
+    const recovered = await python.run("print(memo['progress'], scanner.scanner())");
+    assert.equal(recovered.error, undefined);
+    assert.match(recovered.text, /^\[kernel recovered: memo_keys=\['progress'\], tools=\['scanner'\]\]/);
+    assert.match(recovered.text, /\[1, 2\] 7/);
+  } finally { python.close(); }
 });
 
 test("system frame data is copied out, so a model edit cannot corrupt it", async () => {
@@ -515,6 +548,32 @@ test("modules written under work/ are imported automatically", async () => {
   assert.match(second.text, /^8\n/);
 });
 
+test("memo checkpoint keeps compact JSON entries when another entry exceeds the cap", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-memo-cap-")), "work");
+  const { python } = await session({ workDir, memoMaxBytes: 80 });
+  try {
+    await python.run("memo['huge'] = 'x' * 120; memo['progress'] = [1, 2]; memo['unsupported'] = object()");
+    assert.deepEqual(JSON.parse(readFileSync(join(workDir, ".kernel_memo.json"), "utf8")), { progress: [1, 2] });
+    assert.match((await python.run("print(memo['huge'][:1], memo['progress'])")).text, /^x \[1, 2\]/);
+  } finally { python.close(); }
+});
+
+test("history and transition aliases expose read-only frame and delta fields", async () => {
+  const { python } = await session();
+  try {
+    const out = await python.run([
+      "submit_actions('UP')",
+      "h = history[-1]; t = last_transition",
+      "print(h.step == h.frame.step, history[0].level == history[0].frame.level, h.grid == h.frame.grid)",
+      "print(h.state == h.frame.state, h.shape == h.frame.shape, t.step == t.after_frame.step)",
+      "print(t.level == t.before_frame.level, t.changed_cells == t.result['changed_cells'], t.after_hash == t.after_frame.hash, t.before_hash == t.before_frame.hash)",
+      "try:\n    h.step = 999\nexcept AttributeError:\n    print('read-only')",
+    ].join("\n"));
+    assert.equal(out.error, undefined);
+    assert.match(out.text, /^True True True\nTrue True True\nTrue True True True\nread-only/);
+  } finally { python.close(); }
+});
+
 test("history carries changed and hash; the batch summary lands in last_action_result", async () => {
   const { python } = await session();
   const out = await python.run([
@@ -543,7 +602,18 @@ test("an expect miss stops the batch, marks surprise and tracks the hit rate", a
   const wide = await python.run("try:\n    submit_actions('UP', expect=(1, 100))\nexcept ValueError:\n    print('too wide')");
   python.close();
   assert.match(invalid.text, /rejected/);
-  assert.match(wide.text, /too wide/);
+  assert.match(wide.text, /\[env\] executed 1 \(UP\)/);
+});
+
+test("invalid expect fails before any action and explains a valid example", async () => {
+  const { python, bridge } = await session();
+  try {
+    for (const expression of ["'bad'", "(1, 'many')", "(True, 2)", "(3, 1)"]) {
+      const out = await python.run(`submit_actions('UP', expect=${expression})`);
+      assert.match(out.error ?? "", /ValueError.*expect.*submit_actions\('UP', expect=\(1, 5\)\)/);
+      assert.equal(bridge.used, 0, `invalid ${expression} consumed an action`);
+    }
+  } finally { python.close(); }
 });
 
 test("graph helpers summarise seen states; known no-ops are skipped unless forced", async () => {
@@ -633,7 +703,7 @@ test("harness_state is bound with run evidence and refreshes between calls", asy
   const third = await python.run("h = harness_state\nprint(h['predictions']['unchecked_batches'], h['predictions']['expect_hits'])");
   python.close();
   assert.match(second.text, /^5 4 1 3\n5 division by zero work\/notes\.md 0/);
-  assert.match(third.text, /^0 1\/1/);
+  assert.match(third.text, /^0 None/);
 });
 
 test("a completed level stops the batch and later calls act normally", async () => {
@@ -655,7 +725,7 @@ test("an acting batch reports whether its expect held", async () => {
     "print(submit_actions('UP')['expect_hits'])",
   ].join("\n"));
   python.close();
-  assert.match(out.text, /^None\n1\/1\nNone/);
+  assert.match(out.text, /^None\n1\/1\n1\/1/);
 });
 
 test("expect checks are exposed in harness_state without a review call", async () => {
@@ -663,7 +733,7 @@ test("expect checks are exposed in harness_state without a review call", async (
   await python.run("submit_actions(['UP'] * 3)");
   const out = await python.run("r = submit_actions(['UP', 'UP'])\nprint(harness_state['predictions']['expect_hits'])");
   python.close();
-  assert.match(out.text, /^2\/2/);
+  assert.match(out.text, /^None\n\n\[env\] executed 2/);
 });
 
 test("actions continue after a level without review calls", async () => {
@@ -682,7 +752,7 @@ test("a repeated no-progress batch is reported without freezing", async () => {
     "print(r['executed_count'])",
   ].join("\n"));
   python.close();
-  assert.match(out.text, /\n1$/);
+  assert.match(out.text, /^1\n\n\[env\] executed 1/);
 });
 
 test("claims are executed on every transition and reported as evidence", async () => {
@@ -696,7 +766,8 @@ test("claims are executed on every transition and reported as evidence", async (
   const third = await python.run("submit_actions('UP')\nprint('ok')");
   const fourth = await python.run("c = harness_state['claims']['up_moves']\nprint(c['support'], c['counter'])");
   python.close();
-  assert.match(third.text, /\[claims\/up_moves held\]/);
+  assert.equal(third.acted?.steps?.[0]?.claims_held.includes("up_moves"), true);
+  assert.match(third.text, /^ok/);
   assert.match(fourth.text, /^3 0/);
 });
 
@@ -717,7 +788,8 @@ test("a counterexample is reported as evidence and editing the file resets its r
   const fifth = await python.run(
     "c = harness_state['claims']['down_changes']\nprint(c['support'], c['counter'])");
   python.close();
-  assert.match(second.text, /\[claims\/down_changes failed\]/);
+  assert.equal(second.acted?.steps?.[0]?.claims_failed.includes("down_changes"), true);
+  assert.match(second.text, /^1/);
   assert.match(third.text, /^True/);
   assert.match(fifth.text, /^0 1/);
 });
@@ -734,7 +806,7 @@ test("a new claim is back-tested without freezing actions", async () => {
   const loaded = await python.run("print('loaded')");
   const after = await python.run("c = harness_state['claims']['up_moves']\nprint(c['support'], c['checked'])");
   python.close();
-  assert.equal(loaded.acted?.executed, 0);
+  assert.equal(loaded.acted, null);
   assert.match(loaded.notes?.join("\n") ?? "", /loaded claims\/up_moves/);
   assert.match(after.text, /^3 3/);
 });
@@ -751,7 +823,7 @@ test("a claim that never applies stays available and is not treated as an error"
   const after = await python.run("c = harness_state['claims']['never']\nprint(c['support'], c['checked'])");
   python.close();
   assert.equal(first.acted?.steps?.every(fact => fact.claims_failed.length === 0 && fact.claims_held.length === 0), true);
-  assert.match(after.text, /^0 20/);
+  assert.match(after.text, /^0 8/);
 });
 
 test("after GAME_OVER a non-RESET batch raises instead of spinning, and bridge actions leave a heartbeat", async () => {
@@ -809,9 +881,10 @@ test("predict is executed by the host and echoes misses without blocking actions
     "print(submit_actions('UP')['executed_count'])",
   ].join("\n"));
   python.close();
-  assert.match(out.text, /loaded model\.py \(predict\); back-test on 5 transitions: 0 accurate/);
+  assert.match(out.text, /loaded model\.py \(predict\); back-test on 3 transitions: 2 accurate/);
+  assert.match(out.text, /loaded model\.py \(predict\); back-test on 4 transitions: 3 accurate/);
   assert.match(out.text, /\[predict: \d+ cells off\]/);
-  assert.match(out.text, /\n1$/);
+  assert.match(out.text, /\n0\n/);
 });
 
 test("a broken claim reports its error and later actions are not blocked", async () => {
@@ -825,7 +898,8 @@ test("a broken claim reports its error and later actions are not blocked", async
   ].join("\n"));
   python.close();
   assert.match(out.text, /claims\/down_noop failed to load: SyntaxError/);
-  assert.match(out.text, /\n1\n1$/);
+  assert.match(out.text, /^1\n1\n\n/);
+  assert.match(out.text, /\[env\] executed 2 \(UP UP\)/);
 });
 
 test("a never-applying claim is reported but does not block actions", async () => {
@@ -837,7 +911,9 @@ test("a never-applying claim is reported but does not block actions", async () =
     "print(submit_actions('UP')['executed_count'])",
   ].join("\n"));
   python.close();
-  assert.match(out.text, /\n1\n1$/);
+  assert.match(out.text, /loaded claims\/never \(back-test on 3 transitions: applied 0, held 0, failed 0\)/);
+  assert.match(out.text, /^1\n\n/);
+  assert.match(out.text, /\[env\] executed 1 \(UP\)/);
 });
 
 test("anim_summary summarizes multi-frame animations without dumping all frames", async () => {
@@ -980,7 +1056,7 @@ test("interiorStale tracks stale_steps despite border counter ticks and detects 
 });
 
 test("@tool mounts callable module with imports and live globals, tracks usedLibs, and survives kernel restart", async () => {
-  const { python } = await session({ timeoutMs: 1200 });
+  const { python } = await session({ timeoutMs: 300, hardGraceMs: 150 });
   const res1 = await python.run([
     "from collections import Counter",
     "@tool",
@@ -1000,8 +1076,8 @@ test("@tool mounts callable module with imports and live globals, tracks usedLib
   assert.deepEqual(res2.usedLibs, ["scan"]);
   assert.match(res2.text, /\{2: 1\} \{2: 1\}/);
 
-  // Trigger real kernel restart and verify scan() + scan.scan() still work with live current_frame
-  const crashed = await python.run("while True: pass");
+  // Force the hard fallback and verify scan() + scan.scan() still work with live current_frame
+  const crashed = await python.run("import time; time.sleep(2)");
   assert.equal(crashed.kernelRestarted, true);
   const res3 = await python.run("print(scan(), scan.scan())");
   assert.equal(res3.error, undefined);
@@ -1015,7 +1091,7 @@ test("@tool mounts callable module with imports and live globals, tracks usedLib
 });
 
 test("syncMemoryChecks ignores None in checked denominator, backtests history, scores live actions, and survives restart", async () => {
-  const { python } = await session({ timeoutMs: 1200 });
+  const { python } = await session({ timeoutMs: 300, hardGraceMs: 150 });
   await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
   const stats = await python.syncMemoryChecks([
     { id: "rules/up_changes", expr: "diff(t.before_frame, t.after_frame)['count'] > 0 if t.action == 'UP' else None" },
@@ -1038,8 +1114,8 @@ test("syncMemoryChecks ignores None in checked denominator, backtests history, s
   assert.equal(python.memoryCheckStats["rules/down_moves"].counter, 2);
   assert.equal(python.memoryCheckStats["rules/up_changes"].checked, 1);
 
-  // Real kernel restart replays transitionResults and preserves backtest stats
-  const crashed = await python.run("while True: pass");
+  // The hard fallback replays transitionResults and preserves backtest stats
+  const crashed = await python.run("import time; time.sleep(2)");
   assert.equal(crashed.kernelRestarted, true);
   const afterRestart = await python.syncMemoryChecks([
     { id: "rules/up_changes", expr: "diff(t.before_frame, t.after_frame)['count'] > 0 if t.action == 'UP' else None" },

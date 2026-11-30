@@ -60,6 +60,21 @@ test("Pi Chat Completions serialization preserves tool pairing after projection"
 });
 
 
+test("older plaintext signatures are projected while signed and recent blocks survive", () => {
+  const projection = new SettledReasoningProjection();
+  const history = [
+    ...exchange("a", false, { thinkingSignature: "reasoning" }),
+    ...exchange("signed", false, { thinkingSignature: "reasoning", signature: "opaque" }),
+    ...exchange("b", false, { thinkingSignature: "thought" }),
+    ...exchange("c"), ...exchange("act", true), ...exchange("latest"),
+  ];
+  const result = projection.project(history, 1);
+  assert.equal(result.messages[0].content.length, 1);
+  assert.equal(result.messages[2].content.length, 2);
+  assert.equal(result.messages[4].content.length, 1);
+  assert.equal(result.messages[8].content.length, 2);
+});
+
 test("incomplete exchanges and zero-execution receipts do not advance the anchor", () => {
   const projection = new SettledReasoningProjection();
   const a = exchange("a");

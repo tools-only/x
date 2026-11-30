@@ -1,11 +1,13 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "./pi_task_python.ts";
 import { PythonKernel, type KernelRequest } from "./pi_task_python_kernel.ts";
+import type { LoopSpec } from "./layered_loop.ts";
 
 export type LayeredConfig = { numericGrid: boolean; undo: boolean;
   timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string; competition: boolean;
-  skipNoops?: boolean; expect?: boolean; graph?: boolean; miniReview?: { maxPerLevel?: number; repeatTries?: number;
+  skipNoops?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
+  miniReview?: { maxPerLevel?: number; repeatTries?: number;
     repeatDeaths?: number } };
 export type LayeredState = { level: number; levels_completed: number; win_levels: number; state: string;
   step: number; actions_used: number; budget_left?: number; level_budget?: number; level_budget_left?: number;
@@ -19,6 +21,7 @@ export type StepFact = { step: number; action: string; tries: number; same: bool
   new: boolean; level: number; changed: boolean; death: boolean; level_up: boolean;
   source: string | null; fatal: boolean; claims_failed: string[]; claims_held: string[];
   verify_failed?: string[]; changed_cells?: number; change_box?: [number, number, number, number] | null;
+  causal_changed_cells?: number; invariant_changed_cells?: number;
   attempt_id?: number; before_hash?: string; after_hash?: string; is_reset?: boolean; is_replay_prefix?: boolean;
   obj_delta?: { moved: number; appeared: number; disappeared: number };
   branch_handoff?: { tool: string; suggested: string; actual: string; comparable: boolean; matched?: boolean; plan_index?: number; plan_length?: number; aligned: boolean; repeat_mismatch: boolean };
@@ -27,7 +30,7 @@ export type StepFact = { step: number; action: string; tries: number; same: bool
 export type ShownImage = { grid: number[][]; scale?: number | null };
 export type PythonOutcome = { text: string; truncated: boolean; acted: ActionBatch | null; images: ShownImage[]; error?: string; typeCard?: string; environmentError?: string;
   kernelRestarted?: boolean; metrics: Record<string, number>; notes?: string[]; steps?: StepFact[]; decoratedTools?: string[];
-  usedLibs?: string[] };
+  usedLibs?: string[]; stateDigest?: string; toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }> };
 export type MemoryCheckStats = Record<string, { support: number; counter: number; checked: number;
   by_level: Record<string, { support: number; counter: number; checked?: number }>; witness: string | null; error: string | null; unscoped?: boolean }>;
 
@@ -58,6 +61,8 @@ export class BridgeClient {
 }
 
 export class LayeredPython {
+  private loopSpec: LoopSpec = {};
+  setLoopSpec(spec: LoopSpec) { this.loopSpec = spec; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
   private kernel: PythonKernel;
@@ -115,7 +120,8 @@ export class LayeredPython {
 
   constructor(private bridge: BridgeClient, private config: LayeredConfig) {
     const limits = { timeout_ms: config.timeoutMs };
-    this.kernel = new PythonKernel({ format: TASK_PYTHON_FORMAT, limits, effective_limits: taskPythonLimits(limits),
+    this.kernel = new PythonKernel({ format: TASK_PYTHON_FORMAT, limits,
+      effective_limits: { ...taskPythonLimits(limits), hard_grace_ms: config.hardGraceMs ?? 5000 },
       runtime: taskPythonRuntimeIdentity(), source: readFileSync(new URL("./arc_layered_prelude.py", import.meta.url), "utf8") });
     this.workDir = resolve(config.workDir);
     this.maxActionsPerCall = config.maxActionsPerCall;
@@ -173,7 +179,7 @@ export class LayeredPython {
     let files: Array<{ path: string; bytes: number }> = [];
     try {
       files = (readdirSync(this.workDir, { recursive: true }) as string[]).map(name => join(this.workDir, name))
-        .filter(path => statSync(path).isFile())
+        .filter(path => path !== join(this.workDir, ".kernel_memo.json") && statSync(path).isFile())
         .map(path => ({ path: "work/" + path.slice(this.workDir.length + 1).replace(/\\/g, "/"), bytes: statSync(path).size }));
     } catch {}
     return {
@@ -378,7 +384,10 @@ export class LayeredPython {
       .filter(path => path !== target && statSync(path).isFile()).reduce((sum, path) => sum + statSync(path).size, 0);
     if (used + bytes > WORK_BYTES) return { error: `work/ is limited to ${WORK_BYTES} bytes in total` };
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, data, "utf8");
+    if (relative === ".kernel_memo.json") {
+      writeFileSync(target + ".tmp", data, "utf8");
+      renameSync(target + ".tmp", target);
+    } else writeFileSync(target, data, "utf8");
     if (/^(?:model\.py|(?:claims|lib)\/[^/]+\.py)$/.test(relative)) {
       return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools() } };
     }
@@ -396,7 +405,10 @@ export class LayeredPython {
     const request = { code, new_history: this.history.slice(this.sent), reset_history: this.sent === 0,
       numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
-      skip_noops: !!this.config.skipNoops, expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
+      skip_noops: !!this.config.skipNoops || this.loopSpec.anti_repeat_noop === true, expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
+      reset_policy: this.loopSpec.reset_policy ?? "normal",
+      memo_max_bytes: Math.min(FILE_BYTES, Math.max(2, this.config.memoMaxBytes ?? FILE_BYTES)),
+      state_tool: this.loopSpec.state_tool && this.toolAvailable?.(this.loopSpec.state_tool) ? this.loopSpec.state_tool : null,
       harness_state: this.harnessState(), harness_enabled: this.harnessEnabled,
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
@@ -495,12 +507,7 @@ export class LayeredPython {
       kernelRestarted = true;
       text = `${error}\nThe Python kernel ended and the next call starts a new one: names you defined are gone; files in work/ remain.`;
     }
-    const truncated = text.length > this.config.outputChars;
-    if (truncated) {
-      const head = Math.floor(this.config.outputChars * 0.6), tail = this.config.outputChars - head;
-      text = `${text.slice(0, head)}\n... [${text.length - this.config.outputChars} chars omitted from the middle] ...\n${text.slice(-tail)}` +
-        `\n[output truncated: avoid printing full grids or all frames_of(); aggregate in Python (diff / anim_summary / frame_diff) and print <= 30 lines]`;
-    }
+    let truncated = false;
     if (!forbidActions) {
       if (error) {
         this.errors.push(error.slice(0, 200));
@@ -517,6 +524,27 @@ export class LayeredPython {
       text += `\n[env] executed ${batch.executed}${batch.actions.length ? ` (${batch.actions.join(" ")})` : ""}` +
         `${batch.stop_reason ? `, stopped: ${batch.stop_reason}` : ""} | level ${state.level}/${state.win_levels} ${state.state}` +
         ` | step ${state.step}${state.budget_left === undefined ? "" : `, budget left ${state.budget_left}`} | valid: ${state.valid_actions.join(" ")}`;
+    }
+    truncated = text.length > this.config.outputChars;
+    if (truncated) {
+      const raw = text, budget = this.config.outputChars;
+      const warning = "\n[output truncated: aggregate in Python and print a short summary]";
+      const result = typeof run?.result?.result_repr === "string" ? run.result.result_repr : "";
+      const format = (resultLine: string) => {
+        let marker = "\n... [chars omitted from the middle] ...\n";
+        let head = 0, tail = 0;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const room = Math.max(0, budget - warning.length - resultLine.length - marker.length);
+          head = Math.min(2400, Math.floor(room * 0.7));
+          tail = Math.min(1000, room - head);
+          marker = `\n... [${Math.max(0, raw.length - head - tail)} chars omitted from the middle] ...\n`;
+        }
+        const suffix = tail ? raw.slice(-tail) : "";
+        return { text: raw.slice(0, head) + marker + suffix + resultLine + warning, tail: suffix };
+      };
+      const priority = result ? `\n[result] ${result.slice(0, 1000)}` : "";
+      const formatted = format(priority);
+      text = result && formatted.tail.includes(result) ? format("").text : formatted.text;
     }
     const { halt: _halt, ...acted } = batch;
     if (batch.executed) {
@@ -548,7 +576,9 @@ export class LayeredPython {
     return { text, truncated, acted: batch.executed ? acted : null, images, ...(error ? { error } : {}), ...(batch.environmentError ? { environmentError: batch.environmentError } : {}), typeCard: this.runtimeTypeCard,
       ...(kernelRestarted ? { kernelRestarted } : {}), metrics: { ...metrics, actions: batch.executed }, notes, steps,
       decoratedTools: Array.isArray(run?.result?.decorated_tools) ? run.result.decorated_tools : [],
-      usedLibs: Array.isArray(run?.result?.used_libs) ? run.result.used_libs : [] };
+      usedLibs: Array.isArray(run?.result?.used_libs) ? run.result.used_libs : [],
+      toolOutputs: Array.isArray(run?.result?.tool_outputs) ? run.result.tool_outputs : [],
+      stateDigest: typeof run?.result?.state_digest === "string" ? run.result.state_digest : undefined };
   }
 
   close() { this.kernel.close(); }

@@ -4,7 +4,8 @@ import { join } from "node:path";
 
 export type Kind = "memory" | "skill" | "prompt" | "subagent" | "tool" | "orchestration";
 export type VerifyRuleInput = string | { when: string; assert: string };
-export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "review_due" | "variant_broken" | "dormant";
+export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "probation" | "semantic_suspect" | "quarantined" | "review_due" | "variant_broken" | "dormant";
+export interface SkillAdmissionResult { admissible: boolean; surface: "active_panel" | "index_only" | "suppressed"; reason: string; conflictsWith?: string }
 export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
 export type HostBindingMeta = {
@@ -26,7 +27,8 @@ export type RefinementEvent = {
   outcome?: { settled_step?: number; used?: boolean; changed_action?: boolean; delta_summary?: string };
 };
 export type ReflectOp = "define" | "redefine" | "restore" | "add" | "revise" | "retire" | "merge" | "promote" | "demote";
-export type StatsBucket = { invocations: number; ok: number; action_producing: number; reads: number; failures: number };
+export type StatsBucket = { invocations: number; ok: number; action_producing: number; reads: number; failures: number;
+  post_call_new_states?: number; post_call_manual_rescans?: number; semantic_anomalies?: number };
 export type ComponentStats = {
   defined_level: number; updated_level: number; defined_step: number; updated_step: number;
   last_used_level?: number; last_used_step?: number;
@@ -176,6 +178,13 @@ export class LayeredComponents {
     writeFileSync(this.path(kind, name, current.version), JSON.stringify(component), "utf8");
     return component;
   }
+  markStatus(kind: Kind, name: string, status: LifecycleStatus, autoScope?: Record<string, unknown>): Component {
+    const current = this.current(kind, name);
+    if (!current) throw Error("component does not exist");
+    const component = { ...current, status, _host: autoScope ? { ...current._host, auto_scope: { ...current._host?.auto_scope, ...autoScope } } : current._host };
+    writeFileSync(this.path(kind, name, current.version), JSON.stringify(component), "utf8");
+    return component;
+  }
   markReviewDue(kind: Kind, name: string): Component {
     const current = this.current(kind, name);
     if (!current) throw Error("component does not exist");
@@ -224,6 +233,16 @@ export class LayeredComponents {
     this.saveStats();
     return entry;
   }
+  recordToolUtility(name: string, level: number, step: number, result: { newState?: boolean; manualRescan?: boolean; semanticAnomaly?: boolean }) {
+    const entry = this.ensureStats("tool", name, level, step);
+    const bucket = entry.by_level[String(level)] ??= emptyBucket();
+    for (const target of [bucket, entry.total]) {
+      if (result.newState) target.post_call_new_states = (target.post_call_new_states ?? 0) + 1;
+      if (result.manualRescan) target.post_call_manual_rescans = (target.post_call_manual_rescans ?? 0) + 1;
+      if (result.semanticAnomaly) target.semantic_anomalies = (target.semantic_anomalies ?? 0) + 1;
+    }
+    this.saveStats();
+  }
   recordPublishFailure(name: string, level: number, step: number, error: string) {
     const entry = this.ensureStats("tool", name, level, step);
     entry.consecutive_publish_failures += 1;
@@ -249,21 +268,27 @@ export class LayeredComponents {
       .filter(component => !component.retired);
   }
   onLevelTransition(fromLevel: number, toLevel: number) {
+    if (fromLevel === toLevel) return;
     for (const item of this.list()) {
-      if ((item.scope ?? "level") !== "level" || item.status === "dormant") continue;
-      this.reflect("revise", item.kind, item.name, item.body, item.summary, undefined, item.verify, { status: "dormant" });
+      if (item.status === "dormant") continue;
+      if ((item.scope ?? "level") === "level") this.markStatus(item.kind, item.name, "dormant");
+      else if (item.kind === "tool" || item.kind === "memory" || item.kind === "skill")
+        this.markStatus(item.kind, item.name, "probation", { probation_level: toLevel });
     }
   }
   updateProof(name: string, level: number, buckets: Record<string, { support: number; counter: number }>) {
     const item = this.current("memory", name);
-    if (!item || item.retired || item.status === "dormant") return;
+    if (!item || item.retired || item.status === "dormant" || !Object.keys(item.verify ?? {}).length) return;
+    // Probation can only be settled by evidence from the level that started it.
+    if (item.status === "probation" && item._host?.auto_scope?.probation_level !== level) return;
     const bucket = buckets[String(level)];
     const failed = (bucket?.counter ?? 0) > 0;
-    const confirmed = item.status === "provisional" && level !== item.last_promoted_level &&
-      (bucket?.support ?? 0) >= 3 && !failed && Object.entries(buckets).some(([key, value]) => Number(key) !== level && value.support > 0);
+    const confirmed = (item.status === "provisional" && level !== item.last_promoted_level &&
+      (bucket?.support ?? 0) >= 3 && !failed && Object.entries(buckets).some(([key, value]) => Number(key) !== level && value.support > 0))
+      || (item.status === "probation" && item.scope === "game" && (bucket?.support ?? 0) >= 2 && !failed);
     if (failed && item.status !== "contradicted" || confirmed)
       return this.reflect("revise", "memory", name, item.body, item.summary, undefined, item.verify,
-        { status: failed ? "contradicted" : "confirmed" });
+        { status: failed ? "contradicted" : "confirmed", _host: item._host });
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
           verify?: Record<string, VerifyRuleInput>, metadata?: { layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
@@ -320,4 +345,16 @@ export class LayeredComponents {
     for (const source of sources) this.reflect("retire", kind, source.name);
     return component;
   }
+}
+
+export function admitSkill(skill: Component, currentResetPolicy?: string, currentStrategy?: string): SkillAdmissionResult {
+  if (skill.kind !== "skill" || skill.retired || skill.status === "dormant") return { admissible: false, surface: "suppressed", reason: "inactive" };
+  if (skill._host?.binding_state === "unbound" || skill._host?.binding_state === "stale_ref")
+    return { admissible: false, surface: "index_only", reason: skill._host.binding_state };
+  if (skill.status === "probation") return { admissible: false, surface: "index_only", reason: "cross-level probation" };
+  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
+  if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
+    || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
+    return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
+  return { admissible: true, surface: "active_panel", reason: "bound" };
 }

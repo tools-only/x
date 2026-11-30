@@ -56,6 +56,17 @@ class HistoryEntry:
     def __repr__(self):
         return "HistoryEntry(action=%r, changed=%r, frame=%r)" % (self.action, self.changed, self.frame)
 
+    @property
+    def step(self): return self.frame.step
+    @property
+    def level(self): return self.frame.level
+    @property
+    def state(self): return self.frame.state
+    @property
+    def grid(self): return self.frame.grid
+    @property
+    def shape(self): return self.frame.shape
+
 
 class Transition:
     def __init__(self, action, before, after, result):
@@ -63,6 +74,17 @@ class Transition:
 
     def __repr__(self):
         return "Transition(action=%r, after=%r)" % (self.action, self.after_frame)
+
+    @property
+    def step(self): return self.after_frame.step
+    @property
+    def level(self): return self.before_frame.level
+    @property
+    def before_hash(self): return self.before_frame.hash
+    @property
+    def after_hash(self): return self.after_frame.hash
+    @property
+    def changed_cells(self): return self.result.get("changed_cells")
 
 
 class _CallableToolModule(types.ModuleType):
@@ -112,11 +134,16 @@ def _wrap_lib_module(lib_name, module):
                 _S["called_lib"] = name
                 _S.setdefault("used_libs", set()).add(name)
                 if not _S.get("parent_readonly_tools"):
-                    return fn(*args, **kwargs)
+                    value = fn(*args, **kwargs)
+                    _S.setdefault("tool_outputs", []).append({"name": name, "state_hash": _H[-1]["hash"] if _H else "",
+                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": repr(value)[:300]})
+                    return value
                 previous = _S["forbid_actions"]
                 _S["forbid_actions"] = True
                 try:
                     value = fn(*args, **kwargs)
+                    _S.setdefault("tool_outputs", []).append({"name": name, "state_hash": _H[-1]["hash"] if _H else "",
+                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": repr(value)[:300]})
                     candidates = value.get("recommended_actions") if isinstance(value, dict) else None
                     if not isinstance(candidates, list) or not candidates:
                         candidates = value.get("plan") if isinstance(value, dict) else None
@@ -708,15 +735,19 @@ def _bind():
 
 
 def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_full_reset=False,
-                   skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False):
+                   skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False,
+                   confirm_reset=False):
     if _S.get("forbid_actions"):
         raise PermissionError("submit_actions is disabled during evolution review; inspect state/transitions or define @tool helpers only")
     if expect is not None and not _S.get("expect_on"):
         raise ValueError("expect is disabled in this run; drop the expect argument")
     if expect is not None and not (callable(expect) or (isinstance(expect, int) and not isinstance(expect, bool))
-                                   or (isinstance(expect, (tuple, list)) and len(expect) == 2)):
-        raise ValueError("expect must be a (lo, hi) changed-cell range, an int levels_completed increase, "
-                         "or a callable (before, after) -> bool")
+                                   or (isinstance(expect, (tuple, list)) and len(expect) == 2
+                                       and all(isinstance(v, int) and not isinstance(v, bool) for v in expect)
+                                       and 0 <= expect[0] <= expect[1])):
+        raise ValueError("expect must be an int level increase, a numeric (lo, hi) changed-cell range, "
+                         "or a callable (before, after) -> bool; e.g. submit_actions('UP', expect=(1, 5))")
+    confirm_full_reset = bool(confirm_full_reset or confirm_reset)
     items = [actions] if isinstance(actions, (str, dict)) else list(actions)
     if items and _H and _H[-1]["raw"].get("state") == "GAME_OVER":
         first = items[0]
@@ -745,19 +776,21 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             if label_for_route == "RESET":
                 replay_expected = _level_start_hash(before["raw"]["level"])
             else:
-                replay_expected = _edges().get(before["hash"], {}).get(label_for_route)
+                replay_expected = _edges()[0].get(before["hash"], {}).get(label_for_route)
             if replay_expected is None:
                 reason = "REPLAY_DIVERGENCE"
                 lines.append("REPLAY_DIVERGENCE: no saved transition for %s from %s" % (label_for_route, before["hash"]))
                 break
         discovery = _S.get("active_discovery")
+        guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
+                             and discovery["after_hash"] == before["hash"] and discovery["followups_from_after"] == 0)
         if (call["action"] == "RESET" and not confirm_full_reset and not force and not replay_prefix
-                and before["raw"]["state"] != "GAME_OVER" and discovery
-                and discovery["level"] == before["raw"]["level"]
-                and discovery["after_hash"] == before["hash"] and discovery["followups_from_after"] == 0):
+                and before["raw"]["state"] != "GAME_OVER"
+                and (guarded_discovery or (_S.get("reset_policy") == "confirm_only"
+                                            and (not discovery or discovery["followups_from_after"] == 0)))):
             reason = "reset_paused"
-            lines.append("RESET paused: current state %s was just reached via %s (diff=%s cells) with 0 follow-up probes tested from it. Probe from this state first, or call submit_actions('RESET', confirm_full_reset=True) to intentionally discard it." %
-                         (before["hash"][:6], discovery["action"], discovery["changed_cells"]))
+            lines.append("RESET paused at state %s: test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." %
+                         before["hash"][:6])
             break
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
@@ -1611,7 +1644,8 @@ def _cell(req):
               forbid_actions=bool(req.get("forbid_actions")),
               harness_enabled=bool(req.get("harness_enabled")),
               publish_tools=bool(req.get("publish_tools")),
-              parent_readonly_tools=bool(req.get("parent_readonly_tools")))
+              parent_readonly_tools=bool(req.get("parent_readonly_tools")),
+              reset_policy=req.get("reset_policy", "normal"))
     if req["reset_history"]:
         _H.clear()
         _T.clear()
@@ -1630,7 +1664,17 @@ def _cell(req):
         names = dict(vars(builtins), open=_open)
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
-                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness()}
+                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness(),
+                    "memo": {}}
+        saved_memo = _rpc({"t": "file", "op": "read", "path": "work/.kernel_memo.json"})
+        if isinstance(saved_memo.get("data"), str):
+            try:
+                restored = json.loads(saved_memo["data"])
+                if isinstance(restored, dict):
+                    _S["ns"]["memo"].update(restored)
+                    _S["recovery_note"] = "[kernel recovered: memo_keys=%s, tools=pending]" % sorted(restored)
+            except (ValueError, TypeError):
+                _S["recovery_note"] = "[kernel recovery: memo file invalid]"
         _S["ns"].update(transition_report=transition_report)
         if _S["graph_on"]:
             _S["ns"].update(graph_summary=graph_summary, bfs_graph=bfs_graph,
@@ -1672,8 +1716,12 @@ def _cell(req):
     startup_note = _S.pop("startup_error", None)
     if startup_note:
         out.write(startup_note + "\n")
+    recovery_note = _S.pop("recovery_note", None)
+    if recovery_note:
+        out.write(recovery_note.replace("tools=pending", "tools=%s" % sorted((_S.get("lib") or {}).keys())) + "\n")
     _S["called_lib"] = None
     _S["used_libs"] = set()
+    _S["tool_outputs"] = []
     decorated = []
     mounted_decorated = []
     prior_names = {}
@@ -1718,18 +1766,63 @@ def _cell(req):
         error = "".join(traceback.format_list(frames)) + "%s: %s" % (type(problem).__name__, problem)
         hint = _introspective_hint(problem, ns)
         if hint: error += "\n" + hint
+    memo = ns.get("memo")
+    if isinstance(memo, dict):
+        serializable = {}
+        for key, item in memo.items():
+            if not isinstance(key, str):
+                continue
+            try:
+                json.dumps(item, allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+            serializable[key] = item
+        limit = max(2, min(262144, int(req.get("memo_max_bytes") or 262144)))
+        payload = json.dumps(serializable, ensure_ascii=True, allow_nan=False)
+        if len(payload.encode("utf-8")) > limit:
+            by_size = sorted(serializable, key=lambda key: len(json.dumps({key: serializable[key]}, ensure_ascii=True).encode("utf-8")), reverse=True)
+            dropped = 0
+            for key in by_size:
+                if len(payload.encode("utf-8")) <= limit:
+                    break
+                del serializable[key]
+                dropped += 1
+                payload = json.dumps(serializable, ensure_ascii=True, allow_nan=False)
+            _note("memo checkpoint omitted %d oversized entries (limit %d bytes)" % (dropped, limit))
+        reply = _rpc({"t": "file", "op": "write", "path": "work/.kernel_memo.json", "data": payload})
+        if reply.get("error"):
+            _note("memo persistence failed: %s" % reply["error"])
+    state_digest = None
+    state_tool = req.get("state_tool")
+    if _S.get("steps") and state_tool:
+        entry = (_S.get("lib") or {}).get(state_tool)
+        mod = entry.get("module") if entry else None
+        if callable(mod):
+            previous = _S["forbid_actions"]
+            _S["forbid_actions"] = True
+            try:
+                digest_value = mod()
+                state_digest = "STATE DIGEST (tool/%s): %s" % (state_tool, repr(digest_value)[:300])
+            except BaseException as exc:
+                state_digest = "STATE DIGEST unavailable (tool/%s: %s)" % (state_tool, type(exc).__name__)
+            finally:
+                _S["forbid_actions"] = previous
     text = out.getvalue()
+    result_repr = None
     if value is not None:
         shown = value if isinstance(value, str) else repr(value)
-        text += ("" if not text or text.endswith("\n") else "\n") + shown
+        result_repr = shown[:997] + "..." if len(shown) > 1000 else shown
+        text += ("" if not text or text.endswith("\n") else "\n") + result_repr
     model, libs = _S["model"], _S["lib"]
     claim_errors = {name: c["error"] for name, c in (_S.get("claims") or {}).items() if c.get("error")}
     text = text + ("\n" + "\n".join(_S.get("notes") or []) if _S.get("notes") else "")
-    return {"text": text[:200000], "error": error, "type_card": _build_type_card(ns), "images": _S["images"][:MAX_IMAGES],
+    if len(text) > 200000:
+        text = text[:120000] + "\n... [output omitted from middle] ...\n" + text[-79000:]
+    return {"text": text, "result_repr": result_repr, "error": error, "type_card": _build_type_card(ns), "images": _S["images"][:MAX_IMAGES],
             "last_result": dict(_S["last_result"]), "steps": _S.pop("steps", []), "notes": _S.pop("notes", []),
             "memory_checks": {cid: dict(item["stats"]) for cid, item in (_S.get("memory_checks") or {}).items()},
             "decorated_tools": mounted_decorated,
-            "used_libs": sorted(_S.pop("used_libs", set())),
+            "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "state_digest": state_digest,
             "claims": {"counts": _S.pop("claim_outbox", {}), "reset": sorted(_S.pop("claim_reset", set())), "errors": claim_errors,
                        "docs": {name: c["doc"] for name, c in (_S.get("claims") or {}).items()}},
             "model": _model_summary(),

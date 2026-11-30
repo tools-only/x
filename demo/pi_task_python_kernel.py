@@ -19,6 +19,7 @@ Protocol with the parent process (one JSON object per line):
 from __future__ import annotations
 
 import importlib.util
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,12 @@ def _load_runtime():
 
 RUNTIME = _load_runtime()
 
+class CellTimeoutError(BaseException):
+    """Soft compute timeout delivered to the active Python worker thread."""
+
+    def __str__(self):
+        return "compute soft-timeout exceeded"
+
 
 class Kernel:
     def __init__(self, request: dict):
@@ -54,7 +61,11 @@ class Kernel:
         os.dup2(devnull, 1)
         os.close(devnull)
         self.timer: threading.Timer | None = None
+        self.hard_timer: threading.Timer | None = None
+        self.worker_tid: int | None = None
         self.budget = self.limits["timeout_ms"] / 1000
+        self.hard_budget = max(0.1, self.limits.get("hard_grace_ms", 5000) / 1000)
+        self.soft_timed_out = False
         self.cell_started = None
         self.waited = 0.0
         self.compute_started = None
@@ -62,21 +73,50 @@ class Kernel:
     # Compute time is counted only while the guest runs, not while it waits for the parent.
     def resume(self):
         self.compute_started = time.monotonic()
-        self.timer = threading.Timer(max(0.0, self.budget), self.expire)
-        self.timer.daemon = True
-        self.timer.start()
+        if self.soft_timed_out:
+            self.hard_timer = threading.Timer(max(0.0, self.hard_budget), self.hard_expire)
+            self.hard_timer.daemon = True
+            self.hard_timer.start()
+        else:
+            self.timer = threading.Timer(max(0.0, self.budget), self.expire)
+            self.timer.daemon = True
+            self.timer.start()
 
     def pause(self):
         if self.timer:
             self.timer.cancel()
             self.timer = None
+        if self.hard_timer:
+            self.hard_timer.cancel()
+            self.hard_timer = None
         if self.compute_started is not None:
-            self.budget -= time.monotonic() - self.compute_started
+            elapsed = time.monotonic() - self.compute_started
+            if self.soft_timed_out:
+                self.hard_budget -= elapsed
+            else:
+                self.budget -= elapsed
             self.compute_started = None
 
     def expire(self):
-        # A thread stuck in synchronous Python cannot be interrupted; the kernel ends and is replaced.
-        self.die("a cell exceeded its compute time of %d s" % (self.limits["timeout_ms"] // 1000))
+        # CPython can interrupt Python bytecode without destroying the live namespace.
+        if self.worker_tid is None or self.compute_started is None or self.soft_timed_out:
+            return
+        self.budget -= time.monotonic() - self.compute_started
+        self.compute_started = time.monotonic()
+        self.soft_timed_out = True
+        self.hard_timer = threading.Timer(max(0.0, self.hard_budget), self.hard_expire)
+        self.hard_timer.daemon = True
+        self.hard_timer.start()
+        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(self.worker_tid), ctypes.py_object(CellTimeoutError))
+        if count != 1:
+            if count > 1:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.worker_tid), None)
+            self.die("the timed-out worker could not be interrupted")
+
+    def hard_expire(self):
+        if self.compute_started is not None and self.soft_timed_out:
+            self.die("a cell remained blocked after its soft compute timeout")
 
     def die(self, error: str):
         self.emit({"event": "dead", "error": error})
@@ -93,6 +133,8 @@ class Kernel:
         message = self.incoming.get()
         if message.get("type") == "cell":
             self.budget = self.limits["timeout_ms"] / 1000
+            self.hard_budget = max(0.1, self.limits.get("hard_grace_ms", 5000) / 1000)
+            self.soft_timed_out = False
             self.cell_started = time.monotonic()
             self.waited = 0.0
             return message["request"]
@@ -124,6 +166,7 @@ class Kernel:
 
     def run(self):
         error = None
+        self.worker_tid = threading.get_ident()
         namespace = {"__name__": "__main__", "_rpc": self.rpc}
         rpc = self.rpc
         try:

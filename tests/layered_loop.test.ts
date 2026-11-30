@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { advanceLoopGraph, compileLoopGraph, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec } from "../demo/layered_loop.ts";
+import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec } from "../demo/layered_loop.ts";
 import { arcEnvAdapter } from "../demo/arc_env_adapter.ts";
 
 test("P3 compiles text phases and advances from pass evidence", () => {
@@ -34,6 +34,55 @@ test("parseLoopSpec reads JSON loop fields with clamping", () => {
   assert.equal(spec.mode, "EXPLORE");
   assert.equal(spec.reframe_after_failures, 3);
   assert.equal(spec.reframe_after_deaths, 3);
+});
+
+test("Wave 3 JSON controls bind to the compiled graph with clamped followup", () => {
+  const spec = parseLoopSpec(JSON.stringify({
+    completion_check: "progress_gate", state_tool: "state_digest", reset_policy: "confirm_only",
+    anti_repeat_noop: false, discovery_followup_min: 99,
+  }));
+  assert.equal(spec.discovery_followup_min, 3);
+  assert.equal(spec.reset_policy, "confirm_only");
+  assert.equal(spec.anti_repeat_noop, false);
+  assert.equal(effectiveLoopSpec(spec).anti_repeat_noop, false);
+  const graph = compileLoopGraph(spec);
+  assert.equal(graph.completion_check, "progress_gate");
+  assert.equal(graph.state_tool, "state_digest");
+  assert.equal(graph.reset_policy, "confirm_only");
+  assert.equal(graph.anti_repeat_noop, false);
+  assert.equal(graph.discovery_followup_min, 3);
+  assert.equal(advanceLoopGraph(graph, {
+    pass: 1, max_iterations: 3, executed: 1, new_states: 0, failures: 0,
+    surprises: 0, completed: false, no_progress: false, facts: [],
+  }, false).discovery_followup_min, 3);
+});
+
+test("Wave 3 text controls normalize the reset policy and clamp the followup minimum", () => {
+  const spec = parseLoopSpec(
+    "completion_check: progress_gate\nstate_tool: state_digest\nreset_policy: CONFIRM_ONLY\n" +
+    "anti_repeat_noop: false\ndiscovery_followup_min: 0",
+  );
+  assert.equal(spec.completion_check, "progress_gate");
+  assert.equal(spec.state_tool, "state_digest");
+  assert.equal(spec.reset_policy, "confirm_only");
+  assert.equal(spec.anti_repeat_noop, false);
+  assert.equal(spec.discovery_followup_min, 1);
+});
+
+test("Wave 3 optional values keep defaults and reject invalid JSON types", () => {
+  assert.deepEqual({
+    reset_policy: effectiveLoopSpec(undefined).reset_policy,
+    anti_repeat_noop: effectiveLoopSpec(undefined).anti_repeat_noop,
+    discovery_followup_min: effectiveLoopSpec(undefined).discovery_followup_min,
+  }, { reset_policy: "normal", anti_repeat_noop: true, discovery_followup_min: 1 });
+  for (const invalid of [null, false, "", [], {}]) {
+    assert.equal(parseLoopSpec(JSON.stringify({ discovery_followup_min: invalid })).discovery_followup_min,
+      undefined, `invalid discovery_followup_min: ${JSON.stringify(invalid)}`);
+  }
+  const invalid = parseLoopSpec(JSON.stringify({ reset_policy: "never", state_tool: 4, anti_repeat_noop: "false" }));
+  assert.equal(invalid.reset_policy, undefined);
+  assert.equal(invalid.state_tool, undefined);
+  assert.equal(invalid.anti_repeat_noop, undefined);
 });
 
 test("parseLoopSpec keeps legacy text orchestration fields", () => {

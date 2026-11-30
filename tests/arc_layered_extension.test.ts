@@ -234,7 +234,7 @@ test("Phase 1 parent gets only a bounded active panel and contradicted advice st
   store.recordChange("memory", "hot", 1, 0);
   const { handlers, python, tools } = setup({ root, harnessProfile: true, contextCap: 2048, contextTarget: 512, foldAfter: 0 });
   python.memoryCheckStats = { "bad/witness": { counter: 1, witness: "s1" } };
-  assert.equal(tools.reflect_component, undefined);
+  assert.ok(tools.reflect_component, "component mutation tool is available to the task agent");
   const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
   const { messages } = handlers.context({ messages: [user("old".repeat(5000)), user("current")] }, {});
   const all = messages.map((message: any) => textOf(message.content)).join("\n");
@@ -282,7 +282,7 @@ test("Phase 1 context exposes current Memory and the skill index on the latest m
   store.reflect("revise", "memory", "current", "revised");
   store.reflect("define", "skill", "probe", "inspect then act", "act after inspection");
   const { handlers, tools, rows } = setup({ root, harnessProfile: true });
-  assert.equal(tools.reflect_component, undefined);
+  assert.ok(tools.reflect_component, "component mutation tool is available to the task agent");
   assert.match(textOf((await tools.read_component.execute("id", { kind: "memory", name: "current" })).content), /revised/);
   const first = await handlers.before_agent_start({});
   const second = await handlers.before_agent_start({});
@@ -611,7 +611,7 @@ test("near the window the history is compacted into one summary message plus the
   const messages = [...block("one"), ...block("two"), ...block("three")];
   const out = handlers.context({ messages }, { model: { contextWindow: 16500 } }).messages;
   assert.equal(out.length, 3);
-  assert.match(out[0].content[0].text, /^Earlier history was compacted away[\s\S]*World model: gray walls[\s\S]*Progress: level 1 of 3/);
+  assert.match(out[0].content[0].text, /^CONTINUITY SNAPSHOT[\s\S]*Earlier history was compacted away[\s\S]*World model: gray walls[\s\S]*Progress: level 1 of 3/);
   assert.equal(out[1].content[0].text, "three");
   assert.equal(rows("compact").length, 1);
   const snapshot = readFileSync(join(root, "harness", "context.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -710,6 +710,71 @@ test("failed Python cells do not consume the observation allowance", async () =>
   assert.equal(rows("observe_limit").at(-1).cycle_errors, 1);
 });
 
+test("repeated observation limits promote reframer and host consult only after another cycle", async () => {
+  const { handlers, tools, rows, call, game } = setup({ harnessProfile: true, noImage: true,
+    maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  const calls: any[] = [];
+  const ctx: any = { model: { id: "same", maxTokens: 1024 }, modelRegistry: {
+    streamSimple: (model: any, input: any) => {
+      calls.push({ model, input });
+      return { result: async () => ({ content: [{ type: "text", text: "try a different hypothesis" }],
+        stopReason: "stop", usage: { input: 9, output: 5, totalTokens: 14 } }) };
+    },
+  } };
+  for (let cycle = 1; cycle <= 4; cycle++) {
+    const opened = await handlers.before_agent_start({}, ctx);
+    if (cycle === 3) {
+      const panel = textOf(handlers.context({ messages: [opened.message] }, ctx).messages.at(-1).content);
+      assert.match(panel, /## ACTIVE HARNESS\nREFRAME RECOMMENDED: call consult\("reframer", \.\.\.\)/);
+      assert.equal(calls.length, 0);
+    }
+    handlers.turn_start();
+    assert.equal((await call()).details.observe_limit, true);
+    await handlers.agent_before_settle(settle);
+  }
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].input.tools, []);
+  assert.match(textOf((await handlers.before_agent_start({}, ctx)).message.content), /HOST REFRAMER BRIEFING: try a different hypothesis/);
+  assert.equal(rows("consult").filter(row => row.name === "reframer" && row.attempted).length, 1);
+  assert.equal(game.level, 1);
+});
+
+test("voluntary reframer suppresses host fallback and host failure does not block play", async () => {
+  const voluntary = setup({ harnessProfile: true, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  let count = 0;
+  const ctx: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
+    count++;
+    return { result: async () => ({ content: [{ type: "text", text: "answer" }], stopReason: "stop", usage: {} }) };
+  } } };
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await voluntary.handlers.before_agent_start({}, ctx);
+    voluntary.handlers.turn_start();
+    await voluntary.call();
+    await voluntary.handlers.agent_before_settle(settle);
+  }
+  await voluntary.tools.consult.execute("id", { name: "reframer", question: "Why stalled?" }, undefined, undefined, ctx);
+  await voluntary.handlers.before_agent_start({}, ctx);
+  voluntary.handlers.turn_start();
+  await voluntary.call();
+  await voluntary.handlers.agent_before_settle(settle);
+  assert.equal(count, 1);
+
+  const failed = setup({ harnessProfile: true, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  let attempts = 0;
+  const broken: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
+    attempts++;
+    throw Error("provider unavailable");
+  } } };
+  for (let cycle = 0; cycle < 4; cycle++) {
+    await failed.handlers.before_agent_start({}, broken);
+    failed.handlers.turn_start();
+    await failed.call();
+    await failed.handlers.agent_before_settle(settle);
+  }
+  assert.equal(attempts, 1);
+  assert.equal(failed.rows("consult").some(row => row.ok === false), true);
+});
+
 test("foldPreActionObservations collapses pure-observe results before an acting result", () => {
   const obs = (id: string, text: string) => [
     { role: "assistant", content: [{ type: "toolCall", id, name: "python", arguments: {} }] },
@@ -760,8 +825,12 @@ test("same-turn tool mount feedback, failure notices, stale notice, and carried 
   assert.match(mounted, /\[tool publish failed: work\/lib\/bad\.py/);
 
   await tools.reflect_component.execute("id", { op: "define", kind: "skill", name: "unused_sk", body: "steps", summary: "unused summary" });
-  python.run = async () => ({ text: "ValueError: boom", error: "ValueError: boom", acted: null, images: [], metrics: {}, truncated: false });
   writeFileSync(join(root, "work", "lib", "flaky.py"), "def flaky():\n    raise ValueError('boom')\n");
+  python.run = async () => ({ text: "ready", acted: null, images: [], metrics: {}, truncated: false, decoratedTools: ["flaky"] });
+  handlers.turn_start();
+  await call();
+  assert.ok(tools.flaky, "decorated tool must publish before invocation");
+  python.run = async () => ({ text: "ValueError: boom", error: "ValueError: boom", acted: null, images: [], metrics: {}, truncated: false });
   await handlers.before_agent_start({});
   for (let i = 0; i < 3; i += 1) {
     handlers.turn_start();
@@ -779,25 +848,26 @@ test("same-turn tool mount feedback, failure notices, stale notice, and carried 
   assert.match(lvl2Text, /Carried from earlier levels \(unverified on L2\)/);
   assert.match(lvl2Text, /COMPONENT NOTICE: tool\/flaky v1 failed 3 consecutive times/);
   assert.match(lvl2Text, /LEVEL COMPLETE: 1 of 3/);
-  assert.match(lvl2Text, /Consolidate reusable patterns into Skill/);
+  assert.match(lvl2Text, /Layer 2 \(Active capabilities & execution\)/);
   const staleRes = textOf((await handlers.before_agent_start({})).message.content);
   assert.doesNotMatch(staleRes, /unused_sk.*has 0 reads/);
   await tools.reflect_component.execute("id", { op: "define", kind: "skill", name: "l2_unused", body: "steps", summary: "l2 unused" });
   game.actions_used = 30;
   const onceStale = textOf((await handlers.before_agent_start({})).message.content);
-  assert.match(onceStale, /COMPONENT NOTICE: skill\/l2_unused v1 has 0 reads across 15 actions/);
+  assert.match(onceStale, /COMPONENT NOTICE: skill\/l2_unused v1 has 0 reads across 30 actions/);
   const twiceStale = textOf((await handlers.before_agent_start({})).message.content);
   assert.doesNotMatch(twiceStale, /l2_unused v1 has 0 reads/);
 
   game.state = "GAME_OVER";
+  game.step = 31;
   python.run = async () => ({ text: "dead", truncated: false, acted: batch({ executed: 1, actions: ["DOWN"], game_over: true, steps: [{
     step: 31, action: "DOWN", tries: 0, same: false, last_try: null, new: false, level: 2, changed: false, death: true, level_up: false,
     source: null, fatal: false, claims_failed: [], claims_held: [], predict_off: null, same_death: 12 }] }), images: [], metrics: {} });
   handlers.turn_start();
   await call();
   const deathText = textOf((await handlers.before_agent_start({})).message.content);
-  assert.match(deathText, /Fatal transition: step 31, action DOWN \(REPEATS death at step 12\)/);
-  assert.match(deathText, /Layer 2 \(Active capabilities & execution\):/);
+  assert.match(deathText, /GAME_OVER: this attempt FAILED/);
+  assert.match(deathText, /Trajectory evidence:\nstep 31: DOWN/);
 });
 
 test("prime P1 publishes TASK @tool, binds the skill, and exposes harness RPC", async () => {
@@ -1216,7 +1286,9 @@ test("stuck audits obey cooldown and per-level cap, and Last evolution feedback 
   // Context hook live-injects [verify: ...] onto the state message
   const stateMsg = { role: "custom", customType: STATE_TYPE, content: [{ type: "text", text: "state header" }] };
   const ctxOut = handlers.context({ messages: [stateMsg] }, { model: { contextWindow: 128000 } });
-  assert.match(ctxOut.messages[0].content[0].text, /MEMORY rules v1: Confirmed: UP moves \[verify: move_ok: 2\/3 held, 1 failed/);
+  // A failed verify rule is contradicted; its body must not remain authoritative in the live panel.
+  assert.match(ctxOut.messages[0].content[0].text, /\[CONTRADICTED\] rules v1/);
+  assert.doesNotMatch(ctxOut.messages[0].content[0].text, /Confirmed: UP moves/);
 
   // Death records failed attempt, preserves trajectory for consult, shows Last evolution, and flushes replay on shutdown
   game.state = "GAME_OVER";
@@ -1231,7 +1303,7 @@ test("stuck audits obey cooldown and per-level cap, and Last evolution feedback 
   handlers.turn_start();
   await call();
   const deathText = textOf((await handlers.before_agent_start({})).message.content);
-  assert.match(deathText, /Last evolution \(L1 s30\): memory\/rules v1 -> \[verify: move_ok: 2\/3 held/);
+  assert.match(deathText, /Last evolution \(L1 s60\): memory\/rules v1 -> \[verify: move_ok: 2\/3 held/);
   assert.match(deathText, /diff=4 cells box=\[1,1,2,2\]/);
 
   let consultBriefing = "";
@@ -1241,7 +1313,7 @@ test("stuck audits obey cooldown and per-level cap, and Last evolution feedback 
       return { result: async () => ({ content: [{ type: "text", text: "try LEFT" }], stopReason: "stop", usage: { input: 10, output: 5, totalTokens: 15 } }) };
     } } };
   await tools.consult.execute("id", { name: "reframer", question: "Why death?" }, undefined, undefined, consultCtx);
-  assert.match(consultBriefing, /s35 DOWN DEATH/);
+  assert.match(consultBriefing, /s35 DOWN try0 DEATH/);
 
   handlers.session_shutdown();
   assert.match(readFileSync(join(root, "work", "replay", "level_1.md"), "utf8"), /## Layer 2: Active capabilities & execution/);
@@ -1687,6 +1759,81 @@ test("repair round is withheld for short deadlines and error-free rounds, and sa
   }
 });
 
+test("timed-out Evolution preserves corrective quota and retries with fast repair after cooldown", async () => {
+  const previous = process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+  process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = "15";
+  try {
+    const { handlers, game, python, rows, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
+    await handlers.before_agent_start({});
+    handlers.turn_start();
+    game.state = "GAME_OVER"; game.step = 2; game.actions_used = 2;
+    python.next = batch({ executed: 1, actions: ["UP"], game_over: true, steps: [{
+      step: 2, level: 1, action: "UP", death: true, new: false, changed: false,
+      claims_failed: [], claims_held: [],
+    }] });
+    await call();
+    let attempts = 0, fastPrompt = "";
+    const ctx: any = { model: { id: "same-model", contextWindow: 102400 }, modelRegistry: {
+      streamSimple: (_model: any, input: any) => {
+        attempts += 1;
+        if (attempts === 1) return { result: () => new Promise(() => {}) };
+        fastPrompt = input.messages[0].content[0].text;
+        return { result: async () => ({ role: "assistant", stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } },
+        ] }) };
+      },
+    } };
+    await handlers.before_agent_start({}, ctx);
+    assert.equal(rows("evolution_round").at(-1).exit_reason, "timeout");
+    game.step = 4; game.actions_used = 4;
+    await handlers.before_agent_start({}, ctx);
+    assert.equal(attempts, 1, "cooldown suppresses an immediate retry");
+    assert.equal(rows("audit_gate").at(-1).total, 0, "failed audit does not spend a corrective slot");
+    game.step = 6; game.actions_used = 6;
+    await handlers.before_agent_start({}, ctx);
+    assert.equal(attempts, 2, "the same failed boundary is retryable");
+    assert.match(fastPrompt, /FAST_REPAIR/);
+    assert.equal(rows("evolution_round").at(-1).decision, "no_change");
+    game.step = 7; game.actions_used = 7;
+    await handlers.before_agent_start({}, ctx);
+    assert.equal(rows("audit_gate").at(-1).total, 1, "successful no_change spends one corrective slot");
+  } finally {
+    if (previous === undefined) delete process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+    else process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = previous;
+  }
+});
+
+test("two Evolution timeouts expose the emergency demote path without spending quota", async () => {
+  const previous = process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+  process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = "10";
+  try {
+    const { handlers, game, python, rows, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
+    await handlers.before_agent_start({}); handlers.turn_start();
+    game.state = "GAME_OVER"; game.step = 2; game.actions_used = 2;
+    python.next = batch({ executed: 1, actions: ["UP"], game_over: true, steps: [{
+      step: 2, level: 1, action: "UP", death: true, new: false, changed: false,
+      claims_failed: [], claims_held: [],
+    }] });
+    await call();
+    let attempts = 0;
+    const ctx: any = { model: { id: "same-model" }, modelRegistry: { streamSimple: () => {
+      attempts += 1;
+      return { result: () => new Promise(() => {}) };
+    } } };
+    await handlers.before_agent_start({}, ctx);
+    game.step = 6; game.actions_used = 6;
+    const opened = await handlers.before_agent_start({}, ctx);
+    assert.equal(attempts, 2);
+    assert.equal(rows("audit_gate").at(-1).total, 0);
+    assert.equal(rows("evolution_recovery").at(-1).task_emergency_demote_enabled, true);
+    const panel = textOf(handlers.context({ messages: [opened.message] }, { model: { contextWindow: 102400 } }).messages.at(-1).content);
+    assert.match(panel, /EMERGENCY REPAIR:.*reflect_component.*demote|EMERGENCY REPAIR:.*reflect_component.*retire/);
+  } finally {
+    if (previous === undefined) delete process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+    else process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = previous;
+  }
+});
+
 test("repeat_mismatch is included in the next evolution component use", async () => {
   const root = mkdtempSync(join(tmpdir(), "mismatch-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
@@ -1859,7 +2006,7 @@ test("Phase 2 cross-level health failure isolates game tool and archives local a
   const latest = new LayeredComponents(join(root, "harness", "components"));
   assert.equal(latest.current("memory", "local")?.status, "dormant");
   assert.equal(latest.current("tool", "broken")?.status, "variant_broken");
-  assert.equal(rows("tool_health_check")[0].ok, false);
+  assert.equal(rows("tool_health_check")[0].runtime_ok, false);
   assert.equal(rows("cross_level_delta").length, 1);
 });
 
@@ -2151,7 +2298,7 @@ test("calibrated context overflow protection triggers earlier eviction/compactio
   assert.ok(rows("evict").length + rows("compact").length >= 1, "expected calibrated evict or compact");
 
   // Single indivisible latest state block cannot be evicted/compacted away, so before_provider_request clamps max_tokens
-  handlers.context({ messages: [stateMsg("m".repeat(58000))] }, modelCtx);
+  handlers.context({ messages: [stateMsg("m".repeat(100000))] }, modelCtx);
   const adapted = handlers.before_provider_request({ payload: {} }, modelCtx);
   assert.ok(adapted.max_tokens < 4096 && adapted.max_tokens >= 512, `expected clamped max_tokens < 4096, got ${adapted.max_tokens}`);
 });
@@ -2611,7 +2758,7 @@ test("rejected action does not reset the observation cycle", async () => {
 });
 
 
-test("reasoning projection is restricted to opted-in AZ Qwen parent context", () => {
+test("opted-in reasoning projection removes plain thinking across providers", () => {
   const messages: any[] = [];
   for (let i = 0; i < 5; i++) {
     messages.push({ role: "assistant", stopReason: "toolUse", content: [{ type: "thinking", thinking: "x".repeat(7000) }, { type: "toolCall", id: `p${i}`, name: "python" }] });
@@ -2626,7 +2773,11 @@ test("reasoning projection is restricted to opted-in AZ Qwen parent context", ()
   assert.equal(enabled[4].content.length, 2);
   assert.equal(messages[0].content.length, 2);
   const other = setup({ ...options, reasoningProjection: true }).handlers.context({ messages }, { model: { ...model, provider: "other" } }).messages;
-  assert.equal(other[0].content.length, 2);
+  assert.equal(other[0].content.length, 1);
+  const encrypted = structuredClone(messages);
+  encrypted[0].content[0].signature = "opaque";
+  const protectedResult = setup({ ...options, reasoningProjection: true }).handlers.context({ messages: encrypted }, { model: { ...model, provider: "other" } }).messages;
+  assert.equal(protectedResult[0].content.length, 2);
 });
 
 
@@ -2663,7 +2814,23 @@ test("skill function references bind and remain stale after tool retirement", as
 });
 
 
-test("cross-level health check accepts an unknown result", async () => {
+test("cross-level health check keeps required-argument tools on probation without a frame probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "variant-required-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "inspect_target", "def inspect_target(target): return target", "inspect_target(target)", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call, rows } = setup({ root, harnessProfile: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  python.run = async () => ({ text: "[health_check:requires_arguments]", acted: null, metrics: {}, images: [] });
+  await handlers.before_agent_start({});
+  const latest = new LayeredComponents(join(root, "harness", "components"));
+  assert.equal(latest.current("tool", "inspect_target")?.status, "probation");
+  assert.equal(rows("tool_health_check")[0].verdict, "probation_warn");
+});
+
+test("cross-level health check quarantines a tool that returns an unknown result", async () => {
   const root = mkdtempSync(join(tmpdir(), "variant-unknown-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("define", "tool", "uncertain", "def uncertain(): return None", "uncertain()", undefined, undefined, { scope: "game" });
@@ -2672,11 +2839,12 @@ test("cross-level health check accepts an unknown result", async () => {
   game.level = 2; game.levels_completed = 1;
   python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
   await call();
-  python.run = async (code: string) => ({ text: "None", error: code.includes("empty tool result") ? "empty tool result" : undefined, acted: null, metrics: {}, images: [] });
+  python.run = async () => ({ text: "None", acted: null, metrics: {}, images: [],
+    toolOutputs: [{ name: "uncertain", value: "None", empty: true, state_hash: "state-2" }] });
   await handlers.before_agent_start({});
   const latest = new LayeredComponents(join(root, "harness", "components"));
-  assert.equal(latest.current("tool", "uncertain")?.status, "active");
-  assert.equal(rows("tool_health_check")[0].ok, true);
+  assert.equal(latest.current("tool", "uncertain")?.status, "semantic_suspect");
+  assert.equal(rows("tool_health_check")[0].verdict, "semantic_suspect");
 });
 
 

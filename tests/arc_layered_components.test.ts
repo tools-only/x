@@ -63,6 +63,25 @@ test("component lifecycle stats split by level, record witnesses, and persist ac
   assert.equal(reopened.stats("skill", "probe")?.total.reads, 1);
 });
 
+test("tool utility counters distinguish levels, persist, and preserve invocation outcomes", () => {
+  const root = mkdtempSync(join(tmpdir(), "layered-utility-"));
+  const store = new LayeredComponents(root);
+  store.reflect("add", "tool", "probe", "def probe():\n  return 1", "probe()");
+  for (let step = 1; step <= 3; step += 1)
+    store.recordInvocation("tool", "probe", 1, step, { ok: true, action_producing: false });
+  store.recordToolUtility("probe", 1, 3, { manualRescan: true });
+  store.recordToolUtility("probe", 1, 3, { manualRescan: true, semanticAnomaly: true });
+  store.recordInvocation("tool", "probe", 2, 4, { ok: false, witness: "unexpected result" });
+  store.recordToolUtility("probe", 2, 5, { newState: true });
+  const stats = new LayeredComponents(root).stats("tool", "probe")!;
+  assert.deepEqual([stats.by_level["1"].invocations, stats.by_level["1"].ok, stats.by_level["1"].action_producing], [3, 3, 0]);
+  assert.deepEqual([stats.by_level["1"].post_call_new_states ?? 0, stats.by_level["1"].post_call_manual_rescans, stats.by_level["1"].semantic_anomalies], [0, 2, 1]);
+  assert.deepEqual([stats.by_level["2"].invocations, stats.by_level["2"].failures, stats.by_level["2"].post_call_new_states], [1, 1, 1]);
+  assert.deepEqual([stats.total.post_call_new_states, stats.total.post_call_manual_rescans, stats.total.semantic_anomalies], [1, 2, 1]);
+  assert.equal(stats.total.invocations, 4);
+  assert.equal(stats.total.action_producing, 0);
+});
+
 test("memory verify validates rules, hashes canonically, and restores prior verify expressions", () => {
   const root = mkdtempSync(join(tmpdir(), "layered-verify-"));
   const store = new LayeredComponents(root);
@@ -106,11 +125,11 @@ test("normalizeVerifyExpr formats {when, assert} and wraps unscoped action-guard
   store.reflect("promote", "memory", "rule", undefined, "", undefined, undefined, { last_promoted_level: 1 });
   store.onLevelTransition(1, 2);
   assert.equal(store.current("memory", "local")?.status, "dormant");
-  assert.equal(store.current("memory", "rule")?.status, "provisional");
-  assert.equal(store.current("tool", "scanner")?.status, "active");
+  assert.equal(store.current("memory", "rule")?.status, "probation");
+  assert.equal(store.current("tool", "scanner")?.status, "probation");
+  store.updateProof("rule", 2, { "1": { support: 4, counter: 0 }, "2": { support: 1, counter: 0 } });
+  assert.equal(store.current("memory", "rule")?.status, "probation");
   store.updateProof("rule", 2, { "1": { support: 4, counter: 0 }, "2": { support: 2, counter: 0 } });
-  assert.equal(store.current("memory", "rule")?.status, "provisional");
-  store.updateProof("rule", 2, { "1": { support: 4, counter: 0 }, "2": { support: 3, counter: 0 } });
   assert.equal(store.current("memory", "rule")?.status, "confirmed");
   store.updateProof("rule", 2, { "2": { support: 3, counter: 1 } });
   assert.equal(store.current("memory", "rule")?.status, "contradicted");
@@ -119,6 +138,59 @@ test("normalizeVerifyExpr formats {when, assert} and wraps unscoped action-guard
   assert.equal(store.current("memory", "rule")?.status, "active");
   assert.equal(store.read("memory", "rule", 1).body, "rule");
  });
+
+test("cross-level probation applies to carried tools, skills and memories without replacing their versions", () => {
+  const root = mkdtempSync(join(tmpdir(), "layered-probation-"));
+  const store = new LayeredComponents(root);
+  store.reflect("add", "tool", "probe", "def probe():\n  return 1", "probe()");
+  store.reflect("add", "skill", "method", "Use probe() when relevant", "method");
+  store.reflect("add", "memory", "prior", "working hypothesis", "", undefined, { rule: "True" }, { scope: "game" });
+  store.reflect("add", "memory", "local", "local hypothesis");
+  store.reflect("add", "prompt", "global_hint", "short instruction", "", undefined, undefined, { scope: "game" });
+  store.onLevelTransition(1, 2);
+  const reopened = new LayeredComponents(root);
+  for (const kind of ["tool", "skill", "memory"] as Kind[]) {
+    const name = kind === "tool" ? "probe" : kind === "skill" ? "method" : "prior";
+    const item = reopened.current(kind, name)!;
+    assert.equal(item.status, "probation");
+    assert.equal(item.version, 1);
+    assert.equal(item._host?.auto_scope?.probation_level, 2);
+    assert.equal(item.scope, "game");
+  }
+  assert.equal(reopened.current("memory", "local")?.status, "dormant");
+  assert.equal(reopened.current("prompt", "global_hint")?.status, "active");
+  reopened.markStatus("tool", "probe", "active");
+  reopened.onLevelTransition(2, 2);
+  assert.equal(reopened.current("tool", "probe")?.status, "active");
+  assert.equal(reopened.current("tool", "probe")?._host?.auto_scope?.probation_level, 2);
+});
+
+test("probationary memory needs current-level verify proof; a counterexample stays contradicted", () => {
+  const root = mkdtempSync(join(tmpdir(), "layered-memory-proof-"));
+  const store = new LayeredComponents(root);
+  store.reflect("add", "memory", "verified", "hypothesis", "", undefined, { rule: "True" }, { scope: "game" });
+  store.reflect("add", "memory", "plain", "unverified hypothesis", "", undefined, undefined, { scope: "game" });
+  store.reflect("add", "memory", "disproved", "another hypothesis", "", undefined, { rule: "True" }, { scope: "game" });
+  store.onLevelTransition(1, 2);
+  const prior = { "1": { support: 4, counter: 0 } };
+  store.updateProof("verified", 1, { ...prior, "2": { support: 4, counter: 0 } });
+  assert.equal(store.current("memory", "verified")?.status, "probation");
+  store.updateProof("verified", 2, { ...prior, "2": { support: 1, counter: 0 } });
+  assert.equal(store.current("memory", "verified")?.status, "probation");
+  store.updateProof("plain", 2, { "2": { support: 3, counter: 1 } });
+  assert.equal(store.current("memory", "plain")?.status, "probation");
+  store.updateProof("disproved", 2, { "2": { support: 0, counter: 1 } });
+  assert.equal(store.current("memory", "disproved")?.status, "contradicted");
+  store.updateProof("verified", 2, { ...prior, "2": { support: 2, counter: 0 } });
+  assert.equal(store.current("memory", "verified")?.status, "confirmed");
+  assert.equal(store.current("memory", "verified")?._host?.auto_scope?.probation_level, 2);
+  store.updateProof("verified", 2, { ...prior, "2": { support: 2, counter: 1 } });
+  assert.equal(store.current("memory", "verified")?.status, "contradicted");
+  const version = store.current("memory", "verified")?.version;
+  store.updateProof("verified", 2, { ...prior, "2": { support: 3, counter: 0 } });
+  assert.equal(new LayeredComponents(root).current("memory", "verified")?.status, "contradicted");
+  assert.equal(store.current("memory", "verified")?.version, version);
+});
 
 test("orchestration kind defaults to L5 game scope, enforces <=800 chars, and versions/restores cleanly", () => {
   const root = mkdtempSync(join(tmpdir(), "layered-orch-"));

@@ -13,11 +13,12 @@ import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChec
 import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
-import { LayeredComponents, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
+import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
 import { boardInventory, recordFrameColorChanges } from "./arc_layered_inventory.ts";
 
 import { LayeredArchive, foldRecoverably } from "./arc_layered_archive.ts";
 import { SettledReasoningProjection } from "./arc_layered_reasoning.ts";
+import { continuitySnapshot, renderContinuitySnapshot, type CompactionWatermark } from "./arc_layered_context.ts";
 
 export const STATE_TYPE = "arc-layered-state";
 export const MEMORY_TYPE = "arc-layered-memory";
@@ -54,7 +55,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   observeLimitPerCycle?: number;
   flags?: { expect?: boolean; graph?: boolean; work?: boolean; model?: boolean; tags?: boolean; claims?: boolean } };
 type Python = Pick<LayeredPython, "init" | "run" | "state" | "close" | "takeMiniReview" | "setMaxActionsPerCall" | "runCompletionCheck">
-  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable">>;
+  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec">>;
 type Content = Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 type AttemptMetrics = { py_calls: number; py_errors: number; truncated: number; observe_limits: number; errors: string[] };
 type CycleMetrics = { python_calls: number; observation_calls: number; actions: number; frame_changes: number; errors: number };
@@ -569,12 +570,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const reasoningProjection = new SettledReasoningProjection();
   const appliedFolds = options.monotonicFold && !options.recoverableFold ? new Map<string, any[]>() : undefined;
   let actedThisTurn = false, observeCallsThisTurn = 0, observeLimitHitThisTurn = false, consecutiveObserveTurns = 0;
+  let reframerRecommendedAtCycle = -1, observationCycle = 0, voluntaryReframerAtCycle = -1;
+  let hostReframerBriefing = "";
+  const hostAutoConsultsByLevel = new Map<number, number>();
   let toolBuildFreeUsedThisTurn = false;
   let consecutiveLengthStops = 0, currentRequestOutputTokens = options.outputTokens;
   let activeHarnessCall: string | null = null;
   const maxLengthRecoveries = options.maxLengthRecoveries ?? Number(process.env.ARC_LAYERED_MAX_LENGTH_RECOVERIES ?? 2);
   let endReason: string | undefined, lastStop: string | undefined, pending: ActionBatch | null = null;
   let shownFrame: number[][] | null = null, shownLevel = 0;
+  let lastStateDigest = "";
   const boardInventoryEnabled = options.boardInventory ?? Boolean(options.harnessProfile);
   const levelChangedColors = new Set<number>();
   let lastSkillIndex = "";
@@ -585,6 +590,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let boundaryReviewsThisLevel: Array<{ step: number; boundary: string; decision: string; exit_reason: string; mutations: string[]; note: string }> = [];
   let lastConsultOnLevel: { name: string; step: number; question: string; answer: string } | null = null;
   const quarantinedStrategies = new Set<string>();
+  const semanticLast = new Map<string, { hash: string; value: string }>();
+  const pendingReadOnlyTools = new Set<string>();
   function isCurrentLevelModelWorking(modelSnap: any, level: number): boolean {
     if (!modelSnap || modelSnap.error) return false;
     const key = String(level);
@@ -634,7 +641,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const orchItem = live.find(item => item.kind === "orchestration");
     const parsed = orchItem ? parseLoopSpec(orchItem.body) : undefined;
     return effectiveLoopSpec(primeP3 && orchItem?._host?.binding_state === "invalid_fallback" && compiledLoop
-      ? { ...parsed, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check }
+      ? { ...parsed, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check,
+          state_tool: compiledLoop.state_tool, reset_policy: compiledLoop.reset_policy, anti_repeat_noop: compiledLoop.anti_repeat_noop,
+          discovery_followup_min: compiledLoop.discovery_followup_min }
       : parsed);
   }
   let compiledLoop: CompiledLoopGraph | undefined;
@@ -648,8 +657,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const invalidJson = item.body.trim().startsWith("{") && Object.keys(parsed).length === 0;
     const completionIsFrameComparison = parsed.completion_check &&
       /^current_frame\.(?:state|level|step|levels_completed)\s*(?:==|!=)\s*(?:'[^']*'|"[^"]*"|\d+)$/.test(parsed.completion_check);
-    const refs = [parsed.method, completionIsFrameComparison ? undefined : parsed.completion_check].filter(Boolean).map(name => {
-      const target = components.list().find(entry => (entry.kind === "tool" || entry.kind === "skill" || entry.kind === "subagent") && entry.name === name && entry.status !== "dormant" && entry.status !== "variant_broken");
+    const refs = [parsed.method, completionIsFrameComparison ? undefined : parsed.completion_check, parsed.state_tool].filter(Boolean).map(name => {
+      const target = components.list().find(entry => (entry.kind === "tool" || entry.kind === "skill" || entry.kind === "subagent") && entry.name === name && entry.status !== "dormant" && entry.status !== "variant_broken" && entry.status !== "semantic_suspect");
       return { kind: target?.kind ?? "tool" as Kind, name: name!, version: target?.version, resolved: Boolean(target) };
     });
     const missing = refs.filter(ref => !ref.resolved);
@@ -766,16 +775,14 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
 
     if (explicitLoop && decision.kind === "brake" && loopBrakeAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       if (correctiveAudits < 8 && state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
-        loopBrakeAuditedLevel = state.level;
-        correctiveAudits += 1; lastAnyAuditStep = state.step;
-        const receipt = await runBoundaryEvolution("loop_brake", levelSteps, state, state.level, ctx);
+        const receipt = await runCorrectiveEvolution("loop_brake", levelSteps, state, ctx,
+          () => { loopBrakeAuditedLevel = state.level; });
         if (receipt) pendingLoopEvolutionReceipt = receipt;
       }
     } else if (explicitLoop && decision.kind === "completed" && spec.completion_check && loopGoalAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
-      loopGoalAuditedLevel = state.level;
       if (correctiveAudits < 8) {
-        correctiveAudits += 1; lastAnyAuditStep = state.step;
-        const receipt = await runBoundaryEvolution("loop_goal_completed", levelSteps, state, state.level, ctx);
+        const receipt = await runCorrectiveEvolution("loop_goal_completed", levelSteps, state, ctx,
+          () => { loopGoalAuditedLevel = state.level; });
         if (receipt) pendingLoopEvolutionReceipt = receipt;
       }
     }
@@ -1088,7 +1095,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   python.harnessEnabled = primeP1 || primeP2 || primeP3 || primeP4;
   if (components) python.toolAvailable = name => {
     const item = components.current("tool", name);
-    return !item || (!item.retired && item.status !== "dormant" && item.status !== "variant_broken");
+    return !item || (!item.retired && item.status !== "dormant" && item.status !== "variant_broken" && item.status !== "semantic_suspect");
   };
   const requests = new RequestTrace(row => write("request-events.jsonl", row), () => python.state().actions_used);
   let request: string | undefined;
@@ -1097,6 +1104,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let calibratedRatio = 1.0;
   let calibratedOverhead = 0;
   let calibratedSamples = 0;
+  const ratioWindow: number[] = [];
+  const watermarkPath = join(store, "compaction-watermark.json");
+  let watermark: CompactionWatermark = { compactedCutIndex: 0, compactedAtDecision: -100,
+    compactedAtSegment: -1, triggerThreshold: 0, resumeTarget: 0, minDecisionsBetweenCompacts: 6, snapshot: null };
+  if (existsSync(watermarkPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(watermarkPath, "utf8"));
+      if (Number.isInteger(saved.compactedCutIndex) && saved.compactedCutIndex >= 0) watermark = saved;
+    } catch { /* A missing or partial checkpoint cannot replace the canonical session. */ }
+  }
 
   const softLimit = () => Date.now() - segmentStart >= options.segmentSeconds * 1000 ? "soft_time"
     : segmentTokens >= options.segmentTokens ? "soft_tokens" : undefined;
@@ -1195,6 +1212,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const compact = Boolean(opts?.compact);
     const rich = Boolean(opts?.richWindow);
     const layer1: string[] = [];
+    const atomicSource = auditLevel === finishedLevelNumber && finishedLevelSteps.length ? finishedLevelSteps : levelSteps;
+    const atomic = atomicSource.filter(fact => fact.level === auditLevel);
+    const top = new Map<number, StepFact>();
+    for (const fact of [...atomic].sort((a, b) =>
+      Number(b.level_up) * 10000 + Number(b.death) * 1000 + Number(b.new) * 100 + (b.causal_changed_cells ?? b.changed_cells ?? 0)
+      - Number(a.level_up) * 10000 - Number(a.death) * 1000 - Number(a.new) * 100 - (a.causal_changed_cells ?? a.changed_cells ?? 0)).slice(0, 8)) top.set(fact.step, fact);
+    for (const fact of atomic.slice(-4)) top.set(fact.step, fact);
+    if (top.size) layer1.push("- Atomic Evidence Ledger (preserved across RESET):\n" +
+      [...top.values()].sort((a, b) => a.step - b.step).map(fact =>
+        `  s${fact.step} a${fact.attempt_id ?? 0} ${fact.before_hash ?? "?"} --${fact.action}--> ${fact.after_hash ?? "?"} causal=${fact.causal_changed_cells ?? fact.changed_cells ?? 0}${fact.is_reset ? " RESET boundary" : ""}${fact.level_up ? " LEVEL_UP" : ""}`).join("\n"));
     if (boundary === "game_over" && steps.length) {
       const dead = [...steps].reverse().find(f => f.death) ?? steps.at(-1)!;
       const tail = steps.slice(-4).map(f => `s${f.step} ${f.action}${f.death ? " DEATH" : ""}`).join(" -> ");
@@ -1311,9 +1338,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     ].join("\n");
     const diagBlock = [layer2, ...legibilityLines].filter(Boolean).join("\n");
     if (rich) {
-      const diagPart = diagBlock.slice(0, Math.min(3500, limit));
-      const taskBudget = Math.max(400, limit - diagPart.length - 1);
-      return [diagPart, taskBlock.slice(0, taskBudget)].filter(Boolean).join("\n");
+      const taskPart = taskBlock.slice(0, Math.max(400, Math.floor(limit * 0.6)));
+      return [taskPart, diagBlock.slice(0, Math.max(0, limit - taskPart.length - 1))].filter(Boolean).join("\n");
     }
     return [taskBlock, diagBlock].filter(Boolean).join("\n").slice(0, limit);
   }
@@ -1333,6 +1359,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       events.push(`LENGTH RECOVERY (${consecutiveLengthStops}/${maxLengthRecoveries}): the previous reply hit the output token limit before calling a tool. Output minimal reasoning and call python now.`);
     }
     if (evoOpts?.evolutionReceipt) events.push(evoOpts.evolutionReceipt);
+    if (lastStateDigest && batch?.executed) events.push(lastStateDigest);
     if (evoOpts?.methodLine) events.push(evoOpts.methodLine);
     if (evoOpts?.loopLine) events.push(evoOpts.loopLine);
     let inventoryShown = false;
@@ -1633,6 +1660,42 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }), batch = outcome.acted, state = python.state();
       activeHarnessCall = previousActiveHarnessCall;
       attemptMetrics.py_calls += 1;
+      lastStateDigest = outcome.stateDigest ?? "";
+      if (pendingReadOnlyTools.size && /\.segmentation\b|\bsegment\s*\(/.test(params.code)) {
+        for (const name of pendingReadOnlyTools) {
+          components?.recordToolUtility(name, state.level, state.step, { manualRescan: true });
+          log("tool_manual_rescan", { name, level: state.level, step: state.step });
+        }
+      }
+      if (batch?.executed && pendingReadOnlyTools.size) {
+        const newState = Boolean(batch.steps?.some(fact => fact.new));
+        for (const name of pendingReadOnlyTools) components?.recordToolUtility(name, state.level, state.step, { newState });
+        pendingReadOnlyTools.clear();
+      }
+      for (const name of outcome.usedLibs ?? []) if (!batch?.executed) {
+        pendingReadOnlyTools.add(name);
+        if (/\.segmentation\b|\bsegment\s*\(/.test(params.code)) {
+          components?.recordToolUtility(name, state.level, state.step, { manualRescan: true });
+          log("tool_manual_rescan", { name, level: state.level, step: state.step });
+        }
+      }
+      for (const sample of outcome.toolOutputs ?? []) {
+        const item = components?.current("tool", sample.name);
+        if (!item || item.scope !== "game" || item.status === "dormant") continue;
+        const prior = semanticLast.get(sample.name);
+        const zeroVariance = prior && prior.hash !== sample.state_hash && prior.value === sample.value;
+        semanticLast.set(sample.name, { hash: sample.state_hash, value: sample.value });
+        if (sample.empty || zeroVariance) {
+          components?.markStatus("tool", item.name, "semantic_suspect");
+          components?.recordToolUtility(item.name, state.level, state.step, { semanticAnomaly: true });
+          log("tool_semantic_check", { name: item.name, level: state.level, verdict: "semantic_suspect",
+            reason: sample.empty ? "empty_or_unknown" : "zero_variance_across_states", state_hash: sample.state_hash });
+          if (currentLoopSpec.state_tool === item.name) lastStateDigest = "";
+        } else if (item.status === "probation") {
+          components?.markStatus("tool", item.name, "active");
+          log("tool_semantic_check", { name: item.name, level: state.level, verdict: "pass", state_hash: sample.state_hash });
+        }
+      }
       cycleMetrics.python_calls += 1;
       if (outcome.error) {
         attemptMetrics.py_errors += 1;
@@ -1668,6 +1731,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const freeToolBuild = !batch && pub.published.length > 0 && !toolBuildFreeUsedThisTurn;
       if (freeToolBuild) toolBuildFreeUsedThisTurn = true;
       if (batch?.executed) {
+        if (batch?.executed) {
+          reframerRecommendedAtCycle = -1;
+          observationCycle = 0;
+          voluntaryReframerAtCycle = -1;
+          hostReframerBriefing = "";
+        }
         actedThisTurn = true;
         consecutiveObserveTurns = 0;
         idle = 0;
@@ -1761,6 +1830,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           healthCheckPending = true;
           shownTurns.clear();
           cognitiveAudits = correctiveAudits = 0; lastCognitiveStep = lastAnyAuditStep = -Infinity; surpriseSteps.length = 0; consecutiveSurprises = 0; lastPredictionStep = -1; promptRevisionsThisLevel.clear();
+          timeoutsThisLevel = 0; cooldownUntilStep = -Infinity; degradedFastRepairNext = false; taskEmergencyDemoteEnabled = false;
           finishedLevelMetrics = { ...attemptMetrics, errors: [...attemptMetrics.errors] };
           finishedLevelEvolution = lastEvolution ? { ...lastEvolution } : null;
           lastReviewPath = writeLevelReview(options.root, levelSteps[0].level, state, levelSteps, outcome.notes ?? [], reviewExtra);
@@ -1783,6 +1853,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         capabilityContext = readCapabilityContext(options.root);
       }
       let resultText = outcome.text;
+      for (const fact of batch?.steps ?? []) for (const check of fact.verify_failed ?? [])
+        resultText += `\n[VERIFY VIOLATION: ${check} — L${fact.level} s${fact.step} ${fact.action}; inspect the witness before reusing this rule]`;
       for (const p of pub.published)
         resultText += `\n[tool mounted: ${p.name} v${p.version} — callable directly as ${p.name}() or bound tool]`;
       for (const f of pub.failed)
@@ -1796,6 +1868,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         } else {
           observeLimitHitThisTurn = true;
           consecutiveObserveTurns += 1;
+          observationCycle += 1;
           attemptMetrics.observe_limits += 1;
           if (cycleObserveRemaining <= 0) endReason = "observe_limit";
           terminate = true;
@@ -1822,6 +1895,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         consecutiveLengthStops = 0;
         const state = python.state(), used = consultsByLevel.get(state.level) ?? 0;
         if (used >= 2) return { details: {}, isError: true, content: [{ type: "text", text: "consult limit: two per level" }] };
+        if (params.name === "reframer") voluntaryReframerAtCycle = observationCycle;
         const role = params.name === "reframer"
           ? "Give two mutually exclusive explanations covering either the failed mechanism OR the missing win/progress criterion, plus one single-variable discriminating probe with branch outcomes. Cite observed facts and <= 200 words."
           : components.current("subagent", params.name)?.body;
@@ -2108,20 +2182,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
   }
 
+  type EvolutionOutcome = { receipt?: string; committed: boolean; timedOut: boolean };
+  type EvolutionBoundary = "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed" | "semantic_drift" | "observation_offload";
+  let timeoutsThisLevel = 0, cooldownUntilStep = -Infinity, degradedFastRepairNext = false, taskEmergencyDemoteEnabled = false;
   async function runBoundaryEvolution(
-    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed",
+    boundary: EvolutionBoundary,
     steps: StepFact[],
     state: LayeredState,
     auditLevel: number,
     ctx: any,
-    opts?: { metrics?: AttemptMetrics; evolution?: EvolutionRecord | null },
-  ): Promise<string | undefined> {
-    if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return undefined;
-    const timeoutMs = Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 300000);
-    const maxRounds = Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4);
+    opts?: { metrics?: AttemptMetrics; evolution?: EvolutionRecord | null; diagnostic?: string },
+  ): Promise<EvolutionOutcome> {
+    if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return { committed: false, timedOut: false };
+    const fastRepair = degradedFastRepairNext && boundary !== "level_complete";
+    const timeoutMs = fastRepair ? Math.min(90000, Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 90000))
+      : Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 300000);
+    const maxRounds = fastRepair ? 1 : Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4);
     const contextWindow = Number((ctx.model as any)?.contextWindow ?? 102400);
     const maxDossierChars = Math.min(
-      Number(process.env.ARC_LAYERED_EVOLUTION_CONTEXT_CHARS ?? 24000),
+      fastRepair ? 6000 : Number(process.env.ARC_LAYERED_EVOLUTION_CONTEXT_CHARS ?? 24000),
       Math.max(6000, Math.floor(contextWindow * 0.35 * 3)),
     );
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -2152,9 +2231,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change")]), note: Type.String() }) },
     ];
     try {
-      const auditText = dualAudit(boundary, steps, state, auditLevel, {
-        compact: false, richWindow: true, includeInventory: true, metrics: opts?.metrics, evolution: opts?.evolution, emitLog: true, limit: 6000,
-      });
+      const auditText = [dualAudit(boundary, steps, state, auditLevel, {
+        compact: fastRepair, richWindow: !fastRepair, includeInventory: !fastRepair,
+        metrics: opts?.metrics, evolution: opts?.evolution, emitLog: true, limit: fastRepair ? 1800 : 6000,
+      }), opts?.diagnostic].filter(Boolean).join("\n\n");
       const allLive = components.list();
       const nonDormant = allLive.filter(item => item.status !== "dormant" && item.status !== "variant_broken");
       const modelPath = join(options.root, "work", "model.py");
@@ -2186,15 +2266,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           activeItems.push(`${tag} ${formatComponentLine(item)}`);
         }
       }
-      const activeBudget = Math.min(14000, Math.floor(maxDossierChars * 0.25));
+      const activeBudget = Math.min(fastRepair ? 1600 : 14000, Math.floor(maxDossierChars * 0.25));
       const activeText = [slotLine, ...(activeItems.length ? activeItems : ["none"])].join("\n\n").slice(0, activeBudget);
       const headerPart = `Boundary: ${boundary.toUpperCase()} | level ${state.level}/${state.win_levels}, step ${state.step}, state=${state.state}` +
         `${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ") ? `, ${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ")}` : ""} | valid: ${(state.valid_actions ?? []).join(" ")}`;
       const typeCardBlock = python.runtimeTypeCard ? `RUNTIME TYPE CARD (auto-introspected):\n${python.runtimeTypeCard}` : "";
       const windowBudget = Math.max(2000, maxDossierChars - headerPart.length - auditText.length - activeText.length - typeCardBlock.length - 200);
-      const traceSlice = decisionTrace.slice(lastEvoTraceIndex);
-      const decisionWindowText = renderDecisionWindow(traceSlice, windowBudget);
-      const levelCompleteRule = boundary === "level_complete"
+      const traceSlice = fastRepair ? decisionTrace.slice(-5) : decisionTrace.slice(lastEvoTraceIndex);
+      const decisionWindowText = renderDecisionWindow(traceSlice, fastRepair ? Math.min(1200, windowBudget) : windowBudget);
+      const levelCompleteRule = fastRepair
+        ? "Boundary rule (FAST_REPAIR): The previous evolution timed out. You have ONE round. Use the last atomic evidence and suspect component source to make ONE precise repair or demotion, or finish no_change. Do not rescan full frames or rewrite long prose."
+        : boundary === "level_complete"
         ? "Boundary rule (LEVEL_COMPLETE): use at most 1 python_inspect call (or 0 if dossier facts suffice), then compare the final pre-clear and post-action observations to identify a candidate observable win condition and progress measure. Record the evidence and uncertainty, and make the condition an early probe on the next level. Then CONSOLIDATE cross-level strategy — generalize verified mechanics into a coordinate-free scope='game' L3/L4 skill (bindable to orchestration.method), memory rule, scoped @tool, orchestration policy (LoopSpec goal/success criteria), or (only when repeated prediction warrants it) work/model.py (retiring level-only hacks); choose no_change only if reusable game-scope capabilities already cover the supported win-condition and progress evidence as well as the solved mechanics, then call finish_evolution."
         : boundary === "strategy_readiness"
           ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Unknowns / Goal & Progress / Subgoals & Feasibility / Experiment) plus a bounded LoopSpec (goal, max_actions_per_pass, optional completion_check) or a scoped local @tool (returning 'unknown'/None when uncertain) over reactive telemetry; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
@@ -2233,7 +2315,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         roundsRun = round;
         try { writeFileSync(join(store, "heartbeat"), String(Date.now())); } catch {}
         const roundStart = Date.now();
-        const useThinking = lengthRetries === 0 && parentThinking && parentThinking !== "off";
+        const thinking = fastRepair ? (timeoutsThisLevel >= 2 ? "off" : "low") : parentThinking;
+        const useThinking = lengthRetries === 0 && thinking && thinking !== "off";
         const evoPromptEst = Math.ceil(EVOLUTION_SYSTEM_PROMPT.length / 3);
         const calcEvoEst = () =>
           Math.ceil(messages.reduce((s, m) => s + estimateTokens(m), 0) * Math.max(calibratedSamples > 0 ? calibratedRatio : 1.0, 1.35)) +
@@ -2257,7 +2340,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const streamOpts: Record<string, unknown> = {
           signal: controller.signal,
           ...(roundMaxTokens ? { maxTokens: roundMaxTokens } : {}),
-          ...(useThinking ? { reasoning: parentThinking } : {}),
+          ...(useThinking ? { reasoning: thinking } : {}),
         };
         const reply: any = await Promise.race([ctx.modelRegistry.streamSimple(ctx.model, {
           systemPrompt: EVOLUTION_SYSTEM_PROMPT, messages, tools: evoTools,
@@ -2422,20 +2505,47 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         boundaryReviewsThisLevel.push({ step: state.step, boundary, decision: evoDecision, exit_reason: exitReason, mutations: uniqueMutations, note });
       }
       log("evolution_round", { boundary, level: auditLevel, step: state.step, ok: true, decision: evoDecision, exit_reason: exitReason,
-        mutations: uniqueMutations, claimed_decision: claimedDecision, note, rounds: roundsRun, repair_rounds: repairUsed, dossier_chars: dossier.length, ms: Date.now() - started });
-      if (evoDecision === "incomplete" && !uniqueMutations.length) return undefined;
+        mode: fastRepair ? "fast_repair" : "standard", mutations: uniqueMutations, claimed_decision: claimedDecision,
+        note, rounds: roundsRun, repair_rounds: repairUsed, dossier_chars: dossier.length, ms: Date.now() - started });
+      if (evoDecision === "incomplete" && !uniqueMutations.length) return { committed: false, timedOut: false };
       const mutSummary = uniqueMutations.length ? ` [${uniqueMutations.join(", ")}]` : "";
       const samplePart = verifiedToolSample ? ` (verified output: ${verifiedToolSample})` : "";
-      return `EVOLUTION (${boundary}): ${evoDecision}${mutSummary}${samplePart}${note ? ` — ${note}` : ""}`;
+      return { committed: true, timedOut: false,
+        receipt: `EVOLUTION (${boundary}): ${evoDecision}${mutSummary}${samplePart}${note ? ` — ${note}` : ""}` };
     } catch (error) {
       lastEvoTraceIndex = decisionTrace.length;
+      const timedOut = controller.signal.aborted;
       log("evolution_round", { boundary, level: auditLevel, step: state.step, ok: false,
-        exit_reason: controller.signal.aborted ? "timeout" : "error", error: String(error).slice(0, 200),
-        mutations: [...new Set(mutations)], rounds: roundsRun, repair_rounds: repairUsed, ms: Date.now() - started });
-      return mutations.length ? `EVOLUTION (${boundary}): partial [${[...new Set(mutations)].join(", ")}]` : undefined;
+        exit_reason: timedOut ? "timeout" : "error", mode: fastRepair ? "fast_repair" : "standard",
+        error: String(error).slice(0, 200), mutations: [...new Set(mutations)], rounds: roundsRun,
+        repair_rounds: repairUsed, ms: Date.now() - started });
+      return { committed: mutations.length > 0, timedOut,
+        ...(mutations.length ? { receipt: `EVOLUTION (${boundary}): partial [${[...new Set(mutations)].join(", ")}]` } : {}) };
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function runCorrectiveEvolution(boundary: EvolutionBoundary, steps: StepFact[], state: LayeredState,
+    ctx: any, onCommit?: () => void): Promise<string | undefined> {
+    if (state.step < cooldownUntilStep) return undefined;
+    const outcome = await runBoundaryEvolution(boundary, steps, state, state.level, ctx);
+    if (outcome.committed) {
+      correctiveAudits += 1;
+      lastAnyAuditStep = state.step;
+      timeoutsThisLevel = 0;
+      degradedFastRepairNext = false;
+      onCommit?.();
+      log("evolution_quota", { boundary, level: state.level, step: state.step, committed: correctiveAudits });
+    } else if (outcome.timedOut) {
+      timeoutsThisLevel += 1;
+      cooldownUntilStep = state.step + 4;
+      degradedFastRepairNext = true;
+      taskEmergencyDemoteEnabled = timeoutsThisLevel >= 2;
+      log("evolution_recovery", { boundary, level: state.level, step: state.step, timeouts_this_level: timeoutsThisLevel,
+        cooldown_until_step: cooldownUntilStep, fast_repair_next: true, task_emergency_demote_enabled: taskEmergencyDemoteEnabled });
+    }
+    return outcome.receipt;
   }
 
   if (options.notebook) pi.registerTool({ name: "notebook", label: "notebook", executionMode: "sequential",
@@ -2464,10 +2574,19 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       healthCheckPending = false;
       for (const item of components.list("tool").filter(item => item.scope === "game" && item.status !== "dormant")) {
         const fn = item.summary.replace(/\(\)$/, "");
-        const code = `import inspect\nimport ${item.name}\nf = ${item.name}.${fn}\nsig = inspect.signature(f)\nrequired = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]\nif not required:\n    f()`;
+        const code = `import inspect\nimport ${item.name}\nf = ${item.name}.${fn}\nsig = inspect.signature(f)\nrequired = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]\nif required:\n    print('[health_check:requires_arguments]')\nelse:\n    f()`;
         const check = await python.run(code, undefined, { forbidActions: true, parentReadonlyTools: true });
-        if (check.error) components.reflect("revise", "tool", item.name, item.body, item.summary, undefined, undefined, { status: "variant_broken" });
-        log("tool_health_check", { name: item.name, level: python.state().level, ok: !check.error, error: check.error });
+        const symbols = structuralSnapshot(python.state()).symbols;
+        const referenced = [...item.body.matchAll(/\b(?:cell|pixel|symbol|color)\s*(?:==|!=)\s*(\d+)\b/g)].map(match => Number(match[1]));
+        const missing = referenced.filter(symbol => !symbols.includes(symbol));
+        const requiresArguments = check.text?.includes("[health_check:requires_arguments]") ?? false;
+        const result = check.toolOutputs?.find(row => row.name === item.name);
+        const empty = Boolean(result?.empty) || /^(?:none|null|unknown|\{\}|\[\])$/i.test((result?.value ?? check.text ?? "").trim());
+        const verdict = check.error ? "variant_broken" : missing.length || empty ? "semantic_suspect" : requiresArguments ? "probation_warn" : "pass";
+        if (verdict !== "probation_warn") components.markStatus("tool", item.name, verdict === "pass" ? "active" : verdict);
+        log("tool_health_check", { name: item.name, level: python.state().level, verdict,
+          runtime_ok: !check.error && !requiresArguments, missing_referenced_symbols: missing,
+          output_empty_or_null: empty, error: check.error ?? null });
       }
       if (primeP1 || primeP2) refreshSkills();
     }
@@ -2478,6 +2597,31 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false;
     endReason = lastStop = undefined;
     const batch = pending;
+    const pendingHostBriefing = hostReframerBriefing;
+    hostReframerBriefing = "";
+    if (consecutiveObserveTurns >= 2 && reframerRecommendedAtCycle < 0 && options.consult !== false) {
+      reframerRecommendedAtCycle = observationCycle;
+      log("epistemic_instability", { level: python.state().level, step: python.state().step,
+        reason: "consecutive_observe_limits", cycles: observationCycle });
+    }
+    if (reframerRecommendedAtCycle >= 0 && observationCycle > reframerRecommendedAtCycle
+      && voluntaryReframerAtCycle < reframerRecommendedAtCycle && options.consult !== false && consultTool
+      && (hostAutoConsultsByLevel.get(python.state().level) ?? 0) < 1
+      && (consultsByLevel.get(python.state().level) ?? 0) < 2 && ctx?.model && ctx?.modelRegistry?.streamSimple) {
+      const state = python.state();
+      hostAutoConsultsByLevel.set(state.level, 1);
+      const snapshot = continuitySnapshot(state, levelSteps, []);
+      const question = `Repeated observation limits on the unchanged state. Reframe the evidence and propose one discriminating probe.\n${renderContinuitySnapshot(snapshot)}`;
+      try {
+        const response = await consultTool.execute("host-reframer", { name: "reframer", question }, undefined, undefined, ctx);
+        if (!response.isError) {
+          hostReframerBriefing = ((response.content ?? []) as any[]).filter(part => part.type === "text").map(part => String(part.text)).join("\n").slice(0, 1000);
+          log("host_reframer", { level: state.level, step: state.step, ok: true, chars: hostReframerBriefing.length });
+        } else log("host_reframer", { level: state.level, step: state.step, ok: false });
+      } catch (error) {
+        log("host_reframer", { level: state.level, step: state.step, ok: false, error: String(error).slice(0, 200) });
+      }
+    }
     if (batch?.executed) {
       cycleMetrics = freshCycleMetrics();
       cycleMetrics.python_calls = 1;
@@ -2501,26 +2645,27 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const canRun = state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0;
       log("audit_gate", { level: state.level, step: state.step, cognitive: cognitiveAudits, total: correctiveAudits,
         last_cognitive_step: Number.isFinite(lastCognitiveStep) ? lastCognitiveStep : null, candidate: cognitiveBoundary,
-        can_run: canRun, corrective_limit_reached: correctiveAudits >= 8, cognitive_limit_reached: cognitiveAudits >= 3,
+        can_run: canRun, cooldown_until_step: Number.isFinite(cooldownUntilStep) ? cooldownUntilStep : null,
+        corrective_limit_reached: correctiveAudits >= 8, cognitive_limit_reached: cognitiveAudits >= 3,
         stale_steps: state.stale_steps, unchecked_batches: state.unchecked_batches, state: state.state,
         budget_left: state.budget_left ?? null, level_budget_left: state.level_budget_left ?? null });
       if (canRun) {
         if (batch?.level_changed) {
-          evolutionReceipt = await runBoundaryEvolution("level_complete", finishedLevelSteps, state,
+          evolutionReceipt = (await runBoundaryEvolution("level_complete", finishedLevelSteps, state,
             finishedLevelNumber || Math.max(1, state.level - 1), ctx,
-            { metrics: finishedLevelMetrics ?? attemptMetrics, evolution: finishedLevelEvolution });
+            { metrics: finishedLevelMetrics ?? attemptMetrics, evolution: finishedLevelEvolution })).receipt;
           boundaryHandled = true;
         } else if (correctiveAudits < 8 && cognitiveBoundary) {
-          if (contradiction && cognitiveBoundary === "verify_contradiction") contradictionAudited.add(`${contradiction.name}/${contradiction.hash}`);
-          if (cognitiveBoundary === "repeated_surprise") consecutiveSurprises = 0;
-          cognitiveAudits += 1; correctiveAudits += 1; lastCognitiveStep = lastAnyAuditStep = state.step;
-          evolutionReceipt = await runBoundaryEvolution(cognitiveBoundary, levelSteps, state, state.level, ctx);
+          evolutionReceipt = await runCorrectiveEvolution(cognitiveBoundary, levelSteps, state, ctx, () => {
+            if (contradiction && cognitiveBoundary === "verify_contradiction") contradictionAudited.add(`${contradiction.name}/${contradiction.hash}`);
+            if (cognitiveBoundary === "repeated_surprise") consecutiveSurprises = 0;
+            cognitiveAudits += 1; lastCognitiveStep = state.step;
+          });
           boundaryHandled = true;
         } else if (correctiveAudits < 8 && state.step - lastAnyAuditStep >= 2 && state.state === "GAME_OVER" && lastDeathAuditStep !== state.step) {
-          correctiveAudits += 1; lastAnyAuditStep = state.step;
-          lastDeathAuditStep = state.step;
           const failSteps = lastFailedAttemptSteps.length ? lastFailedAttemptSteps : attemptSteps;
-          evolutionReceipt = await runBoundaryEvolution("game_over", failSteps, state, state.level, ctx);
+          evolutionReceipt = await runCorrectiveEvolution("game_over", failSteps, state, ctx,
+            () => { lastDeathAuditStep = state.step; });
           boundaryHandled = true;
         } else {
           const informativeTransitions = levelSteps.filter(f => f.changed || f.new).length;
@@ -2542,15 +2687,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             && !hasStrategyTool
             && !hasStrategyCard;
           if (resetChurnDue) {
-            lastResetChurnAuditStep = state.step;
-            correctiveAudits += 1; lastAnyAuditStep = state.step;
-            evolutionReceipt = await runBoundaryEvolution("reset_churn", levelSteps, state, state.level, ctx);
+            evolutionReceipt = await runCorrectiveEvolution("reset_churn", levelSteps, state, ctx,
+              () => { lastResetChurnAuditStep = state.step; });
             boundaryHandled = true;
           } else if (readinessDue) {
-            strategyReadinessAuditedLevel = state.level;
-            correctiveAudits += 1; lastAnyAuditStep = state.step;
-            evolutionReceipt = await runBoundaryEvolution("strategy_readiness",
-              levelSteps, state, state.level, ctx);
+            evolutionReceipt = await runCorrectiveEvolution("strategy_readiness", levelSteps, state, ctx,
+              () => { strategyReadinessAuditedLevel = state.level; });
             boundaryHandled = true;
           } else {
             const canStuckAudit = canRunStuckAudit(state.actions_used);
@@ -2559,11 +2701,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const stalled = options.consult !== false && (state.stale_steps >= stallThreshold || regionStall);
             const stuck = options.stuckAfter > 0 && state.stale_steps >= options.stuckAfter;
             if (correctiveAudits < 8 && canStuckAudit && (stalled || stuck) && state.state !== "GAME_OVER") {
-              lastStuckAuditStep = state.actions_used;
-              stuckAuditsThisLevel += 1;
-              correctiveAudits += 1; lastAnyAuditStep = state.step;
-              evolutionReceipt = await runBoundaryEvolution(stalled ? "stall" : "stuck",
-                levelSteps, state, state.level, ctx);
+              evolutionReceipt = await runCorrectiveEvolution(stalled ? "stall" : "stuck",
+                levelSteps, state, ctx, () => {
+                  lastStuckAuditStep = state.actions_used;
+                  stuckAuditsThisLevel += 1;
+                });
               boundaryHandled = true;
             }
           }
@@ -2576,6 +2718,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const state = python.state();
       const live = components.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken");
       currentLoopSpec = deriveLoopSpec(live);
+      const stateToolItem = currentLoopSpec.state_tool && components.current("tool", currentLoopSpec.state_tool);
+      python.setLoopSpec?.(stateToolItem && ["probation", "semantic_suspect", "variant_broken", "dormant"].includes(stateToolItem.status ?? "")
+        ? { ...currentLoopSpec, state_tool: undefined } : currentLoopSpec);
       let passActionCap = options.maxActionsPerCall;
       if (currentLoopSpec.max_batch !== undefined) passActionCap = Math.min(passActionCap, currentLoopSpec.max_batch);
       python.setMaxActionsPerCall(passActionCap);
@@ -2586,7 +2731,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (loopPass === 0) loopPass = 1;
       const effective = currentLoopSpec;
       if (effective.method) {
-        const skill = live.find(item => item.kind === "skill" && item.layer === "L4" && item.name === effective.method);
+        const skill = live.find(item => item.kind === "skill" && item.layer === "L4" && item.name === effective.method
+          && admitSkill(item, effective.reset_policy, live.find(entry => entry.kind === "memory" && entry.layer === "L4")?.body).admissible);
         if (skill && skill.body) {
           const body = skill.body.trim().slice(0, 400);
           components.recordRead("skill", skill.name, state.level, state.step);
@@ -2607,7 +2753,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
     }
     currentTraceBlock = null;
-    return { systemPrompt: system, message: { customType: STATE_TYPE, content: content(batch, false, { evolutionReceipt, boundaryHandled, loopLine, methodLine }), display: false } };
+    const stateMessage = content(batch, false, { evolutionReceipt, boundaryHandled, loopLine, methodLine });
+    if (pendingHostBriefing) stateMessage.unshift({ type: "text", text: `HOST REFRAMER BRIEFING: ${pendingHostBriefing}` });
+    return { systemPrompt: system, message: { customType: STATE_TYPE, content: stateMessage, display: false } };
   });
   pi.on("turn_start", () => { actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false; });
   pi.on("session_before_compact", () => ({ cancel: true }));
@@ -2623,18 +2771,24 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const recoveryReserve = recoveryText ? estimateTokens({ role: "user", content: [{ type: "text", text: recoveryText }] }) : 0;
     const effectiveCap = Math.max(2048, Math.floor((cap - overhead) / scale) - recoveryReserve);
     const effectiveTarget = Math.min(Math.floor(target / scale), effectiveCap);
-    const projectReasoning = options.reasoningProjection && ctx.model?.api === "openai-completions"
-      && ctx.model?.provider === "az" && /^qwen/i.test(ctx.model?.id ?? "");
-    const reasoning = projectReasoning ? reasoningProjection.project(event.messages) : { messages: event.messages, removedChars: 0 };
+    const projectReasoning = options.reasoningProjection;
+    const cutIndex = watermark.compactedCutIndex < event.messages.length ? watermark.compactedCutIndex : 0;
+    const sourceMessages = cutIndex ? event.messages.slice(cutIndex) : event.messages;
+    const reasoning = projectReasoning ? reasoningProjection.project(sourceMessages) : { messages: sourceMessages, removedChars: 0, consecutiveNoopTurns: 0 };
     if (reasoning.removedChars) log("reasoning_projection", { removed_chars: reasoning.removedChars });
+    if (reasoning.consecutiveNoopTurns === 3) log("reasoning_projection_noop", {
+      detected_chars: "detectedChars" in reasoning ? reasoning.detectedChars : 0,
+      completed_exchanges: "completedExchanges" in reasoning ? reasoning.completedExchanges : 0,
+      provider: ctx.model?.provider, model: ctx.model?.id,
+    });
     const preArchive = archiveIfEnabled();
     const preEvict = preArchive ? foldRecoverably(reasoning.messages, Number.POSITIVE_INFINITY, preArchive, appliedFoldedResults)
       : { messages: reasoning.messages, folded: 0 };
     if (preEvict.folded) log("archive_fold", { count: preEvict.folded, keep: "applied" });
-      const evicted = evict(preEvict.messages, effectiveCap, effectiveTarget, extraBlocks, evictAnchorIndex);
-    evictAnchorIndex = evicted.cut;
+      const evicted = evict(preEvict.messages, effectiveCap, effectiveTarget, extraBlocks, Math.max(0, evictAnchorIndex - cutIndex));
+    evictAnchorIndex = cutIndex + evicted.cut;
     extraBlocks = Math.max(0, extraBlocks - evicted.blocks);
-    if (evicted.cut > 0) for (const message of event.messages.slice(0, evicted.cut)) {
+    if (evicted.cut > 0) for (const message of sourceMessages.slice(0, evicted.cut)) {
       if (message?.role === "toolResult" && typeof message.toolCallId === "string") {
         appliedFoldedResults.delete(message.toolCallId);
         appliedFolds?.delete(message.toolCallId);
@@ -2684,12 +2838,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       : foldPreActionObservations(folding.messages, appliedFolds);
     if (folding.folded || preObs.folded) log("fold", { parts: folding.folded, pre_action_observe: preObs.folded, keep_blocks: effectiveFoldAfter });
     let messages = recoveryText ? [{ role: "user", content: [{ type: "text", text: recoveryText }] }, ...preObs.messages] : preObs.messages;
+    if (cutIndex && watermark.snapshot) messages = [{ role: "user", content: [{ type: "text", text: renderContinuitySnapshot(watermark.snapshot) }] }, ...messages];
     const estimate = messages.reduce((sum, message) => sum + estimateTokens(message), 0);
     const calibratedEstimate = Math.ceil(estimate * scale) + overhead;
     const hardTarget = (ctx.model?.contextWindow ?? 128000) - options.compactMargin;
-    if (options.compactMargin > 0 && calibratedEstimate > hardTarget) {
+    watermark.triggerThreshold = hardTarget;
+    watermark.resumeTarget = Math.floor(hardTarget * 0.65);
+    if (options.compactMargin > 0 && calibratedEstimate > hardTarget
+      && (decision - watermark.compactedAtDecision >= watermark.minDecisionsBetweenCompacts || calibratedEstimate > window - 1024)) {
       const state = python.state();
-      const summary = ["Earlier history was compacted away. What you know so far:",
+      const snapshot = continuitySnapshot(state, levelSteps, event.messages);
+      const summary = [renderContinuitySnapshot(snapshot), "Earlier history was compacted away. What you know so far:",
         options.harnessProfile ? "" : TAGS.filter(tag => memory[tag]).map(tag => `${tag}: ${memory[tag]}`).join("\n"),
         options.notebook ? NOTEBOOK_SECTIONS.filter(name => notebook[name]).map(name => `${name}: ${notebook[name]}`).join("\n") : "",
         lastReviewCallback ? `Last review callback: ${lastReviewCallback}` : "",
@@ -2700,6 +2859,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const compacted = compactHistory(messages, summary);
       if (compacted) {
         log("compact", { messages_before: messages.length, messages_after: compacted.length, estimate_before: estimate, calibrated_estimate: calibratedEstimate, target: hardTarget });
+        const retained = compacted.length - 1;
+        watermark.compactedCutIndex = Math.max(cutIndex, cutIndex + evicted.cut + messages.length - retained - Number(Boolean(recoveryText)) - Number(Boolean(cutIndex && watermark.snapshot)));
+        watermark.compactedAtDecision = decision;
+        watermark.compactedAtSegment = segment;
+        watermark.snapshot = snapshot;
+        writeFileSync(watermarkPath + ".tmp", JSON.stringify(watermark), "utf8");
+        renameSync(watermarkPath + ".tmp", watermarkPath);
         messages = compacted;
       }
     }
@@ -2708,7 +2874,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const lastMsg = messages[lastIdx];
       if (lastMsg && Array.isArray(lastMsg.content)) {
         const current = lastMsg.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n");
-        const live = components.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken");
+        const allLive = components.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken");
+        const loopPolicy = deriveLoopSpec(allLive).reset_policy;
+        const currentStrategy = allLive.find(item => item.kind === "memory" && item.layer === "L4" && item.scope === "level")?.body;
+        for (const item of allLive.filter(item => item.kind === "skill")) {
+          const admission = admitSkill(item, loopPolicy, currentStrategy);
+          if (admission.surface === "suppressed" && admission.conflictsWith) {
+            components.markStatus("skill", item.name, "dormant");
+            log("skill_superseded", { name: item.name, version: item.version, conflicts_with: admission.conflictsWith });
+          }
+        }
+        const live = allLive.filter(item => item.kind !== "skill" || admitSkill(item, loopPolicy, currentStrategy).admissible);
         const state = python.state();
         const reviewDue = Boolean(lastEvolution && lastEvolution.level === state.level && lastEvolution.actionsSince >= 15 && lastEvolution.newStatesSince === 0);
         if (primeP4 && reviewDue && lastEvolution?.kind === "prompt") {
@@ -2731,14 +2907,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             if (contradicted || item.status === "contradicted") {
               return { item, line: `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}[CONTRADICTED] ${item.name} v${item.version}` };
             }
-            const statusTag = item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : "";
+            const statusTag = item.status === "probation" ? `[PROVISIONAL_ON_L${state.level}] `
+              : item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : "";
             const since = levelSteps.filter(step => step.level === state.level && step.step > (components.stats(item.kind, item.name)?.updated_step ?? state.step));
-            const strategyDue = item.layer === "L4" && (item.scope ?? "level") === "level" && (since.some(step => step.death || (step.verify_failed?.length ?? 0) > 0) || (since.length >= 12 && !since.some(step => step.new)) || surpriseSteps.some(step => step > (components.stats(item.kind, item.name)?.updated_step ?? state.step)));
+            const voluntaryResets = since.filter(step => step.action === "RESET" && !step.is_replay_prefix && !step.death).length;
+            const verifyFailures = since.filter(step => (step.verify_failed?.length ?? 0) > 0).length;
+            const newStates = since.filter(step => step.new).length;
+            const surprises = surpriseSteps.filter(step => step > (components.stats(item.kind, item.name)?.updated_step ?? state.step)).length;
+            const strategyDue = item.layer === "L4" && (item.scope ?? "level") === "level"
+              && (verifyFailures >= 1 || voluntaryResets >= 2 && newStates === 0 || since.length >= 8 && newStates === 0 || surprises >= 2);
             if (strategyDue) quarantinedStrategies.add(`${state.level}:${item.name}:v${item.version}`);
             const quarantined = quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`);
+            if (quarantined && item.status !== "quarantined") {
+              components.markStatus("memory", item.name, "quarantined");
+              log("strategy_quarantined", { name: item.name, version: item.version, level: state.level,
+                verify_failures: verifyFailures, voluntary_resets: voluntaryResets, actions_since: since.length, new_states: newStates, surprises });
+            }
             const dueTag = strategyDue || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
             return { item, line: quarantined
-              ? `[STRATEGY QUARANTINED] ${item.name} v${item.version} — stale evidence; re-check before use`
+              ? `[QUARANTINED STRATEGY: ${item.name} v${item.version} — live evidence contradicted or stalled; revise before use]`
               : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}` };
           });
         const prompts = live.filter(item => item.kind === "prompt")
@@ -2749,7 +2936,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             line: `${item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : ""}${formatComponentLine(item)}`,
           }));
         const strategy = memories.find(entry => entry.item.layer === "L4" && (entry.item.scope ?? "level") === "level");
-        const strategyBroken = Boolean(strategy && (strategy.line.includes("[CONTRADICTED]") || strategy.line.includes("[REVIEW_DUE]") || strategy.line.includes("[STRATEGY QUARANTINED]")));
+        const strategyBroken = Boolean(strategy && (strategy.line.includes("[CONTRADICTED]") || strategy.line.includes("[REVIEW_DUE]") || strategy.line.includes("[QUARANTINED STRATEGY")));
         const orch = deriveOrchestration(state, live, strategyBroken);
         const skillEntries = live.filter(item => item.kind === "skill").slice(0, 2).map(item => ({
           item, line: `SKILL ${item.name} v${item.version} [when: ${item.when ?? "as applicable"}] — ${item.summary} (read_component)`,
@@ -2759,7 +2946,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           .map(item => {
             const mm = repeatMismatches.get(`${state.level}/${item.name}`) ?? 0;
             const mmTag = mm > 0 ? ` [repeat_mismatch=${mm}]` : "";
-            return { item, line: `TOOL ${item.name}() v${item.version}${mmTag} — when: ${item.when ?? "inspect current state"}; out/branch: ${item.out_branch ?? item.summary}` };
+            const health = item.status === "semantic_suspect" ? "[SEMANTIC_SUSPECT: repair or retire before trusting] "
+              : item.status === "probation" ? "[PROBATION] " : "";
+            const stats = components.stats("tool", item.name)?.by_level[String(state.level)];
+            const lowUtility = (stats?.invocations ?? 0) >= 3 && (stats?.action_producing ?? 0) === 0
+              && ((stats?.post_call_manual_rescans ?? 0) >= 2 || (stats?.post_call_new_states ?? 0) === 0)
+              ? " [LOW_UTILITY / NEEDS_SEMANTIC_FIX]" : "";
+            return { item, line: `${health}TOOL ${item.name}() v${item.version}${mmTag}${lowUtility} — when: ${item.when ?? "inspect current state"}; out/branch: ${item.out_branch ?? item.summary}` };
           });
         const l3Memories = memories.filter(entry => entry !== strategy);
         const items = orch.mode === "EXPLOIT"
@@ -2781,6 +2974,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           : [];
         const agents = showConsults ? [...builtInReframer, ...customAgents].join("; ") : "";
         let block = "## ACTIVE HARNESS";
+        const reframerActive = options.consult !== false && reframerRecommendedAtCycle >= 0 && observationCycle >= reframerRecommendedAtCycle
+          && (hostAutoConsultsByLevel.get(state.level) ?? 0) === 0 && voluntaryReframerAtCycle < reframerRecommendedAtCycle;
+        if (reframerActive) block += '\nREFRAME RECOMMENDED: call consult("reframer", ...)';
+        if (taskEmergencyDemoteEnabled) block += "\nEMERGENCY REPAIR: two Evolution timeouts; the task Agent may use reflect_component(op='demote'|'retire') to disable a proven misleading component, or consult('reframer') before more probes.";
         const emitOrch = live.length > 0 || Boolean(modelSnap) || (orch.mode === "REFRAME" && options.consult !== false);
         if (emitOrch) {
           let orchText = orch.line;
@@ -2921,7 +3118,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           calibratedOverhead = Math.max(calibratedOverhead, Math.min(12000, Math.max(0, reported - requestContextEstimate)));
         } else {
           const rawRatio = Math.max(1.0, Math.min(2.2, (reported - calibratedOverhead) / requestContextEstimate));
-          calibratedRatio = Math.max(rawRatio, calibratedRatio * 0.7 + rawRatio * 0.3);
+          ratioWindow.push(rawRatio);
+          if (ratioWindow.length > 8) ratioWindow.shift();
+          const sorted = [...ratioWindow].sort((a, b) => a - b);
+          const middle = Math.floor(sorted.length / 2);
+          const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+          calibratedRatio = calibratedRatio * 0.6 + median * 0.4;
         }
       }
       write("context-calibration.jsonl", { t: new Date().toISOString(), request_id: request, decision,
