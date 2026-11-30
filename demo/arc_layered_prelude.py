@@ -1433,22 +1433,35 @@ def _normalize_completion(value):
 
 
 def _run_completion_check(name):
-    entry = (_S.get("lib") or {}).get(str(name))
-    if entry is None:
-        return {"done": False, "error": "completion_check tool %r not found" % (name,)}
-    if entry.get("error"):
-        return {"done": False, "error": entry["error"]}
-    mod = entry.get("module")
-    if not callable(mod):
-        return {"done": False, "error": "completion_check tool %r is not callable" % (name,)}
-    previous = _S.get("forbid_actions")
-    _S["forbid_actions"] = True
+    key = str(name)
+    entry = (_S.get("lib") or {}).get(key)
+    if entry is not None:
+        if entry.get("error"):
+            return {"done": False, "error": entry["error"]}
+        mod = entry.get("module")
+        if not callable(mod):
+            return {"done": False, "error": "completion_check tool %r is not callable" % (name,)}
+        previous = _S.get("forbid_actions")
+        _S["forbid_actions"] = True
+        try:
+            value = mod()
+        except BaseException as exc:
+            return {"done": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        finally:
+            _S["forbid_actions"] = previous
+        return _normalize_completion(value)
+    match = re.fullmatch(r"current_frame\.(state|level|step|levels_completed)\s*(==|!=)\s*(.+)", key)
+    if match is None:
+        return {"done": False, "error": "completion_check tool %r not found or unsupported expression" % (name,)}
     try:
-        value = mod()
-    except BaseException as exc:
-        return {"done": False, "error": "%s: %s" % (type(exc).__name__, exc)}
-    finally:
-        _S["forbid_actions"] = previous
+        expected = ast.literal_eval(match.group(3))
+    except (ValueError, SyntaxError):
+        return {"done": False, "error": "completion_check expression %r has an invalid literal" % (name,)}
+    if not isinstance(expected, (str, int, bool)):
+        return {"done": False, "error": "completion_check expression %r has an unsupported literal" % (name,)}
+    frame = _S["ns"]["current_frame"]
+    actual = getattr(frame, match.group(1))
+    value = actual == expected if match.group(2) == "==" else actual != expected
     return _normalize_completion(value)
 
 

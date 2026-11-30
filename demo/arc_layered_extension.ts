@@ -618,7 +618,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (!item) { compiledLoop = undefined; return; }
     const parsed = parseLoopSpec(item.body);
     const invalidJson = item.body.trim().startsWith("{") && Object.keys(parsed).length === 0;
-    const refs = [parsed.method, parsed.completion_check].filter(Boolean).map(name => {
+    const completionIsFrameComparison = parsed.completion_check &&
+      /^current_frame\.(?:state|level|step|levels_completed)\s*(?:==|!=)\s*(?:'[^']*'|"[^"]*"|\d+)$/.test(parsed.completion_check);
+    const refs = [parsed.method, completionIsFrameComparison ? undefined : parsed.completion_check].filter(Boolean).map(name => {
       const target = components.list().find(entry => (entry.kind === "tool" || entry.kind === "skill" || entry.kind === "subagent") && entry.name === name && entry.status !== "dormant" && entry.status !== "variant_broken");
       return { kind: target?.kind ?? "tool" as Kind, name: name!, version: target?.version, resolved: Boolean(target) };
     });
@@ -2103,7 +2105,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let verifiedToolSample = "";
     let evoDecision: "evolved" | "no_change" | "incomplete" = "incomplete";
     let claimedDecision: string | undefined;
-    let exitReason: "finish_evolution" | "max_rounds_exhausted" | "deadline_headroom" | "text_stop" | "error" = "max_rounds_exhausted";
+    let exitReason: "finish_evolution" | "mutation_committed" | "max_rounds_exhausted" | "deadline_headroom" | "text_stop" | "error" = "max_rounds_exhausted";
     let note = "";
     let roundsRun = 0;
     let repairUsed = 0, effectiveMaxRounds = maxRounds;
@@ -2380,7 +2382,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           ...(done ? { exit_reason: exitReason } : {}),
         });
       }
-      if (mutations.length > 0) evoDecision = "evolved";
+      if (mutations.length > 0) {
+        evoDecision = "evolved";
+        if (exitReason === "max_rounds_exhausted") exitReason = "mutation_committed";
+      }
       const uniqueMutations = [...new Set(mutations)];
       lastEvoTraceIndex = decisionTrace.length;
       if (boundary !== "level_complete") {

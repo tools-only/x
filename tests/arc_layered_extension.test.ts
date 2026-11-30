@@ -1547,6 +1547,38 @@ test("boundary evolution blocks same-turn finish_evolution after error and marks
   }
 });
 
+test("boundary evolution commits a published component when the round limit is reached", async () => {
+  const { handlers, game, python, rows, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  game.state = "GAME_OVER";
+  game.step = 2;
+  python.next = batch({ executed: 1, actions: ["DOWN"], game_over: true, steps: [{
+    step: 2, action: "DOWN", tries: 0, same: false, last_try: 0, new: false, level: 1, changed: true, death: true, level_up: false,
+    source: null, fatal: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false, changed_cells: 2,
+  }] });
+  await call();
+  const previous = process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS;
+  process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS = "1";
+  try {
+    const ctx: any = { model: { id: "same-model", contextWindow: 102400 }, modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "save", name: "reflect_component", arguments: {
+          op: "add", kind: "memory", name: "saved_rule", body: "Probe one action and inspect the result.", layer: "L4", scope: "level",
+        } },
+      ] }) }),
+    } };
+    await handlers.before_agent_start({}, ctx);
+    const audit = rows("evolution_round")[0];
+    assert.equal(audit.decision, "evolved");
+    assert.equal(audit.exit_reason, "mutation_committed");
+    assert.deepEqual(audit.mutations, ["memory/saved_rule v1"]);
+  } finally {
+    if (previous === undefined) delete process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS;
+    else process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS = previous;
+  }
+});
+
 test("repair round and runtimeTypeCard are delivered to boundary evolution", async () => {
   const { handlers, game, python, rows, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
   python.runtimeTypeCard = "observation: FakeObs(score: float)";
@@ -2646,6 +2678,17 @@ test("P3 retains its last valid graph after restart with an invalid revision", a
   const result = await python.harnessHandler({ op: "loop_state" });
   assert.equal(result.result.binding_state, "invalid_fallback");
   assert.equal(result.result.goal, "retained goal");
+});
+
+test("P3 binds a saved frame comparison as a completion check", async () => {
+  const root = mkdtempSync(join(tmpdir(), "loop-frame-check-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "route", "goal: finish\ncompletion_check: current_frame.state != 'NOT_FINISHED'", "route", undefined, undefined, { scope: "game" });
+  const { handlers, python } = setup({ root, harnessProfile: true, primeP3: true });
+  await handlers.before_agent_start({});
+  const result = await python.harnessHandler({ op: "loop_state" });
+  assert.equal(result.result.binding_state, "bound");
+  assert.equal(result.result.completion_check, "current_frame.state != 'NOT_FINISHED'");
 });
 
 

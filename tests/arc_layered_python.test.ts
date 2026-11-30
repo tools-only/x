@@ -37,6 +37,18 @@ async function session(extra: Partial<LayeredConfig> = {}) {
   return { bridge, python };
 }
 
+test("completion checks accept a saved frame comparison and keep tool calls read-only", async () => {
+  const { python, bridge } = await session();
+  try {
+    assert.deepEqual(await python.runCompletionCheck("current_frame.state != 'NOT_FINISHED'"), { done: false });
+    assert.deepEqual(await python.runCompletionCheck("current_frame.state == 'NOT_FINISHED'"), { done: true });
+    const unsafe = await python.runCompletionCheck("submit_actions('UP')");
+    assert.equal(unsafe.done, false);
+    assert.match(unsafe.error ?? "", /unsupported expression/);
+    assert.equal(bridge.used, 0);
+  } finally { python.close(); }
+});
+
 test("environment failure is surfaced after a partial action batch", async () => {
   const { python, bridge } = await session();
   let calls = 0;
