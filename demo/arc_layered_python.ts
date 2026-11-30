@@ -30,7 +30,8 @@ export type StepFact = { step: number; action: string; tries: number; same: bool
 export type ShownImage = { grid: number[][]; scale?: number | null };
 export type PythonOutcome = { text: string; truncated: boolean; acted: ActionBatch | null; images: ShownImage[]; error?: string; typeCard?: string; environmentError?: string;
   kernelRestarted?: boolean; metrics: Record<string, number>; notes?: string[]; steps?: StepFact[]; decoratedTools?: string[];
-  usedLibs?: string[]; stateDigest?: string; toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }> };
+  usedLibs?: string[]; stateDigest?: string; trialCalls?: Array<{ name: string | null; index: number; ok: boolean; value?: string; error?: string }>;
+  toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }> };
 export type MemoryCheckStats = Record<string, { support: number; counter: number; checked: number;
   by_level: Record<string, { support: number; counter: number; checked?: number }>; witness: string | null; error: string | null; unscoped?: boolean }>;
 
@@ -62,7 +63,9 @@ export class BridgeClient {
 
 export class LayeredPython {
   private loopSpec: LoopSpec = {};
+  private stateToolVersion?: number;
   setLoopSpec(spec: LoopSpec) { this.loopSpec = spec; }
+  setStateToolVersion(version?: number) { this.stateToolVersion = version; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
   private kernel: PythonKernel;
@@ -97,7 +100,7 @@ export class LayeredPython {
     error?: string;
   } | null = null;
   private claimStats: Record<string, { support: number; counter: number; checked: number; levels: number[];
-    by_level: Record<string, { support: number; counter: number; checked: number }>; last_fail?: number | null; witness?: string }> = {};
+    by_level: Record<string, { support: number; counter: number; checked: number }>; last_fail?: number | null; witness?: string; error?: string | null }> = {};
   private unchecked = 0;
   private expectHits: string | null = null;
   private errors: string[] = [];
@@ -133,6 +136,18 @@ export class LayeredPython {
   private entry(action: string, raw: any) {
     return { action, frames: raw.frames, level: Math.min(raw.levels_completed + 1, raw.win_levels), step: raw.action_budget?.total_used ?? 0,
       state: raw.state, levels_completed: raw.levels_completed, win_levels: raw.win_levels };
+  }
+  winTransitions(level: number) {
+    const transitions = [];
+    for (let i = 1; i < this.history.length; i++) {
+      const before = this.history[i - 1], after = this.history[i];
+      if (Number(before.level) !== level || !after.action) continue;
+      const beforeFrame = (before.frames as number[][][] | undefined)?.at(-1);
+      const afterFrame = (after.frames as number[][][] | undefined)?.at(-1);
+      if (!beforeFrame || !afterFrame) continue;
+      transitions.push({ step: Number(after.step), level, action: String(after.action), before: beforeFrame, after: afterFrame });
+    }
+    return transitions;
   }
   private valid(raw: any) {
     const names = (raw.agent_available_actions as string[]).filter(name => this.config.undo || name !== "ACTION7");
@@ -409,6 +424,7 @@ export class LayeredPython {
       reset_policy: this.loopSpec.reset_policy ?? "normal",
       memo_max_bytes: Math.min(FILE_BYTES, Math.max(2, this.config.memoMaxBytes ?? FILE_BYTES)),
       state_tool: this.loopSpec.state_tool && this.toolAvailable?.(this.loopSpec.state_tool) ? this.loopSpec.state_tool : null,
+      state_tool_version: this.stateToolVersion ?? null,
       harness_state: this.harnessState(), harness_enabled: this.harnessEnabled,
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
@@ -487,8 +503,14 @@ export class LayeredPython {
       if ("model" in (run.result as any)) this.modelReport = (run.result as any).model ?? null;
       for (const name of (run.result as any).claims?.reset ?? []) delete this.claimStats[name];
       const claimReport = (run.result as any).claims?.counts ?? {};
+      const claimErrors = (run.result as any).claims?.errors ?? {};
+      for (const [name, message] of Object.entries<string>(claimErrors)) {
+        const current = this.claimStats[name] ??= { support: 0, counter: 0, checked: 0, levels: [], by_level: {} };
+        current.error = message;
+      }
       for (const [name, counts] of Object.entries<any>(claimReport)) {
         const current = this.claimStats[name] ??= { support: 0, counter: 0, checked: 0, levels: [], by_level: {} };
+        if (!(name in claimErrors)) delete current.error;
         current.support += Number(counts.support ?? 0);
         current.counter += Number(counts.counter ?? 0);
         current.checked += Number(counts.checked ?? 0);
@@ -578,6 +600,7 @@ export class LayeredPython {
       decoratedTools: Array.isArray(run?.result?.decorated_tools) ? run.result.decorated_tools : [],
       usedLibs: Array.isArray(run?.result?.used_libs) ? run.result.used_libs : [],
       toolOutputs: Array.isArray(run?.result?.tool_outputs) ? run.result.tool_outputs : [],
+      trialCalls: Array.isArray(run?.result?.trial_calls) ? run.result.trial_calls : [],
       stateDigest: typeof run?.result?.state_digest === "string" ? run.result.state_digest : undefined };
   }
 

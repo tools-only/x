@@ -14,6 +14,7 @@ export type HostBindingMeta = {
   binding_note?: string;
   auto_scope?: Record<string, unknown>;
   compiled?: Record<string, unknown>;
+  offload_verified?: boolean;
 };
 export type RefinementEvent = {
   id: string;
@@ -352,7 +353,7 @@ export function admitSkill(skill: Component, currentResetPolicy?: string, curren
   if (skill._host?.binding_state === "unbound" || skill._host?.binding_state === "stale_ref")
     return { admissible: false, surface: "index_only", reason: skill._host.binding_state };
   if (skill.status === "probation") return { admissible: false, surface: "index_only", reason: "cross-level probation" };
-  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
+  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always|then)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
   if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
     || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
     return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };

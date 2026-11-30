@@ -19,9 +19,12 @@ function setup(overrides: Record<string, unknown> = {}) {
     nextCompletion: { done: false } as any,
     async runCompletionCheck() { return this.nextCompletion ?? { done: false }; },
     harnessEnabled: false,
+    setLoopSpec(spec: any) { this.loopSpec = spec; },
+    setStateToolVersion(version?: number) { this.stateToolVersion = version; },
   async run(code: string, _signal?: unknown, opts?: { publishTools?: boolean }) { this.runs += 1; return { text: /repr\(harness\)/.test(code) ? `harness(${this.harnessEnabled ? "overview" : "disabled"})` : "ok", truncated: false, acted: this.next, images: [],
       ...(this.nextError ? { error: this.nextError } : {}),
       steps: this.next?.steps ?? [],
+      ...(this.stateDigest ? { stateDigest: this.stateDigest } : {}),
       ...(code.includes("def counter") ? { decoratedTools: ["counter", "nested_probe"] } : {}), metrics: {},
       ...(this.reviews ? { reviews: this.reviews } : {}) };
   } };
@@ -57,10 +60,105 @@ test("strategy is prioritized, skill summary is visible and contradiction folds 
   assert.ok(first.indexOf("[STRATEGY]") < first.indexOf("SKILL method"));
   assert.ok(first.split("## ACTIVE HARNESS")[1].length + 17 <= 2500);
   python.memoryCheckStats = { "plan/rule": { counter: 1 } };
-  assert.match(render(), /\[STRATEGY\] \[CONTRADICTED\] plan/);
+  assert.match(render(), /\[QUARANTINED STRATEGY: plan v1/);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.status, "quarantined");
   store.onLevelTransition(1, 2);
   const reopened = new LayeredComponents(join(root, "harness", "components"));
   assert.equal(reopened.current("memory", "plan")?.status, "dormant");
+});
+
+test("a quarantined strategy no longer blocks strategy readiness", async () => {
+  const root = mkdtempSync(join(tmpdir(), "quarantine-readiness-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "plan", "Hypothesis: unverified", "", undefined, undefined, { layer: "L4", scope: "level" });
+  store.markStatus("memory", "plan", "quarantined");
+  const { handlers, game, python, rows, call } = setup({ root, harnessProfile: true, evolution: true, noImage: true, stuckAfter: 16 });
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+    role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change" } }],
+  }) }) } };
+  await handlers.before_agent_start({});
+  const render = () => textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages[0].content);
+  assert.match(render(), /QUARANTINED STRATEGY/);
+  game.step = 6;
+  game.actions_used = 6;
+  python.next = batch({ executed: 6, actions: Array(6).fill("UP"), steps: Array.from({ length: 6 }, (_, i) => ({
+    step: i + 1, action: "UP", tries: 0, same: false, last_try: null, new: true, level: 1,
+    changed: true, death: false, level_up: false, source: null, fatal: false, claims_failed: [], claims_held: [],
+    predict_off: null, same_death: false,
+  })) });
+  handlers.turn_start();
+  await call();
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "strategy_readiness").length, 1);
+});
+
+test("strategy audit distinguishes violations and blocks a third unproductive prose rewrite", async () => {
+  const root = mkdtempSync(join(tmpdir(), "strategy-rewrite-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "plan", "Hypothesis: initial", "", undefined, { rule: "True" }, { layer: "L4", scope: "level" });
+  store.recordChange("memory", "plan", 1, 0);
+  const { handlers, tools, python, game, rows, call } = setup({ root, harnessProfile: true, evolution: true, noImage: true, stuckAfter: 16 });
+  await handlers.before_agent_start({});
+  game.step = 2;
+  game.actions_used = 2;
+  python.next = batch({ executed: 2, actions: ["RESET", "RESET"], steps: [1, 2].map(step => ({
+    step, level: 1, action: "RESET", new: false, death: false, is_replay_prefix: false,
+    claims_failed: [], claims_held: [],
+  })) });
+  handlers.turn_start();
+  await call();
+  python.memoryCheckStats = { "plan/rule": { counter: 1, witness: "s2" } };
+  let dossier = "";
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: (_model: any, input: any) => {
+    dossier = textOf(input.messages[0].content);
+    return { result: async () => ({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } },
+    ] }) };
+  } } };
+  await handlers.before_agent_start({}, ctx);
+  assert.match(dossier, /Last Strategy Compliance: violations=1, voluntary_resets=2, new_states=0/);
+  assert.equal(rows("evolution_round").length > 0, true);
+  for (const body of ["Hypothesis: second", "Hypothesis: third"]) {
+    const result: any = await tools.reflect_component.execute("id", { op: "revise", kind: "memory", name: "plan", body });
+    assert.equal(result.isError, undefined);
+  }
+  const blocked: any = await tools.reflect_component.execute("id", { op: "revise", kind: "memory", name: "plan", body: "Hypothesis: fourth" });
+  assert.equal(blocked.isError, true);
+  assert.match(textOf(blocked.content), /LoopSpec|reframer/);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.version, 3);
+});
+
+test("strategy quarantine hides prose after each independently sufficient failure signal", async () => {
+  const cases = [
+    { name: "verify failure", steps: [{ step: 1, verify_failed: ["plan/rule"], new: false }] },
+    { name: "voluntary resets", steps: [1, 2].map(step => ({ step, action: "RESET", new: false, death: false, is_replay_prefix: false })) },
+    { name: "eight stalled actions", steps: Array.from({ length: 8 }, (_, i) => ({ step: i + 1, action: "UP", new: false })) },
+    { name: "two surprises", steps: [{ step: 1, action: "UP", new: false }], surprises: 2 },
+  ];
+  for (const scenario of cases) {
+    const root = mkdtempSync(join(tmpdir(), "strategy-quarantine-"));
+    const store = new LayeredComponents(join(root, "harness", "components"));
+    store.reflect("add", "memory", "plan", "Hypothesis: must stay hidden", "", undefined, undefined, { layer: "L4", scope: "level" });
+    store.recordChange("memory", "plan", 1, 0);
+    const { handlers, game, python, call } = setup({ root, harnessProfile: true, evolution: Boolean(scenario.surprises), noImage: true });
+    const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+      role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change" } }],
+    }) }) } };
+    await handlers.before_agent_start({});
+    for (let i = 0; i < (scenario.surprises ?? 1); i++) {
+      const steps = i === 0 ? scenario.steps : [{ step: i + 1, action: "UP", new: false }];
+      game.step += steps.length;
+      game.actions_used += steps.length;
+      python.next = batch({ executed: steps.length, actions: steps.map(step => step.action ?? "UP"), steps: steps.map(step => ({ claims_failed: [], claims_held: [], ...step, level: 1 })), surprise: Boolean(scenario.surprises) });
+      handlers.turn_start();
+      await call();
+      if (scenario.surprises) await handlers.before_agent_start({}, ctx);
+    }
+    const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages[0].content);
+    assert.match(panel, /QUARANTINED STRATEGY: plan/, scenario.name);
+    assert.doesNotMatch(panel, /Hypothesis: must stay hidden/, scenario.name);
+    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.status, "quarantined", scenario.name);
+  }
 });
 
 test("explicit LoopSpec injects LOOP PASS and logs loop_check/pass_result", async () => {
@@ -257,6 +355,17 @@ test("the run opens with the replaced system prompt and a state message with an 
   assert.equal(opened.message.content[1].type, "image");
   assert.deepEqual(Object.keys(tool().parameters.properties), ["code"]);
   assert.deepEqual(handlers.session_before_compact(), { cancel: true });
+});
+
+test("state digest occupies its optional slot once after an action", async () => {
+  const { handlers, python, call } = setup({ noImage: true });
+  await handlers.before_agent_start({});
+  python.next = batch({ executed: 1, actions: ["UP"] });
+  python.stateDigest = "STATE DIGEST state_summary v1: compact observation";
+  await call();
+  const rendered = textOf((await handlers.before_agent_start({})).message.content);
+  assert.equal(rendered.split("STATE DIGEST state_summary v1: compact observation").length - 1, 1);
+  assert.doesNotMatch(rendered, /\bundefined\b|\{\{state_digest\}\}|\{\{continuity\}\}/);
 });
 
 test("text observation mode sends a complete frame initially and delta-only on subsequent steps", async () => {
@@ -614,6 +723,8 @@ test("near the window the history is compacted into one summary message plus the
   assert.match(out[0].content[0].text, /^CONTINUITY SNAPSHOT[\s\S]*Earlier history was compacted away[\s\S]*World model: gray walls[\s\S]*Progress: level 1 of 3/);
   assert.equal(out[1].content[0].text, "three");
   assert.equal(rows("compact").length, 1);
+  assert.equal(out.map(message => textOf(message.content)).join("\n").split("CONTINUITY SNAPSHOT").length - 1, 1);
+  assert.doesNotMatch(readFileSync(join(import.meta.dirname, "../demo/prompts/arc_layered_state.md"), "utf8"), /\{\{continuity\}\}/);
   const snapshot = readFileSync(join(root, "harness", "context.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.equal(snapshot.at(-1).messages.length, 3);
   assert.equal(typeof snapshot.at(-1).total_estimate, "number");
@@ -711,7 +822,7 @@ test("failed Python cells do not consume the observation allowance", async () =>
 });
 
 test("repeated observation limits promote reframer and host consult only after another cycle", async () => {
-  const { handlers, tools, rows, call, game } = setup({ harnessProfile: true, noImage: true,
+  const { handlers, tools, rows, call, game } = setup({ harnessProfile: true, evolution: false, noImage: true,
     maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
   const calls: any[] = [];
   const ctx: any = { model: { id: "same", maxTokens: 1024 }, modelRegistry: {
@@ -740,7 +851,7 @@ test("repeated observation limits promote reframer and host consult only after a
 });
 
 test("voluntary reframer suppresses host fallback and host failure does not block play", async () => {
-  const voluntary = setup({ harnessProfile: true, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  const voluntary = setup({ harnessProfile: true, evolution: false, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
   let count = 0;
   const ctx: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
     count++;
@@ -759,7 +870,7 @@ test("voluntary reframer suppresses host fallback and host failure does not bloc
   await voluntary.handlers.agent_before_settle(settle);
   assert.equal(count, 1);
 
-  const failed = setup({ harnessProfile: true, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  const failed = setup({ harnessProfile: true, evolution: false, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
   let attempts = 0;
   const broken: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
     attempts++;
@@ -1966,6 +2077,67 @@ test("harnessProfile gates stuck/stall until 16 stale steps and adds level_compl
   assert.match(levelCompleteDossier, /early probe on the next level/);
 });
 
+test("level completion places win anatomy before the dossier header", async () => {
+  const { handlers, game, python, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
+  await handlers.before_agent_start({});
+  const first = Array.from({ length: 8 }, () => Array(8).fill(0));
+  first[3][3] = 1;
+  const final = first.map(row => [...row]);
+  final[3][3] = 0;
+  python.winTransitions = (_level: number) => [{ step: 1, level: 1, action: "UP", before: first, after: final }];
+  let dossier = "";
+  const ctx: any = { model: { id: "same-model", maxTokens: 4096 }, modelRegistry: { streamSimple: (_m: any, input: any) => {
+    dossier = input.messages[0].content[0].text;
+    return { result: async () => ({ role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1, totalTokens: 2 },
+      content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } }] }) };
+  } } };
+  game.level = 2;
+  game.levels_completed = 1;
+  python.next = batch({ executed: 1, actions: ["UP"], level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  handlers.turn_start();
+  await call();
+  await handlers.before_agent_start({}, ctx);
+  assert.match(dossier, /^WIN ANATOMY PACKET\n/);
+  assert.ok(dossier.indexOf("WIN ANATOMY PACKET") < dossier.indexOf("Boundary: LEVEL_COMPLETE"));
+  const packet = JSON.parse(dossier.split("\n\nBoundary:")[0].slice("WIN ANATOMY PACKET\n".length));
+  assert.equal(packet.completedLevel, 1);
+  assert.equal(packet.totalActionsOnLevel, 1);
+  assert.equal(packet.finalTransitions.length, 1);
+});
+
+test("large win frames leave a complete packet and boundary guidance in the dossier", async () => {
+  const { handlers, game, python, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
+  await handlers.before_agent_start({});
+  const before = Array.from({ length: 64 }, (_, y) => Array.from({ length: 64 }, (_, x) => (x + y) % 16));
+  const after = before.map(row => [...row]);
+  after[31][31] = (after[31][31] + 1) % 16;
+  python.winTransitions = () => Array.from({ length: 5 }, (_, i) => ({
+    step: i + 1, level: 1, action: "UP", before, after,
+  }));
+  let dossier = "";
+  const ctx: any = { model: { id: "same-model", maxTokens: 4096 }, modelRegistry: { streamSimple: (_m: any, input: any) => {
+    dossier = input.messages[0].content[0].text;
+    return { result: async () => ({ role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1, totalTokens: 2 },
+      content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } }] }) };
+  } } };
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, actions: ["UP"], level_changed: true,
+    steps: [{ step: 5, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  handlers.turn_start();
+  await call();
+  await handlers.before_agent_start({}, ctx);
+  assert.match(dossier, /^WIN ANATOMY PACKET\n/);
+  assert.match(dossier, /Boundary: LEVEL_COMPLETE/);
+  assert.match(dossier, /Boundary rule \(LEVEL_COMPLETE\)/);
+  assert.match(dossier, /Current Active Components/);
+  const packetText = dossier.split("\n\nBoundary:")[0].slice("WIN ANATOMY PACKET\n".length);
+  const packet = JSON.parse(packetText);
+  assert.equal(packet.finalTransitions.length, 5);
+  assert.equal(packet.finalTransitions.at(-1).step, 5);
+  assert.deepEqual(packet.finalTransitions.at(-1).before, before);
+  assert.deepEqual(packet.finalTransitions.at(-1).after, after);
+});
+
 test("Phase 2 contradiction audits deduplicate versions, cool down and cap at three", async () => {
   const root = mkdtempSync(join(tmpdir(), "cognitive-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
@@ -2814,7 +2986,7 @@ test("skill function references bind and remain stale after tool retirement", as
 });
 
 
-test("cross-level health check keeps required-argument tools on probation without a frame probe", async () => {
+test("cross-level health check probes required-argument tools with the current frame", async () => {
   const root = mkdtempSync(join(tmpdir(), "variant-required-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("define", "tool", "inspect_target", "def inspect_target(target): return target", "inspect_target(target)", undefined, undefined, { scope: "game" });
@@ -2823,11 +2995,192 @@ test("cross-level health check keeps required-argument tools on probation withou
   game.level = 2; game.levels_completed = 1;
   python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
   await call();
-  python.run = async () => ({ text: "[health_check:requires_arguments]", acted: null, metrics: {}, images: [] });
+  const probes: string[] = [];
+  python.run = async (code: string) => {
+    probes.push(code);
+    return { text: "", acted: null, metrics: {}, images: [], toolOutputs: [{ name: "inspect_target", state_hash: "next", empty: false, value: "Frame(level=2)" }] };
+  };
   await handlers.before_agent_start({});
   const latest = new LayeredComponents(join(root, "harness", "components"));
-  assert.equal(latest.current("tool", "inspect_target")?.status, "probation");
+  assert.match(probes[0], /f\(current_frame\)/);
+  assert.equal(latest.current("tool", "inspect_target")?.status, "active");
+  assert.equal(rows("tool_health_check")[0].verdict, "pass");
+});
+
+test("cross-level health check retains probation without a tool output sample", async () => {
+  const root = mkdtempSync(join(tmpdir(), "variant-no-sample-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "inspect_target", "def inspect_target(target): return target", "inspect_target(target)", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call, rows } = setup({ root, harnessProfile: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  python.run = async () => ({ text: "", acted: null, metrics: {}, images: [] });
+  await handlers.before_agent_start({});
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("tool", "inspect_target")?.status, "probation");
   assert.equal(rows("tool_health_check")[0].verdict, "probation_warn");
+});
+
+test("explicit LoopSpec state tool binds its version and shows its digest", async () => {
+  const root = mkdtempSync(join(tmpdir(), "offload-bind-"));
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", JSON.stringify({ state_tool: "state_summary" }), "policy", undefined, undefined, { scope: "game", layer: "L5" });
+  const { handlers, tools, python, rows } = setup({ root, harnessProfile: true, primeP1: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  python.run = async () => {
+    writeFileSync(join(root, "work", "lib", "state_summary.py"), "# layer: L2\ndef state_summary():\n    return {'count': 1}\n");
+    return { text: "", acted: null, metrics: {}, images: [], decoratedTools: ["state_summary"] };
+  };
+  await tools.python.execute("publish", { code: "@tool\ndef state_summary():\n    return {'count': 1}" }, undefined, undefined, {});
+  assert.equal(python.harnessEnabled, true);
+  const opened = await handlers.before_agent_start({});
+  assert.equal(python.loopSpec?.state_tool, "state_summary");
+  assert.equal(python.stateToolVersion, 1);
+  assert.ok(rows("tool_published").some((row: any) => row.name === "state_summary"));
+  python.run = async () => ({ text: "", acted: batch({ executed: 1, actions: ["UP"] }), metrics: {}, images: [],
+    stateDigest: "STATE DIGEST (tool/state_summary v1): {'count': 1}" });
+  handlers.turn_start();
+  await tools.python.execute("act", { code: "submit_actions('UP')" }, undefined, undefined, {});
+  const next = await handlers.before_agent_start({});
+  assert.match(textOf(next.message.content), /STATE DIGEST \(tool\/state_summary v1\):/);
+});
+
+test("offload review binds only a state tool verified on two distinguishable recorded states", async () => {
+  for (const trialResult of ["none", "success", "single", "invariant", "caught_error", "quoted_only"] as const) {
+  const shouldTrial = trialResult === "success";
+  const root = mkdtempSync(join(tmpdir(), "offload-trial-"));
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  const { handlers, tools, python, rows } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  let verified = false;
+  python.run = async (code: string) => {
+    if (code.includes("trial_at(")) verified = true;
+    if (code.includes("@tool")) {
+      writeFileSync(join(root, "work", "lib", "state_summary.py"), "# layer: L2\ndef state_summary():\n    return {'count': 1}\n");
+      return { text: "tool created", acted: null, metrics: {}, images: [], decoratedTools: ["state_summary"] };
+    }
+    return { text: verified ? trialResult === "caught_error" ? "trial failed: ValueError" : "{'count': 1}" : "ok", acted: null, metrics: {}, images: [],
+      ...(verified ? { trialCalls: ["success", "invariant", "single"].includes(trialResult) ? [
+        { name: "state_summary", index: 0, ok: true, value: "{'count': 1}" },
+        ...trialResult === "single" ? [] : [{ name: "state_summary", index: 1, ok: true, value: trialResult === "invariant" ? "{'count': 1}" : "{'count': 2}" }],
+      ] : trialResult === "caught_error" ? [{ name: "state_summary", index: 0, ok: false, error: "ValueError" }] : [] } : {}) };
+  };
+  let round = 0;
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+    role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+    content: [{ type: "toolCall", id: `step${++round}`, name: round === 1 || (round === 2 && trialResult !== "none") ? "python_inspect" : "finish_evolution",
+      arguments: round === 1 ? { code: "@tool\ndef state_summary():\n    return {'count': 1}" }
+        : round === 2 && trialResult !== "none" ? { code: trialResult === "quoted_only" ? "print('trial_at(0, state_summary)')" :
+            trialResult === "caught_error" ? "try:\n    trial_at(0, state_summary)\nexcept ValueError as exc:\n    print(exc)" : "print(trial_at(0, state_summary))" }
+          : { decision: "evolved", note: "checked" } }],
+  }) }) } };
+  await handlers.before_agent_start({}, ctx);
+  for (let i = 0; i < 3; i++) {
+    handlers.turn_start();
+    await tools.python.execute("read", { code: "print(current_frame.shape)" }, undefined, undefined, {});
+    await handlers.before_agent_start({}, ctx);
+  }
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "observation_offload").length, 1);
+  assert.equal(verified, trialResult !== "none");
+  assert.equal(python.loopSpec?.state_tool, shouldTrial ? "state_summary" : undefined, trialResult);
+  if (shouldTrial) {
+    const resumed = setup({ root, harnessProfile: true, evolution: false, noImage: true });
+    await resumed.handlers.before_agent_start({});
+    assert.equal(resumed.python.loopSpec?.state_tool, "state_summary", "verified binding survives extension restart");
+    assert.equal(resumed.python.stateToolVersion, 1);
+  }
+  }
+});
+
+test("repeated read-only Python scripts route one observation offload review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "observation-offload-"));
+  const { handlers, tools, rows } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+    role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+    content: [{ type: "toolCall", id: "finish", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }],
+  }) }) } };
+  await handlers.before_agent_start({}, ctx);
+  for (const script of ["print(current_frame.shape)", "print( current_frame.shape )", "print(current_frame.shape)"]) {
+    handlers.turn_start();
+    await tools.python.execute("read", { code: script }, undefined, undefined, {});
+    await handlers.before_agent_start({}, ctx);
+  }
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "observation_offload").length, 1);
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "observation_offload").length, 1);
+});
+
+test("cross-level plain memory drift waits for structural change and four unproductive steps", async () => {
+  const root = mkdtempSync(join(tmpdir(), "plain-memory-drift-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "memory", "prior", "Provisional model", "", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call, rows } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+    role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+    content: [{ type: "toolCall", id: "finish", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } }],
+  }) }) } };
+  await handlers.before_agent_start({});
+  game.level = 2; game.levels_completed = 1; game.step = 1;
+  game.frame = grid.map(row => [...row]); game.frame[0][0] = 7;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 1, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  python.next = null;
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "semantic_drift").length, 0);
+  game.step = 5; game.stale_steps = 4;
+  python.next = batch({ executed: 4, steps: Array.from({ length: 4 }, (_, i) => ({
+    step: i + 2, level: 2, action: "UP", new: false, changed: false, claims_failed: [], claims_held: [],
+  })) });
+  await call();
+  python.next = null;
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "semantic_drift").length, 1);
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "semantic_drift").length, 1);
+});
+
+test("low-utility tool routes one semantic repair review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "low-utility-route-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "probe", "def probe(): return 1", "probe()");
+  for (let step = 1; step <= 3; step += 1)
+    store.recordInvocation("tool", "probe", 1, step, { ok: true, action_producing: false });
+  store.recordToolUtility("probe", 1, 3, { manualRescan: true });
+  store.recordToolUtility("probe", 1, 3, { manualRescan: true });
+  const { handlers, rows } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: (_model: any, input: any) => {
+    assert.match(textOf(input.messages[0].content), /LOW_UTILITY|low.utility/i);
+    return { result: async () => ({
+      role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } }],
+    }) };
+  } } };
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "semantic_drift").length, 1);
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "semantic_drift").length, 1);
+});
+
+test("cross-level semantic suspect routes one corrective evolution review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "semantic-route-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "uncertain", "def uncertain(): return None", "uncertain()", undefined, undefined, { scope: "game" });
+  const { handlers, python, game, call, rows } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  await handlers.before_agent_start({});
+  game.level = 2; game.levels_completed = 1; game.step = 8;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 8, level: 1, action: "UP", level_up: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  python.run = async () => ({ text: "None", acted: null, metrics: {}, images: [],
+    toolOutputs: [{ name: "uncertain", value: "None", empty: true, state_hash: "state-2" }] });
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+    role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+    content: [{ type: "toolCall", id: "finish", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }],
+  }) }) } };
+  await handlers.before_agent_start({}, ctx);
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "semantic_drift").length, 1);
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "semantic_drift").length, 1);
 });
 
 test("cross-level health check quarantines a tool that returns an unknown result", async () => {

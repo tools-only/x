@@ -637,12 +637,14 @@ def transition_report(step=-1):
     before, after = transition["before"], transition["after"]
     raw = transition["result"]
     cells = diff(before["grids"][-1], after["grids"][-1])
+    causal, invariant = _change_counts(before["grids"][-1], after["grids"][-1])
     objects = frame_diff(_frame(before), _frame(after))
     return {"level": before["raw"]["level"], "step": after["raw"]["step"],
             "attempt_id": sum(1 for t in _T[:index] if t["before"]["raw"]["level"] == before["raw"]["level"]
                               and t["action"] == "RESET" and not t["result"].get("is_replay_prefix")),
             "before_hash": before["hash"], "after_hash": after["hash"], "action": transition["action"],
-            "changed_cells": cells["count"], "change_box": list(cells["bbox"]) if "bbox" in cells else None,
+            "changed_cells": cells["count"], "causal_changed_cells": causal, "invariant_changed_cells": invariant,
+            "change_box": list(cells["bbox"]) if "bbox" in cells else None,
             "frame_diff": objects}
 
 
@@ -655,7 +657,7 @@ def _expect_ok(expect, before, after, result):
     if isinstance(expect, int) and not isinstance(expect, bool):
         return after["raw"]["levels_completed"] - before["raw"]["levels_completed"] == expect
     lo, hi = expect
-    return lo <= result.get("changed_cells", 0) <= hi
+    return lo <= result.get("causal_changed_cells", result.get("changed_cells", 0)) <= hi
 
 
 def _is_vacuous_expect(expect):
@@ -747,7 +749,6 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                                        and 0 <= expect[0] <= expect[1])):
         raise ValueError("expect must be an int level increase, a numeric (lo, hi) changed-cell range, "
                          "or a callable (before, after) -> bool; e.g. submit_actions('UP', expect=(1, 5))")
-    confirm_full_reset = bool(confirm_full_reset or confirm_reset)
     items = [actions] if isinstance(actions, (str, dict)) else list(actions)
     if items and _H and _H[-1]["raw"].get("state") == "GAME_OVER":
         first = items[0]
@@ -784,7 +785,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         discovery = _S.get("active_discovery")
         guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
                              and discovery["after_hash"] == before["hash"] and discovery["followups_from_after"] == 0)
-        if (call["action"] == "RESET" and not confirm_full_reset and not force and not replay_prefix
+        if (call["action"] == "RESET" and not (confirm_reset or confirm_full_reset or replay_prefix)
                 and before["raw"]["state"] != "GAME_OVER"
                 and (guarded_discovery or (_S.get("reset_policy") == "confirm_only"
                                             and (not discovery or discovery["followups_from_after"] == 0)))):
@@ -794,7 +795,13 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             break
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
-        if skipping and _edges()[0].get(before["hash"], {}).get(label) == before["hash"]:
+        if skipping and call["action"] != "RESET" and any(
+                t["action"] == label and t["before"]["raw"]["level"] == before["raw"]["level"]
+                and t["after"]["raw"]["level"] == before["raw"]["level"]
+                and t["after"]["raw"]["state"] == t["before"]["raw"]["state"]
+                and _grid_hash(_interior(t["before"]["grids"][-1])) == _grid_hash(_interior(before["grids"][-1]))
+                and _grid_hash(_interior(t["after"]["grids"][-1])) == _grid_hash(_interior(before["grids"][-1]))
+                for t in _T):
             lines.append("%s: skipped, a known no-op in this state (force=True to send)" % label)
             skipped += 1
             continue
@@ -818,13 +825,14 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 lines[-1] += "  [animation: %d transient cells across %d frames; call anim_summary(%d) once instead of dumping frames_of(%d)]" % (
                     transient, len(grids), len(_H) - 1, len(_H) - 1)
         fact = _observe(before, forecast, source)
+        reply["result"]["causal_changed_cells"] = fact["causal_changed_cells"]
         fact["is_replay_prefix"] = bool(replay_prefix)
         prior_discovery = _S.get("active_discovery")
         if call["action"] == "RESET":
             _S["active_discovery"] = None
         elif prior_discovery and prior_discovery["after_hash"] == before["hash"]:
             prior_discovery["followups_from_after"] += 1
-        if fact["new"] and fact["changed"] and not fact["death"] and call["action"] != "RESET":
+        if fact["new"] and fact["causal_changed_cells"] > 0 and not fact["death"] and call["action"] != "RESET":
             _S["active_discovery"] = {
                 "level": fact["level"], "step": fact["step"], "attempt_id": fact["attempt_id"], "before_hash": fact["before_hash"],
                 "action": fact["action"], "after_hash": fact["after_hash"], "changed_cells": fact["changed_cells"],
@@ -872,7 +880,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             break
         after = _H[-1]
         if stop_on_noop and not force and not replay_prefix and call["action"] != "RESET" \
-                and not gameplay_changed(before["grids"][-1], after["grids"][-1]):
+                and fact["causal_changed_cells"] == 0:
             lines[-1] += "  <- no interior change; batch stopped (stop_on_noop=False to continue)"
             reason = "noop"
             break
@@ -987,6 +995,43 @@ def _off(predicted, actual, before=None):
         return None
 
 
+def _changed_positions(before, after):
+    a, b = _cells(before), _cells(after)
+    return {(r, c) for r in range(len(b)) for c in range(len(b[r])) if a[r][c] != b[r][c]}
+
+
+def _invariant_tiles(limit=36):
+    if not _T:
+        return {}
+    level = _H[-1]["raw"]["level"]
+    groups, count, changed_sets = {}, 0, []
+    for t in _T[-limit:]:
+        if t["action"] == "RESET" or t["before"]["raw"]["level"] != level:
+            continue
+        before, after = t["before"]["grids"][-1], t["after"]["grids"][-1]
+        positions = _changed_positions(before, after)
+        if positions:
+            tiles = {(r // 4, c // 4) for r, c in positions}
+            groups.setdefault(t["action"].split("(")[0], set()).update(tiles)
+            changed_sets.append(positions)
+            count += 1
+    if len(groups) < 2 or count < 3:
+        return {}
+    shared = set.intersection(*groups.values())
+    if len(shared) > 8:
+        return {}
+    return {tile: {pos for positions in changed_sets for pos in positions
+                   if (pos[0] // 4, pos[1] // 4) == tile
+                   and sum(pos in previous for previous in changed_sets) >= 3}
+            for tile in shared}
+
+
+def _change_counts(before, after):
+    positions = _changed_positions(before, after)
+    invariant = sum(pos in _invariant_tiles().get((pos[0] // 4, pos[1] // 4), ()) for pos in positions)
+    return len(positions) - invariant, invariant
+
+
 def _action_invariant_summary(limit=36):
     if not _T or not _H:
         return ""
@@ -997,21 +1042,22 @@ def _action_invariant_summary(limit=36):
         if t["action"] == "RESET" or t["before"]["raw"]["level"] != level:
             continue
         before, after = t["before"]["grids"][-1], t["after"]["grids"][-1]
-        tiles = {(r // 4, c // 4) for r in range(len(after)) for c in range(len(after[r])) if before[r][c] != after[r][c]}
-        if not tiles:
+        positions = _changed_positions(before, after)
+        if not positions:
             continue
         kind = t["action"].split("(")[0]
         for store, key in ((by_kind, kind), (by_label, t["action"])):
-            store.setdefault(key, set()).update(tiles)
+            store.setdefault(key, set()).update(positions)
         total += 1
     groups = by_kind if len(by_kind) >= 2 else by_label
     if len(groups) < 2 or total < 3:
         return ""
-    shared = sorted(set.intersection(*groups.values()))
-    if not shared or len(shared) > 8:
+    shared_positions = set.intersection(*groups.values())
+    tiles = sorted({(r // 4, c // 4) for r, c in shared_positions})
+    if not tiles or len(tiles) > 8:
         return ""
-    boxes = ["(%d..%d,%d..%d)" % (tr * 4, tr * 4 + 3, tc * 4, tc * 4 + 3) for tr, tc in shared[:4]]
-    more = " (+%d)" % (len(shared) - 4) if len(shared) > 4 else ""
+    boxes = ["(%d..%d,%d..%d)" % (tr * 4, tr * 4 + 3, tc * 4, tc * 4 + 3) for tr, tc in tiles[:4]]
+    more = " (+%d)" % (len(tiles) - 4) if len(tiles) > 4 else ""
     return "action-invariant regions [%s]%s changed across %d distinct actions" % (
         ", ".join(boxes), more, len(groups))
 
@@ -1051,6 +1097,7 @@ def _observe(before, forecast, source):
     t, after = _T[-1], _H[-1]
     fact = _ledger(t)
     d = diff(before["grids"][-1], after["grids"][-1])
+    causal, invariant = _change_counts(before["grids"][-1], after["grids"][-1])
     changed_syms = sorted({v for _, _, a_v, b_v in d.get("cells", []) for v in (a_v, b_v)})
     level = before["raw"]["level"]
     attempt_id = sum(1 for transition in _T if transition["before"]["raw"]["level"] == level
@@ -1062,8 +1109,9 @@ def _observe(before, forecast, source):
                            "appeared": len(objects.get("appeared", [])),
                            "disappeared": len(objects.get("disappeared", []))},
                 is_reset=t["action"] == "RESET", is_replay_prefix=bool(t["result"].get("is_replay_prefix")),
-                changed=gameplay_changed(before["grids"][-1], after["grids"][-1]),
-                changed_cells=d["count"], change_box=list(d["bbox"]) if "bbox" in d else None,
+                changed=causal > 0,
+                changed_cells=d["count"], causal_changed_cells=causal, invariant_changed_cells=invariant,
+                change_box=list(d["bbox"]) if "bbox" in d else None,
                 changed_symbols=changed_syms,
                 death=after["raw"]["state"] == "GAME_OVER" and before["raw"]["state"] != "GAME_OVER",
                 level_up=after["raw"]["levels_completed"] != before["raw"]["levels_completed"], source=source,
@@ -1403,11 +1451,18 @@ def _trial_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 def trial_at(k, fn):
     """Run a self-contained observation function at the prefix before transition k."""
-    if not _S.get("forbid_actions"):
-        raise PermissionError("trial_at is available during boundary evolution")
-    if type(k) is not int or not 0 <= k < len(_H):
-        raise IndexError("trial index outside recorded history")
-    return _run_readonly_trial(fn, _build_trial_globals(k))
+    name = fn._entry_name if isinstance(fn, _CallableToolModule) else getattr(fn, "__name__", None)
+    try:
+        if not _S.get("forbid_actions"):
+            raise PermissionError("trial_at is available during boundary evolution")
+        if type(k) is not int or not 0 <= k < len(_H):
+            raise IndexError("trial index outside recorded history")
+        value = _run_readonly_trial(fn, _build_trial_globals(k))
+    except BaseException as exc:
+        _S.setdefault("trial_calls", []).append({"name": name, "index": k, "ok": False, "error": type(exc).__name__})
+        raise
+    _S.setdefault("trial_calls", []).append({"name": name, "index": k, "ok": True, "value": repr(value)[:300]})
+    return value
 
 
 def _build_trial_globals(k):
@@ -1722,6 +1777,7 @@ def _cell(req):
     _S["called_lib"] = None
     _S["used_libs"] = set()
     _S["tool_outputs"] = []
+    _S["trial_calls"] = []
     decorated = []
     mounted_decorated = []
     prior_names = {}
@@ -1802,7 +1858,9 @@ def _cell(req):
             _S["forbid_actions"] = True
             try:
                 digest_value = mod()
-                state_digest = "STATE DIGEST (tool/%s): %s" % (state_tool, repr(digest_value)[:300])
+                version = req.get("state_tool_version")
+                label = "tool/%s v%s" % (state_tool, version) if version is not None else "tool/%s" % state_tool
+                state_digest = "STATE DIGEST (%s): %s" % (label, repr(digest_value)[:300])
             except BaseException as exc:
                 state_digest = "STATE DIGEST unavailable (tool/%s: %s)" % (state_tool, type(exc).__name__)
             finally:
@@ -1822,7 +1880,7 @@ def _cell(req):
             "last_result": dict(_S["last_result"]), "steps": _S.pop("steps", []), "notes": _S.pop("notes", []),
             "memory_checks": {cid: dict(item["stats"]) for cid, item in (_S.get("memory_checks") or {}).items()},
             "decorated_tools": mounted_decorated,
-            "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "state_digest": state_digest,
+            "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "trial_calls": _S.pop("trial_calls", []), "state_digest": state_digest,
             "claims": {"counts": _S.pop("claim_outbox", {}), "reset": sorted(_S.pop("claim_reset", set())), "errors": claim_errors,
                        "docs": {name: c["doc"] for name, c in (_S.get("claims") or {}).items()}},
             "model": _model_summary(),

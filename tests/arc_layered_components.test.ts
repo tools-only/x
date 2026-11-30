@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { LayeredComponents, normalizeVerifyExpr, type Kind } from "../demo/arc_layered_components.ts";
+import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Kind } from "../demo/arc_layered_components.ts";
 
 test("Phase 1 ACE edits one stable entry and retires without losing history", () => {
   const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "ace-")));
@@ -138,6 +138,14 @@ test("normalizeVerifyExpr formats {when, assert} and wraps unscoped action-guard
   assert.equal(store.current("memory", "rule")?.status, "active");
   assert.equal(store.read("memory", "rule", 1).body, "rule");
  });
+
+test("skill admission suppresses an explicit RESET sequence against a current anti-RESET strategy", () => {
+  const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "layered-conflict-")));
+  const conflicting = store.reflect("add", "skill", "old_method", "When stuck, UNDO then RESET and retry", "recovery");
+  const descriptive = store.reflect("add", "skill", "reset_note", "Record when RESET occurred", "history");
+  assert.equal(admitSkill(conflicting, undefined, "Do not RESET while progress continues").reason, "conflicting reset instruction");
+  assert.equal(admitSkill(descriptive, undefined, "Do not RESET while progress continues").admissible, true);
+});
 
 test("cross-level probation applies to carried tools, skills and memories without replacing their versions", () => {
   const root = mkdtempSync(join(tmpdir(), "layered-probation-"));

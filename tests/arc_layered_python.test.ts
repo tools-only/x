@@ -37,6 +37,21 @@ async function session(extra: Partial<LayeredConfig> = {}) {
   return { bridge, python };
 }
 
+test("win transitions preserve actual pre-action and post-action frames at a level boundary", async () => {
+  const { python, bridge } = await session();
+  try {
+    const initial = (await bridge.state()).frames[0];
+    await python.run("submit_actions(['UP', 'UP'])");
+    const transitions = python.winTransitions(1);
+    assert.equal(transitions.length, 2);
+    assert.deepEqual(transitions[0].before, initial);
+    assert.equal(transitions[0].action, "UP");
+    assert.equal(transitions[1].level, 1);
+    assert.deepEqual(transitions[1].after, (await bridge.state()).frames[0]);
+    assert.deepEqual(python.winTransitions(2), []);
+  } finally { python.close(); }
+});
+
 test("completion checks accept a saved frame comparison and keep tool calls read-only", async () => {
   const { python, bridge } = await session();
   try {
@@ -96,6 +111,19 @@ test("capability trial_at supports pure imports and rejects direct side effects"
     await python.run('submit_actions(["DOWN"])');
     const prefix = await python.run("def probe():\n    return len(transitions), len(history)\nprint(trial_at(0, probe))", undefined, { forbidActions: true });
     assert.match(prefix.text, /\(0, 1\)/);
+  } finally { python.close(); }
+});
+
+test("trial_at reports successful and caught failing calls as kernel evidence", async () => {
+  const { python } = await session();
+  try {
+    await python.run('submit_actions(["DOWN"])');
+    const result = await python.run("def good():\n    return len(transitions)\ndef bad():\n    raise ValueError('invalid')\nprint(trial_at(0, good))\ntry:\n    trial_at(0, bad)\nexcept ValueError:\n    pass", undefined, { forbidActions: true });
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.trialCalls, [
+      { name: "good", index: 0, ok: true, value: "0" },
+      { name: "bad", index: 0, ok: false, error: "ValueError" },
+    ]);
   } finally { python.close(); }
 });
 
@@ -291,6 +319,25 @@ test("a second consecutive RESET needs confirmation, UNDO is off", async () => {
   python.close();
   assert.match(confirmed.text, /^1/);
   assert.equal(bridge.used, 2);
+});
+
+test("confirm_reset cannot approve a second consecutive full-game RESET", async () => {
+  const { python, bridge } = await session();
+  try {
+    const out = await python.run("submit_actions('RESET')\nprint(submit_actions('RESET', confirm_reset=True)['stop_reason'])");
+    assert.match(out.text, /a second consecutive RESET restarts the whole game/);
+    assert.equal(bridge.used, 1);
+  } finally { python.close(); }
+});
+
+test("force cannot bypass a protected discovery RESET", async () => {
+  const { python, bridge } = await session();
+  try {
+    await python.run("submit_actions('ACTION1')");
+    const out = await python.run("print(submit_actions('RESET', force=True)['stop_reason'])");
+    assert.match(out.text, /reset_paused/);
+    assert.equal(bridge.used, 1);
+  } finally { python.close(); }
 });
 
 test("output is truncated with a marker; errors keep only user frames", async () => {
@@ -529,7 +576,7 @@ test("trimmed names are not bound by default and .ascii still compares as a stri
     "print([name for name in ('show', 'segment', 'gameplay_changed', 'valid_actions_raw') if name in globals()])\n" +
     "print(current_frame.ascii == str(current_frame.ascii), hasattr(current_frame, 'hash'), hasattr(current_frame, 'frames'))");
   python.close();
-  assert.match(out.text, /^\[\]\nTrue False False/);
+  assert.match(out.text, /^\[\]\nTrue True False/);
 });
 
 test("modules written under work/ are imported automatically", async () => {
@@ -631,6 +678,26 @@ test("graph helpers summarise seen states; known no-ops are skipped unless force
   const route = await python.run("print(bfs_graph(lambda f: f.grid[5][3] == 2))\nprint(submit_actions('DOWN', force=True, skip_known_noops=True)['executed_count'])");
   python.close();
   assert.match(route.text, /^None\n1/, "a completed level's trajectory must not be replayed inside the next level");
+});
+
+test("known causal no-op is skipped when only the HUD changes", async () => {
+  const bridge = new FakeBridge();
+  (bridge as any).frame = function () {
+    const grid = Array.from({ length: 16 }, () => Array(16).fill(0));
+    grid[0][0] = this.used % 2;
+    return { frames: [grid], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: ["RESET", "ACTION1"],
+      action_budget: { total_used: this.used, total_maximum: 50, used: this.used, maximum: 20 } };
+  };
+  (bridge as any).act = async function () { this.used += 1; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config());
+  await python.init();
+  try {
+    await python.run("submit_actions('UP')");
+    const second = await python.run("print(submit_actions('UP', skip_known_noops=True))");
+    assert.match(second.text, /UP: skipped, a known no-op/);
+    assert.equal(bridge.used, 1);
+  } finally { python.close(); }
 });
 
 test("checkpoint planning is read-only, level-scoped, and prices a virtual reset", async () => {
@@ -791,22 +858,22 @@ test("a counterexample is reported as evidence and editing the file resets its r
   assert.equal(second.acted?.steps?.[0]?.claims_failed.includes("down_changes"), true);
   assert.match(second.text, /^1/);
   assert.match(third.text, /^True/);
-  assert.match(fifth.text, /^0 1/);
+  assert.match(fifth.text, /^0 0/);
 });
 
 test("a new claim is back-tested without freezing actions", async () => {
   const { python } = await session();
   await python.run("print(submit_actions(['UP'] * 2)['executed_count'])");
   await python.run("print(submit_actions('UP')['executed_count'])");
-  await python.run([
+  const loaded = await python.run([
     "f = open('work/claims/up_moves.py', 'w')",
     "f.write('def check(t):\\n    return True if t.action == \"UP\" else None\\n')",
     "f.close()",
   ].join("\n"));
-  const loaded = await python.run("print('loaded')");
+  const afterLoad = await python.run("print('loaded')");
   const after = await python.run("c = harness_state['claims']['up_moves']\nprint(c['support'], c['checked'])");
   python.close();
-  assert.equal(loaded.acted, null);
+  assert.equal(afterLoad.acted, null);
   assert.match(loaded.notes?.join("\n") ?? "", /loaded claims\/up_moves/);
   assert.match(after.text, /^3 3/);
 });
@@ -1030,7 +1097,7 @@ test("unchecked_repeat stops identical no-progress bursts unless expect, force, 
   assert.match(backtrack.text, /5 None/);
 });
 
-test("interiorStale tracks stale_steps despite border counter ticks and detects action_invariant 4x4 regions", async () => {
+test("interiorStale tracks stale_steps despite border counter ticks without falsely claiming invariance", async () => {
   const bridge = new FakeBridge();
   let tick = 1;
   (bridge as any).frame = function () {
@@ -1052,7 +1119,89 @@ test("interiorStale tracks stale_steps despite border counter ticks and detects 
   const st = python.state();
   python.close();
   assert.equal(st.stale_steps, 3);
-  assert.match(st.action_invariant ?? "", /action-invariant regions \[\(12\.\.15,0\.\.3\)\] changed across 3 distinct actions/);
+  assert.doesNotMatch(st.action_invariant ?? "", /action-invariant regions/);
+});
+
+test("different action positions in one tile are not classified as invariant", async () => {
+  const bridge = new FakeBridge();
+  (bridge as any).frame = function () {
+    const grid = Array.from({ length: 16 }, () => Array(16).fill(0));
+    grid[0][this.used % 3] = 7;
+    return { frames: [grid], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      action_budget: { total_used: this.used, total_maximum: 50, used: this.used, maximum: 20 } };
+  };
+  (bridge as any).act = async function () { this.used += 1; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config());
+  await python.init();
+  try {
+    await python.run("submit_actions(['UP', 'DOWN', {'action':'MOUSE','x':1,'y':1}], stop_on_noop=False)");
+    assert.doesNotMatch(python.state().action_invariant ?? "", /action-invariant regions/);
+  } finally { python.close(); }
+});
+
+test("shared fixed-tile changes are excluded from causal action evidence and expect", async () => {
+  const bridge = new FakeBridge();
+  let tick = 0;
+  (bridge as any).frame = function () {
+    const g = Array.from({ length: 16 }, () => Array(16).fill(0));
+    g[15][tick % 2] = 7;
+    return { frames: [g], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      action_budget: { total_used: tick, total_maximum: 50, used: tick, maximum: 20 },
+      observation_delta: { changed_cells: 2 } };
+  };
+  (bridge as any).act = async function () { tick += 1; this.used += 1; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config());
+  await python.init();
+  try {
+    await python.run("submit_actions(['UP', 'DOWN', 'LEFT'], stop_on_noop=False)");
+    const check = await python.run("print(transition_report()); print(submit_actions('RIGHT', expect=(1, 3), stop_on_noop=False)['stop_reason'])");
+    assert.match(check.text, /'changed_cells': 2/);
+    assert.match(check.text, /'causal_changed_cells': 0/);
+    assert.match(check.text, /'invariant_changed_cells': 2/);
+    assert.match(check.text, /surprise/);
+    assert.equal(check.steps.at(-1)?.causal_changed_cells, 0);
+  } finally { python.close(); }
+});
+
+test("changes inside a recurring tile remain causal when they are not the repeated pixels", async () => {
+  const bridge = new FakeBridge();
+  let tick = 0;
+  (bridge as any).frame = function () {
+    const g = Array.from({ length: 16 }, () => Array(16).fill(0));
+    g[15][tick % 2] = 7;
+    if (tick >= 4) g[14][2] = 3;
+    return { frames: [g], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      action_budget: { total_used: tick, total_maximum: 50, used: tick, maximum: 20 } };
+  };
+  (bridge as any).act = async function () { tick += 1; this.used += 1; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config());
+  await python.init();
+  try {
+    await python.run("submit_actions(['UP', 'DOWN', 'LEFT'], stop_on_noop=False)");
+    const check = await python.run("submit_actions('RIGHT', stop_on_noop=False); print(transition_report())");
+    assert.match(check.text, /'changed_cells': 3/);
+    assert.match(check.text, /'causal_changed_cells': 1/);
+    assert.match(check.text, /'invariant_changed_cells': 2/);
+  } finally { python.close(); }
+});
+
+test("bound state tool emits a versioned read-only digest after an action", async () => {
+  const { python } = await session();
+  try {
+    const created = await python.run("@tool\ndef state_summary():\n    return {'cells': len(current_frame.grid)}", undefined, { publishTools: true });
+    assert.equal(created.error, undefined);
+    python.toolAvailable = name => name === "state_summary";
+    python.setLoopSpec({ state_tool: "state_summary" });
+    python.setStateToolVersion(1);
+    const action = await python.run("submit_actions('UP')");
+    assert.match(action.stateDigest ?? "", /^STATE DIGEST \(tool\/state_summary v1\): \{'cells': \d+\}/);
+    assert.equal(action.acted?.executed, 1);
+  } finally {
+    python.close();
+  }
 });
 
 test("@tool mounts callable module with imports and live globals, tracks usedLibs, and survives kernel restart", async () => {
