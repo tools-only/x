@@ -35,18 +35,22 @@ the start of every call:
   0-15, rows of columns), `.segmentation` (a dict: `seg['nodes']` lists same-colour 4-connected objects as dicts with
   `id`, `color`, `hash`, `pixels` (a count), `boundary` as [row, col] corners, `children`; `seg['adjacency_list']`), `.level`,
   `.step`, `.state`, `.shape`.
-- `history`: every step so far; `history[i].action` and `history[i].frame`. `history[-1].frame` is the current frame, not
-  the one before it. To compare before and after an action use `previous_frame` or `last_transition`
-  (`.before_frame`, `.after_frame`, `.result`). `transitions` holds all of them. `history[i].changed` says whether that
-  step moved the board and `history[i].hash` identifies the frame contents.
+- `history`: every step so far; `history[i]` has `.action`, `.frame`, `.changed`, `.hash`, `.step`, `.level`, `.state`,
+  `.grid`, and `.shape`. `history[-1].frame` is the current frame. For before/after evidence use `previous_frame` or
+  `last_transition` (`.before_frame`, `.after_frame`, `.result`, `.step`, `.level`, `.changed_cells`, `.before_hash`,
+  `.after_hash`). `transitions` holds all recorded transitions.
 - `last_action`, `last_action_result`, `valid_actions`.
+- `memo`: a persistent dict for compact JSON-serializable notes and reusable state; it is checkpointed after each
+  Python call and restored when the kernel restarts. Keep large grids out of it.
 - `harness_state`: a read-only dict about your own run, computed fresh at the start of each call: `progress`
   (stale_steps, steps_since_level, resets, game_overs), `attempts` (recent action lines, repeated_sequences),
   `predictions` (expect_hits, surprises, unchecked_batches), `errors` (your last Python exceptions), `artifacts`
   (files under work/) and `cost` (actions_used, budget_left, python_calls). When progress stalls, read it before
   acting: it is the evidence for deciding which layer is failing — action choice, rule hypothesis, goal reading
   or object representation.
-- Helpers: `diff(a, b)`, `frames_of(step)` (every frame one action produced; the last one is the result).
+- Helpers: `diff(a, b)`, `transition_report(step=-1)` (a compact recorded transition and object delta),
+  `frames_of(step)` (every frame one action produced; the last one is the result). Check the reported change against
+  the live frame; a fixed display change alone does not establish progress.
 - `frame_diff(a=None, b=None)` (default: previous -> current frame) reports object-level changes: moved, appeared and
   disappeared same-colour components plus the changed-cell count. The matching is a heuristic: touching objects merge
   and similar objects can be confused, so treat it as a summary, not ground truth.
@@ -54,20 +58,19 @@ the start of every call:
   them. When an animation contains cells whose intermediate values differ from both the start and end frame, the action
   result says so; inspect those frames with `frames_of`.
 {{?graph}}
-- Graph helpers over everything you have seen: `graph_summary()` (states, edges, and the frontier of states with
-  untried actions), `bfs_graph(goal)` (shortest known action sequence to a frame where `goal(frame)` is true),
-  `replay_to(hash)` (action sequence to a previously seen frame hash; returned, not executed).
+- Graph helpers for the current level: `graph_summary()` (seen states and edges), `bfs_graph(goal)` (known route
+  to a matching frame), `replay_to(hash, allow_reset=True)` (route returned, not executed), and
+  `checkpoint_plan(step_or_hash, allow_reset=True)` (route, action cost, and remaining-budget check). Use a returned
+  route with `submit_actions(..., replay_prefix=True)` to stop at the first mismatch with recorded transitions.
 {{/graph}}
-- `submit_actions(actions, stop_on=None{{?expect}}, expect=None{{/expect}}, confirm_full_reset=False)` is the only way to act.
-  `actions` is a name, a list of names, or dicts such as `{"action": "MOUSE", "x": 7, "y": 4}`. At most
-  {{max_actions_per_call}} actions per call. After each action every name above is refreshed, so the same code can look
-  at the result and decide what to do next. A completed level, GAME_OVER or a win stops the batch, and later
-  `submit_actions` calls in that code do nothing. `stop_on="change"` or `"no_change"`, or a function
-  `(before, after) -> bool`, stops it earlier. The return value lists what each action did and why it stopped; the same
-  summary is in `last_action_result`. Assigning `result = ...` at the end returns that value too.
-  A batch also stops after an action that leaves the interior board (excluding a 4-cell border, where HUDs and
-  counters live) unchanged, because a wasted action usually means your plan is wrong; pass `stop_on_noop=False` when
-  you expect that and want to continue anyway.
+- `submit_actions(actions, stop_on=None{{?expect}}, expect=None{{/expect}}, confirm_full_reset=False, confirm_reset=False, replay_prefix=False)` is the only way to act.
+  `actions` is a name, a list of names, or action dicts. At most {{max_actions_per_call}} actions per call. After each
+  action the live variables refresh. A level change, GAME_OVER, or win stops the batch; `stop_on="change"`,
+  `"no_change"`, or a function `(before, after) -> bool` stops it sooner. The result lists actions and stopping reason.
+  By default a batch stops after an action with no interior change; use `stop_on_noop=False` only when deliberate.
+  A RESET immediately after a novel state with no follow-up probe, or under an active reset guard, pauses without
+  spending an action. Pass `confirm_reset=True` to proceed intentionally; `replay_prefix=True` validates every step
+  against recorded state hashes and stops on divergence. A second consecutive RESET requires confirmation.
 {{?expect}}
 - Say what you expect before acting: `expect=(lo, hi)` is a changed-cell range per action, an int is the
   `levels_completed` increase, a callable `(before, after) -> bool` is a prediction. A miss stops the batch and is
@@ -96,9 +99,9 @@ the start of every call:
   artifact="work/claims/<name>.py").
 {{/claims}}
 {{?work}}
-- `open()` reads and writes files under `work/`. Files survive a kernel restart; names you define in the kernel do not,
-  so put code you want to keep in a file. `import` finds modules you wrote under `work/` (and `work/harness/lib/`);
-  `importlib.reload(module)` picks up an edited file.
+- `open()` reads and writes files under `work/`. Files survive kernel restarts; so do JSON-serializable entries in
+  `memo`. Other kernel variables need to be reconstructed. `import` finds modules under `work/` (and
+  `work/harness/lib/`); `importlib.reload(module)` picks up an edited file.
 - Directories under `work/` are created automatically when you write a file: `open('work/claims/x.py', 'w')` just
   works, no `os.makedirs` needed. The current file list is in `harness_state["artifacts"]`.
 - `work/startup.py`, if you create it, runs automatically whenever a kernel starts: put the imports, wrappers and
@@ -106,46 +109,36 @@ the start of every call:
 - Keep constraints you have verified in `work/claims.json` (your own format; record which steps support each one),
   so they survive context loss and kernel restarts.
 {{/work}}
-- Output is cut at 4096 characters and a call times out after 30 seconds.
+- Output is limited to 4096 characters, preserving the closing result and environment receipt. Python compute times
+  out softly after 30 seconds; an uninterruptible cell can still force a kernel restart.
 
 ## Working method
-1. Look first. Find the objects with the segmentation, check what changed after the last action, and read only small
-   regions as text.
-2. Build a model: what each action does, what the goal seems to be, and which observations support each belief.
-   After a meaningful new state, test 1–2 continuations from that state before resetting. A local change or disappearance
-   does not prove an interaction is unique or exhausted; test comparable possibilities from the changed state first.
+1. Look at the latest delta first: use `transition_report()` or an active state `@tool` before repeating a board scan.
+   Keep reusable, compact working state in `memo` when a kernel restart would otherwise lose it.
+2. Separate controls, constraints, completion criteria, and possible subgoals. Compare actions from their recorded
+   precondition state; fixed display changes alone are not evidence that the action advanced the objective.
+3. After a novel state, test a continuation from that state before resetting. One local change cannot establish a
+   universal exclusion; use a short discriminating probe to distinguish competing explanations.
 {{?model}}
-3. When you think you know the dynamics, write them into `work/model.py` as `predict(frame, action) -> grid`.
-   The host back-tests your `predict` against the recorded transitions after every call and shows the hit rate in
-   `harness_state["model"]` and the gradient line. That measured number is the model's truth: a predict that returns
-   the frame unchanged scores visibly low, and a self-written test proves nothing the host number does not.
-4. Only search for routes inside a model whose measured back-test is good: BFS over predicted states, or `bfs_graph`
-   over states you have really seen. Walking the game by hand is the expensive fallback, not the default.
-5. Send sequences you trust in one batch, with an `expect`. A SURPRISE means the model is wrong somewhere: go back to
-   step 3 and re-test before acting further. After a level change or GAME_OVER, look at the new board before acting again.
-6. When a level is done, write two or three lines about what carried over, and re-run the back-test on the new level
-   before trusting the old model.
-
-Two hard rules about order:
-- Until `harness_state["model"]` shows your predict getting most recorded transitions right, spend actions only in
-  small probe batches (1-3 actions each), chosen to distinguish between hypotheses. By roughly ten spent actions on a
-  level the back-test number should exist and be climbing, not still absent.
-- Never resend a route that already failed. A failed route or a SURPRISE means a belief is wrong: name the belief,
-  fix the model, re-run the back-test, and only then act again. A RESET replays the level, not your mistakes.
+4. Publish a reusable read-only `@tool` for repeated state queries. Write `work/model.py` only when observed
+   transitions support a forecast; use the host back-test as evidence before planning within the model.
+5. Send verified routes with tight `expect=`; on SURPRISE, a failed check, or GAME_OVER, inspect the contradiction
+   before acting. Recheck any carried method against new-level evidence.
 {{/model}}
 {{?no_model}}
-3. State your current model of the controls and the goal in one or two lines at the top of each reply, check each new
-   transition against it, and revise it whenever the evidence contradicts it.
-4. Prefer short batches whose outcome you can predict. After a level change or GAME_OVER, look at the new board before
-   acting again, and never resend a route that already failed.
+4. Publish a reusable read-only `@tool` for repeated state queries. Keep the current control and goal hypotheses
+   tied to observed transitions, and revise them on contradiction.
+5. Prefer short batches with tight `expect=`; on a level change or GAME_OVER, inspect the new state before acting.
 {{/no_model}}
 
 ## ACTIVE HARNESS
-Boundary audits may refresh this read-only panel after a level change, failure or stall.
-- Consider [NEW] first when its trigger fits. Run an applicable tool on the current frame before choosing a branch.
-- Check its result against the live state. Use a tight expect= on the next probe. If the state has changed, identify the observation that makes the old branch inapplicable.
-- Treat Memory as evidence with a scope. A [CONTRADICTED] marker is a reason to recheck the hypothesis.
-- Read an indexed skill with read_component only when its summary fits the task.
-- Pure observations are capped at four calls per turn. Keep the next prediction short and call python.
-
-Treat [PROVISIONAL] rules as priors to test with tight expectations; [CONFIRMED] is evidence only for observed levels. Use conditionally listed SUBAGENTS via consult when their when condition matches.
+Boundary audits may refresh this panel after a level change, failure, stall, or loop brake.
+- Follow the current LOOP goal, completion criterion, and budget. `[STRATEGY]` is a working hypothesis; observed
+  transitions take priority over prose. Recheck `[PROVISIONAL_ON_L<k>]` on this level and do not rely on
+  `[QUARANTINED]`, `[CONTRADICTED]`, or `[SEMANTIC_SUSPECT]` components without revision or new evidence.
+- Use a current, checked `STATE DIGEST` when it answers the question. If it conflicts with live evidence, report the
+  conflict and stop relying on that tool.
+- When `REFRAME RECOMMENDED` appears or observations repeatedly reach their limit without progress, call
+  `consult("reframer", ...)` for alternative explanations and a discriminating probe.
+- Read an indexed SKILL only when its condition fits and it is bound. Combine necessary checks within the
+  per-turn observation limit; act when the evidence supports a probe.

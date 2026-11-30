@@ -14,6 +14,7 @@
   "benchmark_only": true,
   "extension_env": {
     "ARC_LAYERED_EVOLUTION": "1",
-    "ARC_LAYERED_MONOTONIC_FOLD": "1"
+    "ARC_LAYERED_MONOTONIC_FOLD": "1",
+    "ARC_LAYERED_REASONING_PROJECTION": "1"
   }
 }

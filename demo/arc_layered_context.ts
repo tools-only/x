@@ -23,19 +23,31 @@ export interface CompactionWatermark {
   triggerThreshold: number; resumeTarget: number; minDecisionsBetweenCompacts: number;
   snapshot: ContinuitySnapshot | null;
 }
+/** Evidence already checked by the caller. Text in an assistant message is not proof. */
+export interface ContinuityEvidence {
+  verifiedConstraints?: readonly string[];
+  openContradictions?: readonly string[];
+  workingDigestExcerpt?: string;
+  toolStatus?: Readonly<Record<string, string>>;
+}
+
+function compactFacts(facts: readonly string[] | undefined): string[] {
+  return [...new Set((facts ?? []).map(fact => fact.replace(/\s+/g, " ").trim().slice(0, 180)).filter(Boolean))].slice(0, 4);
+}
 
 export function calibrateContext(state: ContextCalibrationState, reported: number, estimate: number): ContextCalibrationState {
   if (estimate <= 0 || reported <= 0) return state;
   const overhead = estimate < 4000 ? Math.max(state.overhead, Math.min(12000, Math.max(0, reported - estimate))) : state.overhead;
   const raw = Math.max(1, Math.min(2.2, (reported - overhead) / estimate));
-  const ratioWindow = [...state.ratioWindow, raw].slice(-state.maxWindow).sort((a, b) => a - b);
-  const mid = Math.floor(ratioWindow.length / 2);
-  const median = ratioWindow.length % 2 ? ratioWindow[mid] : (ratioWindow[mid - 1] + ratioWindow[mid]) / 2;
+  const ratioWindow = [...state.ratioWindow, raw].slice(-state.maxWindow);
+  const sorted = [...ratioWindow].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   return { ...state, samples: state.samples + 1, overhead, ratioWindow,
     ratio: state.ratio * 0.6 + median * 0.4 };
 }
 
-export function continuitySnapshot(state: LayeredState, steps: StepFact[], messages: any[]): ContinuitySnapshot {
+export function continuitySnapshot(state: LayeredState, steps: StepFact[], messages: any[], evidence: ContinuityEvidence = {}): ContinuitySnapshot {
   const levelSteps = steps.filter(step => step.level === state.level);
   const chosen = new Map<number, StepFact>();
   for (const step of [...levelSteps].sort((a, b) =>
@@ -60,21 +72,26 @@ export function continuitySnapshot(state: LayeredState, steps: StepFact[], messa
       const call = calls.get(message.toolCallId) ?? { name: "tool", version: 0 };
       const body = Array.isArray(message.content) ? message.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join(" ") : "";
       return { toolName: call.name, version: call.version, step: state.step, stateHash, ok: true,
-        semanticStatus: "unverified", compactOutput: body.replace(/\s+/g, " ").slice(0, 240) };
+        semanticStatus: evidence.toolStatus?.[call.name]?.replace(/\s+/g, " ").slice(0, 40) || "unverified",
+        compactOutput: body.replace(/\s+/g, " ").slice(0, 240) };
     });
-  const snapshot = { level: state.level, step: state.step, stateHash, topAtomicTransitions,
-    currentStateKnownNoops, pinnedToolEvidence, verifiedConstraints: [], openContradictions: [], renderedChars: 0 };
+  const snapshot: ContinuitySnapshot = { level: state.level, step: state.step, stateHash, topAtomicTransitions,
+    currentStateKnownNoops, pinnedToolEvidence,
+    verifiedConstraints: compactFacts(evidence.verifiedConstraints),
+    openContradictions: compactFacts(evidence.openContradictions),
+    ...(evidence.workingDigestExcerpt?.trim() ? { workingDigestExcerpt: evidence.workingDigestExcerpt.replace(/\s+/g, " ").trim().slice(0, 240) } : {}),
+    renderedChars: 0 };
   snapshot.renderedChars = renderContinuitySnapshot(snapshot).length;
   return snapshot;
 }
 
 export function renderContinuitySnapshot(snapshot: ContinuitySnapshot): string {
   return ["CONTINUITY SNAPSHOT", `level=${snapshot.level} step=${snapshot.step} state_hash=${snapshot.stateHash}`,
-    ...snapshot.topAtomicTransitions.map(row => `s${row.step} a${row.attemptId} ${row.beforeHash} --${row.action}--> ${row.afterHash} causal=${row.causalChangedCells} new=${row.newInterior} death=${row.death} level_up=${row.levelUp}`),
-    snapshot.currentStateKnownNoops.length ? `Known no-ops at current hash: ${snapshot.currentStateKnownNoops.join(", ")}` : "",
-    ...snapshot.pinnedToolEvidence.map(row => `Tool evidence ${row.toolName} v${row.version}: ${row.compactOutput}`),
     ...snapshot.verifiedConstraints.map(row => `Verified: ${row}`),
     ...snapshot.openContradictions.map(row => `Open contradiction: ${row}`),
     snapshot.workingDigestExcerpt ? `Working digest: ${snapshot.workingDigestExcerpt}` : "",
+    snapshot.currentStateKnownNoops.length ? `Known no-ops at current hash: ${snapshot.currentStateKnownNoops.join(", ")}` : "",
+    ...snapshot.pinnedToolEvidence.map(row => `Tool evidence ${row.toolName} v${row.version} status=${row.semanticStatus} s${row.step} hash=${row.stateHash}: ${row.compactOutput}`),
+    ...snapshot.topAtomicTransitions.map(row => `s${row.step} a${row.attemptId} ${row.beforeHash} --${row.action}--> ${row.afterHash} causal=${row.causalChangedCells} new=${row.newInterior} death=${row.death} level_up=${row.levelUp}`),
   ].filter(Boolean).join("\n").slice(0, 2500);
 }
