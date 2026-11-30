@@ -15,11 +15,12 @@ function setup(overrides: Record<string, unknown> = {}) {
     appendEntry: (type: string, data: any) => entries.push({ type, data }) };
   const game: any = { level: 1, levels_completed: 0, win_levels: 3, state: "NOT_FINISHED", step: 0, actions_used: 0, budget_left: 40,
     valid_actions: ["UP", "RESET"], frame: grid, stale_steps: 0 };
-  const python: any = { next: null, runs: 0, init: async () => game, state: () => game, setMaxActionsPerCall(n: number) { this.lastMaxActions = n; }, takeMiniReview: () => { const review = game.mini_review; game.mini_review = null; return review; }, close() {},
+  const python: any = { next: null, nextError: null, runs: 0, init: async () => game, state: () => game, setMaxActionsPerCall(n: number) { this.lastMaxActions = n; }, takeMiniReview: () => { const review = game.mini_review; game.mini_review = null; return review; }, close() {},
     nextCompletion: { done: false } as any,
     async runCompletionCheck() { return this.nextCompletion ?? { done: false }; },
     harnessEnabled: false,
   async run(code: string, _signal?: unknown, opts?: { publishTools?: boolean }) { this.runs += 1; return { text: /repr\(harness\)/.test(code) ? `harness(${this.harnessEnabled ? "overview" : "disabled"})` : "ok", truncated: false, acted: this.next, images: [],
+      ...(this.nextError ? { error: this.nextError } : {}),
       steps: this.next?.steps ?? [],
       ...(code.includes("def counter") ? { decoratedTools: ["counter", "nested_probe"] } : {}), metrics: {},
       ...(this.reviews ? { reviews: this.reviews } : {}) };
@@ -678,6 +679,24 @@ test("pure-observation calls are capped across turns in one action cycle", async
   const event = rows("observe_limit").at(-1);
   assert.equal(event.cycle_observation_calls, 3);
   assert.equal(event.cycle_limit, 3);
+});
+
+test("failed Python cells do not consume the observation allowance", async () => {
+  const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 2 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  python.nextError = "a cell exceeded its compute time of 30 s";
+  const failed = await call();
+  assert.equal(failed.isError, true);
+  assert.doesNotMatch(failed.content[0].text, /\[observe /);
+  python.nextError = null;
+  const observed = await call();
+  assert.match(observed.content[0].text, /\[observe 1\/2; cycle 1\/2/);
+  assert.equal(rows("observe_limit").length, 0);
+  handlers.turn_start();
+  const limited = await call();
+  assert.match(limited.content[0].text, /\[observe 1\/2; cycle 2\/2/);
+  assert.equal(rows("observe_limit").at(-1).cycle_errors, 1);
 });
 
 test("foldPreActionObservations collapses pure-observe results before an acting result", () => {

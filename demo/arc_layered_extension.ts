@@ -1374,7 +1374,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       contextWarning = false;
     }
     if (nudge && consecutiveObserveTurns > 0)
-      events.push(`OBSERVE LIMIT: static inspection already ran ${consecutiveObserveTurns} turn(s) on this unchanged board without acting. Take a 1-step probe or plan now.`);
+      events.push(`OBSERVE LIMIT: static inspection already ran ${consecutiveObserveTurns} turn(s) on this unchanged board without acting. Use the current evidence to choose an action if warranted, or explain why play should stop.`);
     if (batch?.level_changed) {
       if (options.harnessProfile) {
         if (boundaryHandled) {
@@ -1579,7 +1579,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (activeHarnessCall) return { details: {}, isError: true, content: [{ type: "text", text:
         "Not run: a harness skill is already executing in this Python kernel." }] };
       if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text", text:
-        "Not run: observation limit reached for this turn. Act on the next turn." }] };
+        "Not run: observation limit reached for this turn. Use the current evidence to choose an action if warranted, or explain why play should stop." }] };
       const journalTaskTools = Boolean(components && primeP1 && /(?:^|\n)\s*@\s*tool\b/.test(params.code));
       if (journalTaskTools) {
         recoverToolPublication();
@@ -1653,7 +1653,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (batch.executed > 0) cycleMetrics = freshCycleMetrics();
         pending = batch;
         terminate = true;
-      } else if (!batch && !freeToolBuild) {
+      } else if (!batch && !freeToolBuild && !outcome.error) {
         observeCallsThisTurn += 1;
         cycleMetrics.observation_calls += 1;
       }
@@ -1760,7 +1760,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const observeLimit = options.maxObserveCallsPerTurn ?? (options.harnessProfile ? 4 : 2);
       const cycleObserveLimit = options.observeLimitPerCycle ?? observeLimit;
       const cycleObserveRemaining = cycleObserveLimit - cycleMetrics.observation_calls;
-      if (!batch && !freeToolBuild && !outcome.environmentError && observeLimit > 0) {
+      if (!batch && !freeToolBuild && !outcome.error && !outcome.environmentError && observeLimit > 0) {
         if (observeCallsThisTurn < observeLimit && cycleObserveRemaining > 0) {
           resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: no action taken; bundle remaining checks into ONE script and act next]`;
         } else {
@@ -1769,7 +1769,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           attemptMetrics.observe_limits += 1;
           if (cycleObserveRemaining <= 0) endReason = "observe_limit";
           terminate = true;
-          resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: observation limit reached without an action. The next python call must submit a 1-step probe or a planned action.]`;
+          resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: observation limit reached without an action. Use the current evidence to choose an action if warranted, or explain why play should stop.]`;
           log("observe_limit", { observe_calls: observeCallsThisTurn, consecutive_observe_turns: consecutiveObserveTurns,
             cycle_observation_calls: cycleMetrics.observation_calls, cycle_limit: cycleObserveLimit, cycle_actions: cycleMetrics.actions,
             cycle_python_calls: cycleMetrics.python_calls, cycle_errors: cycleMetrics.errors,
