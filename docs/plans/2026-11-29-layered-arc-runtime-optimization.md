@@ -161,3 +161,27 @@ Python 工具回归同环境 70 项中 12 项失败，12 项均在 49a7362 基�
 **设计与成本。** 已发布的 completion 工具仍按原路径只读调用。旧式表达式仅接受 `current_frame` 的 `state`、`level`、`step`、`levels_completed` 与字面量之间的 `==` 或 `!=` 比较，运行时直接比较字段，不执行任意代码。P3 绑定检查将这种格式识别为内建只读比较。进化达到轮数上限时，已成功发布的变更记录为 `mutation_committed`；无变更仍记录 `max_rounds_exhausted`。没有新增模型轮次、常驻提示或组件。
 
 **验证与边界。** 定向 Node 测试覆盖旧式比较的真/假结果、动作表达式拒绝、P3 绑定、成功发布后轮数耗尽、失败后轮数耗尽及原工具名路径。功能正确通过这些用例。生产 Pi/bridge 接线、真实 provider 自主采用和净收益在修复后均未验证；上述 `su15` 结果属于修复前的历史样本，不予改写。下一次获授权的真实运行需核对 completion_check 错误数、进化退出原因与后续动作。
+
+### Slice 1：跨 RESET 证据与失效策略隔离
+
+**问题与命题。** `RESET` 会清空 `attemptSteps`，导致后续演化优先收到当前尝试的轨迹；L4 策略卡在长时间没有新状态、反例或 surprise 后仍会全文注入。按本关轨迹保留转移、按前置状态拆分动作统计，并隔离失效卡片，可让演化看到 RESET 前的证据并解除过时策略对 strategy readiness 的阻塞。负例包括有新状态进展的多次 RESET，以及仍有可用解释的策略卡。
+
+**实现。** 演化与环路审计现在读取本关完整 `levelSteps`，`compressedTrajectory` 保留 RESET 边界、新状态转移及变化量/边界框。Python `_causal_briefing` 按前置帧哈希和动作分组。L4 卡片在关联反例、8 步无新状态或 surprise 后隔离，只显示一行标记；修订产生新版本后隔离不再适用。最近 10 步出现至少 2 次 RESET，且没有新状态进展或策略已隔离时触发 `reset_churn`，共享每关 8 次 corrective audit 上限。strategy readiness 门槛由 6 个 informative transitions 降至 3。
+
+**验证与边界。** 变更增加了轨迹压缩回归用例，覆盖 RESET 前高信息量转移保留。Node 定向回归和 Python 语法检查通过。当前证据只覆盖功能层；生产 runner/bridge 接线、真实 provider 自主采用与净收益仍未验证。`atomicEvidence` 尚以本关 `levelSteps` 和压缩轨迹承载，没有单独持久化设计中完整的 attempt/hash/object-delta 字段；折叠保护也留在后续切片范围。
+
+### Slice 2：突破状态延续与可逆 RESET 暂停
+
+**问题与命题。** 新状态出现后，Agent 可能马上 RESET，失去从突破状态继续验证的机会。为最近一次新状态转移提供短期延续提示，并在零后续探针时暂停主动 RESET，预期提高从突破后状态继续试探的比例。已达到 GAME_OVER、已提交至少一个后续动作或显式确认 RESET 时允许重置。
+
+**实现。** Python kernel 记录最近发现的 step、attempt、前后哈希、动作、变化量和后续探针数；发现状态未跟进时，`submit_actions` 返回暂停回执且不消耗动作。`confirm_full_reset=True` 或 `force=True` 可放行。扩展层在未 REFRAME 且不足两个后续探针时切至 EXPLOIT，并显示一次 DISCOVERY LATCH。minimal 与 harness prompt 加入从新状态继续测试及避免未验证全称排除的原则。上下文折叠保留突破动作结果及紧邻的前置 Python 观察。
+
+**验证与边界。** 定向测试覆盖 RESET 暂停、显式放行及突破证据折叠保护；Python 语法检查通过。尚未用真实 Pi/bridge/provider 检验自动延续提示是否改变动作选择。净收益和有效新状态链增长仍未验证。Discovery facts 当前存于 Python kernel 会话和运行轨迹，kernel 重启后的延续恢复尚未单独实现。
+
+### Slice 3：关卡内检查点规划与可验证前缀重放
+
+**问题与命题。** 旧图把多个关卡的轨迹混在一起，`replay_to` 只能搜索当前哈希连通的已知边，缺少回到本关起点的显式代价；动作后也没有通用的转移报告。按关卡隔离轨迹、只读展示带 RESET 的最短已知路线，并在显式重放时逐步校验预期哈希，可让 Agent 在真实执行前比较已知成本，并在环境偏离历史时停止继续重放。负例包括跨关目标、不可达哈希、不可负担路线和重放分叉。
+
+**实现。** Python history 首次观察时按关存储 `level_start_hash`；状态图只收录前后均属于当前关的边。`checkpoint_plan(step_or_hash, allow_reset=True)` 返回可达性、动作列表、动作数、是否使用 RESET、剩余预算与可负担性，不执行动作。`replay_to` 保留原有返回动作列表的兼容行为并支持从本关起点规划。`submit_actions(..., replay_prefix=True)` 要求每一步都能匹配已记录边，实际执行并正常消耗环境预算；RESET 和重复动作不触发主动 reset-churn / 同状态重复停止规则。每步依据保存的后继哈希检查偏离，出现差异即以 `REPLAY_DIVERGENCE` 结束。`transition_report(step=-1)` 暴露 level、attempt、前后哈希、动作、变化格数、边界框与通用对象差分。该报告只描述变化；实体解释仍由 Agent 自建工具负责。
+
+**验证与边界。** 新增 fake-bridge 回归覆盖只读计划、虚拟 RESET 成本、预算、转移报告、重放差异停止和 replay RESET 的 attempt 标记；定向 Python 测试与关卡隔离图回归共 3 项通过，扩展层轨迹相关定向测试 3 项通过。一次 Python 全文件回归为 77 项中 64 通过、13 失败；仓库此前记录的 Python 基线已有 12 项失败，但本次没有重跑同一基线，因此不能把这 13 项逐一归因于本切片或既有基线。生产 Pi/bridge 接线、真实 provider 是否自主选择重放及任务收益均未验证；当前预算只按剩余总动作与本关动作预算的较小值计算，没有独立 `max_replay` 策略上限。Slice 3 的四层状态为：功能正确（定向用例通过；全文件回归仍有未归因失败）、全链路可达（未验证）、自主采用（未验证）、净收益（未验证）。

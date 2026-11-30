@@ -19,6 +19,8 @@ export type StepFact = { step: number; action: string; tries: number; same: bool
   new: boolean; level: number; changed: boolean; death: boolean; level_up: boolean;
   source: string | null; fatal: boolean; claims_failed: string[]; claims_held: string[];
   verify_failed?: string[]; changed_cells?: number; change_box?: [number, number, number, number] | null;
+  attempt_id?: number; before_hash?: string; after_hash?: string; is_reset?: boolean; is_replay_prefix?: boolean;
+  obj_delta?: { moved: number; appeared: number; disappeared: number };
   branch_handoff?: { tool: string; suggested: string; actual: string; comparable: boolean; matched?: boolean; plan_index?: number; plan_length?: number; aligned: boolean; repeat_mismatch: boolean };
   changed_symbols?: number[];
   predict_off: number | null; same_death: boolean | number | null; region_tries?: number; ineffective_regions?: number };

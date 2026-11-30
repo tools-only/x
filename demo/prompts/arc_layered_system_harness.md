@@ -112,6 +112,8 @@ the start of every call:
 1. Look first. Find the objects with the segmentation, check what changed after the last action, and read only small
    regions as text.
 2. Build a model: what each action does, what the goal seems to be, and which observations support each belief.
+   After a meaningful new state, test 1–2 continuations from that state before resetting. A local change or disappearance
+   does not prove an interaction is unique or exhausted; test comparable possibilities from the changed state first.
 {{?model}}
 3. When you think you know the dynamics, write them into `work/model.py` as `predict(frame, action) -> grid`.
    The host back-tests your `predict` against the recorded transitions after every call and shows the hit rate in

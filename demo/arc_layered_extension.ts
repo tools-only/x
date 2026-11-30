@@ -242,18 +242,32 @@ function readCapabilityContext(root: string) {
 
 export function compressedTrajectory(steps: StepFact[]): string {
   const lines = steps.map(fact => `s${fact.step} ${fact.action} try${fact.tries}` +
+    `${fact.attempt_id !== undefined ? ` [A${fact.attempt_id}]` : ""}` +
+    `${fact.before_hash ? ` h:${fact.before_hash.slice(0, 6)}` : ""}` +
+    `${fact.after_hash ? `→h:${fact.after_hash.slice(0, 6)}` : ""}` +
     `${fact.same ? " same" : ""}${fact.death ? " DEATH" : ""}${fact.level_up ? " LEVEL_UP" : ""}` +
     `${fact.changed ? " frame-change" : ""}${fact.new ? " new-interior" : ""}` +
+    `${fact.changed_cells !== undefined ? ` diff=${fact.changed_cells}` : ""}${fact.change_box ? ` box=${JSON.stringify(fact.change_box)}` : ""}` +
+    `${fact.obj_delta ? ` delta(mov=${fact.obj_delta.moved},app=${fact.obj_delta.appeared},dis=${fact.obj_delta.disappeared})` : ""}` +
     `${fact.source ? ` via ${fact.source}` : ""}${fact.predict_off !== null ? ` off:${fact.predict_off}` : ""}` +
     `${fact.claims_failed.length ? ` failed:${fact.claims_failed.join("/")}` : ""}` +
     `${fact.claims_held.length ? ` held:${fact.claims_held.join("/")}` : ""}`);
   const firstChange = steps.findIndex(fact => fact.changed || fact.new);
-  const keep = new Set<number>(steps.flatMap((fact, i) => fact.death || fact.level_up || i === firstChange || i >= steps.length - 3 ? [i] : []));
+  const highInformation = steps.map((fact, i) => ({ fact, i })).filter(({ fact }) => fact.new || fact.level_up || fact.death)
+    .sort((a, b) => Number(b.fact.level_up) - Number(a.fact.level_up) ||
+      Number(b.fact.death) - Number(a.fact.death) ||
+      Number(b.fact.new) - Number(a.fact.new) ||
+      (b.fact.changed_cells ?? 0) - (a.fact.changed_cells ?? 0) || b.i - a.i)
+    .slice(0, 10).map(({ i }) => i);
+  const keep = new Set<number>([
+    ...steps.flatMap((fact, i) => fact.action === "RESET" || fact.death || fact.level_up || i === firstChange || i >= steps.length - 4 ? [i] : []),
+    ...highInformation,
+  ]);
   let longest = { start: 0, length: 0 };
   for (let i = 0; i < steps.length;) {
-    if (steps[i].new || steps[i].death || steps[i].level_up) { i += 1; continue; }
+    if (steps[i].action === "RESET" || steps[i].new || steps[i].death || steps[i].level_up) { i += 1; continue; }
     let j = i + 1;
-    while (j < steps.length && !steps[j].new && !steps[j].death && !steps[j].level_up) j += 1;
+    while (j < steps.length && steps[j].action !== "RESET" && !steps[j].new && !steps[j].death && !steps[j].level_up) j += 1;
     if (j - i > longest.length) longest = { start: i, length: j - i };
     i = j;
   }
@@ -411,7 +425,7 @@ export function fold(input: any[], keepBlocks: number, applied?: Map<string, any
       if (part.type === "image") { folded += 1; return []; }
       if (part.type !== "text") return [part];
       const lines = part.text.split("\n");
-      const kept = lines.find((line: string) => line.startsWith("[env]")) ?? lines[0] ?? "";
+      const kept = lines.filter((line: string) => line.startsWith("[env]") || line.trimStart().startsWith("[DISCOVERY")).join("\n") || lines[0] || "";
       if (kept === part.text) return [part];
       folded += 1;
       return [{ type: "text", text: `${kept}\n[folded ${part.text.length} chars]` }];
@@ -445,9 +459,14 @@ export function foldPreActionObservations(input: any[], applied?: Map<string, an
     }
   }
   if (lastActed <= 0) return { messages: input, folded: 0 };
+  const discoveryAt = input[lastActed].content.some((part: any) => part.type === "text" && part.text.includes("[DISCOVERY:"));
+  const discoverySupport = discoveryAt
+    ? input.findLastIndex((message, index) => index < lastActed && message.role === "toolResult" &&
+      (message.toolName === "python" || toolNames.get(message.toolCallId) === "python"))
+    : -1;
   let folded = 0;
   const messages = input.map((message, index) => {
-    if (index >= lastActed || message.role !== "toolResult" || !Array.isArray(message.content) || applied?.has(message.toolCallId)) return message;
+    if (index >= lastActed || index === discoverySupport || message.role !== "toolResult" || !Array.isArray(message.content) || applied?.has(message.toolCallId)) return message;
     const toolName = message.toolName ?? (typeof message.toolCallId === "string" ? toolNames.get(message.toolCallId) : undefined);
     if (toolName !== undefined && toolName !== "python") return message;
     const texts = message.content.filter((p: any) => p.type === "text").map((p: any) => p.text);
@@ -542,7 +561,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let finishedLevelMetrics: AttemptMetrics | null = null;
   const staleNoticed = new Set<string>();
   let lastStuckAuditStep = -1, stuckAuditsThisLevel = 0, lastDeathAuditStep = -1, lastAuditBoundary = "";
-  let strategyReadinessAuditedLevel = -1;
+  let strategyReadinessAuditedLevel = -1, lastResetChurnAuditStep = -1;
   let started = false, segment = 0, segmentStart = 0, segmentTokens = 0, segmentActions = 0, idle = 0, decision = 0, extraBlocks = 0;
   let rawEstimate = 0, rollThreshold = 0, evictAnchorIndex = 0, foldEstimateAnchor = 0;
   let foldAnchorIndex = Number.NaN;
@@ -565,6 +584,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let lastEvoTraceIndex = 0;
   let boundaryReviewsThisLevel: Array<{ step: number; boundary: string; decision: string; exit_reason: string; mutations: string[]; note: string }> = [];
   let lastConsultOnLevel: { name: string; step: number; question: string; answer: string } | null = null;
+  const quarantinedStrategies = new Set<string>();
   function isCurrentLevelModelWorking(modelSnap: any, level: number): boolean {
     if (!modelSnap || modelSnap.error) return false;
     const key = String(level);
@@ -590,17 +610,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const autoMode: OrchestrationMode = inReframe ? "REFRAME"
       : ((hasStrategyCard && !strategyBroken && hasStableProgress) || hasWorkingModel) ? "EXPLOIT"
       : "EXPLORE";
-    const mode: OrchestrationMode = inReframe ? "REFRAME" : (primeP3 && compiledLoop ? compiledLoop.phase : (parsed.mode ?? autoMode));
+    const discovery = [...levelSteps].reverse().find(f => f.level === state.level && f.new && f.changed && f.action !== "RESET" && !f.death);
+    const afterDiscovery = discovery ? levelSteps.filter(f => f.level === state.level && f.step > discovery.step) : [];
+    const followed = afterDiscovery.filter(f => f.action !== "RESET").length;
+    const activeDiscovery = discovery && !afterDiscovery.some(f => f.action === "RESET") && followed < 2 &&
+      (!levelSteps.at(-1)?.after_hash || levelSteps.at(-1)?.after_hash === discovery.after_hash);
+    const mode: OrchestrationMode = inReframe ? "REFRAME" : activeDiscovery ? "EXPLOIT" : (primeP3 && compiledLoop ? compiledLoop.phase : (parsed.mode ?? autoMode));
     const hasSkill = live.some(item => item.kind === "skill");
     const defaultHandoff = mode === "REFRAME"
       ? (options.consult !== false ? "consult(reframer/subagent) before repeating failing local tools; revise [STRATEGY]" : "stop repeating failing route; test alternative hypothesis in [STRATEGY]")
+      : activeDiscovery
+        ? `FOLLOW-THROUGH: stay in the newly reached state at step ${discovery!.step} and test 1–2 continuations from it before resetting or switching hypotheses`
       : mode === "EXPLOIT"
         ? "align with [STRATEGY] subgoal -> run goal-aligned tool/plan -> batch with tight expect="
         : (hasSkill ? "read matching SKILL if when fits -> 1-2 step discriminating probe with tight expect=" : "1-2 step discriminating probe with tight expect= to test [STRATEGY] hypotheses");
     const label = orchItem ? ` (${orchItem.name} v${orchItem.version})` : "";
     const batchPart = parsed.batch_hint ? ` | batch: ${parsed.batch_hint}` : "";
     const line = `ORCHESTRATION [${mode}]${label}: ${parsed.handoff ?? parsed.note ?? defaultHandoff}${batchPart}`;
-    return { mode, orchItem, parsed, deathsOnLevel, inReframe, line };
+    return { mode, orchItem, parsed, deathsOnLevel, inReframe, line,
+      discovery: activeDiscovery ? { ...discovery!, followups: followed } : undefined };
   }
   function deriveLoopSpec(live: Component[]): LoopSpec {
     const orchItem = live.find(item => item.kind === "orchestration");
@@ -740,14 +768,14 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (correctiveAudits < 8 && state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
         loopBrakeAuditedLevel = state.level;
         correctiveAudits += 1; lastAnyAuditStep = state.step;
-        const receipt = await runBoundaryEvolution("loop_brake", attemptSteps.length ? attemptSteps : levelSteps, state, state.level, ctx);
+        const receipt = await runBoundaryEvolution("loop_brake", levelSteps, state, state.level, ctx);
         if (receipt) pendingLoopEvolutionReceipt = receipt;
       }
     } else if (explicitLoop && decision.kind === "completed" && spec.completion_check && loopGoalAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       loopGoalAuditedLevel = state.level;
       if (correctiveAudits < 8) {
         correctiveAudits += 1; lastAnyAuditStep = state.step;
-        const receipt = await runBoundaryEvolution("loop_goal_completed", attemptSteps.length ? attemptSteps : levelSteps, state, state.level, ctx);
+        const receipt = await runBoundaryEvolution("loop_goal_completed", levelSteps, state, state.level, ctx);
         if (receipt) pendingLoopEvolutionReceipt = receipt;
       }
     }
@@ -1158,7 +1186,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   }
 
   function dualAudit(
-    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "loop_brake" | "loop_goal_completed",
+    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed",
     steps: StepFact[],
     state: LayeredState,
     auditLevel: number,
@@ -2081,7 +2109,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   }
 
   async function runBoundaryEvolution(
-    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "loop_brake" | "loop_goal_completed",
+    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed",
     steps: StepFact[],
     state: LayeredState,
     auditLevel: number,
@@ -2170,6 +2198,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         ? "Boundary rule (LEVEL_COMPLETE): use at most 1 python_inspect call (or 0 if dossier facts suffice), then compare the final pre-clear and post-action observations to identify a candidate observable win condition and progress measure. Record the evidence and uncertainty, and make the condition an early probe on the next level. Then CONSOLIDATE cross-level strategy — generalize verified mechanics into a coordinate-free scope='game' L3/L4 skill (bindable to orchestration.method), memory rule, scoped @tool, orchestration policy (LoopSpec goal/success criteria), or (only when repeated prediction warrants it) work/model.py (retiring level-only hacks); choose no_change only if reusable game-scope capabilities already cover the supported win-condition and progress evidence as well as the solved mechanics, then call finish_evolution."
         : boundary === "strategy_readiness"
           ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Unknowns / Goal & Progress / Subgoals & Feasibility / Experiment) plus a bounded LoopSpec (goal, max_actions_per_pass, optional completion_check) or a scoped local @tool (returning 'unknown'/None when uncertain) over reactive telemetry; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
+        : boundary === "reset_churn"
+          ? "Boundary rule (RESET_CHURN): inspect recent voluntary RESETs against the preserved level trajectory, then revise or quarantine stale strategy using observed transitions."
         : boundary === "loop_brake"
           ? "Boundary rule (LOOP_BRAKE): the outer loop hit no_progress or max_iterations. Step back and do NOT repeat the same framing that just braked — audit which unknown dimension is unconverged (especially goal/completion criteria and subgoal feasibility), then revise the LoopSpec subgoal/gates, restructure the [STRATEGY] frame, or consult reframer for competing explanations."
           : boundary === "loop_goal_completed"
@@ -2484,7 +2514,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           if (contradiction && cognitiveBoundary === "verify_contradiction") contradictionAudited.add(`${contradiction.name}/${contradiction.hash}`);
           if (cognitiveBoundary === "repeated_surprise") consecutiveSurprises = 0;
           cognitiveAudits += 1; correctiveAudits += 1; lastCognitiveStep = lastAnyAuditStep = state.step;
-          evolutionReceipt = await runBoundaryEvolution(cognitiveBoundary, attemptSteps.length ? attemptSteps : levelSteps, state, state.level, ctx);
+          evolutionReceipt = await runBoundaryEvolution(cognitiveBoundary, levelSteps, state, state.level, ctx);
           boundaryHandled = true;
         } else if (correctiveAudits < 8 && state.step - lastAnyAuditStep >= 2 && state.state === "GAME_OVER" && lastDeathAuditStep !== state.step) {
           correctiveAudits += 1; lastAnyAuditStep = state.step;
@@ -2497,20 +2527,30 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           const modelSnap = python.capabilitySnapshot?.()?.model as any;
           const hasWorkingModel = isCurrentLevelModelWorking(modelSnap, state.level);
           const hasStrategyTool = components.list("tool").some(item => (item.layer === "L3" || item.layer === "L4") && item.status !== "dormant" && item.status !== "variant_broken");
-          const hasStrategyCard = components.list("memory").some(item => item.layer === "L4" && (item.scope ?? "level") === "level" && item.status !== "dormant" && item.status !== "variant_broken" && item.status !== "contradicted");
+          const hasStrategyCard = components.list("memory").some(item => item.layer === "L4" && (item.scope ?? "level") === "level" && item.status !== "dormant" && item.status !== "variant_broken" && item.status !== "contradicted" && !quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`));
+          const recentResets = levelSteps.filter(f => f.level === state.level && f.action === "RESET" && !f.is_replay_prefix && state.step - f.step < 10);
+          const resetChurnDue = correctiveAudits < 8 && recentResets.length >= 2 &&
+            (!levelSteps.some(f => f.level === state.level && f.step > recentResets[0].step && f.new) ||
+              components.list("memory").some(item => item.layer === "L4" && quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`))) &&
+            state.step - lastResetChurnAuditStep >= 8;
           const readinessDue = correctiveAudits < 8
             && strategyReadinessAuditedLevel !== state.level
             && state.state !== "GAME_OVER"
-            && informativeTransitions >= 6
+            && informativeTransitions >= 3
             && state.step - lastAnyAuditStep >= 4
             && !hasWorkingModel
             && !hasStrategyTool
             && !hasStrategyCard;
-          if (readinessDue) {
+          if (resetChurnDue) {
+            lastResetChurnAuditStep = state.step;
+            correctiveAudits += 1; lastAnyAuditStep = state.step;
+            evolutionReceipt = await runBoundaryEvolution("reset_churn", levelSteps, state, state.level, ctx);
+            boundaryHandled = true;
+          } else if (readinessDue) {
             strategyReadinessAuditedLevel = state.level;
             correctiveAudits += 1; lastAnyAuditStep = state.step;
             evolutionReceipt = await runBoundaryEvolution("strategy_readiness",
-              attemptSteps.length ? attemptSteps : levelSteps, state, state.level, ctx);
+              levelSteps, state, state.level, ctx);
             boundaryHandled = true;
           } else {
             const canStuckAudit = canRunStuckAudit(state.actions_used);
@@ -2523,7 +2563,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               stuckAuditsThisLevel += 1;
               correctiveAudits += 1; lastAnyAuditStep = state.step;
               evolutionReceipt = await runBoundaryEvolution(stalled ? "stall" : "stuck",
-                attemptSteps.length ? attemptSteps : levelSteps, state, state.level, ctx);
+                levelSteps, state, state.level, ctx);
               boundaryHandled = true;
             }
           }
@@ -2694,8 +2734,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const statusTag = item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : "";
             const since = levelSteps.filter(step => step.level === state.level && step.step > (components.stats(item.kind, item.name)?.updated_step ?? state.step));
             const strategyDue = item.layer === "L4" && (item.scope ?? "level") === "level" && (since.some(step => step.death || (step.verify_failed?.length ?? 0) > 0) || (since.length >= 12 && !since.some(step => step.new)) || surpriseSteps.some(step => step > (components.stats(item.kind, item.name)?.updated_step ?? state.step)));
+            if (strategyDue) quarantinedStrategies.add(`${state.level}:${item.name}:v${item.version}`);
+            const quarantined = quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`);
             const dueTag = strategyDue || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
-            return { item, line: `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}` };
+            return { item, line: quarantined
+              ? `[STRATEGY QUARANTINED] ${item.name} v${item.version} — stale evidence; re-check before use`
+              : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}` };
           });
         const prompts = live.filter(item => item.kind === "prompt")
           .filter(item => !primeP4 || ((item._host?.auto_scope?.level == null || item._host.auto_scope.level === state.level)
@@ -2705,7 +2749,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             line: `${item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : ""}${formatComponentLine(item)}`,
           }));
         const strategy = memories.find(entry => entry.item.layer === "L4" && (entry.item.scope ?? "level") === "level");
-        const strategyBroken = Boolean(strategy && (strategy.line.includes("[CONTRADICTED]") || strategy.line.includes("[REVIEW_DUE]")));
+        const strategyBroken = Boolean(strategy && (strategy.line.includes("[CONTRADICTED]") || strategy.line.includes("[REVIEW_DUE]") || strategy.line.includes("[STRATEGY QUARANTINED]")));
         const orch = deriveOrchestration(state, live, strategyBroken);
         const skillEntries = live.filter(item => item.kind === "skill").slice(0, 2).map(item => ({
           item, line: `SKILL ${item.name} v${item.version} [when: ${item.when ?? "as applicable"}] — ${item.summary} (read_component)`,
@@ -2750,6 +2794,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           }
           if (block.length + orchText.length + 1 <= 2500) {
             block += `\n${orchText}`;
+            if (orch.discovery?.followups === 0) {
+              const discoveryKey = `${state.level}/discovery/${orch.discovery.step}`;
+              if (!shownTurns.has(discoveryKey)) {
+                block += `\nDISCOVERY LATCH: step ${orch.discovery.step} (${orch.discovery.action}) reached state ${orch.discovery.after_hash?.slice(0, 6) ?? "unknown"} (diff=${orch.discovery.changed_cells ?? "?"} cells); 0 follow-up probes tested from this state yet.`;
+                shownTurns.set(discoveryKey, new Set([decision + 1]));
+              }
+            }
             if (orch.orchItem) {
               const oKey = `${state.level}/orchestration/${orch.orchItem.name}`;
               for (const bucket of [oKey, `${oKey}/${orch.orchItem.version}`]) {

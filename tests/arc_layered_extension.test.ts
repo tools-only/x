@@ -368,6 +368,17 @@ test("whole-level trajectory keeps first change, death and final steps within it
   assert.match(summary, /unchanged-frame/);
 });
 
+test("whole-level trajectory retains reset boundaries and high-information transitions", () => {
+  const steps = Array.from({ length: 20 }, (_, i) => ({ step: i + 1, action: "UP", tries: i,
+    same: true, changed: false, new: false, death: false, level_up: false, source: null, predict_off: null,
+    claims_failed: [], claims_held: [] })) as any[];
+  steps[8] = { ...steps[8], action: "MOUSE(x=4,y=4)", changed: true, new: true, changed_cells: 42, change_box: [1, 1, 8, 8] };
+  steps[9] = { ...steps[9], action: "RESET" };
+  const summary = compressedTrajectory(steps);
+  assert.match(summary, /s9 MOUSE\(x=4,y=4\).*new-interior diff=42 box=/);
+  assert.match(summary, /s10 RESET/);
+});
+
 test("long trajectory preserves critical markers within the character budget", () => {
   const steps = Array.from({ length: 180 }, (_, i) => ({ step: i + 1, action: "UP", tries: i,
     same: i > 0, changed: i === 0, new: i === 0, death: i % 7 === 0 && i > 0, level_up: false,
@@ -715,6 +726,22 @@ test("foldPreActionObservations collapses pure-observe results before an acting 
   assert.match(out[1].content[0].text, /^\[folded pre-action observe: 13 chars\]$/);
   assert.equal(out[3].content[0].text, "ok\n[env] executed 1 (UP)");
   assert.equal(out[5].content[0].text, "latest observe");
+});
+
+test("folding preserves the observation that immediately supports a discovery transition", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "start" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "observe", name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: "observe", toolName: "python", content: [{ type: "text", text: "board evidence" }] },
+    { role: "user", content: [{ type: "text", text: "act" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "act", name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: "act", toolName: "python", content: [{ type: "text", text: "[DISCOVERY: new state\n[env] executed 1" }] },
+  ];
+  const preAction = foldPreActionObservations(messages);
+  assert.equal(preAction.folded, 0);
+  const folded = fold(messages, 1);
+  assert.match(folded.messages.at(-1).content[0].text, /\[DISCOVERY: new state/);
+  assert.match(folded.messages.at(-1).content[0].text, /\[env\] executed 1/);
 });
 
 test("same-turn tool mount feedback, failure notices, stale notice, and carried unverified list work in harnessProfile", async () => {

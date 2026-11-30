@@ -49,6 +49,19 @@ test("completion checks accept a saved frame comparison and keep tool calls read
   } finally { python.close(); }
 });
 
+test("new-state discovery pauses premature reset and explicit confirmation releases it", async () => {
+  const { python, bridge } = await session();
+  try {
+    await python.run("submit_actions('ACTION1')");
+    const paused = await python.run("print(submit_actions('RESET'))");
+    assert.match(paused.text, /RESET paused/);
+    assert.equal(bridge.used, 1);
+    const confirmed = await python.run("print(submit_actions('RESET', confirm_full_reset=True)['executed_count'])");
+    assert.match(confirmed.text, /1/);
+    assert.equal(bridge.used, 2);
+  } finally { python.close(); }
+});
+
 test("environment failure is surfaced after a partial action batch", async () => {
   const { python, bridge } = await session();
   let calls = 0;
@@ -547,7 +560,45 @@ test("graph helpers summarise seen states; known no-ops are skipped unless force
   assert.match(skip.text, /'skipped_noops': 1/);
   const route = await python.run("print(bfs_graph(lambda f: f.grid[5][3] == 2))\nprint(submit_actions('DOWN', force=True, skip_known_noops=True)['executed_count'])");
   python.close();
-  assert.match(route.text, /^\['UP'\]\n1/);
+  assert.match(route.text, /^None\n1/, "a completed level's trajectory must not be replayed inside the next level");
+});
+
+test("checkpoint planning is read-only, level-scoped, and prices a virtual reset", async () => {
+  const { python, bridge } = await session();
+  try {
+    await python.run("submit_actions('ACTION1')");
+    const before = bridge.used;
+    const plan = await python.run([
+      "p = checkpoint_plan(0)",
+      "print(p['reachable'], p['actions'], p['cost'], p['uses_reset'], p['budget_left'], p['affordable'])",
+      "print(transition_report()['action'], bool(transition_report()['before_hash']), bool(transition_report()['after_hash']), sorted(transition_report()['frame_diff']))",
+      "print(replay_to(0))",
+    ].join("\n"));
+    assert.match(plan.text, /^True \['RESET'\] 1 True 19 True\nACTION1 True True \['appeared', 'changed_cells', 'disappeared', 'moved'\]\n\['RESET'\]/);
+    assert.equal(bridge.used, before, "planning and reporting must not act");
+    const replay = await python.run("print(submit_actions(replay_to(0), replay_prefix=True)['stop_reason'])");
+    assert.match(replay.text, /^None/);
+    assert.equal(bridge.used, before + 1);
+    assert.equal(replay.steps?.[0]?.is_replay_prefix, true);
+    assert.equal(replay.steps?.[0]?.is_reset, true);
+  } finally { python.close(); }
+});
+
+test("replay prefixes stop on divergence and do not count replay resets as new attempts", async () => {
+  const { python, bridge } = await session();
+  const act = bridge.act.bind(bridge);
+  try {
+    await python.run("submit_actions('ACTION1')");
+    bridge.act = async payload => {
+      if (payload.action === "RESET") { bridge.used += 1; bridge.levelUsed += 1; bridge.last = payload.action; bridge.row = 7; return bridge.frame(); }
+      return act(payload);
+    };
+    const replay = await python.run("r = submit_actions(['RESET', 'ACTION1'], replay_prefix=True)\nprint(r['stop_reason'], r['executed_count'], r['lines'][-1])");
+    assert.match(replay.text, /^REPLAY_DIVERGENCE 1 .*REPLAY_DIVERGENCE/);
+    assert.equal(replay.steps?.length, 1);
+    assert.equal(replay.steps?.[0]?.is_replay_prefix, true);
+    assert.equal(replay.steps?.[0]?.attempt_id, 0);
+  } finally { python.close(); }
 });
 
 test("expect and graph helpers are disabled by default for ablations", async () => {

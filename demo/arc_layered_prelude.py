@@ -22,6 +22,7 @@ class Frame:
         self._grids, self._numeric = tuple(grids), numeric
         self.level, self.step, self.state = raw["level"], raw["step"], raw["state"]
         self.levels_completed, self._seg = raw["levels_completed"], None
+        self.hash = _grid_hash(self._grids[-1])
 
     @property
     def grid(self):
@@ -487,14 +488,28 @@ def show(value=None, region=None, scale=None):
     return "show: image queued"
 
 
-def _edges():
+def _current_level():
+    return _H[-1]["raw"]["level"] if _H else None
+
+
+def _level_start_hash(level=None):
+    level = _current_level() if level is None else level
+    return _S.setdefault("level_start_hashes", {}).get(str(level)) or next(
+        (entry["hash"] for entry in _H if entry["raw"]["level"] == level), None)
+
+
+def _edges(level=None):
+    level = _current_level() if level is None else level
     edges, reps = {}, {}
     for t in _T:
+        if t["before"]["raw"]["level"] != level or t["after"]["raw"]["level"] != level:
+            continue
         reps.setdefault(t["before"]["hash"], t["before"])
         reps.setdefault(t["after"]["hash"], t["after"])
         edges.setdefault(t["before"]["hash"], {})[t["action"]] = t["after"]["hash"]
-    if _H:
-        reps.setdefault(_H[-1]["hash"], _H[-1])
+    for entry in _H:
+        if entry["raw"]["level"] == level:
+            reps.setdefault(entry["hash"], entry)
     return edges, reps
 
 
@@ -532,8 +547,76 @@ def bfs_graph(goal):
     return _bfs(lambda h, reps: bool(goal(_frame(reps[h]))))
 
 
-def replay_to(target_hash):
-    return _bfs(lambda h, reps: h == target_hash)
+def _target_hash(step_or_hash):
+    if isinstance(step_or_hash, str):
+        return step_or_hash
+    if isinstance(step_or_hash, int) and not isinstance(step_or_hash, bool):
+        if step_or_hash < 0:
+            entries = [entry for entry in _H if entry["raw"]["level"] == _current_level()]
+            try:
+                return entries[step_or_hash]["hash"]
+            except IndexError:
+                return None
+        return next((entry["hash"] for entry in reversed(_H)
+                     if entry["raw"]["level"] == _current_level() and entry["raw"]["step"] == step_or_hash), None)
+    return None
+
+
+def _route(start, target, edges):
+    if start == target:
+        return []
+    seen, queue = {start: []}, [start]
+    while queue:
+        here = queue.pop(0)
+        for label, there in edges.get(here, {}).items():
+            if there not in seen:
+                seen[there] = seen[here] + [label]
+                if there == target:
+                    return seen[there]
+                queue.append(there)
+    return None
+
+
+def checkpoint_plan(step_or_hash, allow_reset=True):
+    target = _target_hash(step_or_hash)
+    start, current = _level_start_hash(), _H[-1]["hash"] if _H else None
+    edges, reps = _edges()
+    actions = _route(current, target, edges) if target in reps else None
+    uses_reset = False
+    if actions is None and allow_reset and target in reps and start and current != start:
+        tail = _route(start, target, edges)
+        if tail is not None:
+            actions, uses_reset = ["RESET"] + tail, True
+    budget = (_S.get("harness", {}).get("cost", {}).get("level_budget_left"))
+    run_budget = (_S.get("harness", {}).get("cost", {}).get("budget_left"))
+    limits = [value for value in (budget, run_budget) if isinstance(value, (int, float))]
+    budget_left = min(limits) if limits else None
+    cost = len(actions) if actions is not None else None
+    affordable = actions is not None and (budget_left is None or cost <= budget_left)
+    return {"reachable": actions is not None, "target_hash": target, "actions": [_call_of(a) for a in actions] if actions is not None else None,
+            "cost": cost, "uses_reset": uses_reset, "budget_left": budget_left, "affordable": affordable}
+
+
+def replay_to(target_hash, allow_reset=True):
+    plan = checkpoint_plan(target_hash, allow_reset=allow_reset)
+    return plan["actions"] if plan["reachable"] else None
+
+
+def transition_report(step=-1):
+    if not _T:
+        return None
+    index = step if step >= 0 else len(_T) + step
+    transition = _T[index]
+    before, after = transition["before"], transition["after"]
+    raw = transition["result"]
+    cells = diff(before["grids"][-1], after["grids"][-1])
+    objects = frame_diff(_frame(before), _frame(after))
+    return {"level": before["raw"]["level"], "step": after["raw"]["step"],
+            "attempt_id": sum(1 for t in _T[:index] if t["before"]["raw"]["level"] == before["raw"]["level"]
+                              and t["action"] == "RESET" and not t["result"].get("is_replay_prefix")),
+            "before_hash": before["hash"], "after_hash": after["hash"], "action": transition["action"],
+            "changed_cells": cells["count"], "change_box": list(cells["bbox"]) if "bbox" in cells else None,
+            "frame_diff": objects}
 
 
 def _expect_ok(expect, before, after, result):
@@ -594,6 +677,7 @@ def _append(raw, numeric, result=None):
     entry = {"raw": raw, "action": raw["action"], "grids": grids, "numeric": numeric,
              "changed": bool(previous) and diff(previous["grids"][-1], grids[-1])["count"] > 0,
              "hash": _grid_hash(grids[-1])}
+    _S.setdefault("level_start_hashes", {}).setdefault(str(raw["level"]), entry["hash"])
     if raw["action"] and previous is not None:
         _T.append({"action": raw["action"], "before": previous, "after": entry, "result": result or {}})
     _H.append(entry)
@@ -624,7 +708,7 @@ def _bind():
 
 
 def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_full_reset=False,
-                   skip_known_noops=False, force=False, stop_on_noop=True):
+                   skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False):
     if _S.get("forbid_actions"):
         raise PermissionError("submit_actions is disabled during evolution review; inspect state/transitions or define @tool helpers only")
     if expect is not None and not _S.get("expect_on"):
@@ -646,7 +730,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         source = "assisted_lib/" + _S["called_lib"]
     _S["called_lib"] = None
     lines, executed, reason, level_changed, reset = [], 0, None, False, False
-    skipping = (skip_known_noops or _S.get("skip_noops")) and not force
+    skipping = (skip_known_noops or _S.get("skip_noops")) and not force and not replay_prefix
     skipped, surprise = 0, False
     consec_same_label, consec_same_no_new = None, 0
     for item in items:
@@ -655,6 +739,26 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         if reasoning:
             call["reasoning"] = str(reasoning)
         before = _H[-1]
+        replay_expected = None
+        if replay_prefix:
+            label_for_route = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
+            if label_for_route == "RESET":
+                replay_expected = _level_start_hash(before["raw"]["level"])
+            else:
+                replay_expected = _edges().get(before["hash"], {}).get(label_for_route)
+            if replay_expected is None:
+                reason = "REPLAY_DIVERGENCE"
+                lines.append("REPLAY_DIVERGENCE: no saved transition for %s from %s" % (label_for_route, before["hash"]))
+                break
+        discovery = _S.get("active_discovery")
+        if (call["action"] == "RESET" and not confirm_full_reset and not force and not replay_prefix
+                and before["raw"]["state"] != "GAME_OVER" and discovery
+                and discovery["level"] == before["raw"]["level"]
+                and discovery["after_hash"] == before["hash"] and discovery["followups_from_after"] == 0):
+            reason = "reset_paused"
+            lines.append("RESET paused: current state %s was just reached via %s (diff=%s cells) with 0 follow-up probes tested from it. Probe from this state first, or call submit_actions('RESET', confirm_full_reset=True) to intentionally discard it." %
+                         (before["hash"][:6], discovery["action"], discovery["changed_cells"]))
+            break
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
         if skipping and _edges()[0].get(before["hash"], {}).get(label) == before["hash"]:
@@ -662,12 +766,13 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             skipped += 1
             continue
         forecast = _forecast(before, label)
-        reply = _rpc({"t": "act", "call": call, "confirm_full_reset": bool(confirm_full_reset), "expect": repr(expect) if expect is not None else None})
+        reply = _rpc({"t": "act", "call": call, "confirm_full_reset": bool(confirm_full_reset or replay_prefix), "expect": repr(expect) if expect is not None else None})
         if "stopped" in reply:
             reason = reply["stopped"]
             break
         _S["valid"], _S["valid_raw"], _S["last_result"] = reply["valid_actions"], reply["valid_actions_raw"], reply["result"]
         _append(reply["entry"], _S["numeric"], reply["result"])
+        _T[-1]["result"]["is_replay_prefix"] = bool(replay_prefix)
         _bind()
         executed += 1
         reset = reset or call["action"] == "RESET"
@@ -680,6 +785,20 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 lines[-1] += "  [animation: %d transient cells across %d frames; call anim_summary(%d) once instead of dumping frames_of(%d)]" % (
                     transient, len(grids), len(_H) - 1, len(_H) - 1)
         fact = _observe(before, forecast, source)
+        fact["is_replay_prefix"] = bool(replay_prefix)
+        prior_discovery = _S.get("active_discovery")
+        if call["action"] == "RESET":
+            _S["active_discovery"] = None
+        elif prior_discovery and prior_discovery["after_hash"] == before["hash"]:
+            prior_discovery["followups_from_after"] += 1
+        if fact["new"] and fact["changed"] and not fact["death"] and call["action"] != "RESET":
+            _S["active_discovery"] = {
+                "level": fact["level"], "step": fact["step"], "attempt_id": fact["attempt_id"], "before_hash": fact["before_hash"],
+                "action": fact["action"], "after_hash": fact["after_hash"], "changed_cells": fact["changed_cells"],
+                "change_box": fact["change_box"], "followups_from_after": 0, "max_chain_depth": 0,
+            }
+            if prior_discovery and prior_discovery["followups_from_after"]:
+                _S["active_discovery"]["max_chain_depth"] = prior_discovery.get("max_chain_depth", 0) + 1
         probe = _S.pop("branch_probe", None)
         if probe is not None:
             name, plan, plan_index, level, board_hash, valid = probe
@@ -696,6 +815,10 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             if comparable and suggested == label and plan_index + 1 < len(plan) and not level_changed:
                 _S["branch_probe"] = (name, plan, plan_index + 1, _H[-1]["raw"]["level"], _H[-1]["hash"], tuple(_S["valid"]))
         lines[-1] += _echo(fact)
+        if replay_prefix and _H[-1]["hash"] != replay_expected:
+            reason = "REPLAY_DIVERGENCE"
+            lines[-1] += "  <- REPLAY_DIVERGENCE: expected %s, observed %s" % (replay_expected, _H[-1]["hash"])
+            break
         vacuous_expect = expect is not None and _is_vacuous_expect(expect)
         if expect is not None:
             hit = _expect_ok(expect, before, _H[-1], reply["result"])
@@ -715,7 +838,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             reason = reply["halt"]
             break
         after = _H[-1]
-        if stop_on_noop and not force and call["action"] != "RESET" \
+        if stop_on_noop and not force and not replay_prefix and call["action"] != "RESET" \
                 and not gameplay_changed(before["grids"][-1], after["grids"][-1]):
             lines[-1] += "  <- no interior change; batch stopped (stop_on_noop=False to continue)"
             reason = "noop"
@@ -725,7 +848,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         else:
             consec_same_label = label
             consec_same_no_new = 0 if fact["changed"] else 1
-        if not force and (expect is None or vacuous_expect) and call["action"] != "RESET" and consec_same_no_new >= 4:
+        if not force and not replay_prefix and (expect is None or vacuous_expect) and call["action"] != "RESET" and consec_same_no_new >= 4:
             inv = _action_invariant_summary()
             inv_note = (" | " + inv) if inv else ""
             lines[-1] += "  <- %d identical actions without interior change or expect=; batch stopped (pass expect=... or force=True to override%s)" % (
@@ -870,7 +993,9 @@ def _causal_briefing(limit=36):
             continue
         before, after = t["before"]["grids"][-1], t["after"]["grids"][-1]
         d = diff(before, after)
-        entry = stats.setdefault(t["action"], {"n": 0, "min_c": d["count"], "max_c": d["count"], "new": 0, "bboxes": set()})
+        before_hash = t["before"]["hash"][:8]
+        key = (before_hash, t["action"])
+        entry = stats.setdefault(key, {"n": 0, "min_c": d["count"], "max_c": d["count"], "new": 0, "bboxes": set()})
         entry["n"] += 1
         entry["min_c"] = min(entry["min_c"], d["count"])
         entry["max_c"] = max(entry["max_c"], d["count"])
@@ -879,10 +1004,10 @@ def _causal_briefing(limit=36):
         if "bbox" in d and len(entry["bboxes"]) < 3:
             entry["bboxes"].add(str(d["bbox"]))
     lines = []
-    for action, e in list(stats.items())[-8:]:
+    for (before_hash, action), e in list(stats.items())[-8:]:
         span = "%d" % e["min_c"] if e["min_c"] == e["max_c"] else "%d-%d" % (e["min_c"], e["max_c"])
-        lines.append("%s x%d: %s cells, interior_changed=%d, bbox=%s" % (
-            action, e["n"], span, e["new"], ",".join(sorted(e["bboxes"])) or "none"))
+        lines.append("from %s via %s x%d: %s cells, interior_changed=%d, bbox=%s" % (
+            before_hash, action, e["n"], span, e["new"], ",".join(sorted(e["bboxes"])) or "none"))
     inv = _action_invariant_summary(limit)
     if inv:
         lines.append("Invariant: " + inv)
@@ -894,7 +1019,17 @@ def _observe(before, forecast, source):
     fact = _ledger(t)
     d = diff(before["grids"][-1], after["grids"][-1])
     changed_syms = sorted({v for _, _, a_v, b_v in d.get("cells", []) for v in (a_v, b_v)})
-    fact.update(level=before["raw"]["level"], changed=gameplay_changed(before["grids"][-1], after["grids"][-1]),
+    level = before["raw"]["level"]
+    attempt_id = sum(1 for transition in _T if transition["before"]["raw"]["level"] == level
+                     and transition["action"] == "RESET" and not transition["result"].get("is_replay_prefix"))
+    objects = frame_diff(_frame(before), _frame(after))
+    fact.update(level=level, attempt_id=attempt_id,
+                before_hash=before["hash"], after_hash=after["hash"],
+                obj_delta={"moved": len(objects.get("moved", [])),
+                           "appeared": len(objects.get("appeared", [])),
+                           "disappeared": len(objects.get("disappeared", []))},
+                is_reset=t["action"] == "RESET", is_replay_prefix=bool(t["result"].get("is_replay_prefix")),
+                changed=gameplay_changed(before["grids"][-1], after["grids"][-1]),
                 changed_cells=d["count"], change_box=list(d["bbox"]) if "bbox" in d else None,
                 changed_symbols=changed_syms,
                 death=after["raw"]["state"] == "GAME_OVER" and before["raw"]["state"] != "GAME_OVER",
@@ -955,6 +1090,9 @@ def _observe(before, forecast, source):
 
 def _echo(fact):
     out = ""
+    if fact.get("new") and fact.get("changed") and fact.get("action") != "RESET":
+        out += "  [DISCOVERY: new state %s reached via %s; diff=%s cells. Follow through from this state before resetting.]" % (
+            fact.get("after_hash", "")[:6], fact["action"], fact.get("changed_cells", "?"))
     if fact["tries"]:
         out += "  [tried %d time%s before from this board%s]" % (
             fact["tries"], "s" if fact["tries"] > 1 else "", ", same result each time" if fact["same"] else "")
@@ -1477,6 +1615,7 @@ def _cell(req):
     if req["reset_history"]:
         _H.clear()
         _T.clear()
+        _S["level_start_hashes"] = {}
     results = list(req.get("transition_results") or [])
     action_entries = sum(1 for raw in req["new_history"] if raw.get("action"))
     result_idx = max(0, len(results) - action_entries)
@@ -1492,8 +1631,10 @@ def _cell(req):
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
                     "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness()}
+        _S["ns"].update(transition_report=transition_report)
         if _S["graph_on"]:
-            _S["ns"].update(graph_summary=graph_summary, bfs_graph=bfs_graph, replay_to=replay_to)
+            _S["ns"].update(graph_summary=graph_summary, bfs_graph=bfs_graph,
+                             replay_to=replay_to, checkpoint_plan=checkpoint_plan)
         if not any(isinstance(finder, _WorkFinder) for finder in sys.meta_path):
             sys.meta_path.append(_WorkFinder())
     _bind()

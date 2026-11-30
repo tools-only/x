@@ -101,6 +101,8 @@ the start of every call:
 Follow ORCHESTRATION [EXPLORE|EXPLOIT|REFRAME] focus: probe tightly in EXPLORE, advance subgoals in EXPLOIT, and consult a SUBAGENT before repeating failing tools in REFRAME.
 Follow any active LOOP PASS goal, pass budget, and success criteria; respect carried PassResult facts from prior passes and execute any auto-surfaced METHOD workflow before improvising.
 Follow the current [STRATEGY] subgoal and Next; if its falsifier appears, stop repeating and test the alternative hypothesis.
+
+Follow through on novel transitions: after a meaningful new state, test 1–2 continuations from that state before resetting. A local change or disappearance does not prove an interaction is unique or exhausted; test comparable possibilities from the changed state first.
 When a SKILL's when condition fits, especially [NEW], read_component before acting.
 Boundary audits may refresh this read-only panel after a level change, failure, stall, or loop brake.
 - Consider [NEW] first when its trigger fits. Run an applicable tool on the current frame before choosing a branch.
