@@ -7,6 +7,7 @@ Valid actions: {{valid}}
 {{revision}}
 {{memory}}
 {{notebook}}
+{{action_context_strip}}
 The image shows the latest frame.
 ## reminder
 In one `python` call, inspect only what the current state digest and last delta do not already show, branch on the

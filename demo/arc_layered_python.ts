@@ -135,7 +135,8 @@ export class LayeredPython {
 
   private entry(action: string, raw: any) {
     return { action, frames: raw.frames, level: Math.min(raw.levels_completed + 1, raw.win_levels), step: raw.action_budget?.total_used ?? 0,
-      state: raw.state, levels_completed: raw.levels_completed, win_levels: raw.win_levels };
+      state: raw.state, levels_completed: raw.levels_completed, win_levels: raw.win_levels,
+      valid_actions: this.valid(raw).map(name => NATURAL[name] ?? name) };
   }
   winTransitions(level: number) {
     const transitions = [];
@@ -299,6 +300,19 @@ export class LayeredPython {
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     return result.result.memory_checks ?? {};
+  }
+
+  async runStateTool(name: string, version: number): Promise<string> {
+    if (!this.raw) return "";
+    if (!this.kernel.alive) this.sent = 0;
+    const request = { sync_only: true, code: "", state_tool: name, state_tool_version: version, read_state_tool: true,
+      new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
+      valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
+      harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults };
+    const result = await this.kernel.run(request, async req => this.file(req));
+    this.sent = this.history.length;
+    return typeof result.result.state_digest === "string" ? result.result.state_digest : "";
   }
 
   async runCompletionCheck(name: string): Promise<{ done: boolean; progress?: number; detail?: string; error?: string }> {

@@ -92,7 +92,7 @@ test("a quarantined strategy no longer blocks strategy readiness", async () => {
   assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "strategy_readiness").length, 1);
 });
 
-test("strategy audit distinguishes violations and blocks a third unproductive prose rewrite", async () => {
+test("strategy audit blocks the first unsupported prose rewrite after an unproductive action", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-rewrite-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "plan", "Hypothesis: initial", "", undefined, { rule: "True" }, { layer: "L4", scope: "level" });
@@ -118,14 +118,10 @@ test("strategy audit distinguishes violations and blocks a third unproductive pr
   await handlers.before_agent_start({}, ctx);
   assert.match(dossier, /Last Strategy Compliance: violations=1, voluntary_resets=2, new_states=0/);
   assert.equal(rows("evolution_round").length > 0, true);
-  for (const body of ["Hypothesis: second", "Hypothesis: third"]) {
-    const result: any = await tools.reflect_component.execute("id", { op: "revise", kind: "memory", name: "plan", body });
-    assert.equal(result.isError, undefined);
-  }
-  const blocked: any = await tools.reflect_component.execute("id", { op: "revise", kind: "memory", name: "plan", body: "Hypothesis: fourth" });
+  const blocked: any = await tools.reflect_component.execute("id", { op: "revise", kind: "memory", name: "plan", body: "Hypothesis: second" });
   assert.equal(blocked.isError, true);
-  assert.match(textOf(blocked.content), /LoopSpec|reframer/);
-  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.version, 3);
+  assert.match(textOf(blocked.content), /circuit breaker|executable component/);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.version, 1);
 });
 
 test("strategy quarantine hides prose after each independently sufficient failure signal", async () => {
@@ -282,7 +278,7 @@ test("new skill marker lasts two provider decisions", async () => {
   }
 });
 
-test("evolution rejects duplicate strategy and revises existing card", async () => {
+test("evolution rejects duplicate strategy and an unproductive prose revision", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-evolution-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "plan", "Goal: progress", "", undefined, undefined, { layer: "L4", scope: "level" });
@@ -307,7 +303,7 @@ test("evolution rejects duplicate strategy and revises existing card", async () 
   await handlers.before_agent_start({}, ctx);
   assert.match(rejection, /already exists/);
   const after = new LayeredComponents(join(root, "harness", "components"));
-  assert.equal(after.current("memory", "plan")?.body, "Goal: revised");
+  assert.equal(after.current("memory", "plan")?.body, "Goal: progress");
   assert.equal(after.current("memory", "other"), undefined);
 });
 
@@ -785,6 +781,71 @@ test("pure-observation calls are capped per turn and nudge mentions observe limi
   assert.match(textOf(settled.entries[0].content), /OBSERVE LIMIT: static inspection already ran 1 turn/);
 });
 
+test("a completed zero-argument tool binds completion without orchestration prose", async () => {
+  const root = mkdtempSync(join(tmpdir(), "autobind-completion-"));
+  const { handlers, python, game, call } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  const libDir = join(root, "work", "lib");
+  mkdirSync(libDir, { recursive: true });
+  writeFileSync(join(libDir, "check_progress.py"), "def check_progress():\n    return {'done': False, 'progress': 0.5}\n");
+  python.next = null;
+  python.run = async () => ({ text: "ok", truncated: false, acted: null, images: [], steps: [], metrics: {},
+    decoratedTools: ["check_progress"], trialCalls: [{ name: "check_progress", index: 0, ok: true, value: "{'done': False, 'progress': 0.5}" }],
+    toolOutputs: [{ name: "check_progress", state_hash: "initial", value: "{'done': False, 'progress': 0.5}", empty: false }] });
+  await call();
+  await handlers.before_agent_start({});
+  assert.equal(python.loopSpec?.completion_check, "check_progress");
+  handlers.turn_start();
+  python.run = async () => ({ text: "acted", truncated: false, acted: batch({ executed: 1, actions: ["UP"] }), images: [], steps: [], metrics: {} });
+  game.step += 1;
+  const action = await call();
+  assert.equal(action.terminate, true);
+  assert.match(textOf((await handlers.before_agent_start({})).message.content), /PROGRESS:/);
+  assert.equal(game.level, 1);
+});
+
+test("newly bound state tool is read before the first post-action message", async () => {
+  const root = mkdtempSync(join(tmpdir(), "autobind-first-digest-"));
+  const { handlers, python, game, call } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  const libDir = join(root, "work", "lib");
+  mkdirSync(libDir, { recursive: true });
+  writeFileSync(join(libDir, "board_state.py"), "def board_state():\n    return {'phase': 'ready'}\n");
+  python.run = async () => ({ text: "ok", truncated: false, acted: batch({ executed: 1, actions: ["UP"] }), images: [], steps: [], metrics: {},
+    decoratedTools: ["board_state"], trialCalls: [{ name: "board_state", index: 0, ok: true, value: "{'phase': 'ready'}" }],
+    toolOutputs: [{ name: "board_state", state_hash: "initial", value: "{'phase': 'ready'}", empty: false }] });
+  python.runStateTool = async () => "STATE DIGEST (tool/board_state v1): {'phase': 'ready'}";
+  game.step = 1;
+  await call();
+  const opened = await handlers.before_agent_start({});
+  assert.match(textOf(opened.message.content), /STATE DIGEST.*phase.*ready/);
+});
+
+test("auto-binding rejects a zero-argument function that acts on the environment", async () => {
+  const root = mkdtempSync(join(tmpdir(), "autobind-unsafe-"));
+  const { handlers, python, call } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  const libDir = join(root, "work", "lib");
+  mkdirSync(libDir, { recursive: true });
+  writeFileSync(join(libDir, "unsafe_state.py"), "def unsafe_state():\n    submit_actions('UP')\n    return {'done': True}\n");
+  python.run = async () => ({ text: "ok", truncated: false, acted: null, images: [], steps: [], metrics: {},
+    decoratedTools: ["unsafe_state"], trialCalls: [{ name: "unsafe_state", index: 0, ok: true, value: "{'done': True}" }],
+    toolOutputs: [{ name: "unsafe_state", state_hash: "initial", value: "{'done': True}", empty: false }] });
+  await call();
+  await handlers.before_agent_start({});
+  assert.equal(python.loopSpec?.completion_check, undefined);
+  assert.equal(python.loopSpec?.state_tool, undefined);
+});
+
+test("final available observation warns before the limit", async () => {
+  const { handlers, call } = setup({ harnessProfile: true, maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  const observed = await call();
+  assert.equal(observed.terminate, undefined);
+  assert.match(observed.content[0].text, /FINAL observe before limit: next call MUST call submit_actions\(\) or consult\("reframer", \.\.\.\)/);
+});
+
 test("pure-observation calls are capped across turns in one action cycle", async () => {
   const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
   await handlers.before_agent_start({});
@@ -821,6 +882,18 @@ test("failed Python cells do not consume the observation allowance", async () =>
   assert.equal(rows("observe_limit").at(-1).cycle_errors, 1);
 });
 
+test("one observation limit recommends reframing at the next boundary", async () => {
+  const { handlers, call } = setup({ harnessProfile: true, evolution: false, noImage: true,
+    maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  assert.equal((await call()).details.observe_limit, true);
+  await handlers.agent_before_settle(settle);
+  const opened = await handlers.before_agent_start({});
+  const panel = textOf(handlers.context({ messages: [opened.message] }, {}).messages.at(-1).content);
+  assert.match(panel, /REFRAME RECOMMENDED: call consult\("reframer", \.\.\.\)/);
+});
+
 test("repeated observation limits promote reframer and host consult only after another cycle", async () => {
   const { handlers, tools, rows, call, game } = setup({ harnessProfile: true, evolution: false, noImage: true,
     maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
@@ -834,18 +907,18 @@ test("repeated observation limits promote reframer and host consult only after a
   } };
   for (let cycle = 1; cycle <= 4; cycle++) {
     const opened = await handlers.before_agent_start({}, ctx);
-    if (cycle === 3) {
+    if (cycle === 2) {
       const panel = textOf(handlers.context({ messages: [opened.message] }, ctx).messages.at(-1).content);
       assert.match(panel, /## ACTIVE HARNESS\nREFRAME RECOMMENDED: call consult\("reframer", \.\.\.\)/);
       assert.equal(calls.length, 0);
     }
+    if (cycle === 4) assert.match(textOf(opened.message.content), /HOST REFRAMER BRIEFING: try a different hypothesis/);
     handlers.turn_start();
     assert.equal((await call()).details.observe_limit, true);
     await handlers.agent_before_settle(settle);
   }
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].input.tools, []);
-  assert.match(textOf((await handlers.before_agent_start({}, ctx)).message.content), /HOST REFRAMER BRIEFING: try a different hypothesis/);
   assert.equal(rows("consult").filter(row => row.name === "reframer" && row.attempted).length, 1);
   assert.equal(game.level, 1);
 });
@@ -882,8 +955,29 @@ test("voluntary reframer suppresses host fallback and host failure does not bloc
     await failed.call();
     await failed.handlers.agent_before_settle(settle);
   }
-  assert.equal(attempts, 1);
-  assert.equal(failed.rows("consult").some(row => row.ok === false), true);
+  assert.equal(attempts, 2, "failed host consult may retry while the stall persists");
+  assert.equal(failed.rows("consult").filter(row => row.ok === false).length, 2);
+});
+
+test("failed host reframing preserves the quota for a later retry", async () => {
+  const { handlers, call, rows } = setup({ harnessProfile: true, evolution: false, noImage: true,
+    maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  let attempts = 0;
+  const ctx: any = { model: { id: "same", maxTokens: 1024 }, modelRegistry: { streamSimple: () => {
+    attempts++;
+    if (attempts === 1) throw Error("provider unavailable");
+    return { result: async () => ({ content: [{ type: "text", text: "new probe" }], stopReason: "stop", usage: {} }) };
+  } } };
+  for (let cycle = 0; cycle < 5; cycle++) {
+    await handlers.before_agent_start({}, ctx);
+    handlers.turn_start();
+    await call();
+    await handlers.agent_before_settle(settle);
+  }
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(attempts, 2);
+  assert.equal(rows("host_reframer").some(row => row.ok && row.chars > 0), true);
+  assert.equal(rows("consult").filter(row => row.name === "reframer" && row.attempted).length, 2);
 });
 
 test("foldPreActionObservations collapses pure-observe results before an acting result", () => {
@@ -1870,7 +1964,7 @@ test("repair round is withheld for short deadlines and error-free rounds, and sa
   }
 });
 
-test("timed-out Evolution preserves corrective quota and retries with fast repair after cooldown", async () => {
+test("timed-out Evolution preserves corrective quota and retries after the next real action", async () => {
   const previous = process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
   process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = "15";
   try {
@@ -1896,13 +1990,16 @@ test("timed-out Evolution preserves corrective quota and retries with fast repai
     } };
     await handlers.before_agent_start({}, ctx);
     assert.equal(rows("evolution_round").at(-1).exit_reason, "timeout");
+    game.state = "PLAY";
     game.step = 4; game.actions_used = 4;
     await handlers.before_agent_start({}, ctx);
-    assert.equal(attempts, 1, "cooldown suppresses an immediate retry");
+    assert.equal(attempts, 1, "step counters without an environment action cannot trigger recovery");
     assert.equal(rows("audit_gate").at(-1).total, 0, "failed audit does not spend a corrective slot");
+    python.next = batch({ executed: 1, actions: ["LEFT"] });
+    await call();
     game.step = 6; game.actions_used = 6;
     await handlers.before_agent_start({}, ctx);
-    assert.equal(attempts, 2, "the same failed boundary is retryable");
+    assert.equal(attempts, 2, "a real action triggers fast recovery");
     assert.match(fastPrompt, /FAST_REPAIR/);
     assert.equal(rows("evolution_round").at(-1).decision, "no_change");
     game.step = 7; game.actions_used = 7;

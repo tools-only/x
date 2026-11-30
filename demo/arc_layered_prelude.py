@@ -799,8 +799,10 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 t["action"] == label and t["before"]["raw"]["level"] == before["raw"]["level"]
                 and t["after"]["raw"]["level"] == before["raw"]["level"]
                 and t["after"]["raw"]["state"] == t["before"]["raw"]["state"]
-                and _grid_hash(_interior(t["before"]["grids"][-1])) == _grid_hash(_interior(before["grids"][-1]))
-                and _grid_hash(_interior(t["after"]["grids"][-1])) == _grid_hash(_interior(before["grids"][-1]))
+                and t["before"]["hash"] == before["hash"]
+                and t["before"]["raw"].get("valid_actions") == list(_S["valid"])
+                and t["after"]["raw"].get("valid_actions") == t["before"]["raw"].get("valid_actions")
+                and not gameplay_changed(t["before"]["grids"][-1], t["after"]["grids"][-1])
                 for t in _T):
             lines.append("%s: skipped, a known no-op in this state (force=True to send)" % label)
             skipped += 1
@@ -1745,6 +1747,25 @@ def _cell(req):
             _S["startup_error"] = "[startup] work/startup.py failed: %s: %s" % (type(exc).__name__, exc)
     _sync_work(req, bool(req["new_history"]))
     _bind()
+    if req.get("read_state_tool"):
+        name = req.get("state_tool")
+        entry = (_S.get("lib") or {}).get(name)
+        mod = entry.get("module") if entry else None
+        digest = ""
+        if callable(mod):
+            previous = _S["forbid_actions"]
+            _S["forbid_actions"] = True
+            try:
+                value = mod()
+                version = req.get("state_tool_version")
+                label = "tool/%s v%s" % (name, version) if version is not None else "tool/%s" % name
+                digest = "STATE DIGEST (%s): %s" % (label, repr(value)[:300])
+            except BaseException as exc:
+                digest = "STATE DIGEST unavailable (tool/%s: %s)" % (name, type(exc).__name__)
+            finally:
+                _S["forbid_actions"] = previous
+        return {"text": "", "error": None, "images": [], "steps": [], "notes": [],
+                "decorated_tools": [], "state_digest": digest}
     if req.get("completion_check"):
         return {"text": "", "error": None, "images": [], "steps": [], "notes": [],
                 "decorated_tools": [], "type_card": _build_type_card(ns),

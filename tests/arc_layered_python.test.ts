@@ -680,7 +680,7 @@ test("graph helpers summarise seen states; known no-ops are skipped unless force
   assert.match(route.text, /^None\n1/, "a completed level's trajectory must not be replayed inside the next level");
 });
 
-test("known causal no-op is skipped when only the HUD changes", async () => {
+test("explicit no-op skipping waits for the full frame to recur after a HUD change", async () => {
   const bridge = new FakeBridge();
   (bridge as any).frame = function () {
     const grid = Array.from({ length: 16 }, () => Array(16).fill(0));
@@ -695,8 +695,55 @@ test("known causal no-op is skipped when only the HUD changes", async () => {
   try {
     await python.run("submit_actions('UP')");
     const second = await python.run("print(submit_actions('UP', skip_known_noops=True))");
-    assert.match(second.text, /UP: skipped, a known no-op/);
-    assert.equal(bridge.used, 1);
+    assert.match(second.text, /'executed_count': 1/);
+    const third = await python.run("print(submit_actions('UP', skip_known_noops=True))");
+    assert.match(third.text, /UP: skipped, a known no-op/);
+    assert.equal(bridge.used, 2);
+  } finally { python.close(); }
+});
+
+test("a no-op that changes available actions is not skipped", async () => {
+  const bridge = new FakeBridge();
+  (bridge as any).frame = function () {
+    const grid = Array.from({ length: 16 }, () => Array(16).fill(0));
+    return { frames: [grid], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: this.used ? ["ACTION1", "ACTION2"] : ["ACTION1"],
+      action_budget: { total_used: this.used, total_maximum: 50, used: this.used, maximum: 20 } };
+  };
+  (bridge as any).act = async function () { this.used++; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config({ skipNoops: true }));
+  await python.init();
+  try {
+    await python.run("submit_actions('UP')");
+    const result = await python.run("print(submit_actions('UP'))");
+    assert.match(result.text, /'executed_count': 1/);
+    assert.equal(bridge.used, 2);
+  } finally { python.close(); }
+});
+
+test("default no-op skip requires the exact prior state and no interior change", async () => {
+  const bridge = new FakeBridge();
+  (bridge as any).frame = function () {
+    const grid = Array.from({ length: 16 }, () => Array(16).fill(0));
+    grid[0][0] = this.used % 2;
+    return { frames: [grid], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
+      agent_available_actions: ["RESET", "ACTION1"],
+      action_budget: { total_used: this.used, total_maximum: 50, used: this.used, maximum: 20 } };
+  };
+  (bridge as any).act = async function () { this.used += 1; return this.frame(); };
+  const python = new LayeredPython(bridge as any, config({ skipNoops: true }));
+  await python.init();
+  try {
+    await python.run("submit_actions('UP')");
+    const differentState = await python.run("print(submit_actions('UP'))");
+    assert.match(differentState.text, /'executed_count': 1/);
+    assert.equal(bridge.used, 2, "HUD change makes the current full frame a different state");
+    const sameState = await python.run("print(submit_actions('UP'))");
+    assert.match(sameState.text, /'skipped_noops': 1/);
+    assert.equal(bridge.used, 2);
+    const forced = await python.run("print(submit_actions('UP', force=True))");
+    assert.match(forced.text, /'executed_count': 1/);
+    assert.equal(bridge.used, 3);
   } finally { python.close(); }
 });
 

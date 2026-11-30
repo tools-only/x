@@ -1,4 +1,16 @@
 /** Environment-owned text and rendering at the layered Pi boundary. */
+import type { CognitiveBudgets } from './layered_cognitive_core.ts';
+
+export type EvolutionIntent = 'observation_offload' | 'strategy_repair' | 'completion_check' | 'stall_reframe';
+export type EvolutionTaskPrompt = { intent: EvolutionIntent; text: string; proseRewriteBlocked: boolean };
+export type ActionContextStripData = {
+  stateDigest?: string;
+  continuity?: string;
+  pendingRecovery?: string;
+  reframerBriefing?: string;
+};
+export type AdapterBudgets = CognitiveBudgets;
+
 
 /**
  * Domain-agnostic signals the outer Loop needs to evaluate its four gates.
@@ -28,4 +40,8 @@ export type LayeredEnvAdapter = {
   systemPrompt(flags: Record<string, boolean>, maxActionsPerCall: number, harnessProfile: boolean): string;
   /** Optional: map current environment state into Loop gate signals. */
   loopSignals?(state: unknown): LoopSignals;
+  /** Environment-specific quotas; no empirical thresholds live in the cognitive core. */
+  policy?(): AdapterBudgets;
+  evolutionPrompt?(intent: EvolutionIntent, context: { proseRewriteBlocked: boolean }): EvolutionTaskPrompt;
+  renderActionContextStrip?(data: ActionContextStripData): string;
 };
