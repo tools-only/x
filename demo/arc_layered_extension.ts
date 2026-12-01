@@ -592,7 +592,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let lastEvoTraceIndex = 0;
   let boundaryReviewsThisLevel: Array<{ step: number; boundary: string; decision: string; exit_reason: string; mutations: string[]; note: string }> = [];
   let lastConsultOnLevel: { name: string; step: number; question: string; answer: string } | null = null;
-  const quarantinedStrategies = new Set<string>();
+  const quarantinedStrategies = new Map<string, string>();
   const semanticLast = new Map<string, { hash: string; value: string }>();
   const semanticDriftAudited = new Set<string>();
   const pendingReadOnlyTools = new Set<string>();
@@ -2390,9 +2390,23 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     try {
       const auditText = [dualAudit(boundary, steps, state, auditLevel, {
         compact: fastRepair, richWindow: !fastRepair, includeInventory: !fastRepair,
-        metrics: opts?.metrics, evolution: opts?.evolution, emitLog: true, limit: fastRepair ? 1800 : 6000,
+        metrics: opts?.metrics, evolution: null, emitLog: true, limit: fastRepair ? 1800 : 6000,
       }), opts?.diagnostic].filter(Boolean).join("\n\n");
       const allLive = components.list();
+      const evoFeedback = formatEvolutionFeedback(opts?.evolution !== undefined ? opts.evolution : lastEvolution, auditLevel);
+      const quarantinedList = allLive
+        .filter(item => item.kind === "memory" && item.layer === "L4" && (item.scope ?? "level") === "level")
+        .map(item => {
+          const stallReason = quarantinedStrategies.get(`${auditLevel}:${item.name}:v${item.version}`);
+          if (!stallReason && item.status !== "quarantined") return "";
+          const witness = Object.keys(item.verify ?? {})
+            .map(rule => python.memoryCheckStats?.[`${item.name}/${rule}`])
+            .find(stat => Number(stat?.counter ?? 0) > 0 && !stat?.unscoped)?.witness;
+          const reason = stallReason ?? (witness ? `verify counterexample: ${witness}` : "verify counterexample");
+          return `${item.name} v${item.version} (${reason})`;
+        }).filter(Boolean);
+      const boundaryFacts = [evoFeedback,
+        quarantinedList.length ? `Quarantined strategies this level: ${quarantinedList.join(", ")}` : ""].filter(Boolean).join("\n");
       const nonDormant = allLive.filter(item => item.status !== "dormant" && item.status !== "variant_broken");
       const modelPath = join(options.root, "work", "model.py");
       const hasModelFile = existsSync(modelPath);
@@ -2454,12 +2468,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const packet = buildWinAnatomy(auditLevel, transitions, transitions.length);
         winAnatomy = `WIN ANATOMY PACKET\n${JSON.stringify(packet)}`;
       }
-      const required = [winAnatomy, headerPart, levelCompleteRule, `Current Active Components (full bodies):\n${activeText}`].filter(Boolean);
+      const required = [winAnatomy, headerPart, boundaryFacts, levelCompleteRule, `Current Active Components (full bodies):\n${activeText}`].filter(Boolean);
       const optional = [typeCardBlock, auditText,
         decisionWindowText ? `DECISIONS SINCE LAST REVIEW:\n${decisionWindowText}` : ""].filter(Boolean);
       const requiredLength = required.join("\n\n").length;
       const optionalBudget = Math.max(0, maxDossierChars - requiredLength - optional.length * 2);
-      const dossier = [winAnatomy, headerPart, taskPrompt?.text, levelCompleteRule,
+      const dossier = [winAnatomy, headerPart, boundaryFacts, taskPrompt?.text, levelCompleteRule,
         ...(optionalBudget ? [optional.join("\n\n").slice(0, optionalBudget)] : []),
         `Current Active Components (full bodies):\n${activeText}`].filter(Boolean).join("\n\n");
       const useImage = !options.noImage && Array.isArray(state.frame) && state.frame.length > 0 && Array.isArray(state.frame[0]) && state.frame[0].length > 0;
@@ -3215,12 +3229,20 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               ? ` [verify failed ×${Math.max(...repeatFailures)}; revise or retire via reflect_component(kind="memory", name="${item.name}")]`
               : "";
             const strategyCard = item.layer === "L4" && (item.scope ?? "level") === "level";
+            const contradictedWitness = contradicted ? Object.keys(item.verify ?? {})
+              .map(rule => python.memoryCheckStats?.[`${item.name}/${rule}`])
+              .find(stat => Number(stat?.counter ?? 0) > 0 && !stat?.unscoped)?.witness : undefined;
             if (contradicted && strategyCard && item.status !== "quarantined") {
               components.markStatus("memory", item.name, "quarantined");
-              log("strategy_quarantined", { name: item.name, version: item.version, level: state.level, verify_failures: 1 });
+              log("strategy_quarantined", { name: item.name, version: item.version, level: state.level, verify_failures: 1,
+                reason: "verify counterexample", witness: contradictedWitness ?? null });
             }
-            if (contradicted && strategyCard || item.status === "quarantined" && strategyCard)
-              return { item, line: `[QUARANTINED STRATEGY: ${item.name} v${item.version} — verify counterexample; rely on live transitions until revised]${revisePointer}` };
+            if (contradicted && strategyCard || item.status === "quarantined" && strategyCard) {
+              const reason = contradicted
+                ? `verify counterexample${contradictedWitness ? ` (${contradictedWitness})` : ""}`
+                : quarantinedStrategies.get(`${state.level}:${item.name}:v${item.version}`) ?? "live evidence contradicted or stalled";
+              return { item, line: `[QUARANTINED STRATEGY: ${item.name} v${item.version} — ${reason}; rely on live transitions until revised]${revisePointer}` };
+            }
             if (contradicted || item.status === "contradicted") {
               return { item, line: `${strategyCard ? "[STRATEGY] " : ""}[CONTRADICTED] ${item.name} v${item.version}${revisePointer}` };
             }
@@ -3233,16 +3255,23 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const surprises = surpriseSteps.filter(step => step > (components.stats(item.kind, item.name)?.updated_step ?? state.step)).length;
             const strategyDue = item.layer === "L4" && (item.scope ?? "level") === "level"
               && (verifyFailures >= 1 || voluntaryResets >= 2 && newStates === 0 || since.length >= 8 && newStates === 0 || surprises >= 2);
-            if (strategyDue) quarantinedStrategies.add(`${state.level}:${item.name}:v${item.version}`);
+            if (strategyDue) {
+              const stallReason = verifyFailures >= 1 ? `${verifyFailures} verify-failed step${verifyFailures === 1 ? "" : "s"}`
+                : voluntaryResets >= 2 && newStates === 0 ? `${voluntaryResets} voluntary resets, 0 new states`
+                : since.length >= 8 && newStates === 0 ? `${since.length} actions, 0 new states`
+                : `${surprises} surprise steps`;
+              quarantinedStrategies.set(`${state.level}:${item.name}:v${item.version}`, stallReason);
+            }
             const quarantined = quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`);
             if (quarantined && item.status !== "quarantined") {
               components.markStatus("memory", item.name, "quarantined");
               log("strategy_quarantined", { name: item.name, version: item.version, level: state.level,
+                reason: quarantinedStrategies.get(`${state.level}:${item.name}:v${item.version}`) ?? null,
                 verify_failures: verifyFailures, voluntary_resets: voluntaryResets, actions_since: since.length, new_states: newStates, surprises });
             }
             const dueTag = strategyDue || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
             return { item, line: quarantined
-              ? `[QUARANTINED STRATEGY: ${item.name} v${item.version} — live evidence contradicted or stalled; revise before use]`
+              ? `[QUARANTINED STRATEGY: ${item.name} v${item.version} — ${quarantinedStrategies.get(`${state.level}:${item.name}:v${item.version}`) ?? "live evidence contradicted or stalled"}; revise before use]`
               : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}` };
           });
         const prompts = live.filter(item => item.kind === "prompt")

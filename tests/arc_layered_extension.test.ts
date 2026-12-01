@@ -158,6 +158,65 @@ test("strategy quarantine hides prose after each independently sufficient failur
   }
 });
 
+test("stall quarantine lines and logs carry the triggering counts as reason", async () => {
+  const root = mkdtempSync(join(tmpdir(), "quarantine-reason-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "plan", "Hypothesis: must stay hidden", "", undefined, undefined, { layer: "L4", scope: "level" });
+  store.recordChange("memory", "plan", 1, 0);
+  const { handlers, game, python, rows, call } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  game.step += 2;
+  game.actions_used += 2;
+  python.next = batch({ executed: 2, actions: ["RESET", "RESET"], steps: [1, 2].map(step => ({
+    step, level: 1, action: "RESET", new: false, death: false, is_replay_prefix: false, claims_failed: [], claims_held: [],
+  })) });
+  handlers.turn_start();
+  await call();
+  const render = () => textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages[0].content);
+  const first = render();
+  assert.match(first, /QUARANTINED STRATEGY: plan v1 — 2 voluntary resets, 0 new states; revise before use/);
+  const row = rows("strategy_quarantined").at(-1);
+  assert.equal(row?.reason, "2 voluntary resets, 0 new states");
+  const second = render();
+  assert.match(second, /QUARANTINED STRATEGY: plan v1 — 2 voluntary resets, 0 new states; rely on live transitions until revised/);
+  assert.doesNotMatch(second, /must stay hidden/);
+});
+
+test("verify quarantine carries its witness and the evolution dossier lists last evolution and quarantined strategies", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dossier-facts-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "plan", "Hypothesis: hidden", "", undefined, { rule: "True" }, { layer: "L4", scope: "level" });
+  store.recordChange("memory", "plan", 1, 0);
+  const { handlers, tools, python, game, rows, call } = setup({ root, harnessProfile: true, evolution: true, noImage: true, stuckAfter: 16 });
+  await handlers.before_agent_start({});
+  game.step = 2;
+  game.actions_used = 2;
+  python.next = batch({ executed: 2, actions: ["RESET", "RESET"], steps: [1, 2].map(step => ({
+    step, level: 1, action: "RESET", new: false, death: false, is_replay_prefix: false, claims_failed: [], claims_held: [],
+  })) });
+  handlers.turn_start();
+  await call();
+  python.memoryCheckStats = { "plan/rule": { counter: 1, witness: "L1 s2 DOWN (0 cells)" } };
+  const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages[0].content);
+  assert.match(panel, /QUARANTINED STRATEGY: plan v1 — verify counterexample \(L1 s2 DOWN \(0 cells\)\); rely on live transitions until revised/);
+  const row = rows("strategy_quarantined").at(-1);
+  assert.equal(row?.reason, "verify counterexample");
+  assert.equal(row?.witness, "L1 s2 DOWN (0 cells)");
+  const added: any = await tools.reflect_component.execute("id", { op: "add", kind: "memory", name: "notes", body: "two reset transitions recorded" });
+  assert.notEqual(added.isError, true);
+  let dossier = "";
+  const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: (_model: any, input: any) => {
+    if (!dossier) dossier = textOf(input.messages[0].content);
+    return { result: async () => ({ role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed" } },
+    ] }) };
+  } } };
+  await handlers.before_agent_start({}, ctx);
+  assert.match(dossier, /Last evolution \(L1 s\d+\): memory\/notes v1/);
+  assert.equal((dossier.match(/Last evolution \(/g) ?? []).length, 1);
+  assert.match(dossier, /Quarantined strategies this level: plan v1 \(verify counterexample: L1 s2 DOWN \(0 cells\)\)/);
+});
+
 test("explicit LoopSpec injects LOOP PASS and logs loop_check/pass_result", async () => {
   const root = mkdtempSync(join(tmpdir(), "loop-inject-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
