@@ -596,26 +596,31 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const semanticLast = new Map<string, { hash: string; value: string }>();
   const semanticDriftAudited = new Set<string>();
   const pendingReadOnlyTools = new Set<string>();
-  const observationScripts: Array<{ level: number; skeleton: string }> = [];
+  const observationScripts: Array<{ level: number; skeleton: string; code: string }> = [];
+  let pendingObservationOffload: string | undefined;
   const observationOffloadAudited = new Set<number>();
   const autoBindingsPath = join(store, "auto-bindings.json");
   let autoBindings: { state_tool?: string; completion_check?: string } = {};
   try { autoBindings = JSON.parse(readFileSync(autoBindingsPath, "utf8")); } catch {}
   let liveProgress: { done: boolean; progress?: number; detail?: string } | undefined;
-  function bindPublishedOutputs(samples: NonNullable<PythonOutcome["toolOutputs"]>,
-    trials: NonNullable<PythonOutcome["trialCalls"]>, published: Array<{ name: string; version: number }>) {
+  async function bindPublishedOutputs(trials: NonNullable<PythonOutcome["trialCalls"]>,
+    published: Array<{ name: string; version: number }>, signal?: AbortSignal) {
     if (!components) return;
     for (const { name, version } of published) {
       const item = components.current("tool", name);
-      const sample = samples.find(row => row.name === name && !row.empty);
-      if (!item || !sample || !item.summary.endsWith("()")) continue;
-      const trial = trials.find(row => row.name === name && row.ok && row.value === sample.value);
-      if (!trial) continue;
-      const source = item.body;
-      if (/\b(?:submit_actions|arc_action|reflect_component)\s*\(/.test(source)) continue;
-      const done = /(?:^|[,{]\s*)['"]done['"]\s*:\s*(True|False|true|false)\b/.exec(sample.value);
-      const output = done ? { done: /^(?:True|true)$/.test(done[1]) } : /^\s*\{.+\}\s*$/s.test(sample.value) ? { summary: sample.value } : null;
-      const role = inferAutoBindRole({ validated: true, readOnly: true, requiredArgs: 0, active: !item.retired && item.status !== "semantic_suspect" }, output);
+      if (!item || !item.summary.endsWith("()") || item.retired ||
+          ["dormant", "variant_broken", "semantic_suspect", "probation"].includes(item.status ?? "")) continue;
+      if (/\b(?:submit_actions|arc_action|reflect_component)\s*\(/.test(item.body)) continue;
+      let trial = trials.find(row => row.name === name && row.ok && row.output !== undefined);
+      if (!trial) {
+        // TASK cannot call trial_at itself. Reuse its isolated read-only evaluator at publication.
+        const checked = await python.run(`trial_at(len(history) - 1, ${name})`, signal,
+          { forbidActions: true, parentReadonlyTools: true });
+        trial = checked.trialCalls?.find(row => row.name === name && row.ok && row.output !== undefined);
+        log("tool_auto_trial", { name, version, ok: Boolean(trial), error: checked.error ?? null,
+          level: safeState().level, step: safeState().step, metrics: checked.metrics });
+      }
+      const role = inferAutoBindRole({ validated: Boolean(trial), readOnly: true, requiredArgs: 0, active: true }, trial?.output);
       if (!role) continue;
       autoBindings[role] = name;
       writeFileSync(autoBindingsPath, JSON.stringify(autoBindings), "utf8");
@@ -1325,7 +1330,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const maxBatch = recentTrace.reduce((m, b) => Math.max(m, b.actions.length), 0);
       const largeBatches = recentTrace.filter(b => b.actions.length >= 4).length;
       legibilityLines.push(
-        `- Process profile (last ${recentTrace.length} decisions): acting=${actingDecisions}, max_batch=${maxBatch}, large_batches(>=4)=${largeBatches}, unchecked_batches=${state.unchecked_batches ?? 0}, vacuous_expect=${vacuousCalls}, repeats=${rep30}/${tail30.length}`,
+        `- Process profile (last ${recentTrace.length} decisions): acting=${actingDecisions}, observed_max_batch=${maxBatch}, large_batches(>=4)=${largeBatches}, unchecked_batches=${state.unchecked_batches ?? 0}, vacuous_expect=${vacuousCalls}, repeats=${rep30}/${tail30.length}`,
       );
       const toolUsesTotal = components ? components.list("tool").reduce((s, t) => s + (components.stats("tool", t.name)?.total.invocations ?? 0), 0) : 0;
       legibilityLines.push(`- Tooling gap: python_calls=${(opts?.metrics ?? attemptMetrics).py_calls}, active_tools=${components?.list("tool").length ?? 0}, tool_invocations=${toolUsesTotal}`);
@@ -1773,14 +1778,20 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         && !/\b(?:submit_actions|reflect_component|file_write|@tool)\b/.test(params.code)) {
         const skeleton = observationSkeleton(params.code);
         if (skeleton) {
-          observationScripts.push({ level: state.level, skeleton });
+          observationScripts.push({ level: state.level, skeleton, code: params.code });
           if (observationScripts.length > 12) observationScripts.shift();
+          const name = currentLoopSpec.state_tool ?? autoBindings.state_tool;
+          const active = name && components?.current("tool", name);
+          const hasStateTool = Boolean(active && !active.retired &&
+            !["dormant", "semantic_suspect", "variant_broken", "probation"].includes(active.status ?? ""));
+          if (hasStateTool) pendingObservationOffload = undefined;
+          if (cognitiveCore?.recordObservation(skeleton, hasStateTool)) pendingObservationOffload = skeleton;
         }
       }
       applyCycleStepFacts(batch, outcome);
       const pub = outcome.error ? { published: [], failed: [] }
         : (primeP1 || options.harnessProfile) ? publishTools(new Set(outcome.decoratedTools ?? []), primeP1 ? "level" : undefined) : publishTools();
-      if (!outcome.error && pub.published.length) bindPublishedOutputs(outcome.toolOutputs ?? [], outcome.trialCalls ?? [], pub.published);
+      if (!outcome.error && pub.published.length) await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, signal);
       if (journalTaskTools) {
         if (outcome.error || pub.failed.length) recoverToolPublication();
         else unlinkSync(publicationJournal);
@@ -1915,6 +1926,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           lastReviewPath = writeLevelReview(options.root, levelSteps[0].level, state, levelSteps, outcome.notes ?? [], reviewExtra);
           levelSteps.length = 0;
           observationScripts.length = 0;
+          pendingObservationOffload = undefined;
           attemptSteps.length = 0;
           lastFailedAttemptSteps = [];
           attemptMetrics = freshAttemptMetrics();
@@ -2072,6 +2084,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let lastCompletionProgress: number | undefined;
   let lastPassResult: PassResult | undefined;
   let currentLoopSpec: LoopSpec = effectiveLoopSpec(undefined);
+  let lastBatchLimit = "";
   let passActions = 0, passNewStates = 0, passFailures = 0, passSurprises = 0;
   let passFactsSnapshot = new Set<string>();
   let pendingLoopEvolutionReceipt: string | undefined;
@@ -2584,6 +2597,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               }
             }
             isError = Boolean(outcome.error) || pub.failed.length > 0 || modelBlocked;
+            if (!isError && pub.published.length) await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, controller.signal);
             if (isError && existsSync(libDir)) {
               for (const name of readdirSync(libDir).filter(name => /^[a-z][a-z0-9_]*\.py$/.test(name))) {
                 const previous = beforeLib.get(name);
@@ -2830,9 +2844,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const hasActiveStateTool = Boolean(activeStateTool && !activeStateTool.retired
         && !["dormant", "semantic_suspect", "variant_broken", "probation"].includes(activeStateTool.status ?? ""));
       const localScripts = observationScripts.filter(row => row.level === state.level);
-      const offloadDue = Boolean(!hasActiveStateTool && !observationOffloadAudited.has(state.level) &&
-        localScripts.length && cognitiveCore?.recordObservation(localScripts.at(-1)!.skeleton, hasActiveStateTool));
-      const similarScriptCount = offloadDue ? 2 : 0;
+      if (hasActiveStateTool) pendingObservationOffload = undefined;
+      const offloadDue = Boolean(!hasActiveStateTool && !observationOffloadAudited.has(state.level) && pendingObservationOffload);
+      const similarScriptCount = localScripts.filter(row => row.skeleton === pendingObservationOffload).length;
       const cognitiveBoundary = cognitiveAudits < 3 && contradiction && state.step - lastCognitiveStep >= 4 ? "verify_contradiction"
         : cognitiveAudits < 3 && (consecutiveSurprises >= 2 || surpriseSteps.filter(step => state.step - step < 8).length >= 3) && state.step - lastCognitiveStep >= 6 ? "repeated_surprise"
         : cognitiveAudits < 3 && (state.unchecked_batches ?? 0) >= 4 && state.step - lastCognitiveStep >= 6 ? "method_drift"
@@ -2857,8 +2871,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             () => { semanticDriftAudited.add(key); }, () => { semanticDriftAudited.add(key); });
           boundaryHandled = true;
         } else if (correctiveAudits < 8 && offloadDue) {
-          const samples = localScripts.filter(row => row.skeleton === localScripts.at(-1)?.skeleton).slice(-3).map(row => row.skeleton);
-          const diagnostic = `Observation cluster: ${similarScriptCount} similar scripts; ${attemptMetrics.py_errors} Python errors, ${attemptMetrics.truncated} truncations. Recent query skeletons: ${JSON.stringify(samples)}.`;
+          const samples = localScripts.filter(row => row.skeleton === pendingObservationOffload).slice(-2).map(row => row.code);
+          pendingObservationOffload = undefined;
+          const diagnostic = `Observation cluster: ${similarScriptCount} repeated scripts; ${attemptMetrics.py_errors} Python errors, ${attemptMetrics.truncated} truncations. Recent query sources:\n${samples.map(code => `\`\`\`python\n${code}\n\`\`\``).join("\n")}`;
           const outcome = await runBoundaryEvolution("observation_offload", levelSteps, state, state.level, ctx, { diagnostic });
           if (!outcome.timedOut) observationOffloadAudited.add(state.level);
           if (outcome.committed) { correctiveAudits += 1; lastAnyAuditStep = state.step; }
@@ -2954,6 +2969,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       let passActionCap = options.maxActionsPerCall;
       if (currentLoopSpec.max_batch !== undefined) passActionCap = Math.min(passActionCap, currentLoopSpec.max_batch);
       python.setMaxActionsPerCall(passActionCap);
+      const batchLimit = { global_limit: options.maxActionsPerCall, loop_max_batch: currentLoopSpec.max_batch ?? null,
+        effective_limit: passActionCap, source: passActionCap < options.maxActionsPerCall ? "LoopSpec.max_batch" : "global" };
+      const batchLimitKey = JSON.stringify(batchLimit);
+      if (lastBatchLimit !== batchLimitKey) {
+        log("action_batch_limit", { ...batchLimit, level: state.level, step: state.step });
+        lastBatchLimit = batchLimitKey;
+      }
       if (loopLevel !== state.level) {
         loopLevel = state.level;
         resetLoopCounters();

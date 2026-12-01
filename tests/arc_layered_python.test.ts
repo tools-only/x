@@ -758,7 +758,7 @@ test("checkpoint planning is read-only, level-scoped, and prices a virtual reset
       "print(transition_report()['action'], bool(transition_report()['before_hash']), bool(transition_report()['after_hash']), sorted(transition_report()['frame_diff']))",
       "print(replay_to(0))",
     ].join("\n"));
-    assert.match(plan.text, /^True \['RESET'\] 1 True 19 True\nACTION1 True True \['appeared', 'changed_cells', 'disappeared', 'moved'\]\n\['RESET'\]/);
+    assert.match(plan.text, /^True \['RESET'\] 1 True 19 True\nUP True True \['appeared', 'changed_cells', 'disappeared', 'moved'\]\n\['RESET'\]/);
     assert.equal(bridge.used, before, "planning and reporting must not act");
     const replay = await python.run("print(submit_actions(replay_to(0), replay_prefix=True)['stop_reason'])");
     assert.match(replay.text, /^None/);
@@ -1151,7 +1151,7 @@ test("interiorStale tracks stale_steps despite border counter ticks without fals
     const g = Array.from({ length: 16 }, () => Array(16).fill(0));
     g[15][tick % 4] = 7;
     return { frames: [g], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
-      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION6"],
       action_budget: { total_used: tick, total_maximum: 50, used: tick, maximum: 20 },
       observation_delta: { changed_cells: 1 } };
   };
@@ -1194,7 +1194,7 @@ test("shared fixed-tile changes are excluded from causal action evidence and exp
     const g = Array.from({ length: 16 }, () => Array(16).fill(0));
     g[15][tick % 2] = 7;
     return { frames: [g], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
-      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION6"],
       action_budget: { total_used: tick, total_maximum: 50, used: tick, maximum: 20 },
       observation_delta: { changed_cells: 2 } };
   };
@@ -1220,7 +1220,7 @@ test("changes inside a recurring tile remain causal when they are not the repeat
     g[15][tick % 2] = 7;
     if (tick >= 4) g[14][2] = 3;
     return { frames: [g], state: "NOT_FINISHED", levels_completed: 0, win_levels: 2,
-      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION6"],
+      agent_available_actions: ["RESET", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION6"],
       action_budget: { total_used: tick, total_maximum: 50, used: tick, maximum: 20 } };
   };
   (bridge as any).act = async function () { tick += 1; this.used += 1; return this.frame(); };

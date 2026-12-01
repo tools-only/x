@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -23,6 +24,15 @@ def main() -> None:
     parser.add_argument("--recoverable-fold", action="store_true", help="Enable the experimental recoverable-fold arm")
     args = parser.parse_args()
     preset = json.loads(args.preset.read_text(encoding="utf-8-sig"))
+    budget_fields = ("max_actions", "max_reported_tokens", "wall_seconds", "segment_seconds", "segment_tokens", "idle_timeout")
+    benchmark_only = preset.get("benchmark_only", False)
+    if benchmark_only:
+        conflicts = [name for name in budget_fields if preset.get(name) is not None and math.isfinite(preset[name])]
+        if conflicts:
+            parser.error("benchmark_only disables explicit budgets: " + ", ".join(conflicts)
+                         + "; set benchmark_only=false to preserve them")
+    run_options = {name: preset[name] for name in (*budget_fields, "idle_continuations", "max_output_tokens", "count_cache", "fresh_level_session")
+                   if name in preset}
     arc_root = Path(preset["arc_root"])
     credentials = load_project_dotenv(Path(preset.get("credential_root", arc_root)), environment={})
     if preset.get("credential_root") and credentials.get("OPENAI_API_BASE", "").rstrip("/") != preset["base_url"]:
@@ -37,7 +47,7 @@ def main() -> None:
     print(run_arc_layered_e2e(
         args.root, arc_root=arc_root, game=preset["game"], pi_provider=preset["provider"],
         pi_model=preset["model"], thinking=preset["thinking"], profile=preset["profile"],
-        config=preset["config"], benchmark_only=preset["benchmark_only"],
+        config=preset["config"], benchmark_only=benchmark_only, **run_options,
         extension_env={**preset["extension_env"], **({"ARC_LAYERED_RECOVERABLE_FOLD": "1"} if args.recoverable_fold else {})},
         fork_from=args.fork_from, snapshot_after_segments=tuple(args.snapshot_after_segments), transfer_from=args.transfer_from, dotenv_root=arc_root,
     ), flush=True)

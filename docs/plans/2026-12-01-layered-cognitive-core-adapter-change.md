@@ -49,3 +49,42 @@
 ## 交付决定
 
 保持实验实现状态；所测代码路径可运行，但完整链路、真实自主采用及净收益仍待验证。下一项可证伪检查是在授权的预算内观察普通运行中 Agent 是否自行创建工具，并核对动作后的读数确实出现在后续父轮、改变取证/动作，同时与 `f4fd082` 的重复取证及总成本比较。相关 [Adapter 职责边界与认知连续性待办](../deferred-research-todos.md#A-ARC-adapter-职责边界主要待办)仍开放，本地测试不将其勾为完成。
+
+## 2026-12-01 后续故障诊断与修复
+
+状态：代码修复与本地回归完成；独立审查因服务端 HTTP 503 中止，未形成完整结论；真实验收待做。用户已要求提交并推送当前修复。
+
+- 真实问题：用户报告每次两动作限制、RESET/重复动作 churn、坐标动作不可用、零 board-state 工具采用及整场超时。41 次 RESET、126 次 `same` 是用户提供的观察；对应本次实验原始产物未在当前工作树找到，不能将其归因到已定位的代码分支。`same` 表示同一前态/动作的历史结果一致，并不等于无变化；无效比例必须按实际前后状态、动作及 reset 事件分别核算。
+- 范围与命题：先修复可用合成环境重现的接口/接线错误：坐标标签和原始动作别名应走同一规范动作路径；已声明 RESET 策略应真正生效；TASK/Evolution 发布零参只读函数后应在保护执行中验证并接入读数；重复扫描事件仅由真实新调用产生；入口应转发已配置预算并准确报告 deadline。无新玩法分析、外部模型、worker 或付费运行。
+- 配置事实：生产每次动作上限默认 16；2 可来自 Agent 创建/恢复的 `LoopSpec.max_batch`，dossier 的旧 `max_batch` 字段还可能只是观测统计。segment 的时间/token 边界不负责缩小动作批量。整场 `wall_seconds` 默认 3600 秒、跨 segment/session 共用；summary 同名字段是清理后的耗时。`benchmark_only` 同时关闭多种预算，不能当成只去掉 wall 限制的办法。
+- 已定位的断点：TASK 自动绑定要求 `trial_at` 的成功记录，但 TASK 无权调用它，旧 fixture 手写记录掩盖了路径不可达；Evolution 发布也没有走同一自动绑定入口。观察重复记录在 `before_agent_start` 重读最后脚本，既能误计渲染，也会漏掉同段内的重复调用。Offload 只传去掉空白的 skeleton，丢失可复用 Python 源码。另有坐标字符串未拆参、ACTION6/MOUSE 的 no-op key 不统一，以及 RESET 策略字段未完全传入执行层。
+- 生命周期与成本：发布后 runtime 复用隔离只读 evaluator 做一次当前前缀试运行，日志 `tool_auto_trial` 单列宿主验证及计算成本；合格结果进入持久绑定，后续动作读数进入父轮。它替代二次手工绑定，不计作 Agent 自主调用；失败/不支持结果不绑定，依赖仍由 Agent 修订。重复观察只由实际调用推进，保留原脚本给同模型 Evolution；绑定或换关清理过时机会。
+- 运行前检查边界：全部使用本地 Node/Python、真实 WASI kernel 与合成 bridge/fake kernel，不启动 ARC/provider。先见回归失败，再单因素修复；负例包括 acting helper、不可用动作、状态可用动作变化、强制绕过、GAME_OVER 恢复、显式确认 RESET，以及无重复扫描仅重复渲染。
+- 初始复现：`tests/arc_layered_tool_lifecycle.test.ts` 的 TASK 自动绑定和纯渲染误计用例均按预期失败；acting helper 负例通过。新增 Evolution 发布用例在断开共用绑定入口时按预期失败，恢复后四项通过。真实 kernel 动作合同首次 7 项中 5 失败、2 个确认/死亡恢复负例通过；runner/launcher 首次 22 项中 16 失败、6 通过。两动作上限的来源遥测缺失和超过 300 字符的 board-state 验证结果丢失也有失败复现。
+
+### 本轮实现与检查边界
+
+- 动作入口：坐标标签（大小写及空格）拆成 action/x/y；原始 ACTION 别名先规范到同一标签，历史、replay 与 no-op key 共用。TypeScript 在每次 bridge 调用前以当前可用动作集拒绝不可用动作，保留可恢复回执，不消费环境动作。原有 `force` 只能覆盖 no-op 等策略检查，不能突破环境可用性。
+- RESET：执行 Agent 已声明的 `avoid_unless_dead` / `confirm_only`，将 `discovery_followup_min` 传入 kernel 并实际比较；显式确认、GAME_OVER 和 replay 保留原有通路。它们是本地/Agent 策略，不能称作 ARC SDK 的统一要求；`confirm_full_reset` 也不能覆盖真实环境已经隐藏的 RESET。
+- 批量与 segment：默认每次上限仍为 16；只有 Agent 的显式 `LoopSpec.max_batch` 可进一步缩小。`max_actions_per_pass` 只结算 pass，segment 不注入每次动作限制。新增 `action_batch_limit` 在生效配置变化时记录全局、声明值、有效值与来源，进入开发诊断日志，替代从报错/统计倒推配置；没有额外模型调用或父轮手续。dossier 的最大已执行批量改名为 `observed_max_batch`。
+- 工具生命周期：TASK/Evolution 共用发布后的只读自动验证，使用真正的 kernel trial 结果，按类型识别非空字典与布尔 done。300 字符仅为预览，宿主类型化数据另有 16,384 字符上限，超过该上限或非 JSON 结果不自动绑定，显式声明 state tool 的旧入口仍保留。它不是任意 Python 函数纯度证明；失败保留 Agent 修订入口。自动验证不计自主采用，额外成本是一轮本地 kernel 调用，无新增 provider 调用；其指标记录在 `tool_auto_trial`，后续宿主读数仍单列 `tool_auto_read`。
+- 观察闭环：只在成功执行的非行动 Python 观察中记事件；同一次观察的重复状态渲染不增加计数，同轮真正重复调用可触发；offload dossier 保留原始可执行源码。它替代去空白 skeleton 的手工重建，不添加新的玩法分析。
+- 预算入口：保留 3600 秒默认整场 wall budget，API `wall_seconds=None` / module CLI `--no-wall-limit` 只关闭该 deadline，动作/token/idle/segment 预算保持；与 `--wall-seconds` 互斥。launcher 转发显式预算及 idle/output/cache/session 配置；`benchmark_only` 与会被其丢弃的显式有限预算冲突时在凭据读取和启动前报错。`kernel.prompt` 纳入已有 deadline 分类和清理，CLI segment 默认与 API 的 1,000,000 秒一致。实际游戏无对应本次日志，不能据此断言用户所报所有截断都由 wall 导致。
+- 回归中的契约校正：早期扩大检查 248 项中 242 通过、6 失败。两项旧绑定 fixture 补真正 kernel 已产生的类型化 output；offload fixture 允许宿主自动尝试验证，但保留双状态语义校验断言；历史报告期待规范标签 UP；两个图变更 fixture 现在声明它们原先偷偷接受的 LEFT/RIGHT。没有删除或放松原有语义/因果断言。
+- 环境：初次全 layered 检查 289 项中 288 通过，唯一失败为 `Pi Chat Completions serialization preserves tool pairing after projection` 找不到 worktree 相对 `node_modules`。已核实共享 Pi 两包均为 0.87.0，再按 AGENTS.md 补此 worktree 的 junction；原失败日志保留，未安装或升级依赖。删除工作树前必须先用 `cmd /c rmdir node_modules` 仅移除 junction，不能递归删除其共享目标。
+- 重启恢复：新增真实 kernel 用例复现已完成 discovery 后的硬重启会丢失 RESET 暂停。宿主现保留最近返回的 `active_discovery` 快照，经已有历史恢复请求送回 kernel；正常 RESET 会清空快照。它仅延续已生效控制状态，不重算派生分析、不回滚环境、不增加 provider 调用；成本为一个小对象及既有 kernel 请求的附带序列化。动作/工具针对性回归 13/13 通过。若硬中断发生在同一个尚未返回结果的 acting cell 中，最近快照可能落后于新动作，此路径仍未验证。
+- 仍有边界：`extension_env` 最后覆盖设置、而顶层 run-config 记录入口参数的既有不一致未做大范围重构。真实 RESET 频率、有效/无效动作比例和普通模型工具使用漏斗均待对应原始运行产物与授权真实实验。
+
+### 本地验证产物与审查边界
+
+- Node：`node --experimental-transform-types --test --test-reporter=tap --test-concurrency=1 tests/arc_layered_*.test.ts tests/layered_loop.test.ts tests/layered_cognitive_core.test.ts` → **290/290 通过**，30.962 秒。覆盖全部 layered ARC TypeScript 测试及 LoopSpec/Core，包含追加的硬重启恢复用例；[最终完整日志](../../runs/2026-12-01-layered-repair-local/node-tests-final.log)，[补 junction 后的 289 项日志](../../runs/2026-12-01-layered-repair-local/node-tests-pinned.log)，[缺 junction 的首轮日志](../../runs/2026-12-01-layered-repair-local/node-tests.log)。
+- Python：`python -m pytest tests/test_arc_layered_budgets.py tests/test_arc_layered_evolution.py tests/test_arc_layered_experiments.py tests/test_pi_kernel.py -q --tb=short` → **53/53 通过**，6.00 秒；[完整日志](../../runs/2026-12-01-layered-repair-local/python-tests.log)。
+- 提交前复跑：同一 Node 命令 **290/290**，31.679 秒；同一 Python 命令 **53/53**，6.04 秒，分别见 [Node 日志](../../runs/2026-12-01-layered-repair-local/node-tests-prepush.log)与 [Python 日志](../../runs/2026-12-01-layered-repair-local/python-tests-prepush.log)。独立审查在 API HTTP 503 后终止，未报告经过完整验证的发现，不能记作审查通过。
+- 环境：Windows/Node 内建 test runner、CPython pytest、固定 Pi 0.87.0、真实 WASI kernel；动作环境为合成 bridge，Evolution 为本地确定性 stream response，runner 使用 fake kernel/clock。没有启动真实 provider/ARC。
+
+| 证据层级 | 本轮状态 | 结论边界 |
+| --- | --- | --- |
+| 功能正确 | 所测路径通过 | 290 Node + 53 Python；新负例及真实 kernel 发布/绑定/读数/已返回 discovery 恢复路径通过 |
+| 全链路可达 | 未验证 | 未执行生产 runner/bridge/Pi/provider/真实 ARC 的完整闭环 |
+| 自主采用 | 未验证 | 宿主验证、绑定和自动读数均不能计作 Agent 自主调用；本地模拟 Evolution 不代表真实自主发布 |
+| 净收益 | 未验证 | 无 matched/独立真实对照，没有重算 churn、工具对行动贡献、父子总成本或延迟净收益 |

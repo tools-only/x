@@ -33,7 +33,8 @@ function setup(overrides: Record<string, unknown> = {}) {
   installLayered(pi, python, { scale: 4, gridLines: false, reminder: false, contextTarget: 0, idleContinuations: 2, segmentSeconds: 600,
     segmentTokens: 100000, maxActionsPerCall: 16, outputTokens: 0, root, stuckAfter: 8, foldAfter: 3, compactMargin: 16384,
     notebook: false, ...overrides } as any);
-  const rows = (kind: string) => readFileSync(join(root, "harness", "layered.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+  const rows = (kind: string) => (existsSync(join(root, "harness", "layered.jsonl"))
+    ? readFileSync(join(root, "harness", "layered.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [])
     .filter(row => row.kind === kind);
   return { handlers, sent, entries, game, python, rows, root, tools, tool: () => tools.python,
     call: () => tools.python.execute("id", { code: "x" }, undefined, undefined, {}) };
@@ -179,24 +180,30 @@ test("explicit LoopSpec injects LOOP PASS and logs loop_check/pass_result", asyn
   assert.equal(passResult?.max_iterations, 3);
 });
 
-test("LoopSpec max_batch and max_actions_per_pass clamp the per-call action cap", async () => {
+test("only explicit max_batch narrows the action cap and its source is logged", async () => {
   const rootA = mkdtempSync(join(tmpdir(), "loop-cap-a-"));
   const storeA = new LayeredComponents(join(rootA, "harness", "components"));
   storeA.reflect("add", "orchestration", "policy", JSON.stringify({
-    goal: "prove the win condition", max_batch: 4, max_actions_per_pass: 6,
+    goal: "prove the win condition", max_batch: 2, max_actions_per_pass: 6,
   }), "", undefined, undefined, { layer: "L5", scope: "game" });
-  const { handlers: ha, python: pa } = setup({ root: rootA, harnessProfile: true, noImage: true });
+  const { handlers: ha, python: pa, rows: rowsA } = setup({ root: rootA, harnessProfile: true, noImage: true });
   await ha.before_agent_start({});
-  assert.equal(pa.lastMaxActions, 4);
+  assert.equal(pa.lastMaxActions, 2);
+  assert.equal(rowsA("action_batch_limit").at(-1)?.source, "LoopSpec.max_batch");
+  assert.equal(rowsA("action_batch_limit").at(-1)?.effective_limit, 2);
+  await ha.before_agent_start({});
+  assert.equal(rowsA("action_batch_limit").length, 1, "unchanged limits do not emit another event");
 
   const rootB = mkdtempSync(join(tmpdir(), "loop-cap-b-"));
   const storeB = new LayeredComponents(join(rootB, "harness", "components"));
   storeB.reflect("add", "orchestration", "policy", JSON.stringify({
     goal: "prove the win condition", max_actions_per_pass: 6,
   }), "", undefined, undefined, { layer: "L5", scope: "game" });
-  const { handlers: hb, python: pb } = setup({ root: rootB, harnessProfile: true, noImage: true });
+  const { handlers: hb, python: pb, rows: rowsB } = setup({ root: rootB, harnessProfile: true, noImage: true, segmentSeconds: 1 });
   await hb.before_agent_start({});
   assert.equal(pb.lastMaxActions, 16);
+  assert.equal(rowsB("action_batch_limit").at(-1)?.source, "global");
+  assert.equal(rowsB("action_batch_limit").at(-1)?.effective_limit, 16);
 });
 
 test("completion_check reads a read-only python check and drives the loop gate", async () => {
@@ -790,7 +797,7 @@ test("a completed zero-argument tool binds completion without orchestration pros
   writeFileSync(join(libDir, "check_progress.py"), "def check_progress():\n    return {'done': False, 'progress': 0.5}\n");
   python.next = null;
   python.run = async () => ({ text: "ok", truncated: false, acted: null, images: [], steps: [], metrics: {},
-    decoratedTools: ["check_progress"], trialCalls: [{ name: "check_progress", index: 0, ok: true, value: "{'done': False, 'progress': 0.5}" }],
+    decoratedTools: ["check_progress"], trialCalls: [{ name: "check_progress", index: 0, ok: true, value: "{'done': False, 'progress': 0.5}", output: { done: false, progress: 0.5 } }],
     toolOutputs: [{ name: "check_progress", state_hash: "initial", value: "{'done': False, 'progress': 0.5}", empty: false }] });
   await call();
   await handlers.before_agent_start({});
@@ -812,7 +819,7 @@ test("newly bound state tool is read before the first post-action message", asyn
   mkdirSync(libDir, { recursive: true });
   writeFileSync(join(libDir, "board_state.py"), "def board_state():\n    return {'phase': 'ready'}\n");
   python.run = async () => ({ text: "ok", truncated: false, acted: batch({ executed: 1, actions: ["UP"] }), images: [], steps: [], metrics: {},
-    decoratedTools: ["board_state"], trialCalls: [{ name: "board_state", index: 0, ok: true, value: "{'phase': 'ready'}" }],
+    decoratedTools: ["board_state"], trialCalls: [{ name: "board_state", index: 0, ok: true, value: "{'phase': 'ready'}", output: { phase: "ready" } }],
     toolOutputs: [{ name: "board_state", state_hash: "initial", value: "{'phase': 'ready'}", empty: false }] });
   python.runStateTool = async () => "STATE DIGEST (tool/board_state v1): {'phase': 'ready'}";
   game.step = 1;
@@ -2392,7 +2399,7 @@ test("L4/L5 methodology evolution path supports minimal base prompt, process pro
   assert.match(evoSysPrompt, /Executable-first offloading/);
   assert.match(evoSysPrompt, /revised AT MOST 2 times per level/);
   assert.match(reflectToolDesc, /L5 prompt.*L4 skill/);
-  assert.match(evoDossier, /- Process profile \(last \d+ decisions\): acting=1, max_batch=6, large_batches\(>=4\)=1, unchecked_batches=4/);
+  assert.match(evoDossier, /- Process profile \(last \d+ decisions\): acting=1, observed_max_batch=6, large_batches\(>=4\)=1, unchecked_batches=4/);
   assert.match(evoDossier, /Harness slots \(active\): prompt=0\/1, skill=0\/2, memory=0\/6/);
 
   const ctxOut = handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } });
@@ -3179,7 +3186,7 @@ test("offload review binds only a state tool verified on two distinguishable rec
     await handlers.before_agent_start({}, ctx);
   }
   assert.equal(rows("evolution_round").filter((r: any) => r.boundary === "observation_offload").length, 1);
-  assert.equal(verified, trialResult !== "none");
+  assert.equal(verified, true, "publication attempts a protected trial even without an explicit Evolution trial");
   assert.equal(python.loopSpec?.state_tool, shouldTrial ? "state_summary" : undefined, trialResult);
   if (shouldTrial) {
     const resumed = setup({ root, harnessProfile: true, evolution: false, noImage: true });

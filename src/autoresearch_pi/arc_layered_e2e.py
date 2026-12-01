@@ -213,7 +213,7 @@ def _classify_segment_activity(end: dict[str, Any], segment_rows: list[dict[str,
 def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: str, pi_model: str, config: str = "api-research",
                         profile: str = "qwen27b",
                         provider_extension: Path | None = None, agent_dir: Path | None = None, thinking: str | None = None,
-                        max_actions: int | None = None, max_reported_tokens: int | None = None, wall_seconds: float = 3600.0,
+                        max_actions: int | None = None, max_reported_tokens: int | None = None, wall_seconds: float | None = 3600.0,
                         segment_seconds: float = 1_000_000.0, segment_tokens: int = 100_000_000, idle_continuations: int = 3,
                         idle_timeout: float = 300.0, max_output_tokens: int | None = None, count_cache: bool = False, dotenv_root: Path = PROJECT_ROOT, extension_env: dict[str, str] | None = None,
                         fresh_level_session: bool = False, kernel_class: type[PiKernel] = PiKernel,
@@ -241,7 +241,7 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
     env = load_project_dotenv(dotenv_root)
     used_tokens = _reported_tokens if count_cache else _budget_tokens
     started = time.monotonic()
-    deadline = float("inf") if benchmark_only else started + wall_seconds
+    deadline = float("inf") if benchmark_only or wall_seconds is None else started + wall_seconds
     if benchmark_only:
         max_actions = max_reported_tokens = idle_timeout = None
         segment_seconds = segment_tokens = float("inf")
@@ -344,8 +344,8 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
             if max_reported_tokens is not None and used_tokens(harness) >= max_reported_tokens:
                 summary["stop_reason"] = "token_cap"
                 break
-            kernel.prompt(prompt, response_timeout=120.0 + audit_seconds)
             try:
+                kernel.prompt(prompt, response_timeout=120.0 + audit_seconds)
                 while True:
                     try:
                         kernel.wait_for_agent_events(timeout=max(1.0, deadline - time.monotonic()), idle_timeout=idle_timeout)
@@ -629,8 +629,11 @@ def main() -> None:
     parser.add_argument("--max-output-tokens", type=int)
     parser.add_argument("--max-actions", type=int)
     parser.add_argument("--max-reported-tokens", type=int)
-    parser.add_argument("--wall-seconds", type=float, default=3600.0)
-    parser.add_argument("--segment-seconds", type=float, default=1200.0)
+    wall = parser.add_mutually_exclusive_group()
+    wall.add_argument("--wall-seconds", type=float, default=3600.0)
+    wall.add_argument("--no-wall-limit", dest="wall_seconds", action="store_const", const=None,
+                      help="Disable only the overall wall deadline; preserve action, token and idle limits")
+    parser.add_argument("--segment-seconds", type=float, default=1_000_000.0)
     parser.add_argument("--no-image", action="store_true")
     parser.add_argument("--fresh-level-session", action="store_true")
     parser.add_argument("--dotenv-root", type=Path, default=PROJECT_ROOT)

@@ -736,6 +736,21 @@ def _bind():
             mod.__dict__.update(live)
 
 
+def _normalize_action(item):
+    call = {"action": item} if isinstance(item, str) else dict(item)
+    name = str(call["action"]).strip().upper()
+    mouse = re.fullmatch(r"(?:MOUSE|ACTION6)\s*\(\s*X\s*=\s*(-?\d+)\s*,\s*Y\s*=\s*(-?\d+)\s*\)", name)
+    if mouse:
+        for key, value in zip(("x", "y"), map(int, mouse.groups())):
+            if key in call and call[key] != value:
+                raise ValueError("conflicting %s coordinate in action label and dictionary" % key)
+            call[key] = value
+        name = "MOUSE"
+    call["action"] = {"ACTION1": "UP", "ACTION2": "DOWN", "ACTION3": "LEFT", "ACTION4": "RIGHT",
+                      "ACTION5": "SPACE", "ACTION6": "MOUSE", "ACTION7": "UNDO"}.get(name, name)
+    return call
+
+
 def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_full_reset=False,
                    skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False,
                    confirm_reset=False):
@@ -766,8 +781,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
     skipped, surprise = 0, False
     consec_same_label, consec_same_no_new = None, 0
     for item in items:
-        call = {"action": item} if isinstance(item, str) else dict(item)
-        call["action"] = str(call["action"]).upper()
+        call = _normalize_action(item)
         if reasoning:
             call["reasoning"] = str(reasoning)
         before = _H[-1]
@@ -784,11 +798,11 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 break
         discovery = _S.get("active_discovery")
         guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
-                             and discovery["after_hash"] == before["hash"] and discovery["followups_from_after"] == 0)
+                             and discovery["after_hash"] == before["hash"]
+                             and discovery["followups_from_after"] < _S.get("discovery_followup_min", 1))
         if (call["action"] == "RESET" and not (confirm_reset or confirm_full_reset or replay_prefix)
                 and before["raw"]["state"] != "GAME_OVER"
-                and (guarded_discovery or (_S.get("reset_policy") == "confirm_only"
-                                            and (not discovery or discovery["followups_from_after"] == 0)))):
+                and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead"))):
             reason = "reset_paused"
             lines.append("RESET paused at state %s: test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." %
                          before["hash"][:6])
@@ -1463,7 +1477,16 @@ def trial_at(k, fn):
     except BaseException as exc:
         _S.setdefault("trial_calls", []).append({"name": name, "index": k, "ok": False, "error": type(exc).__name__})
         raise
-    _S.setdefault("trial_calls", []).append({"name": name, "index": k, "ok": True, "value": repr(value)[:300]})
+    sample = {"name": name, "index": k, "ok": True, "value": repr(value)[:300]}
+    if isinstance(value, dict):
+        try:
+            encoded = json.dumps(value, allow_nan=False)
+            # Typed host validation is independent of the short provider-facing preview.
+            if len(encoded) <= 16384:
+                sample["output"] = json.loads(encoded)
+        except (TypeError, ValueError):
+            pass
+    _S.setdefault("trial_calls", []).append(sample)
     return value
 
 
@@ -1702,11 +1725,13 @@ def _cell(req):
               harness_enabled=bool(req.get("harness_enabled")),
               publish_tools=bool(req.get("publish_tools")),
               parent_readonly_tools=bool(req.get("parent_readonly_tools")),
-              reset_policy=req.get("reset_policy", "normal"))
+              reset_policy=req.get("reset_policy", "normal"),
+              discovery_followup_min=max(1, min(3, int(req.get("discovery_followup_min", 1)))))
     if req["reset_history"]:
         _H.clear()
         _T.clear()
         _S["level_start_hashes"] = {}
+        _S["active_discovery"] = req.get("active_discovery")
     results = list(req.get("transition_results") or [])
     action_entries = sum(1 for raw in req["new_history"] if raw.get("action"))
     result_idx = max(0, len(results) - action_entries)
@@ -1898,7 +1923,8 @@ def _cell(req):
     if len(text) > 200000:
         text = text[:120000] + "\n... [output omitted from middle] ...\n" + text[-79000:]
     return {"text": text, "result_repr": result_repr, "error": error, "type_card": _build_type_card(ns), "images": _S["images"][:MAX_IMAGES],
-            "last_result": dict(_S["last_result"]), "steps": _S.pop("steps", []), "notes": _S.pop("notes", []),
+            "last_result": dict(_S["last_result"]), "active_discovery": _S.get("active_discovery"),
+            "steps": _S.pop("steps", []), "notes": _S.pop("notes", []),
             "memory_checks": {cid: dict(item["stats"]) for cid, item in (_S.get("memory_checks") or {}).items()},
             "decorated_tools": mounted_decorated,
             "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "trial_calls": _S.pop("trial_calls", []), "state_digest": state_digest,
