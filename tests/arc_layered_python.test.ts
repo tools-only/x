@@ -1620,6 +1620,24 @@ test("inactive published tools leave the Python import namespace and can be rest
 });
 
 
+test("frames_of outside recorded history names the valid range instead of a bare index error", async () => {
+  const { python } = await session();
+  try {
+    await python.run("submit_actions('UP')");
+    const out = await python.run([
+      "try:",
+      "    frames_of(99)",
+      "except IndexError as exc:",
+      "    print('RANGE', exc)",
+    ].join("\n"));
+    assert.match(out.text, /RANGE frames_of\(99\): recorded history covers indexes -2\.\.1 \(2 entries\)/);
+    const negative = await python.run("print(len(frames_of(-1)))");
+    assert.match(negative.text, /^1/);
+  } finally {
+    python.close();
+  }
+});
+
 test("multiple decorated tools roll back if publication fails partway", async () => {
   const workDir = join(mkdtempSync(join(tmpdir(), "layered-tool-rollback-")), "work");
   const { python } = await session({ workDir });

@@ -500,6 +500,9 @@ def segment(grid):
 
 
 def frames_of(step):
+    if type(step) is not int or not -len(_H) <= step < len(_H):
+        raise IndexError("frames_of(%r): recorded history covers indexes %d..%d (%d entries); history resets at level start"
+                         % (step, -len(_H), len(_H) - 1, len(_H)))
     entry = _H[step]
     return [Frame(entry["raw"], [grid], entry["numeric"]) for grid in entry["grids"]]
 

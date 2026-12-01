@@ -6,12 +6,12 @@ import test from "node:test";
 import { installLayered } from "../demo/arc_layered_extension.ts";
 import { LayeredPython } from "../demo/arc_layered_python.ts";
 
-async function session(evolution = false, size = 2) {
+async function session(evolution = false, size = 2, levelAfter = Infinity) {
   const root = mkdtempSync(join(tmpdir(), "layered-tool-lifecycle-"));
   const handlers: Record<string, any> = {}, tools: Record<string, any> = {};
   let actions = 0;
   const frame = () => ({ frames: [Array.from({ length: size }, (_, y) => Array.from({ length: size }, (_, x) =>
-    y === size - 1 && x === size - 1 ? actions % 2 : 0))], state: "NOT_FINISHED", levels_completed: 0,
+    y === size - 1 && x === size - 1 ? actions % 2 : 0))], state: "NOT_FINISHED", levels_completed: actions >= levelAfter ? 1 : 0,
     win_levels: 2, agent_available_actions: ["RESET", "ACTION1"],
     action_budget: { total_used: actions, total_maximum: 30, used: actions, maximum: 30 } });
   const bridge = { state: async () => frame(), act: async () => { actions++; return frame(); } };
@@ -123,5 +123,21 @@ test("observation offload follows actual repeated scans, not repeated state rend
     await call("print(current_frame.step)");
     await handlers.before_agent_start({}, ctx);
     assert.equal(rows("evolution_round").filter(row => row.boundary === "observation_offload").length, 1);
+  } finally { python.close(); }
+});
+
+test("a tool published right after a level change still reaches a successful auto-bind trial", async () => {
+  const { handlers, python, call, rows, actions } = await session(false, 2, 2);
+  try {
+    await handlers.before_agent_start({});
+    handlers.turn_start();
+    await call("submit_actions(['UP', 'UP'], stop_on_noop=False)");
+    assert.equal(actions(), 2, "the batch must reach the level change");
+    await handlers.before_agent_start({});
+    handlers.turn_start();
+    const published = await call("@tool\ndef level_probe():\n    return {'step': current_frame.step}");
+    assert.equal(published.isError, undefined);
+    assert.equal(rows("tool_auto_bound").at(-1)?.name, "level_probe",
+      "publication in the first turn after a level change must still reach a successful protected trial");
   } finally { python.close(); }
 });
