@@ -1235,6 +1235,22 @@ test("changes inside a recurring tile remain causal when they are not the repeat
   } finally { python.close(); }
 });
 
+test("explicit state-tool reads preserve exact bindings and the orchestration allowlist", async () => {
+  const { python } = await session();
+  const ref = { kind: "tool" as const, name: "state_summary", version: 1, hash: "a".repeat(64) };
+  python.componentIdentity = () => ref;
+  try {
+    const created = await python.run("@tool\ndef state_summary():\n    return {'count': 17}", undefined, { publishTools: true });
+    assert.equal(created.error, undefined);
+    python.setComponentPolicy({ allow: [ref], maxActionsPerCall: 16 });
+    assert.match(await python.runStateTool("state_summary", 1), /'count': 17/);
+    python.setComponentPolicy({ allow: [], maxActionsPerCall: 16 });
+    assert.doesNotMatch(await python.runStateTool("state_summary", 1), /'count': 17/);
+    python.setComponentPolicy({ allow: [ref], maxActionsPerCall: 16 });
+    assert.match(await python.runStateTool("state_summary", 1), /'count': 17/);
+  } finally { python.close(); }
+});
+
 test("bound state tool emits a versioned read-only digest after an action", async () => {
   const { python } = await session();
   try {
@@ -1591,6 +1607,55 @@ test("@tool accepts explicit game scope and rejects invalid scope", async () => 
   }
 });
 
+
+test("saved aliases cannot silently inherit permission for a newer component version", async () => {
+  const { python } = await session();
+  const ref = { kind: "tool" as const, name: "sample_a", version: 1, hash: "a".repeat(64) };
+  let current = ref;
+  python.componentIdentity = () => current;
+  try {
+    await python.run("@tool\ndef sample_a():\n    return 17", undefined, { publishTools: true });
+    await python.run("old_a = sample_a\nprint(old_a())");
+    current = { ...ref, version: 2, hash: "b".repeat(64) };
+    python.setComponentPolicy({ allow: [current], maxActionsPerCall: 16 });
+    const stale = await python.run("old_a()");
+    assert.match(stale.error ?? "", /inactive tool|version/);
+  } finally { python.close(); }
+});
+
+test("component allowlist blocks dependency aliases before the denied body executes", async () => {
+  const { python, bridge } = await session();
+  const ref = (name: string) => ({ kind: "tool" as const, name, version: 1, hash: "a".repeat(64) });
+  python.componentIdentity = ref;
+  try {
+    const published = await python.run("@tool\ndef sample_a():\n    return 17\n@tool\ndef sample_b():\n    from sample_a import sample_a as dependency\n    return dependency()", undefined, { publishTools: true });
+    assert.equal(published.error, undefined);
+    assert.match((await python.run("print(sample_b())")).text, /17/);
+    python.setComponentPolicy({ allow: [ref("sample_b")], maxActionsPerCall: 16 });
+    const denied = await python.run("sample_b()");
+    assert.match(denied.error ?? "", /inactive tool/);
+    assert.equal(bridge.used, 0);
+  } finally { python.close(); }
+});
+
+test("component policy blocks saved callable aliases and restores default allowance", async () => {
+  const { python, bridge } = await session();
+  try {
+    await python.run("@tool\ndef sample_a():\n    return 17\n@tool\ndef sample_b():\n    return 23", undefined, { publishTools: true });
+    await python.run("saved_a = sample_a\nsaved_b = sample_b");
+    python.setComponentPolicy({ allow: [], maxActionsPerCall: 0 });
+    for (const code of ["saved_a()", "saved_b()", "import sample_a"]) {
+      const denied = await python.run(code);
+      assert.match(denied.error ?? "", /inactive tool|ModuleNotFoundError/);
+    }
+    await python.run("submit_actions('DOWN')");
+    assert.equal(bridge.used, 0);
+    python.setComponentPolicy({ allow: null, maxActionsPerCall: 16 });
+    const restored = await python.run("print(sample_a(), sample_b())");
+    assert.equal(restored.error, undefined);
+    assert.match(restored.text, /17 23/);
+  } finally { python.close(); }
+});
 
 test("inactive published tools leave the Python import namespace and can be restored", async () => {
   const workDir = join(mkdtempSync(join(tmpdir(), "layered-tool-active-")), "work");

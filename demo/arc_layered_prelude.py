@@ -128,9 +128,12 @@ def _wrap_lib_module(lib_name, module):
         if getattr(getattr(obj, "__code__", None), "co_filename", None) != path:
             continue
         def _make_wrapper(fn, name):
+            binding = _S.get("tool_bindings", {}).get(name, "unversioned")
             def _wrapped(*args, **kwargs):
                 if name in _S.get("inactive_tools", set()):
                     raise RuntimeError("inactive tool: " + name)
+                if binding != _S.get("tool_bindings", {}).get(name, "unversioned"):
+                    raise RuntimeError("inactive tool version: " + name)
                 _S["called_lib"] = name
                 _S.setdefault("used_libs", set()).add(name)
                 if not _S.get("parent_readonly_tools"):
@@ -171,6 +174,9 @@ def _sync_work(req, rebuild=False):
     ns = _S["ns"]
     inactive_tools = set(req.get("inactive_tools") or [])
     _S["inactive_tools"] = inactive_tools
+    bindings = req.get("tool_bindings") or {}
+    bindings_changed = bindings != _S.get("tool_bindings", {})
+    _S["tool_bindings"] = bindings
     def scoped_import(name, globals=None, locals=None, fromlist=(), level=0):
         if name.split(".")[0] in inactive_tools:
             raise ModuleNotFoundError("inactive tool: " + name)
@@ -178,7 +184,7 @@ def _sync_work(req, rebuild=False):
     ns["__builtins__"]["__import__"] = scoped_import
     libs = _S.setdefault("lib", {})
     sources = {item["name"]: item["source"] for item in req.get("lib") or []}
-    libs_changed = sources != {name: item["source"] for name, item in libs.items()}
+    libs_changed = bindings_changed or sources != {name: item["source"] for name, item in libs.items()}
     if libs_changed:
         for name, module in list(sys.modules.items()):
             if str(getattr(module, "__file__", "")).startswith("work/lib/"):

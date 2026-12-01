@@ -1,0 +1,28 @@
+{
+  "game": "su15",
+  "arc_root": "D:/arc-agi-benchmark/arc-agi-3-benchmarking",
+  "provider": "az",
+  "base_url": "https://az.gptplus5.com/v1",
+  "credential_root": "D:/agent/.codex/worktrees/arc-adapt-self-harness/autoresearch_pi_project",
+  "api_key_env": "OPENAI_API_KEY",
+  "model": "glm-5.3-flash",
+  "api": "openai-completions",
+  "thinking": null,
+  "thinking_format": "openai",
+  "profile": "qwen27b-harness",
+  "config": "api-research",
+  "benchmark_only": false,
+  "max_reported_tokens": 1000000,
+  "count_cache": true,
+  "wall_seconds": 3600,
+  "idle_timeout": 300,
+  "max_actions": 300,
+  "max_output_tokens": 8192,
+  "extension_env": {
+    "ARC_LAYERED_ORCHESTRATION_TS": "1",
+    "ARC_LAYERED_EVOLUTION": "1",
+    "ARC_LAYERED_MONOTONIC_FOLD": "1",
+    "ARC_LAYERED_REASONING_PROJECTION": "1",
+    "PI_PROVIDER_TEXT_BYTES_PER_TOKEN": "1"
+  }
+}

@@ -12,7 +12,9 @@ function setup(overrides: Record<string, unknown> = {}) {
   const handlers: Record<string, any> = {}, sent: any[] = [], entries: any[] = [], tools: Record<string, any> = {};
   const pi: any = { on: (name: string, handler: any) => { handlers[name] = handler; }, registerTool: (definition: any) => { tools[definition.name] = definition; },
     sendMessage: (message: any, options: any) => sent.push({ message, options }),
-    appendEntry: (type: string, data: any) => entries.push({ type, data }) };
+    appendEntry: (type: string, data: any) => entries.push({ type: "custom", customType: type, data }),
+    getActiveTools: () => pi.activeTools ?? Object.keys(tools),
+    setActiveTools: (names: string[]) => { pi.activeTools = names; } };
   const game: any = { level: 1, levels_completed: 0, win_levels: 3, state: "NOT_FINISHED", step: 0, actions_used: 0, budget_left: 40,
     valid_actions: ["UP", "RESET"], frame: grid, stale_steps: 0 };
   const python: any = { next: null, nextError: null, runs: 0, init: async () => game, state: () => game, setMaxActionsPerCall(n: number) { this.lastMaxActions = n; }, takeMiniReview: () => { const review = game.mini_review; game.mini_review = null; return review; }, close() {},
@@ -33,6 +35,8 @@ function setup(overrides: Record<string, unknown> = {}) {
   installLayered(pi, python, { scale: 4, gridLines: false, reminder: false, contextTarget: 0, idleContinuations: 2, segmentSeconds: 600,
     segmentTokens: 100000, maxActionsPerCall: 16, outputTokens: 0, root, stuckAfter: 8, foldAfter: 3, compactMargin: 16384,
     notebook: false, ...overrides } as any);
+  const beforeStart = handlers.before_agent_start;
+  handlers.before_agent_start = (event: any, ctx: any = {}) => beforeStart(event, { ...ctx, sessionManager: ctx.sessionManager ?? { getEntries: () => entries } });
   const rows = (kind: string) => (existsSync(join(root, "harness", "layered.jsonl"))
     ? readFileSync(join(root, "harness", "layered.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [])
     .filter(row => row.kind === kind);
@@ -44,6 +48,82 @@ const say = (text: string, extra = {}) => ({ type: "message_end", message: { rol
   usage: { input: 10, output: 5, totalTokens: 15 }, ...extra } });
 const settle = { type: "agent_before_settle", outcome: "completed", entries: [], continue: false };
 const textOf = (content: any[]) => content.filter(part => part.type === "text").map(part => part.text).join("\n");
+
+test("TypeScript orchestration stages then controls native settlement and projection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-policy-"));
+  const h = setup({ root, harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {n:0};}
+export function reduce(e:LoopEvent,s:{n:number},v:LoopView):PolicyResult{return {state:{n:s.n+1},policy:{use:{},flow:{onSettle:"settle"}}};}`;
+  const result = await h.tools.reflect_component.execute("publish", { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body });
+  assert.equal(result.isError, undefined, textOf(result.content));
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "policy")?.format, "loop-policy-ts-v1");
+  assert.match(textOf(result.content), /staged/);
+  assert.equal(h.rows("orchestration_applied").length, 0);
+  await h.handlers.turn_end({}, {});
+  const render = () => h.handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "canonical observation" }] }] }, {}).messages;
+  const rendered = render();
+  assert.match(JSON.stringify(rendered), /ORCHESTRATION TS/);
+  const repeated = h.handlers.context({ messages: rendered }, {}).messages;
+  assert.equal((JSON.stringify(repeated).match(/## ORCHESTRATION TS/g) ?? []).length, 1);
+  h.handlers.before_provider_request({ payload: { messages: repeated, tools: [] } }, {});
+  assert.equal(h.rows("orchestration_provider_request").length, 1);
+  render();
+  assert.equal(h.rows("orchestration_applied").length, 1);
+  assert.equal(await h.handlers.agent_before_settle({ ...settle }, {}), undefined);
+});
+
+test("policy projection preserves user text with a matching public heading", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const text = "## ORCHESTRATION TS user-authored note";
+  const result = h.handlers.context({ messages: [{ role: "user", content: [{ type: "text", text }] }] }, {});
+  assert.ok(JSON.stringify(result.messages).includes(text));
+});
+
+test("TypeScript pass cap closes the pass and delivers pass_closed facts", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true, evolution: false });
+  await h.handlers.before_agent_start({}, {});
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {closed:false};}
+export function reduce(e:LoopEvent,s:{closed:boolean},v:LoopView):PolicyResult{return {state:{closed:e.kind==="pass_closed",failures:v.lastPass.failures},policy:{use:{},flow:{onSettle:"inherit",maxActionsPerPass:1}}};}`;
+  const published = await h.tools.reflect_component.execute("publish", { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body });
+  assert.equal(published.isError, undefined, textOf(published.content));
+  await h.handlers.turn_end({}, {});
+  h.handlers.turn_start();
+  h.python.next = batch({ executed: 1, actions: ["UP"] });
+  await h.call();
+  await h.handlers.agent_before_settle({ ...settle }, {});
+  assert.equal(h.rows("pass_result").length, 1);
+  const record = h.entries.filter((entry: any) => entry.customType === "layered-orchestration-state").at(-1);
+  assert.equal(JSON.parse(record.data.payload).state.closed, true);
+});
+
+test("TypeScript publication stays available with consult disabled and dependency retirement invalidates immediately", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true, consult: false, evolution: false });
+  await h.handlers.before_agent_start({}, {});
+  assert.ok(h.tools.reflect_component);
+  await h.tools.reflect_component.execute("memory", { op: "add", kind: "memory", name: "checkpoint", scope: "game", body: "checkpoint" });
+  const body = `import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return {};}
+export function reduce():PolicyResult{return {state:{},policy:{use:{memory:["checkpoint"]},flow:{onSettle:"inherit"}}};}`;
+  const published = await h.tools.reflect_component.execute("policy", { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body });
+  assert.equal(published.isError, undefined, textOf(published.content));
+  await h.handlers.turn_end({}, {});
+  assert.equal(h.rows("orchestration_applied").length, 1);
+  await h.tools.reflect_component.execute("retire", { op: "retire", kind: "memory", name: "checkpoint" });
+  assert.equal(h.rows("orchestration_invalidated").length, 1);
+});
+
+test("TypeScript policy exposes an on-demand contract", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const contract = await h.tools.read_component.execute("contract", { kind: "orchestration", name: "typescript_contract" });
+  assert.equal(contract.isError, undefined);
+  assert.match(textOf(contract.content), /initialState/);
+  assert.match(textOf(contract.content), /@harness\/orchestration/);
+});
 
 test("strategy is prioritized, skill summary is visible and contradiction folds strategy", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-panel-"));
@@ -570,7 +650,7 @@ test("note blocks are overwritten one by one, carried and persisted", async () =
   handlers.message_end(say("World model: walls are gray\nsecond line\n\n**Plan:** go up"));
   handlers.message_end(say("## Plan\ngo left"));
   handlers.message_end(say("no blocks here"));
-  assert.deepEqual(entries.map(entry => entry.type), [MEMORY_TYPE, MEMORY_TYPE]);
+  assert.deepEqual(entries.map(entry => entry.customType), [MEMORY_TYPE, MEMORY_TYPE]);
   assert.deepEqual(entries[1].data, { "World model": "walls are gray\nsecond line", Plan: "go left" });
   python.next = batch();
   await call();
@@ -752,7 +832,7 @@ test("the notebook tool patches sections, persists them and the state message ca
   await tools.notebook.execute("id", { op: "append", section: "controls", text: "SPACE confirms" });
   const bad = await tools.notebook.execute("id", { op: "replace", section: "nonsense", text: "x" });
   assert.match(bad.content[0].text, /Unknown section/);
-  assert.equal(entries.filter(entry => entry.type === NOTEBOOK_TYPE).length, 2);
+  assert.equal(entries.filter(entry => entry.customType === NOTEBOOK_TYPE).length, 2);
   const opened = await handlers.before_agent_start({});
   assert.match(textOf(opened.message.content), /controls: UP moves the cursor\nSPACE confirms/);
   await tools.notebook.execute("id", { op: "delete", section: "controls" });

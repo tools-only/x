@@ -8,7 +8,7 @@ import { scriptedProviderTransport } from "../tests/pi_scripted_provider_transpo
 
 const ACT = "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')] or [{'action': 'MOUSE', 'x': 10, 'y': 10}]\n" +
   "before = current_frame\nr = submit_actions(a[:2])\nprint(r['lines'], 'refreshed:', before is not current_frame)";
-const SCRIPT: Array<{ text?: string; code?: string; consult?: boolean; stop?: "length"; filler?: boolean; thinking?: string }> = [
+const SCRIPT: Array<{ text?: string; code?: string; consult?: boolean; tool?: string; args?: Record<string, unknown>; stop?: "length"; filler?: boolean; thinking?: string }> = [
   { code: "seg = current_frame.segmentation\nprint(len(seg['nodes']), valid_actions)" },
   { text: "World model: first guess\nPlan: try the first action", code: ACT },
   { text: "I will think about it." },
@@ -18,6 +18,16 @@ const SCRIPT: Array<{ text?: string; code?: string; consult?: boolean; stop?: "l
   { text: "x".repeat(60000), code: "print('y' * 9000)" },
   { code: ACT },
   { code: ACT },
+];
+const L5_SCRIPT: typeof SCRIPT = [
+  { tool: "read_component", args: { kind: "orchestration", name: "typescript_contract" } },
+  { tool: "reflect_component", args: { op: "add", kind: "memory", name: "checkpoint", scope: "game", body: "L5_WIRE_CHECKPOINT" } },
+  { tool: "reflect_component", args: { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body:
+    'import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration"; export function initialState(){return {n:0};} export function reduce(e:LoopEvent,s:{n:number},v:LoopView):PolicyResult{return {state:{n:s.n+1},policy:{use:{memory:["checkpoint"],tools:{nativeAllow:["python","read_component","reflect_component"],componentAllow:[]}},flow:{onSettle:"inherit",maxActionsPerPass:1}}};}' } },
+  { code: "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\nif a: submit_actions(a[0])\nprint('L5_ACTION')" },
+  { tool: "reflect_component", args: { op: "retire", kind: "memory", name: "checkpoint" } },
+  { code: "print('L5_FALLBACK', current_frame.step)" },
+  { text: "done" },
 ];
 const READ_ACT_SCRIPT: typeof SCRIPT = [
   { code: "initial_step = current_frame.step\nobjects = current_frame.segmentation['nodes']\n" +
@@ -87,6 +97,7 @@ export default function arcLayeredSmokeProvider(pi: ExtensionAPI) {
       const stream = createAssistantMessageEventStream();
       const script = reasoningSmoke && process.env.ARC_LAYERED_SMOKE_SCRIPT === "joint" ? JOINT_SCRIPT
         : reasoningSmoke ? REASONING_SCRIPT
+        : process.env.ARC_LAYERED_SMOKE_SCRIPT === "l5" ? L5_SCRIPT
         : process.env.ARC_LAYERED_SMOKE_SCRIPT === "cycle" ? CYCLE_SCRIPT
         : process.env.ARC_LAYERED_SMOKE_SCRIPT === "prime" ? PRIME_SCRIPT
         : process.env.ARC_LAYERED_SMOKE_SCRIPT === "evo-write" ? EVO_WRITE_SCRIPT
@@ -108,12 +119,13 @@ export default function arcLayeredSmokeProvider(pi: ExtensionAPI) {
         results: talk.filter(m => m.role === "toolResult").map(m => m.toolCallId),
         last_user: users.length ? parts(users.at(-1)).map((p: any) => p.type === "text" ? p.text : "[image]").join("\n") : null }) + "\n");
       const output: AssistantMessage = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [],
-        stopReason: child ? "stop" : row.stop ?? (row.code || row.consult ? "toolUse" : "stop"), timestamp: Date.now(),
+        stopReason: child ? "stop" : row.stop ?? (row.code || row.consult || row.tool ? "toolUse" : "stop"), timestamp: Date.now(),
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
       stream.push({ type: "start", partial: output });
       if (child) output.content.push({ type: "text", text: "Two distinct explanations; probe with one action." });
       else if (row.text) output.content.push({ type: "text", text: row.text });
       if (!child && row.thinking) output.content.push({ type: "thinking", thinking: row.thinking, thinkingSignature: "reasoning_content" });
+      if (!child && row.tool) output.content.push({ type: "toolCall", id: `call-${step}`, name: row.tool, arguments: row.args ?? {} });
       if (!child && row.code) output.content.push({ type: "toolCall", id: `call-${step}`, name: "python", arguments: { code: row.code } });
       if (!child && row.consult) output.content.push({ type: "toolCall", id: `call-${step}`, name: "consult", arguments: { name: "reframer", question: "What might explain the current frame?" } });
       stream.push({ type: "done", reason: output.stopReason as any, message: output });

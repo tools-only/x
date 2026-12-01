@@ -3,6 +3,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "./pi_task_python.ts";
 import { PythonKernel, type KernelRequest } from "./pi_task_python_kernel.ts";
 import type { LoopSpec } from "./layered_loop.ts";
+import type { ExactRef } from "./layered_orchestration_contract.ts";
 
 export type LayeredConfig = { numericGrid: boolean; undo: boolean;
   timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string; competition: boolean;
@@ -68,6 +69,21 @@ export class LayeredPython {
   setStateToolVersion(version?: number) { this.stateToolVersion = version; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
+  private componentAllow: ExactRef[] | null = null;
+  /** Host resolver for the exact currently mounted component identity. */
+  componentIdentity?: (name: string) => ExactRef | undefined;
+  setComponentPolicy(policy: { allow: ExactRef[] | null; maxActionsPerCall: number }) {
+    if (!Number.isSafeInteger(policy.maxActionsPerCall) || policy.maxActionsPerCall < 0) throw Error("Invalid action cap");
+    this.componentAllow = policy.allow === null ? null : structuredClone(policy.allow);
+    this.setMaxActionsPerCall(policy.maxActionsPerCall);
+  }
+  private componentPermitted(name: string) {
+    if (this.toolAvailable?.(name) === false) return false;
+    if (this.componentAllow === null) return true;
+    const current = this.componentIdentity?.(name);
+    return !!current && this.componentAllow.some(ref => ref.kind === "tool" && ref.name === name
+      && ref.version === current.version && ref.hash === current.hash);
+  }
   private kernel: PythonKernel;
   private history: Array<Record<string, unknown>> = [];
   private transitionResults: Array<Record<string, unknown>> = [];
@@ -167,7 +183,8 @@ export class LayeredPython {
 
   /** Clamp the per-call action batch limit for the current pass (never exceeds the global hard cap). */
   setMaxActionsPerCall(limit: number) {
-    this.maxActionsPerCall = Math.max(1, Math.min(this.config.maxActionsPerCall, Math.floor(limit)));
+    if (!Number.isSafeInteger(limit) || limit < 0) throw Error("Invalid action cap");
+    this.maxActionsPerCall = Math.min(this.config.maxActionsPerCall, limit);
   }
 
   state(): LayeredState {
@@ -255,16 +272,24 @@ export class LayeredPython {
     return existsSync(target) ? readFileSync(target, "utf8") : undefined;
   }
 
+  private toolBindings(): Record<string, string> {
+    const dir = join(this.workDir, "lib");
+    return Object.fromEntries((existsSync(dir) ? readdirSync(dir) : []).filter(file => file.endsWith(".py")).map(file => {
+      const name = file.slice(0, -3), ref = this.componentIdentity?.(name);
+      return [name, ref ? `${ref.version}:${ref.hash}` : "unversioned"];
+    }));
+  }
+
   private inactiveTools(): string[] {
     const dir = join(this.workDir, "lib");
-    return existsSync(dir) ? readdirSync(dir).filter(file => file.endsWith(".py") && this.toolAvailable?.(file.slice(0, -3)) === false)
+    return existsSync(dir) ? readdirSync(dir).filter(file => file.endsWith(".py") && !this.componentPermitted(file.slice(0, -3)))
       .map(file => file.slice(0, -3)) : [];
   }
 
   private scanLib(): Array<{ name: string; source: string }> {
     const dir = join(this.workDir, "lib");
     const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".py")).sort() : [];
-    return files.filter(file => this.toolAvailable?.(file.slice(0, -3)) !== false)
+    return files.filter(file => this.componentPermitted(file.slice(0, -3)))
       .map(file => ({ name: file.slice(0, -3), source: readFileSync(join(dir, file), "utf8") }));
   }
 
@@ -281,7 +306,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     if (result.result.type_card) this.runtimeTypeCard = result.result.type_card;
@@ -297,7 +322,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     return result.result.memory_checks ?? {};
@@ -310,7 +335,7 @@ export class LayeredPython {
       new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
       harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     return typeof result.result.state_digest === "string" ? result.result.state_digest : "";
@@ -323,7 +348,7 @@ export class LayeredPython {
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
-      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
     if (result.result.type_card) this.runtimeTypeCard = result.result.type_card;
@@ -420,7 +445,7 @@ export class LayeredPython {
       renameSync(target + ".tmp", target);
     } else writeFileSync(target, data, "utf8");
     if (/^(?:model\.py|(?:claims|lib)\/[^/]+\.py)$/.test(relative)) {
-      return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools() } };
+      return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings() } };
     }
     return { data: null };
   }
@@ -446,7 +471,7 @@ export class LayeredPython {
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
       parent_readonly_tools: !!opts?.parentReadonlyTools,
-      inactive_tools: this.inactiveTools(),
+      inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(), claims: claimSources, lib: this.scanLib(),
       memory_checks: this.memoryChecks, transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     this.sent = this.history.length;
