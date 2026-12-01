@@ -45,17 +45,18 @@ export class CognitiveCore {
 
   constructor(readonly budgets: CognitiveBudgets) {}
 
-  recordObservation(skeleton: string, hasActiveStateTool: boolean): boolean {
-    if (hasActiveStateTool || this.observationSkeleton !== skeleton) {
-      this.observationSkeleton = hasActiveStateTool ? null : skeleton;
+  /** Counts consecutive equivalent observations; offers offload once per skeleton while no state tool is active. */
+  recordObservation(skeleton: string, hasActiveStateTool: boolean): { offload: boolean; repeats: number } {
+    if (this.observationSkeleton !== skeleton) {
+      this.observationSkeleton = skeleton;
       this.observationCount = 0;
       this.observationOffered = false;
     }
-    if (hasActiveStateTool) return false;
     this.observationCount++;
-    if (this.observationOffered || this.observationCount < 2) return false;
+    const repeats = this.observationCount;
+    if (hasActiveStateTool || this.observationOffered || this.observationCount < 2) return { offload: false, repeats };
     this.observationOffered = true;
-    return true;
+    return { offload: true, repeats };
   }
 
   recordStrategyAction(event: { newState: boolean; violation: boolean; proseRewrite: boolean }): void {
@@ -123,6 +124,9 @@ export class CognitiveCore {
     this.hostAutoConsults = 0;
     this.boundaryLastSuccessStep.clear();
     this.pendingRecovery = null;
+    this.observationSkeleton = null;
+    this.observationCount = 0;
+    this.observationOffered = false;
     this.newInteriorState('');
   }
 }

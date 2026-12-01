@@ -88,3 +88,89 @@
 | 全链路可达 | 未验证 | 未执行生产 runner/bridge/Pi/provider/真实 ARC 的完整闭环 |
 | 自主采用 | 未验证 | 宿主验证、绑定和自动读数均不能计作 Agent 自主调用；本地模拟 Evolution 不代表真实自主发布 |
 | 净收益 | 未验证 | 无 matched/独立真实对照，没有重算 churn、工具对行动贡献、父子总成本或延迟净收益 |
+
+## 2026-12-01 第三轮：认知闭环九项问题诊断与方案（设计稿，未实现）
+
+状态：分析与方案设计；本节未改任何代码、未跑任何测试。触发事实：用户用 `38fb301` 做了一次真实运行并报告九项问题，同时核对 `c9b1d0b..38fb301` diff 证明这些问题对应的认知子系统代码路径零改动——38fb301 是动作契约/绑定/预算与可观测性修复，没碰 observe_limit 处理、completion 语义、memory verify 生命周期、evolution 效果反馈与工具语义收益。该运行的原始产物不在本工作树；下列次数（observe_limit 4、completion done=False 连续、memory_verify_failure 16、strategy_quarantined 9、evolution 8、IndexError 3、tool_auto_read 15/auto_bound 2/bound_invocation 1/lib_invocation 7、无 level_up、max_batch 被调小）按用户报告采信，涉及归因处标注"确证（代码级）"或"候选"。
+
+总原则（用户 2026-12-01）：**仅提供上下文而非控制**。机制缺陷（接线、崩溃、runner 误判）修机制；Agent 行为问题优先补事实呈现与调用点（affordance），不加新门禁、不替 Agent 决策。与"services support, the agent decides""unused capabilities get call points"一致。
+
+### P1 observe_limit 段被计入 idle 提前停跑（机制，确证）
+
+- 证据：`src/autoresearch_pi/arc_layered_e2e.py:195-210` 分类已能返回 `"observe_limit"`，但消费处 `:427-445` 只分支 acted/length/constructive，`else` 把 observe_limit 计入 `idle_segments`（上限 `MAX_IDLE_SEGMENTS=4`，`:31`）；续跑提示 `:447-459` 无 observe_limit 恢复文案。extension 侧每段撞限即 terminate（`demo/arc_layered_extension.ts:1962-1974`）。四个 observe_limit 段=整场停跑，与用户所见一致。
+- 方案（runner 机制，含用户本地补丁方向）：`observe_limit` 独立分支与独立计数 `observe_segments`（上限预固定，建议 6），不入 idle；有动作/建设性段重置两个计数。续跑提示追加一行事实+既有建议语气："Observation allowance was reset for a new segment. The current STATE DIGEST and bound tool reads are in the state message; bundle further checks into ONE script and act."
+- 负例：连续纯观察仍要能停（独立上限）；真 idle（整段无调用）语义不变。
+- 检查：单测——observe_limit 段不增 idle_segments、第 6 个 observe_limit 段停跑、acted 段重置；真实运行看 end_reason 分布与段数。
+
+### P2 completion_check 哑火（机制+上下文，确证）
+
+- 证据：表达式求值仅支持 `current_frame.(state|level|step|levels_completed) ==/!= literal`（`demo/arc_layered_prelude.py:1686-1716`）；bool False 归一化后无 detail（`:1671-1683`）；结果仅入开发日志（`extension:813-815`），loopLine 只显示 check 名（`:2995-2999`）；动作后 auto-read 的 PROGRESS JSON 注入 CONTINUITY（`:1644`），agent 能看到 done:false 但零诊断；error 会 semantic_suspect（`:2946-2955`），**恒 False 无任何升级**。
+- 机制方案 a（合并用户本地补丁方向）：受限 AST 求值器替换正则——允许比较/布尔运算/属性/下标/常量/`len`，命名空间仅 `current_frame`；拒绝其余调用、推导式与名称；错误报不支持的节点类型。
+- 机制方案 b（事实核查，非控制）：当环境权威信号 level/levels_completed 实际变化而该 check 最近读数是 done=False，记 `completion_contradicted` 日志 + markStatus semantic_suspect + 状态回执一行事实（环境信号与 check 矛盾）。只用环境事实，无游戏解释，符合 general 不变量。
+- 上下文方案 c：loopLine 扩成 `Completion: <name> (last done=False; False ×N this level)`；连续 N≥8 次 False 且其间 new_states>0 时追加一行事实："<name> has returned done=False for all N reads this level (M new states in between); no error was raised."（陈述事实；修订入口系统提示已有）。bool False 不伪造 detail。
+- 负例：合法恒 False（目标确实没达成）不触发 b（只在环境信号矛盾时触发）；求值器拒绝任意调用。
+- 检查：单测（AST 白名单、contradiction 触发、loopLine 计数）；真实运行看 agent 是否出现 completion check/LoopSpec 修订事件。
+
+### P3 memory_verify 16 次失败无生命周期压力（上下文，确证）
+
+- 证据：失败已可见——每 transition 内联 echo 带 witness（`prelude:1215-1217`），面板/演化素材的 verify 摘要已含 `k failed (witness)`（`extension:298-310`，经 `formatComponentLine:867-869` 入面板 `:3188/:3195` 与演化 activeText `:2390`）。缺口=同一规则反复失败逐条 echo（重复噪音）+无修订召唤点。
+- 方案：(i) echo 聚合：同一规则第 2 次起折叠为 `[verify/<cid> failed ×k this level: <latest witness>]`，常驻字符净下降；(ii) counter≥3 的 memory 行追加修订调用点事实（指向 `reflect_component`，与 [REVIEW_DUE] 机制并存，不自动退役——退役仍是 Agent 的决定）。
+- 检查：单测 echo 聚合；真实运行看同一规则重复失败次数与"失败规则被修订/退役"事件数。
+
+### P4 evolution churn 与隔离无素材（上下文，确证）
+
+- 证据：quarantine 面板行 generic 无原因/witness（`extension:3160-3186`）；evolution dossier（`:2395-2431`）含 header/typeCard/audit/decision window/active components，但**不含**已存在的 `formatEvolutionFeedback`（`:1176-1206`，目前只入 level review `:1285` 与 consult capBlock `:2035`），也不含本关隔离史——演化代理看不到上次演化的效果数据与已隔离策略清单，重复提议相似策略。
+- 方案：(i) quarantine 行带原因+witness；`strategy_quarantined` 日志加 reason/witness 字段；(ii) evolution dossier header 区追加两行事实：`formatEvolutionFeedback(lastEvolution)`（复用现有函数——这即"evolution 效果验证"的素材闭环）+ `Quarantined strategies this level: name vN (reason), …`。约 +300 字符/轮，替代整轮重复演化。
+- 不加：新的演化次数门禁（correctiveAudits<8 熔断已存在）。
+- 检查：单测 dossier 含两行；真实运行看同关相似策略重复提议次数与演化轮数。
+
+### P5 工具绑而未用（用户优先项；上下文 3 处 + 机制 1 处）
+
+用户问"检查机制无问题时，是否给 Agent 的指令上下文有问题"——是。核查结论：调用链机制基本在工作（auto_read 15 说明绑定读数在流动），缺的是 Agent 侧的调用 affordance 与可信度：
+
+- 证据：活跃系统提示 `demo/prompts/arc_layered_system_harness.md`（145 行全文核查）只说"Publish a reusable read-only @tool"（116/123/129 行），**没有任何已发布工具的调用语法、自动验证/挂载/绑定/动作后代读机制的说明**；mount 回执有完整说明但一次性（`extension:1950-1951`"callable directly as name() or bound tool"），长对话/压缩后丢失；STATE DIGEST 与 tool_outputs 预览 `repr(value)[:300]` 截断（`prelude:1787`、`:130-167`），大 board-state 读数显示不全→不被信任→手工重扫；面板 tool 行=全文 body，无"如何调、是否绑定"（`extension:867-869`）；`bindPublishedOutputs` 在关卡 `reset_history` 后空史时 `trial_at(len(history)-1)`=`trial_at(-1)` 必败（`prelude:1468-1490` 显式拒绝非法下标）→**关卡开头发布的工具绑定失败**（机制缺陷，tool_auto_bound=2 的候选解释）。
+- 方案：
+  - (a) 系统提示 python 工具节追加 Published tools 合同 3-4 行（通用、无玩法）：顶层零参只读函数即发布；runtime 自动验证/版本/挂载；之后可在 python 里直接 `name()` 调用或作为同名工具调用；绑定的 state tool 读数每次行动后自动注入 STATE DIGEST。常驻 +~300 字符，替代丢失的一次性回执。
+  - (b) digest/tool_outputs 预览上限 300→1200，截断时标注 `…[+N chars; call <name>() for full]`。上限 +~900 字符/turn，替代一次整段重扫（一个 cell+输出远大于此）。
+  - (c) 面板 tool 行尾缀事实：`(call: name(); bound: yes|no; L<k>: ok/inv)`——漏斗数据 `layer2Snapshot:1219` 已有，挪到行上。
+  - (d) 机制修复：空史时不调 `trial_at(-1)`，推迟到本关首个 history entry 后再试绑定（或以当前帧 trial）。
+- 检查：单测（空史发布→首 entry 后绑定成功；截断标注）；真实运行预固定漏斗口径：每关 (bound_invocation+lib_invocation)/python cells 相对 38fb301 上移，published→bound→auto_read→自主调用各级计数。
+
+### P6 IndexError "list index out of range" ×3（候选定位+防御）
+
+- 证据：全链核查后唯一裸索引的 agent-facing helper 是 `frames_of(step)`→`_H[step]`（`prelude:502-504`）；`trial_at` 有自定义消息（`:1468-1490`）、`branch_probe` 有守卫、`_forecast` 捕获 BaseException（`:981-994`）。`reset_history` 在关卡开始清史，旧 step 号全部越界，与"动作/契约处理中 3 次"场景吻合；但 agent 自写 cell 的索引错误报同样消息，无运行产物不能定论。
+- 方案：`frames_of` 及同类按 step 取史的 helper 显式 bounds-check，错误消息报有效范围与"history resets at level start"（错误信息即上下文）；不吞异常。若用户提供任一 traceback 行可定论归因。
+- 检查：单测越界消息；真实运行中该泛型消息归零（变为可诊断消息或消失）。
+
+### P7 length_truncation 1 次与零星 no-op（不动）
+
+38fb301 的动作契约护栏在生效（126 次 same→个位数 no-op）。按"不把调用频次当任务奖励优化"原则只记录，不加机制。
+
+### P8 停在 L2、29 新状态无 level_up（综合指标，不单修）
+
+是 P1-P5 的下游合成结果（早停+无可信过关信号+工具收益未落地）。不针对具体关卡做任何调整（general 不变量）；作为验收指标：level_up 事件、每关新状态曲线、completion 与环境信号一致性。
+
+### P9 max_batch 自缚（上下文优先；护栏列为用户选项）
+
+- 证据：cap 来源=Agent 自己的 `LoopSpec.max_batch`；38fb301 已加 `action_batch_limit` 遥测（global/declared/effective/source，`extension:2969-2978`）但只进开发日志；系统提示一次性渲染 "At most 16 actions per call" 与实际有效 2 不一致；超额拒绝回执只说数字不说来源。
+- 方案 A（推荐，纯上下文）：拒绝/截断回执与 loopLine 带来源与修改入口："batch capped at 2 by your orchestration LoopSpec (global 16); revise the LoopSpec to change it."、loopLine 加 `batch≤2 (LoopSpec)`。可证伪点：Agent 看到来源后是否自行修订。
+- 方案 B（用户本地补丁方向，属控制）：adapter policy 下限 `max(declared, 4)`，回执说明被抬升的事实。与"仅上下文"原则有张力，需用户决定；建议 A 先行，真实运行两轮仍自缚且损失进度再升级 B（预先声明）。
+
+### 验收协议与顺序
+
+- 本地（功能+接线）：每项新增/修改单测与现有回归（Node layered 全套 + 相关 pytest）；全部通过才提交。本地测试不证明 provider 行为。
+- 真实运行（需用户授权预算）：同 provider/model/config 对照 38fb301，预固定指标——observe_limit 段数与 end_reason、completion 修订事件、verify 重复失败与修订事件、quarantine 重复提议、工具漏斗比、该 IndexError 消息计数、max_batch 自愈事件、level_up/新状态曲线、父子总 token/墙钟。
+- 建议实现顺序（小步提交）：P5d+P6（接线与防御）→ P1（runner）→ P2a/b/c → P5a/b/c → P3 → P4 → P9A。用户本地补丁三项对应：P1（observe_limit 不计 idle+恢复）、P2a（表达式支持）、P9B（下限，作为选项待定）。
+- 常驻成本合计（上限估计）：系统提示 +~300 字符；每 turn digest +~900 字符上限；loopLine/面板行 +~100 字符；dossier +~300 字符/轮；P3 echo 聚合为净减。每项都有进入回路的位置、替代的工作与反馈信号（上文逐项），无悬空产物。
+
+### 2026-12-01 讨论修订（用户决定，设计稿）
+
+讨论轮（Duck/Continual Harness 机制对照后）用户追加三项决定；均为设计修订，未实现。
+
+1. **观察限额 4→8（随 P1 批次实现）**。harness profile 的每 turn 观察额度与每 cycle 额度默认值由 4 提到 8：`demo/arc_layered_extension.ts:3497-3498` 的 env 默认与 `:1954` 的回退值，保持现有耦合（cycle 默认=turn 默认），`ARC_LAYERED_MAX_OBSERVE_CALLS` / `ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION` 覆盖入口与非 harness 默认 2 不变。参照：Duck 未行动上限 12；原 4 偏紧，叠加 P1 误计 bug 时"撞限"被放大成整场停跑。成本边界：单决策 token 上限随之升高，属用户知情接受的交换；FINAL observe 警告与 cycle 终止语义不变。验收加记每 turn 实际观察次数分布的前后对照。
+
+2. **P5e（新增）：重复观测行为回传给 Agent 本人**。确证（代码级）：检测已存在——非行动观察 cell 规范化为 skeleton 并留存最近 12 条源码（`extension:1777-1789`），`cognitiveCore.recordObservation` 对同 skeleton 连续≥2 次返回触发（`demo/layered_cognitive_core.ts:48-59`）；但信号只置 `pendingObservationOffload` 供 observation_offload 演化边界消费（每关至多一次、仅在无活跃 state tool 时，`extension:2847-2878`），**任务 Agent 的上下文里没有任何该行为的摘要**——证实用户猜测：Agent 运行中无法感知"我在重复观测"，无从据此修订自己的 prompt/工具决策。方案（纯事实回执，不拦截不降额）：(i) 触发时在该 python 调用 resultText 追加 `[repeat observation ×N this level: an equivalent read-only scan ran before; publish it as a named zero-arg function to get its digest auto-injected after each action]`；(ii) 对称分支——活跃绑定 state tool 存在时的重复扫描今日被 `:1787` 清零、零反馈（正是"绑而未用"现场），改为计数并回执 `[repeat observation ×N while bound tool <name>() is active; its digest is already in the state message]`（core 返回结构化 {offload, repeats}，不改 offload 门限语义）；(iii) 遥测 `observation_repeat` {count, has_state_tool, level, step}，真实运行量化"回执→发布/调用"转化。负例：首次观察、不同 skeleton、行动 cell 不触发；offload 演化路径不变。
+
+3. **P5a 扩展：全组件"创建+使用"合同（不止 tool）**。系统提示为每类组件同时给出创建方式与使用方式（及何算使用），通用措辞、无玩法内容，约 6-8 行：tool（写顶层零参只读函数即发布→`name()` 或同名工具调用；绑定读数每次行动后自动注入 STATE DIGEST）、skill（`reflect_component` 定义→行动前 `read_component` 读取）、memory（定义+verify→每 turn 活注入面板；反例累积时经 reflect_component 修订/退役）、subagent（定义→`consult(name, question)`）、prompt（定义→活注入）、orchestration（LoopSpec→loop pass 消费 goal/completion_check/max_batch/state_tool；修订即生效）。面板侧（并入 P5c）：SKILL 行已带 `(read_component)` 后缀（`extension:3201`），补 TOOL 行调用后缀与 SUBAGENT 行 `(use: consult("name"))` 后缀；memory/orchestration 已有活注入与 loopLine，不加。常驻成本修订：系统提示增量上限 +300→+~700 字符；替代物=一次性 mount 回执在长对话/压缩后丢失导致的摸索与误用。合同措辞与 AGENTS.md 反射组件契约的采用计量口径一一对应（bound_invocation/read_component/consult/live injection），不新增口径。
+
+实现顺序不变：第 1 项并入 P1 批次，P5e 与 P5a 扩展并入 P5 批次；P5 批次单测增加重复观测回执双分支与提示块渲染检查。

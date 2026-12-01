@@ -14,15 +14,24 @@ test('validated zero-argument read-only tools bind by result shape without a pur
   assert.equal(inferAutoBindRole(valid, { done: 'maybe' }), null);
 });
 
-test('a repeated observation skeleton offers offload on its first repetition and resets after binding', () => {
+test('repeated observations report factual repeat counts and one offload offer per skeleton', () => {
   const core = new CognitiveCore(budgets);
-  assert.equal(core.recordObservation('read → count', false), false);
-  assert.equal(core.recordObservation('read → count', false), true);
-  assert.equal(core.recordObservation('read → count', false), false);
-  assert.equal(core.recordObservation('read → locate', false), false);
-  assert.equal(core.recordObservation('read → locate', false), true);
-  assert.equal(core.recordObservation('read → locate', true), false);
-  assert.equal(core.recordObservation('read → locate', false), false);
+  assert.deepEqual(core.recordObservation('read → count', false), { offload: false, repeats: 1 });
+  assert.deepEqual(core.recordObservation('read → count', false), { offload: true, repeats: 2 });
+  assert.deepEqual(core.recordObservation('read → count', false), { offload: false, repeats: 3 });
+  assert.deepEqual(core.recordObservation('read → locate', false), { offload: false, repeats: 1 });
+  assert.deepEqual(core.recordObservation('read → locate', false), { offload: true, repeats: 2 });
+  assert.deepEqual(core.recordObservation('read → locate', true), { offload: false, repeats: 3 });
+  assert.deepEqual(core.recordObservation('read → locate', false), { offload: false, repeats: 4 });
+});
+
+test('resetLevel clears observation repeat tracking so repeat counts are per level', () => {
+  const core = new CognitiveCore(budgets);
+  core.recordObservation('read → count', false);
+  core.recordObservation('read → count', false);
+  core.resetLevel();
+  assert.deepEqual(core.recordObservation('read → count', false), { offload: false, repeats: 1 });
+  assert.deepEqual(core.recordObservation('read → count', false), { offload: true, repeats: 2 });
 });
 
 test('timed-out evolution retains quota and offers recovery at the next action without cooldown', () => {

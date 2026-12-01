@@ -131,6 +131,17 @@ the start of every call:
 5. Prefer short batches with tight `expect=`; on a level change or GAME_OVER, inspect the new state before acting.
 {{/no_model}}
 
+## Harness components
+- tool: a zero-arg read-only python function auto-publishes and mounts as `name()`; a bound reading returns as
+  `STATE DIGEST` after each action.
+- skill: define with `reflect_component`; apply via `read_component` before acting.
+- memory: define facts with a `verify` expression; the ACTIVE HARNESS panel shows counterexample counts; revise
+  or retire contradicted ones.
+- subagent: define a role, then `consult("name", question)` runs it on your model.
+- prompt: standing guidance; stays injected while active.
+- orchestration: a LoopSpec (goal, completion_check, state_tool, max_batch) runs on the loop pass; revisions take
+  effect at the next pass.
+
 ## ACTIVE HARNESS
 Boundary audits may refresh this panel after a level change, failure, stall, or loop brake.
 - Follow the current LOOP goal, completion criterion, and budget. `[STRATEGY]` is a working hypothesis; observed

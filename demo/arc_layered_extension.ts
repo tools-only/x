@@ -1796,6 +1796,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (attemptMetrics.errors.length > 4) attemptMetrics.errors.shift();
       }
       if (outcome.truncated) attemptMetrics.truncated += 1;
+      let observationRepeat: { count: number; toolName?: string } | undefined;
       if (!batch?.executed && !outcome.error && !outcome.environmentError && !(outcome.decoratedTools?.length)
         && !/\b(?:submit_actions|reflect_component|file_write|@tool)\b/.test(params.code)) {
         const skeleton = observationSkeleton(params.code);
@@ -1807,7 +1808,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           const hasStateTool = Boolean(active && !active.retired &&
             !["dormant", "semantic_suspect", "variant_broken", "probation"].includes(active.status ?? ""));
           if (hasStateTool) pendingObservationOffload = undefined;
-          if (cognitiveCore?.recordObservation(skeleton, hasStateTool)) pendingObservationOffload = skeleton;
+          const repeat = cognitiveCore?.recordObservation(skeleton, hasStateTool);
+          if (repeat?.offload) pendingObservationOffload = skeleton;
+          if (repeat && repeat.repeats >= 2) observationRepeat = { count: repeat.repeats, toolName: hasStateTool && name ? name : undefined };
         }
       }
       applyCycleStepFacts(batch, outcome);
@@ -1973,6 +1976,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         resultText += `\n[tool mounted: ${p.name} v${p.version} — callable directly as ${p.name}() or bound tool]`;
       for (const f of pub.failed)
         resultText += `\n[tool publish failed: work/lib/${f.name}.py — ${f.error}]`;
+      if (observationRepeat) {
+        resultText += observationRepeat.toolName
+          ? `\n[repeat observation ×${observationRepeat.count} while bound tool ${observationRepeat.toolName}() is active; its digest is already in the state message]`
+          : `\n[repeat observation ×${observationRepeat.count} this level: an equivalent read-only scan ran before; publish it as a named zero-arg function to get its digest auto-injected after each action]`;
+        log("observation_repeat", { count: observationRepeat.count, has_state_tool: Boolean(observationRepeat.toolName), level: state.level, step: state.step });
+      }
       const observeLimit = options.maxObserveCallsPerTurn ?? (options.harnessProfile ? 8 : 2);
       const cycleObserveLimit = options.observeLimitPerCycle ?? observeLimit;
       const cycleObserveRemaining = cycleObserveLimit - cycleMetrics.observation_calls;
@@ -3253,7 +3262,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const lowUtility = (stats?.invocations ?? 0) >= 3 && (stats?.action_producing ?? 0) === 0
               && ((stats?.post_call_manual_rescans ?? 0) >= 2 || (stats?.post_call_new_states ?? 0) === 0)
               ? " [LOW_UTILITY / NEEDS_SEMANTIC_FIX]" : "";
-            return { item, line: `${health}TOOL ${item.name}() v${item.version}${mmTag}${lowUtility} — when: ${item.when ?? "inspect current state"}; out/branch: ${item.out_branch ?? item.summary}` };
+            return { item, line: `${health}TOOL ${item.name}() v${item.version}${mmTag}${lowUtility} (call: ${item.name}(); bound: ${(currentLoopSpec.state_tool ?? autoBindings.state_tool) === item.name ? "yes" : "no"}; L${state.level}: ${stats?.ok ?? 0}/${stats?.invocations ?? 0}) — when: ${item.when ?? "inspect current state"}; out/branch: ${item.out_branch ?? item.summary}` };
           });
         const l3Memories = memories.filter(entry => entry !== strategy);
         const items = orch.mode === "EXPLOIT"
@@ -3268,7 +3277,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         }).at(-1);
         const ordered = newest && newest !== strategy ? [...(strategy ? [strategy] : []), newest, ...items.filter(entry => entry !== newest && entry !== strategy)] : items;
         const modelSnap = python.capabilitySnapshot?.()?.model as any;
-        const customAgents = live.filter(item => item.kind === "subagent").map(item => `${item.name}: ${item.summary}`);
+        const customAgents = live.filter(item => item.kind === "subagent").map(item => `${item.name}: ${item.summary} (use: consult("${item.name}"))`);
         const showConsults = orch.mode === "REFRAME" || state.stale_steps >= 16 || cognitiveAudits > 0;
         const builtInReframer = orch.mode === "REFRAME" && options.consult !== false && !live.some(item => item.kind === "subagent" && item.name === "reframer")
           ? ["reframer: clean-context reframing — 2 mutually exclusive explanations (mechanism or missing win/progress) + 1 single-variable probe"]

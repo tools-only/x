@@ -416,6 +416,21 @@ test("the run opens with the replaced system prompt and a state message with an 
   assert.deepEqual(handlers.session_before_compact(), { cancel: true });
 });
 
+test("harness system prompt states create-and-use contracts for all six component kinds", async () => {
+  const { handlers } = setup({ harnessProfile: true });
+  const opened = await handlers.before_agent_start({});
+  // 8398 chars measured before the component contract block; the plan budgets +~700 for it.
+  assert.ok(opened.systemPrompt.length <= 9150, `harness prompt stays bounded (${opened.systemPrompt.length})`);
+  assert.match(opened.systemPrompt, /- tool: /);
+  assert.match(opened.systemPrompt, /- skill: /);
+  assert.match(opened.systemPrompt, /- memory: /);
+  assert.match(opened.systemPrompt, /- subagent: /);
+  assert.match(opened.systemPrompt, /- prompt: /);
+  assert.match(opened.systemPrompt, /- orchestration: /);
+  assert.match(opened.systemPrompt, /read_component/);
+  assert.match(opened.systemPrompt, /LoopSpec/);
+});
+
 test("state digest occupies its optional slot once after an action", async () => {
   const { handlers, python, call } = setup({ noImage: true });
   await handlers.before_agent_start({});
@@ -3205,6 +3220,80 @@ test("explicit LoopSpec state tool binds its version and shows its digest", asyn
   await tools.python.execute("act", { code: "submit_actions('UP')" }, undefined, undefined, {});
   const next = await handlers.before_agent_start({});
   assert.match(textOf(next.message.content), /STATE DIGEST \(tool\/state_summary v1\):/);
+});
+
+test("panel TOOL lines carry call syntax, binding state and per-level counts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "panel-tool-affordance-"));
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", JSON.stringify({ state_tool: "state_summary" }), "policy", undefined, undefined, { scope: "game", layer: "L5" });
+  const { handlers, tools, python } = setup({ root, harnessProfile: true, primeP1: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  python.run = async () => {
+    writeFileSync(join(root, "work", "lib", "state_summary.py"), "# layer: L2\ndef state_summary():\n    return {'count': 1}\n");
+    return { text: "", acted: null, metrics: {}, images: [], decoratedTools: ["state_summary"] };
+  };
+  await tools.python.execute("publish", { code: "@tool\ndef state_summary():\n    return {'count': 1}" }, undefined, undefined, {});
+  await handlers.before_agent_start({});
+  const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } }).messages[0].content);
+  assert.match(panel, /TOOL state_summary\(\) v1[^\n]*\(call: state_summary\(\); bound: yes; L1: \d+\/\d+\)/);
+});
+
+test("panel SUBAGENT entries carry consult use syntax", async () => {
+  const root = mkdtempSync(join(tmpdir(), "panel-subagent-affordance-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", "mode: REFRAME", "policy", undefined, undefined, { scope: "game", layer: "L5" });
+  store.reflect("define", "subagent", "helper", "answer one focused question from current evidence", "focused second look");
+  const { handlers } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } }).messages[0].content);
+  assert.match(panel, /SUBAGENTS \(consult\): reframer:[^\n]*; helper: focused second look \(use: consult\("helper"\)\)/);
+});
+
+test("a repeated hand-written observation returns a factual repeat receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "observation-repeat-"));
+  const { handlers, tools, rows } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  const first = await tools.python.execute("read1", { code: "print(current_frame.shape)" }, undefined, undefined, {});
+  assert.doesNotMatch(textOf(first.content), /\[repeat observation/);
+  handlers.turn_start();
+  const second = await tools.python.execute("read2", { code: "print( current_frame.shape )" }, undefined, undefined, {});
+  assert.match(textOf(second.content), /\[repeat observation ×2 this level: an equivalent read-only scan ran before; publish it as a named zero-arg function to get its digest auto-injected after each action\]/);
+  handlers.turn_start();
+  const third = await tools.python.execute("read3", { code: "print(current_frame.shape)" }, undefined, undefined, {});
+  assert.match(textOf(third.content), /\[repeat observation ×3 this level/);
+  const reps = rows("observation_repeat");
+  assert.equal(reps.length, 2);
+  assert.equal(reps[0].count, 2);
+  assert.equal(reps[0].has_state_tool, false);
+  assert.equal(reps[0].level, 1);
+  assert.equal(reps[1].count, 3);
+});
+
+test("repeat receipts name the bound state tool instead of offering offload", async () => {
+  const root = mkdtempSync(join(tmpdir(), "observation-repeat-bound-"));
+  mkdirSync(join(root, "work", "lib"), { recursive: true });
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", JSON.stringify({ state_tool: "state_summary" }), "policy", undefined, undefined, { scope: "game", layer: "L5" });
+  const { handlers, tools, python, rows } = setup({ root, harnessProfile: true, primeP1: true, evolution: false, noImage: true });
+  await handlers.before_agent_start({});
+  python.run = async () => {
+    writeFileSync(join(root, "work", "lib", "state_summary.py"), "# layer: L2\ndef state_summary():\n    return {'count': 1}\n");
+    return { text: "", acted: null, metrics: {}, images: [], decoratedTools: ["state_summary"] };
+  };
+  await tools.python.execute("publish", { code: "@tool\ndef state_summary():\n    return {'count': 1}" }, undefined, undefined, {});
+  await handlers.before_agent_start({});
+  python.run = async () => ({ text: "ok", acted: null, metrics: {}, images: [] });
+  handlers.turn_start();
+  await tools.python.execute("read1", { code: "print(current_frame.shape)" }, undefined, undefined, {});
+  handlers.turn_start();
+  const second = await tools.python.execute("read2", { code: "print(current_frame.shape)" }, undefined, undefined, {});
+  assert.match(textOf(second.content), /\[repeat observation ×2 while bound tool state_summary\(\) is active; its digest is already in the state message\]/);
+  assert.doesNotMatch(textOf(second.content), /publish it as a named zero-arg function/);
+  const reps = rows("observation_repeat");
+  assert.equal(reps.length, 1);
+  assert.equal(reps[0].has_state_tool, true);
 });
 
 test("offload review binds only a state tool verified on two distinguishable recorded states", async () => {

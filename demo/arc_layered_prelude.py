@@ -120,6 +120,13 @@ def _branch_label(action):
     return None
 
 
+def _preview(value, limit, name):
+    raw = repr(value)
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit] + "…[+%d chars; call %s() for full]" % (len(raw) - limit, name)
+
+
 def _wrap_lib_module(lib_name, module):
     path = "work/lib/%s.py" % lib_name
     for attr, obj in list(module.__dict__.items()):
@@ -136,14 +143,14 @@ def _wrap_lib_module(lib_name, module):
                 if not _S.get("parent_readonly_tools"):
                     value = fn(*args, **kwargs)
                     _S.setdefault("tool_outputs", []).append({"name": name, "state_hash": _H[-1]["hash"] if _H else "",
-                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": repr(value)[:300]})
+                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": _preview(value, 300, name)})
                     return value
                 previous = _S["forbid_actions"]
                 _S["forbid_actions"] = True
                 try:
                     value = fn(*args, **kwargs)
                     _S.setdefault("tool_outputs", []).append({"name": name, "state_hash": _H[-1]["hash"] if _H else "",
-                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": repr(value)[:300]})
+                        "empty": value is None or isinstance(value, (dict, list, tuple, str)) and (not value or value == "unknown"), "value": _preview(value, 300, name)})
                     candidates = value.get("recommended_actions") if isinstance(value, dict) else None
                     if not isinstance(candidates, list) or not candidates:
                         candidates = value.get("plan") if isinstance(value, dict) else None
@@ -1844,7 +1851,7 @@ def _cell(req):
                 value = mod()
                 version = req.get("state_tool_version")
                 label = "tool/%s v%s" % (name, version) if version is not None else "tool/%s" % name
-                digest = "STATE DIGEST (%s): %s" % (label, repr(value)[:300])
+                digest = "STATE DIGEST (%s): %s" % (label, _preview(value, 1200, name))
             except BaseException as exc:
                 digest = "STATE DIGEST unavailable (tool/%s: %s)" % (name, type(exc).__name__)
             finally:
@@ -1966,7 +1973,7 @@ def _cell(req):
                 digest_value = mod()
                 version = req.get("state_tool_version")
                 label = "tool/%s v%s" % (state_tool, version) if version is not None else "tool/%s" % state_tool
-                state_digest = "STATE DIGEST (%s): %s" % (label, repr(digest_value)[:300])
+                state_digest = "STATE DIGEST (%s): %s" % (label, _preview(digest_value, 1200, state_tool))
             except BaseException as exc:
                 state_digest = "STATE DIGEST unavailable (tool/%s: %s)" % (state_tool, type(exc).__name__)
             finally:

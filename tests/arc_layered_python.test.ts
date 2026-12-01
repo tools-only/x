@@ -1264,6 +1264,32 @@ test("bound state tool emits a versioned read-only digest after an action", asyn
   }
 });
 
+test("oversized digests carry a truncation pointer while tool outputs stay capped at 300", async () => {
+  const { python } = await session();
+  try {
+    const created = await python.run("@tool\ndef state_summary():\n    return {'data': 'x' * 2000}", undefined, { publishTools: true });
+    assert.equal(created.error, undefined);
+    python.toolAvailable = name => name === "state_summary";
+    python.setLoopSpec({ state_tool: "state_summary" });
+    python.setStateToolVersion(1);
+    const action = await python.run("submit_actions('UP')");
+    const digest = action.stateDigest ?? "";
+    const prefix = "STATE DIGEST (tool/state_summary v1): ";
+    assert.ok(digest.startsWith(prefix), digest.slice(0, 80));
+    const body = digest.slice(prefix.length);
+    assert.equal(body.indexOf("…"), 1200);
+    assert.match(body, /…\[\+\d+ chars; call state_summary\(\) for full\]$/);
+    const direct = await python.run("state_summary()");
+    assert.equal(direct.error, undefined);
+    const out = (direct.toolOutputs ?? []).find(o => o.name === "state_summary");
+    assert.ok(out, "a direct call records a tool output");
+    assert.equal(out!.value.indexOf("…"), 300);
+    assert.match(out!.value, /…\[\+\d+ chars; call state_summary\(\) for full\]$/);
+  } finally {
+    python.close();
+  }
+});
+
 test("@tool mounts callable module with imports and live globals, tracks usedLibs, and survives kernel restart", async () => {
   const { python } = await session({ timeoutMs: 300, hardGraceMs: 150 });
   const res1 = await python.run([
