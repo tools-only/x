@@ -1951,7 +1951,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         resultText += `\n[tool mounted: ${p.name} v${p.version} — callable directly as ${p.name}() or bound tool]`;
       for (const f of pub.failed)
         resultText += `\n[tool publish failed: work/lib/${f.name}.py — ${f.error}]`;
-      const observeLimit = options.maxObserveCallsPerTurn ?? (options.harnessProfile ? 4 : 2);
+      const observeLimit = options.maxObserveCallsPerTurn ?? (options.harnessProfile ? 8 : 2);
       const cycleObserveLimit = options.observeLimitPerCycle ?? observeLimit;
       const cycleObserveRemaining = cycleObserveLimit - cycleMetrics.observation_calls;
       if (!batch && !freeToolBuild && !outcome.error && !outcome.environmentError && observeLimit > 0) {
@@ -3494,8 +3494,8 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     reasoningProjection: env.ARC_LAYERED_REASONING_PROJECTION === "1",
     compactMargin: Number(env.ARC_LAYERED_COMPACT_MARGIN ?? (qwen27b ? Math.max(outputTokens + 8192, 16384) : 0)), notebook: env.ARC_LAYERED_NOTEBOOK === "1" && !local,
     gradient: env.ARC_LAYERED_GRADIENT === "1", rollAfter: Number(env.ARC_LAYERED_ROLL_AFTER ?? 0),
-    maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? (harnessProfile ? 4 : 2)),
-    observeLimitPerCycle: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION ?? (harnessProfile ? 4 : 2)),
+    maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? (harnessProfile ? 8 : 2)),
+    observeLimitPerCycle: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION ?? (harnessProfile ? 8 : 2)),
     flags: { expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
       work: env.ARC_LAYERED_WORK !== "0", model: env.ARC_LAYERED_MODEL !== "0", tags: env.ARC_LAYERED_TAGS === "1",
       claims: env.ARC_LAYERED_CLAIMS !== "0" } });

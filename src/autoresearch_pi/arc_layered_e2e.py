@@ -29,6 +29,7 @@ CONFIGS = ("kaggle-local", "api-research")
 PROFILES = ("qwen27b", "qwen27b-harness")
 MAX_PROVIDER_ERRORS = 3
 MAX_IDLE_SEGMENTS = 4
+MAX_OBSERVE_SEGMENTS = 6
 MAX_PROVIDER_STALLS = 3
 
 
@@ -210,6 +211,27 @@ def _classify_segment_activity(end: dict[str, Any], segment_rows: list[dict[str,
     return "idle"
 
 
+def _update_stall_counters(activity: str, counters: dict[str, int]) -> str | None:
+    """Fold one segment's activity into the stall counters; return a stop reason when a cap is hit."""
+    if activity == "acted":
+        counters.update(idle=0, observe=0, length=0, constructive=0)
+        return None
+    if activity == "length":
+        counters["length"] += 1
+        counters["constructive"] = 0
+        return "length_truncation" if counters["length"] >= 2 else None
+    if activity == "constructive":
+        counters["constructive"] = min(counters.get("constructive", 0) + 1, 2)
+        return None
+    if activity == "observe_limit":
+        counters["observe"] += 1
+        counters["length"] = 0
+        return "observe_limit" if counters["observe"] >= MAX_OBSERVE_SEGMENTS else None
+    counters["idle"] += 1
+    counters["length"] = 0
+    return None
+
+
 def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: str, pi_model: str, config: str = "api-research",
                         profile: str = "qwen27b",
                         provider_extension: Path | None = None, agent_dir: Path | None = None, thinking: str | None = None,
@@ -331,7 +353,7 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         summary["pi"] = {"auto_compaction_setting": pi_state.get("autoCompactionEnabled"), "thinking": pi_state.get("thinkingLevel"),
                          "context_window": (pi_state.get("model") or {}).get("contextWindow")}
 
-        prompt, overflow_retried, idle_segments, stalls = "Play the game.", False, 0, 0
+        prompt, overflow_retried, idle_segments, observe_segments, stalls = "Play the game.", False, 0, 0, 0
         consecutive_constructive, consecutive_length, layered_cursor = 0, 0, 0
         max_length_recoveries = int(pi_env.get("ARC_LAYERED_MAX_LENGTH_RECOVERIES", "2"))
         # Pi acknowledges prompt after before_agent_start, which may run the full boundary Audit.
@@ -425,21 +447,17 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
             evolution_changes += changed
             evolution_errors += len(parse_errors)
             activity = _classify_segment_activity(end, segment_rows, changed, len(parse_errors))
-            if activity == "acted":
-                idle_segments = 0
-                consecutive_constructive = 0
-                consecutive_length = 0
-            elif activity == "length":
-                consecutive_length += 1
-                if consecutive_length >= max_length_recoveries:
-                    summary["stop_reason"] = "length_truncation"
-                    break
-            elif activity == "constructive" and consecutive_constructive < 2:
-                consecutive_constructive += 1
-                consecutive_length = 0
-            else:
-                consecutive_length = 0
-                idle_segments += 1
+            counters = {"idle": idle_segments, "observe": observe_segments, "length": consecutive_length,
+                        "constructive": consecutive_constructive}
+            stall_reason = _update_stall_counters(activity, counters)
+            idle_segments, observe_segments = counters["idle"], counters["observe"]
+            consecutive_length, consecutive_constructive = counters["length"], counters["constructive"]
+            if stall_reason == "length_truncation" or (activity == "length" and consecutive_length >= max_length_recoveries):
+                summary["stop_reason"] = "length_truncation"
+                break
+            if stall_reason == "observe_limit":
+                summary["stop_reason"] = "observe_limit"
+                break
             if idle_segments >= MAX_IDLE_SEGMENTS:
                 summary["stop_reason"] = "idle"
                 break
@@ -455,7 +473,10 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                                  f"| executed={executed}, new_states={new_states}, failures={failures} | {status}.")
             prompt = ("Your previous reply hit max output tokens before acting. Call python concisely now."
                       if activity == "length" else continue_text)
-            if not benchmark_only and activity != "length" and idle_segments == MAX_IDLE_SEGMENTS - 1:
+            if activity == "observe_limit":
+                prompt += ("\nObservation allowance was reset for this new segment. The state message already carries "
+                           "the current STATE DIGEST and bound tool reads; bundle further checks into ONE script and act.")
+            if not benchmark_only and activity not in ("length", "observe_limit") and idle_segments == MAX_IDLE_SEGMENTS - 1:
                 prompt += "\nThis is the last idle segment before the run stops. Take an environment action if one is warranted."
             if parse_errors:
                 prompt += "\nThese files under work/ do not parse:\n" + "\n".join(parse_errors)

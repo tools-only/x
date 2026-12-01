@@ -52,6 +52,40 @@ def test_classify_segment_activity_decouples_constructive_work_and_length():
     assert _classify_segment_activity({"actions": 0, "reason": "idle"}, [], 0, 0) == "idle"
 
 
+def test_update_stall_counters_tracks_observe_segments_separately_from_idle():
+    from autoresearch_pi.arc_layered_e2e import _update_stall_counters
+
+    counters = {"idle": 2, "observe": 0, "length": 0, "constructive": 0}
+    assert _update_stall_counters("acted", counters) is None
+    assert counters == {"idle": 0, "observe": 0, "length": 0, "constructive": 0}
+    assert _update_stall_counters("observe_limit", counters) is None
+    assert counters["observe"] == 1 and counters["idle"] == 0 and counters["length"] == 0
+    assert _update_stall_counters("observe_limit", counters) is None
+    assert _update_stall_counters("idle", counters) is None
+    assert counters["idle"] == 1 and counters["observe"] == 2
+    assert _update_stall_counters("length", counters) == "length_truncation" or counters["length"] == 1
+    assert _update_stall_counters("observe_limit", counters) is None
+    assert counters["observe"] == 3
+    assert _update_stall_counters("acted", counters) is None
+    assert counters["observe"] == 0, "acting must reset the observation counter too"
+
+
+def test_update_stall_counters_stops_after_the_observe_cap():
+    from autoresearch_pi.arc_layered_e2e import _update_stall_counters, MAX_OBSERVE_SEGMENTS
+
+    counters = {"idle": 0, "observe": MAX_OBSERVE_SEGMENTS - 1, "length": 0, "constructive": 0}
+    assert _update_stall_counters("observe_limit", counters) == "observe_limit"
+    assert counters["observe"] == MAX_OBSERVE_SEGMENTS
+
+
+def test_update_stall_counters_recovers_constructive_segments():
+    from autoresearch_pi.arc_layered_e2e import _update_stall_counters
+
+    counters = {"idle": 1, "observe": 1, "length": 0, "constructive": 0}
+    assert _update_stall_counters("constructive", counters) is None
+    assert counters == {"idle": 1, "observe": 1, "length": 0, "constructive": 1}
+
+
 def test_flush_final_level_replay_clamps_win_level_and_renders_components(tmp_path):
     from autoresearch_pi.arc_layered_e2e import _flush_final_level_replay
 
