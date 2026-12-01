@@ -52,14 +52,27 @@ test("win transitions preserve actual pre-action and post-action frames at a lev
   } finally { python.close(); }
 });
 
-test("completion checks accept a saved frame comparison and keep tool calls read-only", async () => {
+test("completion checks accept frame expressions and keep tool calls read-only", async () => {
   const { python, bridge } = await session();
   try {
     assert.deepEqual(await python.runCompletionCheck("current_frame.state != 'NOT_FINISHED'"), { done: false });
     assert.deepEqual(await python.runCompletionCheck("current_frame.state == 'NOT_FINISHED'"), { done: true });
-    const unsafe = await python.runCompletionCheck("submit_actions('UP')");
-    assert.equal(unsafe.done, false);
-    assert.match(unsafe.error ?? "", /unsupported expression/);
+    assert.equal((await python.runCompletionCheck("current_frame.levels_completed >= 0")).done, true);
+    assert.equal((await python.runCompletionCheck("len(current_frame.grid) == 8")).done, true);
+    assert.equal((await python.runCompletionCheck("current_frame.grid[6][3] == 2")).done, true);
+    assert.equal((await python.runCompletionCheck("current_frame.step == 0 and not current_frame.levels_completed")).done, true);
+    const call = await python.runCompletionCheck("submit_actions('UP')");
+    assert.equal(call.done, false);
+    assert.match(call.error ?? "", /only len\(\.\.\.\) calls are supported/);
+    const foreign = await python.runCompletionCheck("foo == 1");
+    assert.match(foreign.error ?? "", /unsupported name 'foo'/);
+    const dunder = await python.runCompletionCheck("current_frame.__class__ == 1");
+    assert.match(dunder.error ?? "", /dunder attribute/);
+    const bareName = await python.runCompletionCheck("goal_reached");
+    assert.match(bareName.error ?? "", /not found/);
+    const numeric = await python.runCompletionCheck("current_frame.step");
+    assert.equal(numeric.done, false);
+    assert.match(numeric.detail ?? "", /must evaluate to True or False/);
     assert.equal(bridge.used, 0);
   } finally { python.close(); }
 });

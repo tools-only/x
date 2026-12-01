@@ -739,6 +739,27 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     loopGoalAuditedLevel = -1;
   }
 
+  // Record one completion-check read against the state level it evaluated. When the check or the
+  // level rolls over, the finished level's stats are closed out: if the check was read there and
+  // never returned done=True despite the level completing, that contradiction is logged as facts
+  // (strict ruling: no component status change).
+  function noteCompletionRead(name: string, done: boolean, errored: boolean, level: number) {
+    if (completionStats.check !== name || completionStats.level !== level) {
+      if (completionStats.check && completionStats.level !== level
+        && completionStats.reads > 0 && !completionStats.everTrue) {
+        log("completion_contradicted", { check: completionStats.check, level: completionStats.level,
+          reads: completionStats.reads, false_streak: completionStats.falseStreak });
+        pendingCompletionContradiction = `COMPLETION CONTRADICTION: ${completionStats.check} returned done=False on all ${completionStats.reads} reads this level, yet the level completed.`;
+      }
+      completionStats = { check: name, level, reads: 0, everTrue: false, falseStreak: 0, lastDone: undefined, noted: false };
+    }
+    completionStats.reads += 1;
+    completionStats.lastDone = done;
+    if (done) completionStats.everTrue = true;
+    if (errored || done) completionStats.falseStreak = 0;
+    else completionStats.falseStreak += 1;
+  }
+
   function collectPassFacts(): string[] {
     if (!components || !python.memoryCheckStats) return [];
     const facts: string[] = [];
@@ -767,6 +788,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let completionResult: { done: boolean; progress?: number; detail?: string; error?: string } | undefined;
     if (spec.completion_check && python.runCompletionCheck) {
       completionResult = await python.runCompletionCheck(spec.completion_check);
+      noteCompletionRead(spec.completion_check, completionResult.done === true, Boolean(completionResult.error), state.level);
     }
     const completed = completionResult ? completionResult.done === true : (envSignals.completed || endReason === "level_change");
     let progressAdvanced = false;
@@ -2087,6 +2109,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let lastBatchLimit = "";
   let passActions = 0, passNewStates = 0, passFailures = 0, passSurprises = 0;
   let passFactsSnapshot = new Set<string>();
+  let completionStats = { check: undefined as string | undefined, level: -1, reads: 0, everTrue: false, falseStreak: 0, lastDone: undefined as boolean | undefined, noted: false };
+  let pendingCompletionContradiction: string | undefined;
   let pendingLoopEvolutionReceipt: string | undefined;
   const promptRevisionsThisLevel = new Map<string, number>();
   const contradictionAudited = new Set<string>();
@@ -2953,6 +2977,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           liveProgress = result;
           log("tool_auto_read", { name: completionItem.name, role: "completion_check", done: result.done, level: state.level, step: state.step });
         }
+        noteCompletionRead(completionItem.name, !result.error && result.done === true, Boolean(result.error), state.level);
       }
       const stateToolItem = currentLoopSpec.state_tool && components.current("tool", currentLoopSpec.state_tool);
       if (batch?.executed && stateToolItem && !stateToolItem.retired
@@ -2994,14 +3019,31 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       const goalPart = effective.goal ? `Goal: ${effective.goal}` : "Goal: clear current level";
       const methodPart = effective.method ? ` | Method: ${effective.method}` : "";
-      const checkPart = effective.completion_check ? ` | Completion: ${effective.completion_check}` : "";
+      const checkPart = effective.completion_check
+        ? ` | Completion: ${effective.completion_check}${completionStats.check === effective.completion_check && completionStats.level === state.level && completionStats.reads > 0
+          ? ` (last done=${completionStats.lastDone ? "True" : "False"}; False ×${completionStats.falseStreak} this level)`
+          : ""}`
+        : "";
       const carried = lastPassResult ? ` | last pass: ${formatPassResult(lastPassResult).split(" | ").slice(1).join(" | ")}` : "";
       loopLine = `LOOP PASS ${loopPass}/${effective.max_iterations ?? LOOP_LIMITS.max_iterations.default} | ${goalPart}${checkPart}${methodPart}${carried}`;
+      if (effective.completion_check && completionStats.check === effective.completion_check
+        && completionStats.level === state.level && completionStats.falseStreak >= 8 && !completionStats.noted) {
+        const newStates = levelSteps.filter(f => f.level === state.level && f.new).length;
+        if (newStates > 0) {
+          completionStats.noted = true;
+          loopLine += `\n${completionStats.check} has returned done=False for all ${completionStats.falseStreak} reads this level (${newStates} new states in between); no error was raised.`;
+        }
+      }
       if (pendingLoopEvolutionReceipt) {
         const receipt = pendingLoopEvolutionReceipt;
         pendingLoopEvolutionReceipt = undefined;
         evolutionReceipt = evolutionReceipt ? `${evolutionReceipt}\n${receipt}` : receipt;
         boundaryHandled = true;
+      }
+      if (pendingCompletionContradiction) {
+        const receipt = pendingCompletionContradiction;
+        pendingCompletionContradiction = undefined;
+        evolutionReceipt = evolutionReceipt ? `${evolutionReceipt}\n${receipt}` : receipt;
       }
     }
     currentTraceBlock = null;

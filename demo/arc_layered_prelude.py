@@ -1686,6 +1686,56 @@ def _normalize_completion(value):
     return {"done": False, "detail": ("unexpected completion_check return: %r" % (value,))[:400]}
 
 
+_ALLOWED_CMP_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn)
+
+
+def _validate_completion_node(node):
+    if isinstance(node, ast.Expression):
+        return _validate_completion_node(node.body)
+    if isinstance(node, ast.Constant):
+        return None
+    if isinstance(node, ast.Name):
+        if node.id in ("current_frame", "len"):
+            return None
+        return "unsupported name %r" % (node.id,)
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith("__"):
+            return "dunder attribute %r" % (node.attr,)
+        return _validate_completion_node(node.value)
+    if isinstance(node, ast.Subscript):
+        sl = node.slice
+        if sl.__class__.__name__ == "Index":
+            sl = sl.value
+        return _validate_completion_node(node.value) or _validate_completion_node(sl)
+    if isinstance(node, ast.Compare):
+        for op in node.ops:
+            if not isinstance(op, _ALLOWED_CMP_OPS):
+                return "unsupported comparison operator %r" % (type(op).__name__,)
+        for child in [node.left] + list(node.comparators):
+            problem = _validate_completion_node(child)
+            if problem:
+                return problem
+        return None
+    if isinstance(node, ast.BoolOp):
+        for child in node.values:
+            problem = _validate_completion_node(child)
+            if problem:
+                return problem
+        return None
+    if isinstance(node, ast.UnaryOp):
+        if not isinstance(node.op, (ast.Not, ast.USub)):
+            return "unsupported unary operator %r" % (type(node.op).__name__,)
+        return _validate_completion_node(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _validate_completion_node(node.left) or _validate_completion_node(node.right)
+    if isinstance(node, ast.Call):
+        if (isinstance(node.func, ast.Name) and node.func.id == "len"
+                and len(node.args) == 1 and not node.keywords):
+            return _validate_completion_node(node.args[0])
+        return "only len(...) calls are supported"
+    return "unsupported syntax %r" % (type(node).__name__,)
+
+
 def _run_completion_check(name):
     key = str(name)
     entry = (_S.get("lib") or {}).get(key)
@@ -1704,18 +1754,25 @@ def _run_completion_check(name):
         finally:
             _S["forbid_actions"] = previous
         return _normalize_completion(value)
-    match = re.fullmatch(r"current_frame\.(state|level|step|levels_completed)\s*(==|!=)\s*(.+)", key)
-    if match is None:
-        return {"done": False, "error": "completion_check tool %r not found or unsupported expression" % (name,)}
     try:
-        expected = ast.literal_eval(match.group(3))
-    except (ValueError, SyntaxError):
-        return {"done": False, "error": "completion_check expression %r has an invalid literal" % (name,)}
-    if not isinstance(expected, (str, int, bool)):
-        return {"done": False, "error": "completion_check expression %r has an unsupported literal" % (name,)}
+        tree = ast.parse(key, mode="eval")
+    except SyntaxError:
+        return {"done": False, "error": "completion_check tool %r not found or unsupported expression" % (name,)}
+    if isinstance(tree.body, ast.Name):
+        # A bare identifier is a tool name: keep the historical tool-lookup error.
+        return {"done": False, "error": "completion_check tool %r not found or unsupported expression" % (name,)}
+    problem = _validate_completion_node(tree)
+    if problem:
+        return {"done": False, "error": ("completion_check expression %r: %s" % (name, problem))[:400]}
     frame = _S["ns"]["current_frame"]
-    actual = getattr(frame, match.group(1))
-    value = actual == expected if match.group(2) == "==" else actual != expected
+    try:
+        value = eval(compile(tree, "<completion_check>", "eval"),
+                     {"__builtins__": {}}, {"current_frame": frame, "len": len})
+    except BaseException as exc:
+        return {"done": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if not isinstance(value, bool):
+        return {"done": False, "detail": ("completion_check expression %r must evaluate to True or False (got %r)"
+                                          % (name, value))[:400]}
     return _normalize_completion(value)
 
 

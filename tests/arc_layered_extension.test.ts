@@ -253,6 +253,62 @@ test("completion_check errors degrade to done=false without tripping completion"
   assert.equal(check?.error, "completion_check unavailable");
 });
 
+test("completion stats surface counts in loopLine and a contradiction receipt at level change", async () => {
+  const root = mkdtempSync(join(tmpdir(), "loop-completion-stats-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "tool", "goal_reached", "def goal_reached(): return False", "goal_reached()", undefined, undefined, { scope: "game" });
+  store.reflect("add", "orchestration", "policy", JSON.stringify({
+    goal: "prove the win condition", completion_check: "goal_reached", max_iterations: 6, max_actions_per_pass: 6, no_progress_after: 12,
+  }), "", undefined, undefined, { layer: "L5", scope: "game" });
+  const { handlers, python, game, rows, call } = setup({ root, harnessProfile: true, noImage: true });
+  python.nextCompletion = { done: false };
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  python.next = batch({ executed: 6, actions: Array(6).fill("UP") });
+  await call();
+  await handlers.agent_before_settle({ ...settle });
+  assert.equal(rows("completion_contradicted").length, 0, "a False read mid-level is not a contradiction");
+  handlers.turn_start();
+  game.level = 2; game.levels_completed = 1;
+  python.next = batch({ executed: 1, level_changed: true, steps: [{ step: 7, level: 1, action: "UP", level_up: true, new: false, death: false, claims_failed: [], claims_held: [] }] });
+  await call();
+  await handlers.agent_before_settle({ ...settle });
+  const opened = await handlers.before_agent_start({});
+  const contradiction = rows("completion_contradicted").at(-1);
+  assert.equal(contradiction?.check, "goal_reached");
+  assert.equal(contradiction?.reads, 1);
+  assert.equal(contradiction?.level, 1);
+  assert.equal(rows("tool_semantic_check").length, 0, "strict ruling: contradiction does not demote the tool");
+  assert.notEqual(new LayeredComponents(join(root, "harness", "components")).current("tool", "goal_reached")?.status, "semantic_suspect");
+  const text = textOf(opened.message.content);
+  assert.match(text, /COMPLETION CONTRADICTION: goal_reached returned done=False on all 1 reads this level/);
+});
+
+test("loopLine carries completion False counts and one factual streak note per level", async () => {
+  const root = mkdtempSync(join(tmpdir(), "loop-completion-streak-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", JSON.stringify({
+    goal: "prove the win condition", completion_check: "goal_reached", max_iterations: 10, max_actions_per_pass: 6, no_progress_after: 12,
+  }), "", undefined, undefined, { layer: "L5", scope: "game" });
+  const { handlers, python, rows, call } = setup({ root, harnessProfile: true, noImage: true });
+  python.nextCompletion = { done: false };
+  const step = (i: number) => ({ step: i, level: 1, action: "UP", new: true, death: false, claims_failed: [], claims_held: [] });
+  await handlers.before_agent_start({});
+  for (let i = 0; i < 8; i++) {
+    handlers.turn_start();
+    python.next = batch({ executed: 6, actions: Array(6).fill("UP"), steps: [step(i * 6 + 1)] });
+    await call();
+    await handlers.agent_before_settle({ ...settle });
+  }
+  assert.equal(rows("completion_contradicted").length, 0, "no level change, no contradiction");
+  const opened = await handlers.before_agent_start({});
+  const text = textOf(opened.message.content);
+  assert.match(text, /Completion: goal_reached \(last done=False; False ×\d+ this level\)/);
+  assert.match(text, /goal_reached has returned done=False for all \d+ reads this level \(\d+ new states in between\); no error was raised\./);
+  const again = await handlers.before_agent_start({});
+  assert.equal(textOf(again.message.content).split("has returned done=False for all").length - 1, 0, "streak note is one-time");
+});
+
 test("LoopSpec.method auto-injects an active L4 Skill body and counts a read", async () => {
   const root = mkdtempSync(join(tmpdir(), "loop-method-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
