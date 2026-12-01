@@ -37,7 +37,6 @@ export type ComponentStats = {
   consecutive_failures: number; last_failure_witness?: string;
   consecutive_publish_failures: number; last_publish_error?: string;
 };
-const LIMIT: Record<Kind, number> = { memory: 2400, skill: 4000, prompt: 600, subagent: 1500, tool: 10000, orchestration: 800 };
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
 const nowIso = () => new Date().toISOString();
@@ -322,7 +321,7 @@ export class LayeredComponents {
       retired = Boolean(prior.retired);
       metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level };
     }
-    if (!body?.trim() || body.length > LIMIT[kind]) throw Error(`${kind} body must have 1–${LIMIT[kind]} characters`);
+    if (!body?.trim()) throw Error("component body cannot be empty");
     if (kind === "skill" && !summary.trim()) throw Error("skill needs a one-line summary");
     if (summary.includes("\n")) throw Error("summary must be one line");
     const clean = cleanVerify(kind, verify);

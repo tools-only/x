@@ -10,7 +10,8 @@ import { BridgeClient, COLOR_LEGEND, LayeredPython, type ActionBatch, type Layer
 import { buildWinAnatomy } from "./arc_layered_win_anatomy.ts";
 import { arcEnvAdapter } from './arc_env_adapter.ts';
 import type { LayeredEnvAdapter } from './layered_env_adapter.ts';
-import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopSpec, type PassResult } from './layered_loop.ts';
+import { compileLoopGraph, effectiveLoopSpec, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopSpec, type PassResult } from './layered_loop.ts';
+import { settleLoopPass } from './layered_cognitive_core.ts';
 import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
@@ -750,17 +751,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     } else {
       loopNoProgressStreak += 1;
     }
-    const decision = evaluateLoopChecks({
-      pass: loopPass,
-      max_iterations: maxIter,
-      budget_exhausted: envSignals.budget_exhausted,
-      time_exhausted: envSignals.time_exhausted,
-      no_progress_streak: loopNoProgressStreak,
-      no_progress_after: spec.no_progress_after ?? LOOP_LIMITS.no_progress_after.default,
-      completed,
-    });
-    loopBrakeCount += decision.kind === "brake" ? 1 : 0;
-    loopCompletedCount += decision.kind === "completed" ? 1 : 0;
     const passResult: PassResult = {
       pass: loopPass,
       max_iterations: maxIter,
@@ -771,11 +761,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       completed,
       completion_done: completionResult ? completionResult.done : undefined,
       completion_progress: completionResult?.progress,
-      no_progress: decision.kind === "brake" && decision.reason === "no_progress",
+      no_progress: false,
       facts: collectPassFacts(),
     };
+    const settled = settleLoopPass(passResult, spec, compiledLoop, loopNoProgressStreak,
+      { budgetExhausted: envSignals.budget_exhausted, timeExhausted: envSignals.time_exhausted });
+    const decision = settled.decision;
+    passResult.no_progress = decision.kind === "brake" && decision.reason === "no_progress";
+    loopBrakeCount += decision.kind === "brake" ? 1 : 0;
+    loopCompletedCount += decision.kind === "completed" ? 1 : 0;
     lastPassResult = passResult;
-    if (primeP3 && compiledLoop) compiledLoop = advanceLoopGraph(compiledLoop, passResult, passResult.facts.some(fact => fact.includes("contradicted")));
+    if (primeP3 && compiledLoop) compiledLoop = settled.graph;
     log("loop_check", { pass: loopPass, level: state.level, step: state.step, decision: decision.kind,
       reason: decision.kind === "brake" ? decision.reason : null, no_progress_streak: loopNoProgressStreak,
       max_iterations: maxIter, completed });
