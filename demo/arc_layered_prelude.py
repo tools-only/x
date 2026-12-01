@@ -558,6 +558,44 @@ def graph_summary():
             "frontier_count": len(frontier), "frontier": frontier[:20], "current": _H[-1]["hash"]}
 
 
+def _frontier_summary():
+    if not _H:
+        return {"frontier": "", "known_here": ""}
+    level = _current_level()
+    level_transitions = [t for t in _T if t["before"]["raw"]["level"] == level and t["after"]["raw"]["level"] == level]
+    if not level_transitions:
+        return {"frontier": "", "known_here": ""}
+    edges, reps = _edges(level)
+    counts = {}
+    for t in level_transitions:
+        key = (t["before"]["hash"], t["action"])
+        counts[key] = counts.get(key, 0) + 1
+    current = _H[-1]["hash"]
+    out_edges = edges.get(current, {})
+    known_here = [
+        "%s->%s(x%d)" % (act, dst[:6], counts.get((current, act), 1))
+        for act, dst in sorted(out_edges.items())[:6]
+    ]
+    moves = [name for name in _S["valid"] if name not in ("RESET", "MOUSE")]
+    untried = [m for m in moves if m not in out_edges]
+    frontier = [h for h in reps if (set(moves) - set(edges.get(h, {}))) or not edges.get(h)]
+    parts = ["current=h:%s" % current[:6], "untried_here=%s" % (untried if untried else "[]"),
+             "frontier_states=%d" % len(frontier)]
+    if not untried and frontier:
+        best_route = None
+        best_target = None
+        for fh in frontier:
+            if fh == current:
+                continue
+            route = _route(current, fh, edges)
+            if route is not None and (best_route is None or len(route) < len(best_route)):
+                best_route = route
+                best_target = fh
+        if best_target is not None:
+            parts.append("nearest_frontier=h:%s(via %s)" % (best_target[:6], best_route[:5]))
+    return {"frontier": " | ".join(parts), "known_here": ", ".join(known_here)}
+
+
 def _bfs(stop):
     edges, reps = _edges()
     start = _H[-1]["hash"]
@@ -799,16 +837,25 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 reason = "REPLAY_DIVERGENCE"
                 lines.append("REPLAY_DIVERGENCE: no saved transition for %s from %s" % (label_for_route, before["hash"]))
                 break
+        level_edges, _level_reps = _edges(before["raw"]["level"])
+        out_here = level_edges.get(before["hash"], {})
+        discrete_moves = [name for name in _S["valid"] if name not in ("RESET", "MOUSE")]
+        untried_here = [m for m in discrete_moves if m not in out_here]
+        dominated_reset = (
+            bool(_S.get("deterministic_graph_friction"))
+            and before["raw"]["state"] != "GAME_OVER"
+            and (bool(untried_here) or before["hash"] == _level_start_hash(before["raw"]["level"]) or "RESET" in out_here)
+        )
         discovery = _S.get("active_discovery")
         guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
                              and discovery["after_hash"] == before["hash"]
                              and discovery["followups_from_after"] < _S.get("discovery_followup_min", 1))
         if (call["action"] == "RESET" and not (confirm_reset or confirm_full_reset or replay_prefix)
                 and before["raw"]["state"] != "GAME_OVER"
-                and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead"))):
+                and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead") or (dominated_reset and not force))):
             reason = "reset_paused"
-            lines.append("RESET paused at state %s: test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." %
-                         before["hash"][:6])
+            lines.append("RESET paused at state %s (untried=%s): test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." % (
+                before["hash"][:6], untried_here))
             break
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
@@ -824,6 +871,46 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             lines.append("%s: skipped, a known no-op in this state (force=True to send)" % label)
             skipped += 1
             continue
+        if (_S.get("deterministic_graph_friction") and not force and not replay_prefix
+                and before["raw"]["state"] != "GAME_OVER" and call["action"] != "RESET"):
+            prior_edges = [
+                t for t in _T
+                if t["action"] == label and t["before"]["raw"]["level"] == before["raw"]["level"]
+                and t["after"]["raw"]["level"] == before["raw"]["level"]
+                and t["before"]["hash"] == before["hash"]
+                and t["before"]["raw"].get("valid_actions") == list(_S["valid"])
+            ]
+            if prior_edges:
+                known_after = prior_edges[-1]["after"]["hash"]
+                reason = "known_edge"
+                lines.append(
+                    "%s paused: known edge (h:%s, %s) -> h:%s already traversed (%dx). Untried here: %s. Pass force=True or replay_prefix=True to traverse intentionally."
+                    % (label, before["hash"][:6], label, known_after[:6], len(prior_edges), untried_here))
+                break
+        preflight_name = _S.get("preflight_tool")
+        if preflight_name and not force and not replay_prefix and before["raw"]["state"] != "GAME_OVER":
+            entry = (_S.get("lib") or {}).get(preflight_name)
+            mod = entry.get("module") if entry else None
+            raw_mod = getattr(mod, "_module", mod)
+            fn = getattr(raw_mod, preflight_name, None) or getattr(raw_mod, "run", None) if raw_mod is not None else None
+            if callable(fn):
+                previous_forbid = _S["forbid_actions"]
+                _S["forbid_actions"] = True
+                try:
+                    verdict = fn(_frame(before), dict(call))
+                except BaseException as exc:
+                    _S.setdefault("preflight_invocations", []).append(
+                        {"name": preflight_name, "ok": False, "blocked": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                else:
+                    if isinstance(verdict, dict) and verdict.get("allow") is False:
+                        _S.setdefault("preflight_invocations", []).append({"name": preflight_name, "ok": True, "blocked": True})
+                        reason = "preflight_blocked"
+                        lines.append("[preflight/%s blocked %s: %s; pass force=True to override]" % (
+                            preflight_name, label, str(verdict.get("reason") or "disallowed")[:160]))
+                        break
+                    _S.setdefault("preflight_invocations", []).append({"name": preflight_name, "ok": True, "blocked": False})
+                finally:
+                    _S["forbid_actions"] = previous_forbid
         forecast = _forecast(before, label)
         reply = _rpc({"t": "act", "call": call, "confirm_full_reset": bool(confirm_full_reset or replay_prefix), "expect": repr(expect) if expect is not None else None})
         if "stopped" in reply:
@@ -1180,9 +1267,10 @@ def _observe(before, forecast, source):
             if verdict is not None:
                 fact["claims_held" if verdict else "claims_failed"].append(name)
     for cid, entry in sorted((_S.get("memory_checks") or {}).items()):
-        if entry.get("code") is not None and not entry.get("stats", {}).get("unscoped"):
+        if entry.get("code") is not None and not entry.get("stats", {}).get("unscoped") and entry.get("stats", {}).get("live_counter", 0) == 0:
             verdict = _judge_memory(cid, entry, t)
             if verdict is False:
+                entry["stats"]["live_counter"] = entry["stats"].get("live_counter", 0) + 1
                 fact["verify_failed"].append(cid)
     _S.setdefault("steps", []).append(fact)
     return fact
@@ -1393,7 +1481,7 @@ def _sync_memory(checks, force_rebacktest=False):
         cur = store.get(cid)
         if cur is not None and cur["expr"] == expr and not force_rebacktest:
             continue
-        stats = {"support": 0, "counter": 0, "checked": 0, "by_level": {}, "witness": None, "error": None, "unscoped": False}
+        stats = {"support": 0, "counter": 0, "live_counter": 0, "checked": 0, "by_level": {}, "witness": None, "error": None, "unscoped": False}
         try:
             compiled = compile(expr, "memory_verify/%s" % cid, "eval")
         except BaseException as exc:
@@ -1403,6 +1491,7 @@ def _sync_memory(checks, force_rebacktest=False):
         entry = {"expr": expr, "code": compiled, "stats": stats}
         for t in _T:
             _judge_memory(cid, entry, t)
+        stats["live_counter"] = 0
         if len(_T) >= 3 and stats["checked"] == len(_T) and stats["support"] == 0 and stats["counter"] == len(_T):
             stats["unscoped"] = True
         store[cid] = entry
@@ -1468,7 +1557,7 @@ def _trial_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-def trial_at(k, fn):
+def trial_at(k, fn, *args):
     """Run a self-contained observation function at the prefix before transition k."""
     name = fn._entry_name if isinstance(fn, _CallableToolModule) else getattr(fn, "__name__", None)
     try:
@@ -1476,7 +1565,7 @@ def trial_at(k, fn):
             raise PermissionError("trial_at is available during boundary evolution")
         if type(k) is not int or not 0 <= k < len(_H):
             raise IndexError("trial index outside recorded history")
-        value = _run_readonly_trial(fn, _build_trial_globals(k))
+        value = _run_readonly_trial(fn, _build_trial_globals(k), *args)
     except BaseException as exc:
         _S.setdefault("trial_calls", []).append({"name": name, "index": k, "ok": False, "error": type(exc).__name__})
         raise
@@ -1511,7 +1600,7 @@ def _is_literal_default(val):
     return False
 
 
-def _run_readonly_trial(fn, prefix_globals):
+def _run_readonly_trial(fn, prefix_globals, *args):
     if isinstance(fn, _CallableToolModule):
         fn = fn.__dict__.get(fn._entry_name) or fn.__dict__.get("run")
     fn = getattr(fn, "__wrapped__", fn)
@@ -1575,7 +1664,7 @@ def _run_readonly_trial(fn, prefix_globals):
     bound = types.FunctionType(fn.__code__, names, fn.__name__, fn.__defaults__, None)
     if fn.__kwdefaults__:
         bound.__kwdefaults__ = dict(fn.__kwdefaults__)
-    return bound()
+    return bound(*args)
 
 
 def _extract_decorated_tools(tree, code):
@@ -1608,9 +1697,6 @@ def _extract_decorated_tools(tree, code):
             scope = decorator.keywords[0].value.value
         if not re.match(r"^[a-z][a-z0-9_]{0,40}$", node.name):
             raise ValueError("@tool function name must be lowercase letters, digits or underscore: %r" % node.name)
-        a = node.args
-        if a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or len(a.args) > 1:
-            raise ValueError("@tool function '%s' must accept 0 or 1 argument" % node.name)
         seg = ast.get_source_segment(code, node)
         if not seg:
             raise ValueError("could not extract source for @tool function '%s'" % node.name)
@@ -1624,6 +1710,11 @@ def _extract_decorated_tools(tree, code):
             leading_comments = [line for line in leading_comments if not re.match(r"^\s*#\s*scope\s*:", line)]
             leading_comments.append("# scope: " + scope)
         comment_block = ("\n".join(leading_comments) + "\n") if leading_comments else ""
+        is_preflight = bool(re.search(r"^\s*#\s*role\s*:\s*preflight\b", comment_block + seg, re.M))
+        a = node.args
+        max_args = 2 if is_preflight else 1
+        if a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or len(a.args) > max_args:
+            raise ValueError("@tool function '%s' must accept 0 or 1 argument (or 2 with # role: preflight)" % node.name)
         other_decs = []
         for d in node.decorator_list:
             if d is decorator:
@@ -1729,6 +1820,9 @@ def _cell(req):
               publish_tools=bool(req.get("publish_tools")),
               parent_readonly_tools=bool(req.get("parent_readonly_tools")),
               reset_policy=req.get("reset_policy", "normal"),
+              deterministic_graph_friction=bool(req.get("deterministic_graph_friction")),
+              preflight_tool=req.get("preflight_tool"),
+              preflight_invocations=[],
               discovery_followup_min=max(1, min(3, int(req.get("discovery_followup_min", 1)))))
     if req["reset_history"]:
         _H.clear()
@@ -1925,12 +2019,16 @@ def _cell(req):
     text = text + ("\n" + "\n".join(_S.get("notes") or []) if _S.get("notes") else "")
     if len(text) > 200000:
         text = text[:120000] + "\n... [output omitted from middle] ...\n" + text[-79000:]
+    frontier_info = _frontier_summary()
     return {"text": text, "result_repr": result_repr, "error": error, "type_card": _build_type_card(ns), "images": _S["images"][:MAX_IMAGES],
             "last_result": dict(_S["last_result"]), "active_discovery": _S.get("active_discovery"),
             "steps": _S.pop("steps", []), "notes": _S.pop("notes", []),
             "memory_checks": {cid: dict(item["stats"]) for cid, item in (_S.get("memory_checks") or {}).items()},
             "decorated_tools": mounted_decorated,
             "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "trial_calls": _S.pop("trial_calls", []), "state_digest": state_digest,
+            "preflight_invocations": list(_S.pop("preflight_invocations", [])),
+            "graph_frontier": frontier_info["frontier"],
+            "known_edges_here": frontier_info["known_here"],
             "claims": {"counts": _S.pop("claim_outbox", {}), "reset": sorted(_S.pop("claim_reset", set())), "errors": claim_errors,
                        "docs": {name: c["doc"] for name, c in (_S.get("claims") or {}).items()}},
             "model": _model_summary(),

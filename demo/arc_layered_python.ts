@@ -6,14 +6,15 @@ import type { LoopSpec } from "./layered_loop.ts";
 
 export type LayeredConfig = { numericGrid: boolean; undo: boolean;
   timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string; competition: boolean;
-  skipNoops?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
+  skipNoops?: boolean; deterministicGraphFriction?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
   miniReview?: { maxPerLevel?: number; repeatTries?: number;
     repeatDeaths?: number } };
 export type LayeredState = { level: number; levels_completed: number; win_levels: number; state: string;
   step: number; actions_used: number; budget_left?: number; level_budget?: number; level_budget_left?: number;
   valid_actions: string[]; frame: number[][];
   stale_steps: number; unchecked_batches: number; mini_review: string | null;
-  action_invariant?: string; causal_briefing?: string };
+  action_invariant?: string; causal_briefing?: string;
+  graph_frontier?: string; known_edges_here?: string };
 export type ActionBatch = { executed: number; actions: string[]; lines: string[]; stop_reason?: string;
   level_changed: boolean; game_over: boolean; win: boolean; reset?: boolean; surprise?: boolean; expect_hits?: string | null;
   steps?: StepFact[]; notes?: string[] };
@@ -31,7 +32,8 @@ export type ShownImage = { grid: number[][]; scale?: number | null };
 export type PythonOutcome = { text: string; truncated: boolean; acted: ActionBatch | null; images: ShownImage[]; error?: string; typeCard?: string; environmentError?: string;
   kernelRestarted?: boolean; metrics: Record<string, number>; notes?: string[]; steps?: StepFact[]; decoratedTools?: string[];
   usedLibs?: string[]; stateDigest?: string; trialCalls?: Array<{ name: string | null; index: number; ok: boolean; value?: string; output?: unknown; error?: string }>;
-  toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }> };
+  toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }>;
+  preflightInvocations?: Array<{ name: string; ok: boolean; blocked: boolean; error?: string }> };
 export type MemoryCheckStats = Record<string, { support: number; counter: number; checked: number;
   by_level: Record<string, { support: number; counter: number; checked?: number }>; witness: string | null; error: string | null; unscoped?: boolean }>;
 
@@ -64,8 +66,13 @@ export class BridgeClient {
 export class LayeredPython {
   private loopSpec: LoopSpec = {};
   private stateToolVersion?: number;
+  private preflightTool?: string;
+  private graphFrontier = "";
+  private knownEdgesHere = "";
   setLoopSpec(spec: LoopSpec) { this.loopSpec = spec; }
   setStateToolVersion(version?: number) { this.stateToolVersion = version; }
+  setPreflightTool(name?: string) { this.preflightTool = name; }
+  setDeterministicGraphFriction(enabled: boolean) { this.config.deterministicGraphFriction = enabled; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
   private kernel: PythonKernel;
@@ -181,7 +188,9 @@ export class LayeredPython {
       stale_steps: Math.max(this.stale, this.interiorStale),
       unchecked_batches: this.unchecked, mini_review: this.miniReview,
       ...(this.actionInvariant ? { action_invariant: this.actionInvariant } : {}),
-      ...(this.causalBriefing ? { causal_briefing: this.causalBriefing } : {}) };
+      ...(this.causalBriefing ? { causal_briefing: this.causalBriefing } : {}),
+      ...(this.graphFrontier ? { graph_frontier: this.graphFrontier } : {}),
+      ...(this.knownEdgesHere ? { known_edges_here: this.knownEdgesHere } : {}) };
   }
 
   takeMiniReview() {
@@ -381,6 +390,7 @@ export class LayeredPython {
     if (levelChanged) {
       this.levelStartBudgetLeft = this.state().budget_left;
       this.interiorStale = 0; this.actionInvariant = ""; this.causalBriefing = "";
+      this.graphFrontier = ""; this.knownEdgesHere = "";
       this.keyTries.clear(); this.keyDeaths.clear(); this.sourceRepeats.clear(); this.miniReview = null; this.miniReviewsThisLevel = 0;
     }
     const result = { action: label, changed_cells: after.observation_delta?.changed_cells ?? 0, level: entry.level,
@@ -436,12 +446,15 @@ export class LayeredPython {
     const request = { code, new_history: this.history.slice(this.sent), reset_history: this.sent === 0,
       numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
-      skip_noops: !!this.config.skipNoops || this.loopSpec.anti_repeat_noop === true, expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
+      skip_noops: !!this.config.skipNoops || this.loopSpec.anti_repeat_noop === true,
+      deterministic_graph_friction: Boolean(this.config.deterministicGraphFriction),
+      expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
       reset_policy: this.loopSpec.reset_policy ?? "normal",
       discovery_followup_min: this.loopSpec.discovery_followup_min ?? 1,
       memo_max_bytes: Math.min(FILE_BYTES, Math.max(2, this.config.memoMaxBytes ?? FILE_BYTES)),
       state_tool: this.loopSpec.state_tool && this.toolAvailable?.(this.loopSpec.state_tool) ? this.loopSpec.state_tool : null,
       state_tool_version: this.stateToolVersion ?? null,
+      preflight_tool: this.preflightTool && (this.toolAvailable?.(this.preflightTool) ?? true) ? this.preflightTool : null,
       harness_state: this.harnessState(), harness_enabled: this.harnessEnabled,
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
@@ -604,6 +617,8 @@ export class LayeredPython {
     const steps: StepFact[] = Array.isArray((run?.result as any)?.steps) ? (run?.result as any).steps : [];
     if (typeof (run?.result as any)?.action_invariant === "string") this.actionInvariant = (run?.result as any).action_invariant;
     if (typeof (run?.result as any)?.causal_briefing === "string") this.causalBriefing = (run?.result as any).causal_briefing;
+    if (typeof (run?.result as any)?.graph_frontier === "string") this.graphFrontier = (run?.result as any).graph_frontier;
+    if (typeof (run?.result as any)?.known_edges_here === "string") this.knownEdgesHere = (run?.result as any).known_edges_here;
     for (const fact of steps) this.interiorStale = fact.new ? 0 : this.interiorStale + 1;
     if (steps.length) this.triage(steps);
     for (const fact of steps) if (fact.source) {
@@ -619,6 +634,7 @@ export class LayeredPython {
       usedLibs: Array.isArray(run?.result?.used_libs) ? run.result.used_libs : [],
       toolOutputs: Array.isArray(run?.result?.tool_outputs) ? run.result.tool_outputs : [],
       trialCalls: Array.isArray(run?.result?.trial_calls) ? run.result.trial_calls : [],
+      preflightInvocations: Array.isArray(run?.result?.preflight_invocations) ? run.result.preflight_invocations : [],
       stateDigest: typeof run?.result?.state_digest === "string" ? run.result.state_digest : undefined };
   }
 

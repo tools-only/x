@@ -64,3 +64,37 @@ test('a violation blocks the very next unsupported prose rewrite; new progress c
   core.recordStrategyAction({ newState: true, violation: false, proseRewrite: false });
   assert.equal(core.proseRewriteBlocked, false);
 });
+
+test('inferAutoBindRole binds validated read-only 2-arg # role: preflight tools returning allow booleans', () => {
+  const validPreflight = { validated: true, readOnly: true, requiredArgs: 2, active: true, declaredRole: 'preflight' };
+  assert.equal(inferAutoBindRole(validPreflight, { allow: false, reason: 'hazard' }), 'preflight');
+  assert.equal(inferAutoBindRole(validPreflight, { allow: true }), 'preflight');
+  assert.equal(inferAutoBindRole({ ...validPreflight, declaredRole: undefined }, { allow: false }), null);
+  assert.equal(inferAutoBindRole({ ...validPreflight, requiredArgs: 1 }, { allow: false }), null);
+  assert.equal(inferAutoBindRole({ ...validPreflight, readOnly: false }, { allow: false }), null);
+  assert.equal(inferAutoBindRole(validPreflight, { allow: 'no' }), null);
+});
+
+test('canEvolve Evidence-Delta Gate blocks identical evidence and repeated churn without new interior states', () => {
+  const core = new CognitiveCore(budgets);
+  assert.equal(core.canEvolve('stall', 5, 'ev1'), true);
+  assert.equal(core.recordEvolutionResult({ boundary: 'stall', step: 5, timedOut: false, mutations: 1, finished: true, evidenceKey: 'ev1' }), true);
+
+  assert.equal(core.canEvolve('game_over', 6, 'ev1'), false);
+  assert.equal(core.lastEvolveBlockReason, 'no_new_evidence');
+
+  assert.equal(core.canEvolve('reset_churn', 7, 'ev2'), false);
+  assert.equal(core.lastEvolveBlockReason, 'no_progress_since_evolution');
+  assert.equal(core.canEvolve('verify_contradiction', 7, 'ev2'), true);
+
+  core.newInteriorState('state-b');
+  assert.equal(core.canEvolve('reset_churn', 8, 'ev2'), true);
+  assert.equal(core.recordEvolutionResult({ boundary: 'reset_churn', step: 8, timedOut: false, mutations: 0, finished: true, evidenceKey: 'ev2' }), true);
+
+  const core2 = new CognitiveCore({ correctiveMax: 4, maxTimeoutsPerLevel: 2, maxHostAutoConsultsPerLevel: 1 });
+  assert.equal(core2.recordEvolutionResult({ boundary: 'stall', step: 1, timedOut: false, mutations: 0, finished: true, evidenceKey: 'ev3' }), true);
+  assert.equal(core2.canEvolve('stall', 2, 'ev4'), true);
+
+  core.resetLevel();
+  assert.equal(core.canEvolve('stall', 1, 'ev1'), true);
+});

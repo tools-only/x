@@ -141,3 +141,85 @@ test("a tool published right after a level change still reaches a successful aut
       "publication in the first turn after a level change must still reach a successful protected trial");
   } finally { python.close(); }
 });
+
+test("# role: preflight auto-binds cleanly, passive helpers emit honest mount notice, and action strip shows graph frontier", async () => {
+  const { root, handlers, python, call, rows, actions } = await session();
+  try {
+    await handlers.before_agent_start({});
+    handlers.turn_start();
+    const passive = await call("@tool\ndef helper_one(x):\n    return x + 1");
+    assert.match(textOf(passive), /passive helper \(not auto-executed on actions\)/);
+    assert.equal(rows("tool_auto_bound").length, 0);
+
+    const preflightRes = await call([
+      "@tool",
+      "def guard_action(frame, action):",
+      "    # role: preflight",
+      "    return {'allow': action['action'] != 'UP', 'reason': 'no_up'}",
+    ].join("\n"));
+    assert.match(textOf(preflightRes), /\[tool mounted & auto-bound \(preflight\): guard_action v1\]/);
+    assert.equal(rows("tool_auto_bound").at(-1)?.role, "preflight");
+    assert.equal(JSON.parse(readFileSync(join(root, "harness", "auto-bindings.json"), "utf8")).preflight, "guard_action");
+
+    const blocked = await call("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['lines'][0])");
+    assert.match(textOf(blocked), /preflight_blocked.*blocked UP: no_up/);
+    assert.equal(actions(), 0);
+
+    handlers.turn_start();
+    await call("submit_actions('UP', force=True, stop_on_noop=False)");
+    handlers.turn_start();
+    await call("submit_actions('UP', force=True, stop_on_noop=False)");
+    const next = await handlers.before_agent_start({});
+    assert.match(textOf(next.message), /GRAPH FRONTIER:/);
+    assert.match(textOf(next.message), /KNOWN EDGES HERE:/);
+  } finally { python.close(); }
+});
+
+test("evolution_skipped_gate logs when repeated churn has no new interior state and escalates once to clean-context reframer", async () => {
+  const { handlers, python, call, rows } = await session(true);
+  let mode: "evolve" | "reframer" = "evolve";
+  let evoRound = 0;
+  const ctx: any = {
+    model: { id: "same", maxTokens: 4096 },
+    modelRegistry: {
+      streamSimple: () => ({
+        result: async () => {
+          if (mode === "reframer") {
+            return {
+              role: "assistant", stopReason: "stop", usage: { input: 5, output: 5, totalTokens: 10 },
+              content: [{ type: "text", text: "Probe: try an untried action from the state graph frontier." }],
+            };
+          }
+          evoRound++;
+          return {
+            role: "assistant", stopReason: "toolUse", usage: { input: 10, output: 5, totalTokens: 15 },
+            content: [{
+              type: "toolCall", id: `evo-${evoRound}`,
+              name: evoRound === 1 ? "reflect_component" : "finish_evolution",
+              arguments: evoRound === 1
+                ? { op: "add", kind: "memory", name: "stall_note", body: "initial hypothesis", why: "stall" }
+                : { decision: "evolved", note: "recorded" },
+            }],
+          };
+        },
+      }),
+    },
+  };
+  try {
+    await handlers.before_agent_start({}, ctx);
+    handlers.turn_start();
+    await call("submit_actions(['UP'] * 17, force=True, stop_on_noop=False)");
+    await handlers.before_agent_start({}, ctx);
+    assert.equal(rows("evolution_round").length, 1);
+
+    mode = "reframer";
+    handlers.turn_start();
+    await call("submit_actions(['RESET'] + ['UP'] * 21, force=True, confirm_reset=True, stop_on_noop=False)");
+    const next = await handlers.before_agent_start({}, ctx);
+    const skipped = rows("evolution_skipped_gate");
+    assert.ok(skipped.some((r: any) => r.reason === "no_progress_since_evolution"));
+    const reframed = rows("host_reframer");
+    assert.ok(reframed.some((r: any) => r.reason === "no_progress_since_evolution" && r.ok === true));
+    assert.match(textOf(next.message), /Probe: try an untried action from the state graph frontier/);
+  } finally { python.close(); }
+});

@@ -6,6 +6,8 @@ export type EvolutionTaskPrompt = { intent: EvolutionIntent; text: string; prose
 export type ActionContextStripData = {
   stateDigest?: string;
   continuity?: string;
+  graphFrontier?: string;
+  knownEdgesHere?: string;
   pendingRecovery?: string;
   reframerBriefing?: string;
 };
