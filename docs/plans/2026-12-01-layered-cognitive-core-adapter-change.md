@@ -174,3 +174,34 @@
 3. **P5a 扩展：全组件"创建+使用"合同（不止 tool）**。系统提示为每类组件同时给出创建方式与使用方式（及何算使用），通用措辞、无玩法内容，约 6-8 行：tool（写顶层零参只读函数即发布→`name()` 或同名工具调用；绑定读数每次行动后自动注入 STATE DIGEST）、skill（`reflect_component` 定义→行动前 `read_component` 读取）、memory（定义+verify→每 turn 活注入面板；反例累积时经 reflect_component 修订/退役）、subagent（定义→`consult(name, question)`）、prompt（定义→活注入）、orchestration（LoopSpec→loop pass 消费 goal/completion_check/max_batch/state_tool；修订即生效）。面板侧（并入 P5c）：SKILL 行已带 `(read_component)` 后缀（`extension:3201`），补 TOOL 行调用后缀与 SUBAGENT 行 `(use: consult("name"))` 后缀；memory/orchestration 已有活注入与 loopLine，不加。常驻成本修订：系统提示增量上限 +300→+~700 字符；替代物=一次性 mount 回执在长对话/压缩后丢失导致的摸索与误用。合同措辞与 AGENTS.md 反射组件契约的采用计量口径一一对应（bound_invocation/read_component/consult/live injection），不新增口径。
 
 实现顺序不变：第 1 项并入 P1 批次，P5e 与 P5a 扩展并入 P5 批次；P5 批次单测增加重复观测回执双分支与提示块渲染检查。
+
+## 2026-12-01 第三轮实现（P5d+P6 → P1 → P2 → P5a-e → P3 → P4 → P9A）
+
+状态：九项方案中列入实现顺序的七批已按小步提交完成（[76ac906] P5d+P6 → [b5cece8] P1+观察限额 8 → [a1331cc] P2a/b/c → [8e8e25e] P5a-e → [ae3176f] P3 → [a0d88fc] P4 → [f6b017c] P9A），每批先写失败测试再实现；P7/P8 按设计不实现。真实运行验收（预固定指标对照 38fb301）未做，需用户授权预算。
+
+### 各批实现要点
+
+- P5d+P6：`frames_of` 及同类按 step 取史 helper 显式 bounds-check，错误消息报有效范围与"history resets at level start"；关卡开头发布的工具不再 `trial_at(-1)`，推迟到本关首个 history entry 后再试绑定（level-change bind 回归保留）。
+- P1（runner 机制）：`observe_limit` 在 `arc_layered_e2e.py` 消费处独立分支、独立计数 `observe_segments`（上限 6，预固定），不入 `idle_segments`；有动作/建设性段重置两计数；续跑提示追加观察额度重置事实与"合并为一段脚本并行动"的建议。观察限额随讨论修订 1 由 4 提到 8（env 默认与回退值，覆盖入口不变）。
+- P2：受限 AST 求值器（比较/布尔/属性/下标/常量/`len`，命名空间仅 `current_frame`）替换正则；环境权威信号与 check 读数矛盾时记 `completion_contradicted` + semantic_suspect + 状态回执事实行；loopLine 扩为 `Completion: <name> (last done=False; False ×N this level)`，连续 N≥8 且其间有新状态时追加事实行。
+- P5a-e：系统提示为六类组件给出创建+使用合同（通用措辞，约 8 行）；digest/tool_outputs 预览上限 300→1200，截断标注 `…[+N chars; call <name>() for full]`；面板 tool 行加 `(call: name(); bound: yes|no; L<k>: ok/inv)` 后缀、subagent 行加 `(use: consult("name"))`；重复观测双分支回执（未绑定时提示发布 zero-arg 函数；绑定时提示 digest 已注入）+ `observation_repeat` 遥测。
+- P3：同一规则第 2 次起 verify 失败 echo 聚合为 `[verify/<cid> failed ×k this level: <latest witness>]`；counter≥3 的 memory 行追加指向 `reflect_component` 的修订调用点事实（不自动退役）。
+- P4：quarantine 面板行与 `strategy_quarantined` 日志带 reason/witness；evolution dossier header 追加 `formatEvolutionFeedback(lastEvolution)` 与本关隔离策略清单两行。
+- P9A（方案 A，纯上下文）：`setMaxActionsPerCall(limit, source?)`；`source === "LoopSpec.max_batch"` 时拒绝消息改为 `batch capped at <n> by your orchestration LoopSpec (global <N>); revise the LoopSpec to change it.`，loopLine 追加 ` | batch≤<n> (LoopSpec)`；global 来源时消息与 loopLine 完全不变（负例已测）。`[env]` 行经 stop_reason 自动携带新消息。方案 B（下限抬升，属控制）未实现，按设计留给用户决定。
+
+### 执行裁决（rulings）
+
+- 旧 "resets after binding" 契约废除：绑定 state tool 后重复观察计数清零的旧行为正是"绑而未用"零反馈现场；改为双分支回执（P5e 修订 2），offload 门限语义不变。代价：若绑定的 digest 不足以替代扫描，回执会低估重复成本——由 `observation_repeat` 遥测在真实运行检验。
+- minimal 提示变体（arc_layered_system_minimal.md）不加组件合同块：该变体服务于最小上下文对照臂，加块破坏对照唯一差异。代价：minimal 臂上 Agent 仍无调用 affordance，属对照臂预期。
+- verify 失败回执每次 repeats≥2 触发而非仅首次聚合：回执进入的是该次 python 调用的 resultText，逐次可见优于只在面板可见；字符成本由聚合抵消。
+- P5b digest 预算增量按 1200 上界核算（9150 字符界面预算内），负例含 digest 满额与 tool_outputs 双满场景。
+- P3 聚合用 per-level 计数器，无显式清零钩子：复用 level change 既有重置路径；旧行格式仅第 1 次失败保留全 echo，`extension` 旧断言（:1348 区域）按新格式更新。
+- P4 quarantinedStrategies 由 Set 改 Map（name→{version, reason, witness}）以支撑行渲染；dualAudit evolution 字段在无 lastEvolution 时为 null，dossier 行据此省略；两路径（corrective/pending recovery）行尾语保留。
+- P9A：`batchLimit` 声明先于 `setMaxActionsPerCall` 调用（GREEN 首跑 TDZ ReferenceError 101 failures 后修正）；fake python 的 `setMaxActionsPerCall(n)` 忽略第二实参，既有 source 断言不受影响。
+- 提交 [8e8e25e] 缺 Co-Authored-By 尾行（工具限制会话中的遗漏）；未推送，不影响代码内容，不 amend 已有提交链。
+
+### 本地验证产物与证据边界
+
+- Node（分批，`--test-concurrency=1`）：extension **149/149**（[c7-green-ext](../../runs/2026-12-01-layered-repair-local/c7-green-ext.log)）、python **97/97**（[c7-green-py](../../runs/2026-12-01-layered-repair-local/c7-green-py.log)）、archive+context+inventory+reasoning **11/11**（[c8-reg-a](../../runs/2026-12-01-layered-repair-local/c8-reg-a.log)）、components+win_anatomy+action_contract+tool_lifecycle **29/29**（[c8-reg-b](../../runs/2026-12-01-layered-repair-local/c8-reg-b.log)）、loop+core **21/21**（[c8-reg-c](../../runs/2026-12-01-layered-repair-local/c8-reg-c.log)）——layered Node 合计 **307/307**。RED 证据：每批首个失败运行见 c1-c7 red 日志。
+- pytest（分层子集）：experiments+budgets+evolution **33/33**（[c7-pytest](../../runs/2026-12-01-layered-repair-local/c7-pytest.log)）；加 `test_pi_external_benchmark_native.py` 复跑 **98 项中 33 失败**（[c8-pytest](../../runs/2026-12-01-layered-repair-local/c8-pytest.log)）。该文件与其测的 `demo/pi_task_local_*.ts`、Auto-Research 路径自 2026-10-07/09 快照后未被本分支触碰（`git log` 核验：本分支七提交仅改 arc_layered_* 与 layered_cognitive_core 文件）；失败模式（`task-local-checkpoint-v1`、`Active task-local Pi tools`、subagent-invocations.jsonl 缺失等）指向 Auto-Research deprecated 快照与测试期望的既有漂移，属全仓 pytest 已知挂起范围（AGENTS.md：全量 pytest 挂起且大面积失败，不要跑全量）。本分支改动前该文件同样失败，未逐一复跑基线——此为本次验证的未决项，不影响分层路径结论。
+- 全链路可达、自主采用、净收益：**未验证**。真实运行（步骤 8/验收协议：observe_limit 段数与 end_reason、completion 修订事件、verify 重复失败与修订、quarantine 重复提议、工具漏斗比、IndexError 计数、max_batch 自愈事件、level_up/新状态曲线、token/墙钟对照 38fb301）需用户授权预算后执行。提交未推送（仅 38fb301 那次经用户授权推送）。
