@@ -1343,9 +1343,9 @@ test("syncMemoryChecks ignores None in checked denominator, backtests history, s
   assert.match(stats["rules/down_moves"].witness ?? "", /L1 s2 DOWN/);
   assert.match(stats["rules/syntax_err"].error ?? "", /SyntaxError/);
 
-  // Live action scoring echoes verify failure
+  // Live action scoring echoes verify failure; the backtest counterexample makes this the 2nd failure on L1
   const live = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint(r['lines'][0])");
-  assert.match(live.text, /\[verify\/rules\/down_moves failed:/);
+  assert.match(live.text, /\[verify\/rules\/down_moves failed ×2 this level: L1 s\d+ DOWN/);
   assert.equal(python.memoryCheckStats["rules/down_moves"].counter, 2);
   assert.equal(python.memoryCheckStats["rules/up_changes"].checked, 1);
 
@@ -1422,6 +1422,24 @@ test("syncMemoryChecks marks 100%-failing historical rules as unscoped and suppr
     assert.match(live.text, /\[verify\/probe\/scoped_fail failed/);
     assert.equal(python.memoryCheckStats["probe/unscoped"].counter, 3);
     assert.equal(python.memoryCheckStats["probe/scoped_fail"].counter, 2);
+  } finally {
+    python.close();
+  }
+});
+
+test("a second verify failure on the same level folds the echo into an aggregated count with the latest witness", async () => {
+  const { python } = await session({ timeoutMs: 1200 });
+  try {
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    await python.syncMemoryChecks([
+      { id: "probe/flaky", expr: "False if t.action == 'DOWN' else None" },
+    ]);
+    const first = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint(r['lines'][0])");
+    assert.match(first.text, /\[verify\/probe\/flaky failed: L1 s\d+ DOWN/);
+    assert.doesNotMatch(first.text, /failed ×/);
+    const second = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint(r['lines'][0])");
+    assert.match(second.text, /\[verify\/probe\/flaky failed ×2 this level: L1 s\d+ DOWN/);
+    assert.doesNotMatch(second.text, /failed: L1/);
   } finally {
     python.close();
   }

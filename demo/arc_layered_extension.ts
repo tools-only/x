@@ -3207,15 +3207,22 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               const stat = python.memoryCheckStats?.[`${item.name}/${rule}`];
               return Number(stat?.counter ?? 0) > 0 && !stat?.unscoped;
             });
+            const repeatFailures = Object.keys(item.verify ?? {})
+              .map(rule => python.memoryCheckStats?.[`${item.name}/${rule}`])
+              .filter(stat => Number(stat?.counter ?? 0) >= 3 && !stat?.unscoped)
+              .map(stat => Number(stat?.counter));
+            const revisePointer = repeatFailures.length
+              ? ` [verify failed ×${Math.max(...repeatFailures)}; revise or retire via reflect_component(kind="memory", name="${item.name}")]`
+              : "";
             const strategyCard = item.layer === "L4" && (item.scope ?? "level") === "level";
             if (contradicted && strategyCard && item.status !== "quarantined") {
               components.markStatus("memory", item.name, "quarantined");
               log("strategy_quarantined", { name: item.name, version: item.version, level: state.level, verify_failures: 1 });
             }
             if (contradicted && strategyCard || item.status === "quarantined" && strategyCard)
-              return { item, line: `[QUARANTINED STRATEGY: ${item.name} v${item.version} — verify counterexample; rely on live transitions until revised]` };
+              return { item, line: `[QUARANTINED STRATEGY: ${item.name} v${item.version} — verify counterexample; rely on live transitions until revised]${revisePointer}` };
             if (contradicted || item.status === "contradicted") {
-              return { item, line: `${strategyCard ? "[STRATEGY] " : ""}[CONTRADICTED] ${item.name} v${item.version}` };
+              return { item, line: `${strategyCard ? "[STRATEGY] " : ""}[CONTRADICTED] ${item.name} v${item.version}${revisePointer}` };
             }
             const statusTag = item.status === "probation" ? `[PROVISIONAL_ON_L${state.level}] `
               : item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : "";

@@ -402,6 +402,27 @@ test("Phase 1 parent gets only a bounded active panel and contradicted advice st
   assert.doesNotMatch(all, /do not resurrect this text/);
 });
 
+test("a memory rule with three counterexamples gets a factual revision call point on its panel line", async () => {
+  const root = mkdtempSync(join(tmpdir(), "revision-pointer-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "memory", "law", "rule body text", "", undefined, { holds: "False" });
+  const { handlers, python } = setup({ root, harnessProfile: true });
+  const render = () => {
+    const { messages } = handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "current" }] }] }, {});
+    return messages.map((message: any) => textOf(message.content)).join("\n");
+  };
+  python.memoryCheckStats = { "law/holds": { counter: 2, witness: "L1 s2 DOWN (0 cells)" } };
+  const two = render();
+  assert.match(two, /\[CONTRADICTED\] law v1/);
+  assert.doesNotMatch(two, /verify failed ×/);
+  python.memoryCheckStats = { "law/holds": { counter: 3, witness: "L1 s4 DOWN (0 cells)" } };
+  const three = render();
+  assert.match(three, /\[CONTRADICTED\] law v1 \[verify failed ×3; revise or retire via reflect_component\(kind="memory", name="law"\)\]/);
+  python.memoryCheckStats = { "law/holds": { counter: 5, witness: "L1 s4 DOWN (0 cells)", unscoped: true } };
+  const unscoped = render();
+  assert.doesNotMatch(unscoped, /verify failed ×/);
+});
+
 test("the run opens with the replaced system prompt and a state message with an image", async () => {
   const { handlers, tool } = setup();
   const opened = await handlers.before_agent_start({});

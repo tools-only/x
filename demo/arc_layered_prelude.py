@@ -1223,8 +1223,13 @@ def _echo(fact):
         witness = (_S.get("claim_outbox") or {}).get(name, {}).get("witness")
         out += "  [claims/%s failed%s]" % (name, ": " + witness if witness else "")
     for cid in fact.get("verify_failed") or []:
-        witness = (_S.get("memory_checks") or {}).get(cid, {}).get("stats", {}).get("witness")
-        out += "  [verify/%s failed%s]" % (cid, ": " + witness if witness else "")
+        stats = (_S.get("memory_checks") or {}).get(cid, {}).get("stats", {})
+        witness = stats.get("witness")
+        fails = stats.get("by_level", {}).get(str(fact.get("level")), {}).get("counter", 0)
+        if fails >= 2:
+            out += "  [verify/%s failed ×%d this level: %s]" % (cid, fails, witness or "?")
+        else:
+            out += "  [verify/%s failed%s]" % (cid, ": " + witness if witness else "")
     return out
 
 
