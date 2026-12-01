@@ -324,6 +324,21 @@ test("a level change stops the batch and later submits in the same call", async 
   assert.match(next.text, /^\(1, 2\)/);
 });
 
+test("a LoopSpec-capped batch refusal names the source and the revision entry point", async () => {
+  const { python } = await session();
+  try {
+    python.setMaxActionsPerCall(2, "LoopSpec.max_batch");
+    const capped = await python.run("r = submit_actions(['DOWN'] * 4, stop_on_noop=False)\nprint(r['executed_count'], r['stop_reason'])");
+    assert.match(capped.text,
+      /^2 batch capped at 2 by your orchestration LoopSpec \(global 16\); revise the LoopSpec to change it\./);
+    assert.match(capped.text, /\[env\] executed 2[^\n]*stopped: batch capped at 2 by your orchestration LoopSpec/);
+    python.setMaxActionsPerCall(2, "global");
+    const plain = await python.run("r = submit_actions(['DOWN'] * 4, stop_on_noop=False)\nprint(r['executed_count'], r['stop_reason'])");
+    assert.match(plain.text, /^2 the limit of 2 actions per call was reached/);
+    assert.doesNotMatch(plain.text, /LoopSpec/);
+  } finally { python.close(); }
+});
+
 test("a second consecutive RESET needs confirmation, UNDO is off", async () => {
   const { python, bridge } = await session();
   const out = await python.run("print(submit_actions('RESET')['executed_count'])\nprint(submit_actions('RESET')['stop_reason'])\nprint(submit_actions('UNDO')['stop_reason'])");

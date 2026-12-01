@@ -239,6 +239,28 @@ test("explicit LoopSpec injects LOOP PASS and logs loop_check/pass_result", asyn
   assert.equal(passResult?.max_iterations, 3);
 });
 
+test("the loop line names the LoopSpec batch cap when it narrows the global limit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "loop-capsourceline-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "orchestration", "policy", JSON.stringify({
+    goal: "prove the win condition", max_batch: 2, max_actions_per_pass: 6,
+  }), "", undefined, undefined, { layer: "L5", scope: "game" });
+  const { handlers, python } = setup({ root, harnessProfile: true, noImage: true });
+  const opened = await handlers.before_agent_start({});
+  const text = textOf(opened.message.content);
+  assert.match(text, /LOOP PASS 1\//);
+  assert.match(text, /batch≤2 \(LoopSpec\)/);
+
+  const openRoot = mkdtempSync(join(tmpdir(), "loop-capsourceline-b-"));
+  const openStore = new LayeredComponents(join(openRoot, "harness", "components"));
+  openStore.reflect("add", "orchestration", "policy", JSON.stringify({
+    goal: "prove the win condition", max_actions_per_pass: 6,
+  }), "", undefined, undefined, { layer: "L5", scope: "game" });
+  const openSetup = setup({ root: openRoot, harnessProfile: true, noImage: true });
+  const openedB = await openSetup.handlers.before_agent_start({});
+  assert.doesNotMatch(textOf(openedB.message.content), /batch≤/);
+});
+
 test("only explicit max_batch narrows the action cap and its source is logged", async () => {
   const rootA = mkdtempSync(join(tmpdir(), "loop-cap-a-"));
   const storeA = new LayeredComponents(join(rootA, "harness", "components"));

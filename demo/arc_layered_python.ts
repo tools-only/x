@@ -68,6 +68,7 @@ export class LayeredPython {
   setStateToolVersion(version?: number) { this.stateToolVersion = version; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
+  private batchLimitSource: string | undefined;
   private kernel: PythonKernel;
   private history: Array<Record<string, unknown>> = [];
   private transitionResults: Array<Record<string, unknown>> = [];
@@ -166,8 +167,9 @@ export class LayeredPython {
   }
 
   /** Clamp the per-call action batch limit for the current pass (never exceeds the global hard cap). */
-  setMaxActionsPerCall(limit: number) {
+  setMaxActionsPerCall(limit: number, source?: string) {
     this.maxActionsPerCall = Math.max(1, Math.min(this.config.maxActionsPerCall, Math.floor(limit)));
+    this.batchLimitSource = source;
   }
 
   state(): LayeredState {
@@ -346,7 +348,9 @@ export class LayeredPython {
     if (request.expect != null) this.batchHadExpect = true;
     const refuse = (stopped: string) => { batch.stop_reason ??= stopped; return { stopped }; };
     if (batch.halt) return refuse(`previous_${batch.halt}`);
-    if (batch.executed >= this.maxActionsPerCall) return refuse(`the limit of ${this.maxActionsPerCall} actions per call was reached`);
+    if (batch.executed >= this.maxActionsPerCall) return refuse(this.batchLimitSource === "LoopSpec.max_batch"
+      ? `batch capped at ${this.maxActionsPerCall} by your orchestration LoopSpec (global ${this.config.maxActionsPerCall}); revise the LoopSpec to change it.`
+      : `the limit of ${this.maxActionsPerCall} actions per call was reached`);
     if (raw === "ACTION7" && !this.config.undo) return refuse("UNDO is not available");
     if (this.raw.state === "GAME_OVER" && raw !== "RESET") return refuse("the game is over: only RESET is allowed");
     if (!this.valid(this.raw).includes(raw)) return refuse(`action ${name} is not currently available`);

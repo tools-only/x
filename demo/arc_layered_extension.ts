@@ -3016,9 +3016,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         ? stateToolItem.version : undefined);
       let passActionCap = options.maxActionsPerCall;
       if (currentLoopSpec.max_batch !== undefined) passActionCap = Math.min(passActionCap, currentLoopSpec.max_batch);
-      python.setMaxActionsPerCall(passActionCap);
       const batchLimit = { global_limit: options.maxActionsPerCall, loop_max_batch: currentLoopSpec.max_batch ?? null,
         effective_limit: passActionCap, source: passActionCap < options.maxActionsPerCall ? "LoopSpec.max_batch" : "global" };
+      python.setMaxActionsPerCall(passActionCap, batchLimit.source);
       const batchLimitKey = JSON.stringify(batchLimit);
       if (lastBatchLimit !== batchLimitKey) {
         log("action_batch_limit", { ...batchLimit, level: state.level, step: state.step });
@@ -3048,7 +3048,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           : ""}`
         : "";
       const carried = lastPassResult ? ` | last pass: ${formatPassResult(lastPassResult).split(" | ").slice(1).join(" | ")}` : "";
-      loopLine = `LOOP PASS ${loopPass}/${effective.max_iterations ?? LOOP_LIMITS.max_iterations.default} | ${goalPart}${checkPart}${methodPart}${carried}`;
+      const batchPart = batchLimit.source === "LoopSpec.max_batch" ? ` | batch≤${passActionCap} (LoopSpec)` : "";
+      loopLine = `LOOP PASS ${loopPass}/${effective.max_iterations ?? LOOP_LIMITS.max_iterations.default} | ${goalPart}${checkPart}${methodPart}${carried}${batchPart}`;
       if (effective.completion_check && completionStats.check === effective.completion_check
         && completionStats.level === state.level && completionStats.falseStreak >= 8 && !completionStats.noted) {
         const newStates = levelSteps.filter(f => f.level === state.level && f.new).length;
