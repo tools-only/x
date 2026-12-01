@@ -15,6 +15,11 @@ import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
 import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
+import { projectPolicy } from "./layered_orchestration_projection.ts";
+import { createPolicyCoordinator, type PreparedPolicy } from "./layered_orchestration_coordinator.ts";
+import { createPolicyPersistence } from "./layered_orchestration_persistence.ts";
+import { sourceHash } from "./layered_orchestration_compiler.ts";
+import { POLICY_FORMAT, type ExactRef, type LoopView, type LoopEvent } from "./layered_orchestration_contract.ts";
 import { boardInventory, recordFrameColorChanges } from "./arc_layered_inventory.ts";
 
 import { LayeredArchive, foldRecoverably } from "./arc_layered_archive.ts";
@@ -38,6 +43,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   recoverableFold?: boolean;
   noImage?: boolean;
   harnessProfile?: boolean;
+  orchestrationTs?: boolean;
   primeP1?: boolean;
   primeP2?: boolean;
   primeP3?: boolean;
@@ -56,7 +62,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   observeLimitPerCycle?: number;
   flags?: { expect?: boolean; graph?: boolean; work?: boolean; model?: boolean; tags?: boolean; claims?: boolean } };
 type Python = Pick<LayeredPython, "init" | "run" | "state" | "close" | "takeMiniReview" | "setMaxActionsPerCall" | "runCompletionCheck">
-  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "winTransitions">>;
+  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "winTransitions" | "componentIdentity" | "setComponentPolicy">>;
 type Content = Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 type AttemptMetrics = { py_calls: number; py_errors: number; truncated: number; observe_limits: number; errors: string[] };
 type CycleMetrics = { python_calls: number; observation_calls: number; actions: number; frame_changes: number; errors: number };
@@ -515,6 +521,58 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const components = options.harnessProfile || primeP1 || primeP2 || primeP3 || primeP4
     ? new LayeredComponents(join(store, "components"))
     : undefined;
+  const tsEnabled = Boolean(options.harnessProfile && (options.orchestrationTs ?? process.env.ARC_LAYERED_ORCHESTRATION_TS === "1"));
+  const exact = (item: Component): ExactRef => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash });
+  const eligibleComponents = () => components?.list().filter(item => !item.retired && !["dormant", "variant_broken", "semantic_suspect", "quarantined"].includes(item.status ?? "")) ?? [];
+  let policyCoordinator: ReturnType<typeof createPolicyCoordinator> | undefined;
+  let policyEvent = 0, policyLevel = 0;
+  let nativeBaseline: string[] = [];
+  function policyView(): LoopView {
+    const s = python.state();
+    return { level: s.level, pass: loopPass, lastPass: { failures: passFailures, new_states: passNewStates, no_progress: passNewStates === 0, completed: s.state === "WIN" },
+      budget: { actionsLeft: s.budget_left ?? 0, passActionsLeft: Math.max(0, (currentLoopSpec.max_actions_per_pass ?? 12) - passActions), timeLeftMs: Math.max(0, options.segmentSeconds * 1000 - (Date.now() - segmentStart)) },
+      components: eligibleComponents().map(exact), outputs: {} };
+  }
+  function syncPolicyTools() {
+    const effective = policyCoordinator?.current()?.effective;
+    const cap = effective ? Math.min(options.maxActionsPerCall, effective.flow.maxActionsPerPass - passActions, python.state().budget_left ?? options.maxActionsPerCall) : options.maxActionsPerCall;
+    python.setComponentPolicy?.({ allow: effective?.use.tools.componentAllow ?? null, maxActionsPerCall: Math.max(0, cap) });
+    if (nativeBaseline.length && pi.setActiveTools) pi.setActiveTools(effective
+      ? [...effective.use.tools.nativeAllow, ...effective.use.tools.componentAllow.map(ref => ref.name)].filter(name => nativeBaseline.includes(name)) : nativeBaseline);
+  }
+  function initializePolicy(ctx: any) {
+    if (!tsEnabled || policyCoordinator) return;
+    nativeBaseline = pi.getActiveTools?.() ?? [];
+    const persistence = createPolicyPersistence({ entries: () => ctx?.sessionManager?.getEntries?.() ?? [], append: (kind, data) => pi.appendEntry(kind, data) });
+    policyCoordinator = createPolicyCoordinator({ persistence,
+      eligible: () => eligibleComponents().map(exact),
+      sourceValid: (ref, level) => eligibleComponents().some(item => item.kind === ref.kind && item.name === ref.name && item.version === ref.version && item.hash === ref.hash && item.format === POLICY_FORMAT
+        && sourceHash(`${POLICY_FORMAT}\0${item.body}`) === ref.hash
+        && (item.scope === "game" || components?.stats(item.kind, item.name)?.updated_level === level)),
+      bounds: () => ({ nativeAllowed: nativeBaseline, nativeRequired: ["reflect_component", "read_component"].filter(name => nativeBaseline.includes(name)), componentsAllowed: eligibleComponents().filter(item => item.kind === "tool").map(item => item.name), maxActionsPerPass: currentLoopSpec.max_actions_per_pass ?? 12, maxActionsPerCall: options.maxActionsPerCall, remainingPassActions: policyView().budget.passActionsLeft }),
+      emit: log });
+    policyEvent = policyCoordinator.eventCursor();
+    policyLevel = python.state().level;
+    syncPolicyTools();
+  }
+  async function consumePolicy(kind: LoopEvent["kind"]) {
+    if (!policyCoordinator) return;
+    const state = python.state();
+    const stopped = Boolean(endReason || lastStop === "error" || lastStop === "length" || state.state === "WIN" || state.budget_left === 0 || state.level_budget_left === 0);
+    try { await policyCoordinator.consume({ id: ++policyEvent, kind: state.level !== policyLevel ? "level_changed" : kind }, policyView(), { safe: true, stopped, level: state.level }); }
+    catch (error) { log("orchestration_boundary_error", { error: String(error) }); }
+    policyLevel = state.level;
+    syncPolicyTools();
+  }
+  if (tsEnabled) {
+    python.componentIdentity = name => { const item = components?.current("tool", name); return item ? exact(item) : undefined; };
+    pi.on("turn_end", async () => { await consumePolicy("tools_completed"); });
+    pi.on("tool_call", event => {
+      syncPolicyTools();
+      const policy = policyCoordinator?.current()?.effective;
+      if (policy && !policy.use.tools.nativeAllow.includes(event.toolName) && !policy.use.tools.componentAllow.some(ref => ref.name === event.toolName)) return { block: true, reason: "Tool excluded by active orchestration policy" };
+    });
+  }
   const publicationJournal = join(store, "tool-publication-pending.json");
   function recoverToolPublication() {
     if (!components || !existsSync(publicationJournal)) return;
@@ -613,7 +671,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     return (bucket.correct / Math.max(1, bucket.tested)) >= 0.7;
   }
   function deriveOrchestration(state: LayeredState, live: Component[], strategyBroken = false) {
-    const orchItem = live.find(item => item.kind === "orchestration");
+    const orchItem = live.find(item => item.kind === "orchestration" && item.format !== POLICY_FORMAT);
     const parsed = orchItem ? parseOrchestrationBody(orchItem.body) : {};
     const orchStats = orchItem ? components?.stats("orchestration", orchItem.name) : undefined;
     const orchUpdatedStep = orchStats && orchStats.updated_level === state.level ? orchStats.updated_step : -1;
@@ -649,7 +707,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       discovery: activeDiscovery ? { ...discovery!, followups: followed } : undefined };
   }
   function deriveLoopSpec(live: Component[]): LoopSpec {
-    const orchItem = live.find(item => item.kind === "orchestration");
+    const orchItem = live.find(item => item.kind === "orchestration" && item.format !== POLICY_FORMAT);
     const parsed = orchItem ? parseLoopSpec(orchItem.body) : undefined;
     return effectiveLoopSpec(primeP3 && orchItem?._host?.binding_state === "invalid_fallback" && compiledLoop
       ? { ...parsed, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check,
@@ -662,7 +720,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let consultTool: any;
   function refreshLoopBinding() {
     if (!primeP3 || !components) return;
-    const item = components.list("orchestration").find(entry => entry.status !== "dormant" && entry.status !== "variant_broken");
+    const item = components.list("orchestration").find(entry => entry.format !== POLICY_FORMAT && entry.status !== "dormant" && entry.status !== "variant_broken");
     if (!item) { compiledLoop = undefined; return; }
     const parsed = parseLoopSpec(item.body);
     const invalidJson = item.body.trim().startsWith("{") && Object.keys(parsed).length === 0;
@@ -2062,6 +2120,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     sources: Type.Optional(Type.Array(Type.String())),
     scope: Type.Optional(Type.Union([Type.Literal("level"), Type.Literal("game")])),
     layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
+    format: Type.Optional(Type.Literal("loop-policy-ts-v1")),
     name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()), version: Type.Optional(Type.Number()),
     verify: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Object({ when: Type.String(), assert: Type.String() })]),
       { description: "Optional verify rules: either {when, assert} (auto-formatted to '(assert) if (when) else None') or a 1-line Python expr over t returning True/False/None (return None for non-matching transitions)." })) });
@@ -2078,7 +2137,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const readSchema = Type.Object({ kind: Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("orchestration")]),
     name: Type.String(), version: Type.Optional(Type.Number()) });
   if (components) pi.registerTool({ name: "read_component", label: "read_component", executionMode: "sequential",
-    description: "Read one versioned component body, especially a skill when its index is relevant.",
+    description: tsEnabled ? "Read a versioned component. Read orchestration/typescript_contract for the on-demand TypeScript native-loop ABI and publication contract." : "Read one versioned component body, especially a skill when its index is relevant.",
     parameters: readSchema,
     async execute(_id, params) {
       consecutiveLengthStops = 0;
@@ -2088,13 +2147,38 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const evolutionEnabled = options.evolution ?? Boolean(options.harnessProfile);
 
   async function executeReflectComponent(
-    params: { op: ReflectOp; kind: string; name: string; body?: string; summary?: string; version?: number; verify?: Record<string, VerifyRuleInput>; scope?: Component["scope"]; layer?: Component["layer"]; sources?: string[] },
+    params: { op: ReflectOp; kind: string; name: string; format?: typeof POLICY_FORMAT; body?: string; summary?: string; version?: number; verify?: Record<string, VerifyRuleInput>; scope?: Component["scope"]; layer?: Component["layer"]; sources?: string[] },
     source: "parent" | "evolution",
   ): Promise<{ ok: boolean; text: string; label?: string }> {
     if (!components) return { ok: false, text: "components disabled" };
 
     if (!["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(params.kind)) return { ok: false, text: "invalid component kind" };
     const existing = components.current(params.kind as Kind, params.name);
+    if (params.format && params.kind !== "orchestration") return { ok: false, text: "TypeScript format requires orchestration kind" };
+    const restoredPolicy = params.kind === "orchestration" && params.op === "restore" && params.version
+      ? components.read("orchestration", params.name, params.version) : undefined;
+    const policyFormat = params.format ?? restoredPolicy?.format ?? existing?.format;
+    if (policyFormat === POLICY_FORMAT) {
+      if (!tsEnabled || !policyCoordinator) return { ok: false, text: "TypeScript orchestration is not enabled or initialized" };
+      try {
+        const publishes = !["retire", "demote"].includes(params.op);
+        const body = restoredPolicy?.body ?? params.body ?? existing?.body;
+        let prepared: PreparedPolicy | undefined;
+        if (publishes) {
+          if (!body) throw Error("TypeScript orchestration requires source");
+          prepared = await policyCoordinator.prepare(body, policyView());
+        }
+        const item = components.reflect(params.op, "orchestration", params.name, params.body, params.summary, params.version, undefined,
+          { format: POLICY_FORMAT, scope: params.scope ?? restoredPolicy?.scope ?? existing?.scope ?? "level", layer: "L5" });
+        const st = safeState();
+        components.recordChange(item.kind, item.name, st.level, st.step);
+        if (existing) policyCoordinator.invalidate(exact(existing));
+        if (prepared) policyCoordinator.stage(exact(item), prepared);
+        syncPolicyTools();
+        log("component_change", { op: params.op, component_kind: item.kind, name: item.name, version: item.version, format: item.format, level: st.level, step: st.step, source });
+        return { ok: true, text: `orchestration/${item.name} v${item.version} ${prepared ? "staged for native boundary" : "inactive"}` };
+      } catch (error) { return { ok: false, text: String(error) }; }
+    }
     const strategyCard = params.kind === "memory" && (params.layer ?? existing?.layer) === "L4" && (params.scope ?? existing?.scope ?? "level") === "level";
     const currentState = safeState();
     const strategyStats = strategyCard && existing ? components.stats("memory", params.name) : undefined;
@@ -2228,6 +2312,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     source: "parent" | "evolution",
   ): { ok: boolean; text: string } {
     if (!components) return { ok: false, text: "components disabled" };
+    if (tsEnabled && params.kind === "orchestration" && params.name === "typescript_contract" && params.version === undefined) {
+      return { ok: true, text: readFileSync(new URL("./prompts/layered_orchestration_typescript.md", import.meta.url), "utf8")
+        + "\n```typescript\n" + readFileSync(new URL("./layered_orchestration_abi.d.ts", import.meta.url), "utf8") + "\n```" };
+    }
     try {
       const item = params.version ? components.read(params.kind as Kind, params.name, params.version)
         : components.current(params.kind as Kind, params.name);
@@ -2695,6 +2783,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     segment += 1; segmentStart = Date.now(); segmentTokens = 0; segmentActions = 0; idle = 0;
     actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false;
     endReason = lastStop = undefined;
+    initializePolicy(ctx);
     const batch = pending;
     const pendingHostBriefing = hostReframerBriefing;
     hostReframerBriefing = "";
@@ -3009,7 +3098,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         messages = compacted;
       }
     }
-    if (components && messages.length > 0) {
+    if (components && messages.length > 0 && !policyCoordinator?.current()) {
       const lastIdx = messages.length - 1;
       const lastMsg = messages[lastIdx];
       if (lastMsg && Array.isArray(lastMsg.content)) {
@@ -3216,6 +3305,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (matched) log("live_injected", { component_kind: item.kind, layer: item.layer ?? null, scope: item.scope, status: item.status, name: item.name, version: item.version, decision: decision + 1 });
       }
     }
+    // Context hooks may receive their previous output. Replace only our dedicated
+    // text parts, never canonical observation or user-authored text.
+    messages = messages.map(message => Array.isArray(message.content) ? { ...message,
+      content: message.content.filter((part: any) => !(part.type === "text" && part.text?.startsWith("## ORCHESTRATION TS "))) } : message);
+    const policyRecord = policyCoordinator?.current();
+    if (components && policyRecord && messages.length) {
+      try {
+        const projected = projectPolicy({ policy: policyRecord.effective,
+          read: ref => { const item = components.read(ref.kind, ref.name, ref.version); if (item.hash !== ref.hash) throw Error("Policy projection reference mismatch"); return item.body; },
+          maxChars: 6000, statusLine: `## ORCHESTRATION TS ${policyRecord.source.name}@${policyRecord.source.version} revision=${policyRecord.revision}` });
+        const last = messages.length - 1, message = messages[last];
+        if (Array.isArray(message.content)) messages = messages.map((row, i) => i === last
+          ? { ...row, content: [...row.content, { type: "text", text: projected.text }] } : row);
+      } catch (error) {
+        policyCoordinator?.disable(`projection failed: ${String(error)}`);
+        syncPolicyTools();
+        log("orchestration_projection_error", { error: String(error) });
+      }
+    }
     latestContextEstimate = messages.reduce((sum, message) => sum + estimateTokens(message), 0);
     write("context.jsonl", { t: new Date().toISOString(), segment, decision: decision + 1,
       total_estimate: latestContextEstimate,
@@ -3230,6 +3338,14 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     requestContextEstimate = currentEst;
     latestContextEstimate = undefined;
     const payload = event.payload as Record<string, any>;
+    const policyRecord = policyCoordinator?.current();
+    if (policyRecord) {
+      const serialized = JSON.stringify(payload.messages ?? payload.input ?? []);
+      const marker = `## ORCHESTRATION TS ${policyRecord.source.name}@${policyRecord.source.version} revision=${policyRecord.revision}`;
+      log("orchestration_provider_request", { revision: policyRecord.revision, source: policyRecord.source,
+        projected: serialized.includes(marker), stage: "before_provider_request",
+        tools: (payload.tools ?? []).map((tool: any) => tool.function?.name ?? tool.name).filter(Boolean) });
+    }
     if (!options.outputTokens) return;
     const key = ctx.model?.api?.includes("responses") ? "max_output_tokens" : "max_completion_tokens" in payload ? "max_completion_tokens" : "max_tokens";
     for (const name of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) delete payload[name];
@@ -3321,6 +3437,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (passActions >= cap || terminal) await closeLoopPass(state, ctx);
     }
     if (endReason) return;
+    if (policyCoordinator?.current()?.effective.flow.onSettle === "settle") return;
     idle += 1;
     return { continue: true, entries: [...event.entries, { type: "custom_message", customType: STATE_TYPE,
       content: content(null, true), display: false }] };

@@ -2,6 +2,8 @@
 
 # 延后待办：ARC 边界与 Auto-Research 模式
 
+2026-12-01 L5 同一 Agent 原生 loop 策略设计获认可，创作语言选定 TypeScript；[实施计划](superpowers/plans/2026-12-01-typescript-native-loop-orchestration.md) 已编写，尚未实施或运行。A 的适配器边界与 D 的压缩后连续性列入验收；B/C 自动子工作流未纳入本版，四项均保持开放。设计与实验记录见 [L5 方案](plans/2026-12-01-l5-phase-contract-orchestration.md)。
+
 2026-11-29 Layered ARC 三阶段优化设计已修订。先单独验证工具结果折叠不会重新展开，再校准 AZ/Qwen 网关并评估按动作周期和水位批量裁剪 reasoning。D 仍待验证最终请求的前缀、缓存成本及假设和反证的连续性。动作周期结算与 TASK 内发布仍是独立阶段。A、D 保持开放。见[开发方案](plans/2026-11-29-layered-arc-runtime-optimization.md#a-在动作周期边界批量裁剪旧-thinking)。
 
 2026-11-26 layered/Qwen 27B 在线自进化切片已作本地实现与 scripted 接线检查。同轮写入 claim 后实际动作命中、驱逐滞回定向检查和过关复盘关号已留证；真实 provider 的跨压缩假设/反证保留、自主采用与净收益未测。A/C/D 保持开放，见[本轮变更记录](plans/2026-11-26-arc-qwen27b-online-self-evolution.md)。

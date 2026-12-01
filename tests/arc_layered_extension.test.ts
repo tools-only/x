@@ -12,7 +12,9 @@ function setup(overrides: Record<string, unknown> = {}) {
   const handlers: Record<string, any> = {}, sent: any[] = [], entries: any[] = [], tools: Record<string, any> = {};
   const pi: any = { on: (name: string, handler: any) => { handlers[name] = handler; }, registerTool: (definition: any) => { tools[definition.name] = definition; },
     sendMessage: (message: any, options: any) => sent.push({ message, options }),
-    appendEntry: (type: string, data: any) => entries.push({ type, data }) };
+    appendEntry: (type: string, data: any) => entries.push({ type: "custom", customType: type, data }),
+    getActiveTools: () => pi.activeTools ?? Object.keys(tools),
+    setActiveTools: (names: string[]) => { pi.activeTools = names; } };
   const game: any = { level: 1, levels_completed: 0, win_levels: 3, state: "NOT_FINISHED", step: 0, actions_used: 0, budget_left: 40,
     valid_actions: ["UP", "RESET"], frame: grid, stale_steps: 0 };
   const python: any = { next: null, nextError: null, runs: 0, init: async () => game, state: () => game, setMaxActionsPerCall(n: number) { this.lastMaxActions = n; }, takeMiniReview: () => { const review = game.mini_review; game.mini_review = null; return review; }, close() {},
@@ -43,6 +45,66 @@ const say = (text: string, extra = {}) => ({ type: "message_end", message: { rol
   usage: { input: 10, output: 5, totalTokens: 15 }, ...extra } });
 const settle = { type: "agent_before_settle", outcome: "completed", entries: [], continue: false };
 const textOf = (content: any[]) => content.filter(part => part.type === "text").map(part => part.text).join("\n");
+
+test("TypeScript orchestration stages then controls native settlement and projection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-policy-"));
+  const h = setup({ root, harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {n:0};}
+export function reduce(e:LoopEvent,s:{n:number},v:LoopView):PolicyResult{return {state:{n:s.n+1},policy:{use:{},flow:{onSettle:"settle"}}};}`;
+  const result = await h.tools.reflect_component.execute("publish", { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body });
+  assert.equal(result.isError, undefined, textOf(result.content));
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "policy")?.format, "loop-policy-ts-v1");
+  assert.match(textOf(result.content), /staged/);
+  assert.equal(h.rows("orchestration_applied").length, 0);
+  await h.handlers.turn_end({}, {});
+  const render = () => h.handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "canonical observation" }] }] }, {}).messages;
+  const rendered = render();
+  assert.match(JSON.stringify(rendered), /ORCHESTRATION TS/);
+  const repeated = h.handlers.context({ messages: rendered }, {}).messages;
+  assert.equal((JSON.stringify(repeated).match(/## ORCHESTRATION TS/g) ?? []).length, 1);
+  h.handlers.before_provider_request({ payload: { messages: repeated, tools: [] } }, {});
+  assert.equal(h.rows("orchestration_provider_request").length, 1);
+  render();
+  assert.equal(h.rows("orchestration_applied").length, 1);
+  assert.equal(await h.handlers.agent_before_settle({ ...settle }, {}), undefined);
+});
+
+test("policy projection preserves user text with a matching public heading", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const text = "## ORCHESTRATION TS user-authored note";
+  const result = h.handlers.context({ messages: [{ role: "user", content: [{ type: "text", text }] }] }, {});
+  assert.ok(JSON.stringify(result.messages).includes(text));
+});
+
+test("TypeScript pass cap closes the pass and delivers pass_closed facts", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true, evolution: false });
+  await h.handlers.before_agent_start({}, {});
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {closed:false};}
+export function reduce(e:LoopEvent,s:{closed:boolean},v:LoopView):PolicyResult{return {state:{closed:e.kind==="pass_closed",failures:v.lastPass.failures},policy:{use:{},flow:{onSettle:"inherit",maxActionsPerPass:1}}};}`;
+  const published = await h.tools.reflect_component.execute("publish", { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body });
+  assert.equal(published.isError, undefined, textOf(published.content));
+  await h.handlers.turn_end({}, {});
+  h.handlers.turn_start();
+  h.python.next = batch({ executed: 1, actions: ["UP"] });
+  await h.call();
+  await h.handlers.agent_before_settle({ ...settle }, {});
+  assert.equal(h.rows("pass_result").length, 1);
+  const record = h.entries.filter((entry: any) => entry.customType === "layered-orchestration-state").at(-1);
+  assert.ok(JSON.stringify(record).includes('"closed":true'));
+});
+
+test("TypeScript policy exposes an on-demand contract", async () => {
+  const h = setup({ harnessProfile: true, orchestrationTs: true });
+  await h.handlers.before_agent_start({}, {});
+  const contract = await h.tools.read_component.execute("contract", { kind: "orchestration", name: "typescript_contract" });
+  assert.equal(contract.isError, undefined);
+  assert.match(textOf(contract.content), /initialState/);
+  assert.match(textOf(contract.content), /@harness\/orchestration/);
+});
 
 test("strategy is prioritized, skill summary is visible and contradiction folds strategy", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-panel-"));

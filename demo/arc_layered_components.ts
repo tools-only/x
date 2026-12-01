@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { POLICY_FORMAT, SOURCE_BYTES } from "./layered_orchestration_contract.ts";
+
+type SourceFormat = typeof POLICY_FORMAT;
+const validFormat = (kind: Kind, format: unknown) => format === undefined || kind === "orchestration" && format === POLICY_FORMAT;
 
 export type Kind = "memory" | "skill" | "prompt" | "subagent" | "tool" | "orchestration";
 export type VerifyRuleInput = string | { when: string; assert: string };
 export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "probation" | "semantic_suspect" | "quarantined" | "review_due" | "variant_broken" | "dormant";
 export interface SkillAdmissionResult { admissible: boolean; surface: "active_panel" | "index_only" | "suppressed"; reason: string; conflictsWith?: string }
-export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
+export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
 export type HostBindingMeta = {
   refs?: Array<{ kind: Kind; name: string; version?: number; callable?: string; resolved: boolean }>;
@@ -41,10 +45,10 @@ const LIMIT: Record<Kind, number> = { memory: 2400, skill: 4000, prompt: 600, su
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
 const nowIso = () => new Date().toISOString();
-const digest = (body: string, verify?: Record<string, string>) => {
+const digest = (body: string, verify?: Record<string, string>, format?: SourceFormat) => {
   const entries = verify ? Object.entries(verify).sort(([a], [b]) => a.localeCompare(b)) : [];
   const payload = entries.length ? `${body}\0${JSON.stringify(entries)}` : body;
-  return createHash("sha256").update(payload).digest("hex");
+  return createHash("sha256").update(format === undefined ? payload : `${format}\0${payload}`).digest("hex");
 };
 function scanTopLevel(expr: string): { hasIfElse: boolean; hasOr: boolean; andClauses: string[] } {
   let depth = 0;
@@ -258,8 +262,8 @@ export class LayeredComponents {
   read(kind: Kind, name: string, version: number): Component {
     if (!NAME.test(name) || !Number.isInteger(version) || version < 1) throw Error("invalid component reference");
     const component = JSON.parse(readFileSync(this.path(kind, name, version), "utf8")) as Component;
-    const hash = digest(component.body, component.verify);
-    if (component.kind !== kind || component.name !== name || component.version !== version || component.hash !== hash)
+    const hash = digest(component.body, component.verify, component.format);
+    if (!validFormat(kind, component.format) || component.kind !== kind || component.name !== name || component.version !== version || component.hash !== hash)
       throw Error("component version failed integrity check");
     return { ...component, id: this.key(kind, name) };
   }
@@ -292,7 +296,7 @@ export class LayeredComponents {
         { status: failed ? "contradicted" : "confirmed", _host: item._host });
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
-          verify?: Record<string, VerifyRuleInput>, metadata?: { layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
+          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
     if (!NAME.test(name)) throw Error("component name must be lowercase letters, digits or underscore");
     if (metadata?.scope && !["level", "game"].includes(metadata.scope)) throw Error("invalid component scope");
     if (metadata?.layer && !/^L[1-5]$/.test(metadata.layer)) throw Error("invalid component layer");
@@ -308,7 +312,10 @@ export class LayeredComponents {
     }) : [];
     if (op === "merge" && !sources.length) throw Error("merge requires sources and replacement body");
     let retired = op === "retire";
+    let format = metadata?.format;
+    if (!validFormat(kind, format)) throw Error("invalid component source format");
     if ((retired || op === "promote" || op === "demote") && current) {
+      format = current.format;
       body = current.body;
       summary = current.summary;
       verify = current.verify;
@@ -317,19 +324,23 @@ export class LayeredComponents {
       if (!version) throw Error("restore requires a version");
       const prior = this.read(kind, name, version);
       body = prior.body;
+      format = prior.format;
       summary = prior.summary;
       verify = prior.verify;
       retired = Boolean(prior.retired);
       metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level };
     }
-    if (!body?.trim() || body.length > LIMIT[kind]) throw Error(`${kind} body must have 1–${LIMIT[kind]} characters`);
+    if (format === POLICY_FORMAT) {
+      if (!body?.trim() || Buffer.byteLength(body, "utf8") > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);
+    } else if (!body?.trim() || body.length > LIMIT[kind]) throw Error(`${kind} body must have 1–${LIMIT[kind]} characters`);
     if (kind === "skill" && !summary.trim()) throw Error("skill needs a one-line summary");
     if (summary.includes("\n")) throw Error("summary must be one line");
     const clean = cleanVerify(kind, verify);
     const next = (current?.version ?? 0) + 1;
     const component: Component = { layer: metadata?.layer ?? current?.layer ?? (kind === "orchestration" ? "L5" : undefined), scope: current?.scope ?? (kind === "tool" || kind === "skill" || kind === "orchestration" ? "game" : "level"), status: op === "revise" || op === "merge" ? "active" : current?.status ?? "active", last_promoted_level: current?.last_promoted_level, ...metadata, ...(op === "promote" ? { scope: "game" as const, status: "provisional" as const } : op === "demote" ? { scope: "level" as const, status: "dormant" as const } : {}), id: this.key(kind, name), kind, name, version: next, body,
       ...(retired ? { retired: true } : {}),
-      summary: summary.slice(0, 120), ...(clean ? { verify: clean } : {}), hash: digest(body, clean) };
+      ...(format ? { format } : {}),
+      summary: summary.slice(0, 120), ...(clean ? { verify: clean } : {}), hash: digest(body, clean, format) };
     {
       component.when = /^\s*#?\s*when:[ \t]*(.+)$/mi.exec(body)?.[1].trim().slice(0, 120);
       component.out_branch = /^\s*#?\s*out\/branch:[ \t]*(.+)$/mi.exec(body)?.[1].trim().slice(0, 120);
