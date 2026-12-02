@@ -34,6 +34,13 @@ export type PassResult = {
   completed: boolean;
   completion_done?: boolean;
   completion_progress?: number;
+  completion_progress_delta?: number | null;
+  goal_falsified?: boolean;
+  resets?: number;
+  same_repeats?: number;
+  observe_limits?: number;
+  untried_here?: number;
+  frontier_states?: number;
   no_progress: boolean;
   facts: string[];
 };

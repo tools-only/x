@@ -113,23 +113,16 @@ the start of every call:
   out softly after 30 seconds; an uninterruptible cell can still force a kernel restart.
 
 ## Working method
-1. Look at the latest delta first: use `transition_report()` or an active state `@tool` before repeating a board scan.
-   Keep reusable, compact working state in `memo` when a kernel restart would otherwise lose it.
-2. Separate controls, constraints, completion criteria, and possible subgoals. Compare actions from their recorded
-   precondition state; fixed display changes alone are not evidence that the action advanced the objective.
-3. After a novel state, test a continuation from that state before resetting. One local change cannot establish a
-   universal exclusion; use a short discriminating probe to distinguish competing explanations.
+1. **Goal & Progress Orientation**: Every level requires discovering both *how actions transform state* and *what observable invariant triggers completion*. Once candidate target or progress evidence emerges, materialize a read-only `completion_check` (`{"done": bool, "progress": number}`) and treat `GOAL HYPOTHESIS FALSIFIED` (`done=True` without `level_up`) as immediate falsification.
+2. **Efficiency-Grounded `RESET` & Tiered Divergence**: Switching hypotheses normally means choosing a different action or continuation from the current state or an unsaturated `GRAPH FRONTIER` node. Contrast in-place/`GRAPH FRONTIER` continuation against `RESET` (1 action + replay cost + lost depth, estimable with `checkpoint_plan`). Use `RESET` deliberately when states are irreversible, `RESET + replay` is strictly shorter, or baseline isolation is needed—and before resetting, identify the post-reset divergence point or new hypothesis so resets do not replay known edges unchanged.
+3. **Information-Gain Coupling**: Check `STATE DIGEST`, `GRAPH FRONTIER`, and `transition_report()` before scanning raw grids. When static inspection no longer separates competing explanations, take a bounded 1–3 step discriminating frontier probe or offload repeated queries into a read-only `@tool` (`state_tool`).
 {{?model}}
-4. Publish a reusable read-only `@tool` for repeated state queries. Write `work/model.py` only when observed
-   transitions support a forecast; use the host back-test as evidence before planning within the model.
-5. Send verified routes with tight `expect=`; on SURPRISE, a failed check, or GAME_OVER, inspect the contradiction
-   before acting. Recheck any carried method against new-level evidence.
+4. **Offload, Guard & Verify**: Publish zero-arg `@tool`s for repeated queries, `# role: preflight` 2-arg `(frame, action)` guards for recurring hazard checks, and `work/model.py` only when forward trajectory prediction across turns warrants it. Send verified routes with tight `expect=`; inspect contradictions (`SURPRISE`, failed checks, `GAME_OVER`, or `GOAL HYPOTHESIS FALSIFIED`) before acting.
 {{/model}}
 {{?no_model}}
-4. Publish a reusable read-only `@tool` for repeated state queries. Keep the current control and goal hypotheses
-   tied to observed transitions, and revise them on contradiction.
-5. Prefer short batches with tight `expect=`; on a level change or GAME_OVER, inspect the new state before acting.
-{{/no_model}}
+4. **Offload, Guard & Verify**: Publish zero-arg `@tool`s for repeated queries and `# role: preflight` 2-arg `(frame, action)` guards for recurring hazard checks. Prefer short batches with tight `expect=`; on contradiction, level change, or `GAME_OVER`, inspect new evidence before acting.
+{{/model}}
+5. **Combinatorial Escalation & Cross-Level Composition**: When multiple single-factor strategies fail on a hard level, synthesize shared hidden assumptions across attempts (ordering/preconditions, multi-entity coupling, delayed/resource effects, or `cross_level_delta`) or invoke `consult("reframer", ..., allow_inspect=true)` for clean-context hypothesis generation. Carry verified mechanics and `completion_check` into the next level as testable priors.
 
 ## ACTIVE HARNESS
 Boundary audits may refresh this panel after a level change, failure, stall, or loop brake.
@@ -139,6 +132,6 @@ Boundary audits may refresh this panel after a level change, failure, stall, or 
 - Use a current, checked `STATE DIGEST` when it answers the question. If it conflicts with live evidence, report the
   conflict and stop relying on that tool.
 - When `REFRAME RECOMMENDED` appears or observations repeatedly reach their limit without progress, call
-  `consult("reframer", ...)` for alternative explanations and a discriminating probe.
+  `consult("reframer", ..., allow_inspect=true)` for cross-attempt combinatorial explanations and a divergence probe.
 - Read an indexed SKILL only when its condition fits and it is bound. Combine necessary checks within the
   per-turn observation limit; act when the evidence supports a probe.

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
 import test from "node:test";
-import { compactHistory, compressedTrajectory, evict, extractTags, fold, foldPreActionObservations, framePng, installLayered, MEMORY_TYPE, NOTEBOOK_TYPE, renderDecisionWindow, STATE_TYPE, structuralSnapshot } from "../demo/arc_layered_extension.ts";
+import { compactHistory, compressedTrajectory, computeResetAudit, evict, extractTags, fold, foldPreActionObservations, framePng, installLayered, MEMORY_TYPE, NOTEBOOK_TYPE, renderDecisionWindow, STATE_TYPE, structuralSnapshot } from "../demo/arc_layered_extension.ts";
 
 const grid = Array.from({ length: 64 }, () => Array(64).fill(0));
 
@@ -3787,5 +3787,201 @@ export function reduce():PolicyResult{return {state:{},policy:{use:{},flow:{onSe
   } finally {
     if (prev === undefined) delete process.env.ARC_LAYERED_GRAPH_FRICTION;
     else process.env.ARC_LAYERED_GRAPH_FRICTION = prev;
+  }
+});
+
+test("Slice 1: computeResetAudit, goal_hypothesis_falsified, and expanded L5 PassFacts work end-to-end", async () => {
+  const audit = computeResetAudit([
+    { step: 1, action: "UP", tries: 1, same: false, last_try: 0, new: true, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+    { step: 2, action: "RESET", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+    { step: 3, action: "UP", tries: 2, same: true, last_try: 1, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+    { step: 4, action: "DOWN", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: false, death: true, level_up: false, claims_failed: [], claims_held: [] },
+    { step: 5, action: "RESET", tries: 2, same: false, last_try: 0, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+  ] as any, 1);
+  assert.ok(audit);
+  assert.equal(audit.voluntaryResets, 1);
+  assert.equal(audit.medianDepth, 1);
+  assert.equal(audit.postResetSameBeforeNew, 1);
+  assert.match(audit.line, /RESET_AUDIT \(L1\): voluntary_resets=1, median_depth=1, post_reset_same_before_new=1/);
+
+  const root = mkdtempSync(join(tmpdir(), "slice1-passfacts-"));
+  const { handlers, entries, tools, game, python, rows, call } = setup({
+    root, harnessProfile: true, orchestrationTs: true, primeP1: true, evolution: false, noImage: true,
+  });
+  python.run = async () => {
+    mkdirSync(join(root, "work", "lib"), { recursive: true });
+    writeFileSync(join(root, "work", "lib", "goal_probe.py"), "def goal_probe():\n    return {'done': False, 'progress': 1}\n");
+    python.runs += 1;
+    return {
+      text: "ok", truncated: false, acted: python.next, images: [], metrics: {},
+      steps: python.next?.steps ?? [],
+      ...(python.next ? {} : {
+        decoratedTools: ["goal_probe"],
+        trialCalls: [{ name: "goal_probe", index: 0, ok: true, output: { done: false, progress: 1 } }],
+      }),
+    };
+  };
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  python.next = null;
+  await call();
+
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {};}
+export function reduce(e:LoopEvent,s:unknown,v:LoopView):PolicyResult{return {state:v.lastPass,policy:{use:{},flow:{onSettle:"inherit",maxActionsPerPass:2}}};}`;
+  const pub = await tools.reflect_component.execute("policy", {
+    op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body,
+  }, undefined, undefined, {});
+  assert.equal(pub.isError, undefined, textOf(pub.content));
+  await handlers.turn_end({}, {});
+
+  handlers.turn_start();
+  game.step = 2; game.actions_used = 2; game.untried_here_count = 2; game.frontier_states_count = 3;
+  python.nextCompletion = { done: true, progress: 3 };
+  python.next = batch({
+    executed: 2,
+    actions: ["RESET", "UP"],
+    steps: [
+      { step: 1, action: "RESET", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+      { step: 2, action: "UP", tries: 2, same: true, last_try: 1, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+    ],
+  });
+  await call();
+  await handlers.agent_before_settle({ ...settle }, {});
+  const opened = await handlers.before_agent_start({});
+  assert.match(textOf(opened.message.content), /GOAL HYPOTHESIS FALSIFIED: completion_check\(goal_probe\) returned done=True/);
+  assert.ok(rows("goal_hypothesis_falsified").length >= 1);
+
+  const record = entries.filter((entry: any) => entry.customType === "layered-orchestration-state").at(-1);
+  const policyState = JSON.parse(record.data.payload).state;
+  assert.equal(policyState.resets, 1);
+  assert.equal(policyState.same_repeats, 1);
+  assert.equal(policyState.untried_here, 2);
+  assert.equal(policyState.frontier_states, 3);
+  assert.equal(policyState.completion_done, true);
+  assert.equal(policyState.goal_falsified, true);
+});
+
+test("Slice 2: consult with allow_inspect=true delivers cross-attempt facts, runs read-only python_inspect, caps rounds, and tracks budget", async () => {
+  const prevLimit = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+  const prevRoot = process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT;
+  try {
+    const root = mkdtempSync(join(tmpdir(), "slice2-consult-inspect-"));
+    const { handlers, tools, game, python, rows, call } = setup({
+      root, harnessProfile: true, orchestrationTs: true, evolution: false, noImage: true,
+    });
+    const inspectOpts: any[] = [];
+    python.run = async (code: string, _signal?: unknown, opts?: any) => {
+      python.runs += 1;
+      if (opts?.forbidActions) {
+        inspectOpts.push({ code, opts });
+        return { text: "graph_edges=2", truncated: false, acted: null, images: [], metrics: {} };
+      }
+      return {
+        text: "ok", truncated: false, acted: python.next, images: [], metrics: {},
+        steps: python.next?.steps ?? [],
+      };
+    };
+
+    await handlers.before_agent_start({});
+    handlers.turn_start();
+    game.step = 1; game.actions_used = 1;
+    python.next = batch({
+      executed: 1, actions: ["UP"],
+      steps: [{ step: 1, action: "UP", tries: 1, same: false, last_try: 0, new: true, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] }],
+    });
+    await call();
+
+    handlers.turn_start();
+    game.step = 3; game.actions_used = 3;
+    game.graph_frontier = "current=h:h0 | untried_here=['DOWN'] | frontier_states=1";
+    game.known_edges_here = "UP->h1(x1)";
+    python.next = batch({
+      executed: 2, actions: ["RESET", "UP"],
+      steps: [
+        { step: 2, action: "RESET", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+        { step: 3, action: "UP", tries: 2, same: true, last_try: 1, new: false, level: 1, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [] },
+      ],
+    });
+    await call();
+
+    let round = 0;
+    let capturedPrompt = "";
+    const ctx: any = {
+      model: { id: "same", maxTokens: 512 },
+      modelRegistry: {
+        streamSimple: (_m: any, req: any) => ({
+          result: async () => {
+            round += 1;
+            if (round === 1) {
+              capturedPrompt = textOf(req.messages[0].content);
+              assert.equal(req.tools?.[0]?.name, "python_inspect");
+              return {
+                role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+                content: [{ type: "toolCall", id: "insp-1", name: "python_inspect", arguments: { code: "print(graph_summary())" } }],
+              };
+            }
+            if (round === 2) {
+              assert.equal(req.tools?.[0]?.name, "python_inspect");
+              return {
+                role: "assistant", stopReason: "toolUse", usage: { input: 25, output: 10, totalTokens: 35 },
+                content: [{ type: "toolCall", id: "insp-2", name: "python_inspect", arguments: { code: "print(len(transitions))" } }],
+              };
+            }
+            assert.deepEqual(req.tools, []);
+            return {
+              role: "assistant", stopReason: "stop", usage: { input: 30, output: 15, totalTokens: 45 },
+              content: [{ type: "text", text: "Hidden Shared Assumption: untested ordering precondition.\ns_div: test DOWN from h0." }],
+            };
+          },
+        }),
+      },
+    };
+
+    process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT = root;
+    process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "100000";
+    const res = await tools.consult.execute(
+      "test-inspect",
+      { name: "reframer", question: "derive combinatorial hypothesis", allow_inspect: true },
+      undefined, undefined, ctx,
+    );
+    assert.equal(res.isError, undefined, textOf(res.content));
+    assert.match(textOf(res.content), /Hidden Shared Assumption/);
+    assert.equal(round, 3);
+    assert.equal(inspectOpts.length, 2);
+    assert.equal(inspectOpts[0].opts.forbidActions, true);
+    assert.equal(inspectOpts[0].opts.publishTools, false);
+    assert.match(capturedPrompt, /Graph frontier: current=h:h0/);
+    assert.match(capturedPrompt, /RESET_AUDIT \(L1\): voluntary_resets=1/);
+    assert.match(capturedPrompt, /s1 UP/);
+    assert.match(capturedPrompt, /s2 RESET/);
+    assert.equal(rows("consult").at(-1)?.inspect_calls, 2);
+    const ledgerLines = readFileSync(join(root, "provider-token-budget.jsonl"), "utf8").trim().split("\n");
+    assert.equal(ledgerLines.filter(l => l.includes('"reported_usage"')).length, 3);
+  } finally {
+    if (prevLimit === undefined) delete process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    else process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = prevLimit;
+    if (prevRoot === undefined) delete process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT;
+    else process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT = prevRoot;
+  }
+});
+
+test("Slice 3: L4/L5 methodology prompts stay domain-agnostic, conditional on RESET, and expose expanded PassFacts ABI", async () => {
+  const harnessPrompt = readFileSync(new URL("../demo/prompts/arc_layered_system_harness.md", import.meta.url), "utf8");
+  const statePrompt = readFileSync(new URL("../demo/prompts/arc_layered_state.md", import.meta.url), "utf8");
+  const tsPrompt = readFileSync(new URL("../demo/prompts/layered_orchestration_typescript.md", import.meta.url), "utf8");
+  const abi = readFileSync(new URL("../demo/layered_orchestration_abi.d.ts", import.meta.url), "utf8");
+
+  assert.match(harnessPrompt, /Efficiency-Grounded `RESET`/);
+  assert.match(harnessPrompt, /checkpoint_plan/);
+  assert.match(harnessPrompt, /GOAL HYPOTHESIS FALSIFIED/);
+  assert.match(harnessPrompt, /Combinatorial Escalation/);
+  assert.match(statePrompt, /allow_inspect=true/);
+  assert.match(tsPrompt, /L5 Meta-Orchestration Guide/);
+  assert.match(abi, /same_repeats\?: number/);
+  assert.match(abi, /goal_falsified\?: boolean/);
+
+  for (const text of [harnessPrompt, statePrompt, tsPrompt, abi]) {
+    assert.doesNotMatch(text, /\b(?:ls20|ft09|su15|lp85|ka59|cd82|bp35)\b/i);
   }
 });

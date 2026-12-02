@@ -15,7 +15,7 @@ export type LayeredState = { level: number; levels_completed: number; win_levels
   valid_actions: string[]; frame: number[][];
   stale_steps: number; unchecked_batches: number; mini_review: string | null;
   action_invariant?: string; causal_briefing?: string;
-  graph_frontier?: string; known_edges_here?: string };
+  graph_frontier?: string; known_edges_here?: string; untried_here_count?: number; frontier_states_count?: number };
 export type ActionBatch = { executed: number; actions: string[]; lines: string[]; stop_reason?: string;
   level_changed: boolean; game_over: boolean; win: boolean; reset?: boolean; surprise?: boolean; expect_hits?: string | null;
   steps?: StepFact[]; notes?: string[] };
@@ -70,6 +70,8 @@ export class LayeredPython {
   private preflightTool?: string;
   private graphFrontier = "";
   private knownEdgesHere = "";
+  private untriedHereCount = 0;
+  private frontierStatesCount = 0;
   setLoopSpec(spec: LoopSpec) { this.loopSpec = spec; }
   setStateToolVersion(version?: number) { this.stateToolVersion = version; }
   setPreflightTool(name?: string) { this.preflightTool = name; }
@@ -207,7 +209,9 @@ export class LayeredPython {
       ...(this.actionInvariant ? { action_invariant: this.actionInvariant } : {}),
       ...(this.causalBriefing ? { causal_briefing: this.causalBriefing } : {}),
       ...(this.graphFrontier ? { graph_frontier: this.graphFrontier } : {}),
-      ...(this.knownEdgesHere ? { known_edges_here: this.knownEdgesHere } : {}) };
+      ...(this.knownEdgesHere ? { known_edges_here: this.knownEdgesHere } : {}),
+      untried_here_count: this.untriedHereCount,
+      frontier_states_count: this.frontierStatesCount };
   }
 
   takeMiniReview() {
@@ -416,6 +420,7 @@ export class LayeredPython {
       this.levelStartBudgetLeft = this.state().budget_left;
       this.interiorStale = 0; this.actionInvariant = ""; this.causalBriefing = "";
       this.graphFrontier = ""; this.knownEdgesHere = "";
+      this.untriedHereCount = 0; this.frontierStatesCount = 0;
       this.keyTries.clear(); this.keyDeaths.clear(); this.sourceRepeats.clear(); this.miniReview = null; this.miniReviewsThisLevel = 0;
     }
     const result = { action: label, changed_cells: after.observation_delta?.changed_cells ?? 0, level: entry.level,
@@ -645,6 +650,8 @@ export class LayeredPython {
     if (typeof (run?.result as any)?.causal_briefing === "string") this.causalBriefing = (run?.result as any).causal_briefing;
     if (typeof (run?.result as any)?.graph_frontier === "string") this.graphFrontier = (run?.result as any).graph_frontier;
     if (typeof (run?.result as any)?.known_edges_here === "string") this.knownEdgesHere = (run?.result as any).known_edges_here;
+    if (typeof (run?.result as any)?.untried_here_count === "number") this.untriedHereCount = (run?.result as any).untried_here_count;
+    if (typeof (run?.result as any)?.frontier_states_count === "number") this.frontierStatesCount = (run?.result as any).frontier_states_count;
     for (const fact of steps) this.interiorStale = fact.new ? 0 : this.interiorStale + 1;
     if (steps.length) this.triage(steps);
     for (const fact of steps) if (fact.source) {

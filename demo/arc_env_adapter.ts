@@ -21,9 +21,9 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
   evolutionPrompt(intent: EvolutionIntent, context) {
     const tasks: Record<EvolutionIntent, string> = {
       observation_offload: 'Consolidate repeated observation into one compact, read-only, zero-argument state tool. Validate it on recorded observations before binding.',
-      strategy_repair: 'Check whether the strategy was followed and whether its predictions held. Repair the failing assumption or bind an executable guard.',
-      completion_check: 'Examine the transition before completion and the completed state; author a read-only, zero-argument completion check and validate on both.',
-      stall_reframe: 'Separate conflicting observations into alternative explanations and choose one read-only probe that distinguishes them.',
+      strategy_repair: 'Check RESET_AUDIT, predictions, and Goal/Progress criteria. Repair any failing goal/reset-efficiency condition with a concrete Action Delta or bind an executable guard.',
+      completion_check: 'Examine the transition before completion and the completed state; author a coordinate-free read-only completion_check tool and validate both via trial_at (before->False, after->True).',
+      stall_reframe: 'Synthesize cross-attempt failures and GRAPH FRONTIER to isolate hidden shared assumptions, derive combinatorial/goal hypotheses, and pick a minimal divergence probe.',
     };
     return { intent, text: context.proseRewriteBlocked ? `${tasks[intent]} Do not rewrite prose strategy without executable evidence.` : tasks[intent], proseRewriteBlocked: context.proseRewriteBlocked };
   },

@@ -1868,3 +1868,21 @@ test("setComponentPolicy gates # role: preflight execution by allowlist and exac
     python.close();
   }
 });
+
+test("untried_here_count and frontier_states_count track state graph exploration and reset on level change", async () => {
+  const { python } = await session();
+  try {
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    const st1 = python.state();
+    assert.equal(st1.untried_here_count, 2);
+    assert.equal(st1.frontier_states_count, 2);
+
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    const st2 = python.state();
+    assert.equal(st2.level, 2);
+    assert.equal(st2.untried_here_count, 2);
+    assert.equal(st2.frontier_states_count, 0);
+  } finally {
+    python.close();
+  }
+});

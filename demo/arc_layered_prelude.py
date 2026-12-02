@@ -566,11 +566,12 @@ def graph_summary():
 
 def _frontier_summary():
     if not _H:
-        return {"frontier": "", "known_here": ""}
+        return {"frontier": "", "known_here": "", "untried_here_count": 0, "frontier_states_count": 0}
     level = _current_level()
+    moves = [name for name in _S["valid"] if name not in ("RESET", "MOUSE")]
     level_transitions = [t for t in _T if t["before"]["raw"]["level"] == level and t["after"]["raw"]["level"] == level]
     if not level_transitions:
-        return {"frontier": "", "known_here": ""}
+        return {"frontier": "", "known_here": "", "untried_here_count": len(moves), "frontier_states_count": 0}
     edges, reps = _edges(level)
     counts = {}
     for t in level_transitions:
@@ -582,7 +583,6 @@ def _frontier_summary():
         "%s->%s(x%d)" % (act, dst[:6], counts.get((current, act), 1))
         for act, dst in sorted(out_edges.items())[:6]
     ]
-    moves = [name for name in _S["valid"] if name not in ("RESET", "MOUSE")]
     untried = [m for m in moves if m not in out_edges]
     frontier = [h for h in reps if (set(moves) - set(edges.get(h, {}))) or not edges.get(h)]
     parts = ["current=h:%s" % current[:6], "untried_here=%s" % (untried if untried else "[]"),
@@ -599,7 +599,8 @@ def _frontier_summary():
                 best_target = fh
         if best_target is not None:
             parts.append("nearest_frontier=h:%s(via %s)" % (best_target[:6], best_route[:5]))
-    return {"frontier": " | ".join(parts), "known_here": ", ".join(known_here)}
+    return {"frontier": " | ".join(parts), "known_here": ", ".join(known_here),
+            "untried_here_count": len(untried), "frontier_states_count": len(frontier)}
 
 
 def _bfs(stop):
@@ -2039,6 +2040,8 @@ def _cell(req):
             "preflight_invocations": list(_S.pop("preflight_invocations", [])),
             "graph_frontier": frontier_info["frontier"],
             "known_edges_here": frontier_info["known_here"],
+            "untried_here_count": frontier_info.get("untried_here_count", 0),
+            "frontier_states_count": frontier_info.get("frontier_states_count", 0),
             "claims": {"counts": _S.pop("claim_outbox", {}), "reset": sorted(_S.pop("claim_reset", set())), "errors": claim_errors,
                        "docs": {name: c["doc"] for name, c in (_S.get("claims") or {}).items()}},
             "model": _model_summary(),
