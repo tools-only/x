@@ -3607,3 +3607,185 @@ test("a previously registered tool cannot run after retirement", async () => {
   assert.match(result.content[0].text, /tool unavailable/);
   assert.equal(python.runs, runsBefore);
 });
+
+test("orchestrationTs policy excluding consult blocks direct consult and host-reframer-frontier escalation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-consult-policy-"));
+  const { handlers, tools, game, python, rows, call } = setup({
+    root, harnessProfile: true, orchestrationTs: true, evolution: true, noImage: true,
+  });
+  let reframerCalls = 0, evoRound = 0;
+  const ctx: any = {
+    model: { id: "same", maxTokens: 4096 },
+    modelRegistry: {
+      streamSimple: (_m: any, req: any) => ({
+        result: async () => {
+          if (String(req?.systemPrompt ?? "").includes("meta-evolution audit")) {
+            evoRound++;
+            return {
+              role: "assistant", stopReason: "toolUse", usage: { input: 5, output: 5, totalTokens: 10 },
+              content: [{
+                type: "toolCall", id: `evo-${evoRound}`,
+                name: evoRound === 1 ? "reflect_component" : "finish_evolution",
+                arguments: evoRound === 1
+                  ? { op: "add", kind: "memory", name: "stall_note", body: "initial", why: "stall" }
+                  : { decision: "evolved", note: "recorded" },
+              }],
+            };
+          }
+          reframerCalls++;
+          return { role: "assistant", stopReason: "stop", usage: { input: 1, output: 1, totalTokens: 2 }, content: [{ type: "text", text: "probe" }] };
+        },
+      }),
+    },
+  };
+  await handlers.before_agent_start({}, ctx);
+  const body = `import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return {};}
+export function reduce(e:LoopEvent,s:unknown,v:LoopView):PolicyResult{return {state:{},policy:{use:{tools:{nativeAllow:["python","read_component","reflect_component"]}},flow:{onSettle:"inherit"}}};}`;
+  const pub = await tools.reflect_component.execute("policy", {
+    op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body,
+  }, undefined, undefined, {});
+  assert.equal(pub.isError, undefined, textOf(pub.content));
+  await handlers.turn_end({}, {});
+
+  const direct = await tools.consult.execute("direct", { name: "reframer", question: "why?" }, undefined, undefined, ctx);
+  assert.equal(direct.isError, true);
+  assert.match(textOf(direct.content), /excluded by active orchestration policy/);
+  assert.equal(rows("consult_blocked_policy").length, 1);
+
+  handlers.turn_start();
+  game.step = 16; game.actions_used = 16; game.stale_steps = 16;
+  python.next = batch({ executed: 1, actions: ["UP"], steps: [{ step: 16, level: 1, action: "UP", before_hash: "a", after_hash: "b", new: false, changed: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  await handlers.before_agent_start({}, ctx);
+
+  handlers.turn_start();
+  game.step = 36; game.actions_used = 36; game.stale_steps = 36;
+  python.next = batch({ executed: 1, actions: ["RESET"], steps: [{ step: 36, level: 1, action: "RESET", before_hash: "b", after_hash: "a", new: false, changed: true, claims_failed: [], claims_held: [] }] });
+  await call();
+  await handlers.before_agent_start({}, ctx);
+  assert.ok(rows("evolution_skipped_gate").some((r: any) => r.reason === "no_progress_since_evolution"));
+  assert.ok(rows("host_reframer").some((r: any) => r.reason === "policy_excluded" && r.ok === false));
+  assert.equal(reframerCalls, 0);
+});
+
+test("reframer consult obeys PI_PROVIDER_MAX_REPORTED_TOKENS via budgetedChildResult", async () => {
+  const prevLimit = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+  const prevRoot = process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT;
+  try {
+    const root = mkdtempSync(join(tmpdir(), "ts-consult-budget-"));
+    const { handlers, tools } = setup({ root, harnessProfile: true, orchestrationTs: true, noImage: true });
+    await handlers.before_agent_start({});
+    let streamCalls = 0;
+    const ctx: any = {
+      model: { id: "same", maxTokens: 128 },
+      modelRegistry: {
+        streamSimple: () => {
+          streamCalls++;
+          return {
+            result: async () => ({
+              role: "assistant", stopReason: "stop", usage: { input: 20, output: 10, totalTokens: 30 },
+              content: [{ type: "text", text: "Try action DOWN." }],
+            }),
+          };
+        },
+      },
+    };
+
+    process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT = root;
+    process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "100000";
+    const okRes = await tools.consult.execute("host-reframer-frontier", { name: "reframer", question: "probe" }, undefined, undefined, ctx);
+    assert.equal(okRes.isError, undefined, textOf(okRes.content));
+    assert.equal(streamCalls, 1);
+    assert.equal(existsSync(join(root, "provider-token-budget.jsonl")), true);
+
+    process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "10";
+    const failRes = await tools.consult.execute("host-reframer-frontier", { name: "reframer", question: "probe2" }, undefined, undefined, ctx);
+    assert.equal(failRes.isError, true);
+    assert.equal(streamCalls, 1);
+  } finally {
+    if (prevLimit === undefined) delete process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    else process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = prevLimit;
+    if (prevRoot === undefined) delete process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT;
+    else process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT = prevRoot;
+  }
+});
+
+test("redefining a # role: preflight @tool invalidates an active L5 policy pinning its prior version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ts-preflight-inval-"));
+  const { handlers, tools, python, rows, call } = setup({
+    root, harnessProfile: true, orchestrationTs: true, primeP1: true, evolution: false,
+  });
+  let guardSource = "def guard_up(frame, action):\n    # role: preflight\n    return {'allow': True}\n";
+  python.run = async () => {
+    mkdirSync(join(root, "work", "lib"), { recursive: true });
+    writeFileSync(join(root, "work", "lib", "guard_up.py"), guardSource);
+    python.runs += 1;
+    return {
+      text: "ok", truncated: false, acted: null, images: [], metrics: {},
+      decoratedTools: ["guard_up"],
+      trialCalls: [{ name: "guard_up", index: 0, ok: true, output: { allow: true } }],
+    };
+  };
+  await handlers.before_agent_start({});
+  handlers.turn_start();
+  await call();
+  const body = `import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return {};}
+export function reduce():PolicyResult{return {state:{},policy:{use:{tools:{componentAllow:["guard_up"]}},flow:{onSettle:"inherit"}}};}`;
+  const pub = await tools.reflect_component.execute("policy", {
+    op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body,
+  }, undefined, undefined, {});
+  assert.equal(pub.isError, undefined, textOf(pub.content));
+  await handlers.turn_end({}, {});
+  assert.equal(rows("orchestration_applied").length, 1);
+
+  guardSource = "def guard_up(frame, action):\n    # role: preflight\n    return {'allow': action['action'] != 'UP'}\n";
+  handlers.turn_start();
+  await call();
+  assert.ok(rows("orchestration_invalidated").some((r: any) => r.ref === "tool/guard_up"));
+});
+
+test("ARC_LAYERED_GRAPH_FRICTION=0 disables graph friction without disabling L5 orchestration", async () => {
+  const prev = process.env.ARC_LAYERED_GRAPH_FRICTION;
+  try {
+    process.env.ARC_LAYERED_GRAPH_FRICTION = "0";
+    const root = mkdtempSync(join(tmpdir(), "ts-friction-off-"));
+    const frictionCalls: boolean[] = [];
+    const { handlers, tools, python, rows } = setup({ root, harnessProfile: true, orchestrationTs: true });
+    python.setDeterministicGraphFriction = (enabled: boolean) => { frictionCalls.push(enabled); };
+    // Re-install to observe constructor-time hook behavior under ARC_LAYERED_GRAPH_FRICTION=0:
+    const h2Tools: Record<string, any> = {};
+    const h2Handlers: Record<string, any> = {};
+    const entries2: any[] = [];
+    const pi2: any = {
+      on: (name: string, fn: any) => { h2Handlers[name] = fn; },
+      registerTool: (def: any) => { h2Tools[def.name] = def; },
+      appendEntry: (type: string, data: any) => entries2.push({ type: "custom", customType: type, data }),
+      sendMessage() {},
+      getActiveTools: () => Object.keys(h2Tools),
+      setActiveTools() {},
+    };
+    const root2 = mkdtempSync(join(tmpdir(), "ts-friction-off-2-"));
+    const friction2: boolean[] = [];
+    installLayered(pi2, { ...python, setDeterministicGraphFriction: (v: boolean) => friction2.push(v) } as any, {
+      scale: 4, gridLines: false, reminder: false, contextTarget: 0, idleContinuations: 2, segmentSeconds: 600,
+      segmentTokens: 100000, maxActionsPerCall: 16, outputTokens: 0, root: root2, stuckAfter: 8, foldAfter: 3,
+      compactMargin: 16384, notebook: false, harnessProfile: true, orchestrationTs: true,
+    } as any);
+    assert.deepEqual(friction2, []);
+    await h2Handlers.before_agent_start({}, { sessionManager: { getEntries: () => entries2 } });
+    const body = `import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return {};}
+export function reduce():PolicyResult{return {state:{},policy:{use:{},flow:{onSettle:"inherit"}}};}`;
+    await h2Tools.reflect_component.execute("policy", {
+      op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body,
+    }, undefined, undefined, {});
+    await h2Handlers.turn_end({}, {});
+    const rows2 = readFileSync(join(root2, "harness", "layered.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+    assert.equal(rows2.filter(r => r.kind === "orchestration_applied").length, 1);
+  } finally {
+    if (prev === undefined) delete process.env.ARC_LAYERED_GRAPH_FRICTION;
+    else process.env.ARC_LAYERED_GRAPH_FRICTION = prev;
+  }
+});

@@ -15,6 +15,7 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
       correctiveMax: 8,
       maxTimeoutsPerLevel: 3,
       maxHostAutoConsultsPerLevel: 1,
+      deterministicGraphFriction: true,
     };
   },
   evolutionPrompt(intent: EvolutionIntent, context) {
@@ -30,6 +31,8 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
     return [
       data.stateDigest && `STATE DIGEST: ${data.stateDigest}`,
       data.continuity && `CONTINUITY: ${data.continuity}`,
+      data.graphFrontier && `GRAPH FRONTIER: ${data.graphFrontier}`,
+      data.knownEdgesHere && `KNOWN EDGES HERE: ${data.knownEdgesHere}`,
       data.pendingRecovery && `RECOVERY: ${data.pendingRecovery}`,
       data.reframerBriefing && `HOST REFRAMER BRIEFING: ${data.reframerBriefing}`,
     ].filter(Boolean).join('\n');

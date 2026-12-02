@@ -1724,3 +1724,147 @@ test("multiple decorated tools roll back if publication fails partway", async ()
     python.close();
   }
 });
+
+test("deterministicGraphFriction populates graph_frontier, pauses changed known edges and dominated RESETs, with explicit overrides", async () => {
+  const { python } = await session({ deterministicGraphFriction: true });
+  try {
+    const first = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(first.text, /1/);
+    assert.match(python.state().graph_frontier ?? "", /frontiers|frontier|untried/i);
+
+    const domReset = await python.run("r = submit_actions('RESET')\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(domReset.text, /reset_paused 0/);
+
+    const okReset = await python.run("r = submit_actions('RESET', confirm_reset=True)\nprint(r['executed_count'])");
+    assert.match(okReset.text, /1/);
+    assert.match(python.state().known_edges_here ?? "", /UP->/);
+
+    const replayBlocked = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'], r['lines'][0])");
+    assert.match(replayBlocked.text, /known_edge 0 UP paused: known edge/);
+
+    const forced = await python.run("r = submit_actions('UP', force=True, stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(forced.text, /1/);
+
+    await python.run("submit_actions('RESET', force=True)");
+    const replayOk = await python.run("r = submit_actions(['UP'], replay_prefix=True, stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(replayOk.text, /1/);
+  } finally {
+    python.close();
+  }
+});
+
+test("GAME_OVER overrides dominated_reset friction so recovery RESET runs immediately", async () => {
+  const bridge = new FakeBridge();
+  let gameOver = true;
+  const origFrame = bridge.frame.bind(bridge);
+  bridge.frame = () => ({ ...origFrame(), state: gameOver ? "GAME_OVER" : "NOT_FINISHED" });
+  const origAct = bridge.act.bind(bridge);
+  bridge.act = async (payload: { action: string }) => {
+    if (payload.action === "RESET") gameOver = false;
+    return origAct(payload);
+  };
+  const python = new LayeredPython(bridge as any, config({ deterministicGraphFriction: true }));
+  await python.init();
+  try {
+    const res = await python.run("r = submit_actions('RESET')\nprint(r['executed_count'], r['stop_reason'])");
+    assert.match(res.text, /^1 None/m);
+  } finally {
+    python.close();
+  }
+});
+
+test("live verify contradiction retires after one live witness instead of repeating every step", async () => {
+  const { python } = await session({ timeoutMs: 1200 });
+  try {
+    await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
+    await python.syncMemoryChecks([
+      { id: "probe/once", expr: "False if t.action == 'DOWN' else None" },
+    ]);
+    const live1 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L1:', r['lines'][0])");
+    assert.match(live1.text, /L1:.*\[verify\/probe\/once failed/);
+    const live2 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L2:', r['lines'][0])");
+    assert.doesNotMatch(live2.text, /\[verify\/probe\/once failed/);
+    assert.equal(python.memoryCheckStats["probe/once"].counter, 2);
+  } finally {
+    python.close();
+  }
+});
+
+test("host-executed # role: preflight tool blocks disallowed actions, fails open on error, and allows force=True", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-preflight-")), "work");
+  const { python, bridge } = await session({ workDir });
+  try {
+    const pub = await python.run([
+      "@tool",
+      "def guard_up(frame, action):",
+      "    # role: preflight",
+      "    if action['action'] == 'UP':",
+      "        return {'allow': False, 'reason': 'blocked_up'}",
+      "    return {'allow': True}",
+    ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
+    assert.equal(pub.error, undefined);
+    python.setPreflightTool("guard_up");
+
+    const blocked = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'], r['lines'][0])");
+    assert.match(blocked.text, /preflight_blocked 0 \[preflight\/guard_up blocked UP: blocked_up/);
+    assert.equal(bridge.used, 0);
+    assert.equal(blocked.preflightInvocations?.length, 1);
+    assert.deepEqual(blocked.preflightInvocations?.[0], { name: "guard_up", ok: true, blocked: true });
+
+    const forced = await python.run("r = submit_actions('UP', force=True, stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(forced.text, /^1/m);
+    assert.equal(bridge.used, 1);
+
+    await python.run([
+      "@tool",
+      "def guard_err(frame, action):",
+      "    # role: preflight",
+      "    raise RuntimeError('preflight boom')",
+    ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
+    python.setPreflightTool("guard_err");
+    const open = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(open.text, /^1/m);
+    assert.equal(open.preflightInvocations?.[0]?.ok, false);
+    assert.match(open.preflightInvocations?.[0]?.error ?? "", /RuntimeError: preflight boom/);
+  } finally {
+    python.close();
+  }
+});
+
+test("setComponentPolicy gates # role: preflight execution by allowlist and exact version/hash", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-preflight-policy-")), "work");
+  const { python, bridge } = await session({ workDir });
+  try {
+    await python.run([
+      "@tool",
+      "def guard_up(frame, action):",
+      "    # role: preflight",
+      "    return {'allow': action['action'] != 'UP', 'reason': 'policy_guard'}",
+    ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
+    const h1 = "a".repeat(64);
+    let activeVersion = 1;
+    python.componentIdentity = (name: string) => name === "guard_up" ? { kind: "tool", name: "guard_up", version: activeVersion, hash: h1 } : undefined;
+    python.setPreflightTool("guard_up");
+
+    python.setComponentPolicy({ allow: [], maxActionsPerCall: 8 });
+    const excluded = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(excluded.text, /^None 1/m);
+    assert.equal(excluded.preflightInvocations?.length, 0);
+    assert.equal(bridge.used, 1);
+
+    python.setComponentPolicy({ allow: [{ kind: "tool", name: "guard_up", version: 1, hash: h1 }], maxActionsPerCall: 8 });
+    const allowed = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(allowed.text, /^preflight_blocked 0/m);
+    assert.deepEqual(allowed.preflightInvocations, [{ name: "guard_up", ok: true, blocked: true }]);
+    assert.equal(bridge.used, 1);
+
+    await python.run("submit_actions('RESET', confirm_reset=True)");
+    activeVersion = 2;
+    const stale = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(stale.text, /^None 1/m);
+    assert.equal(stale.preflightInvocations?.length, 0);
+    assert.equal(bridge.used, 3);
+  } finally {
+    python.close();
+  }
+});

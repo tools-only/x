@@ -3,30 +3,39 @@ export type CognitiveBudgets = {
   correctiveMax: number;
   maxTimeoutsPerLevel: number;
   maxHostAutoConsultsPerLevel: number;
+  deterministicGraphFriction?: boolean;
 };
 
-export type ToolBindingRole = 'state_tool' | 'completion_check';
+export type ToolBindingRole = 'state_tool' | 'completion_check' | 'preflight';
 export type AutoBindMetadata = {
   validated: boolean;
   readOnly: boolean;
   requiredArgs: number;
   active: boolean;
+  declaredRole?: string;
 };
 
 /** Binding is a mechanical consequence of an agent-authored, validated tool. */
 export function inferAutoBindRole(meta: AutoBindMetadata, sampleOutput: unknown): ToolBindingRole | null {
-  if (!meta.validated || !meta.readOnly || !meta.active || meta.requiredArgs !== 0 ||
+  if (!meta.validated || !meta.readOnly || !meta.active ||
       !sampleOutput || typeof sampleOutput !== 'object' || Array.isArray(sampleOutput)) return null;
   const output = sampleOutput as Record<string, unknown>;
+  if (meta.declaredRole === 'preflight' && meta.requiredArgs === 2 && typeof output.allow === 'boolean') {
+    return 'preflight';
+  }
+  if (meta.requiredArgs !== 0) return null;
   if (typeof output.done === 'boolean') return 'completion_check';
   if ('done' in output || Object.keys(output).length === 0) return null;
   return 'state_tool';
 }
 
-export type EvolutionResult = { boundary: string; step: number; timedOut: boolean; mutations: number; finished: boolean };
+export type EvolutionResult = { boundary: string; step: number; timedOut: boolean; mutations: number; finished: boolean; evidenceKey?: string };
 export type PendingRecovery = { boundary: string; mode: 'fast_repair' };
+export type EvolveBlockReason = 'quota' | 'same_step' | 'no_new_evidence' | 'no_progress_since_evolution';
 
 export type StallTransition = 'recommend' | 'auto_consult' | null;
+
+const CHURN_BOUNDARIES = new Set(['reset_churn', 'stall', 'stuck', 'method_drift', 'loop_brake']);
 
 export class CognitiveCore {
   correctiveCommitted = 0;
@@ -42,6 +51,10 @@ export class CognitiveCore {
   private consecutiveStalls = 0;
   private stallEscalated = false;
   private strategyViolations = 0;
+  private lastEvolutionEvidenceKey: string | null = null;
+  private lastEvolutionMutated = false;
+  private newStatesSinceLastEvolution = 0;
+  lastEvolveBlockReason: EvolveBlockReason | null = null;
 
   constructor(readonly budgets: CognitiveBudgets) {}
 
@@ -68,10 +81,28 @@ export class CognitiveCore {
     this.proseRewriteBlocked = true;
   }
 
-  canEvolve(boundary: string, step: number): boolean {
-    return this.correctiveCommitted < this.budgets.correctiveMax &&
-      this.timeoutsThisLevel < this.budgets.maxTimeoutsPerLevel &&
-      this.boundaryLastSuccessStep.get(boundary) !== step;
+  canEvolve(boundary: string, step: number, evidenceKey?: string): boolean {
+    if (this.correctiveCommitted >= this.budgets.correctiveMax ||
+        this.timeoutsThisLevel >= this.budgets.maxTimeoutsPerLevel) {
+      this.lastEvolveBlockReason = 'quota';
+      return false;
+    }
+    if (this.boundaryLastSuccessStep.get(boundary) === step) {
+      this.lastEvolveBlockReason = 'same_step';
+      return false;
+    }
+    if (evidenceKey !== undefined && this.lastEvolutionEvidenceKey !== null &&
+        evidenceKey === this.lastEvolutionEvidenceKey) {
+      this.lastEvolveBlockReason = 'no_new_evidence';
+      return false;
+    }
+    if (this.lastEvolutionMutated && this.newStatesSinceLastEvolution === 0 &&
+        CHURN_BOUNDARIES.has(boundary)) {
+      this.lastEvolveBlockReason = 'no_progress_since_evolution';
+      return false;
+    }
+    this.lastEvolveBlockReason = null;
+    return true;
   }
 
   recordEvolutionResult(result: EvolutionResult): boolean {
@@ -79,6 +110,11 @@ export class CognitiveCore {
       this.correctiveCommitted++;
       this.boundaryLastSuccessStep.set(result.boundary, result.step);
       this.pendingRecovery = null;
+      if (result.evidenceKey !== undefined) {
+        this.lastEvolutionEvidenceKey = result.evidenceKey;
+        this.lastEvolutionMutated = result.mutations > 0;
+        this.newStatesSinceLastEvolution = 0;
+      }
       return true;
     }
     if (result.timedOut) {
@@ -96,6 +132,7 @@ export class CognitiveCore {
   }
 
   newInteriorState(hash: string): void {
+    if (hash && hash !== this.stallState) this.newStatesSinceLastEvolution++;
     this.stallState = hash;
     this.consecutiveStalls = 0;
     this.stallEscalated = false;
@@ -123,6 +160,10 @@ export class CognitiveCore {
     this.hostAutoConsults = 0;
     this.boundaryLastSuccessStep.clear();
     this.pendingRecovery = null;
+    this.lastEvolutionEvidenceKey = null;
+    this.lastEvolutionMutated = false;
+    this.lastEvolveBlockReason = null;
     this.newInteriorState('');
+    this.newStatesSinceLastEvolution = 0;
   }
 }

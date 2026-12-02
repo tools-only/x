@@ -271,3 +271,36 @@ def test_preset_omitted_budgets_keep_runner_defaults(preset_cli):
     assert "wall_seconds" not in captured
     assert "segment_seconds" not in captured
     assert captured["benchmark_only"] is False
+
+
+def test_watchdog_wall_time_applies_under_benchmark_only(runner_rig):
+    run, observed = runner_rig
+    summary, config = run(benchmark_only=True, wall_seconds=None, watchdog_seconds=50)
+    assert summary["stop_reason"] == "watchdog_wall_time"
+    assert config["benchmark_only"] is True
+    assert config["watchdog_seconds"] == 50
+    assert observed.kernels[0].aborted and observed.kernels[0].closed
+    assert observed.bridge_closed
+
+
+def test_watchdog_no_progress_applies_under_benchmark_only(runner_rig):
+    run, _ = runner_rig
+    summary, config = run(benchmark_only=True, wall_seconds=None, watchdog_seconds=None, watchdog_no_level_seconds=100)
+    assert summary["stop_reason"] == "watchdog_no_progress"
+    assert config["watchdog_no_level_seconds"] == 100
+
+
+def test_watchdog_tokens_applies_under_benchmark_only(runner_rig, monkeypatch):
+    monkeypatch.setattr(runner, "_reported_tokens", lambda harness: 600)
+    run, _ = runner_rig
+    summary, config = run(benchmark_only=True, wall_seconds=None, watchdog_max_tokens=500)
+    assert summary["stop_reason"] == "watchdog_tokens"
+    assert config["watchdog_max_tokens"] == 500
+
+
+def test_module_cli_forwards_watchdog_flags(module_cli):
+    run = module_cli
+    captured = run("--watchdog-seconds", "120", "--watchdog-max-tokens", "50000", "--watchdog-no-level-seconds", "90")
+    assert captured["watchdog_seconds"] == 120
+    assert captured["watchdog_max_tokens"] == 50000
+    assert captured["watchdog_no_level_seconds"] == 90

@@ -241,7 +241,9 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                         fresh_level_session: bool = False, kernel_class: type[PiKernel] = PiKernel,
                         bridge_python: Path | None = None, bridge_module_paths: tuple[Path, ...] = (),
                         benchmark_only: bool = False, transfer_from: Path | None = None, fork_from: Path | None = None,
-                        snapshot_after_segments: tuple[int, ...] = ()) -> Path:
+                        snapshot_after_segments: tuple[int, ...] = (),
+                        watchdog_seconds: float | None = None, watchdog_max_tokens: int | None = None,
+                        watchdog_no_level_seconds: float | None = None) -> Path:
     if config not in CONFIGS:
         raise ValueError(f"config must be one of {CONFIGS}")
     if profile not in PROFILES:
@@ -261,9 +263,18 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
     harness = root / "harness"
     harness.mkdir(parents=True, exist_ok=True)
     env = load_project_dotenv(dotenv_root)
+    if watchdog_seconds is None and env.get("ARC_BENCHMARK_WATCHDOG_SECONDS"):
+        watchdog_seconds = float(env["ARC_BENCHMARK_WATCHDOG_SECONDS"])
+    if watchdog_max_tokens is None and env.get("ARC_BENCHMARK_WATCHDOG_TOKENS"):
+        watchdog_max_tokens = int(env["ARC_BENCHMARK_WATCHDOG_TOKENS"])
+    if watchdog_no_level_seconds is None and env.get("ARC_BENCHMARK_NO_LEVEL_SECONDS"):
+        watchdog_no_level_seconds = float(env["ARC_BENCHMARK_NO_LEVEL_SECONDS"])
     used_tokens = _reported_tokens if count_cache else _budget_tokens
     started = time.monotonic()
     deadline = float("inf") if benchmark_only or wall_seconds is None else started + wall_seconds
+    watchdog_deadline = started + watchdog_seconds if watchdog_seconds is not None else float("inf")
+    last_levels_completed = 0
+    last_level_progress_at = started
     if benchmark_only:
         max_actions = max_reported_tokens = idle_timeout = None
         segment_seconds = segment_tokens = float("inf")
@@ -327,6 +338,9 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
             "evolution_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") != "0",
             "board_inventory_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_BOARD_INVENTORY") != "0",
             "no_image": pi_env.get("ARC_LAYERED_NO_IMAGE") == "1",
+            "watchdog_seconds": watchdog_seconds,
+            "watchdog_max_tokens": watchdog_max_tokens,
+            "watchdog_no_level_seconds": watchdog_no_level_seconds,
             "fresh_level_session": fresh_level_session, "command": command,
             "pi_version": _pi_cli_version(Path(cli)),
         }, indent=2) + "\n", encoding="utf-8")
@@ -338,12 +352,17 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
 
         session_index = 0
 
+        def effective_deadline() -> float:
+            no_lvl = (last_level_progress_at + watchdog_no_level_seconds
+                      if watchdog_no_level_seconds is not None else float("inf"))
+            return min(deadline, watchdog_deadline, no_lvl)
+
         def start_kernel() -> PiKernel:
             nonlocal session_index
             session_index += 1
             cmd = list(command)
             cmd[cmd.index("--session") + 1] = str(root / ("session.jsonl" if session_index == 1 else f"session-{session_index}.jsonl"))
-            return kernel_class(cmd, cwd=str(root), env=pi_env, timeout=120.0, deadline=deadline, event_sink=persist,
+            return kernel_class(cmd, cwd=str(root), env=pi_env, timeout=120.0, deadline=effective_deadline(), event_sink=persist,
                                 event_projector=lambda event: None if event.get("type") == "message_update" else event).start()
 
         kernel = start_kernel()
@@ -360,29 +379,50 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         audit_seconds = (float(pi_env.get("ARC_LAYERED_EVOLUTION_TIMEOUT_MS", "240000")) / 1000
                          if profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") != "0" else 0)
         while True:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 summary["stop_reason"] = "deadline"
+                break
+            if now >= watchdog_deadline:
+                summary["stop_reason"] = "watchdog_wall_time"
+                break
+            if watchdog_no_level_seconds is not None and now - last_level_progress_at >= watchdog_no_level_seconds:
+                summary["stop_reason"] = "watchdog_no_progress"
+                break
+            if watchdog_max_tokens is not None and _reported_tokens(harness) >= watchdog_max_tokens:
+                summary["stop_reason"] = "watchdog_tokens"
                 break
             if max_reported_tokens is not None and used_tokens(harness) >= max_reported_tokens:
                 summary["stop_reason"] = "token_cap"
                 break
             try:
+                loop_dl = effective_deadline()
+                kernel.deadline = loop_dl
                 kernel.prompt(prompt, response_timeout=120.0 + audit_seconds)
                 while True:
                     try:
-                        kernel.wait_for_agent_events(timeout=max(1.0, deadline - time.monotonic()), idle_timeout=idle_timeout)
+                        kernel.wait_for_agent_events(timeout=max(1.0, loop_dl - time.monotonic()), idle_timeout=idle_timeout)
                         break
                     except TimeoutError:
                         # A long python cell emits no Pi events; bridge actions keep harness/heartbeat fresh.
                         beat = harness / "heartbeat"
-                        if time.monotonic() >= deadline or not beat.exists() \
+                        if time.monotonic() >= loop_dl or not beat.exists() \
                                 or time.time() - beat.stat().st_mtime >= idle_timeout:
                             raise
             except TimeoutError as exc:
                 kernel.deadline = None
                 kernel.abort()
                 kernel.wait_for_agent_events(timeout=120.0)
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= watchdog_deadline:
+                    summary["stop_reason"] = "watchdog_wall_time"
+                    summary["timeout"] = str(exc)
+                    break
+                if watchdog_no_level_seconds is not None and now - last_level_progress_at >= watchdog_no_level_seconds:
+                    summary["stop_reason"] = "watchdog_no_progress"
+                    summary["timeout"] = str(exc)
+                    break
+                if now >= deadline:
                     summary["stop_reason"] = "deadline"
                     summary["timeout"] = str(exc)
                     break
@@ -415,6 +455,9 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                 summary["environment_error"] = health
                 break
             state = _bridge_state(bridge_url) or state
+            if int(state.get("levels_completed") or 0) > last_levels_completed:
+                last_levels_completed = int(state.get("levels_completed") or 0)
+                last_level_progress_at = time.monotonic()
             if summary["segments"] in snapshot_after_segments:
                 from .arc_layered_experiments import snapshot_prefix
                 from .arc_layered_support import _get_json
@@ -429,6 +472,12 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                 break
             if max_reported_tokens is not None and used_tokens(harness) >= max_reported_tokens:
                 summary["stop_reason"] = "token_cap"
+                break
+            if watchdog_max_tokens is not None and _reported_tokens(harness) >= watchdog_max_tokens:
+                summary["stop_reason"] = "watchdog_tokens"
+                break
+            if watchdog_no_level_seconds is not None and time.monotonic() - last_level_progress_at >= watchdog_no_level_seconds:
+                summary["stop_reason"] = "watchdog_no_progress"
                 break
             if reason == "context_overflow" and not overflow_retried:
                 overflow_retried = True
@@ -658,6 +707,9 @@ def main() -> None:
     parser.add_argument("--no-image", action="store_true")
     parser.add_argument("--fresh-level-session", action="store_true")
     parser.add_argument("--dotenv-root", type=Path, default=PROJECT_ROOT)
+    parser.add_argument("--watchdog-seconds", type=float, default=None)
+    parser.add_argument("--watchdog-max-tokens", type=int, default=None)
+    parser.add_argument("--watchdog-no-level-seconds", type=float, default=None)
     args = parser.parse_args()
     extension_env = {"ARC_LAYERED_NO_IMAGE": "1"} if args.no_image else None
     path = run_arc_layered_e2e(args.root, game=args.game, arc_root=args.arc_root, pi_provider=args.provider, pi_model=args.model,
@@ -665,7 +717,9 @@ def main() -> None:
                                thinking=args.thinking, max_actions=args.max_actions, max_reported_tokens=args.max_reported_tokens,
                                wall_seconds=args.wall_seconds, segment_seconds=args.segment_seconds, extension_env=extension_env,
                                fresh_level_session=args.fresh_level_session, dotenv_root=args.dotenv_root,
-                               max_output_tokens=args.max_output_tokens)
+                               max_output_tokens=args.max_output_tokens,
+                               watchdog_seconds=args.watchdog_seconds, watchdog_max_tokens=args.watchdog_max_tokens,
+                               watchdog_no_level_seconds=args.watchdog_no_level_seconds)
     summary = json.loads(path.read_text(encoding="utf-8"))
     print(json.dumps({key: summary.get(key) for key in ("stop_reason", "segments", "actions", "levels_completed", "requests",
                                                          "reported_tokens", "evolution", "sessions", "error")}, ensure_ascii=False))
