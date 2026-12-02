@@ -6,17 +6,17 @@ import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { BridgeClient, COLOR_LEGEND, LayeredPython, type ActionBatch, type LayeredState, type MemoryCheckStats, type PythonOutcome, type StepFact } from "./arc_layered_python.ts";
+import { BridgeClient, COLOR_LEGEND, LayeredPython, type ActionBatch, type ActiveGuardConfig, type GuardEvent, type LayeredState, type MemoryCheckStats, type PythonOutcome, type StepFact } from "./arc_layered_python.ts";
 import { buildWinAnatomy } from "./arc_layered_win_anatomy.ts";
 import { arcEnvAdapter } from './arc_env_adapter.ts';
-import { CognitiveCore, inferAutoBindRole } from './layered_cognitive_core.ts';
+import { CognitiveCore, inferAutoBindRole, type TrialVerdict } from './layered_cognitive_core.ts';
 import type { LayeredEnvAdapter } from './layered_env_adapter.ts';
 import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopSpec, type PassResult } from './layered_loop.ts';
 import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
 import { budgetedChildResult } from "./layered_child_budget.ts";
-import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
+import { LayeredComponents, admitSkill, normalizeVerifyExpr, validatePolicyCandidate, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
 import { projectPolicy } from "./layered_orchestration_projection.ts";
 import { createPolicyCoordinator, type PreparedPolicy } from "./layered_orchestration_coordinator.ts";
 import { createPolicyPersistence } from "./layered_orchestration_persistence.ts";
@@ -26,7 +26,7 @@ import { boardInventory, recordFrameColorChanges } from "./arc_layered_inventory
 
 import { LayeredArchive, foldRecoverably } from "./arc_layered_archive.ts";
 import { SettledReasoningProjection } from "./arc_layered_reasoning.ts";
-import { continuitySnapshot, renderContinuitySnapshot, type CompactionWatermark, type ContinuityEvidence } from "./arc_layered_context.ts";
+import { continuitySnapshot, EpisodicMemoryStore, renderContinuitySnapshot, type CompactionWatermark, type ContinuityEvidence, type EpisodicPhase } from "./arc_layered_context.ts";
 
 export const STATE_TYPE = "arc-layered-state";
 export const MEMORY_TYPE = "arc-layered-memory";
@@ -64,7 +64,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   observeLimitPerCycle?: number;
   flags?: { expect?: boolean; graph?: boolean; work?: boolean; model?: boolean; tags?: boolean; claims?: boolean } };
 type Python = Pick<LayeredPython, "init" | "run" | "state" | "close" | "takeMiniReview" | "setMaxActionsPerCall" | "runCompletionCheck">
-  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "setStateToolVersion" | "setPreflightTool" | "setDeterministicGraphFriction" | "winTransitions" | "componentIdentity" | "setComponentPolicy">>;
+  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "setStateToolVersion" | "setPreflightTool" | "setActiveGuards" | "dryRunGuardReplay" | "dryRunCompletionCheck" | "setDeterministicGraphFriction" | "winTransitions" | "componentIdentity" | "setComponentPolicy">>;
 type Content = Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 type AttemptMetrics = { py_calls: number; py_errors: number; truncated: number; observe_limits: number; errors: string[] };
 type CycleMetrics = { python_calls: number; observation_calls: number; actions: number; frame_changes: number; errors: number };
@@ -261,7 +261,9 @@ export function computeResetAudit(steps: StepFact[], level: number): {
   let prevDeath = false;
   for (const fact of levelRows) {
     if (fact.action === "RESET") {
-      const voluntary = !fact.is_replay_prefix && !prevDeath;
+      const voluntary = fact.actor_origin
+        ? fact.actor_origin === "solver_voluntary"
+        : (!fact.is_replay_prefix && !prevDeath);
       if (voluntary) {
         voluntaryResets += 1;
         depths.push(segmentDepth);
@@ -543,6 +545,7 @@ export function compactHistory(input: any[], summary: string) {
 export function installLayered(pi: ExtensionAPI, python: Python, options: LayeredOptions, adapter: LayeredEnvAdapter = arcEnvAdapter) {
   const store = join(options.root, "harness");
   mkdirSync(store, { recursive: true });
+  const episodicMemory = new EpisodicMemoryStore(join(store, "episodic-memory.json"));
   const write = (file: string, row: Record<string, unknown>) => appendFileSync(join(store, file), JSON.stringify(row) + "\n", "utf8");
   const log = (kind: string, row: Record<string, unknown>) => write("layered.jsonl", { t: new Date().toISOString(), kind, segment, ...row });
   const [, ...parts] = prompt("arc_layered_state.md").split(/^## (\w+)\s*$/m);
@@ -566,6 +569,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     ? new LayeredComponents(join(store, "components"))
     : undefined;
   const cognitiveCore = options.harnessProfile && adapter.policy ? new CognitiveCore(adapter.policy()) : undefined;
+  const correctiveMax = adapter.policy?.().correctiveMax ?? Number(process.env.ARC_LAYERED_CORRECTIVE_MAX ?? 4);
   const tsEnabled = Boolean(options.harnessProfile && (options.orchestrationTs ?? process.env.ARC_LAYERED_ORCHESTRATION_TS === "1"));
   const exact = (item: Component): ExactRef => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash });
   const eligibleComponents = () => components?.list().filter(item => !item.retired && !["dormant", "variant_broken", "semantic_suspect", "quarantined"].includes(item.status ?? "")) ?? [];
@@ -611,12 +615,36 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     return { allowed: true };
   }
+  function syncGuardConfig() {
+    const effective = policyCoordinator?.current()?.effective;
+    const live = components?.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken") ?? [];
+    const loopSpec = deriveLoopSpec(live);
+    const activePreflights = (autoBindings.preflights?.length ? autoBindings.preflights : autoBindings.preflight ? [autoBindings.preflight] : [])
+      .filter(name => {
+        const item = components?.current("tool", name);
+        return Boolean(item && !item.retired && !["probation", "semantic_suspect", "variant_broken", "dormant"].includes(item.status ?? ""));
+      });
+    const policyPreflights = effective?.guards?.preflightTools.map(ref => ref.name) ?? [];
+    const mergedPreflights = [...new Set([...policyPreflights, ...activePreflights])];
+    const config: ActiveGuardConfig = {
+      reset_policy: effective?.guards?.resetPolicy ?? loopSpec.reset_policy ?? "normal",
+      min_untried_before_reset: effective?.guards?.minUntriedBeforeReset ?? 0,
+      discovery_followup_min: effective?.guards?.minDiscoveryFollowups ?? loopSpec.discovery_followup_min ?? 1,
+      block_known_noop: effective?.guards?.blockKnownNoop ?? (loopSpec.anti_repeat_noop === true),
+      block_known_fatal_edge: effective?.guards?.blockKnownFatalEdge ?? false,
+      hard_fatal_guard: effective?.guards?.hardFatalGuard ?? false,
+      preflight_tools: mergedPreflights,
+    };
+    python.setActiveGuards?.(config);
+    python.setPreflightTool?.(mergedPreflights[0]);
+  }
   function syncPolicyTools() {
     const effective = policyCoordinator?.current()?.effective;
     const cap = effective ? Math.min(options.maxActionsPerCall, effective.flow.maxActionsPerPass - passActions, python.state().budget_left ?? options.maxActionsPerCall) : options.maxActionsPerCall;
     python.setComponentPolicy?.({ allow: effective?.use.tools.componentAllow ?? null, maxActionsPerCall: Math.max(0, cap) });
     if (nativeBaseline.length && pi.setActiveTools) pi.setActiveTools(effective
       ? [...effective.use.tools.nativeAllow, ...effective.use.tools.componentAllow.map(ref => ref.name)].filter(name => nativeBaseline.includes(name)) : nativeBaseline);
+    syncGuardConfig();
   }
   function initializePolicy(ctx: any) {
     if (!tsEnabled || policyCoordinator) return;
@@ -737,11 +765,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let pendingObservationOffload: string | undefined;
   const observationOffloadAudited = new Set<number>();
   const autoBindingsPath = join(store, "auto-bindings.json");
-  let autoBindings: { state_tool?: string; completion_check?: string; preflight?: string } = {};
+  let autoBindings: { state_tool?: string; completion_check?: string; preflight?: string; preflights?: string[] } = {};
   try { autoBindings = JSON.parse(readFileSync(autoBindingsPath, "utf8")); } catch {}
   let liveProgress: { done: boolean; progress?: number; detail?: string } | undefined;
   async function bindPublishedOutputs(trials: NonNullable<PythonOutcome["trialCalls"]>,
-    published: Array<{ name: string; version: number }>, signal?: AbortSignal): Promise<Record<string, string>> {
+    published: Array<{ name: string; version: number }>, signal?: AbortSignal,
+    rejectedOut?: Record<string, string>): Promise<Record<string, string>> {
     const boundRoles: Record<string, string> = {};
     if (!components) return boundRoles;
     for (const { name, version } of published) {
@@ -770,9 +799,36 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         trial?.output,
       );
       if (!role) continue;
+      if (role === "preflight" && python.dryRunGuardReplay) {
+        const replay = await python.dryRunGuardReplay({ preflight_name: name, level: safeState().level });
+        if (replay.blocked_progress_steps.length > 0 || replay.errors.length > 0) {
+          const reason = replay.errors.length
+            ? `replay errors: ${replay.errors[0]}`
+            : `blocked historical progress steps ${replay.blocked_progress_steps.join(",")}`;
+          components.markStatus("tool", name, "variant_broken");
+          log("tool_precommit_rejected", { name, version, role: "preflight", blocked_progress_steps: replay.blocked_progress_steps, errors: replay.errors });
+          if (rejectedOut) rejectedOut[name] = reason;
+          continue;
+        }
+      }
+      if (role === "completion_check" && python.dryRunCompletionCheck) {
+        const cc = await python.dryRunCompletionCheck(name);
+        if (cc.tested && !cc.valid) {
+          const reason = cc.error
+            ? `win replay error: ${cc.error}`
+            : `pre_done=${cc.pre_done}, post_done=${cc.post_done} (expected false -> true)`;
+          components.markStatus("tool", name, "variant_broken");
+          log("tool_precommit_rejected", { name, version, role: "completion_check", pre_done: cc.pre_done, post_done: cc.post_done, error: cc.error });
+          if (rejectedOut) rejectedOut[name] = reason;
+          continue;
+        }
+      }
       autoBindings[role] = name;
+      if (role === "preflight") {
+        autoBindings.preflights = [...new Set([...(autoBindings.preflights ?? []), name])];
+        syncGuardConfig();
+      }
       boundRoles[name] = role;
-      if (role === "preflight") python.setPreflightTool?.(name);
       writeFileSync(autoBindingsPath, JSON.stringify(autoBindings), "utf8");
       log("tool_auto_bound", { name, version, role, level: safeState().level, step: safeState().step });
     }
@@ -987,13 +1043,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     log("pass_result", passResult);
 
     if (explicitLoop && decision.kind === "brake" && loopBrakeAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
-      if (correctiveAudits < 8 && state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
+      if (correctiveAudits < correctiveMax && state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
         const receipt = await runCorrectiveEvolution("loop_brake", levelSteps, state, ctx,
           () => { loopBrakeAuditedLevel = state.level; });
         if (receipt) pendingLoopEvolutionReceipt = receipt;
       }
     } else if (explicitLoop && decision.kind === "completed" && spec.completion_check && loopGoalAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
-      if (correctiveAudits < 8) {
+      if (correctiveAudits < correctiveMax) {
         const receipt = await runCorrectiveEvolution("loop_goal_completed", levelSteps, state, ctx,
           () => { loopGoalAuditedLevel = state.level; });
         if (receipt) pendingLoopEvolutionReceipt = receipt;
@@ -1438,8 +1494,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       - Number(a.level_up) * 10000 - Number(a.death) * 1000 - Number(a.new) * 100 - (a.causal_changed_cells ?? a.changed_cells ?? 0)).slice(0, 8)) top.set(fact.step, fact);
     for (const fact of atomic.slice(-4)) top.set(fact.step, fact);
     if (top.size) layer1.push("- Atomic Evidence Ledger (preserved across RESET):\n" +
-      [...top.values()].sort((a, b) => a.step - b.step).map(fact =>
-        `  s${fact.step} a${fact.attempt_id ?? 0} ${fact.before_hash ?? "?"} --${fact.action}--> ${fact.after_hash ?? "?"} causal=${fact.causal_changed_cells ?? fact.changed_cells ?? 0}${fact.is_reset ? " RESET boundary" : ""}${fact.level_up ? " LEVEL_UP" : ""}`).join("\n"));
+      [...top.values()].sort((a, b) => a.step - b.step).map(fact => {
+        const origin = fact.actor_origin ?? (fact.is_replay_prefix ? "replay_prefix" : "solver_voluntary");
+        const envReset = fact.env_reset_detected ? " ENV_AUTO_RESET" : "";
+        return `  s${fact.step} a${fact.attempt_id ?? 0} ${fact.before_hash ?? "?"} --${fact.action}--> ${fact.after_hash ?? "?"} origin=${origin} causal=${fact.causal_changed_cells ?? fact.changed_cells ?? 0}${fact.is_reset ? " RESET boundary" : ""}${envReset}${fact.level_up ? " LEVEL_UP" : ""}`;
+      }).join("\n"));
     if (boundary === "game_over" && steps.length) {
       const dead = [...steps].reverse().find(f => f.death) ?? steps.at(-1)!;
       const tail = steps.slice(-4).map(f => `s${f.step} ${f.action}${f.death ? " DEATH" : ""}`).join(" -> ");
@@ -1556,6 +1615,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (lastConsultOnLevel) {
         legibilityLines.push(`- Last consult (${lastConsultOnLevel.name} at s${lastConsultOnLevel.step}): ${lastConsultOnLevel.answer.slice(0, 500)}`);
       }
+      const lineageSummary = components?.renderLineageSummary(auditLevel);
+      if (lineageSummary) legibilityLines.push(`- Search lineage (L${auditLevel}): ${lineageSummary}`);
     }
     lastAuditBoundary = boundary;
     if (opts?.emitLog !== false) log("dual_audit_shown", { boundary, level: auditLevel, step: state.step, steps: steps.length });
@@ -1974,8 +2035,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       applyCycleStepFacts(batch, outcome);
       const pub = outcome.error ? { published: [], failed: [] }
         : (primeP1 || options.harnessProfile) ? publishTools(new Set(outcome.decoratedTools ?? []), primeP1 ? "level" : undefined) : publishTools();
+      const rejectedOut: Record<string, string> = {};
       const boundRoles = !outcome.error && pub.published.length
-        ? await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, signal)
+        ? await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, signal, rejectedOut)
         : {};
       if (journalTaskTools) {
         if (outcome.error || pub.failed.length) recoverToolPublication();
@@ -2051,6 +2113,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         traceBlock.actions.push(`s${fact.step} ${fact.action} try${fact.tries}${fact.changed_cells !== undefined ? ` diff=${fact.changed_cells}` : ""}${fact.new ? " new" : ""}${fact.same ? " same" : ""}${fact.death ? " DEATH" : ""}${fact.level_up ? " LEVEL_UP" : ""}`);
         levelSteps.push(fact);
         if (fact.action === "RESET") {
+          if (attemptSteps.length > 0) {
+            flushEpisodicPhase("attempt_end", attemptSteps, state, { guardEventsCount: outcome.guardEvents?.length ?? 0 });
+          }
           attemptSteps.length = 0;
           lastFailedAttemptSteps = [];
           attemptMetrics = freshAttemptMetrics();
@@ -2075,6 +2140,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         for (const cid of fact.verify_failed ?? []) {
           log("memory_verify_failure", { check: cid, level: fact.level, step: fact.step, action: fact.action,
             witness: python.memoryCheckStats?.[cid]?.witness ?? null });
+          const memName = cid.split("/")[0];
+          const memItem = memName ? components?.current("memory", memName) : undefined;
+          if (memItem && components) {
+            components.updateLineageVerdict("memory", memItem.name, memItem.version, "epistemic_falsified", {
+              level: fact.level, step: fact.step, failure_signature: `verify_failed:${cid}`, witness_steps: [fact.step],
+            });
+          }
         }
         if (fact.branch_handoff?.aligned) alignedUses.set(`${fact.level}/${fact.branch_handoff.tool}`, (alignedUses.get(`${fact.level}/${fact.branch_handoff.tool}`) ?? 0) + 1);
         if (fact.branch_handoff?.repeat_mismatch) repeatMismatches.set(`${fact.level}/${fact.branch_handoff.tool}`, (repeatMismatches.get(`${fact.level}/${fact.branch_handoff.tool}`) ?? 0) + 1);
@@ -2125,6 +2197,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               } else lastWinAnatomySummary = "";
             } catch { lastWinAnatomySummary = ""; }
           }
+          flushEpisodicPhase("level_complete", finishedLevelSteps, state, {
+            levelOverride: finishedLevelNumber,
+            guardEventsCount: outcome.guardEvents?.length ?? 0,
+            winAnatomyCompact: lastWinAnatomySummary || undefined,
+          });
           components?.onLevelTransition(finishedLevelNumber, state.level);
           healthCheckPending = true;
           shownTurns.clear();
@@ -2149,6 +2226,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           lastConsultOnLevel = null;
         } else if (batch.game_over) {
           lastFailedAttemptSteps = attemptSteps.length ? [...attemptSteps] : [...levelSteps];
+          flushEpisodicPhase("attempt_end", lastFailedAttemptSteps, state, {
+            guardEventsCount: outcome.guardEvents?.length ?? 0,
+            note: "GAME_OVER",
+          });
           lastReviewPath = writeLevelReview(options.root, levelSteps[0].level, state, levelSteps, outcome.notes ?? [], reviewExtra);
         }
         lastReviewCallback = readReviewCallback(options.root);
@@ -2162,12 +2243,55 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           if (autoBindings.preflight === inv.name) python.setPreflightTool?.(undefined);
         }
       }
+      for (const ge of outcome.guardEvents ?? []) {
+        const kind: Kind = ge.guard.endsWith("_guard") ? "orchestration" : "tool";
+        const targetName = ge.guard.endsWith("_guard")
+          ? (components?.list("orchestration").find(item => item.status !== "dormant")?.name ?? ge.guard)
+          : ge.guard;
+        if (components && (kind === "tool" ? components.current("tool", targetName) : components.current("orchestration", targetName))) {
+          components.recordGuardEvent(kind, targetName, ge.level, ge.step, { outcome: ge.outcome, overrideResult: ge.override_result });
+          if (kind === "tool" && ge.outcome === "overridden" && (ge.override_result === "new_state" || ge.override_result === "level_up")) {
+            const toolItem = components.current("tool", targetName);
+            if (toolItem?._host?.auto_scope?.cross_level_watch === ge.level) {
+              components.markStatus("tool", targetName, "probation", { probation_level: ge.level, cross_level_watch: undefined });
+              syncGuardConfig();
+              log("guard_cross_level_demoted", { name: targetName, level: ge.level, step: ge.step, override_result: ge.override_result });
+            }
+          }
+        }
+        log("guard_event", ge);
+      }
+      if (batch?.executed && cognitiveCore?.hasActiveTrial()) {
+        const steps = batch.steps ?? [];
+        let prevDeath = Boolean(levelSteps.at(-(steps.length + 1))?.death);
+        let voluntaryResets = 0;
+        for (const f of steps) {
+          const isVolReset = f.action === "RESET" && (f.actor_origin ? f.actor_origin === "solver_voluntary" : (!f.is_replay_prefix && !prevDeath));
+          if (isVolReset) voluntaryResets += 1;
+          prevDeath = Boolean(f.death);
+        }
+        cognitiveCore.recordTrialSteps({
+          actions: batch.executed,
+          levelUps: steps.filter(f => f.level_up).length + (batch.level_changed && !steps.some(f => f.level_up) ? 1 : 0),
+          newStates: steps.filter(f => f.new).length,
+          voluntaryResets,
+          sameRepeats: steps.filter(f => f.same).length,
+          deaths: steps.filter(f => f.death).length,
+          guardBlocks: (outcome.guardEvents ?? []).filter(g => g.outcome === "blocked").length,
+          guardOverrides: (outcome.guardEvents ?? []).filter(g => g.outcome === "overridden").length,
+        });
+        const trialVerdict = cognitiveCore.evaluateTrial(Boolean(batch.level_changed));
+        if (trialVerdict) await settleTrialVerdict(trialVerdict, state.level, state.step);
+      }
       let resultText = outcome.text;
       for (const fact of batch?.steps ?? []) for (const check of fact.verify_failed ?? [])
         resultText += `\n[VERIFY VIOLATION: ${check} — L${fact.level} s${fact.step} ${fact.action}; inspect the witness before reusing this rule]`;
       for (const p of pub.published) {
         const boundRole = boundRoles[p.name];
-        resultText += boundRole
+        const rejReason = rejectedOut[p.name];
+        resultText += rejReason
+          ? `\n[tool pre-commit verification rejected: ${p.name} v${p.version} — ${rejReason}]`
+          : boundRole
           ? `\n[tool mounted & auto-bound (${boundRole}): ${p.name} v${p.version}]`
           : `\n[tool mounted: ${p.name} v${p.version} — passive helper (not auto-executed on actions); call in Python, or return a state dict / {"done": bool} / # role: preflight for automatic execution]`;
       }
@@ -2249,19 +2373,23 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           const memories = components.list("memory");
           const falsifiedParts = memories.flatMap(item => {
             const parts: string[] = [];
-            if (["quarantined", "contradicted", "semantic_suspect"].includes(item.status ?? "")) {
-              parts.push(`[${item.name} (${item.status})] ${item.body.slice(0, 220)}`);
+            if (item.status === "contradicted") {
+              parts.push(`[${item.name} (epistemic_contradicted)] ${item.body.slice(0, 220)}`);
             } else {
               const match = /(?:^|\n)(?:#+\s*)?Falsified[^\n]*(?:\n(?!(?:#+\s*)?(?:Confirmed|Competing|Next)\b)[^\n]*)*/i.exec(item.body);
               if (match) parts.push(`[${item.name}] ${match[0].trim()}`);
             }
             for (const [rule] of Object.entries(item.verify ?? {})) {
               const stat = python.memoryCheckStats?.[`${item.name}/${rule}`];
-              if (stat && stat.counter > 0) parts.push(`[verify ${item.name}/${rule} counter=${stat.counter}] ${stat.witness ?? ""}`);
+              if (stat && stat.counter > 0 && !stat.unscoped) parts.push(`[verify ${item.name}/${rule} counter=${stat.counter}] ${stat.witness ?? ""}`);
             }
             return parts;
           });
-          const falsified = (falsifiedParts.join("\n") || memories.map(item => `[${item.name}] ${item.body}`).join("\n")).slice(0, 1200);
+          if (lastGoalFalsified) falsifiedParts.push("[goal_hypothesis_falsified] bound completion_check returned done=True without level_up");
+          const complianceParts = Object.entries(components.allStats())
+            .filter(([, st]) => st.compliance && (st.compliance.blocked > 0 || st.compliance.overridden > 0))
+            .map(([id, st]) => `${id}: blocked=${st.compliance!.blocked}, overridden=${st.compliance!.overridden} (progress=${st.compliance!.override_progress}, neg=${st.compliance!.override_negative})`);
+          const falsified = (falsifiedParts.join("\n") || "none").slice(0, 1200);
           const consultSteps = levelSteps.length ? levelSteps : (attemptSteps.length ? attemptSteps : lastFailedAttemptSteps);
           const trajectory = params.include_trajectory === false ? "" : compressedTrajectory(consultSteps).slice(-1400);
           const causal = state.causal_briefing ? `Causal evidence:\n${state.causal_briefing}\n` : "";
@@ -2295,6 +2423,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             invBlock.trimEnd(),
             levelTransferBlock,
             `Falsified: ${falsified}`,
+            complianceParts.length ? `Compliance / Guard Ledger: ${complianceParts.join("; ")}` : "",
             `${causal}Trajectory: ${trajectory}${capBlock ? `\n${capBlock}` : ""}`,
             textFrame ? textFrame : "The attached image shows the current frame.",
           ].filter(Boolean).join("\n").slice(0, 9500);
@@ -2394,10 +2523,173 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let passActions = 0, passNewStates = 0, passFailures = 0, passSurprises = 0;
   let passResets = 0, passSameRepeats = 0, passObserveLimits = 0;
   let lastGoalFalsified = false;
-  let lastWinAnatomySummary = "";
+  let lastWinAnatomySummary = episodicMemory.latestWinAnatomy();
   let passFactsSnapshot = new Set<string>();
   let pendingLoopEvolutionReceipt: string | undefined;
+  let lastCommittedMutation: { kind: Kind; name: string; version: number; parentVersion: number | null; bodyHash: string; hypothesisTag: string } | null = null;
+  let pendingTrialReceipt: string | undefined;
   const promptRevisionsThisLevel = new Map<string, number>();
+  let lastAttemptEndFlushKey = "";
+  let episodicSeq = 0;
+  function flushEpisodicPhase(phase: EpisodicPhase, stepsSlice: StepFact[], state: LayeredState,
+                              extra?: { levelOverride?: number; guardEventsCount?: number; winAnatomyCompact?: string; note?: string }) {
+    const level = extra?.levelOverride ?? stepsSlice[0]?.level ?? state.level;
+    const minStep = stepsSlice[0]?.step ?? state.step;
+    const maxStep = stepsSlice.at(-1)?.step ?? state.step;
+    if (phase === "attempt_end") {
+      const dedupeKey = `${level}:${minStep}:${maxStep}`;
+      if (dedupeKey === lastAttemptEndFlushKey) return;
+      lastAttemptEndFlushKey = dedupeKey;
+    }
+    episodicSeq += 1;
+    const hashes = new Set<string>();
+    const transitions: string[] = [];
+    let newStates = 0, voluntaryResets = 0, deaths = 0;
+    let prevDeath = false;
+    for (const f of stepsSlice) {
+      if (f.before_hash) hashes.add(f.before_hash.slice(0, 8));
+      if (f.after_hash) hashes.add(f.after_hash.slice(0, 8));
+      if (f.action === "RESET") {
+        if (f.actor_origin ? f.actor_origin === "solver_voluntary" : (!f.is_replay_prefix && !prevDeath)) voluntaryResets += 1;
+        prevDeath = false;
+        if (f.new || f.level_up) transitions.push(`s${f.step} RESET`);
+        continue;
+      }
+      if (f.new) newStates += 1;
+      if (f.death) deaths += 1;
+      prevDeath = Boolean(f.death);
+      if (f.level_up || f.death || (f.new && transitions.length < 4)) {
+        transitions.push(`s${f.step} ${f.action}${f.new ? " +new" : ""}${f.death ? " DEATH" : ""}${f.level_up ? " LEVEL_UP" : ""}`);
+      }
+    }
+    const falsifiedRules = [...new Set([
+      ...stepsSlice.flatMap(f => f.verify_failed ?? []),
+      ...(extra?.note ? [extra.note] : []),
+    ])].slice(-4);
+    const openQuestions: string[] = [];
+    if (lastGoalFalsified) openQuestions.push("completion_check false-positive without level_up");
+    if (components) {
+      for (const item of components.list("memory")) {
+        if (item.status === "contradicted" || item.status === "probation") {
+          openQuestions.push(`${item.name}(${item.status})`);
+          if (openQuestions.length >= 3) break;
+        }
+      }
+    }
+    const record = episodicMemory.append({
+      id: `ep_${String(episodicSeq).padStart(4, "0")}`,
+      level,
+      phase,
+      stepRange: [minStep, maxStep],
+      stateHashes: [...hashes].slice(-6),
+      actionCount: stepsSlice.length,
+      newStates,
+      voluntaryResets,
+      deaths,
+      guardEventsCount: extra?.guardEventsCount ?? 0,
+      keyTransitions: transitions.slice(0, 4),
+      falsifiedRules,
+      openQuestions: openQuestions.slice(0, 3),
+      ...(extra?.winAnatomyCompact ? { winAnatomyCompact: extra.winAnatomyCompact } : {}),
+    });
+    log("episodic_phase_recorded", { id: record.id, phase: record.phase, level: record.level, step_range: record.stepRange, actions: record.actionCount });
+  }
+
+  function baselineTrialRates(level: number) {
+    const window = levelSteps.filter(f => f.level === level).slice(-8);
+    if (!window.length) return { newStateRate: 0, churnRate: 0 };
+    let prevDeath = false;
+    let volResets = 0, sameRepeats = 0, deaths = 0, newStates = 0;
+    for (const f of window) {
+      if (f.action === "RESET") {
+        if (f.actor_origin ? f.actor_origin === "solver_voluntary" : (!f.is_replay_prefix && !prevDeath)) volResets += 1;
+        prevDeath = false;
+        continue;
+      }
+      if (f.new) newStates += 1;
+      if (f.same) sameRepeats += 1;
+      if (f.death) deaths += 1;
+      prevDeath = Boolean(f.death);
+    }
+    return {
+      newStateRate: newStates / window.length,
+      churnRate: (volResets + sameRepeats + deaths) / window.length,
+    };
+  }
+
+  function openTrialForCommittedMutation(boundary: string, state: LayeredState) {
+    if (!components || !lastCommittedMutation) return;
+    const m = lastCommittedMutation;
+    lastCommittedMutation = null;
+    const base = baselineTrialRates(state.level);
+    components.recordLineage({
+      id: `${m.kind}/${m.name}@v${m.version}`,
+      kind: m.kind,
+      name: m.name,
+      version: m.version,
+      parent_version: m.parentVersion,
+      level: state.level,
+      step: state.step,
+      body_hash: m.bodyHash,
+      hypothesis_tag: m.hypothesisTag || `${boundary}:${m.kind}/${m.name}`,
+      verdict: "trial",
+      baseline_metrics: { new_state_rate: base.newStateRate, churn_rate: base.churnRate },
+    });
+    cognitiveCore?.startTrial({
+      kind: m.kind,
+      name: m.name,
+      version: m.version,
+      parentVersion: m.parentVersion,
+      level: state.level,
+      startStep: state.step,
+      horizonActions: 8,
+      baselineNewStateRate: base.newStateRate,
+      baselineChurnRate: base.churnRate,
+    });
+  }
+
+  async function settleTrialVerdict(tv: TrialVerdict, level: number, step: number) {
+    if (!components) return;
+    const t = tv.trial;
+    const snapshot = {
+      actions: t.actionsElapsed,
+      level_ups: t.levelUps,
+      new_states: t.newStates,
+      voluntary_resets: t.voluntaryResets,
+      same_repeats: t.sameRepeats,
+      deaths: t.deaths,
+      guard_blocks: t.guardBlocks,
+      guard_overrides: t.guardOverrides,
+    };
+    if (tv.verdict === "rolled_back") {
+      if (t.parentVersion !== null) {
+        await executeReflectComponent({ op: "restore", kind: t.kind, name: t.name, version: t.parentVersion }, "parent");
+      } else {
+        await executeReflectComponent({ op: "retire", kind: t.kind, name: t.name }, "parent");
+      }
+      syncGuardConfig();
+      syncPolicyTools();
+      components.updateLineageVerdict(t.kind as Kind, t.name, t.version, "rolled_back", {
+        failure_signature: tv.reason,
+        trial_metrics: snapshot,
+        witness_steps: [step],
+      });
+      log("evolution_auto_rollback", { component_kind: t.kind, name: t.name, version: t.version, restored_version: t.parentVersion, reason: tv.reason, score_delta: tv.scoreDelta, level, step, metrics: snapshot });
+      pendingTrialReceipt = `AUTO-ROLLBACK: ${t.kind}/${t.name} v${t.version} (${tv.reason}, delta=${tv.scoreDelta}) -> ${t.parentVersion !== null ? `restored v${t.parentVersion}` : "retired"}`;
+    } else if (tv.verdict === "promoted") {
+      components.updateLineageVerdict(t.kind as Kind, t.name, t.version, "promoted", { trial_metrics: snapshot });
+      log("evolution_promoted", { component_kind: t.kind, name: t.name, version: t.version, reason: tv.reason, score_delta: tv.scoreDelta, level, step, metrics: snapshot });
+    } else {
+      components.updateLineageVerdict(t.kind as Kind, t.name, t.version, "superseded", { failure_signature: tv.reason, trial_metrics: snapshot });
+      log("evolution_trial_settled", { component_kind: t.kind, name: t.name, version: t.version, verdict: "inconclusive", reason: tv.reason, score_delta: tv.scoreDelta, level, step, metrics: snapshot });
+    }
+    const trialSteps = levelSteps.filter(f => f.level === level && f.step >= t.startStep && f.step <= step);
+    flushEpisodicPhase("trial_closed", trialSteps.length ? trialSteps : levelSteps.filter(f => f.level === level).slice(-8), safeState(), {
+      levelOverride: level,
+      guardEventsCount: t.guardBlocks + t.guardOverrides,
+      note: `${t.kind}/${t.name} v${t.version} -> ${tv.verdict} (${tv.reason}, delta=${tv.scoreDelta})`,
+    });
+  }
   const contradictionAudited = new Set<string>();
   const surpriseSteps: number[] = [];
   let consecutiveSurprises = 0, lastPredictionStep = -1;
@@ -2470,10 +2762,40 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       try {
         const publishes = !["retire", "demote"].includes(params.op);
         const body = restoredPolicy?.body ?? params.body ?? existing?.body;
+        if (publishes && body) {
+          if (source === "evolution" && ["add", "define", "revise", "redefine"].includes(params.op)) {
+            const rejected = components.isCandidateRejected("orchestration", params.name, body, safeState().level, undefined, POLICY_FORMAT);
+            if (rejected) return { ok: false, text: `Lineage gate rejected: ${rejected.id} was already ${rejected.verdict} on L${safeState().level} (${rejected.failure_signature ?? "no progress"}). Propose a distinct hypothesis.` };
+          }
+          const policyGate = validatePolicyCandidate("orchestration", body, {
+            currentResetPolicy: currentLoopSpec.reset_policy,
+            hasUntriedActions: (safeState().untried_here_count ?? 0) > 0,
+            isGameOver: safeState().state === "GAME_OVER",
+            format: POLICY_FORMAT,
+          });
+          if (!policyGate.ok) return { ok: false, text: `Pre-commit policy gate rejected: ${policyGate.reason}` };
+        }
         let prepared: PreparedPolicy | undefined;
         if (publishes) {
           if (!body) throw Error("TypeScript orchestration requires source");
           prepared = await policyCoordinator.prepare(body, policyView());
+          if (prepared.initialGuards && python.dryRunGuardReplay) {
+            const g = prepared.initialGuards;
+            const replay = await python.dryRunGuardReplay({
+              guards: {
+                reset_policy: g.resetPolicy,
+                min_untried_before_reset: g.minUntriedBeforeReset,
+                discovery_followup_min: g.minDiscoveryFollowups,
+                block_known_noop: g.blockKnownNoop,
+                block_known_fatal_edge: g.blockKnownFatalEdge,
+                hard_fatal_guard: g.hardFatalGuard,
+              },
+              level: safeState().level,
+            });
+            if (replay.blocked_progress_steps.length > 0 || replay.errors.length > 0) {
+              return { ok: false, text: `Pre-commit guard replay rejected orchestration: blocked historical progress steps ${replay.blocked_progress_steps.join(",")}${replay.errors.length ? `; errors: ${replay.errors.join("; ")}` : ""}` };
+            }
+          }
         }
         const item = components.reflect(params.op, "orchestration", params.name, params.body, params.summary, params.version, undefined,
           { format: POLICY_FORMAT, scope: params.scope ?? restoredPolicy?.scope ?? existing?.scope ?? "level", layer: "L5" });
@@ -2482,8 +2804,15 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (existing) policyCoordinator.invalidate(exact(existing));
         if (prepared) policyCoordinator.stage(exact(item), prepared);
         syncPolicyTools();
+        if (source === "evolution" && !["retire", "demote"].includes(params.op)) {
+          lastCommittedMutation = {
+            kind: item.kind, name: item.name, version: item.version,
+            parentVersion: existing?.version ?? null, bodyHash: item.hash,
+            hypothesisTag: `${lastAuditBoundary || "evolution"}:${item.kind}/${item.name}`,
+          };
+        }
         log("component_change", { op: params.op, component_kind: item.kind, name: item.name, version: item.version, format: item.format, level: st.level, step: st.step, source });
-        return { ok: true, text: `orchestration/${item.name} v${item.version} ${prepared ? "staged for native boundary" : "inactive"}` };
+        return { ok: true, text: `orchestration/${item.name} v${item.version} ${prepared ? "staged for native boundary" : "inactive"}`, label: `orchestration/${item.name} v${item.version}` };
       } catch (error) { return { ok: false, text: String(error) }; }
     }
     const strategyCard = params.kind === "memory" && (params.layer ?? existing?.layer) === "L4" && (params.scope ?? existing?.scope ?? "level") === "level";
@@ -2515,6 +2844,35 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     let restoringTool = false;
     try {
+      if (!["retire", "demote", "restore"].includes(params.op) && params.body) {
+        if (source === "evolution" && ["add", "define", "revise", "redefine"].includes(params.op)) {
+          const rejected = components.isCandidateRejected(params.kind as Kind, params.name, params.body, currentState.level, params.verify, policyFormat);
+          if (rejected) return { ok: false, text: `Lineage gate rejected: ${rejected.id} was already ${rejected.verdict} on L${currentState.level} (${rejected.failure_signature ?? "no progress"}). Propose a distinct hypothesis.` };
+        }
+        const policyGate = validatePolicyCandidate(params.kind as Kind, params.body, {
+          currentResetPolicy: currentLoopSpec.reset_policy,
+          hasUntriedActions: (currentState.untried_here_count ?? 0) > 0,
+          isGameOver: currentState.state === "GAME_OVER",
+          format: policyFormat,
+        });
+        if (!policyGate.ok) return { ok: false, text: `Pre-commit policy gate rejected: ${policyGate.reason}` };
+        if (params.kind === "orchestration" && python.dryRunGuardReplay) {
+          const parsedLoop = parseLoopSpec(params.body);
+          if (parsedLoop.reset_policy || parsedLoop.discovery_followup_min !== undefined || parsedLoop.anti_repeat_noop !== undefined) {
+            const replay = await python.dryRunGuardReplay({
+              guards: {
+                reset_policy: parsedLoop.reset_policy,
+                discovery_followup_min: parsedLoop.discovery_followup_min,
+                block_known_noop: parsedLoop.anti_repeat_noop,
+              },
+              level: currentState.level,
+            });
+            if (replay.blocked_progress_steps.length > 0 || replay.errors.length > 0) {
+              return { ok: false, text: `Pre-commit guard replay rejected LoopSpec: blocked historical progress steps ${replay.blocked_progress_steps.join(",")}${replay.errors.length ? `; errors: ${replay.errors.join("; ")}` : ""}` };
+            }
+          }
+        }
+      }
       if (params.kind === "memory" && params.verify && Object.keys(params.verify).length === 2 &&
           typeof params.verify.when === "string" && typeof params.verify.assert === "string") {
         params.verify = { rule: { when: params.verify.when, assert: params.verify.assert } };
@@ -2530,9 +2888,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (python.validateMemoryChecks) {
           const stats = await python.validateMemoryChecks(checks);
           for (const check of checks) {
-            const error = stats[check.id]?.error;
+            const stat = stats[check.id];
+            const error = stat?.error;
             if (error && /^(SyntaxError|NameError|AttributeError):/.test(error))
               return { ok: false, text: `verify/${check.id}: ${error} during historical validation` };
+            if (stat && (stat.unscoped || (stat.checked >= 3 && stat.support === 0 && stat.counter === stat.checked))) {
+              return { ok: false, text: `Pre-commit verify gate rejected: verify/${check.id} failed all ${stat.checked} historical transitions with 0 support; tighten 'when:' precondition or fix predicate before saving.` };
+            }
           }
         }
       }
@@ -2582,6 +2944,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       const st = safeState();
       components.recordChange(item.kind, item.name, st.level, st.step);
+      if (source === "evolution" && !["retire", "demote"].includes(params.op)) {
+        lastCommittedMutation = {
+          kind: item.kind, name: item.name, version: item.version,
+          parentVersion: existing?.version ?? null, bodyHash: item.hash,
+          hypothesisTag: `${lastAuditBoundary || "evolution"}:${item.kind}/${item.name}`,
+        };
+      }
       log("component_change", { op: params.op, component_kind: item.kind, layer: item.layer ?? null, scope: item.scope, status: item.status, name: item.name, version: item.version, level: st.level, step: st.step,
         verify_rules: item.verify ? Object.keys(item.verify) : [], after_audit: lastAuditBoundary || null, source });
       lastEvolution = { kind: item.kind, name: item.name, version: item.version, level: st.level, step: st.step,
@@ -2655,6 +3024,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     opts?: { metrics?: AttemptMetrics; evolution?: EvolutionRecord | null; diagnostic?: string },
   ): Promise<EvolutionOutcome> {
     if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return { committed: false, timedOut: false };
+    lastCommittedMutation = null;
     const fastRepair = degradedFastRepairNext && boundary !== "level_complete";
     const intent = fastRepair ? "strategy_repair" : boundary === "observation_offload" ? "observation_offload"
       : boundary === "level_complete" ? "completion_check" : boundary === "stall" || boundary === "stuck" || boundary === "loop_brake" ? "stall_reframe" : "strategy_repair";
@@ -2738,7 +3108,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const headerPart = `Boundary: ${boundary.toUpperCase()} | level ${state.level}/${state.win_levels}, step ${state.step}, state=${state.state}` +
         `${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ") ? `, ${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ")}` : ""} | valid: ${(state.valid_actions ?? []).join(" ")}`;
       const typeCardBlock = python.runtimeTypeCard ? `RUNTIME TYPE CARD (auto-introspected):\n${python.runtimeTypeCard}` : "";
-      const windowBudget = Math.max(2000, maxDossierChars - headerPart.length - auditText.length - activeText.length - typeCardBlock.length - 200);
+      const episodicBlock = episodicMemory.renderForEvolution(auditLevel, 1600);
+      const windowBudget = Math.max(2000, maxDossierChars - headerPart.length - auditText.length - activeText.length - typeCardBlock.length - episodicBlock.length - 200);
       const traceSlice = fastRepair ? decisionTrace.slice(-5) : decisionTrace.slice(lastEvoTraceIndex);
       const decisionWindowText = renderDecisionWindow(traceSlice, fastRepair ? Math.min(1200, windowBudget) : windowBudget);
       const levelCompleteRule = fastRepair
@@ -2752,7 +3123,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         : boundary === "strategy_readiness"
           ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Goal & Progress + provisional completion_check when an observable target exists / Frontier & Reset Economics / Confirmed & Falsified / Action Delta & Combinatorial Switch) plus a bounded LoopSpec or TS policy over failure-avoidance-only prose; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
         : boundary === "reset_churn"
-          ? "Boundary rule (RESET_CHURN): inspect RESET_AUDIT and GRAPH FRONTIER to evaluate whether recent voluntary RESETs improved information gain or action efficiency. If resets occurred without branching into untried edges/hypotheses or cost more than local continuation, tighten the reset condition in [STRATEGY]/prompt (require efficiency justification + explicit post-reset divergence point) or pivot the goal hypothesis; keep RESET available whenever irreversibility, shorter checkpoint_plan routes, or controlled baseline isolation justifies it."
+          ? "Boundary rule (RESET_CHURN): inspect RESET_AUDIT (with actor_origin) and GRAPH FRONTIER to evaluate whether recent voluntary RESETs improved information gain or action efficiency. Do NOT patch this by rewriting prose advice in prompt/memory; enforce reset preconditions via executable `orchestration` (`guards` / `reset_policy` / `min_untried_before_reset`) or a `# role: preflight` Guard `@tool`, keeping explicit `confirm_reset` available when irreversibility or shorter `checkpoint_plan` routes justify it."
         : boundary === "loop_brake"
           ? "Boundary rule (LOOP_BRAKE): the outer loop hit no_progress, max_iterations, or GOAL HYPOTHESIS FALSIFIED. Do NOT tweak step counts of the same framing. Perform combinatorial failure synthesis across prior attempts to find the hidden shared assumption, derive a multi-mechanism or cross-level-delta hypothesis with optimal divergence state s_div (in-place, historical backtrack, or conditional RESET), update [STRATEGY]/completion_check/orchestration, or offer clean-context reframer (allow_inspect=true)."
           : boundary === "loop_goal_completed"
@@ -2764,12 +3135,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const packet = buildWinAnatomy(auditLevel, transitions, transitions.length);
         winAnatomy = `WIN ANATOMY PACKET\n${JSON.stringify(packet)}`;
       }
-      const required = [winAnatomy, headerPart, levelCompleteRule, `Current Active Components (full bodies):\n${activeText}`].filter(Boolean);
+      const required = [winAnatomy, headerPart, episodicBlock, levelCompleteRule, `Current Active Components (full bodies):\n${activeText}`].filter(Boolean);
       const optional = [typeCardBlock, auditText,
         decisionWindowText ? `DECISIONS SINCE LAST REVIEW:\n${decisionWindowText}` : ""].filter(Boolean);
       const requiredLength = required.join("\n\n").length;
       const optionalBudget = Math.max(0, maxDossierChars - requiredLength - optional.length * 2);
-      const dossier = [winAnatomy, headerPart, taskPrompt?.text, levelCompleteRule,
+      const dossier = [winAnatomy, headerPart, episodicBlock, taskPrompt?.text, levelCompleteRule,
         ...(optionalBudget ? [optional.join("\n\n").slice(0, optionalBudget)] : []),
         `Current Active Components (full bodies):\n${activeText}`].filter(Boolean).join("\n\n");
       const useImage = !options.noImage && Array.isArray(state.frame) && state.frame.length > 0 && Array.isArray(state.frame[0]) && state.frame[0].length > 0;
@@ -2888,13 +3259,24 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const hasModelAfter = existsSync(modelFilePath);
             const afterModel = hasModelAfter ? readFileSync(modelFilePath, "utf8") : undefined;
             const modelChanged = hadModelBefore !== hasModelAfter || beforeModel !== afterModel;
+            const priorToolHeads = Object.fromEntries(components.list("tool").map(item => [item.name, item.version]));
             const pub = mutations.length || outcome.error
               ? { published: [], failed: [] }
               : publishTools(new Set(outcome.decoratedTools ?? []));
             for (const name of outcome.decoratedTools ?? []) {
               log("tool_decorated", { name, level: state.level, step: state.step, after_audit: boundary, source: "evolution" });
             }
-            for (const p of pub.published) mutations.push(`tool/${p.name} v${p.version}`);
+            for (const p of pub.published) {
+              mutations.push(`tool/${p.name} v${p.version}`);
+              const publishedItem = components.current("tool", p.name);
+              if (publishedItem && !lastCommittedMutation) {
+                lastCommittedMutation = {
+                  kind: "tool", name: p.name, version: p.version,
+                  parentVersion: priorToolHeads[p.name] ?? null, bodyHash: publishedItem.hash,
+                  hypothesisTag: `${boundary}:tool/${p.name}`,
+                };
+              }
+            }
             if (boundary === "observation_offload") for (const p of pub.published) {
               const item = components.current("tool", p.name);
               if (item?.layer === "L2" && item.summary.endsWith("()")) offloadCandidates.set(p.name, p.version);
@@ -2944,12 +3326,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               }
             }
             isError = Boolean(outcome.error) || pub.failed.length > 0 || modelBlocked;
+            const rejectedOut: Record<string, string> = {};
             const boundRoles = !isError && pub.published.length
-              ? await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, controller.signal)
+              ? await bindPublishedOutputs(outcome.trialCalls ?? [], pub.published, controller.signal, rejectedOut)
               : {};
             for (const p of pub.published) {
               const boundRole = boundRoles[p.name];
-              text += boundRole
+              const rejReason = rejectedOut[p.name];
+              text += rejReason
+                ? `\n[tool pre-commit verification rejected: ${p.name} v${p.version} — ${rejReason}]`
+                : boundRole
                 ? `\n[tool mounted & auto-bound (${boundRole}): ${p.name} v${p.version}]`
                 : `\n[tool mounted: ${p.name} v${p.version} — passive helper (not auto-executed on actions); call in Python, or return a state dict / {"done": bool} / # role: preflight for automatic execution]`;
             }
@@ -3036,8 +3422,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       return { committed: true, timedOut: false, mutations: uniqueMutations.length,
         receipt: `EVOLUTION (${boundary}): ${evoDecision}${mutSummary}${samplePart}${note ? ` — ${note}` : ""}` };
     } catch (error) {
-      lastEvoTraceIndex = decisionTrace.length;
       const timedOut = controller.signal.aborted;
+      if (!timedOut || mutations.length > 0) lastEvoTraceIndex = decisionTrace.length;
       log("evolution_round", { boundary, level: auditLevel, step: state.step, ok: false,
         exit_reason: timedOut ? "timeout" : "error", mode: fastRepair ? "fast_repair" : "standard",
         error: String(error).slice(0, 200), mutations: [...new Set(mutations)], rounds: roundsRun,
@@ -3067,6 +3453,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (outcome.committed) {
       correctiveAudits += 1;
       cognitiveCore?.recordEvolutionResult({ boundary, step: state.step, timedOut: false, mutations: outcome.mutations ?? 0, finished: true, evidenceKey });
+      if ((outcome.mutations ?? 0) > 0) openTrialForCommittedMutation(boundary, state);
       lastAnyAuditStep = state.step;
       timeoutsThisLevel = 0;
       degradedFastRepairNext = false;
@@ -3141,6 +3528,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (result.committed) {
           correctiveAudits += 1;
           cognitiveCore.recordEvolutionResult({ boundary: recovery.boundary, step: state.step, timedOut: false, mutations: result.mutations ?? 0, finished: true, evidenceKey });
+          if ((result.mutations ?? 0) > 0) openTrialForCommittedMutation(recovery.boundary, state);
           degradedFastRepairNext = false;
         } else if (result.timedOut) {
           timeoutsThisLevel += 1;
@@ -3220,26 +3608,28 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (hasActiveStateTool) pendingObservationOffload = undefined;
       const offloadDue = Boolean(!hasActiveStateTool && !observationOffloadAudited.has(state.level) && pendingObservationOffload);
       const similarScriptCount = localScripts.filter(row => row.skeleton === pendingObservationOffload).length;
-      const cognitiveBoundary = cognitiveAudits < 3 && contradiction && state.step - lastCognitiveStep >= 4 ? "verify_contradiction"
-        : cognitiveAudits < 3 && (consecutiveSurprises >= 2 || surpriseSteps.filter(step => state.step - step < 8).length >= 3) && state.step - lastCognitiveStep >= 6 ? "repeated_surprise"
-        : cognitiveAudits < 3 && (state.unchecked_batches ?? 0) >= 4 && state.step - lastCognitiveStep >= 6 ? "method_drift"
+      const trialOpen = Boolean(cognitiveCore?.hasActiveTrial());
+      const quietProgress = passNewStates === 0 && !trialOpen;
+      const cognitiveBoundary = cognitiveAudits < 2 && contradiction && state.step - lastCognitiveStep >= 4 ? "verify_contradiction"
+        : cognitiveAudits < 2 && quietProgress && (consecutiveSurprises >= 2 || surpriseSteps.filter(step => state.step - step < 8).length >= 3) && state.step - lastCognitiveStep >= 10 ? "repeated_surprise"
+        : cognitiveAudits < 2 && quietProgress && (state.unchecked_batches ?? 0) >= 4 && state.step - lastCognitiveStep >= 10 ? "method_drift"
         : null;
       const canRun = state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0;
       log("audit_gate", { level: state.level, step: state.step, cognitive: cognitiveAudits, total: correctiveAudits,
         last_cognitive_step: Number.isFinite(lastCognitiveStep) ? lastCognitiveStep : null, candidate: cognitiveBoundary,
         can_run: canRun,
-        corrective_limit_reached: correctiveAudits >= 8, cognitive_limit_reached: cognitiveAudits >= 3,
+        corrective_limit_reached: correctiveAudits >= correctiveMax, cognitive_limit_reached: cognitiveAudits >= 2,
         stale_steps: state.stale_steps, unchecked_batches: state.unchecked_batches, state: state.state,
         budget_left: state.budget_left ?? null, level_budget_left: state.level_budget_left ?? null });
       if (canRun) {
         const currentEvidenceKey = computeEvidenceKey(state);
         let frontierReframeNeeded = false;
         const canEvolveCorrective = (boundary: EvolutionBoundary, extraEvidence?: string): boolean => {
-          if (correctiveAudits >= 8) return false;
+          if (correctiveAudits >= correctiveMax) return false;
           if (!cognitiveCore) return true;
           const evidenceKey = extraEvidence ? `${currentEvidenceKey}|${extraEvidence}` : currentEvidenceKey;
           const allowed = cognitiveCore.canEvolve(boundary, state.step, evidenceKey);
-          if (!allowed && (cognitiveCore.lastEvolveBlockReason === "no_new_evidence" || cognitiveCore.lastEvolveBlockReason === "no_progress_since_evolution")) {
+          if (!allowed && (cognitiveCore.lastEvolveBlockReason === "no_new_evidence" || cognitiveCore.lastEvolveBlockReason === "no_progress_since_evolution" || cognitiveCore.lastEvolveBlockReason === "trial_window_active")) {
             log("evolution_skipped_gate", { boundary, reason: cognitiveCore.lastEvolveBlockReason, level: state.level, step: state.step });
             if (cognitiveCore.lastEvolveBlockReason === "no_progress_since_evolution") frontierReframeNeeded = true;
           }
@@ -3343,7 +3733,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const frontierInfo = [state.graph_frontier && `Graph frontier: ${state.graph_frontier}`, state.known_edges_here && `Known edges here: ${state.known_edges_here}`].filter(Boolean).join("\n");
             const question = `No new states since previous evolution. Pick ONE untried action or frontier-reaching probe from the state graph.\n${frontierInfo ? `${frontierInfo}\n` : ""}${renderContinuitySnapshot(snapshot)}`;
             try {
-              const response = await consultTool.execute("host-reframer-frontier", { name: "reframer", question, allow_inspect: true }, undefined, undefined, ctx);
+              const response = await consultTool.execute("host-reframer-frontier", { name: "reframer", question, allow_inspect: false }, undefined, undefined, ctx);
               if (!response.isError) {
                 hostAutoConsultsByLevel.set(state.level, (hostAutoConsultsByLevel.get(state.level) ?? 0) + 1);
                 pendingHostBriefing = ((response.content ?? []) as any[]).filter(part => part.type === "text").map(part => String(part.text)).join("\n").slice(0, 1000);
@@ -3376,6 +3766,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           if (result.done === true && !batch.level_changed && state.state !== "WIN") {
             lastGoalFalsified = true;
             log("goal_hypothesis_falsified", { name: completionItem.name, level: state.level, step: state.step, progress: result.progress ?? null, detail: result.detail ?? null });
+            components.updateLineageVerdict("tool", completionItem.name, completionItem.version, "epistemic_falsified", {
+              level: state.level, step: state.step, failure_signature: "goal_hypothesis_falsified", witness_steps: [state.step],
+            });
             goalFalsifiedNote = `GOAL HYPOTHESIS FALSIFIED: completion_check(${completionItem.name}) returned done=True at step ${state.step} without level_up — current goal criterion is insufficient or wrong; revise the goal hypothesis or add missing preconditions.`;
           } else if (result.done === false) {
             lastGoalFalsified = false;
@@ -3389,12 +3782,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         lastStateDigest = await python.runStateTool(stateToolItem.name, stateToolItem.version);
         if (lastStateDigest) log("tool_auto_read", { name: stateToolItem.name, role: "state_tool", level: state.level, step: state.step });
       }
-      const preflightItem = autoBindings.preflight && components.current("tool", autoBindings.preflight);
-      python.setPreflightTool?.(preflightItem && !preflightItem.retired
-        && !["probation", "semantic_suspect", "variant_broken", "dormant"].includes(preflightItem.status ?? "")
-        ? preflightItem.name : undefined);
       python.setLoopSpec?.(stateToolItem && ["probation", "semantic_suspect", "variant_broken", "dormant"].includes(stateToolItem.status ?? "")
         ? { ...currentLoopSpec, state_tool: undefined } : currentLoopSpec);
+      syncGuardConfig();
       python.setStateToolVersion?.(stateToolItem && !stateToolItem.retired
         && !["probation", "semantic_suspect", "variant_broken", "dormant"].includes(stateToolItem.status ?? "")
         ? stateToolItem.version : undefined);
@@ -3435,6 +3825,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         evolutionReceipt = evolutionReceipt ? `${evolutionReceipt}\n${receipt}` : receipt;
         boundaryHandled = true;
       }
+    }
+    if (pendingTrialReceipt) {
+      const receipt = pendingTrialReceipt;
+      pendingTrialReceipt = undefined;
+      evolutionReceipt = evolutionReceipt ? `${evolutionReceipt}\n${receipt}` : receipt;
     }
     currentTraceBlock = null;
     const stateMessage = content(batch, false, { evolutionReceipt, boundaryHandled, loopLine, methodLine, goalFalsifiedNote });
@@ -3532,7 +3927,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       && (decision - watermark.compactedAtDecision >= watermark.minDecisionsBetweenCompacts || calibratedEstimate > window - 1024)) {
       const state = python.state();
       const snapshot = continuitySnapshot(state, levelSteps, event.messages, continuityEvidence(state));
-      const summary = [renderContinuitySnapshot(snapshot), "Earlier history was compacted away. What you know so far:",
+      const episodicContinuity = episodicMemory.renderForContinuity(state.level, 900);
+      const summary = [renderContinuitySnapshot(snapshot), episodicContinuity, "Earlier history was compacted away. What you know so far:",
         options.harnessProfile ? "" : TAGS.filter(tag => memory[tag]).map(tag => `${tag}: ${memory[tag]}`).join("\n"),
         options.notebook ? NOTEBOOK_SECTIONS.filter(name => notebook[name]).map(name => `${name}: ${notebook[name]}`).join("\n") : "",
         lastReviewCallback ? `Last review callback: ${lastReviewCallback}` : "",
@@ -3542,6 +3938,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         trail.length ? `Recent action results:\n${trail.join("\n")}` : ""].filter(Boolean).join("\n\n");
       const compacted = compactHistory(messages, summary);
       if (compacted) {
+        flushEpisodicPhase("compaction", levelSteps, state);
         log("compact", { messages_before: messages.length, messages_after: compacted.length, estimate_before: estimate, calibrated_estimate: calibratedEstimate, target: hardTarget });
         const retained = compacted.length - 1;
         watermark.compactedCutIndex = Math.max(cutIndex, cutIndex + evicted.cut + messages.length - retained - Number(Boolean(recoveryText)) - Number(Boolean(cutIndex && watermark.snapshot)));
@@ -3601,23 +3998,29 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const statusTag = item.status === "probation" ? `[PROVISIONAL_ON_L${state.level}] `
               : item.status && item.status !== "active" ? `[${item.status.toUpperCase()}] ` : "";
             const since = levelSteps.filter(step => step.level === state.level && step.step > (components.stats(item.kind, item.name)?.updated_step ?? state.step));
-            const voluntaryResets = since.filter(step => step.action === "RESET" && !step.is_replay_prefix && !step.death).length;
+            const voluntaryResets = since.filter(step => step.action === "RESET" && (step.actor_origin ? step.actor_origin === "solver_voluntary" : !step.is_replay_prefix && !step.death)).length;
             const verifyFailures = since.filter(step => (step.verify_failed?.length ?? 0) > 0).length;
             const newStates = since.filter(step => step.new).length;
             const surprises = surpriseSteps.filter(step => step > (components.stats(item.kind, item.name)?.updated_step ?? state.step)).length;
-            const strategyDue = item.layer === "L4" && (item.scope ?? "level") === "level"
-              && (verifyFailures >= 1 || voluntaryResets >= 2 && newStates === 0 || since.length >= 8 && newStates === 0 || surprises >= 2);
-            if (strategyDue) quarantinedStrategies.add(`${state.level}:${item.name}:v${item.version}`);
+            const epistemicBroken = item.layer === "L4" && (item.scope ?? "level") === "level"
+              && (verifyFailures >= 1 || (since.length >= 8 && newStates === 0 && voluntaryResets === 0) || surprises >= 2);
+            const complianceGap = item.layer === "L4" && (item.scope ?? "level") === "level"
+              && !epistemicBroken && voluntaryResets >= 2 && newStates === 0;
+            if (epistemicBroken) quarantinedStrategies.add(`${state.level}:${item.name}:v${item.version}`);
             const quarantined = quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`);
             if (quarantined && item.status !== "quarantined") {
               components.markStatus("memory", item.name, "quarantined");
               log("strategy_quarantined", { name: item.name, version: item.version, level: state.level,
                 verify_failures: verifyFailures, voluntary_resets: voluntaryResets, actions_since: since.length, new_states: newStates, surprises });
             }
-            const dueTag = strategyDue || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
+            if (complianceGap) {
+              log("strategy_compliance_gap", { name: item.name, version: item.version, level: state.level, voluntary_resets: voluntaryResets, new_states: newStates });
+            }
+            const dueTag = epistemicBroken || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
+            const complianceTag = complianceGap ? ` [COMPLIANCE_GAP: solver issued ${voluntaryResets} voluntary RESETs without new states; enforce via executable guard/LoopSpec rather than discarding rule]` : "";
             return { item, line: quarantined
               ? `[QUARANTINED STRATEGY: ${item.name} v${item.version} — live evidence contradicted or stalled; revise before use]`
-              : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}` };
+              : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}${complianceTag}` };
           });
         const prompts = live.filter(item => item.kind === "prompt")
           .filter(item => !primeP4 || ((item._host?.auto_scope?.level == null || item._host.auto_scope.level === state.level)

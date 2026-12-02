@@ -1,5 +1,5 @@
-export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, Policy, PolicyResult } from "./layered_orchestration_abi.js";
-import type { Json, ExactRef, Policy, PolicyResult } from "./layered_orchestration_abi.js";
+export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
+import type { Json, ExactRef, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
 export const SOURCE_BYTES = 12 * 1024;
@@ -48,7 +48,7 @@ export function validateResult(raw: unknown): PolicyResult {
   const result = fields(json(raw), "result", ["state", "policy"]);
   if (!Object.hasOwn(result, "state")) return invalid("state");
   if (Buffer.byteLength(JSON.stringify(result.state)) > STATE_BYTES) return invalid(`state over ${STATE_BYTES} UTF-8 bytes`);
-  const policy = fields(result.policy, "policy", ["use", "flow"]);
+  const policy = fields(result.policy, "policy", ["use", "flow", "guards"]);
   const use = fields(policy.use, "use", ["prompt", "skill", "memory", "tools", "subagent"]);
   const flow = fields(policy.flow, "flow", ["onSettle", "maxActionsPerPass"]);
   if (flow.onSettle !== "inherit" && flow.onSettle !== "continue" && flow.onSettle !== "settle") return invalid("onSettle");
@@ -62,6 +62,21 @@ export function validateResult(raw: unknown): PolicyResult {
     names(tools.prefer, "prefer");
   }
   if (use.subagent !== undefined) names(fields(use.subagent, "subagent", ["offer"]).offer, "offer");
+  if (policy.guards !== undefined) {
+    const guards = fields(policy.guards, "guards", [
+      "resetPolicy", "minUntriedBeforeReset", "minDiscoveryFollowups",
+      "blockKnownNoop", "blockKnownFatalEdge", "preflightTools", "hardFatalGuard",
+    ]);
+    if (guards.resetPolicy !== undefined && !["normal", "confirm_only", "avoid_unless_dead"].includes(String(guards.resetPolicy))) return invalid("guards.resetPolicy");
+    for (const [k, hi] of [["minUntriedBeforeReset", 16], ["minDiscoveryFollowups", 5]] as const) {
+      const v = guards[k];
+      if (v !== undefined && (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0 || v > hi)) return invalid(`guards.${k}`);
+    }
+    for (const k of ["blockKnownNoop", "blockKnownFatalEdge", "hardFatalGuard"] as const) {
+      if (guards[k] !== undefined && typeof guards[k] !== "boolean") return invalid(`guards.${k}`);
+    }
+    names(guards.preflightTools, "guards.preflightTools");
+  }
   return { state: result.state, policy: policy as unknown as Policy };
 }
 
@@ -69,16 +84,26 @@ export type HostBounds = {
   nativeAllowed: string[]; nativeRequired: string[]; componentsAllowed: string[];
   maxActionsPerPass: number; maxActionsPerCall: number; remainingPassActions: number;
 };
+export type EffectiveGuards = {
+  resetPolicy: NonNullable<ActionGuards["resetPolicy"]>;
+  minUntriedBeforeReset: number;
+  minDiscoveryFollowups: number;
+  blockKnownNoop: boolean;
+  blockKnownFatalEdge: boolean;
+  preflightTools: ExactRef[];
+  hardFatalGuard: boolean;
+};
 export type EffectivePolicy = {
   use: { prompt: ExactRef[]; skill: ExactRef[]; memory: ExactRef[];
     tools: { nativeAllow: string[]; componentAllow: ExactRef[]; prefer: ExactRef[] };
     subagent: { offer: ExactRef[] } };
   flow: { onSettle: Policy["flow"]["onSettle"]; maxActionsPerPass: number; maxActionsPerCall: number };
+  guards?: EffectiveGuards;
   warnings: string[];
 };
 
 export function resolvePolicy(policy: Policy, index: ExactRef[], bounds: HostBounds): EffectivePolicy {
-  const { use, flow } = validateResult({ state: null, policy }).policy;
+  const { use, flow, guards } = validateResult({ state: null, policy }).policy;
   const warnings: string[] = [];
   if (bounds.nativeRequired.some(name => !bounds.nativeAllowed.includes(name))) return invalid("host required tools");
   for (const cap of [bounds.maxActionsPerPass, bounds.maxActionsPerCall, bounds.remainingPassActions]) {
@@ -103,6 +128,15 @@ export function resolvePolicy(policy: Policy, index: ExactRef[], bounds: HostBou
     || use.tools?.nativeAllow === undefined || bounds.nativeRequired.includes(name));
   const maxActionsPerPass = Math.min(bounds.maxActionsPerPass, flow.maxActionsPerPass ?? bounds.maxActionsPerPass);
   const spent = Math.max(0, bounds.maxActionsPerPass - bounds.remainingPassActions);
+  const resolvedGuards: EffectiveGuards | undefined = guards ? {
+    resetPolicy: guards.resetPolicy ?? "normal",
+    minUntriedBeforeReset: guards.minUntriedBeforeReset ?? 0,
+    minDiscoveryFollowups: guards.minDiscoveryFollowups ?? 1,
+    blockKnownNoop: guards.blockKnownNoop ?? false,
+    blockKnownFatalEdge: guards.blockKnownFatalEdge ?? false,
+    preflightTools: resolve("tool", guards.preflightTools ?? []).filter(ref => bounds.componentsAllowed.includes(ref.name)),
+    hardFatalGuard: guards.hardFatalGuard ?? false,
+  } : undefined;
   return {
     use: {
       prompt: resolve("prompt", use.prompt), skill: resolve("skill", use.skill), memory: resolve("memory", use.memory),
@@ -110,6 +144,7 @@ export function resolvePolicy(policy: Policy, index: ExactRef[], bounds: HostBou
       subagent: { offer: resolve("subagent", use.subagent?.offer, true) },
     },
     flow: { onSettle: flow.onSettle, maxActionsPerPass, maxActionsPerCall: Math.max(0, Math.min(bounds.maxActionsPerCall, bounds.remainingPassActions, maxActionsPerPass - spent)) },
+    ...(resolvedGuards ? { guards: resolvedGuards } : {}),
     warnings,
   };
 }

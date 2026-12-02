@@ -34,11 +34,50 @@ export function inferAutoBindRole(meta: AutoBindMetadata, sampleOutput: unknown)
 
 export type EvolutionResult = { boundary: string; step: number; timedOut: boolean; mutations: number; finished: boolean; evidenceKey?: string };
 export type PendingRecovery = { boundary: string; mode: 'fast_repair' };
-export type EvolveBlockReason = 'quota' | 'same_step' | 'no_new_evidence' | 'no_progress_since_evolution';
+export type EvolveBlockReason = 'quota' | 'same_step' | 'no_new_evidence' | 'no_progress_since_evolution' | 'trial_window_active';
 
 export type StallTransition = 'recommend' | 'auto_consult' | null;
 
+export type ActiveTrial = {
+  kind: string;
+  name: string;
+  version: number;
+  parentVersion: number | null;
+  level: number;
+  startStep: number;
+  horizonActions: number;
+  actionsElapsed: number;
+  levelUps: number;
+  newStates: number;
+  voluntaryResets: number;
+  sameRepeats: number;
+  deaths: number;
+  guardBlocks: number;
+  guardOverrides: number;
+  baselineNewStateRate: number;
+  baselineChurnRate: number;
+};
+
+export type TrialStepDelta = {
+  actions: number;
+  levelUps: number;
+  newStates: number;
+  voluntaryResets: number;
+  sameRepeats: number;
+  deaths: number;
+  guardBlocks: number;
+  guardOverrides: number;
+};
+
+export type TrialVerdict = {
+  trial: ActiveTrial;
+  verdict: 'promoted' | 'rolled_back' | 'inconclusive';
+  reason: string;
+  scoreDelta: number;
+};
+
 const CHURN_BOUNDARIES = new Set(['reset_churn', 'stall', 'stuck', 'method_drift', 'loop_brake']);
+const STRUCTURAL_TRIAL_OVERRIDES = new Set(['level_complete', 'guard_or_tool_error', 'semantic_drift', 'game_over', 'observation_offload']);
 
 export class CognitiveCore {
   correctiveCommitted = 0;
@@ -57,6 +96,7 @@ export class CognitiveCore {
   private lastEvolutionEvidenceKey: string | null = null;
   private lastEvolutionMutated = false;
   private newStatesSinceLastEvolution = 0;
+  private activeTrial: ActiveTrial | null = null;
   lastEvolveBlockReason: EvolveBlockReason | null = null;
 
   constructor(readonly budgets: CognitiveBudgets) {}
@@ -90,6 +130,10 @@ export class CognitiveCore {
       this.lastEvolveBlockReason = 'quota';
       return false;
     }
+    if (this.activeTrial !== null && !STRUCTURAL_TRIAL_OVERRIDES.has(boundary)) {
+      this.lastEvolveBlockReason = 'trial_window_active';
+      return false;
+    }
     if (this.boundaryLastSuccessStep.get(boundary) === step) {
       this.lastEvolveBlockReason = 'same_step';
       return false;
@@ -106,6 +150,76 @@ export class CognitiveCore {
     }
     this.lastEvolveBlockReason = null;
     return true;
+  }
+
+  hasActiveTrial(): boolean { return this.activeTrial !== null; }
+  getActiveTrial(): ActiveTrial | null { return this.activeTrial ? { ...this.activeTrial } : null; }
+
+  startTrial(input: {
+    kind: string; name: string; version: number; parentVersion: number | null;
+    level: number; startStep: number; horizonActions?: number;
+    baselineNewStateRate: number; baselineChurnRate: number;
+  }): ActiveTrial {
+    this.activeTrial = {
+      kind: input.kind,
+      name: input.name,
+      version: input.version,
+      parentVersion: input.parentVersion,
+      level: input.level,
+      startStep: input.startStep,
+      horizonActions: Math.max(4, Math.min(16, Math.floor(input.horizonActions ?? 8))),
+      actionsElapsed: 0,
+      levelUps: 0,
+      newStates: 0,
+      voluntaryResets: 0,
+      sameRepeats: 0,
+      deaths: 0,
+      guardBlocks: 0,
+      guardOverrides: 0,
+      baselineNewStateRate: input.baselineNewStateRate,
+      baselineChurnRate: input.baselineChurnRate,
+    };
+    return { ...this.activeTrial };
+  }
+
+  recordTrialSteps(delta: TrialStepDelta): void {
+    if (!this.activeTrial) return;
+    this.activeTrial.actionsElapsed += delta.actions;
+    this.activeTrial.levelUps += delta.levelUps;
+    this.activeTrial.newStates += delta.newStates;
+    this.activeTrial.voluntaryResets += delta.voluntaryResets;
+    this.activeTrial.sameRepeats += delta.sameRepeats;
+    this.activeTrial.deaths += delta.deaths;
+    this.activeTrial.guardBlocks += delta.guardBlocks;
+    this.activeTrial.guardOverrides += delta.guardOverrides;
+  }
+
+  evaluateTrial(forceClose = false): TrialVerdict | null {
+    const t = this.activeTrial;
+    if (!t) return null;
+    if (t.levelUps > 0) {
+      this.activeTrial = null;
+      return { trial: { ...t }, verdict: 'promoted', reason: 'level_up', scoreDelta: 1 };
+    }
+    if ((t.deaths >= 2 && t.newStates === 0 && t.actionsElapsed >= 3) || (t.voluntaryResets >= 3 && t.newStates === 0)) {
+      const reason = t.deaths >= 2 ? 'early_death_regression' : 'early_reset_churn';
+      this.activeTrial = null;
+      return { trial: { ...t }, verdict: 'rolled_back', reason, scoreDelta: -1 };
+    }
+    if (!forceClose && t.actionsElapsed < t.horizonActions) return null;
+    const actions = Math.max(1, t.actionsElapsed);
+    const newStateRate = t.newStates / actions;
+    const churnRate = (t.voluntaryResets + t.sameRepeats + t.deaths) / actions;
+    const scoreDelta = Number(((newStateRate - t.baselineNewStateRate) - (churnRate - t.baselineChurnRate)).toFixed(3));
+    this.activeTrial = null;
+    if (t.newStates > 0 && (newStateRate >= t.baselineNewStateRate * 0.8 || churnRate <= t.baselineChurnRate)) {
+      return { trial: { ...t }, verdict: 'promoted', reason: 'new_states_progress', scoreDelta };
+    }
+    if ((t.newStates === 0 && (churnRate > t.baselineChurnRate || t.voluntaryResets > 0 || t.deaths > 0))
+        || (newStateRate < t.baselineNewStateRate * 0.5 && churnRate > t.baselineChurnRate + 0.15)) {
+      return { trial: { ...t }, verdict: 'rolled_back', reason: 'no_progress_or_churn_regression', scoreDelta };
+    }
+    return { trial: { ...t }, verdict: 'inconclusive', reason: 'neutral_window', scoreDelta };
   }
 
   recordEvolutionResult(result: EvolutionResult): boolean {
@@ -166,6 +280,7 @@ export class CognitiveCore {
     this.lastEvolutionEvidenceKey = null;
     this.lastEvolutionMutated = false;
     this.lastEvolveBlockReason = null;
+    this.activeTrial = null;
     this.newInteriorState('');
     this.newStatesSinceLastEvolution = 0;
   }

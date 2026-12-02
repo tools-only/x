@@ -24,17 +24,55 @@ export type StepFact = { step: number; action: string; tries: number; same: bool
   source: string | null; fatal: boolean; claims_failed: string[]; claims_held: string[];
   verify_failed?: string[]; changed_cells?: number; change_box?: [number, number, number, number] | null;
   causal_changed_cells?: number; invariant_changed_cells?: number;
-  attempt_id?: number; before_hash?: string; after_hash?: string; is_reset?: boolean; is_replay_prefix?: boolean;
+  is_reset?: boolean; is_replay_prefix?: boolean;
+  actor_origin?: "solver_voluntary" | "solver_post_death" | "replay_prefix" | "guard_blocked" | "env_auto_transition";
+  env_reset_detected?: boolean;
   obj_delta?: { moved: number; appeared: number; disappeared: number };
   branch_handoff?: { tool: string; suggested: string; actual: string; comparable: boolean; matched?: boolean; plan_index?: number; plan_length?: number; aligned: boolean; repeat_mismatch: boolean };
   changed_symbols?: number[];
   predict_off: number | null; same_death: boolean | number | null; region_tries?: number; ineffective_regions?: number };
+export type GuardEvent = {
+  step: number; level: number; state_hash: string; action: string; guard: string;
+  outcome: "blocked" | "overridden"; reason?: string; actor_origin?: string;
+  override_result?: "level_up" | "new_state" | "death" | "repeat_or_noop";
+};
+export type ActiveGuardConfig = {
+  reset_policy?: "normal" | "confirm_only" | "avoid_unless_dead";
+  min_untried_before_reset?: number;
+  discovery_followup_min?: number;
+  block_known_noop?: boolean;
+  block_known_fatal_edge?: boolean;
+  hard_fatal_guard?: boolean;
+  preflight_tools?: string[];
+  preflight_tool_bindings?: Record<string, string>;
+};
+export type DryRunGuardSpec = {
+  preflight_name?: string;
+  preflight_source?: string;
+  guards?: ActiveGuardConfig;
+  level?: number;
+};
+export type DryRunGuardResult = {
+  total_tested: number;
+  blocked_progress_steps: number[];
+  blocked_churn_steps: number[];
+  blocked_other_steps: number[];
+  errors: string[];
+};
+export type DryRunCompletionResult = {
+  tested: boolean;
+  pre_done: boolean | null;
+  post_done: boolean | null;
+  valid: boolean;
+  error: string | null;
+};
 export type ShownImage = { grid: number[][]; scale?: number | null };
 export type PythonOutcome = { text: string; truncated: boolean; acted: ActionBatch | null; images: ShownImage[]; error?: string; typeCard?: string; environmentError?: string;
   kernelRestarted?: boolean; metrics: Record<string, number>; notes?: string[]; steps?: StepFact[]; decoratedTools?: string[];
   usedLibs?: string[]; stateDigest?: string; trialCalls?: Array<{ name: string | null; index: number; ok: boolean; value?: string; output?: unknown; error?: string }>;
   toolOutputs?: Array<{ name: string; state_hash: string; empty: boolean; value: string }>;
-  preflightInvocations?: Array<{ name: string; ok: boolean; blocked: boolean; error?: string }> };
+  preflightInvocations?: Array<{ name: string; ok: boolean; blocked: boolean; error?: string }>;
+  guardEvents?: GuardEvent[] };
 export type MemoryCheckStats = Record<string, { support: number; counter: number; checked: number;
   by_level: Record<string, { support: number; counter: number; checked?: number }>; witness: string | null; error: string | null; unscoped?: boolean }>;
 
@@ -68,6 +106,7 @@ export class LayeredPython {
   private loopSpec: LoopSpec = {};
   private stateToolVersion?: number;
   private preflightTool?: string;
+  private activeGuards: ActiveGuardConfig = {};
   private graphFrontier = "";
   private knownEdgesHere = "";
   private untriedHereCount = 0;
@@ -75,6 +114,7 @@ export class LayeredPython {
   setLoopSpec(spec: LoopSpec) { this.loopSpec = spec; }
   setStateToolVersion(version?: number) { this.stateToolVersion = version; }
   setPreflightTool(name?: string) { this.preflightTool = name; }
+  setActiveGuards(guards: ActiveGuardConfig) { this.activeGuards = guards; }
   setDeterministicGraphFriction(enabled: boolean) { this.config.deterministicGraphFriction = enabled; }
   runtimeTypeCard = "";
   private maxActionsPerCall: number;
@@ -368,6 +408,32 @@ export class LayeredPython {
     return result.result.completion_check ?? { done: false, error: "completion_check unavailable" };
   }
 
+  async dryRunGuardReplay(spec: DryRunGuardSpec): Promise<DryRunGuardResult> {
+    if (!this.raw) return { total_tested: 0, blocked_progress_steps: [], blocked_churn_steps: [], blocked_other_steps: [], errors: [] };
+    if (!this.kernel.alive) this.sent = 0;
+    const request = { sync_only: true, code: "", dry_run_guard: spec, new_history: this.history.slice(this.sent),
+      reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
+      valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
+      startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+    const result = await this.kernel.run(request, async req => this.file(req));
+    this.sent = this.history.length;
+    return result.result.dry_run_guard ?? { total_tested: 0, blocked_progress_steps: [], blocked_churn_steps: [], blocked_other_steps: [], errors: [] };
+  }
+
+  async dryRunCompletionCheck(name: string, level?: number): Promise<DryRunCompletionResult> {
+    if (!this.raw) return { tested: false, pre_done: null, post_done: null, valid: true, error: null };
+    if (!this.kernel.alive) this.sent = 0;
+    const request = { sync_only: true, code: "", dry_run_completion_check: { name, ...(level !== undefined ? { level } : {}) },
+      new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
+      valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
+      harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
+    const result = await this.kernel.run(request, async req => this.file(req));
+    this.sent = this.history.length;
+    return result.result.dry_run_completion_check ?? { tested: false, pre_done: null, post_done: null, valid: true, error: null };
+  }
+
   private triage(steps: StepFact[]) {
     const rules = this.config.miniReview ?? {};
     const maxPerLevel = rules.maxPerLevel ?? 2, repeatTries = rules.repeatTries ?? 3;
@@ -486,6 +552,15 @@ export class LayeredPython {
       state_tool_version: this.stateToolVersion ?? null,
       preflight_tool: this.preflightTool && this.componentPermitted(this.preflightTool) ? this.preflightTool : null,
       preflight_tool_binding: this.preflightTool && this.componentPermitted(this.preflightTool) ? (this.toolBindings()[this.preflightTool] ?? "unversioned") : null,
+      active_guards: (() => {
+        const bindings = this.toolBindings();
+        const allowedPreflights = (this.activeGuards.preflight_tools ?? []).filter(name => this.componentPermitted(name));
+        return {
+          ...this.activeGuards,
+          preflight_tools: allowedPreflights,
+          preflight_tool_bindings: Object.fromEntries(allowedPreflights.map(name => [name, bindings[name] ?? "unversioned"])),
+        };
+      })(),
       harness_state: this.harnessState(), harness_enabled: this.harnessEnabled,
       forbid_actions: forbidActions,
       publish_tools: !!opts?.publishTools,
@@ -668,6 +743,7 @@ export class LayeredPython {
       toolOutputs: Array.isArray(run?.result?.tool_outputs) ? run.result.tool_outputs : [],
       trialCalls: Array.isArray(run?.result?.trial_calls) ? run.result.trial_calls : [],
       preflightInvocations: Array.isArray(run?.result?.preflight_invocations) ? run.result.preflight_invocations : [],
+      guardEvents: Array.isArray(run?.result?.guard_events) ? run.result.guard_events : [],
       stateDigest: typeof run?.result?.state_digest === "string" ? run.result.state_digest : undefined };
   }
 

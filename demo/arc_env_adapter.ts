@@ -12,7 +12,7 @@ type ArcLoopState = {
 export const arcEnvAdapter: LayeredEnvAdapter = {
   policy() {
     return {
-      correctiveMax: 8,
+      correctiveMax: Number(process.env.ARC_LAYERED_CORRECTIVE_MAX ?? 4),
       maxTimeoutsPerLevel: 3,
       maxHostAutoConsultsPerLevel: 1,
       deterministicGraphFriction: true,

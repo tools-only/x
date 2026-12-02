@@ -98,3 +98,32 @@ test('canEvolve Evidence-Delta Gate blocks identical evidence and repeated churn
   core.resetLevel();
   assert.equal(core.canEvolve('stall', 1, 'ev1'), true);
 });
+
+test('Phase 3: trial window locks non-structural evolution and settles to promoted or rolled_back', () => {
+  const core = new CognitiveCore({ correctiveMax: 4, maxTimeoutsPerLevel: 2, maxHostAutoConsultsPerLevel: 1 });
+  core.startTrial({
+    kind: 'memory', name: 'plan', version: 2, parentVersion: 1, level: 1, startStep: 5, horizonActions: 6,
+    baselineNewStateRate: 0.25, baselineChurnRate: 0.1,
+  });
+  assert.equal(core.hasActiveTrial(), true);
+  assert.equal(core.canEvolve('stall', 6, 'ev2'), false);
+  assert.equal(core.lastEvolveBlockReason, 'trial_window_active');
+  assert.equal(core.canEvolve('level_complete', 6, 'ev2'), true);
+
+  // Early death regression triggers immediate rollback without waiting for horizon
+  core.recordTrialSteps({ actions: 3, levelUps: 0, newStates: 0, voluntaryResets: 0, sameRepeats: 1, deaths: 2, guardBlocks: 0, guardOverrides: 0 });
+  const earlyRb = core.evaluateTrial(false);
+  assert.equal(earlyRb?.verdict, 'rolled_back');
+  assert.equal(earlyRb?.reason, 'early_death_regression');
+  assert.equal(core.hasActiveTrial(), false);
+
+  // Level up promotes immediately
+  core.startTrial({
+    kind: 'orchestration', name: 'loop', version: 3, parentVersion: 2, level: 1, startStep: 10, horizonActions: 8,
+    baselineNewStateRate: 0, baselineChurnRate: 0.5,
+  });
+  core.recordTrialSteps({ actions: 2, levelUps: 1, newStates: 1, voluntaryResets: 0, sameRepeats: 0, deaths: 0, guardBlocks: 1, guardOverrides: 0 });
+  const promo = core.evaluateTrial(true);
+  assert.equal(promo?.verdict, 'promoted');
+  assert.equal(promo?.reason, 'level_up');
+});
