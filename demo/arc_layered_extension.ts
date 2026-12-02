@@ -16,7 +16,7 @@ import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
 import { budgetedChildResult } from "./layered_child_budget.ts";
-import { LayeredComponents, admitSkill, normalizeVerifyExpr, validatePolicyCandidate, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
+import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
 import { projectPolicy } from "./layered_orchestration_projection.ts";
 import { createPolicyCoordinator, type PreparedPolicy } from "./layered_orchestration_coordinator.ts";
 import { createPolicyPersistence } from "./layered_orchestration_persistence.ts";
@@ -152,25 +152,25 @@ const EVOLUTION_SYSTEM_PROMPT = [
   "1. Critique the solver's method, strategy, and thinking at the appropriate scale — identify the deepest bottleneck along the scientific ladder:",
   "   - Observation & decomposition (L1/L3): acting without separating controllable mechanics, resource constraints, and observable progress signals, or lacking lightweight confirmed vs competing hypotheses.",
   "   - Controlled experimentation & verification (L3/L4): running uninformative, multi-variable, or vacuous-expect batches instead of single-variable discriminating probes with explicit branch outcomes, or ignoring SURPRISE / verify contradictions / GOAL HYPOTHESIS FALSIFIED.",
-  "   - Global strategy, win criteria & reset economics (L4): drifting without candidate completion/progress criteria, using voluntary RESETs without comparing in-place continuation efficiency or specifying a post-reset divergence point, or retrying failed single-factor assumptions instead of synthesizing combinatorial/cross-level hypotheses.",
+  "   - Global strategy, win criteria & continuation cost (L4): drifting without candidate completion/progress criteria, retrying from familiar states without comparing continuation costs or identifying a new branch, or retrying failed single-factor assumptions instead of synthesizing combinatorial/cross-level hypotheses.",
   "   - Outer loop & method orchestration (L4/L5): wandering without a testable pass Goal/completion_check, leaving relevant Skills/tools unused outside the loop, or repeating a stalled framing without triggering REFRAME.",
   "2. Carry the evolved method in the lightest effective harness update (make ONE focused change — or ONE tightly coupled pair such as solidifying a confirmed L3 rule alongside revising the strategy card, or publishing a scoped check tool together with binding it in `orchestration` — NEVER write vague pep-talks):",
   "   - Global Problem-Solving Frame (`memory` via reflect_component(op=add/revise/retire/merge/promote/demote, kind='memory', layer='L4'|'L3', scope='level'|'game', name, body, verify?)): keep ONE level-scoped L4 `[STRATEGY]` card (<=900 chars) maximizing win-criterion discovery and action-budget depth, structured with:",
   "     * Goal & Progress: candidate completion condition and observable progress measure (if unknown, state 2 competing goal hypotheses and a single-variable probe first, even after diagnosing a failure; bind a provisional/game `completion_check` when an observable target or milestone exists);",
-  "     * Frontier & Reset Economics: next path anchored on the current state or an unsaturated `GRAPH FRONTIER` state; if using `RESET`, justify efficiency (irreversibility, shorter `checkpoint_plan` route, or controlled baseline isolation) AND name the exact post-reset divergence point;",
+  "     * Frontier & Continuation Cost: next path anchored on the current state or an unsaturated `GRAPH FRONTIER` state; compare known routes using `checkpoint_plan` and name the next untested branch;",
   "     * Confirmed & Falsified: move invariant constraints into scoped L3 `memory` (preferably with `verify={'rule': {'when': '...', 'assert': '...'}}`) or retain a terse Confirmed/Falsified line;",
   "     * Action Delta & Combinatorial Switch: explicitly state how next-turn action changes; when multiple single-factor strategies fail on a hard level, synthesize cross-attempt failures for a hidden shared assumption (ordering/precondition, multi-entity coupling, delayed/resource trigger, or cross-level delta) and specify the divergence state s_div.",
   "   - Scoped Local Check / Guard / Planner `@tool` (L3/L4 via python_inspect): include `# layer: L1..L5`, `# scope: game|level`, `# role: preflight` (if 2-arg `(frame, action) -> {'allow': bool, 'reason'?: str}` action guard), `# when:`, `# out/branch:`. Functions may `import model` or previously mounted `@tool`s (including inside `trial_at(k, fn)`). Local hazard/score/decision `@tool`s should only predict what the current decision needs and may return `None` / `'unknown'` when uncertain; bounded planners should output `{\"plan\": [...], ...}` or `{\"recommended_actions\": [...], ...}` only over verified transitions. Define `@tool def fn(): ...` and run `trial_at(k, fn)` in the SAME `python_inspect` call.",
   "   - Optional Executable World Model (`work/model.py` via python_inspect — ON-DEMAND ONLY): write `open('work/model.py', 'w')` defining `predict(frame, action) -> grid | sparse_dict` (and optional `state_key(frame)`, `is_fatal(frame, action)`). The host back-tests history and separately tracks current-level forward `live` accuracy. Do NOT treat `world_model=none` as a defect by itself; write or repair `work/model.py` ONLY when similar predictions repeat across turns, current-level samples suffice, and a `[STRATEGY]` card or scoped `@tool` is insufficient.",
-  "   - Reusable high-level scientific method (`skill` via reflect_component(op=add/revise/retire/merge/promote/demote, kind='skill', layer='L4', scope='game'|'level', name, summary, body)): coordinate-free problem-solving methodology (how to decompose unknowns, calibrate objectives/resources, evaluate reset vs continuation efficiency, synthesize combinatorial failures, and sequence subgoals across tasks). Bind an active Skill to `LoopSpec.method` or select it in TS orchestration so it enters the pass cleanly.",
-  "   - Execution discipline / thinking rule (`prompt` via reflect_component(op=add/revise/retire/promote/demote, kind='prompt', layer='L5', scope='game'|'level', name, body), <= 600 chars): enforceable operating rule fixing recurring Process profile failures (e.g., prediction coverage, checking RESET efficiency & divergence point, acting after stalled static inspection).",
+  "   - Reusable high-level scientific method (`skill` via reflect_component(op=add/revise/retire/merge/promote/demote, kind='skill', layer='L4', scope='game'|'level', name, summary, body)): coordinate-free problem-solving methodology (how to decompose unknowns, calibrate objectives/resources, compare continuation costs, synthesize combinatorial failures, and sequence subgoals across tasks). Bind an active Skill to `LoopSpec.method` or select it in TS orchestration so it enters the pass cleanly.",
+  "   - Execution discipline / thinking rule (`prompt` via reflect_component(op=add/revise/retire/promote/demote, kind='prompt', layer='L5', scope='game'|'level', name, body), <= 600 chars): enforceable operating rule fixing recurring Process profile failures (e.g., prediction coverage, identifying a useful divergence point, acting after stalled static inspection).",
   "   - Clean-context reframing (`subagent` via reflect_component(op=add/revise/retire, kind='subagent', layer='L5', scope='game'|'level', name, summary, body)): specialist role invoked via `consult(..., allow_inspect=true)` when stuck in a local framing.",
-  "   - Outer Loop & Orchestration Spec (`orchestration` via reflect_component(op=add/revise/retire/restore, kind='orchestration', layer='L5', scope='game', name, body)): single active Loop policy (`loop-policy-ts-v1` TypeScript `reduce(event, state, view)` returning `{ state, policy: { use, flow } }` on `PassFacts`, or LoopSpec fields `goal`, `completion_check`, `method`, `reset_policy`, `max_iterations`, `max_actions_per_pass`, `no_progress_after`, `max_batch`, `mode`, `handoff`).",
+  "   - Outer Loop & Orchestration Spec (`orchestration` via reflect_component(op=add/revise/retire/restore, kind='orchestration', layer='L5', scope='game', name, body)): single active Loop policy (`loop-policy-ts-v1` TypeScript `reduce(event, state, view)` returning `{ state, policy: { use, flow } }` on `PassFacts`, or LoopSpec fields `goal`, `completion_check`, `method`, `max_iterations`, `max_actions_per_pass`, `no_progress_after`, `max_batch`, `mode`, `handoff`).",
   "3. Verify & curate: check Epistemic status, RESET_AUDIT, Strategy & orchestration, Process profile, and Last evolution feedback to judge whether prior changes actually improved problem solving (Loop pass outcomes, brake triggers, completion/progress checks, uncertainty reduction across the 4 unknown dimensions, guided_recent, unchecked_batches, repeats, and method adoption); revise, merge, retire, or restore ineffective components. Choose decision='no_change' only when active capabilities already cover step k with a working strategy/model or unfalsified discriminating probe (and never repeat a strategy revision lacking an Action Delta).",
-  "Kernel API (read-only + @tool / model.py publishing): `current_frame`, `previous_frame` (.grid, .ascii(region=(r0,c0,r1,c1)), .segmentation, .level, .step, .state, .shape); `transitions` (items `t` have .action, .before_frame, .after_frame); `history`, `valid_actions`; helpers `diff(a,b)`, `frame_diff(a,b)`, `anim_summary(step=-1)`, `checkpoint_plan(target, allow_reset=True)`.",
+  "Kernel API (read-only + @tool / model.py publishing): `current_frame`, `previous_frame` (.grid, .ascii(region=(r0,c0,r1,c1)), .segmentation, .level, .step, .state, .shape); `transitions` (items `t` have .action, .before_frame, .after_frame); `history`, `valid_actions`; helpers `diff(a,b)`, `frame_diff(a,b)`, `anim_summary(step=-1)`, `checkpoint_plan(target)`.",
   "Scope & trigger rules (strict):",
   "- scope='level' vs scope='game': use scope='level' ONLY for current-level layout, coordinates, eliminated branches, or next local probes (auto-archived on level change). Use scope='game' for coordinate-free solving methods/discipline (Prompt/Skill/Orchestration), cross-level `@tool`s/`work/model.py`, `completion_check`, and level_complete-promoted causal Memory.",
-  "- Executable-first offloading (CRITICAL): match the mechanism to the missing layer — when objective, progress signal, reset/continuation choice, or combinatorial reframing is missing, FIRST restructure `[STRATEGY]` (Problem-Solving Frame) and `orchestration` (`completion_check`, `reset_policy`, or TS `use`/`flow`); offload repeated scoring, local safety checks (allowed to return `'unknown'`/`None`), `completion_check` probes, and invariant verification to read-only L3/L4 `@tool` or `Memory + verify`; author `work/model.py` only when repeated forward trajectory prediction on the current level clearly warrants it.",
+  "- Executable-first offloading (CRITICAL): match the mechanism to the missing layer — when objective, progress signal, continuation choice, or combinatorial reframing is missing, FIRST restructure `[STRATEGY]` (Problem-Solving Frame) and `orchestration` (`completion_check` or TS `use`/`flow`); offload repeated scoring, local safety checks (allowed to return `'unknown'`/`None`), `completion_check` probes, and invariant verification to read-only L3/L4 `@tool` or `Memory + verify`; author `work/model.py` only when repeated forward trajectory prediction on the current level clearly warrants it.",
   "- Prompt & Skill anti-divergence circuit-breaker: maintain at most 1 core L5 Prompt (<= 600 chars) and 1-2 L4 Skills total, with ZERO level-specific coordinates. A Prompt may be revised AT MOST 2 times per level — if repeats or deaths persist after revising a Prompt, STOP rewriting Prompt prose and build `work/model.py`, an executable `@tool`, a falsifiable `Memory + verify`, or choose `no_change`. Avoid adding redundant Skills when an existing Skill has `reads=0`; instead, tighten its `when:` trigger, bind it via `orchestration`, or revise/merge it so the method enters the loop. Prefer directly callable `@tool` or `Memory + verify` only for narrow computation or single-step invariant checks, not as a substitute for missing high-level method.",
   "Contracts: set scope=level or game, layer=L1..L5, and when: on every component. merge requires sources plus a replacement body; promote marks a tested prior provisional. On cross-level failure choose refine preconditions versus demote/retire. A shown component is not evidence of use. On level_complete, use at most 1 python_inspect call before consolidating cross-level strategy and calling finish_evolution.",
   "Round budget: shown in tool results. You may batch reflect_component (or python_inspect to publish @tool or work/model.py) together with finish_evolution once verified. Finish as soon as the highest-priority gap is addressed. Batch the finish call with the update when its evidence is already established. Ground claims strictly in observed facts and end with finish_evolution(decision='evolved'|'no_change', note='one concise line').",
@@ -586,7 +586,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             new_states: lastPassResult.new_states,
             no_progress: lastPassResult.no_progress,
             completed: lastPassResult.completed,
-            resets: lastPassResult.resets,
             same_repeats: lastPassResult.same_repeats,
             observe_limits: lastPassResult.observe_limits,
             untried_here: lastPassResult.untried_here,
@@ -595,7 +594,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             completion_progress_delta: lastPassResult.completion_progress_delta,
             goal_falsified: lastPassResult.goal_falsified,
           }
-        : { failures: 0, new_states: 0, no_progress: false, completed: false, resets: 0, same_repeats: 0, observe_limits: 0, untried_here: s.untried_here_count ?? 0, frontier_states: s.frontier_states_count ?? 0, goal_falsified: false },
+        : { failures: 0, new_states: 0, no_progress: false, completed: false, same_repeats: 0, observe_limits: 0, untried_here: s.untried_here_count ?? 0, frontier_states: s.frontier_states_count ?? 0, goal_falsified: false },
       budget: { actionsLeft: s.budget_left ?? 0, passActionsLeft: Math.max(0, (currentLoopSpec.max_actions_per_pass ?? 12) - passActions), timeLeftMs: Math.max(0, options.segmentSeconds * 1000 - (Date.now() - segmentStart)) },
       components: eligibleComponents().map(exact), outputs: {} };
   }
@@ -627,9 +626,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const policyPreflights = effective?.guards?.preflightTools.map(ref => ref.name) ?? [];
     const mergedPreflights = [...new Set([...policyPreflights, ...activePreflights])];
     const config: ActiveGuardConfig = {
-      reset_policy: effective?.guards?.resetPolicy ?? loopSpec.reset_policy ?? "normal",
-      min_untried_before_reset: effective?.guards?.minUntriedBeforeReset ?? 0,
-      discovery_followup_min: effective?.guards?.minDiscoveryFollowups ?? loopSpec.discovery_followup_min ?? 1,
       block_known_noop: effective?.guards?.blockKnownNoop ?? (loopSpec.anti_repeat_noop === true),
       block_known_fatal_edge: effective?.guards?.blockKnownFatalEdge ?? false,
       hard_fatal_guard: effective?.guards?.hardFatalGuard ?? false,
@@ -876,7 +872,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const defaultHandoff = mode === "REFRAME"
       ? (options.consult !== false ? "consult(reframer/subagent) before repeating failing local tools; revise [STRATEGY]" : "stop repeating failing route; test alternative hypothesis in [STRATEGY]")
       : activeDiscovery
-        ? `FOLLOW-THROUGH: stay in the newly reached state at step ${discovery!.step} and test 1–2 continuations from it before resetting or switching hypotheses`
+        ? `FOLLOW-THROUGH: stay in the newly reached state at step ${discovery!.step} and test 1–2 continuations from it before switching hypotheses`
       : mode === "EXPLOIT"
         ? "align with [STRATEGY] subgoal -> run goal-aligned tool/plan -> batch with tight expect="
         : (hasSkill ? "read matching SKILL if when fits -> 1-2 step discriminating probe with tight expect=" : "1-2 step discriminating probe with tight expect= to test [STRATEGY] hypotheses");
@@ -891,8 +887,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const parsed = orchItem ? parseLoopSpec(orchItem.body) : undefined;
     return effectiveLoopSpec(primeP3 && orchItem?._host?.binding_state === "invalid_fallback" && compiledLoop
       ? { ...parsed, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check,
-          state_tool: compiledLoop.state_tool, reset_policy: compiledLoop.reset_policy, anti_repeat_noop: compiledLoop.anti_repeat_noop,
-          discovery_followup_min: compiledLoop.discovery_followup_min }
+          state_tool: compiledLoop.state_tool, anti_repeat_noop: compiledLoop.anti_repeat_noop }
       : parsed?.state_tool ? parsed : { ...parsed, state_tool: autoBindings.state_tool ?? verifiedOffload(live)?.name, completion_check: parsed?.completion_check ?? autoBindings.completion_check });
   }
   let compiledLoop: CompiledLoopGraph | undefined;
@@ -1019,7 +1014,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       new_states: passNewStates,
       failures: passFailures,
       surprises: passSurprises,
-      resets: passResets,
       same_repeats: passSameRepeats,
       observe_limits: passObserveLimits,
       untried_here: state.untried_here_count ?? 0,
@@ -1040,7 +1034,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (completionResult) log("completion_check", { pass: loopPass, level: state.level, step: state.step,
       check: spec.completion_check, done: completionResult.done,
       progress: completionResult.progress ?? null, detail: completionResult.detail ?? null, error: completionResult.error ?? null });
-    log("pass_result", passResult);
+    log("pass_result", { ...passResult, resets: passResets });
 
     if (explicitLoop && decision.kind === "brake" && loopBrakeAuditedLevel !== state.level && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       if (correctiveAudits < correctiveMax && state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
@@ -1550,7 +1544,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (lastGoalFalsified && auditLevel === state.level) legibilityLines.push("- GOAL HYPOTHESIS FALSIFIED: bound completion_check returned done=True without level_up.");
       const observations = decisionTrace.slice(-12).flatMap(turn => turn.pythonCalls).filter(call => !call.acted);
       legibilityLines.push(`- Observation scripts: ${observations.length}; repeated structures: ${JSON.stringify(observations.map(call => call.code.replace(/\b[0-9]+\b/g, "#").replace(/\s+/g, " ").slice(0, 120)))}`);
-      legibilityLines.push("- Diagnose the primary bottleneck across scales: L1 observation/delta, L2 state/progress metric, L3 causal rule/constraint, L4 high-level strategy (goal/progress criterion, frontier & reset economics, combinatorial assumption synthesis), L5 outer loop policy (PassFacts phase transitions, completion_check, gate bounds, or component set). Cross-level contradictions require refine preconditions vs demote/retire.");
+      legibilityLines.push("- Diagnose the primary bottleneck across scales: L1 observation/delta, L2 state/progress metric, L3 causal rule/constraint, L4 high-level strategy (goal/progress criterion, frontier & continuation cost, combinatorial assumption synthesis), L5 outer loop policy (PassFacts phase transitions, completion_check, gate bounds, or component set). Cross-level contradictions require refine preconditions vs demote/retire.");
       const eff = effortProgressSummary();
       if (eff) legibilityLines.push(`- ${eff}`);
       const tail30 = levelSteps.slice(-30);
@@ -2355,7 +2349,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (used >= 2) return { details: {}, isError: true, content: [{ type: "text", text: "consult limit: two per level" }] };
         if (params.name === "reframer" && _id !== "host-reframer") voluntaryReframerAtCycle = observationCycle;
         const role = params.name === "reframer"
-          ? "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place, historical backtrack, or conditional RESET with efficiency comparison) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
+          ? "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place or a cheaper known route) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
           : components.current("subagent", params.name)?.body;
         if (!role || !ctx.model) return { details: {}, isError: true, content: [{ type: "text", text: "unknown subagent or no model selected" }] };
         consultsByLevel.set(state.level, used + 1);
@@ -2767,13 +2761,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const rejected = components.isCandidateRejected("orchestration", params.name, body, safeState().level, undefined, POLICY_FORMAT);
             if (rejected) return { ok: false, text: `Lineage gate rejected: ${rejected.id} was already ${rejected.verdict} on L${safeState().level} (${rejected.failure_signature ?? "no progress"}). Propose a distinct hypothesis.` };
           }
-          const policyGate = validatePolicyCandidate("orchestration", body, {
-            currentResetPolicy: currentLoopSpec.reset_policy,
-            hasUntriedActions: (safeState().untried_here_count ?? 0) > 0,
-            isGameOver: safeState().state === "GAME_OVER",
-            format: POLICY_FORMAT,
-          });
-          if (!policyGate.ok) return { ok: false, text: `Pre-commit policy gate rejected: ${policyGate.reason}` };
         }
         let prepared: PreparedPolicy | undefined;
         if (publishes) {
@@ -2783,9 +2770,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const g = prepared.initialGuards;
             const replay = await python.dryRunGuardReplay({
               guards: {
-                reset_policy: g.resetPolicy,
-                min_untried_before_reset: g.minUntriedBeforeReset,
-                discovery_followup_min: g.minDiscoveryFollowups,
                 block_known_noop: g.blockKnownNoop,
                 block_known_fatal_edge: g.blockKnownFatalEdge,
                 hard_fatal_guard: g.hardFatalGuard,
@@ -2849,20 +2833,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           const rejected = components.isCandidateRejected(params.kind as Kind, params.name, params.body, currentState.level, params.verify, policyFormat);
           if (rejected) return { ok: false, text: `Lineage gate rejected: ${rejected.id} was already ${rejected.verdict} on L${currentState.level} (${rejected.failure_signature ?? "no progress"}). Propose a distinct hypothesis.` };
         }
-        const policyGate = validatePolicyCandidate(params.kind as Kind, params.body, {
-          currentResetPolicy: currentLoopSpec.reset_policy,
-          hasUntriedActions: (currentState.untried_here_count ?? 0) > 0,
-          isGameOver: currentState.state === "GAME_OVER",
-          format: policyFormat,
-        });
-        if (!policyGate.ok) return { ok: false, text: `Pre-commit policy gate rejected: ${policyGate.reason}` };
         if (params.kind === "orchestration" && python.dryRunGuardReplay) {
           const parsedLoop = parseLoopSpec(params.body);
-          if (parsedLoop.reset_policy || parsedLoop.discovery_followup_min !== undefined || parsedLoop.anti_repeat_noop !== undefined) {
+          if (parsedLoop.anti_repeat_noop !== undefined) {
             const replay = await python.dryRunGuardReplay({
               guards: {
-                reset_policy: parsedLoop.reset_policy,
-                discovery_followup_min: parsedLoop.discovery_followup_min,
                 block_known_noop: parsedLoop.anti_repeat_noop,
               },
               level: currentState.level,
@@ -3121,11 +3096,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         : boundary === "observation_offload"
           ? "Boundary rule (OBSERVATION_OFFLOAD): repeated read-only Python queries or errors occurred without a bound state tool. Consolidate the repeated queries into one compact zero-argument L2 read-only @tool, verify it on recorded states with trial_at, and bind it as LoopSpec.state_tool."
         : boundary === "strategy_readiness"
-          ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Goal & Progress + provisional completion_check when an observable target exists / Frontier & Reset Economics / Confirmed & Falsified / Action Delta & Combinatorial Switch) plus a bounded LoopSpec or TS policy over failure-avoidance-only prose; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
+          ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Goal & Progress + provisional completion_check when an observable target exists / Frontier & Continuation Cost / Confirmed & Falsified / Action Delta & Combinatorial Switch) plus a bounded LoopSpec or TS policy over failure-avoidance-only prose; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
         : boundary === "reset_churn"
-          ? "Boundary rule (RESET_CHURN): inspect RESET_AUDIT (with actor_origin) and GRAPH FRONTIER to evaluate whether recent voluntary RESETs improved information gain or action efficiency. Do NOT patch this by rewriting prose advice in prompt/memory; enforce reset preconditions via executable `orchestration` (`guards` / `reset_policy` / `min_untried_before_reset`) or a `# role: preflight` Guard `@tool`, keeping explicit `confirm_reset` available when irreversibility or shorter `checkpoint_plan` routes justify it."
+          ? "Boundary rule (repeated attempts): inspect the recorded attempts and GRAPH FRONTIER for the first untested branch. Revise the goal or next probe when the existing route repeats without yielding evidence."
         : boundary === "loop_brake"
-          ? "Boundary rule (LOOP_BRAKE): the outer loop hit no_progress, max_iterations, or GOAL HYPOTHESIS FALSIFIED. Do NOT tweak step counts of the same framing. Perform combinatorial failure synthesis across prior attempts to find the hidden shared assumption, derive a multi-mechanism or cross-level-delta hypothesis with optimal divergence state s_div (in-place, historical backtrack, or conditional RESET), update [STRATEGY]/completion_check/orchestration, or offer clean-context reframer (allow_inspect=true)."
+          ? "Boundary rule (LOOP_BRAKE): the outer loop hit no_progress, max_iterations, or GOAL HYPOTHESIS FALSIFIED. Do NOT tweak step counts of the same framing. Perform combinatorial failure synthesis across prior attempts to find the hidden shared assumption, derive a multi-mechanism or cross-level-delta hypothesis with optimal divergence state s_div (in-place or a cheaper known route), update [STRATEGY]/completion_check/orchestration, or offer clean-context reframer (allow_inspect=true)."
           : boundary === "loop_goal_completed"
           ? "Boundary rule (LOOP_GOAL_COMPLETED): a completion_check returned done=True. If level_up occurred, consolidate confirmed facts; if level_up did NOT occur (GOAL HYPOTHESIS FALSIFIED), treat that criterion as an insufficient milestone, synthesize what missing precondition separates done=True from true completion, and revise the goal/completion_check or strategy accordingly."
           : "";
@@ -3806,7 +3781,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const effective = currentLoopSpec;
       if (effective.method) {
         const skill = live.find(item => item.kind === "skill" && item.layer === "L4" && item.name === effective.method
-          && admitSkill(item, effective.reset_policy, live.find(entry => entry.kind === "memory" && entry.layer === "L4")?.body).admissible);
+          && admitSkill(item).admissible);
         if (skill && skill.body) {
           const body = skill.body.trim().slice(0, 400);
           components.recordRead("skill", skill.name, state.level, state.step);
@@ -3956,16 +3931,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (lastMsg && Array.isArray(lastMsg.content)) {
         const current = lastMsg.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n");
         const allLive = components.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken");
-        const loopPolicy = deriveLoopSpec(allLive).reset_policy;
-        const currentStrategy = allLive.find(item => item.kind === "memory" && item.layer === "L4" && item.scope === "level")?.body;
-        for (const item of allLive.filter(item => item.kind === "skill")) {
-          const admission = admitSkill(item, loopPolicy, currentStrategy);
-          if (admission.surface === "suppressed" && admission.conflictsWith) {
-            components.markStatus("skill", item.name, "dormant");
-            log("skill_superseded", { name: item.name, version: item.version, conflicts_with: admission.conflictsWith });
-          }
-        }
-        const live = allLive.filter(item => item.kind !== "skill" || admitSkill(item, loopPolicy, currentStrategy).admissible);
+        const live = allLive.filter(item => item.kind !== "skill" || admitSkill(item).admissible);
         const state = python.state();
         const reviewDue = Boolean(lastEvolution && lastEvolution.level === state.level && lastEvolution.actionsSince >= 15 && lastEvolution.newStatesSince === 0);
         if (primeP4 && reviewDue && lastEvolution?.kind === "prompt") {
@@ -4017,7 +3983,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               log("strategy_compliance_gap", { name: item.name, version: item.version, level: state.level, voluntary_resets: voluntaryResets, new_states: newStates });
             }
             const dueTag = epistemicBroken || (reviewDue && lastEvolution?.kind === "memory" && lastEvolution?.name === item.name) ? " [REVIEW_DUE]" : "";
-            const complianceTag = complianceGap ? ` [COMPLIANCE_GAP: solver issued ${voluntaryResets} voluntary RESETs without new states; enforce via executable guard/LoopSpec rather than discarding rule]` : "";
+            const complianceTag = complianceGap ? ` [COMPLIANCE_GAP: solver issued ${voluntaryResets} voluntary RESETs without new states; reassess the next branch against the recorded evidence]` : "";
             return { item, line: quarantined
               ? `[QUARANTINED STRATEGY: ${item.name} v${item.version} — live evidence contradicted or stalled; revise before use]`
               : `${item.layer === "L4" && (item.scope ?? "level") === "level" ? "[STRATEGY] " : ""}${statusTag}${formatComponentLine(item)}${dueTag}${complianceTag}` };
@@ -4337,7 +4303,7 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
   const python = new LayeredPython(new BridgeClient(env.PI_ARC_BRIDGE_URL!, env.PI_ARC_ACTION_TOKEN!), {
     numericGrid: env.ARC_LAYERED_NUMERIC_GRID !== "0",
     undo: env.ARC_LAYERED_UNDO !== "0", timeoutMs: 30000, outputChars: 4096, maxActionsPerCall, workDir: join(root, "work"),
-    competition: env.ARC_LAYERED_COMPETITION === "1", skipNoops: env.ARC_LAYERED_SKIP_NOOPS === "1",
+    skipNoops: env.ARC_LAYERED_SKIP_NOOPS === "1",
     expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
     miniReview: { maxPerLevel: Number(env.ARC_LAYERED_MINI_REVIEWS_PER_LEVEL ?? 2) } });
   const outputTokens = Number(env.ARC_LAYERED_OUTPUT_TOKENS ?? (env.ARC_LAYERED_PROFILE === "qwen27b" ? 4096 : 12000));

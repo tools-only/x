@@ -48,7 +48,7 @@ async function session(t: TestContext, extra: Partial<LayeredConfig> = {}, initi
   bridge.stateName = initialState;
   const python = new LayeredPython(bridge as any, {
     numericGrid: true, undo: false, timeoutMs: 30000, outputChars: 4096,
-    maxActionsPerCall: 16, competition: false, expect: true, graph: false,
+    maxActionsPerCall: 16, expect: true, graph: false,
     workDir: join(mkdtempSync(join(tmpdir(), "layered-action-contract-")), "work"),
     ...extra,
   });
@@ -95,67 +95,28 @@ test("locally unavailable actions stop recoverably before bridge dispatch", asyn
   assert.equal(bridge.used, 1);
 });
 
-test("avoid_unless_dead pauses a live unconfirmed RESET", async t => {
-  const { bridge, python } = await session(t);
-  python.setLoopSpec({ reset_policy: "avoid_unless_dead" });
-  const outcome = await python.run("print(submit_actions('RESET')['executed_count'])");
-  assert.equal(outcome.error, undefined);
-  assert.equal(outcome.acted, null);
-  assert.match(outcome.text, /^0\b/);
-  assert.equal(bridge.calls.length, 0);
-  assert.equal(bridge.used, 0);
+test("RESET stays out of live action lists but reaches the environment without confirmation", async t => {
+  const { bridge, python } = await session(t, { deterministicGraphFriction: true });
+  assert.deepEqual(python.state().valid_actions, ["UP", "DOWN", "MOUSE"]);
+  const result = await python.run([
+    "print(valid_actions)",
+    "submit_actions('UP')",
+    "r = submit_actions(['RESET', 'RESET'])",
+    "print(r['executed_count'], r['valid_actions'], valid_actions)",
+  ].join("\n"));
+  assert.equal(result.error, undefined);
+  assert.match(result.text, /^\['UP', 'DOWN', 'MOUSE'\]\n2 \['UP', 'DOWN', 'MOUSE'\] \['UP', 'DOWN', 'MOUSE'\]/);
+  assert.deepEqual(bridge.calls.map(call => call.action), ["ACTION1", "RESET", "RESET"]);
+  assert.equal(bridge.used, 3);
 });
 
-test("avoid_unless_dead permits an explicitly confirmed live RESET", async t => {
-  const { bridge, python } = await session(t);
-  python.setLoopSpec({ reset_policy: "avoid_unless_dead" });
-  const outcome = await python.run("submit_actions('RESET', confirm_reset=True)");
-  assert.equal(outcome.error, undefined);
-  assert.equal(outcome.acted?.executed, 1);
-  assert.deepEqual(bridge.calls, [{ action: "RESET" }]);
-});
-
-test("avoid_unless_dead permits RESET from GAME_OVER", async t => {
+test("GAME_OVER hides RESET and still accepts explicit recovery", async t => {
   const { bridge, python } = await session(t, {}, "GAME_OVER");
-  python.setLoopSpec({ reset_policy: "avoid_unless_dead" });
+  assert.deepEqual(python.state().valid_actions, []);
   const outcome = await python.run("submit_actions('RESET')");
   assert.equal(outcome.error, undefined);
   assert.equal(outcome.acted?.executed, 1);
+  assert.equal(outcome.steps?.[0]?.actor_origin, "solver_post_death");
   assert.deepEqual(bridge.calls, [{ action: "RESET" }]);
   assert.equal(python.state().state, "NOT_FINISHED");
-});
-
-test("a hard kernel restart preserves a pending discovery RESET pause", async t => {
-  const { bridge, python } = await session(t, { timeoutMs: 300, hardGraceMs: 150 });
-  const discovery = await python.run("submit_actions('UP')");
-  assert.equal(discovery.steps?.[0]?.new, true);
-  const interrupted = await python.run("import time; time.sleep(2)");
-  assert.equal(interrupted.kernelRestarted, true);
-  const paused = await python.run("print(submit_actions('RESET')['stop_reason'])");
-  assert.equal(paused.error, undefined);
-  assert.equal(paused.acted, null);
-  assert.match(paused.text, /reset_paused/);
-  assert.deepEqual(bridge.calls.map(call => call.action), ["ACTION1"]);
-  const confirmed = await python.run("submit_actions('RESET', confirm_reset=True)");
-  assert.equal(confirmed.acted?.executed, 1);
-});
-
-test("discovery_followup_min=2 pauses RESET until two followups execute", async t => {
-  const { bridge, python } = await session(t, { skipNoops: false });
-  python.setLoopSpec({ discovery_followup_min: 2 });
-  const discovery = await python.run("submit_actions('UP')");
-  const firstFollowup = await python.run("submit_actions('DOWN')");
-  const paused = await python.run("print(submit_actions('RESET')['executed_count'])");
-  const secondFollowup = await python.run("submit_actions('DOWN')");
-  const released = await python.run("submit_actions('RESET')");
-  assert.equal(discovery.error, undefined);
-  assert.equal(discovery.steps?.[0]?.new, true);
-  assert.equal(firstFollowup.acted?.executed, 1);
-  assert.equal(paused.error, undefined);
-  assert.equal(paused.acted, null, "one followup must not release a two-followup discovery latch");
-  assert.match(paused.text, /^0\b/);
-  assert.equal(secondFollowup.acted?.executed, 1);
-  assert.equal(released.error, undefined);
-  assert.equal(released.acted?.executed, 1);
-  assert.deepEqual(bridge.calls.map(call => call.action), ["ACTION1", "ACTION2", "ACTION2", "RESET"]);
 });

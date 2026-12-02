@@ -42,9 +42,6 @@ function validateRecord(record: PolicyRecord) {
       subagent: { offer: use.subagent.offer.map(item => item.name) } },
     flow: { onSettle: effective.flow.onSettle },
     ...(effective.guards ? { guards: {
-      resetPolicy: effective.guards.resetPolicy,
-      minUntriedBeforeReset: effective.guards.minUntriedBeforeReset,
-      minDiscoveryFollowups: effective.guards.minDiscoveryFollowups,
       blockKnownNoop: effective.guards.blockKnownNoop,
       blockKnownFatalEdge: effective.guards.blockKnownFatalEdge,
       preflightTools: effective.guards.preflightTools.map(item => item.name),

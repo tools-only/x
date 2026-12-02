@@ -6,7 +6,7 @@ import type { LoopSpec } from "./layered_loop.ts";
 import type { ExactRef } from "./layered_orchestration_contract.ts";
 
 export type LayeredConfig = { numericGrid: boolean; undo: boolean;
-  timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string; competition: boolean;
+  timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string;
   skipNoops?: boolean; deterministicGraphFriction?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
   miniReview?: { maxPerLevel?: number; repeatTries?: number;
     repeatDeaths?: number } };
@@ -37,9 +37,6 @@ export type GuardEvent = {
   override_result?: "level_up" | "new_state" | "death" | "repeat_or_noop";
 };
 export type ActiveGuardConfig = {
-  reset_policy?: "normal" | "confirm_only" | "avoid_unless_dead";
-  min_untried_before_reset?: number;
-  discovery_followup_min?: number;
   block_known_noop?: boolean;
   block_known_fatal_edge?: boolean;
   hard_fatal_guard?: boolean;
@@ -140,7 +137,6 @@ export class LayeredPython {
   private sent = 0;
   private raw: any;
   private lastResult: Record<string, unknown> = {};
-  private lastAction?: string;
   private workDir: string;
   private heartbeat: string;
   private seenHashes = new Set<string>();
@@ -202,7 +198,7 @@ export class LayeredPython {
   private entry(action: string, raw: any) {
     return { action, frames: raw.frames, level: Math.min(raw.levels_completed + 1, raw.win_levels), step: raw.action_budget?.total_used ?? 0,
       state: raw.state, levels_completed: raw.levels_completed, win_levels: raw.win_levels,
-      valid_actions: this.valid(raw).map(name => NATURAL[name] ?? name) };
+      valid_actions: this.displayActions(raw) };
   }
   winTransitions(level: number) {
     const transitions = [];
@@ -216,6 +212,10 @@ export class LayeredPython {
     }
     return transitions;
   }
+  private displayActions(raw: any): string[] {
+    return this.valid(raw).filter(name => name !== "RESET").map(name => NATURAL[name] ?? name);
+  }
+
   private valid(raw: any) {
     const names = (raw.agent_available_actions as string[]).filter(name => this.config.undo || name !== "ACTION7");
     return raw.state === "GAME_OVER" ? names.filter(name => name === "RESET" || name === "ACTION7") : names;
@@ -243,7 +243,7 @@ export class LayeredPython {
       budget_left: budget.total_maximum == null ? undefined : budget.total_maximum - budget.total_used,
       level_budget: budget.maximum == null ? undefined : budget.maximum,
       level_budget_left: budget.maximum == null ? undefined : budget.maximum - (budget.used ?? 0),
-      valid_actions: this.valid(raw).map(name => NATURAL[name] ?? name), frame: raw.frames.at(-1),
+      valid_actions: this.displayActions(raw), frame: raw.frames.at(-1),
       stale_steps: Math.max(this.stale, this.interiorStale),
       unchecked_batches: this.unchecked, mini_review: this.miniReview,
       ...(this.actionInvariant ? { action_invariant: this.actionInvariant } : {}),
@@ -357,7 +357,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", memory_checks: checks, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
-      valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
+      last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -373,7 +373,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", validate_memory_checks: checks, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
-      valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
+      last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -386,7 +386,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", state_tool: name, state_tool_version: version, read_state_tool: true,
       new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
-      valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
+      valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
       harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -399,7 +399,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", completion_check: name, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
-      valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
+      last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -413,7 +413,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", dry_run_guard: spec, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
-      valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult, harness_state: this.harnessState(),
+      last_action_result: this.lastResult, harness_state: this.harnessState(),
       startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -426,7 +426,7 @@ export class LayeredPython {
     if (!this.kernel.alive) this.sent = 0;
     const request = { sync_only: true, code: "", dry_run_completion_check: { name, ...(level !== undefined ? { level } : {}) },
       new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
-      valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
+      valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
       harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
@@ -453,9 +453,7 @@ export class LayeredPython {
     if (batch.executed >= this.maxActionsPerCall) return refuse(`the limit of ${this.maxActionsPerCall} actions per call was reached`);
     if (raw === "ACTION7" && !this.config.undo) return refuse("UNDO is not available");
     if (this.raw.state === "GAME_OVER" && raw !== "RESET") return refuse("the game is over: only RESET is allowed");
-    if (!this.valid(this.raw).includes(raw)) return refuse(`action ${name} is not currently available`);
-    if (raw === "RESET" && this.lastAction === "RESET" && !this.config.competition && !request.confirm_full_reset)
-      return refuse("a second consecutive RESET restarts the whole game: pass confirm_full_reset=True if you mean it");
+    if (raw !== "RESET" && !this.valid(this.raw).includes(raw)) return refuse(`action ${name} is not currently available`);
     const payload: Record<string, unknown> = { action: raw };
     if (raw === "ACTION6") Object.assign(payload, { x: call.x, y: call.y });
     if (call.reasoning) payload.reasoning = call.reasoning;
@@ -470,7 +468,6 @@ export class LayeredPython {
     writeFileSync(this.heartbeat, String(Date.now()));
     const before = this.raw;
     this.raw = after;
-    this.lastAction = raw;
     const seen = hashGrid(after.frames.at(-1));
     if (this.seenHashes.has(seen)) this.stale += 1;
     else { this.seenHashes.add(seen); this.stale = 0; }
@@ -501,7 +498,7 @@ export class LayeredPython {
     batch.level_changed ||= levelChanged; batch.game_over ||= result.game_over; batch.win ||= result.win;
     batch.halt = result.win ? "win" : result.game_over ? "game_over" : levelChanged ? "level_change" : undefined;
     if (batch.halt) batch.stop_reason ??= batch.halt;
-    return { entry, result, line, halt: batch.halt, valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(after),
+    return { entry, result, line, halt: batch.halt, valid_actions: this.state().valid_actions,
       mini_review: this.miniReview };
   }
 
@@ -541,12 +538,10 @@ export class LayeredPython {
     const claimSources = this.scanClaims();
     const request = { code, new_history: this.history.slice(this.sent), reset_history: this.sent === 0,
       numeric_grid: this.config.numericGrid,
-      valid_actions: this.state().valid_actions, valid_actions_raw: this.valid(this.raw), last_action_result: this.lastResult,
+      valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
       skip_noops: !!this.config.skipNoops || this.loopSpec.anti_repeat_noop === true,
       deterministic_graph_friction: Boolean(this.config.deterministicGraphFriction),
       expect_enabled: !!this.config.expect, graph_enabled: !!this.config.graph,
-      reset_policy: this.loopSpec.reset_policy ?? "normal",
-      discovery_followup_min: this.loopSpec.discovery_followup_min ?? 1,
       memo_max_bytes: Math.min(FILE_BYTES, Math.max(2, this.config.memoMaxBytes ?? FILE_BYTES)),
       state_tool: this.loopSpec.state_tool && this.toolAvailable?.(this.loopSpec.state_tool) ? this.loopSpec.state_tool : null,
       state_tool_version: this.stateToolVersion ?? null,

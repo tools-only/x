@@ -1,5 +1,6 @@
 """Actual pinned Pi / production bridge / WASI L5 wiring probe; no paid provider."""
 import json
+import re
 import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,4 +20,10 @@ assert any(row['kind']=='orchestration_applied' for row in rows), 'no activation
 assert any('ORCHESTRATION TS' in (row.get('last_user') or '') and 'L5_WIRE_CHECKPOINT' in (row.get('last_user') or '') for row in requests), 'no actual projected input'
 assert any(row['kind']=='orchestration_invalidated' for row in rows), 'no fallback'
 assert any(row['kind']=='pass_result' for row in rows), 'no pass closure'
+visible_actions = [line for row in requests for line in (row.get('last_user') or '').splitlines()
+                   if line.startswith('Valid actions:')]
+assert visible_actions and all(not re.search(r"\bRESET\b", line) for line in visible_actions), 'RESET advertised'
+events = [json.loads(line) for line in (root/'bridge-events.jsonl').read_text(encoding='utf-8').splitlines()]
+actions = [row['action'] for row in events if row.get('event') == 'action']
+assert len(actions) == 4 and actions[1] != 'RESET' and actions[0] == actions[2] == actions[3] == 'RESET', actions
 print(json.dumps({'smoke':'passed','requests':len(requests),'root':str(root)}))

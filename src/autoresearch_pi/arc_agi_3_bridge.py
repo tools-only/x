@@ -312,7 +312,10 @@ def parse_action_payload(
 
 
 class ArcBridge:
-    def __init__(self, root: Path, game: str, max_actions: int | None = None):
+    allow_explicit_reset = False
+
+    def __init__(self, root: Path, game: str, max_actions: int | None = None, *,
+                 allow_explicit_reset: bool = False):
         def startup_stage(stage: str) -> None:
             try:
                 (root / "bridge-startup-stage.json").write_text(
@@ -328,6 +331,7 @@ class ArcBridge:
 
         self.root = root
         self.game = game
+        self.allow_explicit_reset = allow_explicit_reset
         self.max_actions = max_actions
         self.game_action = GameAction
         startup_stage("creating_arcade")
@@ -666,11 +670,10 @@ class ArcBridge:
             )
             if level_budget is not None and self.level_action_counts[level] >= level_budget:
                 raise ValueError(f"ARC level {level} action budget exhausted")
-            action = parse_action_payload(
-                payload,
-                before["agent_available_actions"],
-                self.game_action.from_name,
-            )
+            available_actions = before["agent_available_actions"]
+            if self.allow_explicit_reset and payload.get("action") == "RESET":
+                available_actions = ["RESET"]
+            action = parse_action_payload(payload, available_actions, self.game_action.from_name)
             reasoning_text = payload.get("reasoning")
             reasoning = {"summary": reasoning_text} if isinstance(reasoning_text, str) and reasoning_text else {}
             action_data = action.action_data.model_dump()
@@ -945,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-actions", type=int, default=None)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--replay-actions", type=Path, default=None)
+    parser.add_argument("--allow-explicit-reset", action="store_true")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
@@ -957,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
     bridge: ArcBridge | None = None
     server: ThreadingHTTPServer | None = None
     try:
-        bridge = ArcBridge(root, args.game, args.max_actions)
+        bridge = ArcBridge(root, args.game, args.max_actions, allow_explicit_reset=args.allow_explicit_reset)
         if args.replay_actions is not None:
             bridge.replay(args.replay_actions)
         server = ThreadingHTTPServer(("127.0.0.1", args.port), _make_handler(bridge))

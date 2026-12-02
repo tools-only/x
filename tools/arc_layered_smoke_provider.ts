@@ -23,8 +23,8 @@ const L5_SCRIPT: typeof SCRIPT = [
   { tool: "read_component", args: { kind: "orchestration", name: "typescript_contract" } },
   { tool: "reflect_component", args: { op: "add", kind: "memory", name: "checkpoint", scope: "game", body: "L5_WIRE_CHECKPOINT" } },
   { tool: "reflect_component", args: { op: "add", kind: "orchestration", name: "policy", format: "loop-policy-ts-v1", scope: "game", body:
-    'import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration"; export function initialState(){return {n:0};} export function reduce(e:LoopEvent,s:{n:number},v:LoopView):PolicyResult{return {state:{n:s.n+1},policy:{use:{memory:["checkpoint"],tools:{nativeAllow:["python","read_component","reflect_component"],componentAllow:[]}},flow:{onSettle:"inherit",maxActionsPerPass:1}}};}' } },
-  { code: "a = [v for v in valid_actions if v not in ('RESET', 'MOUSE')]\nif a: submit_actions(a[0])\nprint('L5_ACTION')" },
+    'import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration"; export function initialState(){return {n:0};} export function reduce(e:LoopEvent,s:{n:number},v:LoopView):PolicyResult{return {state:{n:s.n+1+(v.lastPass.resets??0)},policy:{use:{memory:["checkpoint"],tools:{nativeAllow:["python","read_component","reflect_component"],componentAllow:[]}},flow:{onSettle:"inherit",maxActionsPerPass:4},guards:{resetPolicy:"avoid_unless_dead",minUntriedBeforeReset:1}}};}' } },
+  { code: "assert 'RESET' not in valid_actions\nmove = next(v for v in valid_actions if v != 'MOUSE')\nr = submit_actions(['RESET', move, 'RESET', 'RESET'])\nassert r['executed_count'] == 4 and 'RESET' not in r['valid_actions']" },
   { tool: "reflect_component", args: { op: "retire", kind: "memory", name: "checkpoint" } },
   { code: "print('L5_FALLBACK', current_frame.step)" },
   { text: "done" },

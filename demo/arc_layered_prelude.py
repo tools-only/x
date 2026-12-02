@@ -802,6 +802,7 @@ def _normalize_action(item):
 def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_full_reset=False,
                    skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False,
                    confirm_reset=False):
+    # Confirmation keywords are accepted for older scripts.
     if _S.get("forbid_actions"):
         raise PermissionError("submit_actions is disabled during evolution review; inspect state/transitions or define @tool helpers only")
     if expect is not None and not _S.get("expect_on"):
@@ -848,40 +849,8 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         out_here = level_edges.get(before["hash"], {})
         discrete_moves = [name for name in _S["valid"] if name not in ("RESET", "MOUSE")]
         untried_here = [m for m in discrete_moves if m not in out_here]
-        dominated_reset = (
-            bool(_S.get("deterministic_graph_friction"))
-            and before["raw"]["state"] != "GAME_OVER"
-            and (bool(untried_here) or before["hash"] == _level_start_hash(before["raw"]["level"]) or "RESET" in out_here)
-        )
-        discovery = _S.get("active_discovery")
-        guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
-                             and discovery["after_hash"] == before["hash"]
-                             and discovery["followups_from_after"] < _S.get("discovery_followup_min", 1))
         overridden_events = []
         active_guards = _S.get("active_guards") or {}
-        min_untried_reset = int(active_guards.get("min_untried_before_reset") or 0)
-        untried_reset_blocked = min_untried_reset > 0 and len(untried_here) >= min_untried_reset
-        reset_guard_would_block = (
-            call["action"] == "RESET" and not replay_prefix and before["raw"]["state"] != "GAME_OVER"
-            and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead")
-                 or untried_reset_blocked or (dominated_reset and not force))
-        )
-        if reset_guard_would_block and not (confirm_reset or confirm_full_reset):
-            _S.setdefault("guard_events", []).append({
-                "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
-                "action": call["action"], "guard": "reset_guard", "outcome": "blocked",
-                "reason": "reset_paused", "actor_origin": "guard_blocked",
-            })
-            reason = "reset_paused"
-            lines.append("RESET paused at state %s (untried=%s): test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." % (
-                before["hash"][:6], untried_here))
-            break
-        if reset_guard_would_block and (confirm_reset or confirm_full_reset):
-            overridden_events.append({
-                "step": len(_H), "level": before["raw"]["level"], "state_hash": before["hash"],
-                "action": call["action"], "guard": "reset_guard", "outcome": "overridden",
-                "reason": "reset_paused",
-            })
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
         if skipping and call["action"] != "RESET" and any(
@@ -965,7 +934,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         tool_bindings = _S.get("tool_bindings") or {}
         preflight_blocked = False
         for pname in preflight_names:
-            if replay_prefix or before["raw"]["state"] == "GAME_OVER":
+            if replay_prefix or call["action"] == "RESET" or before["raw"]["state"] == "GAME_OVER":
                 break
             if pname in _S.get("inactive_tools", set()):
                 continue
@@ -1020,11 +989,11 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         else:
             actor_origin = "solver_voluntary"
         forecast = _forecast(before, label)
-        reply = _rpc({"t": "act", "call": call, "confirm_full_reset": bool(confirm_full_reset or replay_prefix), "expect": repr(expect) if expect is not None else None})
+        reply = _rpc({"t": "act", "call": call, "expect": repr(expect) if expect is not None else None})
         if "stopped" in reply:
             reason = reply["stopped"]
             break
-        _S["valid"], _S["valid_raw"], _S["last_result"] = reply["valid_actions"], reply["valid_actions_raw"], reply["result"]
+        _S["valid"], _S["last_result"] = reply["valid_actions"], reply["result"]
         _append(reply["entry"], _S["numeric"], reply["result"])
         _T[-1]["result"]["is_replay_prefix"] = bool(replay_prefix)
         _T[-1]["result"]["actor_origin"] = actor_origin
@@ -1961,7 +1930,6 @@ def _dry_run_guard_replay(spec):
             return {"total_tested": 0, "blocked_progress_steps": [], "blocked_churn_steps": [], "blocked_other_steps": [], "errors": ["preflight tool %r not callable" % (preflight_name,)]}
 
     h_index_by_id = {id(entry): idx for idx, entry in enumerate(_H)}
-    edges_by_level = {}
     seen_hashes_by_level = {}
     fatal_edges = set()
     noop_edges = set()
@@ -1979,13 +1947,10 @@ def _dry_run_guard_replay(spec):
             ah = t["after"]["hash"]
             valid_here = list(t["before"]["raw"].get("valid_actions") or [])
             valid_tuple = tuple(valid_here)
-            lvl_edges = edges_by_level.setdefault(lvl, {})
             seen_hashes = seen_hashes_by_level.setdefault(lvl, {bh})
-            out_here = lvl_edges.get(bh, set())
-            discrete_moves = [m for m in valid_here if m not in ("RESET", "MOUSE")]
-            untried_here = [m for m in discrete_moves if m not in out_here]
             in_scope = (target_level is None or lvl == target_level)
-            excluded = (t["before"]["raw"].get("state") == "GAME_OVER") or bool(t["result"].get("is_replay_prefix"))
+            excluded = (t["action"] == "RESET" or t["before"]["raw"].get("state") == "GAME_OVER"
+                        or bool(t["result"].get("is_replay_prefix")))
             if in_scope and not excluded:
                 tested += 1
                 act = t["action"]
@@ -1995,13 +1960,9 @@ def _dry_run_guard_replay(spec):
                     if m:
                         call_dict = {"action": "MOUSE", "x": int(m.group(1)), "y": int(m.group(2))}
                 blocked = False
-                rp = guards.get("reset_policy")
-                min_untried = int(guards.get("min_untried_before_reset") or 0)
-                if act == "RESET" and (rp in ("confirm_only", "avoid_unless_dead") or (min_untried > 0 and len(untried_here) >= min_untried)):
+                if not blocked and guards.get("block_known_noop") and (lvl, bh, act, valid_tuple) in noop_edges:
                     blocked = True
-                if not blocked and guards.get("block_known_noop") and act != "RESET" and (lvl, bh, act, valid_tuple) in noop_edges:
-                    blocked = True
-                if not blocked and (guards.get("block_known_fatal_edge") or guards.get("hard_fatal_guard")) and act != "RESET" and (lvl, bh, act, valid_tuple) in fatal_edges:
+                if not blocked and (guards.get("block_known_fatal_edge") or guards.get("hard_fatal_guard")) and (lvl, bh, act, valid_tuple) in fatal_edges:
                     blocked = True
                 if not blocked and callable(fn):
                     try:
@@ -2018,10 +1979,9 @@ def _dry_run_guard_replay(spec):
                     step_num = int(t["after"]["raw"].get("step", idx + 1))
                     causal, _ = _change_counts(t["before"]["grids"][-1], t["after"]["grids"][-1])
                     is_level_up = t["after"]["raw"]["levels_completed"] != t["before"]["raw"]["levels_completed"]
-                    is_new = ah not in seen_hashes and causal > 0 and act != "RESET" and t["after"]["raw"].get("state") != "GAME_OVER"
+                    is_new = ah not in seen_hashes and causal > 0 and t["after"]["raw"].get("state") != "GAME_OVER"
                     is_churn = (
-                        (act == "RESET" and len(untried_here) > 0)
-                        or (lvl, bh, act, valid_tuple) in fatal_edges
+                        (lvl, bh, act, valid_tuple) in fatal_edges
                         or (lvl, bh, act, valid_tuple) in noop_edges
                     )
                     if is_level_up or is_new:
@@ -2031,7 +1991,6 @@ def _dry_run_guard_replay(spec):
                     else:
                         blocked_other.append(step_num)
             if t["after"]["raw"]["level"] == lvl:
-                lvl_edges.setdefault(bh, set()).add(t["action"])
                 seen_hashes.add(ah)
                 if t["after"]["raw"].get("state") == "GAME_OVER":
                     fatal_edges.add((lvl, bh, t["action"], valid_tuple))
@@ -2089,7 +2048,7 @@ def _dry_run_completion_check(spec):
 
 def _cell(req):
     active_guards = req.get("active_guards") or {}
-    _S.update(valid=req["valid_actions"], valid_raw=req["valid_actions_raw"],
+    _S.update(valid=req["valid_actions"],
               last_result=req["last_action_result"], numeric=req["numeric_grid"], images=[],
               skip_noops=bool(req.get("skip_noops")) or bool(active_guards.get("block_known_noop")),
               expect_on=bool(req.get("expect_enabled")),
@@ -2098,14 +2057,12 @@ def _cell(req):
               harness_enabled=bool(req.get("harness_enabled")),
               publish_tools=bool(req.get("publish_tools")),
               parent_readonly_tools=bool(req.get("parent_readonly_tools")),
-              reset_policy=active_guards.get("reset_policy") or req.get("reset_policy", "normal"),
               deterministic_graph_friction=bool(req.get("deterministic_graph_friction")),
               preflight_tool=req.get("preflight_tool"),
               preflight_tool_binding=req.get("preflight_tool_binding"),
               preflight_invocations=[],
               active_guards=active_guards,
-              guard_events=[],
-              discovery_followup_min=max(1, min(5, int(active_guards.get("discovery_followup_min") or req.get("discovery_followup_min", 1)))))
+              guard_events=[])
     if req["reset_history"]:
         _H.clear()
         _T.clear()

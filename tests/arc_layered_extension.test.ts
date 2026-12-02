@@ -3860,7 +3860,8 @@ export function reduce(e:LoopEvent,s:unknown,v:LoopView):PolicyResult{return {st
 
   const record = entries.filter((entry: any) => entry.customType === "layered-orchestration-state").at(-1);
   const policyState = JSON.parse(record.data.payload).state;
-  assert.equal(policyState.resets, 1);
+  assert.equal(Object.hasOwn(policyState, "resets"), false);
+  assert.equal(rows("pass_result").at(-1)?.resets, 1);
   assert.equal(policyState.same_repeats, 1);
   assert.equal(policyState.untried_here, 2);
   assert.equal(policyState.frontier_states, 3);
@@ -3972,13 +3973,14 @@ test("Slice 2: consult with allow_inspect=true delivers cross-attempt facts, run
   }
 });
 
-test("Slice 3: L4/L5 methodology prompts stay domain-agnostic, conditional on RESET, and expose expanded PassFacts ABI", async () => {
+test("Slice 3: L4/L5 methodology prompts hide RESET and expose the remaining PassFacts ABI", async () => {
   const harnessPrompt = readFileSync(new URL("../demo/prompts/arc_layered_system_harness.md", import.meta.url), "utf8");
   const statePrompt = readFileSync(new URL("../demo/prompts/arc_layered_state.md", import.meta.url), "utf8");
   const tsPrompt = readFileSync(new URL("../demo/prompts/layered_orchestration_typescript.md", import.meta.url), "utf8");
   const abi = readFileSync(new URL("../demo/layered_orchestration_abi.d.ts", import.meta.url), "utf8");
 
-  assert.match(harnessPrompt, /Efficiency-Grounded `RESET`/);
+  assert.match(harnessPrompt, /Continuation Cost & Divergence/);
+  assert.doesNotMatch([harnessPrompt, tsPrompt, abi].join("\n"), /\breset(?:s|Policy)?\b|confirm_reset|minUntriedBeforeReset/i);
   assert.match(harnessPrompt, /checkpoint_plan/);
   assert.match(harnessPrompt, /GOAL HYPOTHESIS FALSIFIED/);
   assert.match(harnessPrompt, /Combinatorial Escalation/);
@@ -4042,7 +4044,7 @@ test("Phase 1: Atomic Evidence Ledger renders actor_origin and consult exposes C
   assert.match(consultPrompt, /Falsified: none/);
 });
 
-test("Phase 2: pre-commit policy gate rejects reset-first directives and dry-run replay rejects blocking historical progress", async () => {
+test("Phase 2: dry-run replay rejects a guard that blocks historical progress", async () => {
   const root = mkdtempSync(join(tmpdir(), "phase2-precommit-"));
   const { handlers, tools, python } = setup({ root, harnessProfile: true, noImage: true });
   python.dryRunGuardReplay = async () => ({
@@ -4054,20 +4056,9 @@ test("Phase 2: pre-commit policy gate rejects reset-first directives and dry-run
   });
   await handlers.before_agent_start({});
 
-  const resetFirstMem: any = await tools.reflect_component.execute("p1", {
-    op: "add", kind: "memory", name: "bad_reset", body: "Always RESET immediately before probing.",
-  });
-  assert.equal(resetFirstMem.isError, true);
-  assert.match(textOf(resetFirstMem.content), /Pre-commit policy gate rejected/);
-
-  const gameOverOk: any = await tools.reflect_component.execute("p2", {
-    op: "add", kind: "memory", name: "recovery_rule", body: "On GAME_OVER call submit_actions('RESET').",
-  });
-  assert.equal(gameOverOk.isError, undefined);
-
   const badLoop: any = await tools.reflect_component.execute("p3", {
     op: "add", kind: "orchestration", name: "bad_loop",
-    body: JSON.stringify({ reset_policy: "confirm_only", goal: "explore" }),
+    body: JSON.stringify({ anti_repeat_noop: true, goal: "explore" }),
   });
   assert.equal(badLoop.isError, true);
   assert.match(textOf(badLoop.content), /Pre-commit guard replay rejected LoopSpec: blocked historical progress steps 2/);

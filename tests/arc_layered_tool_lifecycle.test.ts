@@ -16,7 +16,7 @@ async function session(evolution = false, size = 2, levelAfter = Infinity) {
     action_budget: { total_used: actions, total_maximum: 30, used: actions, maximum: 30 } });
   const bridge = { state: async () => frame(), act: async () => { actions++; return frame(); } };
   const python = new LayeredPython(bridge as any, { numericGrid: true, undo: false, timeoutMs: 30000,
-    outputChars: 4096, maxActionsPerCall: 16, workDir: join(root, "work"), competition: false, expect: true, graph: true });
+    outputChars: 4096, maxActionsPerCall: 16, workDir: join(root, "work"), expect: true, graph: true });
   const pi: any = { on: (name: string, handler: any) => { handlers[name] = handler; },
     registerTool: (tool: any) => { tools[tool.name] = tool; }, appendEntry() {}, sendMessage() {} };
   installLayered(pi, python, { root, harnessProfile: true, primeP1: true, evolution, noImage: true,

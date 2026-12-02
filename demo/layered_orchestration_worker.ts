@@ -7,7 +7,13 @@ import { POLICY_FORMAT } from "./layered_orchestration_contract.ts";
 
 async function compile(source: string) {
   const ts = (await import("typescript")).default;
-  const abi = readFileSync(new URL("./layered_orchestration_abi.d.ts", import.meta.url), "utf8");
+  // Keep stored v1 source recompilable without advertising these retired controls.
+  const abi = readFileSync(new URL("./layered_orchestration_abi.d.ts", import.meta.url), "utf8")
+    .replace("export type PassFacts = {", "export type PassFacts = {\n  resets?: number;")
+    .replace("export type ActionGuards = {", `export type ActionGuards = {
+  resetPolicy?: "normal" | "confirm_only" | "avoid_unless_dead";
+  minUntriedBeforeReset?: number;
+  minDiscoveryFollowups?: number;`);
   const file = ts.createSourceFile("/policy.ts", source, ts.ScriptTarget.ES2022, true);
   function inspect(node: import("typescript").Node) {
     if (ts.isImportDeclaration(node)) {

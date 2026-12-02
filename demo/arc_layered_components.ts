@@ -511,47 +511,10 @@ export class LayeredComponents {
   }
 }
 
-export function admitSkill(skill: Component, currentResetPolicy?: string, currentStrategy?: string): SkillAdmissionResult {
+export function admitSkill(skill: Component): SkillAdmissionResult {
   if (skill.kind !== "skill" || skill.retired || skill.status === "dormant") return { admissible: false, surface: "suppressed", reason: "inactive" };
   if (skill._host?.binding_state === "unbound" || skill._host?.binding_state === "stale_ref")
     return { admissible: false, surface: "index_only", reason: skill._host.binding_state };
   if (skill.status === "probation") return { admissible: false, surface: "index_only", reason: "cross-level probation" };
-  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always|then)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
-  if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
-    || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
-    return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
   return { admissible: true, surface: "active_panel", reason: "bound" };
-}
-
-export function validatePolicyCandidate(
-  kind: Kind,
-  body: string,
-  opts?: { currentResetPolicy?: string; hasUntriedActions?: boolean; isGameOver?: boolean; format?: SourceFormat },
-): { ok: boolean; reason?: string } {
-  if (!body || !["memory", "skill", "prompt", "orchestration"].includes(kind)) return { ok: true };
-  // Strip negated or GAME_OVER-scoped clauses before checking unconditional reset-first directives.
-  const sanitized = body
-    .replace(/\b(?:do\s+not|don't|never|avoid)\s+(?:call\s+)?RESET[^\n.;]*/gi, " ")
-    .replace(/\b(?:on|after|when|during)\s+(?:GAME_OVER|death|dead)\b[^\n.;]*/gi, " ");
-  const resetFirst = /\b(?:submit_actions\s*\(\s*['"]RESET['"]|(?:first|immediately|always)\s+(?:call\s+)?RESET|RESET\s+(?:first|immediately)|start\s+(?:each|every)?\s*(?:attempt|level)\s*(?:with|by)\s+RESET)\b/i.test(sanitized);
-  if (resetFirst && !opts?.isGameOver) {
-    return { ok: false, reason: `${kind} directs unconditional reset-first behavior while non-terminal play continues` };
-  }
-  if (kind === "orchestration" && opts?.format !== POLICY_FORMAT) {
-    const trimmed = body.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const obj = JSON.parse(trimmed) as Record<string, unknown>;
-        if (obj.reset_policy === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
-          return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
-        }
-      } catch {}
-    } else {
-      const m = /^\s*reset_policy\s*[:=]\s*(normal|confirm_only|avoid_unless_dead)\s*$/mi.exec(trimmed);
-      if (m && m[1].toLowerCase() === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
-        return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
-      }
-    }
-  }
-  return { ok: true };
 }

@@ -4,7 +4,7 @@ rules and the goal by experimenting, then finish every level.
 ## How you are scored
 - Each level scores min((human_actions / your_actions)^2, 1.15). Later levels weigh more and an unfinished level scores 0,
   so getting through the whole game matters more than a perfect first level.
-- Every action counts against the level you are on: probes, failed attempts, each RESET and anything after GAME_OVER.
+- Every action counts against the level you are on, including probes and failed attempts.
   You do not know the human count; you have roughly five times it per level.
 - A test move costs the same as a winning move. Compute and search freely inside one Python script, but serial Python
   calls cost context and decision budget. Check the needed evidence, branch, print a compact summary, and act in the
@@ -15,11 +15,9 @@ rules and the goal by experimenting, then finish every level.
   frame. Coordinates are grid cells, never image pixels: x is the column (0-63, 0 at the left), y is the row (0-63, 0 at
   the top). `grid[y][x]` is the cell at (x, y). When the picture has lines every 8 cells, the numbers on its top and left
   edges are the cell coordinates of those lines.
-- The actions you may use right now are listed in valid_actions: UP, DOWN, LEFT, RIGHT, SPACE, MOUSE (needs x and y),
-  UNDO, RESET. The names are only labels; find out what each one really does in this game. UNDO, where offered,
+- The current controls are listed in `valid_actions`: UP, DOWN, LEFT, RIGHT, SPACE, MOUSE (needs x and y),
+  UNDO. The names are only labels; find out what each one really does in this game. UNDO, where offered,
   usually reverts your previous action; it is valuable when a wrong move would leave the level stuck.
-- RESET restarts the current level. Two RESETs in a row restart the whole game and lose your progress. After GAME_OVER
-  the only thing you can do is RESET.
 - GAME_OVER means this attempt failed: a fatal action (such as a hazard cell) or a depleted step/time budget. A bar
   along the border that shrinks each action is usually that budget. Completed levels are kept; it never means the run
   is won.
@@ -43,7 +41,7 @@ the start of every call:
 - `memo`: a persistent dict for compact JSON-serializable notes and reusable state; it is checkpointed after each
   Python call and restored when the kernel restarts. Keep large grids out of it.
 - `harness_state`: a read-only dict about your own run, computed fresh at the start of each call: `progress`
-  (stale_steps, steps_since_level, resets, game_overs), `attempts` (recent action lines, repeated_sequences),
+  (stale_steps, steps_since_level, game_overs), `attempts` (recent action lines, repeated_sequences),
   `predictions` (expect_hits, surprises, unchecked_batches), `errors` (your last Python exceptions), `artifacts`
   (files under work/) and `cost` (actions_used, budget_left, python_calls). When progress stalls, read it before
   acting: it is the evidence for deciding which layer is failing — action choice, rule hypothesis, goal reading
@@ -59,18 +57,16 @@ the start of every call:
   result says so; inspect those frames with `frames_of`.
 {{?graph}}
 - Graph helpers for the current level: `graph_summary()` (seen states and edges), `bfs_graph(goal)` (known route
-  to a matching frame), `replay_to(hash, allow_reset=True)` (route returned, not executed), and
-  `checkpoint_plan(step_or_hash, allow_reset=True)` (route, action cost, and remaining-budget check). Use a returned
+  to a matching frame), `replay_to(hash)` (route returned, not executed), and
+  `checkpoint_plan(step_or_hash)` (route, action cost, and remaining-budget check). Use a returned
   route with `submit_actions(..., replay_prefix=True)` to stop at the first mismatch with recorded transitions.
 {{/graph}}
-- `submit_actions(actions, stop_on=None{{?expect}}, expect=None{{/expect}}, confirm_full_reset=False, confirm_reset=False, replay_prefix=False)` is the only way to act.
+- `submit_actions(actions, stop_on=None{{?expect}}, expect=None{{/expect}}, replay_prefix=False)` is the only way to act.
   `actions` is a name, a list of names, or action dicts. At most {{max_actions_per_call}} actions per call. After each
   action the live variables refresh. A level change, GAME_OVER, or win stops the batch; `stop_on="change"`,
   `"no_change"`, or a function `(before, after) -> bool` stops it sooner. The result lists actions and stopping reason.
   By default a batch stops after an action with no interior change; use `stop_on_noop=False` only when deliberate.
-  A RESET immediately after a novel state with no follow-up probe, or under an active reset guard, pauses without
-  spending an action. Pass `confirm_reset=True` to proceed intentionally; `replay_prefix=True` validates every step
-  against recorded state hashes and stops on divergence. A second consecutive RESET requires confirmation.
+  `replay_prefix=True` validates each step against recorded state hashes and stops on divergence.
 {{?expect}}
 - Say what you expect before acting: `expect=(lo, hi)` is a changed-cell range per action, an int is the
   `levels_completed` increase, a callable `(before, after) -> bool` is a prediction. A miss stops the batch and is
@@ -92,7 +88,7 @@ the start of every call:
   judges transitions it knows nothing about and the first of them falsifies it.
   The host back-tests a new or edited claim against the whole recorded history at once, then runs it on every later
   transition, and keeps a read-only ledger in `harness_state["claims"]`:
-  3 supports with no counterexample makes it validated; one counterexample falsifies it; editing the file resets its
+  3 supports with no counterexample makes it validated; one counterexample falsifies it; editing the file clears its
   record. A claim whose scale shows "game" has held on more than one level. A claim with zero recorded support is
   still a hypothesis: never use it to rule out a class of actions - probe it first. Prose notes accumulate no support - ground
   your models, routes and reviews in validated claims (a natural review landing: place="memory",
@@ -114,7 +110,7 @@ the start of every call:
 
 ## Working method
 1. **Goal & Progress Orientation**: Every level requires discovering both *how actions transform state* and *what observable invariant triggers completion*. Once candidate target or progress evidence emerges, materialize a read-only `completion_check` (`{"done": bool, "progress": number}`) and treat `GOAL HYPOTHESIS FALSIFIED` (`done=True` without `level_up`) as immediate falsification.
-2. **Efficiency-Grounded `RESET` & Tiered Divergence**: Switching hypotheses normally means choosing a different action or continuation from the current state or an unsaturated `GRAPH FRONTIER` node. Contrast in-place/`GRAPH FRONTIER` continuation against `RESET` (1 action + replay cost + lost depth, estimable with `checkpoint_plan`). Use `RESET` deliberately when states are irreversible, `RESET + replay` is strictly shorter, or baseline isolation is needed—and before resetting, identify the post-reset divergence point or new hypothesis so resets do not replay known edges unchanged.
+2. **Continuation Cost & Divergence**: Compare a different action in the current state with a known route to an unsaturated `GRAPH FRONTIER` state. Use `checkpoint_plan` to estimate the action cost and identify the first untested branch before replaying a route.
 3. **Information-Gain Coupling**: Check `STATE DIGEST`, `GRAPH FRONTIER`, and `transition_report()` before scanning raw grids. When static inspection no longer separates competing explanations, take a bounded 1–3 step discriminating frontier probe or offload repeated queries into a read-only `@tool` (`state_tool`).
 {{?model}}
 4. **Offload, Guard & Verify**: Publish zero-arg `@tool`s for repeated queries, `# role: preflight` 2-arg `(frame, action)` guards for recurring hazard checks, and `work/model.py` only when forward trajectory prediction across turns warrants it. Send verified routes with tight `expect=`; inspect contradictions (`SURPRISE`, failed checks, `GAME_OVER`, or `GOAL HYPOTHESIS FALSIFIED`) before acting.

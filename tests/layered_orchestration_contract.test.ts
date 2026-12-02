@@ -55,17 +55,15 @@ test("rejects undeclared policy fields and duplicate selections", () => {
   assert.throws(() => validateResult({ state: null, policy: { use: {}, flow: { ...flow, maxActionsPerPass: 0 } } }));
 });
 
-test("resolves optional ActionGuards and rejects invalid guard fields", () => {
-  const withGuards = resolvePolicy({
+test("ignores retired guard fields and still validates supported guards", () => {
+  const { policy } = validateResult({ state: null, policy: {
     use: {},
     flow,
-    guards: { resetPolicy: "avoid_unless_dead", minUntriedBeforeReset: 2, blockKnownFatalEdge: true, hardFatalGuard: true, preflightTools: ["sample_a"] },
-  }, [tool], bounds);
-  assert.equal(withGuards.guards?.resetPolicy, "avoid_unless_dead");
-  assert.equal(withGuards.guards?.minUntriedBeforeReset, 2);
-  assert.equal(withGuards.guards?.blockKnownFatalEdge, true);
-  assert.equal(withGuards.guards?.hardFatalGuard, true);
-  assert.deepEqual(withGuards.guards?.preflightTools, [tool]);
+    guards: { resetPolicy: "avoid_unless_dead", minUntriedBeforeReset: 2, minDiscoveryFollowups: 3,
+      blockKnownFatalEdge: true, hardFatalGuard: true, preflightTools: ["sample_a"] },
+  } });
+  const { guards } = resolvePolicy(policy, [tool], bounds);
+  assert.deepEqual(guards, { blockKnownNoop: false, blockKnownFatalEdge: true, hardFatalGuard: true, preflightTools: [tool] });
   assert.throws(() => resolvePolicy({ use: {}, flow, guards: { preflightTools: ["missing_tool"] } }, [tool], bounds), /tool.*missing_tool/);
-  assert.throws(() => validateResult({ state: null, policy: { use: {}, flow, guards: { minUntriedBeforeReset: 99 } as any } }));
+  assert.throws(() => validateResult({ state: null, policy: { use: {}, flow, guards: { blockKnownNoop: "true" } } }));
 });

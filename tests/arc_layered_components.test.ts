@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { isCoordinateFree, LayeredComponents, admitSkill, normalizeVerifyExpr, validatePolicyCandidate, type Kind } from "../demo/arc_layered_components.ts";
+import { isCoordinateFree, LayeredComponents, admitSkill, normalizeVerifyExpr, type Kind } from "../demo/arc_layered_components.ts";
 
 test("Phase 1 ACE edits one stable entry and retires without losing history", () => {
   const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "ace-")));
@@ -139,12 +139,12 @@ test("normalizeVerifyExpr formats {when, assert} and wraps unscoped action-guard
   assert.equal(store.read("memory", "rule", 1).body, "rule");
  });
 
-test("skill admission suppresses an explicit RESET sequence against a current anti-RESET strategy", () => {
+test("skill admission leaves action choices to active skills", () => {
   const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "layered-conflict-")));
   const conflicting = store.reflect("add", "skill", "old_method", "When stuck, UNDO then RESET and retry", "recovery");
   const descriptive = store.reflect("add", "skill", "reset_note", "Record when RESET occurred", "history");
-  assert.equal(admitSkill(conflicting, undefined, "Do not RESET while progress continues").reason, "conflicting reset instruction");
-  assert.equal(admitSkill(descriptive, undefined, "Do not RESET while progress continues").admissible, true);
+  assert.equal(admitSkill(conflicting).admissible, true);
+  assert.equal(admitSkill(descriptive).admissible, true);
 });
 
 test("cross-level probation applies to carried tools, skills and memories without replacing their versions", () => {
@@ -231,15 +231,7 @@ test("compliance ledger tracks guard blocks and overrides separately from episte
   assert.equal(reopened.stats("tool", "guard_a")?.compliance?.override_progress, 2);
 });
 
-test("validatePolicyCandidate blocks unconditional reset-first directives while permitting GAME_OVER recovery", () => {
-  assert.equal(validatePolicyCandidate("memory", "Always RESET immediately before probing.").ok, false);
-  assert.equal(validatePolicyCandidate("prompt", "Start each level with RESET.").ok, false);
-  assert.equal(validatePolicyCandidate("memory", "On GAME_OVER call submit_actions('RESET').").ok, true);
-  assert.equal(validatePolicyCandidate("orchestration", JSON.stringify({ reset_policy: "normal" }), {
-    currentResetPolicy: "confirm_only",
-    hasUntriedActions: true,
-  }).ok, false);
-});
+
 
 test("Phase 3: lineage store persists verdicts, detects rejected hashes, and renders summary", () => {
   const root = mkdtempSync(join(tmpdir(), "layered-lineage-"));

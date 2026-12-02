@@ -1,16 +1,13 @@
 /** Domain-agnostic outer loop control: LoopSpec parsing/clamping, deterministic pass gating, and PassResult carry-over. */
 
 export type OrchestrationMode = "EXPLORE" | "VERIFY" | "EXPLOIT" | "REFRAME";
-export type ResetPolicy = "normal" | "confirm_only" | "avoid_unless_dead";
 
 export type LoopSpec = {
   phases?: OrchestrationMode[];
   goal?: string;
   completion_check?: string;
   state_tool?: string;
-  reset_policy?: ResetPolicy;
   anti_repeat_noop?: boolean;
-  discovery_followup_min?: number;
   method?: string;
   max_iterations?: number;
   max_actions_per_pass?: number;
@@ -36,7 +33,6 @@ export type PassResult = {
   completion_progress?: number;
   completion_progress_delta?: number | null;
   goal_falsified?: boolean;
-  resets?: number;
   same_repeats?: number;
   observe_limits?: number;
   untried_here?: number;
@@ -46,15 +42,14 @@ export type PassResult = {
 };
 
 export type CompiledLoopGraph = { phases: OrchestrationMode[]; phase: OrchestrationMode; goal?: string; method?: string; completion_check?: string;
-  state_tool?: string; reset_policy?: ResetPolicy; anti_repeat_noop?: boolean; discovery_followup_min?: number };
+  state_tool?: string; anti_repeat_noop?: boolean };
 
 export function compileLoopGraph(spec: LoopSpec, previous?: CompiledLoopGraph): CompiledLoopGraph {
   const phases: OrchestrationMode[] = spec.phases?.length ? spec.phases : spec.mode === "REFRAME" ? ["REFRAME"] : spec.mode === "VERIFY" ? ["VERIFY"] : ["EXPLORE", "EXPLOIT", "REFRAME"];
   const phase = previous && phases.includes(previous.phase) ? previous.phase
     : spec.mode && phases.includes(spec.mode) ? spec.mode : phases[0];
   return { phases, phase, goal: spec.goal, method: spec.method, completion_check: spec.completion_check,
-    state_tool: spec.state_tool, reset_policy: spec.reset_policy, anti_repeat_noop: spec.anti_repeat_noop,
-    discovery_followup_min: spec.discovery_followup_min };
+    state_tool: spec.state_tool, anti_repeat_noop: spec.anti_repeat_noop };
 }
 
 export function advanceLoopGraph(graph: CompiledLoopGraph, result: PassResult, verifyFailed: boolean): CompiledLoopGraph {
@@ -80,10 +75,16 @@ function clampInt(value: unknown, min: number, max: number): number | undefined 
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+const RESET_DIRECTIVE = /\b(?:reset|reset_policy|min_untried_before_reset|discovery_followup_min)\b/i;
+
 function text(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed ? trimmed.slice(0, max) : undefined;
+}
+
+function displayedText(value: unknown, max: number): string | undefined {
+  return typeof value === "string" && !RESET_DIRECTIVE.test(value) ? text(value, max) : undefined;
 }
 
 export function parseLoopSpec(body: string): LoopSpec {
@@ -95,17 +96,13 @@ export function parseLoopSpec(body: string): LoopSpec {
       const phases = obj.phases.map(value => String(value).toUpperCase()).filter(value => value === "EXPLORE" || value === "VERIFY" || value === "EXPLOIT" || value === "REFRAME") as OrchestrationMode[];
       if (phases.length) parsed.phases = phases;
     }
-    const goal = text(obj.goal, 280);
+    const goal = displayedText(obj.goal, 280);
     if (goal) parsed.goal = goal;
     const completion = text(obj.completion_check, 120);
     if (completion) parsed.completion_check = completion;
     const stateTool = text(obj.state_tool, 120);
     if (stateTool) parsed.state_tool = stateTool;
-    if (obj.reset_policy === "normal" || obj.reset_policy === "confirm_only" || obj.reset_policy === "avoid_unless_dead")
-      parsed.reset_policy = obj.reset_policy;
     if (typeof obj.anti_repeat_noop === "boolean") parsed.anti_repeat_noop = obj.anti_repeat_noop;
-    const followup = clampInt(obj.discovery_followup_min, 1, 3);
-    if (followup !== undefined) parsed.discovery_followup_min = followup;
     const method = text(obj.method, 120);
     if (method) parsed.method = method;
     const maxIter = clampInt(obj.max_iterations, LOOP_LIMITS.max_iterations.min, LOOP_LIMITS.max_iterations.max);
@@ -118,9 +115,9 @@ export function parseLoopSpec(body: string): LoopSpec {
     if (maxBatch !== undefined) parsed.max_batch = maxBatch;
     const mode = String(obj.mode ?? "").toUpperCase();
     if (mode === "EXPLORE" || mode === "VERIFY" || mode === "EXPLOIT" || mode === "REFRAME") parsed.mode = mode as OrchestrationMode;
-    const handoff = text(obj.handoff, 140);
+    const handoff = displayedText(obj.handoff, 140);
     if (handoff) parsed.handoff = handoff;
-    const batchHint = text(obj.batch_hint, 80);
+    const batchHint = displayedText(obj.batch_hint, 80);
     if (batchHint) parsed.batch_hint = batchHint;
     const reframe = clampInt(obj.reframe_after_failures ?? obj.reframe_after_deaths, 1, 20);
     if (reframe !== undefined) {
@@ -144,26 +141,25 @@ export function parseLoopSpec(body: string): LoopSpec {
   }
   if (modeMatch) parsed.mode = modeMatch[1].toUpperCase() as OrchestrationMode;
   const handoffMatch = /^\s*handoff\s*[:=]\s*(.+)$/mi.exec(trimmed);
-  if (handoffMatch) parsed.handoff = handoffMatch[1].trim().slice(0, 140);
+  const handoff = displayedText(handoffMatch?.[1], 140);
+  if (handoff) parsed.handoff = handoff;
   const batchMatch = /^\s*batch_hint\s*[:=]\s*(.+)$/mi.exec(trimmed);
-  if (batchMatch) parsed.batch_hint = batchMatch[1].trim().slice(0, 80);
+  const batch = displayedText(batchMatch?.[1], 80);
+  if (batch) parsed.batch_hint = batch;
   const reframeMatch = /^\s*reframe_after_(?:failures|deaths)\s*[:=]\s*(\d+)\b/mi.exec(trimmed);
   if (reframeMatch) {
     const value = clampInt(reframeMatch[1], 1, 20);
     if (value !== undefined) parsed.reframe_after_failures = parsed.reframe_after_deaths = value;
   }
   const goalMatch = /^\s*goal\s*[:=]\s*(.+)$/mi.exec(trimmed);
-  if (goalMatch) parsed.goal = goalMatch[1].trim().slice(0, 280);
+  const goal = displayedText(goalMatch?.[1], 280);
+  if (goal) parsed.goal = goal;
   const completionMatch = /^\s*completion_check\s*[:=]\s*(.+)$/mi.exec(trimmed);
   if (completionMatch) parsed.completion_check = completionMatch[1].trim().slice(0, 120);
   const stateToolMatch = /^\s*state_tool\s*[:=]\s*([a-z][a-z0-9_]*)\s*$/mi.exec(trimmed);
   if (stateToolMatch) parsed.state_tool = stateToolMatch[1];
-  const resetMatch = /^\s*reset_policy\s*[:=]\s*(normal|confirm_only|avoid_unless_dead)\s*$/mi.exec(trimmed);
-  if (resetMatch) parsed.reset_policy = resetMatch[1].toLowerCase() as ResetPolicy;
   const noopMatch = /^\s*anti_repeat_noop\s*[:=]\s*(true|false)\s*$/mi.exec(trimmed);
   if (noopMatch) parsed.anti_repeat_noop = noopMatch[1].toLowerCase() === "true";
-  const followMatch = /^\s*discovery_followup_min\s*[:=]\s*(\d+)\s*$/mi.exec(trimmed);
-  if (followMatch) parsed.discovery_followup_min = clampInt(followMatch[1], 1, 3);
   const methodMatch = /^\s*method\s*[:=]\s*(.+)$/mi.exec(trimmed);
   if (methodMatch) parsed.method = methodMatch[1].trim().slice(0, 120);
   const maxIterText = /^\s*max_iterations\s*[:=]\s*(\d+)\b/mi.exec(trimmed);
@@ -188,9 +184,12 @@ export function parseLoopSpec(body: string): LoopSpec {
   }
   if (!parsed.mode && !parsed.handoff && !parsed.batch_hint && !parsed.reframe_after_failures && !parsed.goal
       && !parsed.completion_check && !parsed.method && !parsed.max_iterations && !parsed.max_actions_per_pass
-      && !parsed.no_progress_after && !parsed.max_batch && !parsed.state_tool && !parsed.reset_policy
-      && parsed.anti_repeat_noop === undefined && !parsed.discovery_followup_min) {
-    parsed.note = trimmed.replace(/\s+/g, " ").slice(0, 140);
+      && !parsed.no_progress_after && !parsed.max_batch && !parsed.state_tool
+      && parsed.anti_repeat_noop === undefined) {
+    const note = trimmed.split("\n")
+      .filter(line => !RESET_DIRECTIVE.test(line))
+      .join(" ").replace(/\s+/g, " ").trim();
+    if (note) parsed.note = note.slice(0, 140);
   }
   return parsed;
 }
@@ -201,8 +200,6 @@ export function effectiveLoopSpec(spec: LoopSpec | undefined): LoopSpec {
     max_actions_per_pass: spec?.max_actions_per_pass ?? LOOP_LIMITS.max_actions_per_pass.default,
     no_progress_after: spec?.no_progress_after ?? LOOP_LIMITS.no_progress_after.default,
     anti_repeat_noop: spec?.anti_repeat_noop ?? true,
-    reset_policy: spec?.reset_policy ?? "normal",
-    discovery_followup_min: spec?.discovery_followup_min ?? 1,
     ...(spec ?? {}),
   };
 }
