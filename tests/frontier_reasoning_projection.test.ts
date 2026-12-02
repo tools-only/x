@@ -1,0 +1,70 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { projectFrontierHistory, type FrontierMessage } from "../integrations/frontier_engineering/reasoning_projection.ts";
+
+test("valid cycles batch-project plaintext while preserving canonical, recent and failed work", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 5; index++) {
+    history.push({ role: "assistant", content: `decision ${index}`, cycle_id: `cycle-${index}`,
+      reasoning: "draft".repeat(3000) });
+    history.push({ role: "user", content: "receipt", cycle_id: `cycle-${index}` });
+    history.push({ role: "cycleResult", content: "scored", cycle_id: `cycle-${index}`, valid: index !== 1, executed: 1 });
+  }
+  history.push({ role: "assistant", content: "pending", cycle_id: "pending", thinking: "pending draft" });
+  const canonical = JSON.stringify(history);
+  const result = projectFrontierHistory(history);
+  assert.equal(result.messages[0].reasoning, undefined);
+  assert.ok(result.messages.find(message => message.content === "decision 1")?.reasoning);
+  assert.ok(result.messages.find(message => message.content === "decision 3")?.reasoning);
+  assert.ok(result.messages.at(-1)?.thinking);
+  assert.equal(JSON.stringify(history), canonical);
+  assert.equal(result.metrics.removedChars, 30000);
+  assert.deepEqual(projectFrontierHistory(history, result.state).messages, result.messages);
+});
+
+test("signed blocks stay intact and projection waits for a batch threshold", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 4; index++) {
+    history.push({ role: "assistant", content: "visible", cycle_id: String(index), reasoning_content: "draft" });
+    history.push({ role: "cycleResult", content: "ok", cycle_id: String(index), valid: true, executed: 1 });
+  }
+  history[0].signature = "protected";
+  const below = projectFrontierHistory(history);
+  assert.equal(below.metrics.removedChars, 0);
+  const projected = projectFrontierHistory(history, {}, true, 1);
+  assert.equal(projected.messages[0].reasoning_content, "draft");
+  assert.equal(projected.messages[2].reasoning_content, undefined);
+  assert.equal(projected.metrics.protectedChars, 5);
+});
+
+test("settled submission views retain decisions without rewriting canonical code or signed payloads", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 4; index++) {
+    history.push({ role: "assistant", content: "full candidate source", settled_content: "decision: test B", cycle_id: String(index),
+      thinking: "draft".repeat(3000), ...(index === 1 ? { encrypted_content: "opaque" } : {}) });
+    history.push({ role: "cycleResult", content: "ok", cycle_id: String(index), valid: true, executed: 1 });
+  }
+  const result = projectFrontierHistory(history);
+  assert.equal(result.messages[0].content, "decision: test B");
+  assert.equal(result.messages[2].content, "full candidate source");
+  assert.equal(result.messages[2].encrypted_content, "opaque");
+  assert.equal(history[0].content, "full candidate source");
+  assert.ok(result.messages.every(message => !("settled_content" in message) && !("cycle_id" in message)));
+  assert.equal(projectFrontierHistory(history, result.state, false).messages[0].thinking, history[0].thinking);
+});
+
+test("observation and invalid receipts do not advance the anchor; warnings count distinct valid anchors", () => {
+  const history: FrontierMessage[] = [];
+  let state = {};
+  for (let index = 0; index < 6; index++) {
+    history.push({ role: "assistant", content: "visible", cycle_id: String(index), thinking: "draft".repeat(4000), signature: "signed" });
+    history.push({ role: "cycleResult", content: "ok", cycle_id: String(index), valid: true, executed: 1 });
+    const result = projectFrontierHistory(history, state);
+    state = result.state;
+  }
+  const before = projectFrontierHistory(history, state);
+  assert.equal(before.metrics.warning, "settled_reasoning_projection_noop");
+  history.push({ role: "cycleResult", content: "observation", cycle_id: "observation", valid: true, executed: 0 });
+  history.push({ role: "cycleResult", content: "invalid", cycle_id: "invalid", valid: false, executed: 1 });
+  assert.deepEqual(projectFrontierHistory(history, state).state, before.state);
+});

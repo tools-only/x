@@ -1,0 +1,85 @@
+import { Type } from "typebox";
+
+export type EvolutionTool = {
+  name: string;
+  description: string;
+  parameters: unknown;
+  execute: (arguments_: Record<string, any>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean }>;
+};
+
+export async function runEvolutionSession(options: {
+  model: any;
+  modelRegistry: any;
+  thinking?: string;
+  systemPrompt: string;
+  dossier: string;
+  tools: EvolutionTool[];
+  signal?: AbortSignal;
+  timeoutMs: number;
+  maxRounds: number;
+  record: (event: Record<string, unknown>) => void;
+}): Promise<{ decision: string; mutations: string[]; note: string }> {
+  const controller = new AbortController();
+  if (options.signal?.aborted) controller.abort();
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  let timeout: (() => void) | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timeout = () => reject(new Error("ADAPT timed out"));
+    controller.signal.addEventListener("abort", timeout, { once: true });
+    if (controller.signal.aborted) timeout();
+  });
+  const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
+  const mutations: string[] = [];
+  let decision = "incomplete";
+  let note = "";
+  try {
+    for (let round = 1; options.maxRounds === 0 || round <= options.maxRounds; round++) {
+      const reply: any = await Promise.race([options.modelRegistry.streamSimple(options.model, {
+        systemPrompt: options.systemPrompt,
+        messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
+          name: "finish_evolution", description: "End this review and return to the task.",
+          parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change")]), note: Type.String() }),
+        }],
+      }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result(), deadline]);
+      options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
+      if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted")
+        throw new Error(reply.errorMessage ?? `ADAPT ${controller.signal.aborted ? "timed out" : reply.stopReason}`);
+      messages.push(reply);
+      const calls = (reply.content ?? []).filter((part: any) => part.type === "toolCall");
+      if (!calls.length) { note = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join(" "); break; }
+      for (const call of calls) {
+        if (controller.signal.aborted) throw new Error("ADAPT timed out");
+        let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean };
+        if (call.name === "finish_evolution") {
+          decision = mutations.length ? "evolved" : "no_change";
+          note = String(call.arguments?.note ?? "");
+          result = { content: [{ type: "text", text: `review finished: ${decision}` }] };
+        } else {
+          const tool = options.tools.find(item => item.name === call.name);
+          if (!tool) result = { content: [{ type: "text", text: "tool unavailable in ADAPT" }], isError: true };
+          else {
+            try { result = await tool.execute(call.arguments ?? {}); }
+            catch (error) { result = { content: [{ type: "text", text: String(error) }], isError: true }; }
+            if (result.mutated || !result.isError && call.name === "reflect_component") mutations.push(call.name);
+          }
+        }
+        options.record({ type: "tool", round, name: call.name, arguments: call.arguments ?? {},
+          ...(call.name === "read_process_evidence" ? {} : { result, preview: result.content[0]?.text?.slice(0, 300) }),
+          ok: !result.isError });
+        messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError: Boolean(result.isError), timestamp: Date.now() });
+      }
+      if (decision !== "incomplete") break;
+    }
+  } catch (error) {
+    options.record({ type: "error", error: String(error), timed_out: controller.signal.aborted });
+    options.record({ type: "usage", model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abort);
+    if (timeout) controller.signal.removeEventListener("abort", timeout);
+  }
+  options.record({ type: "finish", decision, mutations, note });
+  return { decision, mutations, note };
+}

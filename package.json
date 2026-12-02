@@ -2,6 +2,9 @@
   "name": "autoresearch-pi-project",
   "private": true,
   "type": "module",
+  "scripts": {
+    "check:boundaries": "node tools/check_core_boundaries.mjs"
+  },
   "dependencies": {
     "@antonz/python-wasi": "3.12.0",
     "@earendil-works/pi-ai": "0.87.0",

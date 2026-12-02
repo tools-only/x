@@ -2625,7 +2625,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (!components) return { ok: false, text: "components disabled" };
     if (tsEnabled && params.kind === "orchestration" && params.name === "typescript_contract" && params.version === undefined) {
       return { ok: true, text: readFileSync(new URL("./prompts/layered_orchestration_typescript.md", import.meta.url), "utf8")
-        + "\n```typescript\n" + readFileSync(new URL("./layered_orchestration_abi.d.ts", import.meta.url), "utf8") + "\n```" };
+        + "\n```typescript\n" + readFileSync(new URL("../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8") + "\n```" };
     }
     try {
       const item = params.version ? components.read(params.kind as Kind, params.name, params.version)

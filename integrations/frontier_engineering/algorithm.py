@@ -1,0 +1,304 @@
+"""Keep Frontier-Eval's evaluator authoritative while the layered harness evolves online."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from frontier_eval.algorithms.base import Algorithm
+from frontier_eval.tasks.base import Task
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME = ROOT / "integrations" / "frontier_engineering" / "runtime.ts"
+
+
+def _metrics(result: Any) -> dict[str, Any]:
+    if isinstance(result, dict):
+        return result
+    value = getattr(result, "metrics", None)
+    if not isinstance(value, dict):
+        raise TypeError("Frontier evaluator returned neither metrics mapping nor EvaluationResult")
+    return value
+
+
+class CognitiveHarnessAlgorithm(Algorithm):
+    NAME = "cognitive_harness"
+
+    async def run(self, task: Task) -> None:
+        output = Path(str(self.cfg.run.output_dir)).resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        candidates = output / "candidates"
+        candidates.mkdir(exist_ok=True)
+        initial = task.initial_program_path().resolve()
+        context_parts: list[str] = []
+        if task.NAME == "unified":
+            from frontier_eval.tasks.unified.spec import load_unified_task_spec
+
+            spec = load_unified_task_spec(task_cfg=self.cfg.task, repo_root=self.repo_root)
+            task_doc = spec.benchmark_dir / "Task.md"
+            if task_doc.is_file():
+                context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
+            if spec.constraints_text:
+                context_parts.append(spec.constraints_text[:3000])
+            for relative in spec.agent_files:
+                allowed = spec.benchmark_dir / relative
+                if allowed.is_file() and allowed != initial and allowed.suffix.lower() in {".md", ".txt"}:
+                    context_parts.append(f"[{relative}]\n{allowed.read_text(encoding='utf-8')[:4000]}")
+        else:
+            task_doc = initial.parent.parent / "Task.md"
+            if task_doc.is_file():
+                context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
+        context = "\n\n".join(context_parts)[:24000]
+        iterations = max(0, int(self.cfg.algorithm.iterations))
+        initial_copy = candidates / f"candidate_000{initial.suffix}"
+        shutil.copy2(initial, initial_copy)
+        initial_hash = hashlib.sha256(initial_copy.read_bytes()).hexdigest()
+        paired_evaluation = bool(self.cfg.algorithm.get("paired_evaluation", False))
+        best_path = initial_copy
+        best_score: float | None = None
+        history = output / "history.jsonl"
+        key = str(self.cfg.llm.api_key or "")
+        if iterations and not key:
+            raise ValueError("OPENAI_API_KEY is required when algorithm.iterations > 0")
+        model_env = {**os.environ, "COGNITIVE_MODEL_API_KEY": key}
+        budget = int(self.cfg.algorithm.get("max_model_calls", iterations * 2))
+        model_calls = 0
+        best_metrics: dict[str, Any] = {}
+        total_usage: dict[str, int] = {}
+        failed_model_calls = 0
+        evaluated_candidates = 0
+        attempted_iterations = 0
+        stop_reason = "iterations_exhausted"
+        started_at = time.monotonic()
+        max_wall_seconds = float(self.cfg.algorithm.get("max_wall_seconds", float("inf")))
+        reasoning_projection = bool(self.cfg.algorithm.get("reasoning_projection", False))
+        prime = {f"prime_p{number}": bool(self.cfg.algorithm.get(f"prime_p{number}", True)) for number in range(1, 5)}
+        max_turns = max(1, int(self.cfg.algorithm.get("max_turns", 4)))
+        evolution_arms = {
+            "fixed": [], "l1_l3": ["L1", "L2", "L3"],
+            "l1_l4": ["L1", "L2", "L3", "L4"],
+            "l1_l5": ["L1", "L2", "L3", "L5"],
+            "full": ["L1", "L2", "L3", "L4", "L5"],
+        }
+        evolution_arm = str(self.cfg.algorithm.get("evolution_arm", "full"))
+        if evolution_arm not in evolution_arms:
+            raise ValueError(f"unknown evolution_arm: {evolution_arm}")
+        allowed_evolution_layers = evolution_arms[evolution_arm]
+
+        def remaining_wall_ms() -> int | None:
+            if not math.isfinite(max_wall_seconds):
+                return None
+            return max(0, int((max_wall_seconds - (time.monotonic() - started_at)) * 1000))
+
+        def account_attempt() -> tuple[int, list[Any]]:
+            nonlocal model_calls
+            attempt = output / "harness" / "runtime-attempt.json"
+            record = json.loads(attempt.read_text(encoding="utf-8")) if attempt.is_file() else {}
+            calls = max(0, int(record.get("model_calls", 0)))
+            model_calls += calls
+            for item in record.get("usage", []):
+                if isinstance(item, dict):
+                    for name, value in item.items():
+                        if isinstance(value, int):
+                            total_usage[name] = total_usage.get(name, 0) + value
+            return calls, record.get("usage", [])
+
+        async def paired_score(candidate: Path) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+            if not paired_evaluation:
+                result = await asyncio.to_thread(task.evaluate_program, candidate)
+                return result, _metrics(result), {}
+            if candidate == initial_copy:
+                result = await asyncio.to_thread(task.evaluate_program, candidate)
+                metrics = _metrics(result)
+                return result, metrics, {"baseline_before": metrics, "baseline_after": metrics,
+                    "relative_score": 1.0 if float(metrics.get("valid", 0)) > 0 else None}
+            before = _metrics(await asyncio.to_thread(task.evaluate_program, initial_copy))
+            result = await asyncio.to_thread(task.evaluate_program, candidate)
+            metrics = _metrics(result)
+            after = _metrics(await asyncio.to_thread(task.evaluate_program, initial_copy))
+            valid = float(metrics.get("valid", 0)) > 0 and all(float(item.get("valid", 0)) > 0 for item in (before, after))
+            reference = (float(before.get("combined_score", 0)) + float(after.get("combined_score", 0))) / 2
+            comparison = {"baseline_before": before, "baseline_after": after,
+                "relative_score": float(metrics.get("combined_score", 0)) / reference if valid and reference > 0 else None}
+            return result, metrics, comparison
+
+        for index in range(iterations + 1):
+            if time.monotonic() - started_at >= max_wall_seconds:
+                stop_reason = "wall_budget_exhausted"
+                break
+            candidate = initial_copy if index == 0 else candidates / f"candidate_{index:03d}{initial.suffix}"
+            proposal: dict[str, Any] = {}
+            if index:
+                payload = {
+                    "op": "propose", "root": str(output), "task": context,
+                    "code": best_path.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
+                    "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                    "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
+                    "json_response": bool(self.cfg.llm.get("json_response", False)),
+                    "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
+                    "retries": int(self.cfg.llm.get("retries", 3)),
+                    "retry_delay_ms": int(float(self.cfg.llm.get("retry_delay", 5)) * 1000),
+                    "max_wall_ms": remaining_wall_ms(),
+                    "reasoning_projection": reasoning_projection, "max_turns": max_turns,
+                    **prime,
+                    "remaining_model_calls": budget - model_calls,
+                }
+                if model_calls >= budget:
+                    stop_reason = "model_budget_exhausted"
+                    break
+                attempted_iterations += 1
+                try:
+                    proposal = self._runtime(payload, model_env)
+                except RuntimeError as error:
+                    calls, recorded_usage = account_attempt()
+                    failed_model_calls += 1
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "model_failure", "iteration": index,
+                            "operation": "propose", "error": str(error)[-2000:], "model_calls": model_calls,
+                            "attempt_calls": calls, "usage": recorded_usage}) + "\n")
+                    continue
+                account_attempt()
+                code = proposal.get("code")
+                if not isinstance(code, str) or not code.strip():
+                    raise RuntimeError(f"candidate {index}: model did not return code")
+                candidate.write_text(code, encoding="utf-8")
+
+            if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
+                raise RuntimeError("initial program changed during the experiment")
+            result, metrics, comparison = await paired_score(candidate)
+            if index:
+                evaluated_candidates += 1
+            diagnostic = ""
+            artifacts = getattr(result, "artifacts", None)
+            if isinstance(artifacts, dict) and float(metrics.get("valid", 0)) <= 0:
+                diagnostic = str(artifacts.get("error_message", ""))[:500]
+                detail = str(artifacts.get("user_artifact::validate_detail", "") or artifacts.get("validate_detail", ""))
+                if detail:
+                    diagnostic = (diagnostic + "\n" + detail.splitlines()[0])[:1000]
+            valid = float(metrics.get("valid", 0)) > 0
+            score = float(metrics.get("combined_score", float("-inf")))
+            if not math.isfinite(score):
+                score = float("-inf")
+            relative_score = comparison.get("relative_score") if paired_evaluation else score
+            improved = valid and relative_score is not None and math.isfinite(relative_score) and (best_score is None or relative_score > best_score)
+            if improved:
+                best_score, best_path = relative_score, candidate
+                best_metrics = metrics
+            event = {"iteration": index, "candidate": str(candidate), "valid": valid,
+                     "decision": proposal.get("decision"),
+                     "validation_diagnostic": diagnostic, "paired": comparison,
+                     "score": score if math.isfinite(score) else None, "best_score": best_score, "improved": improved, "model_calls": model_calls,
+                     "proposal_usage": proposal.get("usage") if index else None,
+                     "components_shown": proposal.get("shown") if index else [],
+                     "components_used": proposal.get("used") if index else [],
+                     "action_receipts": proposal.get("receipts") if index else [],
+                     "projected_reasoning_chars": proposal.get("projected_chars", 0) if index else 0}
+            with history.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+            print(json.dumps(event, ensure_ascii=False, default=str))
+
+            feedback = dict(event)
+            feedback["metrics"] = metrics
+            if artifacts is not None:
+                feedback["artifacts"] = artifacts
+            evolution_payload = {"op": "evolve" if index < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
+                               "feedback": feedback, "history": history.read_text(encoding="utf-8")[-8000:],
+                               "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
+                               "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                               "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
+                               "json_response": bool(self.cfg.llm.get("json_response", False)),
+                               "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
+                               "retries": int(self.cfg.llm.get("retries", 3)),
+                               "retry_delay_ms": int(float(self.cfg.llm.get("retry_delay", 5)) * 1000),
+                               "max_wall_ms": remaining_wall_ms(),
+                               "reasoning_projection": reasoning_projection, "max_turns": max_turns,
+                               "max_consults_per_evolution": int(self.cfg.algorithm.get("max_consults_per_evolution", 1)),
+                               "allowed_evolution_layers": allowed_evolution_layers,
+                               **prime,
+                               "remaining_model_calls": budget - model_calls,
+                               "pass_result": {"pass": index + 1, "max_iterations": iterations, "executed": 1,
+                                   "new_states": int(improved), "failures": int(not valid), "surprises": 0,
+                                   "completed": bool(metrics.get("completed", False)), "no_progress": not improved,
+                                   "facts": [f"candidate={candidate.name}", f"valid={valid}", f"score={score}"]}}
+            evolution_round = 0
+            while True:
+                evolution_payload["remaining_model_calls"] = budget - model_calls
+                evolution_payload["max_wall_ms"] = remaining_wall_ms()
+                if evolution_payload["op"] == "evolve" and (model_calls >= budget or
+                        (remaining_wall_ms() is not None and remaining_wall_ms() <= 0)):
+                    break
+                try:
+                    evolution = self._runtime(evolution_payload, model_env)
+                except RuntimeError as error:
+                    calls, recorded_usage = account_attempt()
+                    failed_model_calls += 1
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "model_failure", "iteration": index,
+                            "operation": "evolve", "error": str(error)[-2000:], "model_calls": model_calls,
+                            "attempt_calls": calls, "usage": recorded_usage}) + "\n")
+                    state_path = output / "harness" / "runtime-state.json"
+                    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+                    state["recovery"] = str(error)[:200]
+                    state_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    self._runtime({**evolution_payload, "op": "settle"}, model_env)
+                    break
+                if evolution_payload["op"] == "evolve":
+                    account_attempt()
+                if "loop" in evolution:
+                    evolution_round += 1
+                    loop = evolution["loop"]
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "harness_evolution", "after_iteration": index,
+                            "round": evolution_round,
+                            "applied": evolution.get("applied", []), "loop": loop,
+                            "settlement": evolution.get("settlement"), "model_calls": model_calls,
+                            "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
+                            "action_receipts": evolution.get("receipts"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
+                            "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
+                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                    break
+                evolution_payload["history"] = history.read_text(encoding="utf-8")[-8000:]
+
+        if evaluated_candidates < iterations and stop_reason == "iterations_exhausted":
+            stop_reason = "iterations_exhausted_with_failures"
+        (output / "result.json").write_text(json.dumps({"best_candidate": str(best_path),
+            "best_score": best_score, "best_metrics": best_metrics, "model_calls": model_calls,
+            "evolution_arm": evolution_arm,
+            "planned_iterations": iterations, "attempted_iterations": attempted_iterations,
+            "evaluated_candidates": evaluated_candidates,
+            "completed": evaluated_candidates == iterations,
+            "stop_reason": stop_reason,
+            "usage": total_usage, "failed_model_calls": failed_model_calls,
+            "elapsed_seconds": time.monotonic() - started_at}, indent=2, default=str), encoding="utf-8")
+
+    @staticmethod
+    def _runtime(payload: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
+        if payload["op"] != "settle":
+            (Path(payload["root"]) / "harness" / "runtime-attempt.json").unlink(missing_ok=True)
+        request_timeout = float(payload.get("timeout_ms", 60000)) / 1000
+        retries = int(payload.get("retries", 0))
+        retry_delay = float(payload.get("retry_delay_ms", 5000)) / 1000
+        max_turns = max(1, int(payload.get("max_turns", 1)))
+        timeout = (request_timeout * (retries + 1) + retry_delay * retries) * max_turns + 15
+        if payload.get("max_wall_ms") is not None:
+            timeout = min(timeout, float(payload["max_wall_ms"]) / 1000 + 15)
+        try:
+            process = subprocess.run(["node", "--experimental-transform-types", str(RUNTIME)],
+                input=json.dumps(payload, default=str), text=True, capture_output=True, env=env,
+                timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"cognitive runtime timed out after {error.timeout}s") from error
+        if process.returncode:
+            raise RuntimeError(f"cognitive runtime failed: {process.stderr[-2000:]}")
+        return json.loads(process.stdout)

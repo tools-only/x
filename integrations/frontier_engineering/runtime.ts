@@ -1,0 +1,528 @@
+import { appendFileSync, cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import * as http from "node:http";
+import * as https from "node:https";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { LayeredComponents, admitSkill, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
+import { actionContextStrip, settleEvidence } from "../../packages/cognitive-harness/src/layered_cognitive_core.ts";
+import { frontierEvidence } from "./env_adapter.ts";
+import { projectFrontierHistory, type FrontierMessage, type FrontierProjectionState } from "./reasoning_projection.ts";
+import { compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGraph, type PassResult } from "../../packages/cognitive-harness/src/layered_loop.ts";
+
+type Request = {
+  op: "propose" | "evolve" | "settle";
+  root: string;
+  task: string;
+  code?: string;
+  history: string;
+  feedback?: Record<string, unknown>;
+  model: string;
+  api_base: string;
+  max_tokens: number;
+  reasoning_effort?: string;
+  json_response?: boolean;
+  temperature?: number;
+  timeout_ms?: number;
+  retries?: number;
+  retry_delay_ms?: number;
+  reasoning_projection?: boolean;
+  prime_p1?: boolean;
+  prime_p2?: boolean;
+  prime_p3?: boolean;
+  prime_p4?: boolean;
+  max_turns?: number;
+  max_wall_ms?: number;
+  remaining_model_calls?: number;
+  max_consults_per_evolution?: number;
+  allowed_evolution_layers?: string[];
+  pass_result?: PassResult;
+};
+
+const request = JSON.parse(readFileSync(0, "utf8")) as Request;
+const runtimeStarted = Date.now();
+const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
+const components = new LayeredComponents(join(request.root, "harness", "components"), componentLimits);
+const live = components.list().filter(item => item.status !== "dormant" && item.status !== "quarantined" && item.status !== "semantic_suspect" && item.status !== "variant_broken");
+const prime = { p1: request.prime_p1 !== false, p2: request.prime_p2 !== false,
+  p3: request.prime_p3 !== false, p4: request.prime_p4 !== false };
+const orchestration = prime.p3 ? live.find(item => item.kind === "orchestration") : undefined;
+const loop = effectiveLoopSpec(orchestration ? parseLoopSpec(orchestration.body) : undefined);
+const method = prime.p3 && loop.method ? live.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
+const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" || kind === "skill" ? prime.p2
+  : kind === "orchestration" ? prime.p3 : prime.p4;
+const visible = live.filter(item => enabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")
+  && (item.status !== "probation" || item.kind === "orchestration"));
+const componentText = visible.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
+const toolRunner = `import ast,json,sys
+data=json.load(sys.stdin)
+tree=ast.parse(data['source'])
+functions=[node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))]
+name=data['name'] if any(node.name==data['name'] for node in functions) else 'run'
+if name not in [node.name for node in functions]: raise ValueError('tool entry function missing')
+entry=next(node for node in functions if node.name==name)
+if isinstance(entry,ast.AsyncFunctionDef) or len(entry.args.args)!=1 or entry.args.vararg or entry.args.kwarg or entry.args.kwonlyargs: raise ValueError('tool entry requires one argument')
+namespace={}
+exec(compile(ast.Module(body=functions,type_ignores=[]),'<agent-tool>','exec'),namespace)
+print(json.dumps(namespace[name](data['args']),default=str))`;
+const statePath = join(request.root, "harness", "runtime-state.json");
+const attemptPath = join(request.root, "harness", "runtime-attempt.json");
+const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
+  histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
+  cycle?: number; evolutionCycle?: number; evaluatedPass?: number } : {};
+const requestId = `${Date.now()}-${process.pid}`;
+const tracePath = join(request.root, "harness", "model-trace.jsonl");
+const histories = state.histories ?? { propose: [], evolve: [] };
+if (!state.histories) {
+  if (state.transcript || state.settled) appendFileSync(tracePath, JSON.stringify({ kind: "legacy_state", state }) + "\n");
+  for (const [boundary, message] of (state.transcript ?? []).entries()) {
+    const owner = message.action_id?.includes("-evolve-") ? "evolve"
+      : message.action_id?.includes("-propose-") ? "propose"
+      : (state.transcript ?? []).slice(0, boundary).reverse().find((entry: any) => entry.action_id)?.action_id?.includes("-evolve-") ? "evolve" : "propose";
+    histories[owner].push({ ...message, cycle_id: "legacy-unsettled" });
+  }
+}
+state.histories = histories;
+delete state.transcript;
+delete state.settled;
+state.projections ??= {};
+state.cycle ??= 1;
+state.evolutionCycle ??= 1;
+let graph = compileLoopGraph(loop, state.graph);
+const used: string[] = [];
+const receipts: Array<Record<string, unknown>> = [];
+let modelCalls = 0;
+let consults = 0;
+let projectedChars = 0;
+const usage: unknown[] = [];
+if (request.op !== "settle") writeFileSync(attemptPath, JSON.stringify({ model_calls: 0, usage }));
+let settlement = state.settlement;
+if (prime.p3 && request.op !== "propose" && request.feedback && Number(request.pass_result?.pass ?? -1) !== state.pass) {
+  const feedback = request.feedback;
+  const baseResult: PassResult = request.pass_result ?? { pass: Number(feedback.iteration ?? 0) + 1,
+    max_iterations: loop.max_iterations ?? 3, executed: 1, new_states: feedback.improved === true ? 1 : 0,
+    failures: feedback.valid === false ? 1 : 0, surprises: 0, completed: false, no_progress: feedback.improved !== true,
+    facts: [`candidate=${String(feedback.candidate ?? "unknown")}`, `valid=${String(feedback.valid)}`, `score=${String(feedback.score)}`] };
+  const evidence = frontierEvidence({ ...feedback, task: request.task }, baseResult.new_states > 0);
+  const settled = settleEvidence(evidence, baseResult.pass, loop, graph, state.noProgress ?? 0);
+  const streak = baseResult.executed ? settled.streak : state.noProgress ?? 0;
+  const result: PassResult = { ...baseResult, no_progress: streak > 0 };
+  graph = settled.graph;
+  state.graph = graph;
+  state.pass = baseResult.pass;
+  state.noProgress = streak;
+  settlement = { result, decision: settled.decision, phase: graph.phase, evidence };
+  state.settlement = settlement;
+}
+
+if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== request.pass_result.pass) {
+  const result = request.pass_result;
+  const valid = request.feedback?.valid === true && result.failures === 0 && result.executed > 0;
+  const pending = histories.propose.some(message => message.cycle_id === `candidate-${state.cycle}` && message.role === "assistant");
+  if (pending) {
+    histories.propose.push({ role: "cycleResult", cycle_id: `candidate-${state.cycle}`,
+      valid, executed: valid ? result.executed : 0, content: JSON.stringify({ facts: result.facts, decision: request.feedback?.decision }) });
+    if (valid) state.cycle++;
+  }
+  state.evaluatedPass = result.pass;
+}
+writeFileSync(statePath, JSON.stringify(state));
+if (request.op === "settle") {
+  writeFileSync(statePath, JSON.stringify(state));
+  process.stdout.write(JSON.stringify({ settlement, model_calls: 0 }));
+  process.exit(0);
+}
+
+const allowedLayers = request.allowed_evolution_layers ?? ["L1", "L2", "L3", "L4", "L5"];
+const layerKinds: Record<string, Kind[]> = {
+  L1: ["tool"], L2: ["memory"], L3: ["memory", "skill", "prompt"],
+  L4: ["memory", "skill", "prompt", "subagent"], L5: ["orchestration"],
+};
+const evolutionReview = Object.entries({
+  L1: "Repeated manual calculations or transformations can point to an operation worth automating.",
+  L2: "Rediscovering observations or revisiting disproven ideas can point to evidence worth carrying forward.",
+  L3: "Rebuilding a procedure or local decision process can point to a skill or guidance worth reusing.",
+  L4: "Repeatedly acting on an untested assumption, or running trials that leave competing explanations unresolved, can point to an experiment strategy worth revising.",
+  L5: "Repeated stalls at the same stage, or findings that never reach validation, can point to a gap in the overall problem-solving method or plan.",
+}).flatMap(([layer, intent]) => {
+  const kinds = layerKinds[layer].filter(enabled);
+  return allowedLayers.includes(layer) && kinds.length ? [`${layer} (${kinds.join(", ")}): ${intent}`] : [];
+}).join("\n");
+const strategyReview = request.feedback?.valid === false
+  ? "The last candidate was invalid. Use the evaluator diagnostic to separate a correctness repair from a search-strategy change; do not treat its score as evidence of progress."
+  : request.feedback?.improved === false
+  ? "The last valid candidate did not improve the comparable score. State competing explanations and choose a next experiment whose possible outcomes distinguish them before rewriting strategy prose."
+  : "Check which observed result supports the next candidate choice; preserve uncertainty when timing or other changes confound the comparison.";
+const carrierGuide = ([
+  { kind: "prompt", layer: "L3", use: "Put guidance that applies across turns in system context. The body is text that joins later model instructions.",
+    name: "describe_expected_evidence", body: "Frame each candidate around the evidence its result would provide.", summary: "Frame candidate proposals" },
+  { kind: "memory", layer: "L2", use: "Carry observations, hypotheses, or decisions into later attempts. The body appears in the active harness context and can be read by name.",
+    name: "score_fields", body: "The evaluator reports validity and score separately.", summary: "Record score fields" },
+  { kind: "skill", layer: "L3", use: "Package a procedure or a local strategy for a focused part of the task. The body can describe steps and how to choose among them. The candidate turn can apply it to an input via run_skill.",
+    name: "compare_trials", body: "Compare valid trials under comparable conditions. When the results reflect several changes at once, propose a follow-up that varies one factor.", summary: "Compare trials and choose a follow-up" },
+  { kind: "tool", layer: "L1", use: "Run a deterministic operation from a candidate turn via run_tool. The body is a Python function from a JSON object to a JSON value.",
+    name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
+  { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
+    name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
+  { kind: "orchestration", layer: "L5", use: "Express the overall problem-solving method and plan in a loop. The body of current is a JSON LoopSpec. Use goal for the plan, phases and mode for how work is staged, and method to bring in an active skill.",
+    name: "current", body: JSON.stringify({ goal: "Identify a bottleneck, verify it with a focused comparison, then refine the strongest candidate. Reframe when the evidence points elsewhere.",
+      phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Plan exploration, verification, and refinement" },
+] as const).flatMap(({ kind, layer, use, name, body, summary }) => {
+  if (!enabled(kind) || !allowedLayers.some(level => layerKinds[level]?.includes(kind))) return [];
+  const example = allowedLayers.includes(layer)
+    ? `\n${JSON.stringify({ changes: [{ op: "add", kind, name, body, summary, layer }] })}`
+    : "";
+  return [`${kind}: ${use}${example}`];
+}).join("\n\n");
+const readableKinds = (["memory", "skill", "tool", "prompt", "subagent", "orchestration"] as const).filter(enabled);
+const actionExamples = [
+  ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
+    action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
+  })}.`] : []),
+  ...(request.op === "propose" && prime.p1
+    ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
+  ...(request.op === "propose" && prime.p2
+    ? ['Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}}.'] : []),
+  ...(request.op === "evolve" && prime.p4
+    ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
+].join("\n");
+const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
+const candidateFormat = 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
+const system = request.op === "propose"
+  ? `You are optimizing a candidate program that implements the task interface.\n${candidateFormat}${actionGuide}`
+  : `Goal:
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work.
+
+Review inputs:
+- Task describes the objective and candidate interface.
+- Latest evaluator feedback gives validity, scores, and any available diagnostics or paired baseline comparison.
+- Pass settlement and Current LoopSpec show the observed progress, current phase, and how the work is organized.
+- History and recent messages provide earlier attempts, component changes, action receipts, and usage when recorded. Active harness shows the component bodies and versions currently in view. Previous review outcome, when present, describes the last review failure. The optional candidate decision carries the hypothesis and open questions into later review.
+
+Strategy review:
+${strategyReview}
+
+Output:
+Evolution reply: a JSON object with a changes array. Group related changes in that array. {"changes":[]} keeps the current harness. Add "continue":true to review the updated harness again before the next candidate.
+Component operations: add publishes a short snake_case name, revise updates its body, retire takes it out of use, and restore brings back a version specified by "version". The summary can describe the expected effect on a later action.${actionGuide}
+
+Optimization targets:
+A layer describes what improves. A carrier describes how that improvement reaches later passes. These patterns suggest where to look:
+${evolutionReview}
+
+Component carriers (kind):
+${carrierGuide}
+
+Evolution path:
+Relate a pattern in the evidence to the current components and loop. Reusing a component, adding a capability, or changing an existing component are options. For a proposed change, consider what would look different in the next relevant attempt.
+
+Effect review:
+When a later attempt is scored, use the history and receipts to see which version was shown or used and whether the expected action changed. Compare candidate validity, comparable scores (paired relative scores when available), and recorded effort or model usage. A score change is a clue to review alongside candidate edits and any other harness changes. Later evidence can support keeping, revising, retiring, or restoring a component. An effect can remain open when the evidence is limited.`;
+const user = request.op === "propose"
+  ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\nActive harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
+  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nHistory:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+
+const apiBase = request.api_base.replace(/\/+$/, "");
+const promptComponents = prime.p4 ? live.filter(item => item.kind === "prompt") : [];
+const owner = request.op;
+const transcript = histories[owner];
+const projection = projectFrontierHistory(transcript, state.projections[owner], request.reasoning_projection === true);
+state.projections[owner] = projection.state;
+projectedChars = projection.metrics.removedChars;
+if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warning}\n`);
+const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
+const systemMessage = { role: "system", content: `${system}\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
+const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
+const messages: FrontierMessage[] = [systemMessage, ...priorMessages, { role: "user", content: user }];
+const historyStart = messages.length - 1;
+let savedMessages = historyStart + 1;
+function checkpointHistory() {
+  transcript.push(...messages.slice(savedMessages).map(message => ({ ...message, cycle_id: cycleId })));
+  savedMessages = messages.length;
+  writeFileSync(statePath, JSON.stringify(state));
+}
+async function callModel(input: typeof messages, scope: string = owner) {
+  checkpointHistory();
+  let response: { status: number; text: string };
+  const retryCount = Math.max(0, request.retries ?? 0);
+  const started = Date.now();
+  for (let attempt = 0; ; attempt++) {
+    if (modelCalls >= (request.remaining_model_calls ?? 1)) throw Error("model call budget exhausted");
+    const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
+    if (wallLeft <= 0) throw Error("wall time budget exhausted");
+    modelCalls++;
+    appendFileSync(tracePath, JSON.stringify({ kind: "request", request_id: requestId, call: modelCalls,
+      scope, op: request.op, cycle: cycleId, time: new Date().toISOString(), model: request.model,
+      messages: input, projection: projection.metrics }) + "\n");
+    writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
+    const started = Date.now();
+    try {
+      const url = new URL(`${apiBase}/chat/completions`);
+      const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
+      if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
+      const timeoutMs = Math.min(request.timeout_ms ?? 60000, wallLeft);
+      const body = JSON.stringify({ model: request.model, messages: input, max_tokens: request.max_tokens,
+          temperature: request.temperature ?? 0.7,
+          ...(request.reasoning_effort ? { reasoning_effort: request.reasoning_effort } : {}),
+          ...(request.json_response ? { response_format: { type: "json_object" } } : {}) });
+      response = await new Promise((resolve, reject) => {
+        const req = transport.request(url, { method: "POST", headers: {
+          "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
+          "Content-Length": Buffer.byteLength(body),
+        } }, res => {
+          const chunks: Buffer[] = [];
+          res.on("data", chunk => chunks.push(Buffer.from(chunk)));
+          res.on("end", () => {
+            clearTimeout(timer);
+            resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+          });
+        });
+        const timer = setTimeout(() => {
+          const error = new Error(`model request timed out after ${timeoutMs}ms`);
+          error.name = "TimeoutError";
+          req.destroy(error);
+        }, timeoutMs);
+        req.on("error", error => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        req.end(body);
+      });
+      appendFileSync(tracePath, JSON.stringify({ kind: "response", request_id: requestId, call: modelCalls,
+        scope, status: response.status, elapsed_ms: Date.now() - started, body: response.text }) + "\n");
+      if ((response.status === 429 || response.status >= 500) && attempt < retryCount
+          && modelCalls < (request.remaining_model_calls ?? 1)
+          && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, request.retry_delay_ms ?? 5000)));
+        continue;
+      }
+      break;
+    } catch (error) {
+      const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined;
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code : cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string"
+        ? cause.code : "unknown";
+      const retryable = ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)
+        || error instanceof Error && error.name === "TimeoutError";
+      appendFileSync(tracePath, JSON.stringify({ kind: "request_error", request_id: requestId, call: modelCalls,
+        scope, elapsed_ms: Date.now() - started, name: error instanceof Error ? error.name : "unknown", code }) + "\n");
+      if (retryable && attempt < retryCount && modelCalls < (request.remaining_model_calls ?? 1)
+          && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, request.retry_delay_ms ?? 5000)));
+        continue;
+      }
+      throw Error(`model ${request.op} request failed after ${Date.now() - started}ms (${error instanceof Error ? error.name : "unknown"}, cause_code=${code}); input_chars=${JSON.stringify(input).length}`);
+    }
+  }
+  if (response.status < 200 || response.status >= 300) throw Error(`model HTTP ${response.status}: ${response.text.slice(0, 500)}`);
+  const reply = JSON.parse(response.text) as { choices?: Array<{ finish_reason?: string; message?: Partial<FrontierMessage> }>; usage?: unknown };
+  usage.push(reply.usage);
+  writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
+  if (!reply.choices?.[0]?.message?.content && (reply.choices?.[0]?.finish_reason !== "length" || input !== messages)) {
+    const choice = reply.choices?.[0];
+    throw Error(`model ${request.op} returned no content (finish_reason=${choice?.finish_reason ?? "unknown"}, reasoning_chars=${choice?.message?.reasoning_content?.length ?? 0}, input_chars=${JSON.stringify(input).length}, elapsed_ms=${Date.now() - started})`);
+  }
+  return { ...reply.choices[0].message, finish_reason: reply.choices[0].finish_reason };
+}
+let output: Record<string, unknown> = {};
+let truncationRecovered = false;
+const maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, request.remaining_model_calls ?? 1));
+for (let turn = 0; turn < maxTurns; turn++) {
+  const reply = await callModel(messages);
+  const content = reply.content ?? "";
+  const { reasoning_content, reasoning, thinking, signature, encrypted_content, redacted } = reply;
+  messages.push({ role: "assistant", content, reasoning_content, reasoning, thinking, signature, encrypted_content, redacted });
+  checkpointHistory();
+  if (reply.finish_reason === "length" && !content && !truncationRecovered && turn + 1 < maxTurns
+      && modelCalls < (request.remaining_model_calls ?? 1)) {
+    truncationRecovered = true;
+    messages.push({ role: "user", content: request.op === "propose"
+      ? `The previous response reached its output token budget before completing the submission. Submit the candidate JSON using the current source and action receipts.\n${candidateFormat}`
+      : 'The previous response reached its output token budget before completing the review. Submit a JSON object with a changes array; {"changes":[]} keeps the current harness.' });
+    continue;
+  }
+  if (!content) throw Error(`model ${request.op} returned no content (finish_reason=${reply.finish_reason ?? "unknown"}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`);
+  output = {};
+  let formatError = "";
+  try {
+    const jsonStart = content.indexOf("{");
+    const jsonEnd = content.lastIndexOf("}");
+    if (jsonStart < 0 || jsonEnd <= jsonStart) throw Error("model returned no JSON object");
+    output = JSON.parse(content.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+    if (request.op === "propose" && !output.action) {
+      if (Array.isArray(output.edits)) {
+        if (!output.edits.length || typeof request.code !== "string") throw Error("candidate edits missing or empty");
+        let code = request.code;
+        for (const entry of output.edits) {
+          const edit = entry as { find?: unknown; replace?: unknown };
+          if (typeof edit.find !== "string" || !edit.find || typeof edit.replace !== "string") throw Error("candidate edit requires nonempty find and string replace");
+          const position = code.indexOf(edit.find);
+          if (position < 0 || code.indexOf(edit.find, position + edit.find.length) >= 0) throw Error("candidate edit find must match exactly once");
+          code = code.slice(0, position) + edit.replace + code.slice(position + edit.find.length);
+        }
+        output.code = code;
+      }
+      if (typeof output.code !== "string" || !output.code.trim()) throw Error("candidate code missing");
+    }
+    if (request.op === "evolve" && !output.action) {
+      if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
+      for (const change of output.changes) {
+        if (!change || typeof change !== "object" || !["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(change.kind))
+          throw Error("invalid component kind");
+      }
+    }
+  } catch (error) {
+    formatError = error instanceof Error ? error.message : "invalid reply format";
+  }
+  if (formatError && reply.finish_reason === "length" && !truncationRecovered
+      && turn + 1 < maxTurns && modelCalls < (request.remaining_model_calls ?? 1)) {
+    truncationRecovered = true;
+    messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? "candidate JSON using the current source" : "JSON object with a changes array"}.` });
+    continue;
+  }
+  const action = output.action as Record<string, unknown> | undefined;
+  if (formatError) {
+    if (turn + 1 >= maxTurns || modelCalls >= (request.remaining_model_calls ?? 1)) throw Error(formatError);
+    messages.push({ role: "user", content: request.op === "propose"
+      ? `Candidate format feedback: ${formatError}.\n${candidateFormat}`
+      : `Evolution format feedback: ${formatError}. Return one JSON object with a changes array. Each change needs an op, an allowed kind, name, and appropriate body/layer; {"changes":[]} is valid.` });
+    output = {};
+    continue;
+  }
+  if (!action) {
+    transcript[transcript.length - 1].settled_content = JSON.stringify(request.op === "propose"
+      ? { submitted: "candidate", decision: output.decision }
+      : { submitted: "component changes", changes: (output.changes as Array<Record<string, unknown>>).map(({ body, ...change }) => change) });
+    checkpointHistory();
+    break;
+  }
+  let receipt: Record<string, unknown>;
+  if (action.op === "read_component") {
+    const kind = String(action.kind);
+    if (!["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(kind)) receipt = { error: "invalid component kind" };
+    else if (!enabled(kind as Kind)) receipt = { error: "component layer disabled" };
+    else {
+      const item = components.current(kind as Kind, String(action.name));
+      if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "component unavailable" };
+      else {
+        components.recordRead(item.kind, item.name, 0, Number(state.pass ?? 0));
+        used.push(`${item.kind}/${item.name}@v${item.version}`);
+        receipt = { kind: item.kind, name: item.name, version: item.version, body: item.body };
+      }
+    }
+  } else if (action.op === "consult" && request.op === "evolve" && prime.p4) {
+    const item = components.current("subagent", String(action.name));
+    if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "subagent unavailable" };
+    else if (consults >= (request.max_consults_per_evolution ?? 1)) receipt = { error: "subagent consult limit reached for this evolution review" };
+    else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
+    else {
+      const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
+      consults++;
+      components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
+      used.push(`subagent/${item.name}@v${item.version}`);
+      receipt = { answer: answer.content };
+    }
+  } else if (action.op === "run_skill" && request.op === "propose" && prime.p2) {
+    const item = components.current("skill", String(action.name));
+    if (!item || item.retired || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
+    else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
+    else {
+      const answer = await callModel([{ role: "system", content: item.body },
+        { role: "user", content: `${request.task}\nCurrent candidate:\n${request.code}\n${String(action.input).slice(0, 1000)}` }], "run_skill");
+      components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: true });
+      used.push(`skill/${item.name}@v${item.version}`);
+      receipt = { answer: answer.content };
+    }
+  } else if (action.op === "run_tool" && request.op === "propose" && prime.p1) {
+    const name = String(action.name);
+    const item = components.current("tool", name);
+    if (!item || item.retired || item.status === "dormant" || item.status === "quarantined" || item.status === "semantic_suspect") receipt = { error: "tool unavailable" };
+    else if (typeof action.args !== "object" || action.args === null || Array.isArray(action.args)) receipt = { error: "args must be a JSON object" };
+    else {
+      const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
+        "/usr/bin/python3", "-I", "-c", toolRunner], {
+        input: JSON.stringify({ source: item.body, name, args: action.args }), encoding: "utf8", timeout: 5000,
+        maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
+      });
+      let value: unknown;
+      let failure = run.status === 0 ? "" : (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500);
+      if (!failure) {
+        try { value = JSON.parse(run.stdout); }
+        catch { failure = "tool returned invalid JSON"; }
+      }
+      components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: !failure, witness: failure || undefined });
+      if (failure) receipt = { error: failure };
+      else {
+        used.push(`tool/${name}@v${item.version}`);
+        receipt = { value };
+      }
+    }
+  } else receipt = { error: "unsupported action" };
+  receipts.push({ action, receipt });
+  messages.push({ role: "user", content: `Action receipt: ${JSON.stringify(receipt)}` });
+  checkpointHistory();
+}
+if (output.action) throw Error(`action not settled into a ${request.op === "propose" ? "candidate" : "change"} within turn budget`);
+checkpointHistory();
+
+if (request.op === "evolve") {
+  const changes = output.changes;
+  if (!Array.isArray(changes)) throw Error("evolution must return a changes array");
+  const applied: Array<{ kind: Kind; name: string; version: number }> = [];
+  const componentRoot = join(request.root, "harness", "components");
+  const staging = join(request.root, "harness", "components-staging");
+  const backup = join(request.root, "harness", "components-backup");
+  if (existsSync(staging) || existsSync(backup)) throw Error("unfinished component publication");
+  cpSync(componentRoot, staging, { recursive: true });
+  const staged = new LayeredComponents(staging, componentLimits);
+  try {
+    for (const change of changes) {
+    const item = change as Record<string, unknown>;
+    const kind = String(item.kind) as Kind;
+    if (!["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(kind)) throw Error("invalid component kind");
+    if (!enabled(kind)) throw Error(`component layer disabled: ${kind}`);
+    const op = String(item.op);
+    if (!["add", "revise", "retire", "restore"].includes(op)) throw Error("invalid component operation");
+    const layer = String(item.layer ?? (kind === "orchestration" ? "L5" : "L3"));
+    if (!allowedLayers.includes(layer) || !layerKinds[layer]?.includes(kind))
+      throw Error(`evolution layer disabled: ${layer}`);
+    const next = staged.reflect(op as "add" | "revise" | "retire" | "restore", kind,
+      String(item.name), String(item.body ?? ""), String(item.summary ?? ""),
+      item.version === undefined ? undefined : Number(item.version), undefined,
+      { layer: layer as "L1" | "L2" | "L3" | "L4" | "L5",
+        scope: item.scope === "local" ? "level" : "game" });
+    applied.push({ kind, name: next.name, version: next.version });
+    }
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+  let nextLoop;
+  try {
+    const current = staged.list("orchestration")[0];
+    nextLoop = effectiveLoopSpec(current ? parseLoopSpec(current.body) : undefined);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+  renameSync(componentRoot, backup);
+  try {
+    renameSync(staging, componentRoot);
+  } catch (error) {
+    renameSync(backup, componentRoot);
+    throw error;
+  }
+  rmSync(backup, { recursive: true, force: true });
+  if (output.continue !== true) {
+    transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
+      content: JSON.stringify({ applied }) });
+    state.evolutionCycle++;
+  }
+  state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
+  delete state.recovery;
+  process.stdout.write(JSON.stringify({ applied, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: live.filter(item => enabled(item.kind)).map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+} else {
+  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: live.filter(item => enabled(item.kind)).map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+}
+writeFileSync(statePath, JSON.stringify(state));

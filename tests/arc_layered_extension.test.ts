@@ -3970,7 +3970,7 @@ test("Slice 3: L4/L5 methodology prompts stay domain-agnostic, conditional on RE
   const harnessPrompt = readFileSync(new URL("../demo/prompts/arc_layered_system_harness.md", import.meta.url), "utf8");
   const statePrompt = readFileSync(new URL("../demo/prompts/arc_layered_state.md", import.meta.url), "utf8");
   const tsPrompt = readFileSync(new URL("../demo/prompts/layered_orchestration_typescript.md", import.meta.url), "utf8");
-  const abi = readFileSync(new URL("../demo/layered_orchestration_abi.d.ts", import.meta.url), "utf8");
+  const abi = readFileSync(new URL("../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8");
 
   assert.match(harnessPrompt, /Efficiency-Grounded `RESET`/);
   assert.match(harnessPrompt, /checkpoint_plan/);

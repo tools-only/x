@@ -14,7 +14,7 @@ import sys
 
 
 def _load_runtime():
-    path = Path(__file__).with_name("pi_task_python_runtime.py")
+    path = Path(__file__).resolve().parents[1] / "packages/cognitive-harness/src/pi_task_python_runtime.py"
     spec = importlib.util.spec_from_file_location("pi_task_python_runtime", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

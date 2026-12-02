@@ -10,7 +10,7 @@ import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
 SERVER = PROJECT / "demo/pi_task_python_server.py"
-RUNNER = PROJECT / "demo/pi_task_python_runtime.py"
+RUNNER = PROJECT / "packages/cognitive-harness/src/pi_task_python_runtime.py"
 
 
 @pytest.mark.parametrize("legacy_stdio", [False, True], ids=["default", "gbk"])

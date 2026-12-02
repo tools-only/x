@@ -1,0 +1,237 @@
+"""Failure artifact contract at the CL-Bench Pi boundary."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+CLBENCH_ROOT = Path(r"D:\clbench-qwen-cognitive-https")
+pytestmark = pytest.mark.skipif(not (CLBENCH_ROOT / "src" / "interface.py").is_file(), reason="CL-Bench not installed")
+sys.path.insert(0, str(CLBENCH_ROOT))
+
+
+def test_timed_out_turn_retains_redacted_event_timeline(tmp_path, monkeypatch):
+    from pydantic import BaseModel
+    from src.interface import Query
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    class Action(BaseModel):
+        answer: int
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    (tmp_path / "public-events.jsonl").write_text("", encoding="utf-8")
+    secret = "PRIVATE_ACTION_PAYLOAD"
+    class FakeKernel:
+        process = None
+        stderr_tail = ""
+        events = []
+        def send(self, command):
+            return {"data": {"commands": [{"name": "_cognitive_sync", "source": "extension"}]}}
+        def prompt(self, message):
+            if message.startswith("/_cognitive_sync"):
+                (tmp_path / "sync-1.json").write_text('{"sequence":1,"ok":true}', encoding="utf-8")
+            return {"success": True}
+        def wait_for_agent_events(self, **kwargs):
+            (tmp_path / "pi-events.jsonl").write_text(json.dumps({
+                "type": "tool_execution_start", "tool": "python", "elapsed_ms": 123,
+            }) + "\n", encoding="utf-8")
+            raise TimeoutError("timed out waiting for Pi agent turn")
+        def drain_events(self):
+            return []
+
+    monkeypatch.setattr(system, "_start", lambda: FakeKernel())
+    with pytest.raises(TimeoutError):
+        system.respond(Query(prompt=secret, response_schema=Action))
+    artifact = system.get_run_artifacts()
+    assert artifact["turn_failure"]["turn"] == 1
+    assert artifact["pi_event_timeline"][-1]["tool"] == "python"
+    assert secret not in json.dumps(artifact)
+
+
+def test_pi_event_sink_records_tool_boundaries_without_arguments(tmp_path, monkeypatch):
+    from integrations.continual_learning_bench.qwen_cognitive import system as module
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = module.QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    monkeypatch.setattr(module, "_pi_cli_version", lambda _: "0.87.0")
+    captured = {}
+    monkeypatch.setattr(module, "PiKernel", lambda *args, **kwargs: captured.update(kwargs) or object())
+    system._start()
+    secret = "PRIVATE_ACTION_PAYLOAD"
+    sink = captured["event_sink"]
+    sink({"type": "tool_execution_start", "toolName": "python", "args": {"code": secret}})
+    sink({"type": "message_end", "message": {"role": "assistant", "content": secret}})
+    sink({"type": "message_update", "message": {"content": secret}})
+    rows = (tmp_path / "pi-events.jsonl").read_text(encoding="utf-8")
+    assert secret not in rows
+    assert [row["type"] for row in map(json.loads, rows.splitlines())] == ["tool_execution_start", "message_end", "stream_heartbeat"]
+
+
+def test_stream_heartbeat_records_progress_without_message_content(tmp_path, monkeypatch):
+    from integrations.continual_learning_bench.qwen_cognitive import system as module
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = module.QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    monkeypatch.setattr(module, "_pi_cli_version", lambda _: "0.87.0")
+    captured = {}
+    monkeypatch.setattr(module, "PiKernel", lambda *args, **kwargs: captured.update(kwargs) or object())
+    system._start()
+    sink = captured["event_sink"]
+    sink({"type": "message_update", "message": {"content": "PRIVATE_STREAM_TEXT"}})
+    sink({"type": "message_update", "message": {"content": "PRIVATE_STREAM_TEXT"}})
+    rows = (tmp_path / "pi-events.jsonl").read_text(encoding="utf-8")
+    assert "PRIVATE_STREAM_TEXT" not in rows
+    assert json.loads(rows)["type"] == "stream_heartbeat"
+    assert json.loads(rows)["updates"] == 1
+
+
+def test_spectrum_report_exposes_authoritative_public_settlement():
+    from src.interface import Response
+    from src.tasks.blind_spectrum_monitoring.task import BlindSpectrumMonitoringTask, ScanReport
+
+    task = BlindSpectrumMonitoringTask(variant="five_ch_wide", num_instances=2)
+    task.reset()
+    first = task.step(Response(action=ScanReport(transmitters=[])))
+    assert first.observation.metadata["action_status"] == "executed"
+    assert first.observation.instance_complete
+    second = task.step(Response(action=ScanReport(transmitters=[])))
+    assert second.observation.metadata["action_status"] == "executed"
+    assert second.done
+
+    timed_out = BlindSpectrumMonitoringTask(variant="five_ch_wide", num_instances=1)
+    timed_out.reset()
+    timeout_result = timed_out._handle_timeout("latency")
+    assert timeout_result.observation.metadata["action_status"] == "unknown"
+
+
+def test_public_receipt_carries_only_the_submitted_action(tmp_path, monkeypatch):
+    from src.interface import Observation
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    (tmp_path / "public-events.jsonl").write_text("", encoding="utf-8")
+    system._pending_action_id = "action-1"
+    system._pending_action = {"transmitters": [{"center_freq": 12.5}]}
+    system.observe(Observation(content="Recorded", instance_complete=True,
+                               metadata={"action_status": "executed"}))
+    receipt = json.loads((tmp_path / "public-events.jsonl").read_text(encoding="utf-8"))["receipt"]
+    assert receipt["submitted_action"] == {"transmitters": [{"center_freq": 12.5}]}
+    assert receipt["status"] == "executed"
+    assert system._pending_action is None
+
+
+@pytest.mark.parametrize("due", [True, False])
+def test_observe_obeys_author_review_decision(tmp_path, monkeypatch, due):
+    from src.interface import Observation
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    system.kernel = object()
+    calls = []
+    monkeypatch.setattr(system, "_sync_latest_event", lambda kernel: {"ok": True, "adapt_due": due})
+    monkeypatch.setattr(system, "_adapt_after_episode", lambda kernel: calls.append("adapt"))
+    system.observe(Observation(content="Recorded", instance_complete=True,
+                               metadata={"action_status": "executed"}), next_query=object())
+    assert calls == (["adapt"] if due else [])
+
+
+def test_text_only_turn_gets_one_bounded_submission_retry(tmp_path, monkeypatch):
+    from pydantic import BaseModel
+    from src.interface import Query
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    class Action(BaseModel):
+        answer: int
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    (tmp_path / "public-events.jsonl").write_text("", encoding="utf-8")
+
+    class FakeKernel:
+        process = None
+        stderr_tail = ""
+        prompts = []
+
+        def send(self, command):
+            return {"data": {"commands": [{"name": "_cognitive_sync", "source": "extension"}]}}
+
+        def prompt(self, message):
+            self.prompts.append(message)
+            if message.startswith("/_cognitive_sync"):
+                (tmp_path / "sync-1.json").write_text('{"sequence":1,"ok":true}', encoding="utf-8")
+            return {"success": True}
+
+        def wait_for_agent_events(self, **kwargs):
+            if len(self.prompts) == 2:
+                return [{"type": "message_end", "message": {"role": "assistant", "usage": {"input": 1, "output": 1}}}]
+            return [{"type": "tool_execution_end", "toolName": "submit_response", "isError": False,
+                     "result": {"details": {"clbench_action": {"answer": 2}, "action_id": "action-1"}}}]
+
+        def drain_events(self):
+            return []
+
+    kernel = FakeKernel()
+    monkeypatch.setattr(system, "_start", lambda: kernel)
+    response = system.respond(Query(prompt="public", response_schema=Action))
+    assert response.action.answer == 2
+    assert len(kernel.prompts) == 3
+    assert "submit_response" in kernel.prompts[-1]
+    assert system.get_run_artifacts()["parent_child_usage"]["calls"] == 1
+
+
+def test_repeated_text_only_turn_fails_after_one_retry(tmp_path, monkeypatch):
+    from pydantic import BaseModel
+    from src.interface import Query
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    class Action(BaseModel):
+        answer: int
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    (tmp_path / "public-events.jsonl").write_text("", encoding="utf-8")
+
+    class FakeKernel:
+        process = None
+        stderr_tail = ""
+        prompts = []
+
+        def send(self, command):
+            return {"data": {"commands": [{"name": "_cognitive_sync", "source": "extension"}]}}
+
+        def prompt(self, message):
+            self.prompts.append(message)
+            if message.startswith("/_cognitive_sync"):
+                (tmp_path / "sync-1.json").write_text('{"sequence":1,"ok":true}', encoding="utf-8")
+            return {"success": True}
+
+        def wait_for_agent_events(self, **kwargs):
+            return [{"type": "message_end", "message": {"role": "assistant"}}]
+
+        def drain_events(self):
+            return []
+
+    kernel = FakeKernel()
+    monkeypatch.setattr(system, "_start", lambda: kernel)
+    with pytest.raises(RuntimeError, match="after one correction attempt"):
+        system.respond(Query(prompt="public", response_schema=Action))
+    assert len(kernel.prompts) == 3
+    assert len(system._response_errors) == 2

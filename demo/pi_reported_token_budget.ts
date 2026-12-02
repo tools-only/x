@@ -1,8 +1,8 @@
 /** Opt-in shared parent/child stop threshold on reported provider usage. */
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { providerWindowRequestDeclined, takeReportedRequestReservation } from "./pi_provider_request_admission.ts";
-import { readReportedTokenBudget, appendReportedTokenBudget } from "./pi_reported_token_ledger.ts";
-export { readReportedTokenBudget } from "./pi_reported_token_ledger.ts";
+import { readReportedTokenBudget, appendReportedTokenBudget, reportedUsageTokens } from "./pi_reported_token_ledger.ts";
+export { readReportedTokenBudget, reportedUsageTokens } from "./pi_reported_token_ledger.ts";
 import { join, resolve } from "node:path";
 import { get } from "node:http";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -11,19 +11,6 @@ const admissionStates = new WeakMap<object, { declined: boolean; responseSeen: b
 export function reportedBudgetRequestDeclined(pi: ExtensionAPI): boolean {
 	const state = admissionStates.get(pi);
 	return state?.declined === true && !state.responseSeen;
-}
-
-export function reportedUsageTokens(usage: Record<string, any> | undefined, countCache = true): number | undefined {
-	if (!usage) return;
-	const total = usage.totalTokens ?? usage.total_tokens;
-	if (countCache && Number.isSafeInteger(total) && total >= 0) return total;
-	const input = usage.input ?? usage.input_tokens;
-	const output = usage.output ?? usage.output_tokens;
-	if (!Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(output) || output < 0) return;
-	const cached = [usage.cacheRead ?? usage.cache_read ?? 0, usage.cacheWrite ?? usage.cache_write ?? 0];
-	if (cached.some(n => !Number.isSafeInteger(n) || n < 0)) return;
-	const computed = input + output + (countCache ? cached[0] + cached[1] : 0);
-	return Number.isSafeInteger(computed) ? computed : undefined;
 }
 
 export function installReportedTokenBudget(pi: ExtensionAPI, root: string, options: { countCache?: boolean } = {}) {
