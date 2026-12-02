@@ -529,6 +529,36 @@ export class LayeredPython {
     return { data: null };
   }
 
+  private async planModel(request: Record<string, unknown>, args: KernelRequest, signal?: AbortSignal) {
+    const timeoutS = Number(args.timeout_s);
+    if (!Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS > 10) return { error: "invalid planner timeout" };
+    const limits = { timeout_ms: this.config.timeoutMs };
+    const worker = new PythonKernel({ format: TASK_PYTHON_FORMAT, limits,
+      effective_limits: { ...taskPythonLimits(limits), hard_grace_ms: this.config.hardGraceMs ?? 5000 },
+      runtime: taskPythonRuntimeIdentity(), source: readFileSync(new URL("./arc_layered_prelude.py", import.meta.url), "utf8") });
+    let expired = false;
+    // The disposable kernel loads the same model and canonical history, but cannot act, publish, or write files.
+    const timer = setTimeout(() => { expired = true; worker.kill("world model search timeout"); }, timeoutS * 1000 + 500);
+    const onAbort = () => worker.kill("world model search cancelled");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const snapshot = { ...request, code: "", reset_history: true, new_history: this.history,
+        forbid_actions: true, parent_readonly_tools: true, publish_tools: false,
+        plan_model: { goal: args.goal, max_nodes: args.max_nodes, max_depth: args.max_depth, timeout_s: timeoutS } };
+      const run = await worker.run(snapshot, async req => {
+        if (req.t === "file" && req.op === "read") return this.file(req, true);
+        return { error: "planner cannot perform host operations" };
+      }, signal);
+      return run.result?.plan ? { plan: run.result.plan } : { error: "planner returned no result" };
+    } catch (error) {
+      return { error: expired ? "timeout" : `planner error: ${String((error as Error)?.message ?? error).slice(0, 120)}` };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      worker.close();
+    }
+  }
+
   async run(code: string, signal?: AbortSignal, opts?: { forbidActions?: boolean; parentReadonlyTools?: boolean; publishTools?: boolean; singleToolWrite?: boolean }): Promise<PythonOutcome> {
     const forbidActions = Boolean(opts?.forbidActions);
     if (!this.kernel.alive) this.sent = 0;
@@ -568,10 +598,15 @@ export class LayeredPython {
     let toolWrite: string | undefined;
     const stagedTools = new Map<string, string>();
     const onRequest = async (req: KernelRequest) => {
+      if (req.t === "plan_model") return this.planModel(request, req, signal);
       if (req.t === "act") {
         if (forbidActions) return { stopped: "submit_actions is disabled during evolution review" };
         attempted = true;
         return this.act(req, batch);
+      }
+      if (req.t === "model_stop") {
+        batch.stop_reason = String(req.reason ?? "world_model_unknown");
+        return { acknowledged: true };
       }
       if (opts?.singleToolWrite && req.op !== "read") {
         const relative = String(req.path).replace(/\\/g, "/").replace(/^(?:\.\/|\/)?work\//, "");
