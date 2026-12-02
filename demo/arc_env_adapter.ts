@@ -38,7 +38,8 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
     ].filter(Boolean).join('\n');
   },
   systemPrompt(flags, maxActionsPerCall, harnessProfile) {
-    const name = harnessProfile ? 'arc_layered_system_harness.md' : 'arc_layered_system.md';
+    const name = harnessProfile && flags.prompt_v2 ? 'arc_layered_system_v2.md'
+      : harnessProfile ? 'arc_layered_system_harness.md' : 'arc_layered_system.md';
     return readFileSync(new URL(`./prompts/${name}`, import.meta.url), 'utf8')
       .replace(/\{\{\?(\w+)\}\}\n?([\s\S]*?)\{\{\/\1\}\}\n?/g, (_, flag, body) => flags[flag] ? body : '')
       .replaceAll('{{color_legend}}', COLOR_LEGEND)

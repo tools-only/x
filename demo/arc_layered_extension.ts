@@ -53,6 +53,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   primeP3?: boolean;
   primeP4?: boolean;
   minimalBasePrompt?: boolean;
+  promptV2?: boolean;
   consult?: boolean;
   evolution?: boolean;
   boardInventory?: boolean;
@@ -176,6 +177,17 @@ const EVOLUTION_SYSTEM_PROMPT = [
   "- Prompt & Skill anti-divergence circuit-breaker: maintain at most 1 core L5 Prompt (<= 600 chars) and 1-2 L4 Skills total, with ZERO level-specific coordinates. A Prompt may be revised AT MOST 2 times per level — if repeats or deaths persist after revising a Prompt, STOP rewriting Prompt prose and build `work/model.py`, an executable `@tool`, a falsifiable `Memory + verify`, or choose `no_change`. Avoid adding redundant Skills when an existing Skill has `reads=0`; instead, tighten its `when:` trigger, bind it via `orchestration`, or revise/merge it so the method enters the loop. Prefer directly callable `@tool` or `Memory + verify` only for narrow computation or single-step invariant checks, not as a substitute for missing high-level method.",
   "Contracts: set scope=level or game, layer=L1..L5, and when: on every component. merge requires sources plus a replacement body; promote marks a tested prior provisional. On cross-level failure choose refine preconditions versus demote/retire. A shown component is not evidence of use. On level_complete, use at most 1 python_inspect call before consolidating cross-level strategy and calling finish_evolution.",
   "Round budget: shown in tool results. You may batch reflect_component (or python_inspect to publish @tool or work/model.py) together with finish_evolution once verified. Finish as soon as the highest-priority gap is addressed. Batch the finish call with the update when its evidence is already established. Ground claims strictly in observed facts and end with finish_evolution(decision='evolved'|'no_change', note='one concise line').",
+].join("\n");
+
+const EVOLUTION_V2_SYSTEM_PROMPT = [
+  "You are conducting a short, clean-context maintenance review between turns. submit_actions is disabled.",
+  "Read recorded transitions, active files/components, and the current frame. Decide whether ONE reusable capability needs adding, repairing, retiring, or no change.",
+  "Prefer no_change when progress is steady or existing work suffices; do not revise prose merely to produce activity.",
+  "Use python_inspect to write and verify a small helper under work/lib/ or work/model.py only when repeated checks or planning justify it.",
+  "For a confirmed non-obvious causal rule, reflect_component(kind='memory', op='add'|'revise', scope='level'|'game', body=...) using observed steps; do not invent evidence.",
+  "Retire a component contradicted by live transitions; keep reusable artifacts coordinate-free unless explicitly level-scoped.",
+  "Make at most one focused change and verify it in the same review; avoid mandatory gates on valid exploration actions.",
+  "Return control promptly with finish_evolution(decision='evolved'|'no_change', note='one concrete line').",
 ].join("\n");
 
 const prompt = (name: string) => readFileSync(new URL(`./prompts/${name}`, import.meta.url), "utf8");
@@ -552,13 +564,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const episodicMemory = new EpisodicMemoryStore(join(store, "episodic-memory.json"));
   const write = (file: string, row: Record<string, unknown>) => appendFileSync(join(store, file), JSON.stringify(row) + "\n", "utf8");
   const log = (kind: string, row: Record<string, unknown>) => write("layered.jsonl", { t: new Date().toISOString(), kind, segment, ...row });
-  const [, ...parts] = prompt("arc_layered_state.md").split(/^## (\w+)\s*$/m);
+  const promptV2 = Boolean(options.harnessProfile && (options.promptV2 ?? process.env.ARC_LAYERED_PROMPT_V2 === "1"));
+  const [, ...parts] = prompt(promptV2 ? "arc_layered_state_v2.md" : "arc_layered_state.md").split(/^## (\w+)\s*$/m);
   const template = Object.fromEntries(parts.flatMap((name, index) => index % 2 ? [] : [[name, parts[index + 1].trim()]])) as
     Record<"state" | "reminder" | "nudge", string>;
   const flags: Record<string, boolean> = { expect: false, graph: false, work: false, model: false, tags: false,
     claims: false, ...options.flags };
   flags.no_model = !flags.model;
-  const system = options.harnessProfile && options.minimalBasePrompt
+  flags.prompt_v2 = promptV2;
+  flags.active_harness = promptV2;
+  flags.model_service = false; // S3 integration owns this flag; S2 must not advertise an absent service.
+  const system = options.harnessProfile && options.minimalBasePrompt && !promptV2
     ? readFileSync(new URL("./prompts/arc_layered_system_minimal.md", import.meta.url), "utf8")
         .replace(/\{\{\?(\w+)\}\}\n?([\s\S]*?)\{\{\/\1\}\}\n?/g, (_, flag, body) => flags[flag] ? body : "")
         .replaceAll("{{color_legend}}", COLOR_LEGEND)
@@ -1874,14 +1890,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         `${g.expect_hits ? ` · expect hits ${g.expect_hits}` : ""}${g.model ? ` · model backtest ${g.model}` : ""}`);
     }
     const shown = batch?.actions.slice(0, 10).join(" ");
-    const values: Record<string, string> = { events: events.join("\n"),
+    const stateEvents = promptV2
+      ? events.filter(event => /^(?:LEVEL COMPLETE|GAME_OVER|WIN|BUDGET|LEVEL BUDGET|SURPRISE|LENGTH RECOVERY|WorldModelStop|PYTHON WORKSPACE|Python workspace)/i.test(event))
+      : events;
+    const values: Record<string, string> = { events: stateEvents.join("\n"),
       batch: batch ? `Last batch: ${batch.executed} executed: ${shown}${batch.executed > 10 ? ` (+${batch.executed - 10} more)` : ""}` +
         `${batch.stop_reason ? `; stopped: ${batch.stop_reason}` : ""}` : "",
       level: String(state.level), win_levels: String(state.win_levels), state: state.state, step: String(state.step),
       actions_used: String(state.actions_used),
       budget: (state.level_budget_left === undefined ? "" : ` | level budget left ${state.level_budget_left} of ${state.level_budget}`)
         + (state.budget_left === undefined ? "" : ` | run budget left ${state.budget_left}`),
-      valid: state.valid_actions.join(" "), state_digest: "",
+      valid: state.valid_actions.join(" "), state_digest: "", active_context: "",
       action_context_strip: adapter.renderActionContextStrip?.({
         stateDigest: batch?.executed ? lastStateDigest : undefined,
         graphFrontier: state.graph_frontier || undefined,
@@ -2344,7 +2363,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const state = python.state(), used = consultsByLevel.get(state.level) ?? 0;
         if (used >= 2) return { details: {}, isError: true, content: [{ type: "text", text: "consult limit: two per level" }] };
         const role = params.name === "reframer"
-          ? "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place or a cheaper known route) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
+          ? promptV2 ? prompt("arc_layered_reframer_v2.md")
+            : "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place or a cheaper known route) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
           : components.current("subagent", params.name)?.body;
         if (!role || !ctx.model) return { details: {}, isError: true, content: [{ type: "text", text: "unknown subagent or no model selected" }] };
         consultsByLevel.set(state.level, used + 1);
@@ -2732,7 +2752,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const res = executeReadComponent(params as any, "parent");
       return { details: {}, ...(res.ok ? {} : { isError: true }), content: [{ type: "text", text: res.text }] };
     } });
-  const evolutionEnabled = options.evolution ?? Boolean(options.harnessProfile);
+  const evolutionEnabled = (options.evolution ?? Boolean(options.harnessProfile)) && (!promptV2 || process.env.ARC_LAYERED_EVOLUTION === "1");
+  const v2AuditedLevels = new Set<number>();
 
   async function executeReflectComponent(
     params: { op: ReflectOp; kind: string; name: string; format?: typeof POLICY_FORMAT; body?: string; summary?: string; version?: number; verify?: Record<string, VerifyRuleInput>; scope?: Component["scope"]; layer?: Component["layer"]; sources?: string[] },
@@ -2997,16 +3018,22 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     opts?: { metrics?: AttemptMetrics; evolution?: EvolutionRecord | null; diagnostic?: string },
   ): Promise<EvolutionOutcome> {
     if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return { committed: false, timedOut: false };
+    if (promptV2) {
+      if (!evolutionEnabled || boundary !== "stall" || state.stale_steps < 24 || v2AuditedLevels.has(state.level))
+        return { committed: false, timedOut: false };
+      v2AuditedLevels.add(state.level);
+    }
     const previousTrial = cognitiveCore?.evaluateTrial(true);
     if (previousTrial) await settleTrialVerdict(previousTrial, state.level, state.step);
     lastCommittedMutation = null;
     const fastRepair = degradedFastRepairNext && boundary !== "level_complete";
     const intent = fastRepair ? "strategy_repair" : boundary === "observation_offload" ? "observation_offload"
       : boundary === "level_complete" ? "completion_check" : boundary === "stall" || boundary === "stuck" || boundary === "loop_brake" ? "stall_reframe" : "strategy_repair";
-    const taskPrompt = adapter.evolutionPrompt?.(intent, { proseRewriteBlocked: cognitiveCore?.proseRewriteBlocked ?? false });
-    const timeoutMs = fastRepair ? Math.min(90000, Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 90000))
+    const taskPrompt = promptV2 ? undefined : adapter.evolutionPrompt?.(intent, { proseRewriteBlocked: cognitiveCore?.proseRewriteBlocked ?? false });
+    const timeoutMs = promptV2 || fastRepair ? Math.min(90000, Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 90000))
       : Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 300000);
-    const maxRounds = fastRepair ? 1 : Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4);
+    const maxRounds = promptV2 ? Math.min(2, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 2))
+      : fastRepair ? 1 : Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4);
     const contextWindow = Number((ctx.model as any)?.contextWindow ?? 102400);
     const maxDossierChars = Math.min(
       fastRepair ? 6000 : Number(process.env.ARC_LAYERED_EVOLUTION_CONTEXT_CHARS ?? 24000),
@@ -3140,7 +3167,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const roundStart = Date.now();
         const thinking = fastRepair ? (timeoutsThisLevel >= 2 ? "off" : "low") : parentThinking;
         const useThinking = lengthRetries === 0 && thinking && thinking !== "off";
-        const evoPromptEst = Math.ceil(EVOLUTION_SYSTEM_PROMPT.length / 3);
+        const evolutionSystemPrompt = promptV2 ? EVOLUTION_V2_SYSTEM_PROMPT : EVOLUTION_SYSTEM_PROMPT;
+        const evoPromptEst = Math.ceil(evolutionSystemPrompt.length / 3);
         const calcEvoEst = () =>
           Math.ceil(messages.reduce((s, m) => s + estimateTokens(m), 0) * Math.max(calibratedSamples > 0 ? calibratedRatio : 1.0, 1.35)) +
           calibratedOverhead +
@@ -3166,7 +3194,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           ...(useThinking ? { reasoning: thinking } : {}),
         };
         const childContext = {
-          systemPrompt: taskPrompt?.text ? `${EVOLUTION_SYSTEM_PROMPT}\n\n${taskPrompt.text}` : EVOLUTION_SYSTEM_PROMPT, messages,
+          systemPrompt: taskPrompt?.text ? `${evolutionSystemPrompt}\n\n${taskPrompt.text}` : evolutionSystemPrompt, messages,
           tools: boundary === "observation_offload" ? evoTools.filter(tool => tool.name === "python_inspect" || tool.name === "finish_evolution") : evoTools,
         };
         const dispatch = () => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result();
@@ -3525,6 +3553,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let boundaryHandled = false;
     if (components && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       const state = python.state();
+      if (promptV2) {
+        if (batch?.executed && state.stale_steps >= 24 && state.state !== "WIN"
+          && state.budget_left !== 0 && state.level_budget_left !== 0 && !v2AuditedLevels.has(state.level)) {
+          evolutionReceipt = (await runBoundaryEvolution("stall", levelSteps, state, state.level, ctx)).receipt;
+        }
+      } else {
       if (batch && batch.executed > 0 && lastPredictionStep !== state.step) {
         lastPredictionStep = state.step;
         consecutiveSurprises = batch.surprise ? consecutiveSurprises + 1 : 0;
@@ -3691,6 +3725,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             }
           }
         }
+      }
       }
     }
     let loopLine: string | undefined;
