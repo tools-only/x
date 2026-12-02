@@ -1741,7 +1741,7 @@ test("recovery RESET runs with graph friction enabled", async () => {
   }
 });
 
-test("live verify contradiction retires after one live witness instead of repeating every step", async () => {
+test("live verify contradiction records two live witnesses then stops repeating", async () => {
   const { python } = await session({ timeoutMs: 1200 });
   try {
     await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
@@ -1751,8 +1751,10 @@ test("live verify contradiction retires after one live witness instead of repeat
     const live1 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L1:', r['lines'][0])");
     assert.match(live1.text, /L1:.*\[verify\/probe\/once failed/);
     const live2 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L2:', r['lines'][0])");
-    assert.doesNotMatch(live2.text, /\[verify\/probe\/once failed/);
-    assert.equal(python.memoryCheckStats["probe/once"].counter, 2);
+    assert.match(live2.text, /\[verify\/probe\/once failed/);
+    const live3 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L3:', r['lines'][0])");
+    assert.doesNotMatch(live3.text, /\[verify\/probe\/once failed/);
+    assert.equal(python.memoryCheckStats["probe/once"].counter, 3);
   } finally {
     python.close();
   }
@@ -1938,6 +1940,19 @@ test("Phase 2: dryRunGuardReplay and dryRunCompletionCheck validate guards and c
     assert.equal(goodCc.pre_done, false);
     assert.equal(goodCc.post_done, true);
     assert.equal(goodCc.valid, true);
+  } finally {
+    python.close();
+  }
+});
+
+
+test("guard replay reports an isolated new state as unconfirmed", async () => {
+  const { python } = await session({ timeoutMs: 1200 });
+  try {
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    const replay = await python.dryRunGuardReplay({ preflight_source: "def guard(frame, action):\n    return {'allow': False}" });
+    assert.deepEqual(replay.blocked_progress_steps, []);
+    assert.equal(replay.blocked_unconfirmed_steps?.length, 1);
   } finally {
     python.close();
   }

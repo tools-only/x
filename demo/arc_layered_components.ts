@@ -135,13 +135,14 @@ function scanTopLevel(expr: string): { hasIfElse: boolean; hasOr: boolean; andCl
 }
 const OUTCOME_REF = /\b(?:after_frame|frame_diff|result|changed)\b|\bdiff\s*\(/;
 export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
+  const limit = process.env.ARC_LAYERED_VERIFY_CAPACITY === "0" ? 320 : 800;
   if (raw && typeof raw === "object") {
     const whenExpr = String(raw.when ?? "").trim();
     const assertExpr = String(raw.assert ?? "").trim();
     if (!whenExpr || !assertExpr || whenExpr.includes("\n") || assertExpr.includes("\n"))
       throw Error("verify expression must be one line of 1–320 characters");
     const formatted = `(${assertExpr}) if (${whenExpr}) else None`;
-    if (formatted.length > 320) throw Error("verify expression must be one line of 1–320 characters");
+    if (formatted.length > limit) throw Error("verify expression must be one line of 1–320 characters");
     return formatted;
   }
   let expr = String(raw ?? "").trim();
@@ -160,7 +161,7 @@ export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
       expr = `(${assertParts.join(" and ")}) if (${guardParts.join(" and ")}) else None`;
     }
   }
-  if (expr.length > 320) throw Error("verify expression must be one line of 1–320 characters");
+  if (expr.length > limit) throw Error("verify expression must be one line of 1–320 characters");
   return expr;
 }
 const cleanVerify = (kind: Kind, verify?: Record<string, VerifyRuleInput>) => {
@@ -168,7 +169,7 @@ const cleanVerify = (kind: Kind, verify?: Record<string, VerifyRuleInput>) => {
   if (kind !== "memory") throw Error("verify is supported on memory components only");
   const entries = Object.entries(verify);
   if (!entries.length) return undefined;
-  if (entries.length > 6) throw Error("verify supports at most 6 rules");
+  if (entries.length > (process.env.ARC_LAYERED_VERIFY_CAPACITY === "0" ? 6 : 8)) throw Error("verify supports at most 8 rules");
   const cleaned: Record<string, string> = {};
   for (const [key, rawExpr] of entries.sort(([a], [b]) => a.localeCompare(b))) {
     if (!NAME.test(key)) throw Error("verify rule name must be lowercase letters, digits or underscore");
@@ -250,7 +251,7 @@ export class LayeredComponents {
   isRejectedHash(kind: Kind, name: string, bodyHash: string, level: number): LineageEntry | undefined {
     return [...this.lineage].reverse().find(item =>
       item.kind === kind && item.name === name && item.body_hash === bodyHash
-      && item.level === level && (item.verdict === "rolled_back" || item.verdict === "epistemic_falsified"));
+      && item.level === level && (item.verdict === "rolled_back" || (item.verdict === "epistemic_falsified" && (process.env.ARC_LAYERED_VERIFY_WITNESSES === "0" || new Set(item.witness_steps ?? []).size >= 2))));
   }
   isCandidateRejected(kind: Kind, name: string, body: string, level: number, verify?: Record<string, VerifyRuleInput>, format?: SourceFormat): LineageEntry | undefined {
     const clean = cleanVerify(kind, verify);

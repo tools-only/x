@@ -56,7 +56,7 @@ test("Phase 4: EpisodicMemoryStore persists atomically, retains wins under cap, 
   const root = mkdtempSync(join(tmpdir(), "episodic-"));
   const filePath = join(root, "episodic-memory.json");
   const store = new EpisodicMemoryStore(filePath);
-  for (let i = 1; i <= 26; i += 1) {
+  for (let i = 1; i <= 34; i += 1) {
     const isWin = i === 1 || i === 25;
     store.append({
       id: `ep_${String(i).padStart(4, "0")}`,
@@ -77,7 +77,7 @@ test("Phase 4: EpisodicMemoryStore persists atomically, retains wins under cap, 
   }
   const reopened = new EpisodicMemoryStore(filePath);
   const all = reopened.list();
-  assert.equal(all.length, 24);
+  assert.equal(all.length, 32);
   assert.equal(all.filter(r => r.phase === "level_complete").length, 2);
   assert.equal(reopened.latestWinAnatomy(), "win_L2_summary");
   const evoText = reopened.renderForEvolution(3, 500);

@@ -1360,7 +1360,7 @@ def _observe(before, forecast, source):
             if verdict is not None:
                 fact["claims_held" if verdict else "claims_failed"].append(name)
     for cid, entry in sorted((_S.get("memory_checks") or {}).items()):
-        if entry.get("code") is not None and not entry.get("stats", {}).get("unscoped") and entry.get("stats", {}).get("live_counter", 0) == 0:
+        if entry.get("code") is not None and not entry.get("stats", {}).get("unscoped") and entry.get("stats", {}).get("live_counter", 0) < (1 if os.environ.get("ARC_LAYERED_VERIFY_WITNESSES") == "0" else 2):
             verdict = _judge_memory(cid, entry, t)
             if verdict is False:
                 entry["stats"]["live_counter"] = entry["stats"].get("live_counter", 0) + 1
@@ -1934,6 +1934,7 @@ def _dry_run_guard_replay(spec):
     fatal_edges = set()
     noop_edges = set()
     blocked_progress = []
+    blocked_unconfirmed = []
     blocked_churn = []
     blocked_other = []
     errors = []
@@ -1984,8 +1985,31 @@ def _dry_run_guard_replay(spec):
                         (lvl, bh, act, valid_tuple) in fatal_edges
                         or (lvl, bh, act, valid_tuple) in noop_edges
                     )
-                    if is_level_up or is_new:
+                    if is_level_up:
                         blocked_progress.append(step_num)
+                    elif is_new and os.environ.get("ARC_LAYERED_GUARD_REPLAY_CONTINUATION") == "0":
+                        blocked_progress.append(step_num)
+                    elif is_new:
+                        following = set(seen_hashes)
+                        following.add(ah)
+                        previous_hash = ah
+                        continuation = 0
+                        for later in _T[idx + 1:idx + 7]:
+                            if later["before"]["raw"]["level"] != lvl or later["before"]["hash"] != previous_hash:
+                                break
+                            later_after = later["after"]
+                            if later_after["raw"]["levels_completed"] != later["before"]["raw"]["levels_completed"]:
+                                continuation = 2
+                                break
+                            if later_after["raw"].get("state") == "GAME_OVER":
+                                break
+                            later_hash = later_after["hash"]
+                            later_causal, _ = _change_counts(later["before"]["grids"][-1], later_after["grids"][-1])
+                            if later_hash not in following and later_causal > 0:
+                                continuation += 1
+                            following.add(later_hash)
+                            previous_hash = later_hash
+                        (blocked_progress if continuation >= 2 else blocked_unconfirmed).append(step_num)
                     elif is_churn:
                         blocked_churn.append(step_num)
                     else:
@@ -2001,6 +2025,7 @@ def _dry_run_guard_replay(spec):
     return {
         "total_tested": tested,
         "blocked_progress_steps": blocked_progress,
+        "blocked_unconfirmed_steps": blocked_unconfirmed,
         "blocked_churn_steps": blocked_churn,
         "blocked_other_steps": blocked_other,
         "errors": errors[:8],

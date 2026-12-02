@@ -43,6 +43,7 @@ export type ActiveTrial = {
   level: number;
   startStep: number;
   horizonActions: number;
+  extended: boolean;
   actionsElapsed: number;
   levelUps: number;
   newStates: number;
@@ -122,12 +123,12 @@ export class CognitiveCore {
   }
 
   canEvolve(boundary: string, step: number, evidenceKey?: string): boolean {
-    if (this.correctiveCommitted >= this.budgets.correctiveMax ||
+    if ((this.correctiveCommitted >= this.budgets.correctiveMax && (process.env.ARC_LAYERED_PROGRESS_EVOLUTION === "0" || this.newStatesSinceLastEvolution === 0)) ||
         this.timeoutsThisLevel >= this.budgets.maxTimeoutsPerLevel) {
       this.lastEvolveBlockReason = 'quota';
       return false;
     }
-    if (this.activeTrial !== null && !STRUCTURAL_TRIAL_OVERRIDES.has(boundary)) {
+    if (this.activeTrial !== null && (process.env.ARC_LAYERED_PROGRESS_EVOLUTION === "0" || this.activeTrial.actionsElapsed < Math.ceil(this.activeTrial.horizonActions / 2)) && !STRUCTURAL_TRIAL_OVERRIDES.has(boundary)) {
       this.lastEvolveBlockReason = 'trial_window_active';
       return false;
     }
@@ -165,6 +166,7 @@ export class CognitiveCore {
       level: input.level,
       startStep: input.startStep,
       horizonActions: Math.max(4, Math.min(16, Math.floor(input.horizonActions ?? 8))),
+      extended: false,
       actionsElapsed: 0,
       levelUps: 0,
       newStates: 0,
@@ -207,6 +209,11 @@ export class CognitiveCore {
     const actions = Math.max(1, t.actionsElapsed);
     const newStateRate = t.newStates / actions;
     const churnRate = (t.voluntaryResets + t.sameRepeats + t.deaths) / actions;
+    if (process.env.ARC_LAYERED_PROGRESS_EVOLUTION !== "0" && !forceClose && !t.extended && t.newStates > 0 && churnRate <= t.baselineChurnRate) {
+      t.horizonActions += 8;
+      t.extended = true;
+      return null;
+    }
     const scoreDelta = Number(((newStateRate - t.baselineNewStateRate) - (churnRate - t.baselineChurnRate)).toFixed(3));
     this.activeTrial = null;
     if (t.newStates > 0 && (newStateRate >= t.baselineNewStateRate * 0.8 || churnRate <= t.baselineChurnRate)) {
@@ -224,11 +231,9 @@ export class CognitiveCore {
       this.correctiveCommitted++;
       this.boundaryLastSuccessStep.set(result.boundary, result.step);
       this.pendingRecovery = null;
-      if (result.evidenceKey !== undefined) {
-        this.lastEvolutionEvidenceKey = result.evidenceKey;
-        this.lastEvolutionMutated = result.mutations > 0;
-        this.newStatesSinceLastEvolution = 0;
-      }
+      if (result.evidenceKey !== undefined) this.lastEvolutionEvidenceKey = result.evidenceKey;
+      this.lastEvolutionMutated = result.mutations > 0;
+      this.newStatesSinceLastEvolution = 0;
       return true;
     }
     if (result.timedOut) {

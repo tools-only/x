@@ -118,7 +118,7 @@ export interface EpisodicPhaseRecord {
   winAnatomyCompact?: string;
 }
 
-const MAX_EPISODIC_RECORDS = 24;
+const MAX_EPISODIC_RECORDS = process.env.ARC_LAYERED_EPISODIC_CAPACITY === "0" ? 24 : 32;
 const MAX_EPISODIC_WIN_RECORDS = 12;
 
 /** Runtime-maintained short-term/episodic/cross-level long-term transition store. */

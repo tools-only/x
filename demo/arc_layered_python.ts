@@ -52,6 +52,7 @@ export type DryRunGuardSpec = {
 export type DryRunGuardResult = {
   total_tested: number;
   blocked_progress_steps: number[];
+  blocked_unconfirmed_steps?: number[];
   blocked_churn_steps: number[];
   blocked_other_steps: number[];
   errors: string[];

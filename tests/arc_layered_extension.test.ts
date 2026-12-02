@@ -373,7 +373,7 @@ test("new skill marker lasts two provider decisions", async () => {
   }
 });
 
-test("evolution rejects duplicate strategy and an unproductive prose revision", async () => {
+test("evolution permits a second strategy and rejects an unproductive prose revision", async () => {
   const root = mkdtempSync(join(tmpdir(), "strategy-evolution-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "plan", "Goal: progress", "", undefined, undefined, { layer: "L4", scope: "level" });
@@ -396,10 +396,10 @@ test("evolution rejects duplicate strategy and an unproductive prose revision", 
     return { result: async () => ({ role: "assistant", stopReason: "toolUse", usage: {}, content: [{ type: "toolCall", id: `r${round}`, name: "reflect_component", arguments: args }] }) };
   } } };
   await handlers.before_agent_start({}, ctx);
-  assert.match(rejection, /already exists/);
+  assert.match(rejection, /memory\/other v1 active/);
   const after = new LayeredComponents(join(root, "harness", "components"));
   assert.equal(after.current("memory", "plan")?.body, "Goal: progress");
-  assert.equal(after.current("memory", "other"), undefined);
+  assert.equal(after.current("memory", "other")?.body, "Goal: other");
 });
 
 
@@ -4262,4 +4262,21 @@ test("Phase 4: episodic-memory persistence across level_complete, dossier inject
     if (prevTimeout === undefined) delete process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
     else process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = prevTimeout;
   }
+});
+
+
+test("two strategy cards appear in context and a third is rejected", async () => {
+  const root = mkdtempSync(join(tmpdir(), "two-strategies-"));
+  const { handlers, tools } = setup({ root, harnessProfile: true, noImage: true });
+  await handlers.before_agent_start({});
+  for (const name of ["alpha", "beta"]) {
+    const result: any = await tools.reflect_component.execute(name, { op: "add", kind: "memory", name, layer: "L4", scope: "level", body: `Hypothesis ${name}` });
+    assert.equal(result.isError, undefined);
+  }
+  const third: any = await tools.reflect_component.execute("gamma", { op: "add", kind: "memory", name: "gamma", layer: "L4", scope: "level", body: "Hypothesis gamma" });
+  assert.equal(third.isError, true);
+  const messages = handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages;
+  const context = textOf(messages[0].content);
+  assert.match(context, /Hypothesis alpha/);
+  assert.match(context, /Hypothesis beta/);
 });

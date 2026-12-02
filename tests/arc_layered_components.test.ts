@@ -100,7 +100,7 @@ test("memory verify validates rules, hashes canonically, and restores prior veri
   assert.throws(() => reopened.reflect("redefine", "memory", "rules", "body", "", undefined, { BAD: "True" }), /lowercase/);
   assert.throws(() => reopened.reflect("redefine", "memory", "rules", "body", "", undefined, { ok: "a\nb" }), /one line/);
   assert.throws(() => reopened.reflect("redefine", "memory", "rules", "body", "", undefined,
-    { r1: "True", r2: "True", r3: "True", r4: "True", r5: "True", r6: "True", r7: "True" }), /at most 6/);
+    { r1: "True", r2: "True", r3: "True", r4: "True", r5: "True", r6: "True", r7: "True", r8: "True", r9: "True" }), /at most 8/);
 });
 
 test("normalizeVerifyExpr formats {when, assert} and wraps unscoped action-guard expressions", () => {
@@ -285,4 +285,15 @@ test("Phase 4: isCoordinateFree and cross_level_watch keep confirmed/preflight i
   const updated = store.current("memory", "invariant_rule");
   assert.equal(updated?.status, "contradicted");
   assert.equal(updated?._host?.auto_scope?.cross_level_watch, undefined);
+});
+
+
+test("a single verify witness does not reject the same candidate", () => {
+  const root = mkdtempSync(join(tmpdir(), "lineage-witness-"));
+  const store = new LayeredComponents(root);
+  const item = store.reflect("add", "memory", "plan", "candidate", "");
+  store.updateLineageVerdict("memory", "plan", item.version, "epistemic_falsified", { level: 1, witness_steps: [3] });
+  assert.equal(store.isCandidateRejected("memory", "plan", "candidate", 1), undefined);
+  store.updateLineageVerdict("memory", "plan", item.version, "epistemic_falsified", { level: 1, witness_steps: [3, 4] });
+  assert.ok(store.isCandidateRejected("memory", "plan", "candidate", 1));
 });
