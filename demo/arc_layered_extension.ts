@@ -14,7 +14,7 @@ import type { LayeredEnvAdapter } from './layered_env_adapter.ts';
 import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopSpec, type PassResult } from './layered_loop.ts';
 import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
-import { installReportedTokenBudget } from "./pi_reported_token_budget.ts";
+import { installReportedTokenBudget, reportedUsageTokens } from "./pi_reported_token_budget.ts";
 import { budgetedChildResult } from "./layered_child_budget.ts";
 import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Component, type HostBindingMeta, type Kind, type ReflectOp, type VerifyRuleInput } from "./arc_layered_components.ts";
 import { projectPolicy } from "./layered_orchestration_projection.ts";
@@ -45,6 +45,7 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   recoverableFold?: boolean;
   noImage?: boolean;
   harnessProfile?: boolean;
+  compactionMode?: "legacy" | "semantic";
   orchestrationTs?: boolean;
   primeP1?: boolean;
   primeP2?: boolean;
@@ -3829,9 +3830,35 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     return { systemPrompt: system, message: { customType: STATE_TYPE, content: stateMessage, display: false } };
   });
   pi.on("turn_start", () => { actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false; });
-  pi.on("session_before_compact", () => ({ cancel: true }));
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (options.compactionMode !== "semantic" || process.env.PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE === "parent_provider_requests") return { cancel: true };
+    const limit = Number(process.env.PI_PROVIDER_MAX_REPORTED_TOKENS);
+    if (!Number.isSafeInteger(limit) || limit <= 0 || !ctx.model || !ctx.modelRegistry || event.signal?.aborted)
+      return { cancel: true };
+    try {
+      const preparation = event.preparation;
+      if (!preparation?.firstKeptEntryId || !Number.isFinite(preparation.tokensBefore) || !preparation.messagesToSummarize?.length)
+        return { cancel: true };
+      const prompt = { systemPrompt: "Summarize the preceding session faithfully for the same agent. Preserve current goals, evidence, failed hypotheses, tool and file references, unresolved questions, and constraints. Do not invent facts. Return only the continuation summary.",
+        messages: [{ role: "user", content: [{ type: "text", text: JSON.stringify({ previousSummary: preparation.previousSummary,
+          messages: preparation.messagesToSummarize, turnPrefixMessages: preparation.turnPrefixMessages, fileOps: preparation.fileOps }) }] }], tools: [] };
+      const reply: any = await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
+        limit, context: prompt, outputTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) },
+      () => ctx.modelRegistry.streamSimple(ctx.model, prompt as any, { signal: event.signal,
+        maxTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) }).result());
+      const summary = reply.content?.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
+      if (reply.stopReason !== "stop" || !summary || !reportedUsageTokens(reply.usage, true) || event.signal?.aborted) return { cancel: true };
+      return { compaction: { summary, firstKeptEntryId: preparation.firstKeptEntryId,
+        tokensBefore: preparation.tokensBefore, usage: reply.usage } };
+    } catch (error) {
+      log("semantic_compaction_cancelled", { error: String(error) });
+      return { cancel: true };
+    }
+  });
 
   pi.on("context", (event, ctx) => {
+    let messages = event.messages;
+    if (options.compactionMode !== "semantic") {
     const window = (ctx.model?.contextWindow ?? 128000);
     const scale = calibratedSamples > 0 ? calibratedRatio : 1.0;
     const overhead = calibratedSamples > 0 ? calibratedOverhead : 0;
@@ -3908,7 +3935,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       ? { messages: archivedAgain?.messages ?? folding.messages, folded: 0 }
       : foldPreActionObservations(folding.messages, appliedFolds);
     if (folding.folded || preObs.folded) log("fold", { parts: folding.folded, pre_action_observe: preObs.folded, keep_blocks: effectiveFoldAfter });
-    let messages = recoveryText ? [{ role: "user", content: [{ type: "text", text: recoveryText }] }, ...preObs.messages] : preObs.messages;
+    messages = recoveryText ? [{ role: "user", content: [{ type: "text", text: recoveryText }] }, ...preObs.messages] : preObs.messages;
     if (cutIndex && watermark.snapshot) messages = [{ role: "user", content: [{ type: "text", text: renderContinuitySnapshot(watermark.snapshot) }] }, ...messages];
     const estimate = messages.reduce((sum, message) => sum + estimateTokens(message), 0);
     const calibratedEstimate = Math.ceil(estimate * scale) + overhead;
@@ -3941,6 +3968,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         renameSync(watermarkPath + ".tmp", watermarkPath);
         messages = compacted;
       }
+    }
+    } else {
+      messages = event.messages;
     }
     if (components && messages.length > 0 && !policyCoordinator?.current()) {
       const lastIdx = messages.length - 1;
@@ -4341,6 +4371,7 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     stuckAfter, foldAfter: Number(env.ARC_LAYERED_FOLD_AFTER ?? 8), foldBand: Number(env.ARC_LAYERED_FOLD_BAND ?? 2048),
     monotonicFold: env.ARC_LAYERED_MONOTONIC_FOLD === "1",
     reasoningProjection: env.ARC_LAYERED_REASONING_PROJECTION === "1",
+    compactionMode: env.ARC_LAYERED_COMPACTION_MODE === "semantic" ? "semantic" : "legacy",
     compactMargin: Number(env.ARC_LAYERED_COMPACT_MARGIN ?? (qwen27b ? Math.max(outputTokens + 8192, 16384) : 0)), notebook: env.ARC_LAYERED_NOTEBOOK === "1" && !local,
     gradient: env.ARC_LAYERED_GRADIENT === "1", rollAfter: Number(env.ARC_LAYERED_ROLL_AFTER ?? 0),
     maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? (harnessProfile ? 8 : 2)),

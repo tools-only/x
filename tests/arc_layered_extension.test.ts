@@ -50,6 +50,81 @@ const say = (text: string, extra = {}) => ({ type: "message_end", message: { rol
 const settle = { type: "agent_before_settle", outcome: "completed", entries: [], continue: false };
 const textOf = (content: any[]) => content.filter(part => part.type === "text").map(part => part.text).join("\n");
 
+test("semantic compaction cancels rather than fall through when no shared budget is configured", async () => {
+  const h = setup({ harnessProfile: true, compactionMode: "semantic" });
+  const event = { preparation: { firstKeptEntryId: "kept", tokensBefore: 100,
+    messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "Disproved hypothesis" }] }],
+    turnPrefixMessages: [], previousSummary: "", fileOps: {} }, signal: new AbortController().signal };
+  assert.deepEqual(await h.handlers.session_before_compact(event, { model: { id: "scripted" } }), { cancel: true });
+});
+
+test("semantic compaction settles same-model summary and returns Pi persistence fields", async () => {
+  const root = mkdtempSync(join(tmpdir(), "s1-compact-"));
+  const prior = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+  process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "20000";
+  try {
+    const h = setup({ root, harnessProfile: true, compactionMode: "semantic" });
+    const event = { preparation: { firstKeptEntryId: "kept", tokensBefore: 111,
+      messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "DISPROVED_HYPOTHESIS" }] }],
+      turnPrefixMessages: [], previousSummary: "", fileOps: {} }, signal: new AbortController().signal };
+    const ctx = { model: { id: "scripted", maxTokens: 1024 }, modelRegistry: { streamSimple: () => ({
+      result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Preserve DISPROVED_HYPOTHESIS" }], usage: { totalTokens: 12 } }) }) } };
+    const result = await h.handlers.session_before_compact(event, ctx);
+    assert.equal(result.compaction.summary, "Preserve DISPROVED_HYPOTHESIS");
+    assert.equal(result.compaction.firstKeptEntryId, "kept");
+    assert.equal(result.compaction.tokensBefore, 111);
+    assert.match(readFileSync(join(root, "harness", "provider-token-budget.jsonl"), "utf8"), /"tokens":12/);
+  } finally {
+    if (prior === undefined) delete process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    else process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = prior;
+  }
+});
+
+
+test("semantic compaction cancels before dispatch when shared allowance cannot reserve the request", async () => {
+  const prior = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+  process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "1";
+  try {
+    const h = setup({ harnessProfile: true, compactionMode: "semantic" });
+    let dispatched = 0;
+    const result = await h.handlers.session_before_compact({ preparation: { firstKeptEntryId: "kept", tokensBefore: 100,
+      messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "Earlier counterexample" }] }] } },
+    { model: { id: "scripted", maxTokens: 64 }, modelRegistry: { streamSimple: () => { dispatched++; throw Error("should not dispatch"); } } });
+    assert.deepEqual(result, { cancel: true });
+    assert.equal(dispatched, 0);
+  } finally {
+    if (prior === undefined) delete process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    else process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = prior;
+  }
+});
+
+test("semantic compaction marks missing provider usage unknown and cancels", async () => {
+  const prior = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+  process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = "20000";
+  try {
+    const h = setup({ harnessProfile: true, compactionMode: "semantic" });
+    const result = await h.handlers.session_before_compact({ preparation: { firstKeptEntryId: "kept", tokensBefore: 100,
+      messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "Earlier counterexample" }] }] } },
+    { model: { id: "scripted", maxTokens: 64 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
+      stopReason: "stop", content: [{ type: "text", text: "summary" }] }) }) } });
+    assert.deepEqual(result, { cancel: true });
+    assert.match(readFileSync(join(h.root, "harness", "provider-token-budget.jsonl"), "utf8"), /"event":"unmeasured_usage"/);
+  } finally {
+    if (prior === undefined) delete process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    else process.env.PI_PROVIDER_MAX_REPORTED_TOKENS = prior;
+  }
+});
+
+test("semantic context keeps earlier evidence unchanged across normal turns", () => {
+  const h = setup({ harnessProfile: true, compactionMode: "semantic" });
+  const old = { role: "user", content: [{ type: "text", text: "DISPROVED_HYPOTHESIS".repeat(500) }] };
+  const recent = { role: "user", content: [{ type: "text", text: "latest observation" }] };
+  const first = h.handlers.context({ messages: [old, recent] }, { model: { contextWindow: 2048 } }).messages;
+  const second = h.handlers.context({ messages: [old, recent] }, { model: { contextWindow: 2048 } }).messages;
+  assert.ok(first.includes(old));
+  assert.ok(second.includes(old));
+});
+
 test("TypeScript orchestration stages then controls native settlement and projection", async () => {
   const root = mkdtempSync(join(tmpdir(), "ts-policy-"));
   const h = setup({ root, harnessProfile: true, orchestrationTs: true });
@@ -445,7 +520,7 @@ test("the run opens with the replaced system prompt and a state message with an 
   assert.doesNotMatch(textOf(opened.message.content), /\{\{|Last batch/);
   assert.equal(opened.message.content[1].type, "image");
   assert.deepEqual(Object.keys(tool().parameters.properties), ["code"]);
-  assert.deepEqual(handlers.session_before_compact(), { cancel: true });
+  assert.deepEqual(await handlers.session_before_compact(), { cancel: true });
 });
 
 test("state digest occupies its optional slot once after an action", async () => {

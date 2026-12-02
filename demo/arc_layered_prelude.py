@@ -99,7 +99,7 @@ class _CallableToolModule(types.ModuleType):
         raise TypeError("'%s' module is not callable" % self.__name__)
 
 
-_LIVE_KEYS = ("current_frame", "previous_frame", "history", "transitions", "last_transition",
+_LIVE_KEYS = ("current_frame", "previous_frame", "history", "transitions", "all_history", "all_transitions", "last_transition",
               "last_action", "last_action_result", "valid_actions", "harness_state")
 
 
@@ -766,12 +766,23 @@ def _frame(entry):
 
 def _bind():
     ns = _S["ns"]
-    history = [HistoryEntry(e["action"], _frame(e), e["changed"], e["hash"]) for e in _H]
-    transitions = [Transition(t["action"], _frame(t["before"]), _frame(t["after"]), dict(t["result"])) for t in _T]
+    level = _H[-1]["raw"]["level"]
+    previous_level = _S.get("bound_level")
+    if previous_level is not None and previous_level != level:
+        # Only Agent-created cell names are ephemeral. Preserve runtime bindings,
+        # persistent memo, mounted tools and their modules across the boundary.
+        for name in _S.get("temporary_names", ()):
+            ns.pop(name, None)
+        _S.pop("temporary_names", None)
+    _S["bound_level"] = level
+    all_history = [HistoryEntry(e["action"], _frame(e), e["changed"], e["hash"]) for e in _H]
+    all_transitions = [Transition(t["action"], _frame(t["before"]), _frame(t["after"]), dict(t["result"])) for t in _T]
+    history = [entry for entry in all_history if entry.level == level]
+    transitions = [entry for entry in all_transitions if entry.before_frame.level == level and entry.after_frame.level == level]
     last = transitions[-1] if transitions else None
     harness = dict(_S.get("harness") or {})
     live = dict(current_frame=_frame(_H[-1]), previous_frame=last.before_frame if last else None,
-                history=history, transitions=transitions, last_transition=last,
+                history=history, transitions=transitions, all_history=all_history, all_transitions=all_transitions, last_transition=last,
                 last_action=last.action if last else None, last_action_result=dict(_S["last_result"]),
                 valid_actions=list(_S["valid"]), harness_state=harness)
     ns.update(live)
@@ -2180,6 +2191,7 @@ def _cell(req):
                 "decorated_tools": [], "type_card": _build_type_card(ns),
                 "model": _model_summary()}
     ns.pop("result", None)
+    reserved_names = set(ns)
     out, value, error = io.StringIO(), None, None
     startup_note = _S.pop("startup_error", None)
     if startup_note:
@@ -2235,6 +2247,7 @@ def _cell(req):
         error = "".join(traceback.format_list(frames)) + "%s: %s" % (type(problem).__name__, problem)
         hint = _introspective_hint(problem, ns)
         if hint: error += "\n" + hint
+    _S.setdefault("temporary_names", set()).update(set(ns) - reserved_names - set(mounted_decorated))
     memo = ns.get("memo")
     if isinstance(memo, dict):
         serializable = {}

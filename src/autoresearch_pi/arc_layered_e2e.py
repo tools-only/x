@@ -302,7 +302,10 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         if agent_dir is None:
             agent_dir = root / ".pi-agent"
             agent_dir.mkdir(exist_ok=True)
-            (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}) + "\n", encoding="utf-8")
+            semantic_compaction = ((extension_env or {}).get("ARC_LAYERED_COMPACTION_MODE") == "semantic"
+                                   and max_reported_tokens is not None and not benchmark_only
+                                   and pi_env.get("PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE") != "parent_provider_requests")
+            (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": semantic_compaction}}) + "\n", encoding="utf-8")
             if provider_extension is None:
                 settings = resolve_model_settings(env)
                 pi_env["OPENAI_API_BASE"], pi_env["OPENAI_API_KEY"] = str(settings["base_url"]), str(settings["api_key"])
@@ -704,6 +707,7 @@ def main() -> None:
     wall.add_argument("--no-wall-limit", dest="wall_seconds", action="store_const", const=None,
                       help="Disable only the overall wall deadline; preserve action, token and idle limits")
     parser.add_argument("--segment-seconds", type=float, default=1_000_000.0)
+    parser.add_argument("--compaction-mode", choices=("legacy", "semantic"), default="legacy")
     parser.add_argument("--no-image", action="store_true")
     parser.add_argument("--fresh-level-session", action="store_true")
     parser.add_argument("--dotenv-root", type=Path, default=PROJECT_ROOT)
@@ -711,7 +715,9 @@ def main() -> None:
     parser.add_argument("--watchdog-max-tokens", type=int, default=None)
     parser.add_argument("--watchdog-no-level-seconds", type=float, default=None)
     args = parser.parse_args()
-    extension_env = {"ARC_LAYERED_NO_IMAGE": "1"} if args.no_image else None
+    extension_env = {"ARC_LAYERED_COMPACTION_MODE": args.compaction_mode}
+    if args.no_image:
+        extension_env["ARC_LAYERED_NO_IMAGE"] = "1"
     path = run_arc_layered_e2e(args.root, game=args.game, arc_root=args.arc_root, pi_provider=args.provider, pi_model=args.model,
                                config=args.config, profile=args.profile, provider_extension=args.provider_extension, agent_dir=args.agent_dir,
                                thinking=args.thinking, max_actions=args.max_actions, max_reported_tokens=args.max_reported_tokens,
