@@ -241,8 +241,11 @@ def _sync_work(req, rebuild=False):
         if model_source:
             try:
                 _S["model_module"] = mod = _load("work/model.py", model_source)
-                model.update({name: getattr(mod, name) for name in ("state_key", "predict", "is_fatal")
+                model.update({name: getattr(mod, name) for name in ("state_key", "predict", "is_fatal",
+                                                                      "initial_state", "step", "render", "candidate_actions")
                               if callable(getattr(mod, name, None))})
+                model["mode"] = ("state" if all(name in model for name in ("initial_state", "step", "render"))
+                                 else "direct" if "predict" in model else "invalid")
                 tested = correct = 0
                 by_level = {}
                 last_fail = None
@@ -812,7 +815,7 @@ def _normalize_action(item):
 
 def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_full_reset=False,
                    skip_known_noops=False, force=False, stop_on_noop=True, replay_prefix=False,
-                   confirm_reset=False):
+                   confirm_reset=False, use_model_guard=True):
     # Confirmation keywords are accepted for older scripts.
     if _S.get("forbid_actions"):
         raise PermissionError("submit_actions is disabled during evolution review; inspect state/transitions or define @tool helpers only")
@@ -1000,6 +1003,23 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         else:
             actor_origin = "solver_voluntary"
         forecast = _forecast(before, label)
+        guard = (_verified_world_model(before) if use_model_guard and not replay_prefix
+                 and call["action"] != "RESET" else None)
+        guard_next, guard_status, guard_predicted, guard_error = None, None, None, None
+        if guard:
+            model = _S["model"]
+            try:
+                if model["mode"] == "state":
+                    guard_next, guard_status = _model_step(model, guard["state"], label)
+                    if guard_status != "unknown":
+                        guard_predicted = model["render"](guard_next)
+                elif "predict" in forecast:
+                    guard_predicted, guard_status = forecast["predict"], "ok"
+                else:
+                    guard_status = "unknown"
+            except BaseException as exc:
+                guard_status = "unknown"
+                guard_error = "%s: %s" % (type(exc).__name__, exc)
         reply = _rpc({"t": "act", "call": call, "expect": repr(expect) if expect is not None else None})
         if "stopped" in reply:
             reason = reply["stopped"]
@@ -1061,6 +1081,30 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             if comparable and suggested == label and plan_index + 1 < len(plan) and not level_changed:
                 _S["branch_probe"] = (name, plan, plan_index + 1, _H[-1]["raw"]["level"], _H[-1]["hash"], tuple(_S["valid"]))
         lines[-1] += _echo(fact)
+        if guard:
+            if guard_status == "unknown":
+                reason = "world_model_unknown"
+                _rpc({"t": "model_stop", "reason": reason})
+                _S["model"]["validation"] = None
+                lines[-1] += "  <- world_model_unknown%s; batch stopped" % (
+                    ": " + guard_error[:120] if guard_error else "")
+                break
+            difference = _model_differences(guard_predicted, _H[-1]["grids"][-1], before["grids"][-1])
+            status_error = _model_status_error(guard_status, before, _H[-1])
+            if difference.get("error") or difference["diff_count"] or status_error:
+                reason = "world_model_mismatch"
+                _rpc({"t": "model_stop", "reason": reason})
+                _S["model"]["validation"] = None
+                lines[-1] += "  <- world_model_mismatch diff_count=%s sample_diffs=%s%s" % (
+                    difference.get("diff_count"), difference.get("sample_diffs", [])[:4],
+                    " reason=" + (difference.get("error") or status_error) if difference.get("error") or status_error else "")
+                break
+            guard["state"] = guard_next
+            guard.update(history_len=len(_H), hash=_H[-1]["hash"], level=_H[-1]["raw"]["level"])
+            if level_changed:
+                _S["model"]["validation"] = None
+        elif _S.get("model"):
+            _S["model"]["validation"] = None
         if replay_prefix and _H[-1]["hash"] != replay_expected:
             reason = "REPLAY_DIVERGENCE"
             lines[-1] += "  <- REPLAY_DIVERGENCE: expected %s, observed %s" % (replay_expected, _H[-1]["hash"])
@@ -1198,6 +1242,237 @@ def _off(predicted, actual, before=None):
     except BaseException:
         _note("model.predict must return a grid or sparse changed-cell dict; got %s" % type(predicted).__name__)
         return None
+
+
+def _model_differences(predicted, actual, before=None):
+    """Compare a model grid with a real frame; -1 is an explicit wildcard."""
+    try:
+        actual = _cells(actual)
+        diffs = []
+        if isinstance(predicted, dict):
+            if before is None:
+                raise ValueError("sparse predictions need a previous frame")
+            for key, expected in predicted.items():
+                if (not isinstance(key, tuple) or len(key) != 2 or
+                        not all(type(pos) is int for pos in key) or
+                        not (0 <= key[0] < len(actual) and 0 <= key[1] < len(actual[key[0]])) or
+                        type(expected) is not int):
+                    raise ValueError("invalid sparse prediction cell")
+            positions = {(r, c) for r, row in enumerate(actual) for c, value in enumerate(row)
+                         if value != before[r][c]} | set(predicted)
+            cells = ((r, c, predicted.get((r, c), before[r][c]), actual[r][c]) for r, c in sorted(positions))
+        else:
+            rows = _cells(predicted)
+            if (len(rows) != len(actual) or any(len(row) != len(actual[r]) for r, row in enumerate(rows))):
+                raise ValueError("model render shape differs from the current frame")
+            cells = ((r, c, value, actual[r][c]) for r, row in enumerate(rows) for c, value in enumerate(row))
+        count = 0
+        for r, c, expected, observed in cells:
+            if type(expected) is not int:
+                raise ValueError("model render values must be integers")
+            if expected != -1 and expected != observed:
+                count += 1
+                if len(diffs) < 8:
+                    diffs.append({"row": r, "col": c, "expected": expected, "actual": observed})
+        return {"diff_count": count, "sample_diffs": diffs}
+    except (TypeError, ValueError, IndexError, KeyError) as exc:
+        return {"error": "%s: %s" % (type(exc).__name__, exc)}
+
+
+def _model_level_trace():
+    if not _H:
+        return None, []
+    latest = _H[-1]["raw"]
+    level, completed = latest["level"], latest["levels_completed"]
+    last_boundary = max((index for index, entry in enumerate(_H)
+                         if entry["action"] == "RESET" or entry["raw"]["level"] != level
+                         or entry["raw"]["levels_completed"] != completed), default=-1)
+    start = last_boundary if last_boundary >= 0 and _H[last_boundary]["action"] == "RESET" else last_boundary + 1
+    initial = _H[start] if start < len(_H) else None
+    eligible = {id(entry) for entry in _H[start:]}
+    trace = [t for t in _T if t["before"]["raw"]["level"] == level
+             and t["after"]["raw"]["level"] == level
+             and t["before"]["raw"]["levels_completed"] == completed
+             and t["after"]["raw"]["levels_completed"] == completed
+             and id(t["before"]) in eligible]
+    return initial, trace
+
+
+def _model_step(model, state, label):
+    result = model["step"](state, label)
+    if not isinstance(result, (list, tuple)) or len(result) != 2:
+        raise ValueError("model.step must return (next_state, status)")
+    nxt, status = result
+    if status not in ("ok", "win", "game_over", "unknown"):
+        raise ValueError("model.step returned an unknown status")
+    hash(nxt)
+    return nxt, status
+
+
+def _model_status_error(status, before, after):
+    if status == "unknown":
+        return "unknown model transition"
+    won = (after["raw"]["levels_completed"] > before["raw"]["levels_completed"]
+           or after["raw"]["state"] == "WIN")
+    died = after["raw"]["state"] == "GAME_OVER"
+    if (status == "win") != won or (status == "game_over") != died:
+        return "model status=%s, actual=%s" % (status, "win" if won else "game_over" if died else "ok")
+    return None
+
+
+def test_world_model():
+    """Replay recorded transitions from this level, giving the first concrete counterexample."""
+    model = _S.get("model") or {}
+    model["validation"] = None
+    report = {"passed": False, "checked": 0, "exact": 0, "first_mismatch": None}
+    if not model.get("source"):
+        report["error"] = "no_model"
+        return report
+    if model.get("error") or model.get("mode") == "invalid":
+        report["error"] = model.get("error") or "model needs initial_state/step/render or predict"
+        return report
+    initial, trace = _model_level_trace()
+    if initial is None:
+        report["error"] = "no_frame"
+        return report
+    state = None
+    if model["mode"] == "state":
+        try:
+            state = model["initial_state"](_frame(initial))
+            hash(state)
+            initial_diff = _model_differences(model["render"](state), initial["grids"][-1])
+            if initial_diff.get("error") or initial_diff["diff_count"]:
+                report["first_mismatch"] = {"step": initial["raw"]["step"], "action": "<initial>", **initial_diff}
+                return report
+        except BaseException as exc:
+            report["error"] = "initial_state/render: %s: %s" % (type(exc).__name__, exc)
+            return report
+    for t in trace:
+        if t["action"] == "RESET":
+            if model["mode"] == "state":
+                try:
+                    state = model["initial_state"](_frame(t["after"]))
+                    hash(state)
+                except BaseException as exc:
+                    report["error"] = "initial_state after RESET: %s: %s" % (type(exc).__name__, exc)
+                    return report
+            continue
+        report["checked"] += 1
+        try:
+            if model["mode"] == "state":
+                state, status = _model_step(model, state, t["action"])
+                if status == "unknown":
+                    report["first_mismatch"] = {"step": t["after"]["raw"]["step"], "action": t["action"],
+                                                "diff_count": None, "sample_diffs": [], "reason": "unknown"}
+                    return report
+                predicted = model["render"](state)
+                status_error = _model_status_error(status, t["before"], t["after"])
+            else:
+                predicted = model["predict"](_frame(t["before"]), t["action"])
+                status_error = None
+            difference = _model_differences(predicted, t["after"]["grids"][-1], t["before"]["grids"][-1])
+        except BaseException as exc:
+            report["error"] = "model transition: %s: %s" % (type(exc).__name__, exc)
+            return report
+        if difference.get("error") or difference["diff_count"] or status_error:
+            report["first_mismatch"] = {"step": t["after"]["raw"]["step"], "action": t["action"],
+                                        "diff_count": difference.get("diff_count"),
+                                        "sample_diffs": difference.get("sample_diffs", []),
+                                        **({"reason": difference.get("error") or status_error}
+                                           if difference.get("error") or status_error else {})}
+            return report
+        report["exact"] += 1
+    report["passed"] = report["checked"] > 0
+    if not report["passed"]:
+        report["error"] = "no_transition_evidence"
+    model["validation"] = {"report": report, "state": state, "history_len": len(_H),
+                           "hash": _H[-1]["hash"], "level": _H[-1]["raw"]["level"]} if report["passed"] else None
+    return report
+
+
+def _verified_world_model(before):
+    model = _S.get("model") or {}
+    check = model.get("validation")
+    return (check if check and check["report"]["passed"] and check["history_len"] == len(_H)
+            and check["hash"] == before["hash"] and check["level"] == before["raw"]["level"] else None)
+
+
+def plan_with_model(goal="win", max_nodes=20000, max_depth=64, timeout_s=10):
+    """Search the Agent-authored model in a disposable host kernel; never execute the path."""
+    if goal not in ("win", "unknown"):
+        raise ValueError("goal must be win or unknown")
+    if type(max_nodes) is not int or not 1 <= max_nodes <= 20000:
+        raise ValueError("max_nodes must be in 1..20000")
+    if type(max_depth) is not int or not 1 <= max_depth <= 64:
+        raise ValueError("max_depth must be in 1..64")
+    if (not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool)
+            or not 0 < timeout_s <= 10):
+        raise ValueError("timeout_s must be in (0, 10]")
+    report = test_world_model()
+    if not report["passed"] or (_S.get("model") or {}).get("mode") != "state":
+        return {"found": False, "goal": goal, "actions": [], "nodes_expanded": 0,
+                "elapsed_ms": 0, "reason": "model_not_verified"}
+    reply = _rpc({"t": "plan_model", "goal": goal, "max_nodes": max_nodes,
+                  "max_depth": max_depth, "timeout_s": timeout_s})
+    if "plan" in reply:
+        return reply["plan"]
+    return {"found": False, "goal": goal, "actions": [], "nodes_expanded": 0,
+            "elapsed_ms": 0, "reason": str(reply.get("error") or "planner_unavailable")[:160]}
+
+
+def _plan_model_local(goal, max_nodes, max_depth, timeout_s):
+    import itertools, time
+    from collections import deque
+    started = time.monotonic()
+    def result(found, actions, nodes, reason=None):
+        answer = {"found": found, "goal": goal, "actions": actions, "nodes_expanded": nodes,
+                  "elapsed_ms": round((time.monotonic() - started) * 1000)}
+        if reason:
+            answer["reason"] = reason
+        return answer
+    report = test_world_model()
+    model = _S.get("model") or {}
+    if not report["passed"] or model.get("mode") != "state":
+        return result(False, [], 0, "model_not_verified")
+    state = model["validation"]["state"]
+    queue = deque([(state, [])])
+    seen = {state}
+    nodes, depth_limited = 0, False
+    while queue:
+        if time.monotonic() - started >= timeout_s:
+            return result(False, [], nodes, "timeout")
+        if nodes >= max_nodes:
+            return result(False, [], nodes, "node_limit")
+        current, path = queue.popleft()
+        nodes += 1
+        if len(path) >= max_depth:
+            depth_limited = True
+            continue
+        try:
+            raw_actions = (model["candidate_actions"](current) if "candidate_actions" in model
+                           else [a for a in _S["valid"] if a not in ("RESET", "UNDO", "MOUSE")])
+            candidates = list(itertools.islice(iter(raw_actions), 65))
+            if len(candidates) > 64:
+                return result(False, [], nodes, "too_many_candidates")
+            for raw in candidates:
+                action = _normalize_action(raw)
+                name = action["action"]
+                if (name not in _S["valid"] or name in ("RESET", "UNDO")
+                        or name == "MOUSE" and (type(action.get("x")) is not int or type(action.get("y")) is not int)):
+                    continue
+                label = name if name != "MOUSE" else "MOUSE(x=%s,y=%s)" % (action["x"], action["y"])
+                nxt, status = _model_step(model, current, label)
+                steps = path + [_call_of(label)]
+                if status == goal:
+                    return result(True, steps, nodes)
+                if status in ("unknown", "win", "game_over"):
+                    continue
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append((nxt, steps))
+        except BaseException as exc:
+            return result(False, [], nodes, "model_error: %s: %s" % (type(exc).__name__, exc))
+    return result(False, [], nodes, "depth_limit" if depth_limited else "no_path")
 
 
 def _changed_positions(before, after):
@@ -1845,7 +2120,8 @@ def _mkdir(path, *args, **kwargs):
 
 _os_makedirs, _os_mkdir = os.makedirs, os.mkdir
 os.makedirs, os.mkdir = _makedirs, _mkdir
-_API = dict(open=_open, submit_actions=submit_actions, diff=diff, ascii=ascii, frames_of=frames_of,
+_API = dict(open=_open, submit_actions=submit_actions, test_world_model=test_world_model,
+            plan_with_model=plan_with_model, diff=diff, ascii=ascii, frames_of=frames_of,
             anim_summary=anim_summary, frame_diff=frame_diff, segment=segment, gameplay_changed=gameplay_changed,
             tool=tool, harness=_Harness())
 
@@ -1855,7 +2131,10 @@ def _model_summary():
     if not model.get("source"):
         return None
     return {
-        "funcs": [name for name in ("state_key", "predict", "is_fatal") if name in model],
+        "funcs": [name for name in ("state_key", "predict", "is_fatal", "initial_state", "step", "render",
+                                      "candidate_actions") if name in model],
+        "mode": model.get("mode"),
+        "verified": bool(model.get("validation")),
         "tested": model.get("tested"),
         "correct": model.get("correct"),
         "by_level": model.get("by_level", {}),
@@ -2117,6 +2396,7 @@ def _cell(req):
     if fresh:
         names = dict(vars(builtins), open=_open)
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
+                    "test_world_model": test_world_model, "plan_with_model": plan_with_model,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
                     "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness(),
                     "memo": {}}
@@ -2144,6 +2424,10 @@ def _cell(req):
             _S["startup_error"] = "[startup] work/startup.py failed: %s: %s" % (type(exc).__name__, exc)
     _sync_work(req, bool(req["new_history"]))
     _bind()
+    if req.get("plan_model") is not None:
+        args = req["plan_model"]
+        return {"plan": _plan_model_local(args["goal"], args["max_nodes"],
+                                           args["max_depth"], args["timeout_s"])}
     if req.get("read_state_tool"):
         name = req.get("state_tool")
         entry = (_S.get("lib") or {}).get(name)

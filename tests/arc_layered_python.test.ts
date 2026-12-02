@@ -413,6 +413,135 @@ test("sparse predictions score changed cells and report per-level evidence", asy
   assert.match(report.text, /'1': \{'tested': 2, 'correct': 1\}/);
 });
 
+test("world model replay reports the first real mismatch and does not count missing evidence as a pass", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-replay-")), "work");
+  const { python } = await session({ workDir });
+  const model = [
+    "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+    "def step(state, action): return (state[1:] + state[:1], 'ok') if action == 'UP' else (state, 'ok')",
+    "def render(state): return state",
+  ].join("\n");
+  try {
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': False.*'checked': 0/);
+    writeFileSync(join(workDir, "model.py"), model);
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': False.*'checked': 0/);
+    await python.run("submit_actions('UP')");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': True.*'checked': 1.*'exact': 1/);
+    writeFileSync(join(workDir, "model.py"), model.replace("state[1:] + state[:1]", "state"));
+    const mismatch = await python.run("print(test_world_model())");
+    assert.match(mismatch.text, /'passed': False.*'checked': 1.*'first_mismatch': \{'step': 1, 'action': 'UP', 'diff_count': 2/);
+    assert.match(mismatch.text, /'sample_diffs': \[/);
+  } finally { python.close(); }
+});
+
+test("world model replay starts anew after RESET on the same level", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-reset-")), "work");
+  const { python } = await session({ workDir });
+  writeFileSync(join(workDir, "model.py"), [
+    "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+    "def step(state, action): return (state, 'ok')",
+    "def render(state): return state",
+  ].join("\n"));
+  try {
+    await python.run("submit_actions('UP', use_model_guard=False)");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': False.*'first_mismatch': \{'step': 1/);
+    await python.run("submit_actions('RESET', use_model_guard=False)");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': False.*'checked': 0/);
+    await python.run("submit_actions('DOWN', use_model_guard=False)");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': True.*'checked': 1/);
+  } finally { python.close(); }
+});
+
+test("world model mismatch stops an action batch at its first contradicted frame", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-stop-")), "work");
+  const { python, bridge } = await session({ workDir });
+  writeFileSync(join(workDir, "model.py"), [
+    "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+    "def step(state, action): return (state, 'ok')",
+    "def render(state): return state",
+  ].join("\n"));
+  try {
+    await python.run("submit_actions('DOWN')");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': True/);
+    const stopped = await python.run("print(submit_actions(['UP', 'UP'], stop_on_noop=False))");
+    assert.equal(bridge.used, 2);
+    assert.equal(stopped.acted?.executed, 1);
+    assert.equal(stopped.acted?.stop_reason, "world_model_mismatch");
+    assert.match(stopped.text, /world_model_mismatch.*diff_count=/);
+  } finally { python.close(); }
+});
+
+test("world model unknown permits one probe and a stale model cannot keep its old guard", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-unknown-")), "work");
+  const { python, bridge } = await session({ workDir });
+  const model = [
+    "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+    "def step(state, action):",
+    "    if action == 'UP': return (state, 'unknown')",
+    "    return (state, 'ok')",
+    "def render(state): return state",
+  ].join("\n");
+  writeFileSync(join(workDir, "model.py"), model);
+  try {
+    await python.run("submit_actions('DOWN')");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': True/);
+    const unknown = await python.run("print(submit_actions(['UP', 'DOWN'], stop_on_noop=False))");
+    assert.equal(unknown.acted?.executed, 1);
+    assert.equal(unknown.acted?.stop_reason, "world_model_unknown");
+    assert.equal(bridge.used, 2);
+    writeFileSync(join(workDir, "model.py"), model.replace("return (state, 'ok')", "return (state[1:] + state[:1], 'ok')"));
+    const afterEdit = await python.run("print(test_world_model())");
+    assert.match(afterEdit.text, /'passed': False/);
+    const bypass = await python.run("print(submit_actions('UP', use_model_guard=False))");
+    assert.equal(bypass.acted?.executed, 1);
+    assert.equal(bridge.used, 3);
+  } finally { python.close(); }
+});
+
+test("bounded world model search returns an Agent-chosen plan without environment actions", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-bfs-")), "work");
+  const { python, bridge } = await session({ workDir });
+  writeFileSync(join(workDir, "model.py"), [
+    "def initial_state(frame): return (tuple(tuple(row) for row in frame.grid), 0)",
+    "def step(state, action):",
+    "    grid, count = state",
+    "    return ((grid, count + 1), 'win' if count > 0 else 'ok') if action == 'UP' else (state, 'ok')",
+    "def render(state): return state[0]",
+  ].join("\n"));
+  try {
+    await python.run("submit_actions('DOWN')");
+    const report = await python.run("print(test_world_model()); print(plan_with_model(max_nodes=20, timeout_s=1))");
+    assert.match(report.text, /'passed': True/);
+    assert.match(report.text, /'found': True.*'actions': \['UP', 'UP'\]/);
+    assert.equal(bridge.used, 1);
+    const limited = await python.run("print(plan_with_model(max_nodes=1, max_depth=1, timeout_s=1))");
+    assert.match(limited.text, /'found': False.*'reason': 'node_limit'/);
+    assert.equal(bridge.used, 1);
+  } finally { python.close(); }
+});
+
+test("a timed out world model search leaves the main Python kernel usable", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-timeout-")), "work");
+  const { python } = await session({ workDir });
+  writeFileSync(join(workDir, "model.py"), [
+    "import time",
+    "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+    "def step(state, action):",
+    "    if action == 'UP': time.sleep(60)",
+    "    return (state, 'ok')",
+    "def render(state): return state",
+    "def candidate_actions(state): return ['UP']",
+  ].join("\n"));
+  try {
+    await python.run("submit_actions('DOWN')");
+    const started = Date.now();
+    const timed = await python.run("print(plan_with_model(timeout_s=0.1))");
+    assert.ok(Date.now() - started < 8000);
+    assert.match(timed.text, /'reason': 'timeout'/);
+    assert.match((await python.run("print(17)")).text, /17/);
+  } finally { python.close(); }
+});
+
 test("a repeated unchanged action lists tried and untried discrete actions", async () => {
   const { python } = await session();
   await python.run("submit_actions('DOWN', stop_on_noop=False)");

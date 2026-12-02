@@ -153,7 +153,7 @@ class Kernel:
                                    "wait_ms": round(self.waited * 1000),
                                    "compute_ms": round((self.limits["timeout_ms"] / 1000 - self.budget) * 1000)}})
             reply = self.next_cell()
-        elif kind in ("act", "file", "review", "harness", "publish_tool"):
+        elif kind in ("act", "file", "review", "harness", "publish_tool", "plan_model", "model_stop"):
             waited = time.monotonic()
             self.emit({"event": "request", "data": frame})
             message = self.incoming.get()
