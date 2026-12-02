@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check:boundaries": "node tools/check_core_boundaries.mjs"
+    "check:boundaries": "node tools/check_core_boundaries.mjs",
+    "check:harness-types": "tsc -p tsconfig.harness.json"
   },
   "dependencies": {
     "@antonz/python-wasi": "3.12.0",

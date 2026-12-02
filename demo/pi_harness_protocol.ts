@@ -381,7 +381,7 @@ export function normalizeCapabilityRequest(input: unknown): CapabilityRequest {
 	}
 	if (!decision || typeof decision !== "object" || Array.isArray(decision)) throw new Error("capability request.decision is required for research");
 	const normalizedDecision: DecisionBasis = {
-		basis_refs: Array.isArray(decision.basis_refs) ? [...new Set(decision.basis_refs.map(String).map((item: string) => item.trim()).filter(Boolean))] : [],
+		basis_refs: Array.isArray(decision.basis_refs) ? [...new Set((decision.basis_refs as unknown[]).map(String).map(item => item.trim()).filter(Boolean))] : [],
 		reason: requiredText(decision.reason, "decision.reason"),
 		expected: requiredText(decision.expected, "decision.expected"),
 	};
@@ -403,7 +403,7 @@ export function normalizeCapabilityRequest(input: unknown): CapabilityRequest {
 				question: requiredText(goal.question, "goal.question"),
 				use_when: requiredText(goal.use_when, "goal.use_when"),
 				check: requiredText(goal.check, "goal.check"),
-				context_refs: Array.isArray(goal.context_refs) ? [...new Set(goal.context_refs.map(String).map((item: string) => item.trim()).filter(Boolean))] : [],
+				context_refs: Array.isArray(goal.context_refs) ? [...new Set((goal.context_refs as unknown[]).map(String).map(item => item.trim()).filter(Boolean))] : [],
 			},
 			decision: normalizedDecision,
 		};

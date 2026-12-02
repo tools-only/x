@@ -101,7 +101,7 @@ def _start_bridge(root: Path, *, arc_root: Path, game: str, max_actions: int | N
         [str(Path(__file__).resolve().parent.parent), *(str(path.resolve()) for path in bridge_module_paths), env.get("PYTHONPATH", "")])
     launch_id, action_token = secrets.token_hex(16), secrets.token_urlsafe(32)
     command = [str(arc_python), "-m", "autoresearch_pi.arc_agi_3_bridge", "--root", str(root),
-               "--game", game, "--port", "0"]
+               "--game", game, "--port", "0", "--allow-explicit-reset"]
     if replay_from is not None:
         command.extend(("--replay-actions", str(replay_from)))
     if max_actions is not None:

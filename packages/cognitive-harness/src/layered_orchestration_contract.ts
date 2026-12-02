@@ -1,5 +1,5 @@
 export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
-import type { Json, ExactRef, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
+import type { Json, ExactRef, Policy, PolicyResult } from "./layered_orchestration_abi.js";
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
 export const SOURCE_BYTES = 12 * 1024;
@@ -11,7 +11,8 @@ const invalid = (field: string): never => { throw Error(`Invalid orchestration $
 // Read descriptors so checking the output does not invoke accessors.
 function json(value: unknown, seen = new Set<object>(), depth = 0): Json {
   if (depth > 64) return invalid("JSON depth");
-  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (value === null) return null;
+  if (typeof value === "boolean" || typeof value === "string") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "object" || seen.has(value)) return invalid("JSON value");
   const array = Array.isArray(value);
@@ -67,11 +68,10 @@ export function validateResult(raw: unknown): PolicyResult {
       "resetPolicy", "minUntriedBeforeReset", "minDiscoveryFollowups",
       "blockKnownNoop", "blockKnownFatalEdge", "preflightTools", "hardFatalGuard",
     ]);
-    if (guards.resetPolicy !== undefined && !["normal", "confirm_only", "avoid_unless_dead"].includes(String(guards.resetPolicy))) return invalid("guards.resetPolicy");
-    for (const [k, hi] of [["minUntriedBeforeReset", 16], ["minDiscoveryFollowups", 5]] as const) {
-      const v = guards[k];
-      if (v !== undefined && (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0 || v > hi)) return invalid(`guards.${k}`);
-    }
+    // Older reducers may still return these fields. They have no effect on the effective policy.
+    delete guards.resetPolicy;
+    delete guards.minUntriedBeforeReset;
+    delete guards.minDiscoveryFollowups;
     for (const k of ["blockKnownNoop", "blockKnownFatalEdge", "hardFatalGuard"] as const) {
       if (guards[k] !== undefined && typeof guards[k] !== "boolean") return invalid(`guards.${k}`);
     }
@@ -85,9 +85,6 @@ export type HostBounds = {
   maxActionsPerPass: number; maxActionsPerCall: number; remainingPassActions: number;
 };
 export type EffectiveGuards = {
-  resetPolicy: NonNullable<ActionGuards["resetPolicy"]>;
-  minUntriedBeforeReset: number;
-  minDiscoveryFollowups: number;
   blockKnownNoop: boolean;
   blockKnownFatalEdge: boolean;
   preflightTools: ExactRef[];
@@ -129,9 +126,6 @@ export function resolvePolicy(policy: Policy, index: ExactRef[], bounds: HostBou
   const maxActionsPerPass = Math.min(bounds.maxActionsPerPass, flow.maxActionsPerPass ?? bounds.maxActionsPerPass);
   const spent = Math.max(0, bounds.maxActionsPerPass - bounds.remainingPassActions);
   const resolvedGuards: EffectiveGuards | undefined = guards ? {
-    resetPolicy: guards.resetPolicy ?? "normal",
-    minUntriedBeforeReset: guards.minUntriedBeforeReset ?? 0,
-    minDiscoveryFollowups: guards.minDiscoveryFollowups ?? 1,
     blockKnownNoop: guards.blockKnownNoop ?? false,
     blockKnownFatalEdge: guards.blockKnownFatalEdge ?? false,
     preflightTools: resolve("tool", guards.preflightTools ?? []).filter(ref => bounds.componentsAllowed.includes(ref.name)),

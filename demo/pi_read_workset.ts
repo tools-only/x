@@ -144,7 +144,7 @@ function createWorkset(rootInput: string) {
             const dependencyRefs = dependencies();
             const current = [...pages.values()].filter(page => !page.superseded_by &&
                 ((!page.agent_acknowledged && !page.diagnostic_expired) || dependencyRefs.has(page.ref) || actual.some(p => p.ref === page.ref
-                    && p.offset === page.offset && p.end === page.end && p.sha256 === page.sha256))).map(page => {
+                    && p.offset === page.offset && p.end === page.end && p.sha256 === page.sha256))).map<Row & { state: string; verified: boolean }>(page => {
                 const included = available ? actual.some(p => p.ref === page.ref && p.offset === page.offset
                     && p.end === page.end && p.sha256 === page.sha256) : null;
                 Object.assign(page, { included_in_payload: included, exposure_epoch: exposureEpoch });

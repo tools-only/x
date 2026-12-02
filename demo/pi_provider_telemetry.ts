@@ -278,9 +278,9 @@ function stringChars(value: unknown, seen = new Set<object>()): number {
 	if (typeof value === "string") return value.length;
 	if (!value || typeof value !== "object" || seen.has(value)) return 0;
 	seen.add(value);
-	if (Array.isArray(value)) return value.reduce((total, item) => total + stringChars(item, seen), 0);
+	if (Array.isArray(value)) return value.reduce<number>((total, item) => total + stringChars(item, seen), 0);
 	return Object.values(value as Record<string, unknown>)
-		.reduce((total, item) => total + stringChars(item, seen), 0);
+		.reduce<number>((total, item) => total + stringChars(item, seen), 0);
 }
 
 function roleCounts(messages: unknown[]): Record<string, number> {
@@ -337,8 +337,8 @@ function payloadStats(payload: unknown): Record<string, unknown> {
 		max_tokens: typeof value.max_tokens === "number"
 			? value.max_tokens
 			: typeof value.max_completion_tokens === "number" ? value.max_completion_tokens : undefined,
-		reasoning_effort: value.reasoning_effort ?? value.reasoning?.effort ?? null,
-		enable_thinking: value.enable_thinking ?? value.chat_template_kwargs?.enable_thinking ?? null,
+		reasoning_effort: value.reasoning_effort ?? (value.reasoning as { effort?: unknown } | null | undefined)?.effort ?? null,
+		enable_thinking: value.enable_thinking ?? (value.chat_template_kwargs as { enable_thinking?: unknown } | null | undefined)?.enable_thinking ?? null,
 		message_count: messages.count,
 		message_json_chars: messages.json_chars,
 		message_string_chars: messages.string_chars,

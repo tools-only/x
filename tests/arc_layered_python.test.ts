@@ -28,7 +28,7 @@ class FakeBridge {
 
 const config = (extra: Partial<LayeredConfig> = {}): LayeredConfig => ({ numericGrid: true, undo: false,
   timeoutMs: 30000, outputChars: 4096, maxActionsPerCall: 16, workDir: join(mkdtempSync(join(tmpdir(), "layered-")), "work"),
-  competition: false, expect: true, graph: true, ...extra });
+  expect: true, graph: true, ...extra });
 
 async function session(extra: Partial<LayeredConfig> = {}) {
   const bridge = new FakeBridge();
@@ -61,19 +61,6 @@ test("completion checks accept a saved frame comparison and keep tool calls read
     assert.equal(unsafe.done, false);
     assert.match(unsafe.error ?? "", /unsupported expression/);
     assert.equal(bridge.used, 0);
-  } finally { python.close(); }
-});
-
-test("new-state discovery pauses premature reset and explicit confirmation releases it", async () => {
-  const { python, bridge } = await session();
-  try {
-    await python.run("submit_actions('ACTION1')");
-    const paused = await python.run("print(submit_actions('RESET'))");
-    assert.match(paused.text, /RESET paused/);
-    assert.equal(bridge.used, 1);
-    const confirmed = await python.run("print(submit_actions('RESET', confirm_full_reset=True)['executed_count'])");
-    assert.match(confirmed.text, /1/);
-    assert.equal(bridge.used, 2);
   } finally { python.close(); }
 });
 
@@ -296,7 +283,7 @@ test("variables refresh inside the same call after submit_actions", async () => 
   const out = await python.run("before = current_frame.ascii\nr = submit_actions('UP')\nprint(before != current_frame.ascii, last_action, len(history), previous_frame.ascii == before)\nprint(valid_actions)");
   python.close();
   assert.match(out.text, /^True UP 2 True/);
-  assert.match(out.text, /\['RESET', 'UP', 'DOWN', 'MOUSE'\]/);
+  assert.match(out.text, /\['UP', 'DOWN', 'MOUSE'\]/);
   assert.equal(out.acted?.executed, 1);
   assert.match(out.text, /\[env\] executed 1 \(UP\)/);
 });
@@ -311,32 +298,16 @@ test("a level change stops the batch and later submits in the same call", async 
   assert.match(next.text, /^\(1, 2\)/);
 });
 
-test("a second consecutive RESET needs confirmation, UNDO is off", async () => {
-  const { python, bridge } = await session();
-  const out = await python.run("print(submit_actions('RESET')['executed_count'])\nprint(submit_actions('RESET')['stop_reason'])\nprint(submit_actions('UNDO')['stop_reason'])");
-  assert.match(out.text, /^1\na second consecutive RESET[^\n]*\nUNDO is not available/);
-  const confirmed = await python.run("submit_actions('RESET', confirm_full_reset=True)['executed_count']");
-  python.close();
-  assert.match(confirmed.text, /^1/);
-  assert.equal(bridge.used, 2);
-});
-
-test("confirm_reset cannot approve a second consecutive full-game RESET", async () => {
+test("consecutive RESET calls execute and disabled UNDO is refused", async () => {
   const { python, bridge } = await session();
   try {
-    const out = await python.run("submit_actions('RESET')\nprint(submit_actions('RESET', confirm_reset=True)['stop_reason'])");
-    assert.match(out.text, /a second consecutive RESET restarts the whole game/);
-    assert.equal(bridge.used, 1);
-  } finally { python.close(); }
-});
-
-test("force cannot bypass a protected discovery RESET", async () => {
-  const { python, bridge } = await session();
-  try {
-    await python.run("submit_actions('ACTION1')");
-    const out = await python.run("print(submit_actions('RESET', force=True)['stop_reason'])");
-    assert.match(out.text, /reset_paused/);
-    assert.equal(bridge.used, 1);
+    const first = await python.run("submit_actions('RESET')['executed_count']");
+    const second = await python.run("submit_actions('RESET')['executed_count']");
+    const undo = await python.run("print(submit_actions('UNDO')['stop_reason'])");
+    assert.match(first.text, /^1/);
+    assert.match(second.text, /^1/);
+    assert.match(undo.text, /^UNDO is not available/);
+    assert.equal(bridge.used, 2);
   } finally { python.close(); }
 });
 
@@ -1725,18 +1696,15 @@ test("multiple decorated tools roll back if publication fails partway", async ()
   }
 });
 
-test("deterministicGraphFriction populates graph_frontier, pauses changed known edges and dominated RESETs, with explicit overrides", async () => {
+test("deterministicGraphFriction populates graph_frontier, pauses changed known edges while allowing RESET", async () => {
   const { python } = await session({ deterministicGraphFriction: true });
   try {
     const first = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['executed_count'])");
     assert.match(first.text, /1/);
     assert.match(python.state().graph_frontier ?? "", /frontiers|frontier|untried/i);
 
-    const domReset = await python.run("r = submit_actions('RESET')\nprint(r['stop_reason'], r['executed_count'])");
-    assert.match(domReset.text, /reset_paused 0/);
-
-    const okReset = await python.run("r = submit_actions('RESET', confirm_reset=True)\nprint(r['executed_count'])");
-    assert.match(okReset.text, /1/);
+    const reset = await python.run("r = submit_actions('RESET')\nprint(r['executed_count'])");
+    assert.match(reset.text, /^1/);
     assert.match(python.state().known_edges_here ?? "", /UP->/);
 
     const replayBlocked = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'], r['lines'][0])");
@@ -1753,7 +1721,7 @@ test("deterministicGraphFriction populates graph_frontier, pauses changed known 
   }
 });
 
-test("GAME_OVER overrides dominated_reset friction so recovery RESET runs immediately", async () => {
+test("recovery RESET runs with graph friction enabled", async () => {
   const bridge = new FakeBridge();
   let gameOver = true;
   const origFrame = bridge.frame.bind(bridge);
@@ -1773,7 +1741,7 @@ test("GAME_OVER overrides dominated_reset friction so recovery RESET runs immedi
   }
 });
 
-test("live verify contradiction retires after one live witness instead of repeating every step", async () => {
+test("live verify contradiction records two live witnesses then stops repeating", async () => {
   const { python } = await session({ timeoutMs: 1200 });
   try {
     await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
@@ -1783,8 +1751,10 @@ test("live verify contradiction retires after one live witness instead of repeat
     const live1 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L1:', r['lines'][0])");
     assert.match(live1.text, /L1:.*\[verify\/probe\/once failed/);
     const live2 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L2:', r['lines'][0])");
-    assert.doesNotMatch(live2.text, /\[verify\/probe\/once failed/);
-    assert.equal(python.memoryCheckStats["probe/once"].counter, 2);
+    assert.match(live2.text, /\[verify\/probe\/once failed/);
+    const live3 = await python.run("r = submit_actions('DOWN', stop_on_noop=False)\nprint('L3:', r['lines'][0])");
+    assert.doesNotMatch(live3.text, /\[verify\/probe\/once failed/);
+    assert.equal(python.memoryCheckStats["probe/once"].counter, 3);
   } finally {
     python.close();
   }
@@ -1887,7 +1857,7 @@ test("untried_here_count and frontier_states_count track state graph exploration
   }
 });
 
-test("Phase 1: actor_origin, active_guards (multi-preflight, min_untried_before_reset, hard_fatal_guard), and guardEvents work end-to-end", async () => {
+test("Phase 1: actor_origin, active_guards (multi-preflight, hard_fatal_guard), and guardEvents work end-to-end", async () => {
   const workDir = join(mkdtempSync(join(tmpdir(), "layered-active-guards-")), "work");
   const { python, bridge } = await session({ workDir });
   try {
@@ -1899,28 +1869,22 @@ test("Phase 1: actor_origin, active_guards (multi-preflight, min_untried_before_
       "@tool",
       "def g_two(frame, action):",
       "    # role: preflight",
-      "    if action['action'] == 'DOWN':",
+      "    if action['action'] in ('DOWN', 'RESET'):",
       "        return {'allow': False, 'reason': 'hard_down', 'hard': True}",
       "    return {'allow': True}",
     ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
 
     python.setActiveGuards({
-      min_untried_before_reset: 2,
       preflight_tools: ["g_one", "g_two"],
       block_known_fatal_edge: true,
       hard_fatal_guard: true,
     });
 
-    const resetBlocked = await python.run("r = submit_actions('RESET', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
-    assert.match(resetBlocked.text, /^reset_paused 0/m);
-    assert.equal(resetBlocked.guardEvents?.[0]?.outcome, "blocked");
-    assert.equal(resetBlocked.guardEvents?.[0]?.actor_origin, "guard_blocked");
-
-    const forcedReset = await python.run("r = submit_actions('RESET', confirm_reset=True, stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
-    assert.match(forcedReset.text, /^None 1/m);
-    assert.equal(forcedReset.steps?.[0]?.actor_origin, "solver_voluntary");
-    assert.equal(forcedReset.guardEvents?.[0]?.outcome, "overridden");
-    assert.equal(forcedReset.guardEvents?.[0]?.override_result, "repeat_or_noop");
+    const reset = await python.run("r = submit_actions('RESET')\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(reset.text, /^None 1/m);
+    assert.equal(reset.steps?.[0]?.actor_origin, "solver_voluntary");
+    assert.deepEqual(reset.guardEvents, []);
+    assert.deepEqual(reset.preflightInvocations, []);
 
     const hardBlocked = await python.run("r = submit_actions('DOWN', force=True, stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
     assert.match(hardBlocked.text, /^hard_guard_blocked 0/m);
@@ -1963,9 +1927,7 @@ test("Phase 2: dryRunGuardReplay and dryRunCompletionCheck validate guards and c
     const badReplay = await python.dryRunGuardReplay({ preflight_name: "block_up" });
     assert.ok(badReplay.blocked_progress_steps.length >= 1);
 
-    const resetOnlyReplay = await python.dryRunGuardReplay({ guards: { min_untried_before_reset: 2 } });
-    assert.equal(resetOnlyReplay.blocked_progress_steps.length, 0);
-    assert.ok(resetOnlyReplay.blocked_churn_steps.length >= 1);
+    assert.equal(badReplay.total_tested, 2, "RESET is excluded from preflight replay");
 
     const badCc = await python.dryRunCompletionCheck("bad_cc", 1);
     assert.equal(badCc.tested, true);
@@ -1978,6 +1940,19 @@ test("Phase 2: dryRunGuardReplay and dryRunCompletionCheck validate guards and c
     assert.equal(goodCc.pre_done, false);
     assert.equal(goodCc.post_done, true);
     assert.equal(goodCc.valid, true);
+  } finally {
+    python.close();
+  }
+});
+
+
+test("guard replay reports an isolated new state as unconfirmed", async () => {
+  const { python } = await session({ timeoutMs: 1200 });
+  try {
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    const replay = await python.dryRunGuardReplay({ preflight_source: "def guard(frame, action):\n    return {'allow': False}" });
+    assert.deepEqual(replay.blocked_progress_steps, []);
+    assert.equal(replay.blocked_unconfirmed_steps?.length, 1);
   } finally {
     python.close();
   }

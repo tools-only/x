@@ -5,7 +5,7 @@ export type ExactRef = { kind: ComponentKind; name: string; version: number; has
 export type LoopEvent = { id: number; kind: "activated" | "tools_completed" | "pass_closed" | "level_changed" };
 export type PassFacts = {
   failures: number; no_progress: boolean; new_states: number; completed: boolean;
-  resets?: number; same_repeats?: number; observe_limits?: number;
+  same_repeats?: number; observe_limits?: number;
   untried_here?: number; frontier_states?: number;
   completion_done?: boolean; completion_progress_delta?: number | null;
   goal_falsified?: boolean;
@@ -16,9 +16,6 @@ export type LoopView = {
   components: ExactRef[]; outputs: Record<string, Json>;
 };
 export type ActionGuards = {
-  resetPolicy?: "normal" | "confirm_only" | "avoid_unless_dead";
-  minUntriedBeforeReset?: number;
-  minDiscoveryFollowups?: number;
   blockKnownNoop?: boolean;
   blockKnownFatalEdge?: boolean;
   preflightTools?: string[];

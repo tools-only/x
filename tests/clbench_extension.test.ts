@@ -129,6 +129,9 @@ test("completed public episode runs isolated ADAPT before the next input", async
     await commands.get("_cognitive_sync").handler("3");
     assert.equal(JSON.parse(readFileSync(join(root, "sync-3.json"), "utf8")).ok, true);
     assert.equal(tools.has("reusable"), true);
+    const nextDigest = await tools.get("reusable").execute("next-digest", { args: { task: { prompt: "second" } } });
+    assert.notEqual(nextDigest.isError, true);
+    assert.deepEqual(JSON.parse(nextDigest.content[0].text), { prompt: "second" });
     assert.match(readFileSync(join(root, "role-checks.jsonl"), "utf8"), /"tool":"reusable".*"status":"ok"/);
   } finally {
     for (const [key, value] of previous) {

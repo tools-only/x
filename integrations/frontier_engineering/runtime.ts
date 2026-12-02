@@ -3,11 +3,12 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { HarnessHost } from "../../packages/cognitive-harness/src/harness_host.ts";
 import { LayeredComponents, admitSkill, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
 import { actionContextStrip, settleEvidence } from "../../packages/cognitive-harness/src/layered_cognitive_core.ts";
 import { frontierEvidence } from "./env_adapter.ts";
 import { projectFrontierHistory, type FrontierMessage, type FrontierProjectionState } from "./reasoning_projection.ts";
-import { compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGraph, type PassResult } from "../../packages/cognitive-harness/src/layered_loop.ts";
+import { compileLoopGraph, type CompiledLoopGraph, type PassResult } from "../../packages/cognitive-harness/src/layered_loop.ts";
 
 type Request = {
   op: "propose" | "evolve" | "settle";
@@ -41,12 +42,20 @@ type Request = {
 const request = JSON.parse(readFileSync(0, "utf8")) as Request;
 const runtimeStarted = Date.now();
 const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
-const components = new LayeredComponents(join(request.root, "harness", "components"), componentLimits);
-const live = components.list().filter(item => item.status !== "dormant" && item.status !== "quarantined" && item.status !== "semantic_suspect" && item.status !== "variant_broken");
+const host = new HarnessHost(join(request.root, "harness", "components"), componentLimits);
+const components = host.components;
 const prime = { p1: request.prime_p1 !== false, p2: request.prime_p2 !== false,
   p3: request.prime_p3 !== false, p4: request.prime_p4 !== false };
-const orchestration = prime.p3 ? live.find(item => item.kind === "orchestration") : undefined;
-const loop = effectiveLoopSpec(orchestration ? parseLoopSpec(orchestration.body) : undefined);
+const statePath = join(request.root, "harness", "runtime-state.json");
+const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
+  histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
+  cycle?: number; evolutionCycle?: number; evaluatedPass?: number } : {};
+const assembly = host.assemble({
+  previous: state.graph,
+  eligible: item => item.status !== "dormant" && item.status !== "quarantined" && item.status !== "semantic_suspect" && item.status !== "variant_broken",
+  orchestrationEnabled: prime.p3,
+});
+const { live, loop } = assembly;
 const method = prime.p3 && loop.method ? live.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
 const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" || kind === "skill" ? prime.p2
   : kind === "orchestration" ? prime.p3 : prime.p4;
@@ -64,11 +73,7 @@ if isinstance(entry,ast.AsyncFunctionDef) or len(entry.args.args)!=1 or entry.ar
 namespace={}
 exec(compile(ast.Module(body=functions,type_ignores=[]),'<agent-tool>','exec'),namespace)
 print(json.dumps(namespace[name](data['args']),default=str))`;
-const statePath = join(request.root, "harness", "runtime-state.json");
 const attemptPath = join(request.root, "harness", "runtime-attempt.json");
-const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
-  histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
-  cycle?: number; evolutionCycle?: number; evaluatedPass?: number } : {};
 const requestId = `${Date.now()}-${process.pid}`;
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
 const histories = state.histories ?? { propose: [], evolve: [] };
@@ -87,7 +92,7 @@ delete state.settled;
 state.projections ??= {};
 state.cycle ??= 1;
 state.evolutionCycle ??= 1;
-let graph = compileLoopGraph(loop, state.graph);
+let graph = assembly.graph;
 const used: string[] = [];
 const receipts: Array<Record<string, unknown>> = [];
 let modelCalls = 0;
@@ -264,29 +269,27 @@ async function callModel(input: typeof messages, scope: string = owner) {
           temperature: request.temperature ?? 0.7,
           ...(request.reasoning_effort ? { reasoning_effort: request.reasoning_effort } : {}),
           ...(request.json_response ? { response_format: { type: "json_object" } } : {}) });
-      response = await new Promise((resolve, reject) => {
-        const req = transport.request(url, { method: "POST", headers: {
+      const deadline = host.sessionDeadline({ timeoutMs, timeoutError: () => {
+        const error = new Error(`model request timed out after ${timeoutMs}ms`);
+        error.name = "TimeoutError";
+        return error;
+      } });
+      try {
+      response = await deadline.run(() => new Promise((resolve, reject) => {
+        const req = transport.request(url, { method: "POST", signal: deadline.signal, headers: {
           "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
           "Content-Length": Buffer.byteLength(body),
         } }, res => {
           const chunks: Buffer[] = [];
           res.on("data", chunk => chunks.push(Buffer.from(chunk)));
           res.on("end", () => {
-            clearTimeout(timer);
             resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
           });
         });
-        const timer = setTimeout(() => {
-          const error = new Error(`model request timed out after ${timeoutMs}ms`);
-          error.name = "TimeoutError";
-          req.destroy(error);
-        }, timeoutMs);
-        req.on("error", error => {
-          clearTimeout(timer);
-          reject(error);
-        });
+        req.on("error", reject);
         req.end(body);
-      });
+      }));
+      } finally { deadline.dispose(); }
       appendFileSync(tracePath, JSON.stringify({ kind: "response", request_id: requestId, call: modelCalls,
         scope, status: response.status, elapsed_ms: Date.now() - started, body: response.text }) + "\n");
       if ((response.status === 429 || response.status >= 500) && attempt < retryCount
@@ -501,7 +504,7 @@ if (request.op === "evolve") {
   let nextLoop;
   try {
     const current = staged.list("orchestration")[0];
-    nextLoop = effectiveLoopSpec(current ? parseLoopSpec(current.body) : undefined);
+    nextLoop = host.loopSpec(current);
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
     throw error;

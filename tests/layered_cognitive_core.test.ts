@@ -127,3 +127,35 @@ test('Phase 3: trial window locks non-structural evolution and settles to promot
   assert.equal(promo?.verdict, 'promoted');
   assert.equal(promo?.reason, 'level_up');
 });
+
+
+test('progress reopens evolution quota once and a progressing trial can extend', () => {
+  const core = new CognitiveCore({ correctiveMax: 1, maxTimeoutsPerLevel: 2, maxHostAutoConsultsPerLevel: 1, progressEvolution: true });
+  core.recordEvolutionResult({ boundary: 'stall', step: 1, timedOut: false, mutations: 1, finished: true, evidenceKey: 'a' });
+  assert.equal(core.canEvolve('stall', 2, 'b'), false);
+  core.newInteriorState('new');
+  assert.equal(core.canEvolve('stall', 2, 'b'), true);
+  core.recordEvolutionResult({ boundary: 'stall', step: 2, timedOut: false, mutations: 1, finished: true, evidenceKey: 'b' });
+  assert.equal(core.canEvolve('stall', 3, 'c'), false);
+  core.startTrial({ kind: 'memory', name: 'plan', version: 1, parentVersion: null, level: 1, startStep: 2, horizonActions: 8, baselineNewStateRate: 0, baselineChurnRate: 0 });
+  core.recordTrialSteps({ actions: 8, levelUps: 0, newStates: 1, voluntaryResets: 0, sameRepeats: 0, deaths: 0, guardBlocks: 0, guardOverrides: 0 });
+  assert.equal(core.evaluateTrial(), null);
+  assert.equal(core.getActiveTrial()?.horizonActions, 16);
+  assert.equal(core.evaluateTrial(true)?.verdict, 'promoted');
+});
+
+
+test('default Core keeps its original quota even when ARC progress evolution is enabled globally', () => {
+  const previous = process.env.ARC_LAYERED_PROGRESS_EVOLUTION;
+  process.env.ARC_LAYERED_PROGRESS_EVOLUTION = '1';
+  try {
+    const core = new CognitiveCore({ correctiveMax: 1, maxTimeoutsPerLevel: 2, maxHostAutoConsultsPerLevel: 1 });
+    core.recordEvolutionResult({ boundary: 'stall', step: 1, timedOut: false, mutations: 1, finished: true, evidenceKey: 'a' });
+    core.newInteriorState('new');
+    assert.equal(core.canEvolve('stall', 2, 'b'), false);
+    assert.equal(core.lastEvolveBlockReason, 'quota');
+  } finally {
+    if (previous === undefined) delete process.env.ARC_LAYERED_PROGRESS_EVOLUTION;
+    else process.env.ARC_LAYERED_PROGRESS_EVOLUTION = previous;
+  }
+});

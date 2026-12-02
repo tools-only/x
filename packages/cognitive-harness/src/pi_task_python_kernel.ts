@@ -39,7 +39,9 @@ export class PythonKernel {
   /** Why the last kernel ended. */
   lastExit?: string;
 
-  constructor(private program: ValidatedTaskPythonProgram) {}
+  constructor(private program: ValidatedTaskPythonProgram & {
+    effective_limits: ValidatedTaskPythonProgram["effective_limits"] & { hard_grace_ms?: number };
+  }) {}
 
   get alive() { return Boolean(this.child); }
 

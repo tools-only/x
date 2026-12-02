@@ -4,12 +4,12 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { LayeredComponents, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
+import { HarnessHost } from "../../packages/cognitive-harness/src/harness_host.ts";
+import { type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
 import { SettledReasoningProjection } from "../../packages/cognitive-harness/src/arc_layered_reasoning.ts";
-import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../../packages/cognitive-harness/src/layered_loop.ts";
+import { type CompiledLoopGraph } from "../../packages/cognitive-harness/src/layered_loop.ts";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "../../packages/cognitive-harness/src/pi_task_python.ts";
 import { PythonKernel, type KernelRequest } from "../../packages/cognitive-harness/src/pi_task_python_kernel.ts";
-import { runEvolutionSession } from "../../packages/cognitive-harness/src/evolution_session.ts";
 import { reviewPolicy, type ReviewPolicy } from "./orchestration_policy.ts";
 import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
 
@@ -22,7 +22,8 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   if (!root) throw new Error("CLBENCH_RUN_ROOT is required");
   const workRoot = resolve(root, "work");
   mkdirSync(workRoot, { recursive: true });
-  const components = new LayeredComponents(resolve(root, "components"));
+  const host = new HarnessHost(resolve(root, "components"));
+  const components = host.components;
   const historyPath = resolve(root, "public-events.jsonl");
   const processPath = resolve(root, "process-evidence.jsonl");
   const reviewsPath = resolve(root, "evolution-reviews.jsonl");
@@ -60,7 +61,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
   let latestRole: { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string } | undefined;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
-  const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], isError });
+  const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
   const mounted = new Set<string>();
   let consultContext: any;
   let evolutionController: AbortController | undefined;
@@ -86,7 +87,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   let reflectTool: any;
   let readTool: any;
   const eligible = (item: { retired?: boolean; status?: string } | undefined) => Boolean(item && !item.retired && !["dormant", "contradicted", "quarantined", "semantic_suspect"].includes(item.status ?? ""));
-  const pythonBindings = () => prime[0] ? components.list("tool").filter(item => eligible(item) && item.status !== "probation")
+  const pythonBindings = () => prime[0] ? host.select(item => eligible(item) && item.status !== "probation", "tool")
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
   const runRole = async (role: "digest" | "checker", args: Record<string, unknown>, sequence: number) => {
@@ -216,7 +217,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     const started = Date.now();
     let review;
     try {
-      review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
+      review = await host.evolve({ model: auditModel, modelRegistry: ctx.modelRegistry,
         thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
         systemPrompt: ADAPT_PROMPT, dossier, tools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
     } finally { evolutionController = undefined; }
@@ -587,7 +588,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
           checkTool(args.name, body);
         }
         const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore"
-          ? compileLoopGraph(parseLoopSpec(args.body ?? ""), loop) : undefined;
+          ? host.compileLoop(args.body ?? "", loop) : undefined;
         const previousTool = args.kind === "tool" ? components.current("tool", args.name) : undefined;
         const restoredTool = args.kind === "tool" && args.op === "restore"
           ? components.read("tool", args.name, args.version!) : undefined;
@@ -606,7 +607,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         if (item.kind === "orchestration" && (!item.retired || loopComponentName === item.name)) {
           latestCompletion = undefined;
           latestMethod = undefined;
-          loop = item.retired ? undefined : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
+          loop = item.retired ? undefined : nextLoop ?? host.compileLoop(item.body, loop);
           loopComponentName = item.retired ? undefined : item.name;
         }
         if (item.kind === "tool") mountTool(item.name);
@@ -673,9 +674,13 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   });
   pi.on("context", event => {
     if (!projectionEnabled) return;
-    const messages = event.messages.map(message => message.role === "toolResult" && settledToolCalls.has(message.toolCallId)
-      && !message.isError && !message.details?.error && !message.details?.environment_error
-      ? { ...message, details: { ...message.details, acted: { executed: 1 } } } : message);
+    const messages = event.messages.map(message => {
+      if (message.role !== "toolResult" || !settledToolCalls.has(message.toolCallId) || message.isError) return message;
+      const details: Record<string, unknown> = message.details && typeof message.details === "object" && !Array.isArray(message.details)
+        ? message.details as Record<string, unknown> : {};
+      if (details.error || details.environment_error) return message;
+      return { ...message, details: { ...details, acted: { executed: 1 } } };
+    });
     const projected = projection.project(messages, projectionThreshold);
     if (projected.removedChars) writeFileSync(resolve(root, "projection.jsonl"),
       JSON.stringify({ cycle, removed_chars: projected.removedChars }) + "\n", { flag: "a" });
@@ -716,17 +721,17 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       content: Type.Optional(Type.String()),
     }, { additionalProperties: false }),
     execute: async (_id: string, args: any) => {
-      if (args.op === "list") return { content: [{ type: "text", text: JSON.stringify({ files: workFiles() }) }] };
+      if (args.op === "list") return result({ files: workFiles() });
       const path = resolveWorkFile(args.path);
       if (!path.endsWith(".md")) throw new Error("work files must use the .md extension");
       if (args.op === "read") {
         if (!existsSync(path)) throw new Error("work file not found");
-        return { content: [{ type: "text", text: readFileSync(path, "utf8") }] };
+        return result(readFileSync(path, "utf8"));
       }
       if (args.op === "delete") {
         if (!existsSync(path)) throw new Error("work file not found");
         unlinkSync(path);
-        return { content: [{ type: "text", text: `Deleted work/${relative(workRoot, path).replace(/\\/g, "/")}` }] };
+        return result(`Deleted work/${relative(workRoot, path).replace(/\\/g, "/")}`);
       }
       if (args.op !== "write" || typeof args.content !== "string") throw new Error("write needs string content");
       if (Buffer.byteLength(args.content, "utf8") > FILE_LIMIT) throw new Error(`one work file is limited to ${FILE_LIMIT} bytes`);
@@ -735,7 +740,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       if (total - previous + Buffer.byteLength(args.content, "utf8") > WORK_LIMIT) throw new Error(`work/ is limited to ${WORK_LIMIT} bytes`);
       mkdirSync(resolve(path, ".."), { recursive: true });
       writeFileSync(path, args.content, "utf8");
-      return { content: [{ type: "text", text: `Saved work/${relative(workRoot, path).replace(/\\/g, "/")}` }] };
+      return result(`Saved work/${relative(workRoot, path).replace(/\\/g, "/")}`);
     },
   });
 

@@ -74,7 +74,12 @@ export type ComponentStats = {
   compliance_by_level?: Record<string, GuardComplianceBucket>;
 };
 const DEFAULT_LIMITS: Partial<Record<Kind, number>> = { skill: 4000, prompt: 600, subagent: 1500, tool: 10000, orchestration: 800 };
-export type LayeredComponentsOptions = { limits?: Partial<Record<Kind, number | null>> };
+export type VerificationLimits = { maxExpressionChars: number; maxRules: number; falsificationWitnesses: number };
+const DEFAULT_VERIFICATION: VerificationLimits = { maxExpressionChars: 320, maxRules: 6, falsificationWitnesses: 1 };
+export type LayeredComponentsOptions = {
+  limits?: Partial<Record<Kind, number | null>>;
+  verification?: Partial<VerificationLimits>;
+};
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
 const nowIso = () => new Date().toISOString();
@@ -135,18 +140,19 @@ function scanTopLevel(expr: string): { hasIfElse: boolean; hasOr: boolean; andCl
   return { hasIfElse: hasIf && hasElse, hasOr, andClauses };
 }
 const OUTCOME_REF = /\b(?:after_frame|frame_diff|result|changed)\b|\bdiff\s*\(/;
-export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
+export function normalizeVerifyExpr(raw: VerifyRuleInput, maxChars = DEFAULT_VERIFICATION.maxExpressionChars): string {
+  const error = () => Error(`verify expression must be one line of 1–${maxChars} characters`);
   if (raw && typeof raw === "object") {
     const whenExpr = String(raw.when ?? "").trim();
     const assertExpr = String(raw.assert ?? "").trim();
     if (!whenExpr || !assertExpr || whenExpr.includes("\n") || assertExpr.includes("\n"))
-      throw Error("verify expression must be one line of 1–320 characters");
+      throw error();
     const formatted = `(${assertExpr}) if (${whenExpr}) else None`;
-    if (formatted.length > 320) throw Error("verify expression must be one line of 1–320 characters");
+    if (formatted.length > maxChars) throw error();
     return formatted;
   }
   let expr = String(raw ?? "").trim();
-  if (!expr || expr.includes("\n")) throw Error("verify expression must be one line of 1–320 characters");
+  if (!expr || expr.includes("\n")) throw error();
   const { hasIfElse, hasOr, andClauses } = scanTopLevel(expr);
   if (!hasIfElse && !hasOr && andClauses.length >= 2) {
     const guardParts: string[] = [];
@@ -161,19 +167,19 @@ export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
       expr = `(${assertParts.join(" and ")}) if (${guardParts.join(" and ")}) else None`;
     }
   }
-  if (expr.length > 320) throw Error("verify expression must be one line of 1–320 characters");
+  if (expr.length > maxChars) throw error();
   return expr;
 }
-const cleanVerify = (kind: Kind, verify?: Record<string, VerifyRuleInput>) => {
+const cleanVerify = (kind: Kind, verify: Record<string, VerifyRuleInput> | undefined, limits: VerificationLimits) => {
   if (verify === undefined) return undefined;
   if (kind !== "memory") throw Error("verify is supported on memory components only");
   const entries = Object.entries(verify);
   if (!entries.length) return undefined;
-  if (entries.length > 6) throw Error("verify supports at most 6 rules");
+  if (entries.length > limits.maxRules) throw Error(`verify supports at most ${limits.maxRules} rules`);
   const cleaned: Record<string, string> = {};
   for (const [key, rawExpr] of entries.sort(([a], [b]) => a.localeCompare(b))) {
     if (!NAME.test(key)) throw Error("verify rule name must be lowercase letters, digits or underscore");
-    cleaned[key] = normalizeVerifyExpr(rawExpr);
+    cleaned[key] = normalizeVerifyExpr(rawExpr, limits.maxExpressionChars);
   }
   return cleaned;
 };
@@ -184,8 +190,12 @@ export class LayeredComponents {
   private lineage: LineageEntry[] = [];
   private refinementSeq = 0;
   private readonly limits: Partial<Record<Kind, number | null>>;
+  private readonly verification: VerificationLimits;
   constructor(private root: string, options: LayeredComponentsOptions = {}) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.verification = { ...DEFAULT_VERIFICATION, ...options.verification };
+    for (const value of Object.values(this.verification))
+      if (!Number.isSafeInteger(value) || value < 1) throw Error("verification limits must be positive integers");
     mkdirSync(root, { recursive: true });
     const path = join(root, "HEAD.json");
     if (existsSync(path)) this.heads = new Map(Object.entries(JSON.parse(readFileSync(path, "utf8"))));
@@ -253,10 +263,11 @@ export class LayeredComponents {
   isRejectedHash(kind: Kind, name: string, bodyHash: string, level: number): LineageEntry | undefined {
     return [...this.lineage].reverse().find(item =>
       item.kind === kind && item.name === name && item.body_hash === bodyHash
-      && item.level === level && (item.verdict === "rolled_back" || item.verdict === "epistemic_falsified"));
+      && item.level === level && (item.verdict === "rolled_back" || (item.verdict === "epistemic_falsified"
+        && (this.verification.falsificationWitnesses === 1 || new Set(item.witness_steps ?? []).size >= this.verification.falsificationWitnesses))));
   }
   isCandidateRejected(kind: Kind, name: string, body: string, level: number, verify?: Record<string, VerifyRuleInput>, format?: SourceFormat): LineageEntry | undefined {
-    const clean = cleanVerify(kind, verify);
+    const clean = cleanVerify(kind, verify, this.verification);
     const bodyHash = digest(body, clean, format);
     return this.isRejectedHash(kind, name, bodyHash, level);
   }
@@ -494,7 +505,7 @@ export class LayeredComponents {
     }
     if (kind === "skill" && !summary.trim()) throw Error("skill needs a one-line summary");
     if (summary.includes("\n")) throw Error("summary must be one line");
-    const clean = cleanVerify(kind, verify);
+    const clean = cleanVerify(kind, verify, this.verification);
     const next = (current?.version ?? 0) + 1;
     const component: Component = { layer: metadata?.layer ?? current?.layer ?? (kind === "orchestration" ? "L5" : undefined), scope: current?.scope ?? (kind === "tool" || kind === "skill" || kind === "orchestration" ? "game" : "level"), status: op === "revise" || op === "merge" ? "active" : current?.status ?? "active", last_promoted_level: current?.last_promoted_level, ...metadata, ...(op === "promote" ? { scope: "game" as const, status: "provisional" as const } : op === "demote" ? { scope: "level" as const, status: "dormant" as const } : {}), id: this.key(kind, name), kind, name, version: next, body,
       ...(retired ? { retired: true } : {}),
@@ -518,47 +529,10 @@ export class LayeredComponents {
   }
 }
 
-export function admitSkill(skill: Component, currentResetPolicy?: string, currentStrategy?: string): SkillAdmissionResult {
+export function admitSkill(skill: Component): SkillAdmissionResult {
   if (skill.kind !== "skill" || skill.retired || skill.status === "dormant") return { admissible: false, surface: "suppressed", reason: "inactive" };
   if (skill._host?.binding_state === "unbound" || skill._host?.binding_state === "stale_ref")
     return { admissible: false, surface: "index_only", reason: skill._host.binding_state };
   if (skill.status === "probation") return { admissible: false, surface: "index_only", reason: "cross-level probation" };
-  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always|then)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
-  if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
-    || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
-    return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
   return { admissible: true, surface: "active_panel", reason: "bound" };
-}
-
-export function validatePolicyCandidate(
-  kind: Kind,
-  body: string,
-  opts?: { currentResetPolicy?: string; hasUntriedActions?: boolean; isGameOver?: boolean; format?: SourceFormat },
-): { ok: boolean; reason?: string } {
-  if (!body || !["memory", "skill", "prompt", "orchestration"].includes(kind)) return { ok: true };
-  // Strip negated or GAME_OVER-scoped clauses before checking unconditional reset-first directives.
-  const sanitized = body
-    .replace(/\b(?:do\s+not|don't|never|avoid)\s+(?:call\s+)?RESET[^\n.;]*/gi, " ")
-    .replace(/\b(?:on|after|when|during)\s+(?:GAME_OVER|death|dead)\b[^\n.;]*/gi, " ");
-  const resetFirst = /\b(?:submit_actions\s*\(\s*['"]RESET['"]|(?:first|immediately|always)\s+(?:call\s+)?RESET|RESET\s+(?:first|immediately)|start\s+(?:each|every)?\s*(?:attempt|level)\s*(?:with|by)\s+RESET)\b/i.test(sanitized);
-  if (resetFirst && !opts?.isGameOver) {
-    return { ok: false, reason: `${kind} directs unconditional reset-first behavior while non-terminal play continues` };
-  }
-  if (kind === "orchestration" && opts?.format !== POLICY_FORMAT) {
-    const trimmed = body.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const obj = JSON.parse(trimmed) as Record<string, unknown>;
-        if (obj.reset_policy === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
-          return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
-        }
-      } catch {}
-    } else {
-      const m = /^\s*reset_policy\s*[:=]\s*(normal|confirm_only|avoid_unless_dead)\s*$/mi.exec(trimmed);
-      if (m && m[1].toLowerCase() === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
-        return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
-      }
-    }
-  }
-  return { ok: true };
 }

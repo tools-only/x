@@ -15,7 +15,7 @@ const dotenv = Object.fromEntries(readFileSync("D:/autoresearch_pi_project/.env"
   .filter(line => /^[A-Z_0-9]+=/.test(line)).map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 const arcRoot = dotenv.ARC_AGI_3_ROOT, token = randomBytes(24).toString("hex");
 const bridge = spawn(join(arcRoot, ".venv", "Scripts", "python.exe"),
-  ["-m", "autoresearch_pi.arc_agi_3_bridge", "--root", out, "--game", game, "--max-actions", "12"],
+  ["-m", "autoresearch_pi.arc_agi_3_bridge", "--root", out, "--game", game, "--max-actions", "12", "--allow-explicit-reset"],
   { cwd: arcRoot, env: { ...process.env, ARC_API_KEY: dotenv.ARC_API_KEY, ARC_BASE_URL: dotenv.ARC_BASE_URL,
     PYTHONPATH: resolve("src"), ARC_BRIDGE_ACTION_TOKEN: token }, stdio: ["ignore", "pipe", "inherit"] });
 const ready = await new Promise<any>(done => createInterface({ input: bridge.stdout! })
@@ -23,7 +23,7 @@ const ready = await new Promise<any>(done => createInterface({ input: bridge.std
 if (ready.status !== "ready") throw new Error(JSON.stringify(ready));
 const base = `http://127.0.0.1:${ready.port}`;
 const python = new LayeredPython(new BridgeClient(base, token), { numericGrid: true, undo: false,
-  timeoutMs: 30000, outputChars: 4096, maxActionsPerCall: 16, workDir: join(out, "work"), competition: false,
+  timeoutMs: 30000, outputChars: 4096, maxActionsPerCall: 16, workDir: join(out, "work"),
   expect: true, graph: true, review: true, reviewStuckSteps: 32 });
 const log: unknown[] = [{ init: await python.init() }];
 const cells = [

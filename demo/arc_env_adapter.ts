@@ -1,6 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { COLOR_LEGEND } from './arc_layered_python.ts';
 import type { ActionContextStripData, EvolutionIntent, LayeredEnvAdapter, LoopSignals } from './layered_env_adapter.ts';
+import { parseLoopSpec, type LoopSpec } from './layered_loop.ts';
+
+/** ARC display policy; ordinary Core orchestration text remains domain-neutral. */
+export function parseArcLoopSpec(body: string): LoopSpec {
+  const spec = parseLoopSpec(body);
+  const hidden = /\b(?:reset|reset_policy|min_untried_before_reset|discovery_followup_min)\b/i;
+  for (const key of ['goal', 'handoff', 'batch_hint'] as const) {
+    if (spec[key] && hidden.test(spec[key])) delete spec[key];
+  }
+  if (spec.note) {
+    const note = body.trim().split('\n').filter(line => !hidden.test(line)).join(' ').replace(/\s+/g, ' ').trim();
+    if (note) spec.note = note.slice(0, 140);
+    else delete spec.note;
+  }
+  return spec;
+}
 
 type ArcLoopState = {
   batch?: { steps?: Array<{ new?: boolean; death?: boolean }>; executed?: number; surprise?: boolean; level_changed?: boolean; game_over?: boolean } | null;
@@ -16,7 +32,15 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
       maxTimeoutsPerLevel: 3,
       maxHostAutoConsultsPerLevel: 1,
       deterministicGraphFriction: true,
+      progressEvolution: process.env.ARC_LAYERED_PROGRESS_EVOLUTION !== '0',
     };
+  },
+  componentOptions() {
+    return { verification: {
+      maxExpressionChars: process.env.ARC_LAYERED_VERIFY_CAPACITY === '0' ? 320 : 800,
+      maxRules: process.env.ARC_LAYERED_VERIFY_CAPACITY === '0' ? 6 : 8,
+      falsificationWitnesses: process.env.ARC_LAYERED_VERIFY_WITNESSES === '0' ? 1 : 2,
+    } };
   },
   evolutionPrompt(intent: EvolutionIntent, context) {
     const tasks: Record<EvolutionIntent, string> = {

@@ -20,6 +20,46 @@ class AttrDict(dict):
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_http_deadline_preserves_timeout_retry_and_call_budget(self) -> None:
+        import time
+        attempts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                attempts.append(1)
+                time.sleep(0.15)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{}')
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 100, "feedback": {"valid": True}, "timeout_ms": 50, "retries": 1, "retry_delay_ms": 0,
+                        "remaining_model_calls": 2}), text=True, capture_output=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("TimeoutError", result.stderr)
+                self.assertEqual(len(attempts), 2)
+                attempt = json.loads((Path(temporary) / "harness" / "runtime-attempt.json").read_text())
+                self.assertEqual(attempt["model_calls"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_failed_candidate_attempt_continues_and_reports_incomplete_run(self) -> None:
         import importlib
         from unittest.mock import patch
@@ -761,6 +801,11 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 "body": '{"goal":"test a different bottleneck","mode":"REFRAME","max_actions_per_pass":2}',
                 "summary": "reframe the next pass", "layer": "L5"}]},
             {"code": "candidate two"},
+            {"changes": [{"op": "revise", "kind": "memory", "name": "strategy",
+                "body": "Revised public plan", "summary": "revised strategy", "layer": "L4"}]},
+            {"code": "candidate three"},
+            {"changes": [{"op": "retire", "kind": "memory", "name": "strategy", "layer": "L4"}]},
+            {"code": "candidate four"},
         ])
         prompts: list[str] = []
 
@@ -807,6 +852,14 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(proposal["code"], "candidate two")
                 self.assertIn("test a different bottleneck", prompts[-1])
                 self.assertIn("Current phase: REFRAME", prompts[-1])
+                revised = invoke("evolve", feedback=feedback)
+                self.assertEqual(revised["applied"], [{"kind": "memory", "name": "strategy", "version": 2}])
+                self.assertEqual(invoke("propose", code="candidate two")["code"], "candidate three")
+                self.assertIn("Revised public plan", prompts[-1])
+                self.assertNotIn("Test one change and preserve the public interface", prompts[-1])
+                invoke("evolve", feedback=feedback)
+                self.assertEqual(invoke("propose", code="candidate three")["code"], "candidate four")
+                self.assertNotIn("Revised public plan", prompts[-1])
         finally:
             server.shutdown()
             server.server_close()

@@ -1,3 +1,4 @@
+export * from "./harness_host.ts";
 export * from "./arc_layered_components.ts";
 export * from "./arc_layered_reasoning.ts";
 export * from "./layered_cognitive_core.ts";
