@@ -1886,3 +1886,99 @@ test("untried_here_count and frontier_states_count track state graph exploration
     python.close();
   }
 });
+
+test("Phase 1: actor_origin, active_guards (multi-preflight, min_untried_before_reset, hard_fatal_guard), and guardEvents work end-to-end", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-active-guards-")), "work");
+  const { python, bridge } = await session({ workDir });
+  try {
+    await python.run([
+      "@tool",
+      "def g_one(frame, action):",
+      "    # role: preflight",
+      "    return {'allow': action['action'] != 'UP', 'reason': 'no_up'}",
+      "@tool",
+      "def g_two(frame, action):",
+      "    # role: preflight",
+      "    if action['action'] == 'DOWN':",
+      "        return {'allow': False, 'reason': 'hard_down', 'hard': True}",
+      "    return {'allow': True}",
+    ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
+
+    python.setActiveGuards({
+      min_untried_before_reset: 2,
+      preflight_tools: ["g_one", "g_two"],
+      block_known_fatal_edge: true,
+      hard_fatal_guard: true,
+    });
+
+    const resetBlocked = await python.run("r = submit_actions('RESET', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(resetBlocked.text, /^reset_paused 0/m);
+    assert.equal(resetBlocked.guardEvents?.[0]?.outcome, "blocked");
+    assert.equal(resetBlocked.guardEvents?.[0]?.actor_origin, "guard_blocked");
+
+    const forcedReset = await python.run("r = submit_actions('RESET', confirm_reset=True, stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(forcedReset.text, /^None 1/m);
+    assert.equal(forcedReset.steps?.[0]?.actor_origin, "solver_voluntary");
+    assert.equal(forcedReset.guardEvents?.[0]?.outcome, "overridden");
+    assert.equal(forcedReset.guardEvents?.[0]?.override_result, "repeat_or_noop");
+
+    const hardBlocked = await python.run("r = submit_actions('DOWN', force=True, stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(hardBlocked.text, /^hard_guard_blocked 0/m);
+    assert.equal(hardBlocked.guardEvents?.[0]?.guard, "g_two");
+
+    const upBlocked = await python.run("r = submit_actions('UP', stop_on_noop=False)\nprint(r['stop_reason'], r['executed_count'])");
+    assert.match(upBlocked.text, /^preflight_blocked 0/m);
+
+    const upForced = await python.run("r = submit_actions('UP', force=True, stop_on_noop=False)\nprint(r['executed_count'])");
+    assert.match(upForced.text, /^1/m);
+    assert.equal(upForced.guardEvents?.[0]?.outcome, "overridden");
+    assert.equal(upForced.guardEvents?.[0]?.guard, "g_one");
+    assert.equal(bridge.used, 2);
+  } finally {
+    python.close();
+  }
+});
+
+test("Phase 2: dryRunGuardReplay and dryRunCompletionCheck validate guards and completion checks against recorded _T without side effects", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-dryrun-")), "work");
+  const { python } = await session({ workDir });
+  try {
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    await python.run("submit_actions('UP', stop_on_noop=False)");
+    await python.run("submit_actions('RESET', confirm_reset=True, stop_on_noop=False)");
+
+    await python.run([
+      "@tool",
+      "def block_up(frame, action):",
+      "    # role: preflight",
+      "    return {'allow': action['action'] != 'UP', 'reason': 'blocks_up'}",
+      "@tool",
+      "def bad_cc():",
+      "    return {'done': True}",
+      "@tool",
+      "def good_cc():",
+      "    return {'done': current_frame.level >= 2}",
+    ].join("\n"), undefined, { parentReadonlyTools: true, publishTools: true });
+
+    const badReplay = await python.dryRunGuardReplay({ preflight_name: "block_up" });
+    assert.ok(badReplay.blocked_progress_steps.length >= 1);
+
+    const resetOnlyReplay = await python.dryRunGuardReplay({ guards: { min_untried_before_reset: 2 } });
+    assert.equal(resetOnlyReplay.blocked_progress_steps.length, 0);
+    assert.ok(resetOnlyReplay.blocked_churn_steps.length >= 1);
+
+    const badCc = await python.dryRunCompletionCheck("bad_cc", 1);
+    assert.equal(badCc.tested, true);
+    assert.equal(badCc.pre_done, true);
+    assert.equal(badCc.post_done, true);
+    assert.equal(badCc.valid, false);
+
+    const goodCc = await python.dryRunCompletionCheck("good_cc", 1);
+    assert.equal(goodCc.tested, true);
+    assert.equal(goodCc.pre_done, false);
+    assert.equal(goodCc.post_done, true);
+    assert.equal(goodCc.valid, true);
+  } finally {
+    python.close();
+  }
+});

@@ -1,3 +1,5 @@
+2026-12-02 自进化架构四阶段重构：基于 `origin/claude/l5-on-qwen27b-cognitive` (`23a3518`) 实现 `actor_origin` 来源归因、可执行多 Guard 拦截与合规/认识分离、零副作用 `_T` 历史回放提交门禁、`lineage.json` 失败谱系与试用窗自动回滚、以及 `EpisodicMemoryStore` 阶段记忆与跨关乐观激活（`cross_level_watch`）。本地离线验证已全量通过（Node 19 文件 371/371、Python 4 文件 38/38）；真实 provider 自主采用与关卡/成本净收益仍未验证。A（可执行护栏与适配器职责）与 D（三层阶段记忆与跨关连续性）保持开放，见[变更记录](plans/2026-12-02-self-evolution-architecture-refactor.md)。
+
 2026-10-13 分支整合：foundation-fixes 的 workspace/reuse 优化合入 native-compaction；原生压缩保持启用，历史分层和拆分工具预算随后按用户要求默认启用，保留显式关闭。合并验证与成本边界见[变更记录](reports/2026-10-13-foundation-fixes-native-merge.md)。B/C/D 的自主采用、父子净成本和压缩认知连续性仍开放。
 
 # 延后待办：ARC 边界与 Auto-Research 模式

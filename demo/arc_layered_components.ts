@@ -34,22 +34,69 @@ export type RefinementEvent = {
 export type ReflectOp = "define" | "redefine" | "restore" | "add" | "revise" | "retire" | "merge" | "promote" | "demote";
 export type StatsBucket = { invocations: number; ok: number; action_producing: number; reads: number; failures: number;
   post_call_new_states?: number; post_call_manual_rescans?: number; semantic_anomalies?: number };
+export type LineageVerdict = "trial" | "promoted" | "rejected" | "rolled_back" | "epistemic_falsified" | "superseded";
+export type TrialMetricsSnapshot = {
+  actions: number;
+  level_ups: number;
+  new_states: number;
+  voluntary_resets: number;
+  same_repeats: number;
+  deaths: number;
+  guard_blocks: number;
+  guard_overrides: number;
+};
+export type LineageEntry = {
+  id: string;
+  kind: Kind;
+  name: string;
+  version: number;
+  parent_version: number | null;
+  level: number;
+  step: number;
+  body_hash: string;
+  hypothesis_tag: string;
+  failure_signature?: string;
+  verdict: LineageVerdict;
+  trial_metrics?: TrialMetricsSnapshot;
+  baseline_metrics?: { new_state_rate: number; churn_rate: number };
+  witness_steps?: number[];
+  note?: string;
+  updated_at: string;
+};
+export type GuardComplianceBucket = { blocked: number; overridden: number; override_progress: number; override_negative: number };
 export type ComponentStats = {
   defined_level: number; updated_level: number; defined_step: number; updated_step: number;
   last_used_level?: number; last_used_step?: number;
   by_level: Record<string, StatsBucket>; total: StatsBucket;
   consecutive_failures: number; last_failure_witness?: string;
   consecutive_publish_failures: number; last_publish_error?: string;
+  compliance?: GuardComplianceBucket;
+  compliance_by_level?: Record<string, GuardComplianceBucket>;
 };
 const LIMIT: Record<Kind, number> = { memory: 2400, skill: 4000, prompt: 600, subagent: 1500, tool: 10000, orchestration: 800 };
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
 const nowIso = () => new Date().toISOString();
-const digest = (body: string, verify?: Record<string, string>, format?: SourceFormat) => {
+export const componentBodyHash = (body: string, verify?: Record<string, string>, format?: SourceFormat) => {
   const entries = verify ? Object.entries(verify).sort(([a], [b]) => a.localeCompare(b)) : [];
   const payload = entries.length ? `${body}\0${JSON.stringify(entries)}` : body;
   return createHash("sha256").update(format === undefined ? payload : `${format}\0${payload}`).digest("hex");
 };
+const digest = componentBodyHash;
+const COORD_LITERAL_PATTERNS: RegExp[] = [
+  /\bx\s*=\s*\d+\s*,\s*y\s*=\s*\d+/i,
+  /\by\s*=\s*\d+\s*,\s*x\s*=\s*\d+/i,
+  /\b(?:row|r)\s*=\s*\d+\s*,\s*(?:col|c)\s*=\s*\d+/i,
+  /\b(?:col|c)\s*=\s*\d+\s*,\s*(?:row|r)\s*=\s*\d+/i,
+  /\[\s*\d+\s*\]\s*\[\s*\d+\s*\]/,
+  /\[\s*\d+\s*,\s*\d+\s*\]/,
+  /(?<![A-Za-z0-9_])\(\s*\d+\s*,\s*\d+\s*\)/,
+];
+/** Return true when a component body avoids hardcoded 2D coordinates so it can transfer optimistically across levels. */
+export function isCoordinateFree(body: string): boolean {
+  if (!body.trim()) return false;
+  return !COORD_LITERAL_PATTERNS.some(pattern => pattern.test(body));
+}
 function scanTopLevel(expr: string): { hasIfElse: boolean; hasOr: boolean; andClauses: string[] } {
   let depth = 0;
   let quote: string | null = null;
@@ -133,6 +180,7 @@ const cleanVerify = (kind: Kind, verify?: Record<string, VerifyRuleInput>) => {
 export class LayeredComponents {
   private heads = new Map<string, number>();
   private metrics = new Map<string, ComponentStats>();
+  private lineage: LineageEntry[] = [];
   private refinementSeq = 0;
   constructor(private root: string) {
     mkdirSync(root, { recursive: true });
@@ -140,6 +188,13 @@ export class LayeredComponents {
     if (existsSync(path)) this.heads = new Map(Object.entries(JSON.parse(readFileSync(path, "utf8"))));
     const statsPath = join(root, "stats.json");
     if (existsSync(statsPath)) this.metrics = new Map(Object.entries(JSON.parse(readFileSync(statsPath, "utf8"))));
+    const lineagePath = join(root, "lineage.json");
+    if (existsSync(lineagePath)) {
+      try {
+        const loaded = JSON.parse(readFileSync(lineagePath, "utf8"));
+        if (Array.isArray(loaded)) this.lineage = loaded;
+      } catch {}
+    }
     if (existsSync(this.refinementPath()))
       for (const line of readFileSync(this.refinementPath(), "utf8").split("\n")) {
         if (!line.trim()) continue;
@@ -153,6 +208,64 @@ export class LayeredComponents {
     const file = join(this.root, "stats.json"), temp = `${file}.tmp`;
     writeFileSync(temp, JSON.stringify(Object.fromEntries(this.metrics)), "utf8");
     renameSync(temp, file);
+  }
+  private saveLineage() {
+    const file = join(this.root, "lineage.json"), temp = `${file}.tmp`;
+    writeFileSync(temp, JSON.stringify(this.lineage.slice(-200)), "utf8");
+    renameSync(temp, file);
+  }
+  recordLineage(entry: Omit<LineageEntry, "updated_at">): LineageEntry {
+    const full: LineageEntry = { ...entry, updated_at: nowIso() };
+    const idx = this.lineage.findIndex(item => item.id === full.id);
+    if (idx >= 0) this.lineage[idx] = full;
+    else this.lineage.push(full);
+    if (this.lineage.length > 200) this.lineage = this.lineage.slice(-200);
+    this.saveLineage();
+    return full;
+  }
+  updateLineageVerdict(kind: Kind, name: string, version: number, verdict: LineageVerdict, patch?: Partial<LineageEntry>): LineageEntry | undefined {
+    const id = `${kind}/${name}@v${version}`;
+    const idx = this.lineage.findIndex(item => item.id === id);
+    if (idx >= 0) {
+      this.lineage[idx] = { ...this.lineage[idx], ...patch, verdict, updated_at: nowIso() };
+      this.saveLineage();
+      return this.lineage[idx];
+    }
+    const comp = (() => { try { return this.read(kind, name, version); } catch { return undefined; } })();
+    if (!comp) return undefined;
+    return this.recordLineage({
+      id, kind, name, version,
+      parent_version: version > 1 ? version - 1 : null,
+      level: patch?.level ?? 1,
+      step: patch?.step ?? 0,
+      body_hash: comp.hash,
+      hypothesis_tag: patch?.hypothesis_tag ?? `${kind}/${name}`,
+      verdict,
+      ...patch,
+    });
+  }
+  lineageFor(kind?: Kind, name?: string): LineageEntry[] {
+    return this.lineage.filter(item => (!kind || item.kind === kind) && (!name || item.name === name));
+  }
+  isRejectedHash(kind: Kind, name: string, bodyHash: string, level: number): LineageEntry | undefined {
+    return [...this.lineage].reverse().find(item =>
+      item.kind === kind && item.name === name && item.body_hash === bodyHash
+      && item.level === level && (item.verdict === "rolled_back" || item.verdict === "epistemic_falsified"));
+  }
+  isCandidateRejected(kind: Kind, name: string, body: string, level: number, verify?: Record<string, VerifyRuleInput>, format?: SourceFormat): LineageEntry | undefined {
+    const clean = cleanVerify(kind, verify);
+    const bodyHash = digest(body, clean, format);
+    return this.isRejectedHash(kind, name, bodyHash, level);
+  }
+  renderLineageSummary(level: number, maxEntries = 8): string {
+    const relevant = this.lineage.filter(item => item.level === level || item.verdict === "rolled_back" || item.verdict === "epistemic_falsified").slice(-maxEntries);
+    if (!relevant.length) return "";
+    return relevant.map(item => {
+      const parent = item.parent_version !== null ? `<-v${item.parent_version}` : "";
+      const sig = item.failure_signature ? ` sig=${item.failure_signature}` : "";
+      const wit = item.witness_steps?.length ? ` wit=s${item.witness_steps.slice(0, 3).join(",s")}` : "";
+      return `${item.id}${parent}[L${item.level}:${item.verdict}${sig}${wit}]`;
+    }).join("; ");
   }
   private ensureStats(kind: Kind, name: string, level: number, step: number): ComponentStats {
     const key = this.key(kind, name);
@@ -255,6 +368,29 @@ export class LayeredComponents {
     this.saveStats();
     return entry;
   }
+  recordGuardEvent(kind: Kind, name: string, level: number, step: number, event: { outcome: "blocked" | "overridden"; overrideResult?: "level_up" | "new_state" | "death" | "repeat_or_noop" }) {
+    const entry = this.ensureStats(kind, name, level, step);
+    const total = entry.compliance ??= { blocked: 0, overridden: 0, override_progress: 0, override_negative: 0 };
+    const perLevel = (entry.compliance_by_level ??= {})[String(level)] ??= { blocked: 0, overridden: 0, override_progress: 0, override_negative: 0 };
+    for (const bucket of [total, perLevel]) {
+      if (event.outcome === "blocked") bucket.blocked += 1;
+      else {
+        bucket.overridden += 1;
+        if (event.overrideResult === "level_up" || event.overrideResult === "new_state") bucket.override_progress += 1;
+        else if (event.overrideResult === "death" || event.overrideResult === "repeat_or_noop") bucket.override_negative += 1;
+      }
+    }
+    entry.last_used_level = level;
+    entry.last_used_step = step;
+    this.saveStats();
+    return entry;
+  }
+  isGuardOverlyStrict(kind: Kind, name: string, level?: number): boolean {
+    const entry = this.stats(kind, name);
+    const bucket = level !== undefined ? entry?.compliance_by_level?.[String(level)] : entry?.compliance;
+    if (!bucket) return false;
+    return bucket.override_progress >= 2 && bucket.override_progress > bucket.override_negative;
+  }
   current(kind: Kind, name: string): Component | undefined {
     const version = this.heads.get(this.key(kind, name));
     return version ? this.read(kind, name, version) : undefined;
@@ -276,9 +412,21 @@ export class LayeredComponents {
     if (fromLevel === toLevel) return;
     for (const item of this.list()) {
       if (item.status === "dormant") continue;
-      if ((item.scope ?? "level") === "level") this.markStatus(item.kind, item.name, "dormant");
-      else if (item.kind === "tool" || item.kind === "memory" || item.kind === "skill")
-        this.markStatus(item.kind, item.name, "probation", { probation_level: toLevel });
+      if ((item.scope ?? "level") === "level") {
+        this.markStatus(item.kind, item.name, "dormant");
+        continue;
+      }
+      if (item.kind === "tool" && /^\s*#\s*role:\s*preflight\b/mi.test(item.body) && isCoordinateFree(item.body)) {
+        this.markStatus(item.kind, item.name, "active", { cross_level_watch: toLevel, probation_level: undefined });
+        continue;
+      }
+      if (item.kind === "memory" && item.status === "confirmed" && isCoordinateFree(item.body)) {
+        this.markStatus(item.kind, item.name, "confirmed", { cross_level_watch: toLevel, probation_level: undefined });
+        continue;
+      }
+      if (item.kind === "tool" || item.kind === "memory" || item.kind === "skill") {
+        this.markStatus(item.kind, item.name, "probation", { probation_level: toLevel, cross_level_watch: undefined });
+      }
     }
   }
   updateProof(name: string, level: number, buckets: Record<string, { support: number; counter: number }>) {
@@ -291,9 +439,13 @@ export class LayeredComponents {
     const confirmed = (item.status === "provisional" && level !== item.last_promoted_level &&
       (bucket?.support ?? 0) >= 3 && !failed && Object.entries(buckets).some(([key, value]) => Number(key) !== level && value.support > 0))
       || (item.status === "probation" && item.scope === "game" && (bucket?.support ?? 0) >= 2 && !failed);
-    if (failed && item.status !== "contradicted" || confirmed)
+    if (failed && item.status !== "contradicted" || confirmed) {
+      const settledHost = item._host?.auto_scope?.cross_level_watch !== undefined
+        ? { ...item._host, auto_scope: { ...item._host.auto_scope, cross_level_watch: undefined } }
+        : item._host;
       return this.reflect("revise", "memory", name, item.body, item.summary, undefined, item.verify,
-        { status: failed ? "contradicted" : "confirmed", _host: item._host });
+        { status: failed ? "contradicted" : "confirmed", _host: settledHost });
+    }
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
           verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
@@ -369,4 +521,37 @@ export function admitSkill(skill: Component, currentResetPolicy?: string, curren
     || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
     return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
   return { admissible: true, surface: "active_panel", reason: "bound" };
+}
+
+export function validatePolicyCandidate(
+  kind: Kind,
+  body: string,
+  opts?: { currentResetPolicy?: string; hasUntriedActions?: boolean; isGameOver?: boolean; format?: SourceFormat },
+): { ok: boolean; reason?: string } {
+  if (!body || !["memory", "skill", "prompt", "orchestration"].includes(kind)) return { ok: true };
+  // Strip negated or GAME_OVER-scoped clauses before checking unconditional reset-first directives.
+  const sanitized = body
+    .replace(/\b(?:do\s+not|don't|never|avoid)\s+(?:call\s+)?RESET[^\n.;]*/gi, " ")
+    .replace(/\b(?:on|after|when|during)\s+(?:GAME_OVER|death|dead)\b[^\n.;]*/gi, " ");
+  const resetFirst = /\b(?:submit_actions\s*\(\s*['"]RESET['"]|(?:first|immediately|always)\s+(?:call\s+)?RESET|RESET\s+(?:first|immediately)|start\s+(?:each|every)?\s*(?:attempt|level)\s*(?:with|by)\s+RESET)\b/i.test(sanitized);
+  if (resetFirst && !opts?.isGameOver) {
+    return { ok: false, reason: `${kind} directs unconditional reset-first behavior while non-terminal play continues` };
+  }
+  if (kind === "orchestration" && opts?.format !== POLICY_FORMAT) {
+    const trimmed = body.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (obj.reset_policy === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
+          return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
+        }
+      } catch {}
+    } else {
+      const m = /^\s*reset_policy\s*[:=]\s*(normal|confirm_only|avoid_unless_dead)\s*$/mi.exec(trimmed);
+      if (m && m[1].toLowerCase() === "normal" && (opts.currentResetPolicy === "confirm_only" || opts.currentResetPolicy === "avoid_unless_dead") && opts.hasUntriedActions) {
+        return { ok: false, reason: "orchestration weakens active reset_policy back to 'normal' while untried actions remain" };
+      }
+    }
+  }
+  return { ok: true };
 }

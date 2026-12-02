@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { LayeredState, StepFact } from "./arc_layered_python.ts";
 
 export interface ContextCalibrationState {
@@ -10,7 +12,7 @@ export interface PinnedToolEvidence {
 export interface AtomicTransitionSummary {
   attemptId: number; step: number; beforeHash: string; action: string; afterHash: string;
   changedCells: number; causalChangedCells: number; bbox: [number, number, number, number] | null;
-  newInterior: boolean; death: boolean; levelUp: boolean;
+  newInterior: boolean; death: boolean; levelUp: boolean; actorOrigin?: string;
 }
 export interface ContinuitySnapshot {
   level: number; step: number; stateHash: string; topAtomicTransitions: AtomicTransitionSummary[];
@@ -59,6 +61,7 @@ export function continuitySnapshot(state: LayeredState, steps: StepFact[], messa
     afterHash: step.after_hash ?? "", changedCells: step.changed_cells ?? 0,
     causalChangedCells: step.causal_changed_cells ?? step.changed_cells ?? 0, bbox: step.change_box ?? null,
     newInterior: step.new, death: step.death, levelUp: step.level_up,
+    ...(step.actor_origin ? { actorOrigin: step.actor_origin } : {}),
   }));
   const stateHash = levelSteps.at(-1)?.after_hash ?? "";
   const currentStateKnownNoops = [...new Set(levelSteps.filter(step => step.before_hash === stateHash
@@ -92,6 +95,121 @@ export function renderContinuitySnapshot(snapshot: ContinuitySnapshot): string {
     snapshot.workingDigestExcerpt ? `Working digest: ${snapshot.workingDigestExcerpt}` : "",
     snapshot.currentStateKnownNoops.length ? `Known no-ops at current hash: ${snapshot.currentStateKnownNoops.join(", ")}` : "",
     ...snapshot.pinnedToolEvidence.map(row => `Tool evidence ${row.toolName} v${row.version} status=${row.semanticStatus} s${row.step} hash=${row.stateHash}: ${row.compactOutput}`),
-    ...snapshot.topAtomicTransitions.map(row => `s${row.step} a${row.attemptId} ${row.beforeHash} --${row.action}--> ${row.afterHash} causal=${row.causalChangedCells} new=${row.newInterior} death=${row.death} level_up=${row.levelUp}`),
+    ...snapshot.topAtomicTransitions.map(row => `s${row.step} a${row.attemptId} ${row.beforeHash} --${row.action}--> ${row.afterHash} causal=${row.causalChangedCells} new=${row.newInterior} death=${row.death} level_up=${row.levelUp}${row.actorOrigin ? ` origin=${row.actorOrigin}` : ""}`),
   ].filter(Boolean).join("\n").slice(0, 2500);
+}
+
+export type EpisodicPhase = "attempt_end" | "trial_closed" | "compaction" | "level_complete";
+
+export interface EpisodicPhaseRecord {
+  id: string;
+  level: number;
+  phase: EpisodicPhase;
+  stepRange: [number, number];
+  stateHashes: string[];
+  actionCount: number;
+  newStates: number;
+  voluntaryResets: number;
+  deaths: number;
+  guardEventsCount: number;
+  keyTransitions: string[];
+  falsifiedRules: string[];
+  openQuestions: string[];
+  winAnatomyCompact?: string;
+}
+
+const MAX_EPISODIC_RECORDS = 24;
+const MAX_EPISODIC_WIN_RECORDS = 12;
+
+/** Runtime-maintained short-term/episodic/cross-level long-term transition store. */
+export class EpisodicMemoryStore {
+  private records: EpisodicPhaseRecord[] = [];
+  readonly filePath: string;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+    if (existsSync(filePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+        if (Array.isArray(parsed)) this.records = parsed;
+      } catch {
+        this.records = [];
+      }
+    }
+  }
+
+  private save() {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const temp = `${this.filePath}.tmp`;
+    writeFileSync(temp, JSON.stringify(this.records, null, 2), "utf8");
+    renameSync(temp, this.filePath);
+  }
+
+  append(record: EpisodicPhaseRecord): EpisodicPhaseRecord {
+    const next = [...this.records, record];
+    const winIndices: number[] = [];
+    for (let i = 0; i < next.length; i += 1) if (next[i].phase === "level_complete") winIndices.push(i);
+    const keptWins = new Set(winIndices.slice(-MAX_EPISODIC_WIN_RECORDS));
+    const nonWinBudget = Math.max(0, MAX_EPISODIC_RECORDS - keptWins.size);
+    const nonWinIndices: number[] = [];
+    for (let i = 0; i < next.length; i += 1) if (next[i].phase !== "level_complete") nonWinIndices.push(i);
+    const keptNonWins = new Set(nonWinBudget > 0 ? nonWinIndices.slice(-nonWinBudget) : []);
+    this.records = next.filter((_, idx) => keptWins.has(idx) || keptNonWins.has(idx));
+    this.save();
+    return record;
+  }
+
+  list(): EpisodicPhaseRecord[] {
+    return this.records.slice();
+  }
+
+  forLevel(level: number): EpisodicPhaseRecord[] {
+    return this.records.filter(r => r.level === level);
+  }
+
+  latestWinAnatomy(): string {
+    for (let i = this.records.length - 1; i >= 0; i -= 1) {
+      const rec = this.records[i];
+      if (rec.phase === "level_complete" && rec.winAnatomyCompact) return rec.winAnatomyCompact;
+    }
+    return "";
+  }
+
+  renderForEvolution(level: number, maxChars = 1600): string {
+    const parts: string[] = [];
+    const latestWin = this.records.slice().reverse().find(r => r.phase === "level_complete" && r.winAnatomyCompact);
+    if (level > 1 && latestWin?.winAnatomyCompact && latestWin.level !== level) {
+      parts.push(`LTM Prior Win Anatomy (L${latestWin.level}): ${latestWin.winAnatomyCompact}`);
+    }
+    const levelRecs = this.forLevel(level);
+    const recent = (levelRecs.length ? levelRecs : this.records).slice(-6);
+    if (!recent.length && !parts.length) return "";
+    const lines = recent.map(r => {
+      const head = `- [L${r.level} ${r.phase} s${r.stepRange[0]}..${r.stepRange[1]}] acts=${r.actionCount} new=${r.newStates} vol_resets=${r.voluntaryResets} deaths=${r.deaths} guards=${r.guardEventsCount}`;
+      const details = [
+        r.keyTransitions.length ? `key=[${r.keyTransitions.slice(0, 3).join("; ")}]` : "",
+        r.falsifiedRules.length ? `falsified=[${r.falsifiedRules.slice(0, 2).join("; ")}]` : "",
+        r.openQuestions.length ? `open=[${r.openQuestions.slice(0, 2).join("; ")}]` : "",
+      ].filter(Boolean).join(" ");
+      return details ? `${head} ${details}` : head;
+    });
+    const header = parts.length ? `${parts.join("\n")}\n` : "";
+    const body = lines.length ? `EPISODIC MEMORY (STM/LTM, structured):\n${lines.join("\n")}` : "";
+    return `${header}${body}`.trim().slice(0, maxChars);
+  }
+
+  renderForContinuity(level: number, maxChars = 900): string {
+    const levelRecs = this.forLevel(level).slice(-4);
+    const latestWin = this.records.slice().reverse().find(r => r.phase === "level_complete" && r.winAnatomyCompact);
+    if (!levelRecs.length && !(level > 1 && latestWin?.winAnatomyCompact)) return "";
+    const lines = [
+      level > 1 && latestWin?.winAnatomyCompact ? `Prior Win (L${latestWin.level}): ${latestWin.winAnatomyCompact}` : "",
+      ...levelRecs.map(r =>
+        `${r.phase} s${r.stepRange[0]}..${r.stepRange[1]}: acts=${r.actionCount} new=${r.newStates} vol_resets=${r.voluntaryResets} deaths=${r.deaths}` +
+        (r.keyTransitions.length ? ` | ${r.keyTransitions.slice(0, 2).join("; ")}` : "") +
+        (r.falsifiedRules.length ? ` | falsified: ${r.falsifiedRules.slice(0, 2).join("; ")}` : "")
+      ),
+    ].filter(Boolean);
+    return `EPISODIC MEMORY:\n${lines.join("\n")}`.slice(0, maxChars);
+  }
 }

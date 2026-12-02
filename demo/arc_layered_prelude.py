@@ -857,13 +857,31 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         guarded_discovery = (discovery and discovery["level"] == before["raw"]["level"]
                              and discovery["after_hash"] == before["hash"]
                              and discovery["followups_from_after"] < _S.get("discovery_followup_min", 1))
-        if (call["action"] == "RESET" and not (confirm_reset or confirm_full_reset or replay_prefix)
-                and before["raw"]["state"] != "GAME_OVER"
-                and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead") or (dominated_reset and not force))):
+        overridden_events = []
+        active_guards = _S.get("active_guards") or {}
+        min_untried_reset = int(active_guards.get("min_untried_before_reset") or 0)
+        untried_reset_blocked = min_untried_reset > 0 and len(untried_here) >= min_untried_reset
+        reset_guard_would_block = (
+            call["action"] == "RESET" and not replay_prefix and before["raw"]["state"] != "GAME_OVER"
+            and (guarded_discovery or _S.get("reset_policy") in ("confirm_only", "avoid_unless_dead")
+                 or untried_reset_blocked or (dominated_reset and not force))
+        )
+        if reset_guard_would_block and not (confirm_reset or confirm_full_reset):
+            _S.setdefault("guard_events", []).append({
+                "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                "action": call["action"], "guard": "reset_guard", "outcome": "blocked",
+                "reason": "reset_paused", "actor_origin": "guard_blocked",
+            })
             reason = "reset_paused"
             lines.append("RESET paused at state %s (untried=%s): test a follow-up from this state or call submit_actions('RESET', confirm_reset=True) to intentionally proceed." % (
                 before["hash"][:6], untried_here))
             break
+        if reset_guard_would_block and (confirm_reset or confirm_full_reset):
+            overridden_events.append({
+                "step": len(_H), "level": before["raw"]["level"], "state_hash": before["hash"],
+                "action": call["action"], "guard": "reset_guard", "outcome": "overridden",
+                "reason": "reset_paused",
+            })
         prior_valid = tuple(_S["valid"]) if _S.get("branch_probe") else ()
         label = call["action"] if call["action"] != "MOUSE" else "MOUSE(x=%s,y=%s)" % (call.get("x"), call.get("y"))
         if skipping and call["action"] != "RESET" and any(
@@ -875,6 +893,11 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 and t["after"]["raw"].get("valid_actions") == t["before"]["raw"].get("valid_actions")
                 and not gameplay_changed(t["before"]["grids"][-1], t["after"]["grids"][-1])
                 for t in _T):
+            _S.setdefault("guard_events", []).append({
+                "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                "action": label, "guard": "noop_guard", "outcome": "blocked",
+                "reason": "known_noop", "actor_origin": "guard_blocked",
+            })
             lines.append("%s: skipped, a known no-op in this state (force=True to send)" % label)
             skipped += 1
             continue
@@ -889,38 +912,113 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
             ]
             if prior_edges:
                 known_after = prior_edges[-1]["after"]["hash"]
+                _S.setdefault("guard_events", []).append({
+                    "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                    "action": label, "guard": "known_edge_guard", "outcome": "blocked",
+                    "reason": "known_edge", "actor_origin": "guard_blocked",
+                })
                 reason = "known_edge"
                 lines.append(
                     "%s paused: known edge (h:%s, %s) -> h:%s already traversed (%dx). Untried here: %s. Pass force=True or replay_prefix=True to traverse intentionally."
                     % (label, before["hash"][:6], label, known_after[:6], len(prior_edges), untried_here))
                 break
-        preflight_name = _S.get("preflight_tool")
+        block_fatal = bool(active_guards.get("block_known_fatal_edge"))
+        hard_fatal = bool(active_guards.get("hard_fatal_guard"))
+        if (block_fatal or hard_fatal) and not replay_prefix and before["raw"]["state"] != "GAME_OVER" and call["action"] != "RESET":
+            fatal_before = any(
+                t["action"] == label and t["before"]["raw"]["level"] == before["raw"]["level"]
+                and t["before"]["hash"] == before["hash"]
+                and t["before"]["raw"].get("valid_actions") == list(_S["valid"])
+                and t["after"]["raw"].get("state") == "GAME_OVER"
+                for t in _T
+            )
+            if fatal_before:
+                if hard_fatal:
+                    _S.setdefault("guard_events", []).append({
+                        "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                        "action": label, "guard": "fatal_edge_guard", "outcome": "blocked",
+                        "reason": "hard_guard_blocked", "actor_origin": "guard_blocked",
+                    })
+                    reason = "hard_guard_blocked"
+                    lines.append("[guard/fatal_edge hard-blocked %s: known fatal transition at h:%s]" % (label, before["hash"][:6]))
+                    break
+                if not force:
+                    _S.setdefault("guard_events", []).append({
+                        "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                        "action": label, "guard": "fatal_edge_guard", "outcome": "blocked",
+                        "reason": "fatal_edge_blocked", "actor_origin": "guard_blocked",
+                    })
+                    reason = "fatal_edge_blocked"
+                    lines.append("[guard/fatal_edge blocked %s: known fatal transition at h:%s; pass force=True to override]" % (label, before["hash"][:6]))
+                    break
+                overridden_events.append({
+                    "step": len(_H), "level": before["raw"]["level"], "state_hash": before["hash"],
+                    "action": label, "guard": "fatal_edge_guard", "outcome": "overridden",
+                    "reason": "fatal_edge_blocked",
+                })
+        preflight_names = []
+        for pname in list(active_guards.get("preflight_tools") or []) + ([_S.get("preflight_tool")] if _S.get("preflight_tool") else []):
+            if pname and pname not in preflight_names:
+                preflight_names.append(pname)
         preflight_binding = _S.get("preflight_tool_binding")
-        if (preflight_name and not force and not replay_prefix and before["raw"]["state"] != "GAME_OVER"
-                and preflight_name not in _S.get("inactive_tools", set())
-                and preflight_binding in (None, (_S.get("tool_bindings") or {}).get(preflight_name, "unversioned"))):
-            entry = (_S.get("lib") or {}).get(preflight_name)
+        guard_bindings = active_guards.get("preflight_tool_bindings") or {}
+        tool_bindings = _S.get("tool_bindings") or {}
+        preflight_blocked = False
+        for pname in preflight_names:
+            if replay_prefix or before["raw"]["state"] == "GAME_OVER":
+                break
+            if pname in _S.get("inactive_tools", set()):
+                continue
+            expected_binding = guard_bindings.get(pname) if pname in guard_bindings else (preflight_binding if pname == _S.get("preflight_tool") else None)
+            if expected_binding not in (None, tool_bindings.get(pname, "unversioned")):
+                continue
+            entry = (_S.get("lib") or {}).get(pname)
             mod = entry.get("module") if entry else None
             raw_mod = getattr(mod, "_module", mod)
-            fn = getattr(raw_mod, preflight_name, None) or getattr(raw_mod, "run", None) if raw_mod is not None else None
+            fn = getattr(raw_mod, pname, None) or getattr(raw_mod, "run", None) if raw_mod is not None else None
             if callable(fn):
                 previous_forbid = _S["forbid_actions"]
                 _S["forbid_actions"] = True
                 try:
                     verdict = fn(_frame(before), dict(call))
                 except BaseException as exc:
-                    _S.setdefault("preflight_invocations", []).append(
-                        {"name": preflight_name, "ok": False, "blocked": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                    if not force:
+                        _S.setdefault("preflight_invocations", []).append(
+                            {"name": pname, "ok": False, "blocked": False, "error": "%s: %s" % (type(exc).__name__, exc)})
                 else:
                     if isinstance(verdict, dict) and verdict.get("allow") is False:
-                        _S.setdefault("preflight_invocations", []).append({"name": preflight_name, "ok": True, "blocked": True})
-                        reason = "preflight_blocked"
-                        lines.append("[preflight/%s blocked %s: %s; pass force=True to override]" % (
-                            preflight_name, label, str(verdict.get("reason") or "disallowed")[:160]))
-                        break
-                    _S.setdefault("preflight_invocations", []).append({"name": preflight_name, "ok": True, "blocked": False})
+                        is_hard = bool(verdict.get("hard"))
+                        why = str(verdict.get("reason") or "disallowed")[:160]
+                        if not force or is_hard:
+                            _S.setdefault("preflight_invocations", []).append({"name": pname, "ok": True, "blocked": True})
+                            _S.setdefault("guard_events", []).append({
+                                "step": len(_H) - 1, "level": before["raw"]["level"], "state_hash": before["hash"],
+                                "action": label, "guard": pname, "outcome": "blocked",
+                                "reason": why, "actor_origin": "guard_blocked",
+                            })
+                            reason = "hard_guard_blocked" if is_hard else "preflight_blocked"
+                            lines.append("[preflight/%s %s %s: %s%s]" % (
+                                pname, "hard-blocked" if is_hard else "blocked", label, why,
+                                "" if is_hard else "; pass force=True to override"))
+                            preflight_blocked = True
+                            break
+                        overridden_events.append({
+                            "step": len(_H), "level": before["raw"]["level"], "state_hash": before["hash"],
+                            "action": label, "guard": pname, "outcome": "overridden",
+                            "reason": why,
+                        })
+                    elif not force:
+                        _S.setdefault("preflight_invocations", []).append({"name": pname, "ok": True, "blocked": False})
                 finally:
                     _S["forbid_actions"] = previous_forbid
+        if preflight_blocked:
+            break
+        if replay_prefix:
+            actor_origin = "replay_prefix"
+        elif call["action"] == "RESET" and before["raw"].get("state") == "GAME_OVER":
+            actor_origin = "solver_post_death"
+        else:
+            actor_origin = "solver_voluntary"
         forecast = _forecast(before, label)
         reply = _rpc({"t": "act", "call": call, "confirm_full_reset": bool(confirm_full_reset or replay_prefix), "expect": repr(expect) if expect is not None else None})
         if "stopped" in reply:
@@ -929,6 +1027,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         _S["valid"], _S["valid_raw"], _S["last_result"] = reply["valid_actions"], reply["valid_actions_raw"], reply["result"]
         _append(reply["entry"], _S["numeric"], reply["result"])
         _T[-1]["result"]["is_replay_prefix"] = bool(replay_prefix)
+        _T[-1]["result"]["actor_origin"] = actor_origin
         _bind()
         executed += 1
         reset = reset or call["action"] == "RESET"
@@ -943,6 +1042,16 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         fact = _observe(before, forecast, source)
         reply["result"]["causal_changed_cells"] = fact["causal_changed_cells"]
         fact["is_replay_prefix"] = bool(replay_prefix)
+        fact["actor_origin"] = actor_origin
+        if (call["action"] != "RESET" and not level_changed and _H[-1]["raw"].get("state") != "GAME_OVER"
+                and _H[-1]["hash"] == _level_start_hash(before["raw"]["level"]) and before["hash"] != _H[-1]["hash"]):
+            fact["env_reset_detected"] = True
+        if overridden_events:
+            override_res = ("level_up" if fact.get("level_up") else "death" if fact.get("death")
+                            else "new_state" if fact.get("new") and fact.get("changed") else "repeat_or_noop")
+            for ev in overridden_events:
+                ev["override_result"] = override_res
+                _S.setdefault("guard_events", []).append(ev)
         prior_discovery = _S.get("active_discovery")
         if call["action"] == "RESET":
             _S["active_discovery"] = None
@@ -1225,6 +1334,11 @@ def _observe(before, forecast, source):
                            "appeared": len(objects.get("appeared", [])),
                            "disappeared": len(objects.get("disappeared", []))},
                 is_reset=t["action"] == "RESET", is_replay_prefix=bool(t["result"].get("is_replay_prefix")),
+                actor_origin=t["result"].get("actor_origin") or (
+                    "replay_prefix" if t["result"].get("is_replay_prefix")
+                    else "solver_post_death" if t["action"] == "RESET" and before["raw"].get("state") == "GAME_OVER"
+                    else "solver_voluntary"
+                ),
                 changed=causal > 0,
                 changed_cells=d["count"], causal_changed_cells=causal, invariant_changed_cells=invariant,
                 change_box=list(d["bbox"]) if "bbox" in d else None,
@@ -1820,21 +1934,178 @@ def _run_completion_check(name):
     return _normalize_completion(value)
 
 
+def _dry_run_guard_replay(spec):
+    spec = spec if isinstance(spec, dict) else {}
+    target_level = spec.get("level")
+    guards = spec.get("guards") or {}
+    preflight_name = spec.get("preflight_name")
+    preflight_source = spec.get("preflight_source")
+    fn = None
+    if preflight_source:
+        safe_builtins = {name: value for name, value in vars(builtins).items() if not name.startswith("_") and name not in _TRIAL_BLOCKED_BUILTINS}
+        mod_ns = {"__builtins__": safe_builtins, **_API}
+        try:
+            exec(compile(str(preflight_source), "dry_run_preflight.py", "exec"), mod_ns)
+            if preflight_name and callable(mod_ns.get(preflight_name)):
+                fn = mod_ns[preflight_name]
+            else:
+                fn = next((v for k, v in mod_ns.items() if not k.startswith("_") and k not in _API and k != "__builtins__" and callable(v)), None)
+        except BaseException as exc:
+            return {"total_tested": 0, "blocked_progress_steps": [], "blocked_churn_steps": [], "blocked_other_steps": [], "errors": ["%s: %s" % (type(exc).__name__, exc)]}
+    elif preflight_name:
+        entry = (_S.get("lib") or {}).get(preflight_name)
+        mod = entry.get("module") if entry else None
+        raw_mod = getattr(mod, "_module", mod)
+        fn = getattr(raw_mod, preflight_name, None) or getattr(raw_mod, "run", None) if raw_mod is not None else None
+        if not callable(fn):
+            return {"total_tested": 0, "blocked_progress_steps": [], "blocked_churn_steps": [], "blocked_other_steps": [], "errors": ["preflight tool %r not callable" % (preflight_name,)]}
+
+    h_index_by_id = {id(entry): idx for idx, entry in enumerate(_H)}
+    edges_by_level = {}
+    seen_hashes_by_level = {}
+    fatal_edges = set()
+    noop_edges = set()
+    blocked_progress = []
+    blocked_churn = []
+    blocked_other = []
+    errors = []
+    tested = 0
+    previous_forbid = _S.get("forbid_actions")
+    _S["forbid_actions"] = True
+    try:
+        for idx, t in enumerate(_T):
+            lvl = t["before"]["raw"]["level"]
+            bh = t["before"]["hash"]
+            ah = t["after"]["hash"]
+            valid_here = list(t["before"]["raw"].get("valid_actions") or [])
+            valid_tuple = tuple(valid_here)
+            lvl_edges = edges_by_level.setdefault(lvl, {})
+            seen_hashes = seen_hashes_by_level.setdefault(lvl, {bh})
+            out_here = lvl_edges.get(bh, set())
+            discrete_moves = [m for m in valid_here if m not in ("RESET", "MOUSE")]
+            untried_here = [m for m in discrete_moves if m not in out_here]
+            in_scope = (target_level is None or lvl == target_level)
+            excluded = (t["before"]["raw"].get("state") == "GAME_OVER") or bool(t["result"].get("is_replay_prefix"))
+            if in_scope and not excluded:
+                tested += 1
+                act = t["action"]
+                call_dict = {"action": act}
+                if act.startswith("MOUSE("):
+                    m = re.match(r"MOUSE\(x=(-?\d+),y=(-?\d+)\)", act)
+                    if m:
+                        call_dict = {"action": "MOUSE", "x": int(m.group(1)), "y": int(m.group(2))}
+                blocked = False
+                rp = guards.get("reset_policy")
+                min_untried = int(guards.get("min_untried_before_reset") or 0)
+                if act == "RESET" and (rp in ("confirm_only", "avoid_unless_dead") or (min_untried > 0 and len(untried_here) >= min_untried)):
+                    blocked = True
+                if not blocked and guards.get("block_known_noop") and act != "RESET" and (lvl, bh, act, valid_tuple) in noop_edges:
+                    blocked = True
+                if not blocked and (guards.get("block_known_fatal_edge") or guards.get("hard_fatal_guard")) and act != "RESET" and (lvl, bh, act, valid_tuple) in fatal_edges:
+                    blocked = True
+                if not blocked and callable(fn):
+                    try:
+                        pre_idx = h_index_by_id.get(id(t["before"]))
+                        if pre_idx is not None and not preflight_source:
+                            verdict = _run_readonly_trial(fn, _build_trial_globals(pre_idx), _frame(t["before"]), dict(call_dict))
+                        else:
+                            verdict = fn(_frame(t["before"]), dict(call_dict))
+                        if isinstance(verdict, dict) and verdict.get("allow") is False:
+                            blocked = True
+                    except BaseException as exc:
+                        errors.append("s%s %s: %s: %s" % (t["after"]["raw"].get("step", idx + 1), act, type(exc).__name__, exc))
+                if blocked:
+                    step_num = int(t["after"]["raw"].get("step", idx + 1))
+                    causal, _ = _change_counts(t["before"]["grids"][-1], t["after"]["grids"][-1])
+                    is_level_up = t["after"]["raw"]["levels_completed"] != t["before"]["raw"]["levels_completed"]
+                    is_new = ah not in seen_hashes and causal > 0 and act != "RESET" and t["after"]["raw"].get("state") != "GAME_OVER"
+                    is_churn = (
+                        (act == "RESET" and len(untried_here) > 0)
+                        or (lvl, bh, act, valid_tuple) in fatal_edges
+                        or (lvl, bh, act, valid_tuple) in noop_edges
+                    )
+                    if is_level_up or is_new:
+                        blocked_progress.append(step_num)
+                    elif is_churn:
+                        blocked_churn.append(step_num)
+                    else:
+                        blocked_other.append(step_num)
+            if t["after"]["raw"]["level"] == lvl:
+                lvl_edges.setdefault(bh, set()).add(t["action"])
+                seen_hashes.add(ah)
+                if t["after"]["raw"].get("state") == "GAME_OVER":
+                    fatal_edges.add((lvl, bh, t["action"], valid_tuple))
+                if not gameplay_changed(t["before"]["grids"][-1], t["after"]["grids"][-1]):
+                    noop_edges.add((lvl, bh, t["action"], valid_tuple))
+    finally:
+        _S["forbid_actions"] = previous_forbid
+    return {
+        "total_tested": tested,
+        "blocked_progress_steps": blocked_progress,
+        "blocked_churn_steps": blocked_churn,
+        "blocked_other_steps": blocked_other,
+        "errors": errors[:8],
+    }
+
+
+def _dry_run_completion_check(spec):
+    spec = spec if isinstance(spec, dict) else {}
+    tool_name = str(spec.get("name") or "")
+    target_level = spec.get("level")
+    win_t = None
+    for t in reversed(_T):
+        if t["after"]["raw"]["levels_completed"] > t["before"]["raw"]["levels_completed"]:
+            if target_level is None or t["before"]["raw"]["level"] == target_level:
+                win_t = t
+                break
+    if win_t is None:
+        return {"tested": False, "pre_done": None, "post_done": None, "valid": True, "error": None}
+    entry = (_S.get("lib") or {}).get(tool_name)
+    mod = entry.get("module") if entry else None
+    if not callable(mod):
+        return {"tested": True, "pre_done": None, "post_done": None, "valid": False, "error": "completion_check tool %r not callable" % (tool_name,)}
+    h_index_by_id = {id(h): i for i, h in enumerate(_H)}
+    pre_idx = h_index_by_id.get(id(win_t["before"]))
+    post_idx = h_index_by_id.get(id(win_t["after"]))
+    if pre_idx is None or post_idx is None:
+        return {"tested": False, "pre_done": None, "post_done": None, "valid": True, "error": None}
+    previous_forbid = _S.get("forbid_actions")
+    _S["forbid_actions"] = True
+    try:
+        pre_norm = _normalize_completion(_run_readonly_trial(mod, _build_trial_globals(pre_idx)))
+        post_norm = _normalize_completion(_run_readonly_trial(mod, _build_trial_globals(post_idx)))
+        return {
+            "tested": True,
+            "pre_done": pre_norm["done"],
+            "post_done": post_norm["done"],
+            "valid": (pre_norm["done"] is False and post_norm["done"] is True),
+            "error": None,
+        }
+    except BaseException as exc:
+        return {"tested": True, "pre_done": None, "post_done": None, "valid": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+    finally:
+        _S["forbid_actions"] = previous_forbid
+
+
 def _cell(req):
+    active_guards = req.get("active_guards") or {}
     _S.update(valid=req["valid_actions"], valid_raw=req["valid_actions_raw"],
               last_result=req["last_action_result"], numeric=req["numeric_grid"], images=[],
-              skip_noops=bool(req.get("skip_noops")), expect_on=bool(req.get("expect_enabled")),
+              skip_noops=bool(req.get("skip_noops")) or bool(active_guards.get("block_known_noop")),
+              expect_on=bool(req.get("expect_enabled")),
               graph_on=bool(req.get("graph_enabled")), harness=req.get("harness_state") or {},
               forbid_actions=bool(req.get("forbid_actions")),
               harness_enabled=bool(req.get("harness_enabled")),
               publish_tools=bool(req.get("publish_tools")),
               parent_readonly_tools=bool(req.get("parent_readonly_tools")),
-              reset_policy=req.get("reset_policy", "normal"),
+              reset_policy=active_guards.get("reset_policy") or req.get("reset_policy", "normal"),
               deterministic_graph_friction=bool(req.get("deterministic_graph_friction")),
               preflight_tool=req.get("preflight_tool"),
               preflight_tool_binding=req.get("preflight_tool_binding"),
               preflight_invocations=[],
-              discovery_followup_min=max(1, min(3, int(req.get("discovery_followup_min", 1)))))
+              active_guards=active_guards,
+              guard_events=[],
+              discovery_followup_min=max(1, min(5, int(active_guards.get("discovery_followup_min") or req.get("discovery_followup_min", 1)))))
     if req["reset_history"]:
         _H.clear()
         _T.clear()
@@ -1903,6 +2174,12 @@ def _cell(req):
         return {"text": "", "error": None, "images": [], "steps": [], "notes": [],
                 "decorated_tools": [], "type_card": _build_type_card(ns),
                 "completion_check": _run_completion_check(req["completion_check"])}
+    if req.get("dry_run_guard") is not None:
+        return {"text": "", "error": None, "images": [], "steps": [], "notes": [],
+                "decorated_tools": [], "dry_run_guard": _dry_run_guard_replay(req["dry_run_guard"])}
+    if req.get("dry_run_completion_check") is not None:
+        return {"text": "", "error": None, "images": [], "steps": [], "notes": [],
+                "decorated_tools": [], "dry_run_completion_check": _dry_run_completion_check(req["dry_run_completion_check"])}
     if req.get("validate_memory_checks") is not None:
         previous_checks = _S.get("memory_checks", {})
         try:
@@ -2038,6 +2315,7 @@ def _cell(req):
             "decorated_tools": mounted_decorated,
             "used_libs": sorted(_S.pop("used_libs", set())), "tool_outputs": _S.pop("tool_outputs", []), "trial_calls": _S.pop("trial_calls", []), "state_digest": state_digest,
             "preflight_invocations": list(_S.pop("preflight_invocations", [])),
+            "guard_events": list(_S.pop("guard_events", [])),
             "graph_frontier": frontier_info["frontier"],
             "known_edges_here": frontier_info["known_here"],
             "untried_here_count": frontier_info.get("untried_here_count", 0),

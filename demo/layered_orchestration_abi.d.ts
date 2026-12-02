@@ -15,6 +15,15 @@ export type LoopView = {
   budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number };
   components: ExactRef[]; outputs: Record<string, Json>;
 };
+export type ActionGuards = {
+  resetPolicy?: "normal" | "confirm_only" | "avoid_unless_dead";
+  minUntriedBeforeReset?: number;
+  minDiscoveryFollowups?: number;
+  blockKnownNoop?: boolean;
+  blockKnownFatalEdge?: boolean;
+  preflightTools?: string[];
+  hardFatalGuard?: boolean;
+};
 export type Policy = {
   use: {
     prompt?: string[]; skill?: string[]; memory?: string[];
@@ -22,5 +31,6 @@ export type Policy = {
     subagent?: { offer?: string[] };
   };
   flow: { onSettle: "inherit" | "continue" | "settle"; maxActionsPerPass?: number };
+  guards?: ActionGuards;
 };
 export type PolicyResult<S = Json> = { state: S; policy: Policy };

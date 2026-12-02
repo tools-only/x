@@ -118,3 +118,18 @@ test("prepare records source identity without advancing live state", async () =>
   assert.equal(prepared.compiled.sourceHash, sourceHash(source));
   assert.equal(h.coordinator.current(), null); assert.equal(h.ports.persistence.load(), null);
 });
+
+test("guards.preflightTools pins tool dependencies and invalidates on tool update", async () => {
+  const guardPolicy = source.replace("flow:{onSettle:\"inherit\"}}", 'flow:{onSettle:"inherit"},guards:{preflightTools:["guard_a"],hardFatalGuard:true}}');
+  const h = harness(guardPolicy);
+  let version = 1;
+  h.ports.eligible = () => [{ kind: "tool" as const, name: "guard_a", version, hash: String(version).repeat(64) }];
+  h.ports.bounds = () => ({ nativeAllowed: ["read_component"], nativeRequired: ["read_component"], componentsAllowed: ["guard_a"], maxActionsPerPass: 12, maxActionsPerCall: 8, remainingPassActions: 12 });
+  await h.stage();
+  await h.consume(1);
+  assert.equal(h.coordinator.current()?.effective.guards?.hardFatalGuard, true);
+  assert.equal(h.coordinator.current()?.effective.guards?.preflightTools[0]?.name, "guard_a");
+  version = 2;
+  await assert.rejects(h.consume(2), /revoked/);
+  assert.equal(h.coordinator.current(), null);
+});

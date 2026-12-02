@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
+import { EpisodicMemoryStore } from "../demo/arc_layered_context.ts";
 import test from "node:test";
 import { compactHistory, compressedTrajectory, computeResetAudit, evict, extractTags, fold, foldPreActionObservations, framePng, installLayered, MEMORY_TYPE, NOTEBOOK_TYPE, renderDecisionWindow, STATE_TYPE, structuralSnapshot } from "../demo/arc_layered_extension.ts";
 
@@ -205,19 +206,19 @@ test("strategy audit blocks the first unsupported prose rewrite after an unprodu
   assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.version, 1);
 });
 
-test("strategy quarantine hides prose after each independently sufficient failure signal", async () => {
+test("strategy quarantine hides prose after epistemic failures, while voluntary resets record compliance gap without quarantining", async () => {
   const cases = [
-    { name: "verify failure", steps: [{ step: 1, verify_failed: ["plan/rule"], new: false }] },
-    { name: "voluntary resets", steps: [1, 2].map(step => ({ step, action: "RESET", new: false, death: false, is_replay_prefix: false })) },
-    { name: "eight stalled actions", steps: Array.from({ length: 8 }, (_, i) => ({ step: i + 1, action: "UP", new: false })) },
-    { name: "two surprises", steps: [{ step: 1, action: "UP", new: false }], surprises: 2 },
+    { name: "verify failure", steps: [{ step: 1, verify_failed: ["plan/rule"], new: false }], expectQuarantine: true },
+    { name: "voluntary resets", steps: [1, 2].map(step => ({ step, action: "RESET", new: false, death: false, is_replay_prefix: false })), expectQuarantine: false },
+    { name: "eight stalled actions", steps: Array.from({ length: 8 }, (_, i) => ({ step: i + 1, action: "UP", new: false })), expectQuarantine: true },
+    { name: "two surprises", steps: [{ step: 1, action: "UP", new: false }], surprises: 2, expectQuarantine: true },
   ];
   for (const scenario of cases) {
     const root = mkdtempSync(join(tmpdir(), "strategy-quarantine-"));
     const store = new LayeredComponents(join(root, "harness", "components"));
     store.reflect("add", "memory", "plan", "Hypothesis: must stay hidden", "", undefined, undefined, { layer: "L4", scope: "level" });
     store.recordChange("memory", "plan", 1, 0);
-    const { handlers, game, python, call } = setup({ root, harnessProfile: true, evolution: Boolean(scenario.surprises), noImage: true });
+    const { handlers, game, python, rows, call } = setup({ root, harnessProfile: true, evolution: Boolean(scenario.surprises), noImage: true });
     const ctx: any = { model: { id: "same", maxTokens: 4096 }, modelRegistry: { streamSimple: () => ({ result: async () => ({
       role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change" } }],
     }) }) } };
@@ -232,9 +233,16 @@ test("strategy quarantine hides prose after each independently sufficient failur
       if (scenario.surprises) await handlers.before_agent_start({}, ctx);
     }
     const panel = textOf(handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, {}).messages[0].content);
-    assert.match(panel, /QUARANTINED STRATEGY: plan/, scenario.name);
-    assert.doesNotMatch(panel, /Hypothesis: must stay hidden/, scenario.name);
-    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.status, "quarantined", scenario.name);
+    if (scenario.expectQuarantine) {
+      assert.match(panel, /QUARANTINED STRATEGY: plan/, scenario.name);
+      assert.doesNotMatch(panel, /Hypothesis: must stay hidden/, scenario.name);
+      assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.status, "quarantined", scenario.name);
+    } else {
+      assert.match(panel, /\[COMPLIANCE_GAP: solver issued 2 voluntary RESETs/, scenario.name);
+      assert.doesNotMatch(panel, /QUARANTINED STRATEGY: plan/, scenario.name);
+      assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "plan")?.status, "active", scenario.name);
+      assert.ok(rows("strategy_compliance_gap").length >= 1, scenario.name);
+    }
   }
 });
 
@@ -2152,17 +2160,16 @@ test("repeat_mismatch is included in the next evolution component use", async ()
   assert.match(dossier, /tool\/route:.*repeat_mismatch=1/);
 });
 
-test("unscoped 100%-failing verify rule emits fallback note and keeps Memory active instead of [CONTRADICTED]", async () => {
+test("pre-commit verify gate rejects 100%-failing 0-support verify rules instead of saving unscoped", async () => {
   const { handlers, game, python, call } = setup({ harnessProfile: true, evolution: true, noImage: true });
   await handlers.before_agent_start({});
   python.memoryCheckStats = {};
-  python.syncMemoryChecks = async (checks: Array<{ id: string; expr: string }>) => {
-    python.memoryCheckStats = Object.fromEntries(checks.map(c => [c.id,
+  python.validateMemoryChecks = async (checks: Array<{ id: string; expr: string }>) => {
+    return Object.fromEntries(checks.map(c => [c.id,
       c.id === "probe_mem/bad_scope"
         ? { support: 0, counter: 4, checked: 4, by_level: { "1": { support: 0, counter: 4, checked: 4 } }, witness: "L1 s4 UP", error: null, unscoped: true }
         : { support: 1, counter: 1, checked: 2, by_level: { "1": { support: 1, counter: 1, checked: 2 } }, witness: "L1 s4 DOWN", error: null, unscoped: false },
     ]));
-    return python.memoryCheckStats;
   };
   game.state = "GAME_OVER";
   game.step = 4;
@@ -2189,24 +2196,17 @@ test("unscoped 100%-failing verify rule emits fallback note and keeps Memory act
           content: round === 1
             ? [{ type: "toolCall", id: "r1", name: "reflect_component", arguments: {
                 op: "add", kind: "memory", name: "probe_mem", body: "Try UP next", verify: { bad_scope: "t.after_frame.step == 999" } } }]
-            : [{ type: "toolCall", id: "r2", name: "finish_evolution", arguments: { decision: "evolved", note: "saved probe" } }],
+            : [{ type: "toolCall", id: "r2", name: "finish_evolution", arguments: { decision: "no_change", note: "rejected bad verify" } }],
         }) };
       },
     },
   };
   const parentStart = await handlers.before_agent_start({}, ctx);
-  assert.match(reflectReply, /\[verify fallback: bad_scope failed all historical transitions with 0 support/);
-  assert.match(reflectReply, /bad_scope: unscoped \(ignored\)/);
+  assert.match(reflectReply, /Pre-commit verify gate rejected: verify\/probe_mem\/bad_scope failed all 4 historical transitions with 0 support/);
 
   const ctxOut = handlers.context({ messages: [{ role: "custom", customType: STATE_TYPE, content: parentStart.message.content }] }, { model: { contextWindow: 102400 } }).messages;
   const panel = textOf(ctxOut[0].content);
-  assert.match(panel, /\[NEW\] MEMORY probe_mem v1: Try UP next/);
-  assert.doesNotMatch(panel, /\[CONTRADICTED\] probe_mem/);
-
-  // A genuinely contradicted scoped rule (counter > 0, unscoped: false) still folds
-  python.memoryCheckStats["probe_mem/bad_scope"] = { support: 1, counter: 1, checked: 2, by_level: {}, witness: "L1 s5 UP", error: null, unscoped: false };
-  const ctxFolded = handlers.context({ messages: [{ role: "custom", customType: STATE_TYPE, content: parentStart.message.content }] }, { model: { contextWindow: 102400 } }).messages;
-  assert.match(textOf(ctxFolded[0].content), /\[CONTRADICTED\] probe_mem v1/);
+  assert.doesNotMatch(panel, /MEMORY probe_mem/);
 });
 
 test("harnessProfile gates stuck/stall until 16 stale steps and adds level_complete inspect cap to dossier", async () => {
@@ -2322,7 +2322,7 @@ test("large win frames leave a complete packet and boundary guidance in the doss
   assert.deepEqual(packet.finalTransitions.at(-1).after, after);
 });
 
-test("Phase 2 contradiction audits deduplicate versions, cool down and cap at three", async () => {
+test("Phase 2 contradiction audits deduplicate versions, cool down and cap at two", async () => {
   const root = mkdtempSync(join(tmpdir(), "cognitive-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   for (let i = 0; i < 4; i++) store.reflect("add", "memory", `rule${i}`, "test", "", undefined, { check: "True" });
@@ -2336,8 +2336,8 @@ test("Phase 2 contradiction audits deduplicate versions, cool down and cap at th
   } } };
   python.memoryCheckStats = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`rule${i}/check`, { support: 1, counter: 1, checked: 2, by_level: {}, witness: "witness", error: null }]));
   for (const step of [4, 5, 8, 9, 12, 16, 20]) { game.step = step; await handlers.before_agent_start({}, ctx); }
-  assert.equal(calls, 3);
-  assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "verify_contradiction").length, 3);
+  assert.equal(calls, 2);
+  assert.equal(rows("evolution_round").filter((row: any) => row.boundary === "verify_contradiction").length, 2);
 });
 
 test("Phase 2 structural evidence describes actions, dimensions, symbols and connected regions", () => {
@@ -3661,7 +3661,13 @@ export function reduce(e:LoopEvent,s:unknown,v:LoopView):PolicyResult{return {st
 
   handlers.turn_start();
   game.step = 36; game.actions_used = 36; game.stale_steps = 36;
-  python.next = batch({ executed: 1, actions: ["RESET"], steps: [{ step: 36, level: 1, action: "RESET", before_hash: "b", after_hash: "a", new: false, changed: true, claims_failed: [], claims_held: [] }] });
+  python.next = batch({
+    executed: 8,
+    actions: Array(8).fill("UP"),
+    steps: Array.from({ length: 8 }, (_, idx) => ({
+      step: 29 + idx, level: 1, action: "UP", before_hash: "b", after_hash: "a", new: false, changed: false, claims_failed: [], claims_held: [],
+    })),
+  });
   await call();
   await handlers.before_agent_start({}, ctx);
   assert.ok(rows("evolution_skipped_gate").some((r: any) => r.reason === "no_progress_since_evolution"));
@@ -3983,5 +3989,286 @@ test("Slice 3: L4/L5 methodology prompts stay domain-agnostic, conditional on RE
 
   for (const text of [harnessPrompt, statePrompt, tsPrompt, abi]) {
     assert.doesNotMatch(text, /\b(?:ls20|ft09|su15|lp85|ka59|cd82|bp35)\b/i);
+  }
+});
+
+test("Phase 1: Atomic Evidence Ledger renders actor_origin and consult exposes Compliance Ledger separately from Falsified", async () => {
+  const root = mkdtempSync(join(tmpdir(), "phase1-provenance-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("add", "tool", "guard_up", "def guard_up(f, a):\n    # role: preflight\n    return {'allow': True}", "guard_up(frame,action)", undefined, undefined, { layer: "L3", scope: "game" });
+  store.recordGuardEvent("tool", "guard_up", 1, 2, { outcome: "blocked" });
+  store.recordGuardEvent("tool", "guard_up", 1, 3, { outcome: "overridden", overrideResult: "death" });
+  const { handlers, game, python, tools, call } = setup({ root, harnessProfile: true, evolution: true, noImage: true });
+  await handlers.before_agent_start({});
+  game.step = 2;
+  game.actions_used = 2;
+  python.next = batch({
+    executed: 2,
+    actions: ["RESET", "UP"],
+    steps: [
+      { step: 1, action: "RESET", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: false, level_up: false, is_reset: true, actor_origin: "solver_voluntary", claims_failed: [], claims_held: [] },
+      { step: 2, action: "UP", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: true, level_up: false, actor_origin: "solver_voluntary", claims_failed: [], claims_held: [] },
+    ],
+  });
+  handlers.turn_start();
+  await call();
+  game.state = "GAME_OVER";
+
+  let dossier = "";
+  const evoCtx: any = {
+    model: { id: "same", maxTokens: 4096 },
+    modelRegistry: {
+      streamSimple: (_m: any, req: any) => {
+        dossier = textOf(req.messages[0].content);
+        return { result: async () => ({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "done", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }] }) };
+      },
+    },
+  };
+  await handlers.before_agent_start({}, evoCtx);
+  assert.match(dossier, /origin=solver_voluntary.*RESET boundary/);
+
+  let consultPrompt = "";
+  const consultCtx: any = {
+    model: { id: "same", maxTokens: 512 },
+    modelRegistry: {
+      streamSimple: (_m: any, req: any) => {
+        consultPrompt = textOf(req.messages[0].content);
+        return { result: async () => ({ role: "assistant", stopReason: "stop", usage: { input: 10, output: 5, totalTokens: 15 }, content: [{ type: "text", text: "ok" }] }) };
+      },
+    },
+  };
+  await tools.consult.execute("c1", { name: "reframer", question: "audit compliance" }, undefined, undefined, consultCtx);
+  assert.match(consultPrompt, /Compliance \/ Guard Ledger: tool\/guard_up: blocked=1, overridden=1 \(progress=0, neg=1\)/);
+  assert.match(consultPrompt, /Falsified: none/);
+});
+
+test("Phase 2: pre-commit policy gate rejects reset-first directives and dry-run replay rejects blocking historical progress", async () => {
+  const root = mkdtempSync(join(tmpdir(), "phase2-precommit-"));
+  const { handlers, tools, python } = setup({ root, harnessProfile: true, noImage: true });
+  python.dryRunGuardReplay = async () => ({
+    total_tested: 4,
+    blocked_progress_steps: [2],
+    blocked_churn_steps: [],
+    blocked_other_steps: [],
+    errors: [],
+  });
+  await handlers.before_agent_start({});
+
+  const resetFirstMem: any = await tools.reflect_component.execute("p1", {
+    op: "add", kind: "memory", name: "bad_reset", body: "Always RESET immediately before probing.",
+  });
+  assert.equal(resetFirstMem.isError, true);
+  assert.match(textOf(resetFirstMem.content), /Pre-commit policy gate rejected/);
+
+  const gameOverOk: any = await tools.reflect_component.execute("p2", {
+    op: "add", kind: "memory", name: "recovery_rule", body: "On GAME_OVER call submit_actions('RESET').",
+  });
+  assert.equal(gameOverOk.isError, undefined);
+
+  const badLoop: any = await tools.reflect_component.execute("p3", {
+    op: "add", kind: "orchestration", name: "bad_loop",
+    body: JSON.stringify({ reset_policy: "confirm_only", goal: "explore" }),
+  });
+  assert.equal(badLoop.isError, true);
+  assert.match(textOf(badLoop.content), /Pre-commit guard replay rejected LoopSpec: blocked historical progress steps 2/);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "bad_loop"), undefined);
+});
+
+test("Phase 3: regressing evolution candidate auto-rollbacks to parent version and lineage blocks resampling identical hash", async () => {
+  const root = mkdtempSync(join(tmpdir(), "phase3-autorollback-"));
+  const seed = new LayeredComponents(join(root, "harness", "components"));
+  seed.reflect("add", "orchestration", "loop_policy", JSON.stringify({ goal: "v1 baseline" }), "", undefined, undefined, { layer: "L5", scope: "game" });
+  const { handlers, game, python, rows, call } = setup({ root, harnessProfile: true, evolution: true, noImage: true, stuckAfter: 16 });
+  await handlers.before_agent_start({});
+
+  game.stale_steps = 16;
+  game.actions_used = 16;
+  game.step = 16;
+  python.next = batch({ executed: 1, actions: ["UP"], steps: [{ step: 16, action: "UP", tries: 1, same: true, last_try: 15, new: false, level: 1, changed: false, death: false, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false }] });
+  handlers.turn_start();
+  await call();
+
+  let round = 0;
+  const ctx: any = {
+    model: { id: "same", maxTokens: 4096 },
+    modelRegistry: {
+      streamSimple: () => ({
+        result: async () => {
+          round += 1;
+          return {
+            role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+            content: round === 1
+              ? [{ type: "toolCall", id: "rev1", name: "reflect_component", arguments: { op: "revise", kind: "orchestration", name: "loop_policy", body: JSON.stringify({ goal: "v2 regressing" }), layer: "L5", scope: "game" } }]
+              : [{ type: "toolCall", id: "fin1", name: "finish_evolution", arguments: { decision: "evolved", note: "try v2" } }],
+          };
+        },
+      }),
+    },
+  };
+  await handlers.before_agent_start({}, ctx);
+  assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "loop_policy")?.version, 2);
+
+  // Run 3 regressing deaths -> triggers early rollback back to v1 body (v3 restore)
+  game.step = 19;
+  game.actions_used = 19;
+  python.next = batch({
+    executed: 3,
+    actions: ["UP", "UP", "UP"],
+    steps: [
+      { step: 17, action: "UP", tries: 1, same: true, last_try: 16, new: false, level: 1, changed: false, death: true, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false },
+      { step: 18, action: "UP", tries: 2, same: true, last_try: 17, new: false, level: 1, changed: false, death: true, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: 17 },
+      { step: 19, action: "UP", tries: 3, same: true, last_try: 18, new: false, level: 1, changed: false, death: false, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false },
+    ],
+  });
+  handlers.turn_start();
+  await call();
+  assert.ok(rows("evolution_auto_rollback").length >= 1);
+  const afterRb = new LayeredComponents(join(root, "harness", "components"));
+  assert.equal(afterRb.current("orchestration", "loop_policy")?.body, JSON.stringify({ goal: "v1 baseline" }));
+  assert.ok(afterRb.isCandidateRejected("orchestration", "loop_policy", JSON.stringify({ goal: "v2 regressing" }), 1));
+
+  // Verify resampling exact rejected body is blocked by lineage gate during next evolution
+  let blockedMsg = "";
+  let r2 = 0;
+  const ctx2: any = {
+    model: { id: "same", maxTokens: 4096 },
+    modelRegistry: {
+      streamSimple: (_m: any, req: any) => {
+        r2 += 1;
+        if (r2 === 2) blockedMsg = textOf(req.messages.find((m: any) => m.role === "toolResult" && m.toolName === "reflect_component")?.content ?? []);
+        return {
+          result: async () => ({
+            role: "assistant", stopReason: "toolUse", usage: { input: 20, output: 10, totalTokens: 30 },
+            content: r2 === 1
+              ? [{ type: "toolCall", id: "rev2", name: "reflect_component", arguments: { op: "revise", kind: "orchestration", name: "loop_policy", body: JSON.stringify({ goal: "v2 regressing" }), layer: "L5", scope: "game" } }]
+              : [{ type: "toolCall", id: "fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "blocked resample" } }],
+          }),
+        };
+      },
+    },
+  };
+  game.state = "GAME_OVER";
+  game.step = 22;
+  game.actions_used = 22;
+  python.next = batch({ executed: 1, actions: ["UP"], game_over: true, steps: [{ step: 22, action: "UP", tries: 1, same: false, last_try: 0, new: false, level: 1, changed: true, death: true, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false }] });
+  handlers.turn_start();
+  await call();
+  const nextStart = await handlers.before_agent_start({}, ctx2);
+  assert.match(blockedMsg, /Lineage gate rejected: orchestration\/loop_policy@v2 was already rolled_back/);
+  assert.match(textOf(nextStart.message.content), /AUTO-ROLLBACK: orchestration\/loop_policy v2/);
+});
+
+test("Phase 4: episodic-memory persistence across level_complete, dossier injection, timeout trace preservation, and cross_level_watch fast-fail", async () => {
+  const prevTimeout = process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+  process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = "15";
+  try {
+    const root = mkdtempSync(join(tmpdir(), "phase4-ext-"));
+    const preStore = new LayeredComponents(join(root, "harness", "components"));
+    preStore.reflect("add", "tool", "safe_preflight", "# role: preflight\ndef safe_preflight(actions, state):\n    return {'allow': True}\n",
+      "preflight guard", undefined, undefined, { layer: "L2", scope: "game" });
+    const { handlers, game, python, rows, call } = setup({
+      root, harnessProfile: true, evolution: true, noImage: true, maxDossierChars: 12000,
+    });
+    python.winTransitions = (_lvl: number) => [
+      { step: 1, action: "UP", changed: true, changed_cells: 4, change_box: [0, 0, 2, 2], before_hash: "h0", after_hash: "h1", new: true, death: false, level_up: true },
+    ];
+    let guardEventsToEmit: any[] | undefined;
+    const origRun = python.run.bind(python);
+    python.run = async (code: string, sig?: unknown, opts?: any) => {
+      const res = await origRun(code, sig, opts);
+      return guardEventsToEmit ? { ...res, guardEvents: guardEventsToEmit } : res;
+    };
+
+    await handlers.before_agent_start({}, {});
+
+    // 1. Trigger level_complete -> should record episodic win + keep safe_preflight active with cross_level_watch=2
+    handlers.turn_start();
+    game.level = 2; game.levels_completed = 1; game.step = 2; game.actions_used = 2;
+    python.next = batch({
+      executed: 1, actions: ["UP"], level_changed: true,
+      steps: [{ step: 1, level: 1, action: "UP", tries: 1, same: false, last_try: 0, new: true, changed: true, changed_cells: 4, death: false, level_up: true, before_hash: "h0", after_hash: "h1", claims_failed: [], claims_held: [], predict_off: null, same_death: false }],
+    });
+    await call();
+
+    const epStore = new EpisodicMemoryStore(join(root, "harness", "episodic-memory.json"));
+    assert.ok(epStore.list().some(r => r.phase === "level_complete" && r.level === 1 && r.winAnatomyCompact));
+    const afterTransition = new LayeredComponents(join(root, "harness", "components")).current("tool", "safe_preflight");
+    assert.equal(afterTransition?.status, "active");
+    assert.equal(afterTransition?._host?.auto_scope?.cross_level_watch, 2);
+
+    // Finish level_complete evolution without mutating
+    const noMutCtx = (onReq?: (dossierText: string) => void) => ({
+      model: { id: "same-model", contextWindow: 102400 },
+      modelRegistry: {
+        streamSimple: (_m: any, input: any) => {
+          onReq?.(input.messages[0].content[0].text);
+          return {
+            result: async () => ({
+              role: "assistant", stopReason: "toolUse", usage: {},
+              content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } }],
+            }),
+          };
+        },
+      },
+    });
+    let lvlCompleteDossier = "";
+    await handlers.before_agent_start({}, noMutCtx(t => { lvlCompleteDossier = t; }));
+    assert.ok(lvlCompleteDossier.length <= 12000, `dossier exceeded cap: ${lvlCompleteDossier.length}`);
+
+    // 2. Override safe_preflight on L2 with new_state -> immediate demotion to probation
+    guardEventsToEmit = [{ guard: "safe_preflight", level: 2, step: 3, outcome: "overridden", override_result: "new_state" }];
+    game.step = 3; game.actions_used = 3;
+    python.next = batch({
+      executed: 1, actions: ["LEFT"], level_changed: false,
+      steps: [{ step: 3, level: 2, action: "LEFT", tries: 1, same: false, last_try: 0, new: true, changed: true, death: false, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false }],
+    });
+    await call();
+    guardEventsToEmit = undefined;
+    assert.equal(rows("guard_cross_level_demoted").length, 1);
+    const demoted = new LayeredComponents(join(root, "harness", "components")).current("tool", "safe_preflight");
+    assert.equal(demoted?.status, "probation");
+
+    // 3. Timed-out evolution preserves lastEvoTraceIndex so retry dossier still sees s3 LEFT + EPISODIC MEMORY
+    game.state = "GAME_OVER"; game.step = 4; game.actions_used = 4;
+    python.next = batch({
+      executed: 1, actions: ["UP"], game_over: true,
+      steps: [{ step: 4, level: 2, action: "UP", tries: 1, same: false, last_try: 0, new: false, changed: false, death: true, level_up: false, claims_failed: [], claims_held: [], predict_off: null, same_death: false }],
+    });
+    await call();
+
+    let evoCalls = 0;
+    let retryDossier = "";
+    const timeoutCtx: any = {
+      model: { id: "same-model", contextWindow: 102400 },
+      modelRegistry: {
+        streamSimple: (_m: any, input: any) => {
+          evoCalls += 1;
+          if (evoCalls === 1) return { result: () => new Promise(() => {}) };
+          retryDossier = input.messages[0].content[0].text;
+          return {
+            result: async () => ({
+              role: "assistant", stopReason: "toolUse", usage: {},
+              content: [{ type: "toolCall", id: "fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "recovered" } }],
+            }),
+          };
+        },
+      },
+    };
+    await handlers.before_agent_start({}, timeoutCtx);
+    assert.equal(rows("evolution_round").at(-1).exit_reason, "timeout");
+
+    game.state = "PLAY"; game.step = 5; game.actions_used = 5;
+    python.next = batch({ executed: 1, actions: ["RIGHT"] });
+    await call();
+    await handlers.before_agent_start({}, timeoutCtx);
+    assert.equal(evoCalls, 2);
+    assert.match(retryDossier, /LTM Prior Win Anatomy \(L1\):/);
+    assert.match(retryDossier, /EPISODIC MEMORY/);
+    assert.match(retryDossier, /DECISIONS SINCE LAST REVIEW:/);
+    assert.match(retryDossier, /LEFT/);
+    assert.ok(retryDossier.length <= 12000, `retry dossier exceeded cap: ${retryDossier.length}`);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
+    else process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS = prevTimeout;
   }
 });

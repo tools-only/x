@@ -9,7 +9,11 @@ export type PreparedPolicy = { compiled: CompiledPolicy; dependencies: ExactRef[
 const key = (ref: ExactRef) => `${ref.kind}/${ref.name}`;
 const same = (a: ExactRef, b: ExactRef) => key(a) === key(b) && a.version === b.version && a.hash === b.hash;
 function dependencies(effective: EffectivePolicy): ExactRef[] {
-  return [...new Map([...effective.use.prompt, ...effective.use.skill, ...effective.use.memory, ...effective.use.tools.componentAllow, ...effective.use.tools.prefer, ...effective.use.subagent.offer].map(ref => [key(ref), ref])).values()];
+  return [...new Map([
+    ...effective.use.prompt, ...effective.use.skill, ...effective.use.memory,
+    ...effective.use.tools.componentAllow, ...effective.use.tools.prefer, ...effective.use.subagent.offer,
+    ...(effective.guards?.preflightTools ?? []),
+  ].map(ref => [key(ref), ref])).values()];
 }
 function validateRecord(record: PolicyRecord) {
   const integer = (value: number, floor = 0) => Number.isSafeInteger(value) && value >= floor;
@@ -23,7 +27,8 @@ function validateRecord(record: PolicyRecord) {
     || new Set(record.dependencies.map(key)).size !== record.dependencies.length) throw Error("invalid orchestration persisted record");
   const effective = record.effective, use = effective.use;
   const selections: [ExactRef[], ExactRef["kind"]][] = [[use.prompt, "prompt"], [use.skill, "skill"], [use.memory, "memory"],
-    [use.tools.componentAllow, "tool"], [use.tools.prefer, "tool"], [use.subagent.offer, "subagent"]];
+    [use.tools.componentAllow, "tool"], [use.tools.prefer, "tool"], [use.subagent.offer, "subagent"],
+    ...(effective.guards ? [[effective.guards.preflightTools, "tool"] as [ExactRef[], ExactRef["kind"]]] : [])];
   for (const [items, kind] of selections) {
     if (!Array.isArray(items) || items.some(item => !ref(item) || item.kind !== kind
       || !record.dependencies.some(pinned => same(pinned, item)))) throw Error("invalid persisted dependency");
@@ -36,6 +41,15 @@ function validateRecord(record: PolicyRecord) {
       tools: { nativeAllow: use.tools.nativeAllow, componentAllow: use.tools.componentAllow.map(item => item.name), prefer: use.tools.prefer.map(item => item.name) },
       subagent: { offer: use.subagent.offer.map(item => item.name) } },
     flow: { onSettle: effective.flow.onSettle },
+    ...(effective.guards ? { guards: {
+      resetPolicy: effective.guards.resetPolicy,
+      minUntriedBeforeReset: effective.guards.minUntriedBeforeReset,
+      minDiscoveryFollowups: effective.guards.minDiscoveryFollowups,
+      blockKnownNoop: effective.guards.blockKnownNoop,
+      blockKnownFatalEdge: effective.guards.blockKnownFatalEdge,
+      preflightTools: effective.guards.preflightTools.map(item => item.name),
+      hardFatalGuard: effective.guards.hardFatalGuard,
+    } } : {}),
   } });
 }
 export function createPolicyCoordinator(ports: CoordinatorPorts) {
@@ -65,7 +79,7 @@ export function createPolicyCoordinator(ports: CoordinatorPorts) {
     const compiled = await compilePolicy(body, signal);
     const evaluation = await evaluatePolicy({ compiled, event: { id: 0, kind: "activated" }, state: null, initialize: true, view }, signal);
     const effective = resolvePolicy(evaluation.result.policy, ports.eligible(), ports.bounds());
-    return { compiled, dependencies: dependencies(effective), sourceDigest: sourceHash(`${POLICY_FORMAT}\0${body}`) };
+    return { compiled, dependencies: dependencies(effective), sourceDigest: sourceHash(`${POLICY_FORMAT}\0${body}`), ...(effective.guards ? { initialGuards: effective.guards } : {}) };
   }
   function stage(source: ExactRef, prepared: PreparedPolicy) {
     if (source.kind !== "orchestration" || source.hash !== prepared.sourceDigest || artifactHash(prepared.compiled) !== prepared.compiled.artifactHash) throw Error("orchestration source/artifact mismatch");

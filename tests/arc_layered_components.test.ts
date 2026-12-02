@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { LayeredComponents, admitSkill, normalizeVerifyExpr, type Kind } from "../demo/arc_layered_components.ts";
+import { isCoordinateFree, LayeredComponents, admitSkill, normalizeVerifyExpr, validatePolicyCandidate, type Kind } from "../demo/arc_layered_components.ts";
 
 test("Phase 1 ACE edits one stable entry and retires without losing history", () => {
   const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "ace-")));
@@ -215,4 +215,82 @@ test("orchestration kind defaults to L5 game scope, enforces <=800 chars, and ve
   assert.match(v3.body, /mode: EXPLORE/);
   store.reflect("retire", "orchestration", "rhythm");
   assert.deepEqual(store.list("orchestration"), []);
+});
+
+test("compliance ledger tracks guard blocks and overrides separately from epistemic validity", () => {
+  const root = mkdtempSync(join(tmpdir(), "layered-compliance-"));
+  const store = new LayeredComponents(root);
+  store.reflect("add", "tool", "guard_a", "def guard_a(f, a):\n    # role: preflight\n    return {'allow': True}", "guard_a(frame,action)");
+  store.recordGuardEvent("tool", "guard_a", 1, 2, { outcome: "blocked" });
+  store.recordGuardEvent("tool", "guard_a", 1, 3, { outcome: "overridden", overrideResult: "new_state" });
+  assert.equal(store.isGuardOverlyStrict("tool", "guard_a", 1), false);
+  store.recordGuardEvent("tool", "guard_a", 1, 4, { outcome: "overridden", overrideResult: "level_up" });
+  assert.equal(store.isGuardOverlyStrict("tool", "guard_a", 1), true);
+  const reopened = new LayeredComponents(root);
+  assert.equal(reopened.stats("tool", "guard_a")?.compliance?.blocked, 1);
+  assert.equal(reopened.stats("tool", "guard_a")?.compliance?.override_progress, 2);
+});
+
+test("validatePolicyCandidate blocks unconditional reset-first directives while permitting GAME_OVER recovery", () => {
+  assert.equal(validatePolicyCandidate("memory", "Always RESET immediately before probing.").ok, false);
+  assert.equal(validatePolicyCandidate("prompt", "Start each level with RESET.").ok, false);
+  assert.equal(validatePolicyCandidate("memory", "On GAME_OVER call submit_actions('RESET').").ok, true);
+  assert.equal(validatePolicyCandidate("orchestration", JSON.stringify({ reset_policy: "normal" }), {
+    currentResetPolicy: "confirm_only",
+    hasUntriedActions: true,
+  }).ok, false);
+});
+
+test("Phase 3: lineage store persists verdicts, detects rejected hashes, and renders summary", () => {
+  const root = mkdtempSync(join(tmpdir(), "layered-lineage-"));
+  const store = new LayeredComponents(root);
+  const v1 = store.reflect("add", "memory", "plan", "Initial plan", "", undefined, undefined, { layer: "L4", scope: "level" });
+  const v2 = store.reflect("revise", "memory", "plan", "Bad plan candidate", "", undefined, undefined, { layer: "L4", scope: "level" });
+  store.recordLineage({
+    id: `memory/plan@v${v2.version}`, kind: "memory", name: "plan", version: v2.version,
+    parent_version: v1.version, level: 1, step: 4, body_hash: v2.hash,
+    hypothesis_tag: "stall:memory/plan", verdict: "trial",
+  });
+  store.updateLineageVerdict("memory", "plan", v2.version, "rolled_back", {
+    failure_signature: "no_progress_or_churn_regression", witness_steps: [8],
+  });
+  const reopened = new LayeredComponents(root);
+  assert.ok(reopened.isCandidateRejected("memory", "plan", "Bad plan candidate", 1));
+  assert.equal(reopened.isCandidateRejected("memory", "plan", "Distinct new plan", 1), undefined);
+  assert.match(reopened.renderLineageSummary(1), /memory\/plan@v2<-v1\[L1:rolled_back sig=no_progress_or_churn_regression wit=s8\]/);
+});
+
+test("Phase 4: isCoordinateFree and cross_level_watch keep confirmed/preflight invariants active across level transitions", () => {
+  assert.equal(isCoordinateFree("# role: preflight\ndef guard(actions, st):\n  return [i for i in range(0, 10)]"), true);
+  assert.equal(isCoordinateFree("avoid clicking (12, 8) before setup"), false);
+  assert.equal(isCoordinateFree("MOUSE(x=4, y=9) triggers death"), false);
+  assert.equal(isCoordinateFree("check grid[3][4] == 0"), false);
+
+  const root = mkdtempSync(join(tmpdir(), "xlevel-"));
+  const store = new LayeredComponents(root);
+  const confirmedMem = store.reflect("add", "memory", "invariant_rule", "Never repeat known zero-delta actions", "invariant",
+    undefined, { rule1: { when: "same == True", assert: "changed_cells == 0" } },
+    { layer: "L3", scope: "game", status: "confirmed" });
+  assert.equal(confirmedMem.status, "confirmed");
+  store.reflect("add", "memory", "unconfirmed_note", "Tentative coordinate-free hypothesis", "tentative",
+    undefined, undefined, { layer: "L3", scope: "game", status: "provisional" });
+  store.reflect("add", "tool", "coord_free_guard", "# role: preflight\ndef pre(actions, st):\n    return {'allow': True}\n",
+    "preflight", undefined, undefined, { layer: "L2", scope: "game" });
+  store.reflect("add", "tool", "coord_bound_guard", "# role: preflight\ndef pre(actions, st):\n    return {'allow': st.frame[3][4] == 0}\n",
+    "coord bound", undefined, undefined, { layer: "L2", scope: "game" });
+
+  store.onLevelTransition(1, 2);
+  assert.equal(store.current("memory", "invariant_rule")?.status, "confirmed");
+  assert.equal(store.current("memory", "invariant_rule")?._host?.auto_scope?.cross_level_watch, 2);
+  assert.equal(store.current("tool", "coord_free_guard")?.status, "active");
+  assert.equal(store.current("tool", "coord_free_guard")?._host?.auto_scope?.cross_level_watch, 2);
+  assert.equal(store.current("tool", "coord_bound_guard")?.status, "probation");
+  assert.equal(store.current("tool", "coord_bound_guard")?._host?.auto_scope?.cross_level_watch, undefined);
+  assert.equal(store.current("memory", "unconfirmed_note")?.status, "probation");
+
+  // Contradiction on new level clears cross_level_watch and demotes memory to contradicted
+  store.updateProof("invariant_rule", 2, { "2": { support: 0, counter: 1 } });
+  const updated = store.current("memory", "invariant_rule");
+  assert.equal(updated?.status, "contradicted");
+  assert.equal(updated?._host?.auto_scope?.cross_level_watch, undefined);
 });

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { calibrateContext, continuitySnapshot, renderContinuitySnapshot } from "../demo/arc_layered_context.ts";
+import { calibrateContext, continuitySnapshot, EpisodicMemoryStore, renderContinuitySnapshot } from "../demo/arc_layered_context.ts";
 import type { LayeredState, StepFact } from "../demo/arc_layered_python.ts";
 
 test("compaction carries confirmed constraints and current contradictions with their source status", () => {
@@ -47,4 +50,51 @@ test("compaction does not infer verified facts from a successful tool result", (
   assert.deepEqual(snapshot.verifiedConstraints, []);
   assert.deepEqual(snapshot.openContradictions, []);
   assert.equal(snapshot.pinnedToolEvidence[0].semanticStatus, "unverified");
+});
+
+test("Phase 4: EpisodicMemoryStore persists atomically, retains wins under cap, and renders within budget", () => {
+  const root = mkdtempSync(join(tmpdir(), "episodic-"));
+  const filePath = join(root, "episodic-memory.json");
+  const store = new EpisodicMemoryStore(filePath);
+  for (let i = 1; i <= 26; i += 1) {
+    const isWin = i === 1 || i === 25;
+    store.append({
+      id: `ep_${String(i).padStart(4, "0")}`,
+      level: isWin ? (i === 1 ? 1 : 2) : 2,
+      phase: isWin ? "level_complete" : "attempt_end",
+      stepRange: [i, i + 1],
+      stateHashes: [`h${i}`],
+      actionCount: 2,
+      newStates: 1,
+      voluntaryResets: isWin ? 0 : 1,
+      deaths: 0,
+      guardEventsCount: 1,
+      keyTransitions: [`s${i} UP +new`],
+      falsifiedRules: isWin ? [] : [`rule_${i}`],
+      openQuestions: [],
+      ...(isWin ? { winAnatomyCompact: `win_L${i === 1 ? 1 : 2}_summary` } : {}),
+    });
+  }
+  const reopened = new EpisodicMemoryStore(filePath);
+  const all = reopened.list();
+  assert.equal(all.length, 24);
+  assert.equal(all.filter(r => r.phase === "level_complete").length, 2);
+  assert.equal(reopened.latestWinAnatomy(), "win_L2_summary");
+  const evoText = reopened.renderForEvolution(3, 500);
+  assert.ok(evoText.length <= 500 && evoText.length > 0);
+  assert.match(evoText, /LTM Prior Win Anatomy \(L2\): win_L2_summary/);
+  assert.match(evoText, /EPISODIC MEMORY/);
+  const contText = reopened.renderForContinuity(2, 400);
+  assert.ok(contText.length <= 400);
+  assert.match(contText, /Prior Win \(L2\): win_L2_summary/);
+});
+
+test("Phase 4: continuitySnapshot propagates optional actorOrigin", () => {
+  const state = { level: 1, step: 4 } as LayeredState;
+  const steps = [
+    { level: 1, step: 4, action: "RESET", before_hash: "a1", after_hash: "a0", changed_cells: 0, new: false, death: false, level_up: false, actor_origin: "solver_voluntary" },
+  ] as StepFact[];
+  const snap = continuitySnapshot(state, steps, []);
+  assert.equal(snap.topAtomicTransitions[0].actorOrigin, "solver_voluntary");
+  assert.match(renderContinuitySnapshot(snap), /origin=solver_voluntary/);
 });
