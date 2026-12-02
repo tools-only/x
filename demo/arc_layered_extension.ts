@@ -573,7 +573,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   flags.no_model = !flags.model;
   flags.prompt_v2 = promptV2;
   flags.active_harness = promptV2;
-  flags.model_service = false; // S3 integration owns this flag; S2 must not advertise an absent service.
+  flags.model_service = flags.model; // Integrated S3 APIs remain optional with the model capability.
   const system = options.harnessProfile && options.minimalBasePrompt && !promptV2
     ? readFileSync(new URL("./prompts/arc_layered_system_minimal.md", import.meta.url), "utf8")
         .replace(/\{\{\?(\w+)\}\}\n?([\s\S]*?)\{\{\/\1\}\}\n?/g, (_, flag, body) => flags[flag] ? body : "")
@@ -3828,12 +3828,15 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const preparation = event.preparation;
       if (!preparation?.firstKeptEntryId || !Number.isFinite(preparation.tokensBefore) || !preparation.messagesToSummarize?.length)
         return { cancel: true };
-      const prompt = { systemPrompt: "Summarize the preceding session faithfully for the same agent. Preserve current goals, evidence, failed hypotheses, tool and file references, unresolved questions, and constraints. Do not invent facts. Return only the continuation summary.",
-        messages: [{ role: "user", content: [{ type: "text", text: JSON.stringify({ previousSummary: preparation.previousSummary,
+      const [, ...compactParts] = prompt("arc_layered_compact.md").split(/^## (\w+)\s*$/m);
+      const compactTemplate = Object.fromEntries(compactParts.flatMap((name, index) =>
+        index % 2 ? [] : [[name, compactParts[index + 1].trim()]]));
+      const promptInput = { systemPrompt: compactTemplate.summarize_system,
+        messages: [{ role: "user", content: [{ type: "text", text: compactTemplate.summarize_user + "\n\nSession data:\n" + JSON.stringify({ previousSummary: preparation.previousSummary,
           messages: preparation.messagesToSummarize, turnPrefixMessages: preparation.turnPrefixMessages, fileOps: preparation.fileOps }) }] }], tools: [] };
       const reply: any = await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
-        limit, context: prompt, outputTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) },
-      () => ctx.modelRegistry.streamSimple(ctx.model, prompt as any, { signal: event.signal,
+        limit, context: promptInput, outputTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) },
+      () => ctx.modelRegistry.streamSimple(ctx.model, promptInput as any, { signal: event.signal,
         maxTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) }).result());
       const summary = reply.content?.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
       if (reply.stopReason !== "stop" || !summary || !reportedUsageTokens(reply.usage, true) || event.signal?.aborted) return { cancel: true };

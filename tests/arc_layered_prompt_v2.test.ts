@@ -32,7 +32,7 @@ function setupV2(overrides: Record<string, unknown> = {}) {
   return { handlers, tools, game, python, root };
 }
 
-test("v2 opt-in keeps existing model API and hides absent S1/S3 services", async () => {
+test("integrated v2 describes level lifecycle and optional model services", async () => {
   const oldPrompt = arcEnvAdapter.systemPrompt({ expect: true, model: true, graph: true }, 16, true);
   assert.match(oldPrompt, /ACTIVE HARNESS/);
   const v2 = setupV2();
@@ -40,7 +40,15 @@ test("v2 opt-in keeps existing model API and hides absent S1/S3 services", async
   const system = result.systemPrompt;
   assert.match(system, /unknown.*turn-based grid/i);
   assert.match(system, /predict\(frame, action\)/);
-  assert.doesNotMatch(system, /test_world_model\(|plan_with_model\(|all_history|all_transitions/);
+  assert.match(system, /test_world_model\(/);
+  assert.match(system, /plan_with_model\(/);
+  assert.match(system, /all_history.*all_transitions/);
+  assert.match(system, /initial_state\(frame\).*step\(state, action\).*render\(state\)/);
+  assert.match(system, /use_model_guard=False/);
+  assert.doesNotMatch(system, /persists between calls and across levels/);
+  const noModel = setupV2({ flags: { model: false, work: true } });
+  assert.doesNotMatch((await noModel.handlers.before_agent_start({}, {})).systemPrompt,
+    /test_world_model\(|plan_with_model\(/);
   assert.doesNotMatch(system, /\{\{[?/]/);
   assert.doesNotMatch(system, /L1|L3|L4|L5|COMPLIANCE_GAP|hazard cell|border bar/);
 });

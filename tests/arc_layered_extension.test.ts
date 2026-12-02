@@ -68,9 +68,14 @@ test("semantic compaction settles same-model summary and returns Pi persistence 
     const event = { preparation: { firstKeptEntryId: "kept", tokensBefore: 111,
       messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "DISPROVED_HYPOTHESIS" }] }],
       turnPrefixMessages: [], previousSummary: "", fileOps: {} }, signal: new AbortController().signal };
-    const ctx = { model: { id: "scripted", maxTokens: 1024 }, modelRegistry: { streamSimple: () => ({
-      result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Preserve DISPROVED_HYPOTHESIS" }], usage: { totalTokens: 12 } }) }) } };
+    let summaryInstructions = "";
+    const ctx = { model: { id: "scripted", maxTokens: 1024 }, modelRegistry: { streamSimple: (_model: any, input: any) => {
+      summaryInstructions = input.systemPrompt + "\n" + input.messages[0].content[0].text;
+      return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "Preserve DISPROVED_HYPOTHESIS" }], usage: { totalTokens: 12 } }) };
+    } } };
     const result = await h.handlers.session_before_compact(event, ctx);
+    assert.match(summaryInstructions, /Falsified Assumptions & Dead Ends/);
+    assert.match(summaryInstructions, /Open Questions & Next Test/);
     assert.equal(result.compaction.summary, "Preserve DISPROVED_HYPOTHESIS");
     assert.equal(result.compaction.firstKeptEntryId, "kept");
     assert.equal(result.compaction.tokensBefore, 111);
