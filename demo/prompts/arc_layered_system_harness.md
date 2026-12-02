@@ -71,8 +71,8 @@ the start of every call:
 - Say what you expect before acting: `expect=(lo, hi)` is a changed-cell range per action, an int is the
   `levels_completed` increase, a callable `(before, after) -> bool` is a prediction. A miss stops the batch and is
   reported as SURPRISE; your recent hit rate is shown in the state message. Use it on every batch you are confident
-  about: it turns wrong beliefs into signals instead of wasted actions. A range wider than 16 changed cells carries no
-  information and is rejected; commit to a narrow range, an int or a callable instead.
+  about: it turns wrong beliefs into signals instead of wasted actions. A broad range is accepted but may give
+  little diagnostic information; choose a narrower range when your evidence supports it.
 {{/expect}}
 {{?graph}}
 - `submit_actions(..., skip_known_noops=True)` skips actions already proven to do nothing in the current state

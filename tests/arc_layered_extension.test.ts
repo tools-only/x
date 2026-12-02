@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
 import { EpisodicMemoryStore } from "../demo/arc_layered_context.ts";
 import test from "node:test";
+import { arcEnvAdapter } from "../demo/arc_env_adapter.ts";
 import { compactHistory, compressedTrajectory, computeResetAudit, evict, extractTags, fold, foldPreActionObservations, framePng, installLayered, MEMORY_TYPE, NOTEBOOK_TYPE, renderDecisionWindow, STATE_TYPE, structuralSnapshot } from "../demo/arc_layered_extension.ts";
 
 const grid = Array.from({ length: 64 }, () => Array(64).fill(0));
@@ -138,7 +139,8 @@ test("strategy is prioritized, skill summary is visible and contradiction folds 
   const render = () => textOf(handlers.context({ messages: [opened.message] }, {}).messages[0].content);
   const first = render();
   assert.match(first, /\[STRATEGY\] MEMORY plan/);
-  assert.match(first, /\[NEW\] SKILL method.*Probe then check/);
+  assert.match(first, /SKILL method.*Probe then check/);
+  assert.doesNotMatch(first, /\[NEW\]/);
   assert.ok(first.indexOf("[STRATEGY]") < first.indexOf("SKILL method"));
   assert.ok(first.split("## ACTIVE HARNESS")[1].length + 17 <= 2500);
   python.memoryCheckStats = { "plan/rule": { counter: 1 } };
@@ -357,7 +359,7 @@ test("LoopSpec.method auto-injects an active L4 Skill body and counts a read", a
   assert.ok(injected?.chars > 0);
 });
 
-test("new skill marker lasts two provider decisions", async () => {
+test("active skill text remains stable across provider decisions", async () => {
   const root = mkdtempSync(join(tmpdir(), "skill-new-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "skill", "method", "when: change\nprobe", "probe", undefined, undefined, { scope: "game", layer: "L4" });
@@ -365,11 +367,12 @@ test("new skill marker lasts two provider decisions", async () => {
   const { handlers } = setup({ root, harnessProfile: true });
   const opened = await handlers.before_agent_start({});
   const render = () => textOf(handlers.context({ messages: [opened.message] }, {}).messages[0].content);
+  const first = render().split("## ACTIVE HARNESS").at(-1);
+  assert.match(first!, /SKILL method/);
+  assert.doesNotMatch(first!, /\[NEW\]/);
   for (let i = 0; i < 3; i++) {
-    const panel = render();
-    if (i < 2) assert.match(panel, /\[NEW\] SKILL method/);
-    else assert.doesNotMatch(panel, /\[NEW\] SKILL method/);
     handlers.before_provider_request({ payload: {} }, { model: {} });
+    assert.equal(render().split("## ACTIVE HARNESS").at(-1), first);
   }
 });
 
@@ -429,7 +432,8 @@ test("Phase 1 parent gets only a bounded active panel and contradicted advice st
   const all = messages.map((message: any) => textOf(message.content)).join("\n");
   const panel = all.split("## ACTIVE HARNESS").at(-1)!;
   assert.ok(panel.length + "## ACTIVE HARNESS".length <= 2500);
-  assert.match(panel, /\[NEW\] MEMORY hot/);
+  assert.match(panel, /MEMORY hot v1: new observation/);
+  assert.doesNotMatch(panel, /\[NEW\]/);
   assert.match(panel, /\[CONTRADICTED\] bad/);
   assert.doesNotMatch(all, /do not resurrect this text/);
 });
@@ -760,7 +764,7 @@ test("continuation is bounded by idle count, action budget, soft limits, length 
 
 test("frames are scaled PNGs", () => {
   const png = framePng(grid, 8, true);
-  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [528, 524]);
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [528, 528]);
   const plain = framePng(grid, 4, false);
   assert.deepEqual([plain.readUInt32BE(16), plain.readUInt32BE(20)], [grid[0].length * 4, grid.length * 4]);
 });
@@ -856,24 +860,24 @@ test("memory survives a process restart through memory.json", async () => {
   assert.match(textOf(opened.message.content), /World model: two keys open two doors/);
 });
 
-test("pure-observation calls are capped per turn and nudge mentions observe limit", async () => {
-  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 4 });
+test("pure-observation threshold hints without terminating or suppressing later Python calls", async () => {
+  const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 4 });
   await handlers.before_agent_start({});
   handlers.turn_start();
   const first = await call();
   assert.equal(first.terminate, undefined);
   assert.match(first.content[0].text, /\[observe 1\/2; cycle 1\/4: no action taken/);
   const second = await call();
-  assert.equal(second.terminate, true);
-  assert.equal(second.details.observe_limit, true);
-  assert.match(second.content[0].text, /\[observe 2\/2; cycle 2\/4: observation limit reached/);
+  assert.equal(second.terminate, undefined);
+  assert.match(second.content[0].text, /\[observe 2\/2; cycle 2\/4:.*if ready/);
   const third = await call();
-  assert.equal(third.terminate, true);
-  assert.match(third.content[0].text, /Not run: observation limit reached/);
-  assert.equal(rows("observe_limit").length, 1);
+  assert.equal(third.terminate, undefined);
+  assert.equal(python.runs, 3);
+  assert.match(third.content[0].text, /\[observe 3\/2; cycle 3\/4:/);
+  assert.equal(rows("observe_limit").length, 1, "one threshold crossing is one diagnostic event");
   const settled = await handlers.agent_before_settle(settle);
   assert.equal(settled.continue, true);
-  assert.match(textOf(settled.entries[0].content), /OBSERVE LIMIT: static inspection already ran 1 turn/);
+  assert.doesNotMatch(textOf(settled.entries[0].content), /OBSERVE LIMIT|MUST/);
 });
 
 test("a completed zero-argument tool binds completion without orchestration prose", async () => {
@@ -932,31 +936,35 @@ test("auto-binding rejects a zero-argument function that acts on the environment
   assert.equal(python.loopSpec?.state_tool, undefined);
 });
 
-test("final available observation warns before the limit", async () => {
+test("a lone observation hints without imposing the next call", async () => {
   const { handlers, call } = setup({ harnessProfile: true, maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
   await handlers.before_agent_start({});
   handlers.turn_start();
   const observed = await call();
   assert.equal(observed.terminate, undefined);
-  assert.match(observed.content[0].text, /FINAL observe before limit: next call MUST call submit_actions\(\) or consult\("reframer", \.\.\.\)/);
+  assert.match(observed.content[0].text, /no action taken; if ready, act/);
+  assert.doesNotMatch(observed.content[0].text, /MUST|FINAL observe/);
 });
 
-test("pure-observation calls are capped across turns in one action cycle", async () => {
-  const { handlers, rows, call } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
+test("observation count remains soft across turns in one action cycle", async () => {
+  const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 2, observeLimitPerCycle: 3 });
   await handlers.before_agent_start({});
   handlers.turn_start();
   assert.match((await call()).content[0].text, /\[observe 1\/2; cycle 1\/3/);
-  assert.equal((await call()).terminate, true);
+  assert.equal((await call()).terminate, undefined);
   const settled = await handlers.agent_before_settle(settle);
   assert.equal(settled.continue, true);
   handlers.turn_start();
   const cycleLimited = await call();
-  assert.equal(cycleLimited.terminate, true);
+  assert.equal(cycleLimited.terminate, undefined);
   assert.equal(cycleLimited.details.observe_limit, true);
   assert.match(cycleLimited.content[0].text, /\[observe 1\/2; cycle 3\/3/);
+  assert.equal((await call()).terminate, undefined);
+  assert.equal(python.runs, 4);
   const event = rows("observe_limit").at(-1);
   assert.equal(event.cycle_observation_calls, 3);
   assert.equal(event.cycle_limit, 3);
+  assert.equal(event.blocking, false);
 });
 
 test("failed Python cells do not consume the observation allowance", async () => {
@@ -977,7 +985,7 @@ test("failed Python cells do not consume the observation allowance", async () =>
   assert.equal(rows("observe_limit").at(-1).cycle_errors, 1);
 });
 
-test("one observation limit recommends reframing at the next boundary", async () => {
+test("one soft observation threshold does not prescribe a reframer", async () => {
   const { handlers, call } = setup({ harnessProfile: true, evolution: false, noImage: true,
     maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
   await handlers.before_agent_start({});
@@ -986,93 +994,58 @@ test("one observation limit recommends reframing at the next boundary", async ()
   await handlers.agent_before_settle(settle);
   const opened = await handlers.before_agent_start({});
   const panel = textOf(handlers.context({ messages: [opened.message] }, {}).messages.at(-1).content);
-  assert.match(panel, /REFRAME RECOMMENDED: call consult\("reframer", \.\.\.\)/);
+  assert.doesNotMatch(panel, /REFRAME RECOMMENDED/);
 });
 
-test("repeated observation limits promote reframer and host consult only after another cycle", async () => {
-  const { handlers, tools, rows, call, game } = setup({ harnessProfile: true, evolution: false, noImage: true,
+test("repeated observations do not launch an unrequested host consultation", async () => {
+  const { handlers, rows, call } = setup({ harnessProfile: true, evolution: false, noImage: true,
     maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
-  const calls: any[] = [];
+  let calls = 0;
   const ctx: any = { model: { id: "same", maxTokens: 1024 }, modelRegistry: {
-    streamSimple: (model: any, input: any) => {
-      calls.push({ model, input });
-      return { result: async () => ({ content: [{ type: "text", text: "try a different hypothesis" }],
-        stopReason: "stop", usage: { input: 9, output: 5, totalTokens: 14 } }) };
-    },
+    streamSimple: () => { calls += 1; throw Error("unrequested provider call"); },
   } };
-  for (let cycle = 1; cycle <= 4; cycle++) {
+  for (let cycle = 0; cycle < 4; cycle++) {
     const opened = await handlers.before_agent_start({}, ctx);
-    if (cycle === 2) {
-      const panel = textOf(handlers.context({ messages: [opened.message] }, ctx).messages.at(-1).content);
-      assert.match(panel, /## ACTIVE HARNESS\nREFRAME RECOMMENDED: call consult\("reframer", \.\.\.\)/);
-      assert.equal(calls.length, 0);
-    }
-    if (cycle === 4) assert.match(textOf(opened.message.content), /HOST REFRAMER BRIEFING: try a different hypothesis/);
+    const panel = textOf(handlers.context({ messages: [opened.message] }, ctx).messages.at(-1).content);
+    assert.doesNotMatch(panel, /REFRAME RECOMMENDED/);
     handlers.turn_start();
-    assert.equal((await call()).details.observe_limit, true);
+    assert.equal((await call()).terminate, undefined);
     await handlers.agent_before_settle(settle);
   }
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].input.tools, []);
-  assert.equal(rows("consult").filter(row => row.name === "reframer" && row.attempted).length, 1);
-  assert.equal(game.level, 1);
+  assert.equal(calls, 0);
+  assert.equal(rows("host_reframer").length, 0);
 });
 
-test("voluntary reframer suppresses host fallback and host failure does not block play", async () => {
-  const voluntary = setup({ harnessProfile: true, evolution: false, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
-  let count = 0;
+test("the agent can still consult voluntarily after repeated observations", async () => {
+  const h = setup({ harnessProfile: true, evolution: false, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
+  let calls = 0;
   const ctx: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
-    count++;
+    calls += 1;
     return { result: async () => ({ content: [{ type: "text", text: "answer" }], stopReason: "stop", usage: {} }) };
   } } };
-  for (let cycle = 0; cycle < 2; cycle++) {
-    await voluntary.handlers.before_agent_start({}, ctx);
-    voluntary.handlers.turn_start();
-    await voluntary.call();
-    await voluntary.handlers.agent_before_settle(settle);
-  }
-  await voluntary.tools.consult.execute("id", { name: "reframer", question: "Why stalled?" }, undefined, undefined, ctx);
-  await voluntary.handlers.before_agent_start({}, ctx);
-  voluntary.handlers.turn_start();
-  await voluntary.call();
-  await voluntary.handlers.agent_before_settle(settle);
-  assert.equal(count, 1);
-
-  const failed = setup({ harnessProfile: true, evolution: false, noImage: true, maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
-  let attempts = 0;
-  const broken: any = { model: { id: "same" }, modelRegistry: { streamSimple: () => {
-    attempts++;
-    throw Error("provider unavailable");
-  } } };
-  for (let cycle = 0; cycle < 4; cycle++) {
-    await failed.handlers.before_agent_start({}, broken);
-    failed.handlers.turn_start();
-    await failed.call();
-    await failed.handlers.agent_before_settle(settle);
-  }
-  assert.equal(attempts, 2, "failed host consult may retry while the stall persists");
-  assert.equal(failed.rows("consult").filter(row => row.ok === false).length, 2);
+  await h.handlers.before_agent_start({}, ctx);
+  h.handlers.turn_start();
+  await h.call();
+  const result = await h.tools.consult.execute("id", { name: "reframer", question: "What did the observations miss?" }, undefined, undefined, ctx);
+  assert.equal(result.isError, undefined, textOf(result.content));
+  await h.handlers.before_agent_start({}, ctx);
+  assert.equal(calls, 1);
+  assert.equal(h.rows("host_reframer").length, 0);
 });
 
-test("failed host reframing preserves the quota for a later retry", async () => {
-  const { handlers, call, rows } = setup({ harnessProfile: true, evolution: false, noImage: true,
-    maxObserveCallsPerTurn: 1, observeLimitPerCycle: 1 });
-  let attempts = 0;
-  const ctx: any = { model: { id: "same", maxTokens: 1024 }, modelRegistry: { streamSimple: () => {
-    attempts++;
-    if (attempts === 1) throw Error("provider unavailable");
-    return { result: async () => ({ content: [{ type: "text", text: "new probe" }], stopReason: "stop", usage: {} }) };
-  } } };
-  for (let cycle = 0; cycle < 5; cycle++) {
-    await handlers.before_agent_start({}, ctx);
-    handlers.turn_start();
-    await call();
-    await handlers.agent_before_settle(settle);
-  }
-  await handlers.before_agent_start({}, ctx);
-  assert.equal(attempts, 2);
-  assert.equal(rows("host_reframer").some(row => row.ok && row.chars > 0), true);
-  assert.equal(rows("consult").filter(row => row.name === "reframer" && row.attempted).length, 2);
+test("pre-action pure observation remains intact by default and folds on opt-in", () => {
+  const messages = [
+    { role: "assistant", content: [{ type: "toolCall", id: "observe", name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: "observe", toolName: "python", content: [{ type: "text", text: "observation evidence" }, { type: "image", data: "x", mimeType: "image/png" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "act", name: "python", arguments: {} }] },
+    { role: "toolResult", toolCallId: "act", toolName: "python", content: [{ type: "text", text: "[env] executed 1" }] },
+  ];
+  const options = { foldAfter: 3, foldBand: 0, contextCap: 1e9, contextTarget: 1e9, compactMargin: 0 };
+  const defaultOut = setup(options).handlers.context({ messages }, {}).messages;
+  assert.equal(defaultOut[1].content[0].text, "observation evidence");
+  assert.equal(defaultOut[1].content.length, 2);
+  const optedIn = setup({ ...options, foldPreAction: true }).handlers.context({ messages }, {}).messages;
+  assert.match(optedIn[1].content[0].text, /folded pre-action observe/);
 });
 
 test("foldPreActionObservations collapses pure-observe results before an acting result", () => {
@@ -1769,7 +1742,7 @@ test("pre-action observations already folded by a band pass stay folded on later
   const root = mkdtempSync(join(tmpdir(), "foldband-preaction-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
-  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, recoverableFold: true,
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, foldPreAction: true, recoverableFold: true,
     contextCap: 1e9, contextTarget: 1e9 });
   await handlers.before_agent_start({});
   const messages = [
@@ -2484,7 +2457,8 @@ test("L4/L5 methodology evolution path supports minimal base prompt, process pro
 
   const ctxOut = handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } });
   const panel = textOf(ctxOut.messages[0].content).split("## ACTIVE HARNESS").at(-1)!;
-  assert.match(panel, /\[NEW\] PROMPT probe_discipline v1:/);
+  assert.match(panel, /PROMPT probe_discipline v1:/);
+  assert.doesNotMatch(panel, /\[NEW\]/);
 });
 
 test("method_drift cognitive audit triggers on >=4 unchecked_batches without waiting for stall or surprise", async () => {
@@ -2741,7 +2715,8 @@ test("boundary evolution can publish work/model.py, surface Epistemic status, an
 
   const ctxOut = handlers.context({ messages: [{ role: "user", content: [{ type: "text", text: "state" }] }] }, { model: { contextWindow: 102400 } });
   const panel = textOf(ctxOut.messages[0].content).split("## ACTIVE HARNESS").at(-1)!;
-  assert.match(panel, /\[NEW\] MODEL work\/model\.py \(predict\): backtest 5\/6 \(L1: 5\/6\)/);
+  assert.match(panel, /MODEL work\/model\.py \(predict\): backtest 5\/6 \(L1: 5\/6\)/);
+  assert.doesNotMatch(panel, /\[NEW\]/);
 });
 
 test("strategy_readiness triggers once per level after >=6 informative transitions without working model or L3/L4 tool, and skips when covered", async () => {
@@ -3047,7 +3022,7 @@ test("pure observation accumulates across turns until a real action settles the 
   assert.equal(settled.continue, true);
   handlers.turn_start();
   const limited = await call();
-  assert.equal(limited.terminate, true);
+  assert.equal(limited.terminate, undefined);
   assert.equal(limited.details.observe_limit, true);
   assert.match(limited.content[0].text, /\[observe 1\/2; cycle 3\/3/);
   const event = rows("observe_limit").at(-1);
@@ -3075,7 +3050,7 @@ test("monotonic folding remains stable across repeated projections", async () =>
   const root = mkdtempSync(join(tmpdir(), "foldband-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   store.reflect("add", "memory", "m", "Confirmed: x", "", undefined, undefined, { layer: "L3", scope: "level" });
-  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, monotonicFold: true, contextCap: 1e9, contextTarget: 1e9 });
+  const { handlers, rows } = setup({ root, harnessProfile: true, foldAfter: 2, foldBand: 15, monotonicFold: true, foldPreAction: true, contextCap: 1e9, contextTarget: 1e9 });
   await handlers.before_agent_start({});
   const blocks = (n: number) => Array.from({ length: n }, (_, i) => [
     { role: "user", content: [{ type: "text", text: `u${i}` }] },
@@ -3443,7 +3418,7 @@ test("P3 binds a saved frame comparison as a completion check", async () => {
 });
 
 
-test("action-cycle limit settles the segment and permits an action after runner continuation", async () => {
+test("action-cycle observation threshold stays nonblocking before an action", async () => {
   const { handlers, rows, call, python } = setup({ maxObserveCallsPerTurn: 4, observeLimitPerCycle: 2 });
   await handlers.before_agent_start({});
   handlers.turn_start();
@@ -3451,11 +3426,8 @@ test("action-cycle limit settles the segment and permits an action after runner 
   handlers.turn_start();
   const limit = await call();
   assert.equal(limit.details.observe_limit, true);
-  assert.equal(await handlers.agent_before_settle(settle), undefined);
-  handlers.agent_settled();
-  assert.equal(rows("segment_end").at(-1).reason, "observe_limit");
-  await handlers.before_agent_start({});
-  handlers.turn_start();
+  assert.equal(limit.terminate, undefined);
+  assert.equal(rows("segment_end").filter((row: any) => row.reason === "observe_limit").length, 0);
   python.next = batch({ executed: 1 });
   const action = await call();
   assert.equal(action.details.acted.executed, 1);
@@ -3750,6 +3722,36 @@ export function reduce():PolicyResult{return {state:{},policy:{use:{tools:{compo
   handlers.turn_start();
   await call();
   assert.ok(rows("orchestration_invalidated").some((r: any) => r.ref === "tool/guard_up"));
+});
+
+test("graph friction remains disabled unless explicitly enabled", () => {
+  const prior = process.env.ARC_LAYERED_GRAPH_FRICTION;
+  try {
+    delete process.env.ARC_LAYERED_GRAPH_FRICTION;
+    assert.equal(arcEnvAdapter.policy().deterministicGraphFriction, false);
+    process.env.ARC_LAYERED_GRAPH_FRICTION = "1";
+    assert.equal(arcEnvAdapter.policy().deterministicGraphFriction, true);
+  } finally {
+    if (prior === undefined) delete process.env.ARC_LAYERED_GRAPH_FRICTION;
+    else process.env.ARC_LAYERED_GRAPH_FRICTION = prior;
+  }
+});
+
+test("explicit graph friction flag enables the existing guard", () => {
+  const prior = process.env.ARC_LAYERED_GRAPH_FRICTION;
+  const friction: boolean[] = [];
+  try {
+    process.env.ARC_LAYERED_GRAPH_FRICTION = "1";
+    const pi: any = { on() {}, registerTool() {}, sendMessage() {}, appendEntry() {}, getActiveTools: () => [], setActiveTools() {} };
+    const python: any = { setDeterministicGraphFriction: (enabled: boolean) => friction.push(enabled) };
+    installLayered(pi, python, { scale: 4, gridLines: false, reminder: false, contextTarget: 0, idleContinuations: 2,
+      segmentSeconds: 600, segmentTokens: 100000, maxActionsPerCall: 16, outputTokens: 0, root: mkdtempSync(join(tmpdir(), "graph-optin-")),
+      stuckAfter: 8, foldAfter: 3, compactMargin: 16384, notebook: false, harnessProfile: true } as any);
+    assert.deepEqual(friction, [true]);
+  } finally {
+    if (prior === undefined) delete process.env.ARC_LAYERED_GRAPH_FRICTION;
+    else process.env.ARC_LAYERED_GRAPH_FRICTION = prior;
+  }
 });
 
 test("ARC_LAYERED_GRAPH_FRICTION=0 disables graph friction without disabling L5 orchestration", async () => {

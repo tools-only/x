@@ -15,7 +15,7 @@ export const arcEnvAdapter: LayeredEnvAdapter = {
       correctiveMax: Number(process.env.ARC_LAYERED_CORRECTIVE_MAX ?? 4),
       maxTimeoutsPerLevel: 3,
       maxHostAutoConsultsPerLevel: 1,
-      deterministicGraphFriction: true,
+      deterministicGraphFriction: process.env.ARC_LAYERED_GRAPH_FRICTION === "1",
     };
   },
   evolutionPrompt(intent: EvolutionIntent, context) {

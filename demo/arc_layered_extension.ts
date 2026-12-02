@@ -43,6 +43,7 @@ const PALETTE: Array<[number, number, number, number]> = [
 
 export type LayeredOptions = { scale: number; gridLines: boolean; reminder: boolean; contextCap: number; contextTarget: number; diffImage: boolean;
   recoverableFold?: boolean;
+  foldPreAction?: boolean;
   noImage?: boolean;
   harnessProfile?: boolean;
   orchestrationTs?: boolean;
@@ -191,7 +192,9 @@ const DIGITS = ["111101101101111", "010110010010111", "111001111100111", "111001
 
 export function framePng(grid: number[][], scale: number, gridLines: boolean) {
   const dot = gridLines ? 2 : 0, left = dot * 8, top = dot * 6;
-  const width = left + grid[0].length * scale, height = top + grid.length * scale, stride = 1 + width * 3, raw = Buffer.alloc(stride * height, 255);
+  const width = Math.ceil((left + grid[0].length * scale) / 16) * 16;
+  const height = Math.ceil((top + grid.length * scale) / 16) * 16;
+  const stride = 1 + width * 3, raw = Buffer.alloc(stride * height, 255);
   for (let y = 0; y < height; y += 1) raw[y * stride] = 0;
   const put = (x: number, y: number, color: number[]) => { for (let channel = 0; channel < 3; channel += 1) raw[y * stride + 1 + x * 3 + channel] = color[channel]; };
   for (let y = 0; y < grid.length * scale; y += 1) for (let x = 0; x < grid[0].length * scale; x += 1) {
@@ -675,7 +678,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (policy && !policy.use.tools.nativeAllow.includes(event.toolName) && !policy.use.tools.componentAllow.some(ref => ref.name === event.toolName)) return { block: true, reason: "Tool excluded by active orchestration policy" };
     });
   }
-  if (options.harnessProfile && adapter.policy?.().deterministicGraphFriction && process.env.ARC_LAYERED_GRAPH_FRICTION !== "0") {
+  if (options.harnessProfile && adapter.policy?.().deterministicGraphFriction && process.env.ARC_LAYERED_GRAPH_FRICTION === "1") {
     python.setDeterministicGraphFriction?.(true);
   }
   const publicationJournal = join(store, "tool-publication-pending.json");
@@ -734,7 +737,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const reasoningProjection = new SettledReasoningProjection();
   const appliedFolds = options.monotonicFold && !options.recoverableFold ? new Map<string, any[]>() : undefined;
   let actedThisTurn = false, observeCallsThisTurn = 0, observeLimitHitThisTurn = false, consecutiveObserveTurns = 0;
-  let reframerRecommendedAtCycle = -1, observationCycle = 0, voluntaryReframerAtCycle = -1;
   let hostReframerBriefing = "";
   const hostAutoConsultsByLevel = new Map<number, number>();
   let toolBuildFreeUsedThisTurn = false;
@@ -1736,7 +1738,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       contextWarning = false;
     }
     if (nudge && consecutiveObserveTurns > 0)
-      events.push(`OBSERVE LIMIT: static inspection already ran ${consecutiveObserveTurns} turn(s) on this unchanged board without acting. Use the current evidence to choose an action if warranted, or explain why play should stop.`);
+      events.push(`OBSERVE COUNT: ${consecutiveObserveTurns} turn(s) passed the soft observation threshold on this board; continue analysis if needed, or act when ready.`);
     if (batch?.level_changed) {
       if (options.harnessProfile) {
         if (boundaryHandled) {
@@ -1947,8 +1949,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         "Not run: an earlier python call in this reply already acted. Read the new state message first." }] };
       if (activeHarnessCall) return { details: {}, isError: true, content: [{ type: "text", text:
         "Not run: a harness skill is already executing in this Python kernel." }] };
-      if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text", text:
-        "Not run: observation limit reached for this turn. Use the current evidence to choose an action if warranted, or explain why play should stop." }] };
       const journalTaskTools = Boolean(components && primeP1 && /(?:^|\n)\s*@\s*tool\b/.test(params.code));
       if (journalTaskTools) {
         recoverToolPublication();
@@ -2063,9 +2063,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (freeToolBuild) toolBuildFreeUsedThisTurn = true;
       if (batch?.executed) {
         if (batch.steps?.some(fact => fact.new)) {
-          reframerRecommendedAtCycle = -1;
-          observationCycle = 0;
-          voluntaryReframerAtCycle = -1;
           hostReframerBriefing = "";
           const newest = batch.steps?.find(fact => fact.new);
           cognitiveCore?.newInteriorState(newest?.after_hash ?? String(state.step));
@@ -2305,30 +2302,18 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const cycleObserveLimit = options.observeLimitPerCycle ?? observeLimit;
       const cycleObserveRemaining = cycleObserveLimit - cycleMetrics.observation_calls;
       if (!batch && !freeToolBuild && !outcome.error && !outcome.environmentError && observeLimit > 0) {
-        if (observeCallsThisTurn < observeLimit && cycleObserveRemaining > 0) {
-          resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: no action taken; bundle remaining checks into ONE script and act next]`;
-          if (Math.min(observeLimit - observeCallsThisTurn, cycleObserveRemaining) === 1)
-            resultText += '\n[FINAL observe before limit: next call MUST call submit_actions() or consult("reframer", ...)]';
-        } else {
+        const overThreshold = observeCallsThisTurn >= observeLimit || cycleObserveRemaining <= 0;
+        if (overThreshold && !observeLimitHitThisTurn) {
           observeLimitHitThisTurn = true;
           passObserveLimits += 1;
           consecutiveObserveTurns += 1;
-          observationCycle += 1;
-          if (options.consult !== false && cognitiveCore) {
-            const stall = cognitiveCore.recordStall(JSON.stringify(state.frame), voluntaryReframerAtCycle === observationCycle);
-            if (stall === "recommend") reframerRecommendedAtCycle = observationCycle;
-            else if (stall === "auto_consult") reframerRecommendedAtCycle = observationCycle - 1;
-          }
           attemptMetrics.observe_limits += 1;
-          if (cycleObserveRemaining <= 0) endReason = "observe_limit";
-          terminate = true;
-          const frontierHint = state.graph_frontier ? ` Frontier: ${state.graph_frontier}.` : "";
-          resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: observation limit reached without an action.${frontierHint} Reuse current digest/frontier to take a bounded frontier probe, offload repeated queries, or consult("reframer", ...).]`;
           log("observe_limit", { observe_calls: observeCallsThisTurn, consecutive_observe_turns: consecutiveObserveTurns,
             cycle_observation_calls: cycleMetrics.observation_calls, cycle_limit: cycleObserveLimit, cycle_actions: cycleMetrics.actions,
             cycle_python_calls: cycleMetrics.python_calls, cycle_errors: cycleMetrics.errors,
-            level: state.level, step: state.step });
+            level: state.level, step: state.step, blocking: false });
         }
+        resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: ${overThreshold ? "many observations; if ready, act or continue analysis as needed" : "no action taken; if ready, act"}]`;
       }
       const parts: Content = [{ type: "text", text: resultText }];
       for (const image of options.noImage ? [] : outcome.images) parts.push({ type: "image", mimeType: "image/png",
@@ -2357,7 +2342,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         }
         const state = python.state(), used = consultsByLevel.get(state.level) ?? 0;
         if (used >= 2) return { details: {}, isError: true, content: [{ type: "text", text: "consult limit: two per level" }] };
-        if (params.name === "reframer" && _id !== "host-reframer") voluntaryReframerAtCycle = observationCycle;
         const role = params.name === "reframer"
           ? "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place or a cheaper known route) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
           : components.current("subagent", params.name)?.body;
@@ -3529,38 +3513,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         log("evolution_recovery_boundary", { level: state.level, step: state.step, committed: result.committed, timed_out: result.timedOut });
       }
     }
-    if (observeLimitHitThisTurn && options.consult !== false && cognitiveCore) {
-      log("epistemic_instability", { level: python.state().level, step: python.state().step, reason: "observe_limit" });
-    }
     let pendingHostBriefing = hostReframerBriefing;
     hostReframerBriefing = "";
-    if (consecutiveObserveTurns >= 2 && reframerRecommendedAtCycle < 0 && options.consult !== false) {
-      reframerRecommendedAtCycle = observationCycle;
-      log("epistemic_instability", { level: python.state().level, step: python.state().step,
-        reason: "consecutive_observe_limits", cycles: observationCycle });
-    }
-    if (reframerRecommendedAtCycle >= 0 && observationCycle > reframerRecommendedAtCycle
-      && voluntaryReframerAtCycle < reframerRecommendedAtCycle && options.consult !== false && consultTool
-      && (hostAutoConsultsByLevel.get(python.state().level) ?? 0) < (adapter.policy?.().maxHostAutoConsultsPerLevel ?? 0)
-      && (consultsByLevel.get(python.state().level) ?? 0) < 2 && ctx?.model && ctx?.modelRegistry?.streamSimple) {
-      const state = python.state();
-      if (!isConsultAllowedByPolicy("reframer").allowed) {
-        log("host_reframer", { level: state.level, step: state.step, ok: false, reason: "policy_excluded" });
-      } else {
-        const snapshot = continuitySnapshot(state, levelSteps, [], continuityEvidence(state));
-        const question = `Repeated observation limits on the unchanged state. Reframe the evidence and propose one discriminating probe.\n${renderContinuitySnapshot(snapshot)}`;
-        try {
-          const response = await consultTool.execute("host-reframer", { name: "reframer", question }, undefined, undefined, ctx);
-          if (!response.isError) {
-            hostAutoConsultsByLevel.set(state.level, (hostAutoConsultsByLevel.get(state.level) ?? 0) + 1);
-            hostReframerBriefing = ((response.content ?? []) as any[]).filter(part => part.type === "text").map(part => String(part.text)).join("\n").slice(0, 1000);
-            log("host_reframer", { level: state.level, step: state.step, ok: true, chars: hostReframerBriefing.length });
-          } else log("host_reframer", { level: state.level, step: state.step, ok: false });
-        } catch (error) {
-          log("host_reframer", { level: state.level, step: state.step, ok: false, error: String(error).slice(0, 200) });
-        }
-      }
-    }
     if (batch?.executed) {
       cycleMetrics = freshCycleMetrics();
       cycleMetrics.python_calls = 1;
@@ -3904,7 +3858,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const folding = archive ? { messages: projected, folded: 0 } : fold(projected, effectiveFoldAfter, appliedFolds);
     const archivedAgain = archive ? foldRecoverably(result.messages, effectiveFoldAfter > 0 ? options.foldAfter || 10 : 0, archive, appliedFoldedResults) : undefined;
     if (archivedAgain?.folded) log("archive_fold", { count: archivedAgain.folded });
-    const preObs = archive || effectiveFoldAfter <= 0
+    const preObs = archive || effectiveFoldAfter <= 0 || !options.foldPreAction
       ? { messages: archivedAgain?.messages ?? folding.messages, folded: 0 }
       : foldPreActionObservations(folding.messages, appliedFolds);
     if (folding.folded || preObs.folded) log("fold", { parts: folding.folded, pre_action_observe: preObs.folded, keep_blocks: effectiveFoldAfter });
@@ -4033,17 +3987,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             return { item, line: `${health}TOOL ${item.name}() v${item.version}${mmTag}${lowUtility} — when: ${item.when ?? "inspect current state"}; out/branch: ${item.out_branch ?? item.summary}` };
           });
         const l3Memories = memories.filter(entry => !strategies.includes(entry));
-        const items = orch.mode === "EXPLOIT"
-          ? [...strategies, ...prompts, ...toolEntries, ...skillEntries, ...l3Memories]
-          : [...strategies, ...prompts, ...skillEntries, ...l3Memories, ...toolEntries];
-        const newest = items.filter(({ item, line }) => {
-          const stats = components.stats(item.kind, item.name);
-          const key = `${state.level}/${item.kind}/${item.name}/${item.version}`;
-          const turns = shownTurns.get(key);
-          return !line.startsWith("[CONTRADICTED]") && stats?.updated_level === state.level &&
-            (!turns || turns.size < 2 || turns.has(decision + 1) && turns.size === 2);
-        }).at(-1);
-        const ordered = newest && !strategies.includes(newest) ? [...strategies, newest, ...items.filter(entry => entry !== newest && !strategies.includes(entry))] : items;
+        const ordered = [...strategies, ...prompts, ...skillEntries, ...l3Memories, ...toolEntries];
         const modelSnap = python.capabilitySnapshot?.()?.model as any;
         const customAgents = live.filter(item => item.kind === "subagent").map(item => `${item.name}: ${item.summary}`);
         const showConsults = orch.mode === "REFRAME" || state.stale_steps >= 16 || cognitiveAudits > 0;
@@ -4052,21 +3996,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           : [];
         const agents = showConsults ? [...builtInReframer, ...customAgents].join("; ") : "";
         let block = "## ACTIVE HARNESS";
-        const reframerActive = options.consult !== false && reframerRecommendedAtCycle >= 0 && observationCycle >= reframerRecommendedAtCycle
-          && (hostAutoConsultsByLevel.get(state.level) ?? 0) === 0 && voluntaryReframerAtCycle < reframerRecommendedAtCycle;
-        if (reframerActive) block += '\nREFRAME RECOMMENDED: call consult("reframer", ...)';
         if (taskEmergencyDemoteEnabled) block += "\nEMERGENCY REPAIR: two Evolution timeouts; the task Agent may use reflect_component(op='demote'|'retire') to disable a proven misleading component, or consult('reframer') before more probes.";
         const emitOrch = live.length > 0 || Boolean(modelSnap) || (orch.mode === "REFRAME" && options.consult !== false);
         if (emitOrch) {
-          let orchText = orch.line;
-          if (orch.orchItem) {
-            const ovKey = `${state.level}/orchestration/${orch.orchItem.name}/${orch.orchItem.version}`;
-            const ovShown = shownTurns.get(ovKey);
-            const ovStats = components.stats("orchestration", orch.orchItem.name);
-            if (ovStats?.updated_level === state.level && (!ovShown || ovShown.size < 2 || ovShown.has(decision + 1))) {
-              orchText = `[NEW] ${orchText}`;
-            }
-          }
+          const orchText = orch.line;
           if (block.length + orchText.length + 1 <= 2500) {
             block += `\n${orchText}`;
             if (orch.discovery?.followups === 0) {
@@ -4097,10 +4030,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         for (const entry of ordered) {
           const { item } = entry;
           const versionKey = `${state.level}/${item.kind}/${item.name}/${item.version}`;
-          const shown = shownTurns.get(versionKey);
-          const stats = components.stats(item.kind, item.name);
-          const recent = (item.kind === "skill" || entry === strategy) && stats?.updated_level !== undefined && !entry.line.includes("[CONTRADICTED]") && (!shown || shown.size < 2 || shown.has(decision + 1));
-          const line = entry === newest || recent ? `[NEW] ${entry.line}` : entry.line;
+          const line = entry.line;
           if (block.length + line.length + 1 <= 2500) {
             block += `\n${line}`;
             const key = `${state.level}/${item.kind}/${item.name}`;
@@ -4124,9 +4054,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
                 })())
           : "";
         if (modelLine && block.length + modelLine.length + 1 <= 2500) {
-          block = !strategy && lastEvolution?.kind === "model" && lastEvolution.level === state.level
-            ? `## ACTIVE HARNESS\n[NEW] ${modelLine}${block.slice("## ACTIVE HARNESS".length)}`
-            : `${block}\n${modelLine}`;
+          block += `\n${modelLine}`;
         }
         appendConsult();
         if (block !== "## ACTIVE HARNESS" && !current.includes(block)) {
@@ -4320,12 +4248,12 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
   }
   const python = new LayeredPython(new BridgeClient(env.PI_ARC_BRIDGE_URL!, env.PI_ARC_ACTION_TOKEN!), {
     numericGrid: env.ARC_LAYERED_NUMERIC_GRID !== "0",
-    undo: env.ARC_LAYERED_UNDO !== "0", timeoutMs: 30000, outputChars: 4096, maxActionsPerCall, workDir: join(root, "work"),
+    undo: env.ARC_LAYERED_UNDO === "1", timeoutMs: 30000, outputChars: 4096, maxActionsPerCall, workDir: join(root, "work"),
     skipNoops: env.ARC_LAYERED_SKIP_NOOPS === "1",
     expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
     miniReview: { maxPerLevel: Number(env.ARC_LAYERED_MINI_REVIEWS_PER_LEVEL ?? 2) } });
   const outputTokens = Number(env.ARC_LAYERED_OUTPUT_TOKENS ?? (env.ARC_LAYERED_PROFILE === "qwen27b" ? 4096 : 12000));
-  installLayered(pi, python, { scale: Number(env.ARC_LAYERED_SCALE ?? 10), gridLines: !local, reminder: env.ARC_LAYERED_REMINDER !== "0", root, maxActionsPerCall,
+  installLayered(pi, python, { scale: Number(env.ARC_LAYERED_SCALE ?? 8), gridLines: !local, reminder: env.ARC_LAYERED_REMINDER !== "0", root, maxActionsPerCall,
     outputTokens,
     contextCap: Number(env.ARC_LAYERED_CONTEXT_CAP ?? (harnessProfile ? 80000 : qwen27b ? 40960 : 131072)),
     contextTarget: Number(env.ARC_LAYERED_CONTEXT_TARGET ?? (harnessProfile ? 48000 : qwen27b ? 20480 : 57344)),
@@ -4334,6 +4262,7 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     harnessProfile, minimalBasePrompt: env.ARC_LAYERED_MINIMAL_BASE_PROMPT === "1", consult: env.ARC_LAYERED_CONSULT !== "0",
     primeP4: env.ARC_LAYERED_PRIME_P4 === "1",
     recoverableFold: env.ARC_LAYERED_RECOVERABLE_FOLD === "1",
+    foldPreAction: env.ARC_LAYERED_FOLD_PRE_ACTION === "1",
     evolution: harnessProfile && env.ARC_LAYERED_EVOLUTION !== "0",
     boardInventory: harnessProfile && env.ARC_LAYERED_BOARD_INVENTORY !== "0",
     idleContinuations: Number(env.ARC_LAYERED_IDLE_CONTINUATIONS ?? 3),

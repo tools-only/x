@@ -298,6 +298,15 @@ test("a level change stops the batch and later submits in the same call", async 
   assert.match(next.text, /^\(1, 2\)/);
 });
 
+test("explicit UNDO option exposes the action while default remains hidden", async () => {
+  const hidden = await session();
+  const enabled = await session({ undo: true });
+  try {
+    assert.ok(!hidden.python.state().valid_actions.includes("UNDO"));
+    assert.ok(enabled.python.state().valid_actions.includes("UNDO"));
+  } finally { hidden.python.close(); enabled.python.close(); }
+});
+
 test("consecutive RESET calls execute and disabled UNDO is refused", async () => {
   const { python, bridge } = await session();
   try {
