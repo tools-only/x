@@ -3,7 +3,7 @@
 > 实施时按 `superpowers:executing-plans` 逐阶段执行。每阶段先锁定失败用例，再实现、验证和提交，便于单独回退和做消融对照。
 
 **日期** 2026-12-03（Asia/Shanghai）
-**状态** Frontier 阶段 1–3 已实施并通过免费功能/接线检查，真实 provider 实验待启动。CL-Bench 按用户最新决定后移，其工作区草稿不计入本次交付。自主采用与净收益尚未验证。
+**状态** Frontier 阶段 1–3 已实施并通过免费功能/接线检查，真实 provider 普通 full 实验进行中。CL-Bench 按用户最新决定后移，其工作区草稿不计入本次交付。自主采用与净收益尚未验证。
 **目标** 让 Agent 编写的 L5 策略把已结算的公开证据转化为下一候选的工作集、工具调用和有界恢复，并能从日志追到后续行动。
 **架构** TypeScript `reduce` 根据只读快照返回策略。Frontier 宿主解析到精确组件版本，执行已授权钩子，收集有界回执。Python 驱动继续负责候选循环、官方评测和总预算。
 **技术栈** TypeScript、QuickJS policy worker、Node runtime、Python Frontier adapter、现有隔离 Python executor、Node test runner 与 pytest。
@@ -102,7 +102,8 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 - 免费命令已执行：`node --experimental-transform-types --test --test-concurrency=1 tests/layered_orchestration_contract.test.ts tests/domain_policy_defaults.test.ts tests/frontier_domain_policy.test.ts`（14/14）；`python -m pytest -q tests/test_frontier_cognitive_adapter.py tests/test_frontier_pipeline.py`（36 通过、4 平台跳过）；WSL `node --experimental-transform-types --test --test-concurrency=1 tests/frontier_pipeline.test.ts`（4/4）；`PYTHONPATH=. python3 tests/test_frontier_pipeline.py`（1/1）；`tsc -p tsconfig.harness.json`、`node tools/check_core_boundaries.mjs`、`git diff --check`（退出 0）。
 - 本次用户已授权真实 Frontier 验证，沿用无全局模型请求上限。首跑使用 GLM-5.3-flash / AZ、32K 输出、1200 秒请求超时、temperature 0.7、无传输重试、4 个候选单元、1800 秒总墙钟；父子与失败调用均计费统计。新启动器 `tools/run_frontier_pipeline_experiment.py` 将 Frontier 和共享核心源码冻结进运行目录再启动，不预置组件或指定 Agent 调用顺序。
 - 独立只读审阅未发现普通 full 启动阻断项；发现 `stage_shift` 唤醒漏接，已补齐阶段比较并以专门驱动测试通过。3 项 cadence/checker 定向测试退出 0。
-- 首次启动未进入 provider：WSL Git 无法解析 Windows worktree 的绝对 gitdir；已在启动器把 gitdir 转换到挂载路径。保留原空启动目录作为失败证据，新目录使用 `-r1`，不覆盖运行历史。
+- 首次启动未进入 provider：WSL Git 无法解析 Windows worktree 的绝对 gitdir；已在启动器把 gitdir 转换到挂载路径。保留原空启动目录作为失败证据。`-r1` 使用系统 Python 时缺少 hydra，启动前即退出且无模型请求；已改用上一轮的 `/root/fe-lean/bin/python`，启动器增加解释器预检和显式 `--output` 参数。实际运行 `runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r2`，不覆盖运行历史。
+- 真实实验启动：`wsl -d ExoCLI -- /root/fe-lean/bin/python tools/run_frontier_pipeline_experiment.py --output runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r2`。基线有效分 71.28056205398363；运行源码与全部源文件 hash 见运行目录 `source/` 和 `manifest.json`。
 - 固定历史参考为上一 32K full：106.30347496389302、2 个候选、7 次模型调用、133534 总 token、1801.72 秒；8K 的 112.48486 只作额外历史参考。新跑与历史跑是独立采样，首先检查自主采用及结果，不能单独识别 pipeline 的因果收益。若未选择可执行策略/钩子，如实记录对应断点，不把分数上涨归为编排收益。
 
 ## 交付决定与后续

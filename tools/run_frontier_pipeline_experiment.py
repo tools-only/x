@@ -1,7 +1,9 @@
 """Freeze Frontier harness sources and run one authorized, auditable full arm."""
 from __future__ import annotations
 
+import argparse
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -15,9 +17,13 @@ def main() -> None:
     repo = Path(__file__).resolve().parents[1]
     frontier = Path("/root/frontier-engineering")
     benchmark = "EnergyStorage/BatteryFastChargingProfile"
-    output = repo / "runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r1"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=repo / "runs/fe-energy-glm53-flash-full-20261203-l5-pipeline")
+    output = parser.parse_args().output.resolve()
     if output.exists():
         raise RuntimeError(f"output already exists: {output}")
+    if find_spec("hydra") is None:
+        raise RuntimeError("use the Frontier driver environment: /root/fe-lean/bin/python")
     env = os.environ.copy()
     credentials = Path("/mnt/d/agent/.codex/worktrees/arc-adapt-self-harness/autoresearch_pi_project/.env")
     for line in credentials.read_text(encoding="utf-8-sig").splitlines():
@@ -58,6 +64,7 @@ def main() -> None:
         "initial_source_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
         "harness_sources_sha256": sources,
         "provider": "AZ OpenAI-compatible", "model": "glm-5.3-flash", "arm": "full",
+        "python_executable": sys.executable,
         "planned_iterations": 4, "max_model_calls": None, "max_wall_seconds": 1800,
         "model_parameters": {"temperature": 0.7, "max_tokens": 32768, "timeout_seconds": 1200,
                              "retries": 0, "max_turns": 4, "json_response": True,
