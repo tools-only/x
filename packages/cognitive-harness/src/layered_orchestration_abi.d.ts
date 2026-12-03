@@ -12,9 +12,15 @@ export type PassFacts = {
 };
 export type LoopView = {
   level: number; pass: number; lastPass: PassFacts;
-  budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number };
+  budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number;
+    callsLeft?: number; wallLeftMs?: number; unitsLeft?: number };
+  unitIndex?: number;
+  cadenceFacts?: { reviewsCompleted: number; consecutiveReviewsWithoutChange: number;
+    consecutiveFailures: number; openUncheckedFindings: number; noProgressStreak: number };
+  domainFacts?: Record<string, Json>;
   components: ExactRef[]; outputs: Record<string, Json>;
 };
+export type EvolutionControl = { everyNUnits?: number; onEvents?: ("invalid" | "contradiction" | "no_progress" | "stage_shift" | "budget_low")[]; maxRounds?: number };
 export type ActionGuards = {
   resetPolicy?: "normal" | "confirm_only" | "avoid_unless_dead";
   minUntriedBeforeReset?: number;
@@ -32,5 +38,7 @@ export type Policy = {
   };
   flow: { onSettle: "inherit" | "continue" | "settle"; maxActionsPerPass?: number };
   guards?: ActionGuards;
+  evolution?: EvolutionControl;
+  controls?: Record<string, Json>;
 };
 export type PolicyResult<S = Json> = { state: S; policy: Policy };

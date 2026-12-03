@@ -3,14 +3,18 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { LayeredComponents, admitSkill, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
+import { LayeredComponents, admitSkill, type Component, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
 import { actionContextStrip, settleEvidence } from "../../packages/cognitive-harness/src/layered_cognitive_core.ts";
 import { frontierEvidence } from "./env_adapter.ts";
 import { projectFrontierHistory, type FrontierMessage, type FrontierProjectionState } from "./reasoning_projection.ts";
 import { compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGraph, type PassResult } from "../../packages/cognitive-harness/src/layered_loop.ts";
+import { compilePolicy } from "../../packages/cognitive-harness/src/layered_orchestration_compiler.ts";
+import { evaluateDomainPolicy, isExecutablePolicy } from "../../packages/cognitive-harness/src/domain_policy.ts";
+import { advanceDomainTrial, type DomainTrial } from "../../packages/cognitive-harness/src/domain_trial.ts";
+import { POLICY_FORMAT, type ExactRef, type LoopView } from "../../packages/cognitive-harness/src/layered_orchestration_contract.ts";
 
 type Request = {
-  op: "propose" | "evolve" | "settle";
+  op: "propose" | "evolve" | "settle" | "precheck";
   root: string;
   task: string;
   code?: string;
@@ -36,23 +40,26 @@ type Request = {
   max_consults_per_evolution?: number;
   allowed_evolution_layers?: string[];
   pass_result?: PassResult;
+  edit_mode?: "patch" | "rewrite";
+  allow_consult?: boolean;
+  precheck_tools?: string[];
+  candidate_ids?: string[];
 };
 
 const request = JSON.parse(readFileSync(0, "utf8")) as Request;
 const runtimeStarted = Date.now();
 const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
 const components = new LayeredComponents(join(request.root, "harness", "components"), componentLimits);
-const live = components.list().filter(item => item.status !== "dormant" && item.status !== "quarantined" && item.status !== "semantic_suspect" && item.status !== "variant_broken");
+const admitted = (item: Component) => !item.retired && item.status !== "dormant" && item.status !== "quarantined" && item.status !== "semantic_suspect" && item.status !== "variant_broken";
+const live = components.list().filter(admitted);
 const prime = { p1: request.prime_p1 !== false, p2: request.prime_p2 !== false,
   p3: request.prime_p3 !== false, p4: request.prime_p4 !== false };
 const orchestration = prime.p3 ? live.find(item => item.kind === "orchestration") : undefined;
-const loop = effectiveLoopSpec(orchestration ? parseLoopSpec(orchestration.body) : undefined);
-const method = prime.p3 && loop.method ? live.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
+const loop = effectiveLoopSpec(orchestration && !isExecutablePolicy(orchestration.body) ? parseLoopSpec(orchestration.body) : undefined);
 const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" || kind === "skill" ? prime.p2
   : kind === "orchestration" ? prime.p3 : prime.p4;
 const visible = live.filter(item => enabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")
   && (item.status !== "probation" || item.kind === "orchestration"));
-const componentText = visible.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
 const toolRunner = `import ast,json,sys
 data=json.load(sys.stdin)
 tree=ast.parse(data['source'])
@@ -64,11 +71,47 @@ if isinstance(entry,ast.AsyncFunctionDef) or len(entry.args.args)!=1 or entry.ar
 namespace={}
 exec(compile(ast.Module(body=functions,type_ignores=[]),'<agent-tool>','exec'),namespace)
 print(json.dumps(namespace[name](data['args']),default=str))`;
+if (request.op === "precheck") {
+  let error = "";
+  const policyStatePath = join(request.root, "harness", "runtime-state.json");
+  const policyState = existsSync(policyStatePath) ? JSON.parse(readFileSync(policyStatePath, "utf8")) as {
+    activeUse?: { source: ExactRef; refs: ExactRef[] } } : {};
+  const activePolicySource = policyState.activeUse?.source;
+  const activePolicy = activePolicySource && components.current("orchestration", activePolicySource.name);
+  for (const name of request.precheck_tools ?? []) {
+    const item = components.current("tool", name);
+    if (!prime.p1 || !item || item.retired || item.status === "dormant" || item.status === "quarantined" || item.status === "semantic_suspect"
+      || !activePolicy || activePolicy.hash !== activePolicySource?.hash || activePolicy.version !== activePolicySource.version
+      || !policyState.activeUse?.refs.some(ref => ref.kind === "tool" && ref.name === name && ref.version === item.version && ref.hash === item.hash)) {
+      error = `precheck tool unavailable: ${name}`;
+      break;
+    }
+    const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+      "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+      "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
+      "/usr/bin/python3", "-I", "-c", toolRunner], {
+      input: JSON.stringify({ source: item.body, name, args: { code: request.code } }),
+      encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
+    });
+    if (run.status !== 0) error = (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500);
+    else {
+      try {
+        const result = JSON.parse(run.stdout) as { ok?: boolean; error?: string };
+        if (result.ok !== true) error = result.error || `precheck ${name} failed`;
+      } catch { error = `precheck ${name} returned invalid JSON`; }
+    }
+    components.recordInvocation("tool", name, 0, 0, { ok: !error, witness: error || undefined });
+    if (error) break;
+  }
+  process.stdout.write(JSON.stringify({ error }));
+  process.exit(0);
+}
 const statePath = join(request.root, "harness", "runtime-state.json");
 const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
-  cycle?: number; evolutionCycle?: number; evaluatedPass?: number } : {};
+  cycle?: number; evolutionCycle?: number; evaluatedPass?: number; trialSettledPass?: number; domainTrial?: DomainTrial;
+  activeUse?: { source: ExactRef; refs: ExactRef[] } } : {};
 const requestId = `${Date.now()}-${process.pid}`;
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
 const histories = state.histories ?? { propose: [], evolve: [] };
@@ -127,10 +170,73 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
 }
 writeFileSync(statePath, JSON.stringify(state));
 if (request.op === "settle") {
+  let domainPolicy: Record<string, unknown> | undefined;
+  if (state.domainTrial && request.feedback && request.pass_result && state.trialSettledPass !== request.pass_result.pass
+      && request.pass_result.pass > (state.domainTrial.startedPass ?? 0)) {
+    const trial = advanceDomainTrial(state.domainTrial, { valid: request.feedback.valid === true,
+      progress: typeof request.feedback.relative_score === "number" ? request.feedback.relative_score
+        : typeof request.feedback.score === "number" ? request.feedback.score : undefined,
+      failures: request.feedback.valid === false ? 1 : 0, contradictions: 0, costCalls: 0 });
+    state.trialSettledPass = request.pass_result.pass;
+    state.domainTrial = trial.verdict ? undefined : trial.trial;
+    if (trial.verdict === "rolled_back") {
+      const { source, parentVersion } = trial.trial;
+      components.updateLineageVerdict(source.kind, source.name, source.version, "rolled_back", { level: 1, step: request.pass_result.pass });
+      if (parentVersion != null) components.reflect("restore", source.kind, source.name, undefined, "", parentVersion);
+      else components.reflect("retire", source.kind, source.name);
+      delete state.activeUse;
+      appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: "rolled_back", source }) + "\n");
+    } else if (trial.verdict) appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: trial.verdict, source: trial.trial.source }) + "\n");
+  }
+  const activeOrchestration = prime.p3 ? components.list("orchestration").find(item => !item.retired && item.status !== "dormant") : undefined;
+  if (activeOrchestration && isExecutablePolicy(activeOrchestration.body) && request.feedback && request.pass_result) {
+    try {
+      const refs: ExactRef[] = components.list().filter(item => !item.retired && item.status !== "dormant" && item.status !== "quarantined")
+        .map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
+      const view: LoopView = { level: 0, pass: request.pass_result.pass, unitIndex: request.pass_result.pass,
+        lastPass: { failures: request.pass_result.failures, no_progress: request.pass_result.no_progress,
+          new_states: request.pass_result.new_states, completed: request.pass_result.completed },
+        budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: request.max_wall_ms ?? 0,
+          callsLeft: request.remaining_model_calls ?? 0, wallLeftMs: request.max_wall_ms ?? 0 },
+        components: refs, outputs: {},
+        cadenceFacts: { reviewsCompleted: Number(state.evolutionCycle ?? 1) - 1,
+          consecutiveReviewsWithoutChange: 0, consecutiveFailures: request.feedback.valid === false ? 1 : 0,
+          openUncheckedFindings: 0, noProgressStreak: state.noProgress ?? 0 },
+        domainFacts: { valid: request.feedback.valid === true,
+          pairedRatioDelta: request.feedback.paired_evaluation === true && typeof request.feedback.relative_score === "number"
+            ? request.feedback.relative_score - 1 : null,
+          noProgressStreak: state.noProgress ?? 0 } };
+      const effective = await evaluateDomainPolicy({ body: activeOrchestration.body,
+        source: { kind: "orchestration", name: activeOrchestration.name, version: activeOrchestration.version, hash: activeOrchestration.hash },
+        eventId: request.pass_result.pass, view, statePath: join(request.root, "harness", "domain-policy-state.json"), eligible: refs,
+        bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+          maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
+      const controls = effective.controls ?? {};
+      if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult"].includes(key))
+        || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string"
+          || !["best", "diverse", "root", ...(request.candidate_ids ?? [])].includes(controls.parentSelection))
+        || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
+        || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
+        || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools)
+          || controls.precheckTools.some(name => typeof name !== "string" || !refs.some(ref => ref.kind === "tool" && ref.name === name))))
+        throw Error("invalid Frontier policy controls");
+      state.activeUse = { source: { kind: "orchestration", name: activeOrchestration.name,
+        version: activeOrchestration.version, hash: activeOrchestration.hash },
+        refs: [...effective.use.memory, ...effective.use.skill, ...effective.use.prompt,
+          ...effective.use.tools.componentAllow, ...effective.use.subagent.offer] };
+      domainPolicy = { evolution: effective.evolution, controls, source: activeOrchestration.name, version: activeOrchestration.version };
+      components.recordInvocation("orchestration", activeOrchestration.name, 0, request.pass_result.pass, { ok: true });
+    } catch (error) {
+      appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_error", error: String(error) }) + "\n");
+      delete state.activeUse;
+      domainPolicy = { evolution: null, controls: {} };
+    }
+  } else delete state.activeUse;
   writeFileSync(statePath, JSON.stringify(state));
-  process.stdout.write(JSON.stringify({ settlement, model_calls: 0 }));
+  process.stdout.write(JSON.stringify({ settlement, domain_policy: domainPolicy, model_calls: 0 }));
   process.exit(0);
 }
+
 
 const allowedLayers = request.allowed_evolution_layers ?? ["L1", "L2", "L3", "L4", "L5"];
 const layerKinds: Record<string, Kind[]> = {
@@ -163,7 +269,7 @@ const carrierGuide = ([
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
-  { kind: "orchestration", layer: "L5", use: "Express the overall problem-solving method and plan in a loop. The body of current is a JSON LoopSpec. Use goal for the plan, phases and mode for how work is staged, and method to bring in an active skill.",
+  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use:{} and flow:{onSettle:'inherit'}; evolution sets everyNUnits/onEvents/maxRounds, controls sets parentSelection, editMode, precheckTools, allowConsult. view.budget.callsLeft and view.domainFacts provide public facts.",
     name: "current", body: JSON.stringify({ goal: "Identify a bottleneck, verify it with a focused comparison, then refine the strongest candidate. Reframe when the evidence points elsewhere.",
       phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Plan exploration, verification, and refinement" },
 ] as const).flatMap(({ kind, layer, use, name, body, summary }) => {
@@ -186,7 +292,9 @@ const actionExamples = [
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
 ].join("\n");
 const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
-const candidateFormat = 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
+const candidateFormat = request.edit_mode === "patch"
+  ? 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits. An optional "decision" string carries the hypothesis.'
+  : 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
 const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
 const decisionFacts = [
   `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
@@ -227,12 +335,19 @@ Relate a pattern in the evidence to the current components and loop. Reusing a c
 
 Effect review:
 When a later attempt is scored, use the history and receipts to see which version was shown or used and whether the expected action changed. Compare candidate validity, comparable scores (paired relative scores when available), and recorded effort or model usage. A score change is a clue to review alongside candidate edits and any other harness changes. Later evidence can support keeping, revising, retiring, or restoring a component. An effect can remain open when the evidence is limited.`;
+const activeUse = request.op === "propose" && orchestration && state.activeUse?.source.hash === orchestration.hash
+  && state.activeUse.source.version === orchestration.version ? state.activeUse.refs : undefined;
+const selected = request.op === "propose" && activeUse
+  ? visible.filter(item => item.kind === "orchestration" || activeUse.some(ref => ref.kind === item.kind
+    && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) : visible;
+const method = prime.p3 && loop.method ? selected.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
 const user = request.op === "propose"
   ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\nActive harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
   : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\nHistory:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 const apiBase = request.api_base.replace(/\/+$/, "");
-const promptComponents = prime.p4 ? live.filter(item => item.kind === "prompt") : [];
+const promptComponents = prime.p4 ? selected.filter(item => item.kind === "prompt") : [];
 const owner = request.op;
 const transcript = histories[owner];
 const projection = projectFrontierHistory(transcript, state.projections[owner], request.reasoning_projection === true);
@@ -371,6 +486,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
         }
         output.code = code;
       }
+      if (request.edit_mode === "patch" && !Array.isArray(output.edits)) throw Error("patch mode requires edits");
       if (typeof output.code !== "string" || !output.code.trim()) throw Error("candidate code missing");
     }
     if (request.op === "evolve" && !output.action) {
@@ -419,7 +535,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
         receipt = { kind: item.kind, name: item.name, version: item.version, body: item.body };
       }
     }
-  } else if (action.op === "consult" && request.op === "evolve" && prime.p4) {
+  } else if (action.op === "consult" && request.op === "evolve" && prime.p4 && request.allow_consult !== false) {
     const item = components.current("subagent", String(action.name));
     if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "subagent unavailable" };
     else if (consults >= (request.max_consults_per_evolution ?? 1)) receipt = { error: "subagent consult limit reached for this evolution review" };
@@ -433,7 +549,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
     }
   } else if (action.op === "run_skill" && request.op === "propose" && prime.p2) {
     const item = components.current("skill", String(action.name));
-    if (!item || item.retired || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
+    if (!item || !selected.some(ref => ref.kind === "skill" && ref.id === item.id) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
     else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
     else {
       const answer = await callModel([{ role: "system", content: item.body },
@@ -445,7 +561,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
   } else if (action.op === "run_tool" && request.op === "propose" && prime.p1) {
     const name = String(action.name);
     const item = components.current("tool", name);
-    if (!item || item.retired || item.status === "dormant" || item.status === "quarantined" || item.status === "semantic_suspect") receipt = { error: "tool unavailable" };
+    if (!item || !selected.some(ref => ref.kind === "tool" && ref.id === item.id) || item.status === "semantic_suspect") receipt = { error: "tool unavailable" };
     else if (typeof action.args !== "object" || action.args === null || Array.isArray(action.args)) receipt = { error: "args must be a JSON object" };
     else {
       const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
@@ -486,6 +602,7 @@ if (request.op === "evolve") {
   if (existsSync(staging) || existsSync(backup)) throw Error("unfinished component publication");
   cpSync(componentRoot, staging, { recursive: true });
   const staged = new LayeredComponents(staging, componentLimits);
+  let stagedTrial: DomainTrial | undefined;
   try {
     for (const change of changes) {
     const item = change as Record<string, unknown>;
@@ -497,12 +614,21 @@ if (request.op === "evolve") {
     const layer = String(item.layer ?? (kind === "orchestration" ? "L5" : "L3"));
     if (!allowedLayers.includes(layer) || !layerKinds[layer]?.includes(kind))
       throw Error(`evolution layer disabled: ${layer}`);
+    if (kind === "orchestration" && isExecutablePolicy(String(item.body ?? ""))) await compilePolicy(String(item.body));
+    if (kind === "orchestration" && (op === "add" || op === "revise") && staged.isCandidateRejected(kind, String(item.name), String(item.body ?? ""), 1,
+      undefined, isExecutablePolicy(String(item.body ?? "")) ? POLICY_FORMAT : undefined)) throw Error("orchestration candidate previously rolled back");
+    const parentVersion = kind === "orchestration" ? staged.current(kind, String(item.name))?.version ?? null : null;
     const next = staged.reflect(op as "add" | "revise" | "retire" | "restore", kind,
       String(item.name), String(item.body ?? ""), String(item.summary ?? ""),
       item.version === undefined ? undefined : Number(item.version), undefined,
       { layer: layer as "L1" | "L2" | "L3" | "L4" | "L5",
+        ...(kind === "orchestration" && isExecutablePolicy(String(item.body ?? "")) ? { format: POLICY_FORMAT } : {}),
         scope: item.scope === "local" ? "level" : "game" });
     applied.push({ kind, name: next.name, version: next.version });
+    if (kind === "orchestration" && isExecutablePolicy(next.body) && !next.retired && (op === "add" || op === "revise"))
+      stagedTrial = { source: { kind, name: next.name, version: next.version }, parentVersion,
+        remaining: 2, startedPass: request.pass_result?.pass ?? 0,
+        baseline: typeof request.feedback?.best_score === "number" ? request.feedback.best_score : undefined, deltas: [] };
     }
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
@@ -511,7 +637,7 @@ if (request.op === "evolve") {
   let nextLoop;
   try {
     const current = staged.list("orchestration")[0];
-    nextLoop = effectiveLoopSpec(current ? parseLoopSpec(current.body) : undefined);
+    nextLoop = effectiveLoopSpec(current && !isExecutablePolicy(current.body) ? parseLoopSpec(current.body) : undefined);
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
     throw error;
@@ -524,6 +650,11 @@ if (request.op === "evolve") {
     throw error;
   }
   rmSync(backup, { recursive: true, force: true });
+  if (stagedTrial) {
+    if (state.domainTrial) appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: "superseded", source: state.domainTrial.source }) + "\n");
+    state.domainTrial = stagedTrial;
+  } else if (applied.some(item => item.kind === "orchestration")) delete state.domainTrial;
+  if (applied.some(item => item.kind === "orchestration")) delete state.activeUse;
   if (output.continue !== true) {
     transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
       content: JSON.stringify({ applied }) });
@@ -531,8 +662,8 @@ if (request.op === "evolve") {
   }
   state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
   delete state.recovery;
-  process.stdout.write(JSON.stringify({ applied, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: live.filter(item => enabled(item.kind)).map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ applied, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
 } else {
-  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: live.filter(item => enabled(item.kind)).map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
 }
 writeFileSync(statePath, JSON.stringify(state));

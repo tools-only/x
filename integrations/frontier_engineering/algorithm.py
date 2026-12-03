@@ -93,6 +93,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
         if evolution_arm not in evolution_arms:
             raise ValueError(f"unknown evolution_arm: {evolution_arm}")
         allowed_evolution_layers = evolution_arms[evolution_arm]
+        archive: list[dict[str, Any]] = []
+        controls: dict[str, Any] = {}
+        policy_evolution: dict[str, Any] | None = None
+        last_evolution_index = -1
+        no_progress_streak = 0
 
         def remaining_wall_ms() -> int | None:
             if not math.isfinite(max_wall_seconds):
@@ -138,9 +143,20 @@ class CognitiveHarnessAlgorithm(Algorithm):
             candidate = initial_copy if index == 0 else candidates / f"candidate_{index:03d}{initial.suffix}"
             proposal: dict[str, Any] = {}
             if index:
+                parent = best_path
+                selection = controls.get("parentSelection", "best")
+                if selection == "root":
+                    parent = initial_copy
+                elif selection == "diverse" and archive:
+                    alternatives = [entry for entry in archive if Path(entry["path"]) != best_path]
+                    if alternatives:
+                        parent = Path(max(alternatives, key=lambda entry: entry["score"])["path"])
+                elif isinstance(selection, str) and any(Path(entry["path"]).stem == selection for entry in archive):
+                    parent = next(Path(entry["path"]) for entry in archive if Path(entry["path"]).stem == selection)
                 payload = {
                     "op": "propose", "root": str(output), "task": context,
-                    "code": best_path.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "code": parent.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "edit_mode": controls.get("editMode"),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                     "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                     "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
@@ -173,9 +189,22 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     raise RuntimeError(f"candidate {index}: model did not return code")
                 candidate.write_text(code, encoding="utf-8")
 
+            precheck_error = ""
+            if index and controls.get("precheckTools"):
+                try:
+                    checked = self._runtime({"op": "precheck", "root": str(output),
+                        "code": candidate.read_text(encoding="utf-8"),
+                        "precheck_tools": controls["precheckTools"]}, model_env)
+                    precheck_error = str(checked.get("error", ""))
+                except RuntimeError as error:
+                    precheck_error = str(error)[-500:]
+
             if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
                 raise RuntimeError("initial program changed during the experiment")
-            result, metrics, comparison = await paired_score(candidate)
+            if precheck_error:
+                result, metrics, comparison = None, {"valid": 0, "combined_score": 0}, {}
+            else:
+                result, metrics, comparison = await paired_score(candidate)
             if index:
                 evaluated_candidates += 1
             diagnostic = ""
@@ -194,9 +223,14 @@ class CognitiveHarnessAlgorithm(Algorithm):
             if improved:
                 best_score, best_path = relative_score, candidate
                 best_metrics = metrics
+            if valid and relative_score is not None and math.isfinite(relative_score):
+                archive.append({"path": str(candidate), "score": relative_score,
+                    "parent": str(parent) if index else None})
+            no_progress_streak = 0 if improved else no_progress_streak + 1
             event = {"iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
-                     "validation_diagnostic": diagnostic, "paired": comparison,
+                     "validation_diagnostic": precheck_error or diagnostic, "paired": comparison,
+                     "parent": str(parent) if index else None,
                      "score": score if math.isfinite(score) else None, "best_score": best_score, "improved": improved, "model_calls": model_calls,
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
@@ -208,6 +242,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
             print(json.dumps(event, ensure_ascii=False, default=str))
 
             feedback = dict(event)
+            feedback["relative_score"] = relative_score
+            feedback["paired_evaluation"] = paired_evaluation
             feedback["metrics"] = metrics
             if artifacts is not None:
                 feedback["artifacts"] = artifacts
@@ -223,6 +259,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "max_wall_ms": remaining_wall_ms(),
                                "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                                "max_consults_per_evolution": int(self.cfg.algorithm.get("max_consults_per_evolution", 1)),
+                               "allow_consult": controls.get("allowConsult", True),
                                "allowed_evolution_layers": allowed_evolution_layers,
                                **prime,
                                "remaining_model_calls": budget - model_calls,
@@ -230,6 +267,32 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                    "new_states": int(improved), "failures": int(not valid), "surprises": 0,
                                    "completed": bool(metrics.get("completed", False)), "no_progress": not improved,
                                    "facts": [f"candidate={candidate.name}", f"valid={valid}", f"score={score}"]}}
+            # Settle the scored unit before deciding whether the next review is worth a model call.
+            settled = self._runtime({**evolution_payload, "op": "settle",
+                "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
+            domain_policy = settled.get("domain_policy")
+            if isinstance(domain_policy, dict):
+                controls = domain_policy.get("controls") or {}
+                policy_evolution = domain_policy.get("evolution")
+                with history.open("a", encoding="utf-8") as sink:
+                    sink.write(json.dumps({"kind": "domain_policy", "after_iteration": index,
+                        "source": domain_policy.get("source"), "version": domain_policy.get("version"),
+                        "controls": controls, "evolution": policy_evolution}) + "\n")
+            elif policy_evolution is not None:
+                controls = {}
+                policy_evolution = None
+            if policy_evolution is not None:
+                interval = policy_evolution.get("everyNUnits", 1)
+                events = policy_evolution.get("onEvents") or []
+                wake = (not valid and "invalid" in events or
+                    no_progress_streak >= 2 and "no_progress" in events or
+                    budget - model_calls <= 2 and "budget_low" in events)
+                due = interval > 0 and index - last_evolution_index >= interval or wake
+                if not due or policy_evolution.get("maxRounds") == 0:
+                    evolution_payload["op"] = "settle"
+            evolution_payload["allow_consult"] = controls.get("allowConsult", True)
+            if evolution_payload["op"] == "settle":
+                continue
             evolution_round = 0
             while True:
                 evolution_payload["remaining_model_calls"] = budget - model_calls
@@ -251,10 +314,12 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     state["recovery"] = str(error)[:200]
                     state_path.parent.mkdir(parents=True, exist_ok=True)
                     state_path.write_text(json.dumps(state), encoding="utf-8")
-                    self._runtime({**evolution_payload, "op": "settle"}, model_env)
+                    self._runtime({**evolution_payload, "op": "settle",
+                        "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
                     break
                 if evolution_payload["op"] == "evolve":
                     account_attempt()
+                    last_evolution_index = index
                 if "loop" in evolution:
                     evolution_round += 1
                     loop = evolution["loop"]
@@ -266,7 +331,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
                             "action_receipts": evolution.get("receipts"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
                             "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
-                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0) or (
+                        policy_evolution and evolution_round >= policy_evolution.get("maxRounds", 10000)):
                     break
                 evolution_payload["history"] = history.read_text(encoding="utf-8")[-8000:]
 

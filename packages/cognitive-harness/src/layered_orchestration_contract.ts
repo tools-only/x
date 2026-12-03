@@ -1,5 +1,5 @@
-export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
-import type { Json, ExactRef, ActionGuards, Policy, PolicyResult } from "./layered_orchestration_abi.js";
+export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, ActionGuards, EvolutionControl, Policy, PolicyResult } from "./layered_orchestration_abi.js";
+import type { Json, ExactRef, ActionGuards, EvolutionControl, Policy, PolicyResult } from "./layered_orchestration_abi.js";
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
 export const SOURCE_BYTES = 12 * 1024;
@@ -11,7 +11,7 @@ const invalid = (field: string): never => { throw Error(`Invalid orchestration $
 // Read descriptors so checking the output does not invoke accessors.
 function json(value: unknown, seen = new Set<object>(), depth = 0): Json {
   if (depth > 64) return invalid("JSON depth");
-  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value as Json;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "object" || seen.has(value)) return invalid("JSON value");
   const array = Array.isArray(value);
@@ -48,7 +48,7 @@ export function validateResult(raw: unknown): PolicyResult {
   const result = fields(json(raw), "result", ["state", "policy"]);
   if (!Object.hasOwn(result, "state")) return invalid("state");
   if (Buffer.byteLength(JSON.stringify(result.state)) > STATE_BYTES) return invalid(`state over ${STATE_BYTES} UTF-8 bytes`);
-  const policy = fields(result.policy, "policy", ["use", "flow", "guards"]);
+  const policy = fields(result.policy, "policy", ["use", "flow", "guards", "evolution", "controls"]);
   const use = fields(policy.use, "use", ["prompt", "skill", "memory", "tools", "subagent"]);
   const flow = fields(policy.flow, "flow", ["onSettle", "maxActionsPerPass"]);
   if (flow.onSettle !== "inherit" && flow.onSettle !== "continue" && flow.onSettle !== "settle") return invalid("onSettle");
@@ -77,6 +77,15 @@ export function validateResult(raw: unknown): PolicyResult {
     }
     names(guards.preflightTools, "guards.preflightTools");
   }
+  if (policy.evolution !== undefined) {
+    const evolution = fields(policy.evolution, "evolution", ["everyNUnits", "onEvents", "maxRounds"]);
+    for (const key of ["everyNUnits", "maxRounds"] as const) {
+      const value = evolution[key];
+      if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 10000)) return invalid(`evolution.${key}`);
+    }
+    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low)$/);
+  }
+  if (policy.controls !== undefined) fields(policy.controls, "controls", Object.keys(policy.controls as object));
   return { state: result.state, policy: policy as unknown as Policy };
 }
 
@@ -99,6 +108,8 @@ export type EffectivePolicy = {
     subagent: { offer: ExactRef[] } };
   flow: { onSettle: Policy["flow"]["onSettle"]; maxActionsPerPass: number; maxActionsPerCall: number };
   guards?: EffectiveGuards;
+  evolution?: EvolutionControl;
+  controls?: Record<string, Json>;
   warnings: string[];
 };
 
@@ -145,6 +156,8 @@ export function resolvePolicy(policy: Policy, index: ExactRef[], bounds: HostBou
     },
     flow: { onSettle: flow.onSettle, maxActionsPerPass, maxActionsPerCall: Math.max(0, Math.min(bounds.maxActionsPerCall, bounds.remainingPassActions, maxActionsPerPass - spent)) },
     ...(resolvedGuards ? { guards: resolvedGuards } : {}),
+    ...(policy.evolution ? { evolution: policy.evolution } : {}),
+    ...(policy.controls ? { controls: policy.controls } : {}),
     warnings,
   };
 }

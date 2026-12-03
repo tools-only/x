@@ -12,6 +12,11 @@ import { PythonKernel, type KernelRequest } from "../../packages/cognitive-harne
 import { runEvolutionSession } from "../../packages/cognitive-harness/src/evolution_session.ts";
 import { reviewPolicy, type ReviewPolicy } from "./orchestration_policy.ts";
 import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
+import { compilePolicy } from "../../packages/cognitive-harness/src/layered_orchestration_compiler.ts";
+import { evaluateDomainPolicy, isExecutablePolicy } from "../../packages/cognitive-harness/src/domain_policy.ts";
+import { POLICY_FORMAT, type EffectivePolicy, type ExactRef, type LoopView } from "../../packages/cognitive-harness/src/layered_orchestration_contract.ts";
+import { advanceDomainTrial, type DomainTrial } from "../../packages/cognitive-harness/src/domain_trial.ts";
+import { EpisodeStore } from "../../packages/cognitive-harness/src/episodic_store.ts";
 
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
@@ -29,6 +34,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   const findingsPath = resolve(root, "review-findings.jsonl");
   const records = (path: string) => existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const history = () => existsSync(historyPath) ? readFileSync(historyPath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+  const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
   const startupHistory = history();
   if (startupHistory.length && (startupHistory.length > 1 || startupHistory[0]?.sequence !== 1 || startupHistory[0]?.type !== "input"))
     throw new Error("CL-Bench extension cannot resume an existing run");
@@ -55,6 +61,8 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   let loop: CompiledLoopGraph | undefined;
   let loopComponentName: string | undefined;
   let reviewBoundary = 0;
+  let activePolicy: EffectivePolicy | undefined;
+  let domainTrial: DomainTrial | undefined;
   let latestCheck: { sequence: number; memory: string; version: number; status: string; witness: string } | undefined;
   let latestCompletion: { sequence: number; tool: string; status: string; progress?: number; error?: string } | undefined;
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
@@ -92,7 +100,8 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   const runRole = async (role: "digest" | "checker", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
     latestRole = undefined;
-    for (const item of components.list("tool").filter(tool => eligible(tool) && roleOf(tool) === role)) {
+    for (const item of components.list("tool").filter(tool => eligible(tool) && roleOf(tool) === role
+      && (!activePolicy || activePolicy.use.tools.componentAllow.some(ref => ref.name === tool.name && ref.version === tool.version)))) {
       const checked = await python.run({ invoke: { name: item.name, source: item.body, args } },
         async () => ({ error: "host access is disabled during automatic tool checks" }));
       const output = checked.result.value;
@@ -143,6 +152,16 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       consecutive_reviews_without_change: reviewNoChangeStreak,
       consecutive_failed_public_receipts: failedReceiptStreak,
       open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
+      ...(() => {
+        const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
+        const last = changes.at(-1);
+        if (!last) return {};
+        const revisions = changes.slice().reverse().findIndex(event => event.name !== last.name);
+        const consecutive = revisions < 0 ? changes.length : revisions;
+        const otherMechanisms = processEvents.some(event => event.sequence >= (changes.at(-consecutive)?.sequence ?? 0)
+          && event.type === "component_change" && event.kind !== "memory");
+        return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
+      })(),
     };
     const dossier = JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
       active_components: boundary.components, current_loop: boundary.loop, review_policy: boundary.policy,
@@ -258,6 +277,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   };
   const consult = async (name: string, question: string, signal?: AbortSignal, ctx: any = consultContext) => {
     if (!prime[3]) throw new Error("consult requires P4");
+    if (activePolicy && !activePolicy.use.subagent.offer.some(ref => ref.name === name)) throw new Error("subagent is not offered by the active policy");
     const role = active("subagent", name);
     if (!ctx?.model) throw new Error("no selected model for consult");
     let usageRecorded = false;
@@ -537,6 +557,12 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       if (event.type === "receipt" && latestCheck && components.current("memory", latestCheck.memory)?.version !== latestCheck.version)
         latestCheck = undefined;
       if (event.type === "receipt" && (event.receipt ?? event).episode_complete) {
+        const settledReceipt = event.receipt ?? event;
+        const episodeIndex = reviewBoundary + 1;
+        episodes.append({ sequence: episodeIndex, inputSequence: lastTaskSequence, receiptSequence: sequence,
+          input: JSON.stringify(lastTask).slice(0, 180), receipt: JSON.stringify(settledReceipt).slice(0, 240),
+          outcome: String(settledReceipt.status ?? "unknown"),
+          important: ["rejected", "environment_error"].includes(String(settledReceipt.status)) || latestCheck?.status === "counterexample" });
         components.onLevelTransition(cycle, cycle + 1);
         latestRole = undefined;
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
@@ -546,13 +572,70 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
           latestMethod = undefined;
         }
         const candidate = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-        const orchestration = candidate && eligible(candidate) ? candidate : undefined;
-        const policy = reviewPolicy(orchestration?.body ?? "");
+        let orchestration = candidate && eligible(candidate) ? candidate : undefined;
         const receipt = event.receipt ?? event;
         const failed = ["rejected", "environment_error"].includes(receipt.status);
+        if (domainTrial) {
+          const checked = advanceDomainTrial(domainTrial, { valid: !failed,
+            failures: Number(failed), contradictions: Number(latestCheck?.status === "counterexample"), costCalls: 0 });
+          domainTrial = checked.verdict ? undefined : checked.trial;
+          if (checked.verdict === "rolled_back") {
+            const source = checked.trial.source;
+            components.updateLineageVerdict(source.kind, source.name, source.version, "rolled_back", { level: 1, step: sequence });
+            if (checked.trial.parentVersion != null) components.reflect("restore", source.kind, source.name, undefined, "", checked.trial.parentVersion);
+            else components.reflect("retire", source.kind, source.name);
+            activePolicy = undefined;
+            orchestration = checked.trial.parentVersion != null ? components.current("orchestration", source.name) : undefined;
+            loopComponentName = orchestration?.name;
+            loop = orchestration && !isExecutablePolicy(orchestration.body) ? compileLoopGraph(parseLoopSpec(orchestration.body)) : undefined;
+            recordProcess({ type: "orchestration_trial", verdict: "rolled_back", ...source });
+          } else if (checked.verdict) recordProcess({ type: "orchestration_trial", verdict: checked.verdict, ...checked.trial.source });
+        }
+        const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) ? orchestration.body : "");
         reviewBoundary++;
+        if (orchestration && isExecutablePolicy(orchestration.body)) {
+          try {
+            const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
+              kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
+            const reviews = records(reviewsPath);
+            const checks = records(resolve(root, "memory-checks.jsonl"));
+            const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
+            const view: LoopView = { level: 0, pass: reviewBoundary, unitIndex: reviewBoundary,
+              lastPass: { failures: Number(failed), no_progress: false, new_states: 0, completed: Boolean(receipt.run_complete) },
+              budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 }, components: refs, outputs: {},
+              cadenceFacts: { reviewsCompleted: reviews.length,
+                consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0 ? reviews.length : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
+                consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
+                openUncheckedFindings: 0, noProgressStreak: 0 },
+              domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
+                digestActive: components.list("tool").some(item => eligible(item) && roleOf(item) === "digest") } };
+            activePolicy = await evaluateDomainPolicy({ body: orchestration.body,
+              source: refs.find(ref => ref.kind === "orchestration" && ref.name === orchestration.name)!,
+              eventId: sequence, view, statePath: resolve(root, "domain-policy-state.json"), eligible: refs,
+              bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+                maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
+            const mode = activePolicy.controls?.mode;
+            if (Object.keys(activePolicy.controls ?? {}).some(key => key !== "mode")
+              || mode !== undefined && mode !== "EXPLORE" && mode !== "EXPLOIT" && mode !== "REFRAME")
+              throw Error("invalid CL-Bench policy controls");
+            const evolution = activePolicy.evolution;
+            if (evolution) {
+              policy.adapt_every = evolution.everyNUnits ?? policy.adapt_every;
+              policy.adapt_rounds = evolution.maxRounds ?? policy.adapt_rounds;
+              policy.adapt_on_failure = evolution.onEvents?.includes("invalid") ?? policy.adapt_on_failure;
+            }
+            if (mode === "EXPLORE" || mode === "EXPLOIT" || mode === "REFRAME") {
+              if (loop?.phases.includes(mode)) loop = { ...loop, phase: mode };
+              recordProcess({ type: "domain_mode", mode, component: orchestration.name });
+            }
+          } catch (error) {
+            activePolicy = undefined;
+            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+          }
+        } else activePolicy = undefined;
         const due = !receipt.run_complete && process.env.CLBENCH_EVOLUTION === "1" &&
-          (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed);
+          (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed
+            || activePolicy?.evolution?.onEvents?.includes("contradiction") && latestCheck?.status === "counterexample");
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due };
         writeFileSync(resolve(root, "orchestration-decisions.jsonl"), JSON.stringify(decision) + "\n", { flag: "a" });
@@ -584,7 +667,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object. Orchestration body: goal, phases, method, completion_check; adapt_every (0 disables periodic review), adapt_on_failure (boolean), adapt_rounds (0 uncapped), adapt_timeout_seconds (1..120), in JSON or key: value lines. Changes govern subsequent public boundaries; omit scheduling keys to restore defaults.",
+    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object. Orchestration may be a declarative policy (goal, phases, adapt_every, adapt_on_failure, adapt_rounds) or // loop-policy-ts-v1 TypeScript with initialState() and reduce(event,state,view) returning {state,policy}. Policy requires use:{} and flow:{onSettle:'inherit'}; evolution sets everyNUnits/onEvents/maxRounds and controls.mode selects EXPLORE, EXPLOIT or REFRAME. Changes govern subsequent public boundaries.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()), scope: Type.Optional(Type.Union([Type.Literal("level"), Type.Literal("game")])) }),
@@ -597,20 +680,26 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         if (args.kind === "orchestration") {
           if (!prime[2]) throw new Error("orchestration requires P3");
           if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
-          reviewPolicy(args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "");
+          const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
+          if (isExecutablePolicy(body)) await compilePolicy(body);
+          else reviewPolicy(body);
+          if (args.op !== "restore" && args.op !== "retire" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, isExecutablePolicy(body) ? POLICY_FORMAT : undefined))
+            throw new Error("orchestration candidate previously rolled back");
         }
         if (args.kind === "tool") {
           const body = args.op === "restore" ? components.read("tool", args.name, args.version!).body : args.body ?? "";
           checkTool(args.name, body);
         }
-        const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore"
+        const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore" && !isExecutablePolicy(args.body ?? "")
           ? compileLoopGraph(parseLoopSpec(args.body ?? ""), loop) : undefined;
+        const previousOrchestration = args.kind === "orchestration" ? components.current("orchestration", args.name) : undefined;
         const previousTool = args.kind === "tool" ? components.current("tool", args.name) : undefined;
         const restoredTool = args.kind === "tool" && args.op === "restore"
           ? components.read("tool", args.name, args.version!) : undefined;
         const item = components.reflect(args.op === "redefine" ? "revise" : args.op, args.kind as Kind,
           args.name, args.body, args.summary ?? "", args.version, undefined,
-          args.op === "restore" ? undefined : { scope: args.scope ?? "game" });
+          args.op === "restore" ? undefined : { scope: args.scope ?? "game",
+            ...(args.kind === "orchestration" && isExecutablePolicy(args.body ?? "") ? { format: POLICY_FORMAT } : {}) });
         if (item.kind === "tool") {
           const role = roleOf(restoredTool ?? previousTool ?? {});
           components.refreshHostMeta("tool", item.name, { binding_state: "bound",
@@ -623,8 +712,13 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         if (item.kind === "orchestration" && (!item.retired || loopComponentName === item.name)) {
           latestCompletion = undefined;
           latestMethod = undefined;
-          loop = item.retired ? undefined : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
+          loop = item.retired ? undefined : isExecutablePolicy(item.body) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
           loopComponentName = item.retired ? undefined : item.name;
+          if (isExecutablePolicy(item.body) && !item.retired && args.op !== "restore") {
+            if (domainTrial) recordProcess({ type: "orchestration_trial", verdict: "superseded", ...domainTrial.source });
+            domainTrial = { source: { kind: "orchestration", name: item.name, version: item.version },
+              parentVersion: previousOrchestration?.version ?? null, remaining: 3, deltas: [] };
+          } else if (item.retired || args.op === "restore") domainTrial = undefined;
         }
         if (item.kind === "tool") mountTool(item.name);
         return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}`);
@@ -673,8 +767,10 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     consultContext = ctx;
     const active = components.list();
     const scheduleComponent = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-    const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) ? scheduleComponent!.body : ""))}`;
-    const inline = scheduleContext + "\n" + active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation")
+    const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) && !isExecutablePolicy(scheduleComponent!.body) ? scheduleComponent!.body : ""))}`;
+    const inline = scheduleContext + "\n" + active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
+      && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory.some(ref => ref.name === item.name && ref.version === item.version)
+        : activePolicy.use.prompt.some(ref => ref.name === item.name && ref.version === item.version))))
       .map(item => `${item.kind.toUpperCase()} ${item.name} v${item.version}: ${item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body}`).join("\n");
     const candidates = prime[1] ? active.filter(item => item.kind === "memory" && item.status === "probation")
       .map(item => `MEMORY ${item.name} v${item.version} (candidate, verify against current public evidence before use): ${item.body.slice(0, 1800)}${item.body.length > 1800 ? "\n[Truncated; read_component for full body]" : ""}`).join("\n") : "";
@@ -682,11 +778,12 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       .map(item => `${item.kind}/${item.name}@v${item.version}: ${item.summary}`).join("\n");
     const review = active.filter(item => item.status === "probation" || item.status === "contradicted" || item.status === "semantic_suspect")
       .map(item => `${item.kind}/${item.name}@v${item.version}: ${item.status}; read_component for evidence or revision`).join("\n");
-    for (const item of active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation")) {
+    for (const item of active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
+      && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt).some(ref => ref.name === item.name && ref.version === item.version)))) {
       components.recordRead(item.kind, item.name, cycle, cycle);
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
     }
-    return { systemPrompt: `${event.systemPrompt}\n${inline}${candidates ? `\n${candidates}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${inline}${candidates ? `\n${candidates}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     if (!projectionEnabled) return;

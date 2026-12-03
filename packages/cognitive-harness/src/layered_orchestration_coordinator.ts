@@ -50,6 +50,8 @@ function validateRecord(record: PolicyRecord) {
       preflightTools: effective.guards.preflightTools.map(item => item.name),
       hardFatalGuard: effective.guards.hardFatalGuard,
     } } : {}),
+    ...(effective.evolution ? { evolution: effective.evolution } : {}),
+    ...(effective.controls ? { controls: effective.controls } : {}),
   } });
 }
 export function createPolicyCoordinator(ports: CoordinatorPorts) {

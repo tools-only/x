@@ -9,3 +9,7 @@ export * from "./pi_task_python.ts";
 export * from "./pi_task_python_kernel.ts";
 export * from "./layered_orchestration_contract.ts";
 export * from "./layered_orchestration_coordinator.ts";
+export * from "./harness_host.ts";
+export * from "./domain_policy.ts";
+export * from "./domain_trial.ts";
+export * from "./episodic_store.ts";
