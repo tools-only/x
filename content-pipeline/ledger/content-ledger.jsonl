@@ -28,3 +28,4 @@
 {"event":"reviewed","id":"tweet-2026-12-03-011","actor_origin":"agent","content_hash":"","at":"2026-12-03T11:37:35Z"}
 {"event":"drafted","id":"tweet-2026-12-03-011","actor_origin":"agent","topic":"agent 基准的通过标准与盲区","source_url":"http://bair.berkeley.edu/blog/2026/12/02/fcs2/","content_hash":"361f296a3094589df75e2e14c907776ac66f913a3a76c50a37ab86554c4b0687","at":"2026-12-03T19:39:00+08:00"}
 {"event":"reviewed","id":"tweet-2026-12-03-011","actor_origin":"agent","content_hash":"361f296a3094589df75e2e14c907776ac66f913a3a76c50a37ab86554c4b0687","at":"2026-12-03T19:39:00+08:00"}
+{"event":"published","id":"tweet-2026-12-03-011","actor_origin":"agent","content_hash":"361f296a3094589df75e2e14c907776ac66f913a3a76c50a37ab86554c4b0687","url":"https://x.com/zhuq15974220/status/2128459745791189221","at":"2026-12-03T20:02:00+08:00","verified":"GUI post button; profile showed 1 matching post and opened status URL 2128459745791189221"}
