@@ -7,7 +7,7 @@ import type { ExactRef } from "./layered_orchestration_contract.ts";
 
 export type LayeredConfig = { numericGrid: boolean; undo: boolean;
   timeoutMs: number; outputChars: number; maxActionsPerCall: number; workDir: string;
-  skipNoops?: boolean; deterministicGraphFriction?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
+  modelEnabled?: boolean; skipNoops?: boolean; deterministicGraphFriction?: boolean; expect?: boolean; graph?: boolean; hardGraceMs?: number; memoMaxBytes?: number;
   miniReview?: { maxPerLevel?: number; repeatTries?: number;
     repeatDeaths?: number } };
 export type LayeredState = { level: number; levels_completed: number; win_levels: number; state: string;
@@ -324,6 +324,7 @@ export class LayeredPython {
   }
 
   private scanModelSource(): string | undefined {
+    if (this.config.modelEnabled === false) return undefined;
     const target = join(this.workDir, "model.py");
     return existsSync(target) ? readFileSync(target, "utf8") : undefined;
   }
@@ -361,7 +362,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", memory_checks: checks, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       last_action_result: this.lastResult, harness_state: this.harnessState(),
-      startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -377,7 +378,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", validate_memory_checks: checks, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       last_action_result: this.lastResult, harness_state: this.harnessState(),
-      startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -390,7 +391,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", state_tool: name, state_tool_version: version, read_state_tool: true,
       new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
-      harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      harness_state: this.harnessState(), startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -403,7 +404,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", completion_check: name, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       last_action_result: this.lastResult, harness_state: this.harnessState(),
-      startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -417,7 +418,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", dry_run_guard: spec, new_history: this.history.slice(this.sent),
       reset_history: this.sent === 0, numeric_grid: this.config.numericGrid, valid_actions: this.state().valid_actions,
       last_action_result: this.lastResult, harness_state: this.harnessState(),
-      startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -430,7 +431,7 @@ export class LayeredPython {
     const request = { sync_only: true, code: "", dry_run_completion_check: { name, ...(level !== undefined ? { level } : {}) },
       new_history: this.history.slice(this.sent), reset_history: this.sent === 0, numeric_grid: this.config.numericGrid,
       valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
-      harness_state: this.harnessState(), startup_source: this.startupSource(), model_source: this.scanModelSource(),
+      harness_state: this.harnessState(), startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(),
       claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(), transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     const result = await this.kernel.run(request, async req => this.file(req));
     this.sent = this.history.length;
@@ -526,7 +527,7 @@ export class LayeredPython {
       renameSync(target + ".tmp", target);
     } else writeFileSync(target, data, "utf8");
     if (/^(?:model\.py|(?:claims|lib)\/[^/]+\.py)$/.test(relative)) {
-      return { data: { model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings() } };
+      return { data: { model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(), inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings() } };
     }
     return { data: null };
   }
@@ -547,7 +548,7 @@ export class LayeredPython {
       const snapshot = { ...request, code: "", reset_history: true, new_history: this.history,
         valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
         harness_state: this.harnessState(), startup_source: this.startupSource(),
-        model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(),
+        model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(),
         inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(),
         transition_results: this.transitionResults, active_discovery: this.activeDiscovery,
         forbid_actions: true, parent_readonly_tools: true, publish_tools: false,
@@ -599,7 +600,7 @@ export class LayeredPython {
       publish_tools: !!opts?.publishTools,
       parent_readonly_tools: !!opts?.parentReadonlyTools,
       inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(),
-      startup_source: this.startupSource(), model_source: this.scanModelSource(), claims: claimSources, lib: this.scanLib(),
+      startup_source: this.startupSource(), model_on: this.config.modelEnabled !== false, model_source: this.scanModelSource(), claims: claimSources, lib: this.scanLib(),
       memory_checks: this.memoryChecks, transition_results: this.transitionResults, active_discovery: this.activeDiscovery };
     this.sent = this.history.length;
     let toolWrite: string | undefined;

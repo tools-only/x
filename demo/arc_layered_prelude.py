@@ -234,7 +234,7 @@ def _sync_work(req, rebuild=False):
         if name not in supplied:
             del store[name]
     model = _S.setdefault("model", {"source": None})
-    model_source = req.get("model_source")
+    model_source = req.get("model_source") if _S.get("model_on", True) else None
     if model_source != model["source"] or libs_changed:
         _S["model"] = model = {"source": model_source, "runtime_error": None, "last_fail": None}
         rebuild = True
@@ -1015,7 +1015,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
         else:
             actor_origin = "solver_voluntary"
         forecast = _forecast(before, label)
-        guard = (_verified_world_model(before) if use_model_guard and not replay_prefix
+        guard = (_verified_world_model(before) if _S.get("model_on", True) and use_model_guard and not replay_prefix
                  and call["action"] != "RESET" else None)
         guard_next, guard_status, guard_predicted, guard_error = None, None, None, None
         if guard:
@@ -2380,6 +2380,12 @@ def _dry_run_completion_check(spec):
 
 def _cell(req):
     active_guards = req.get("active_guards") or {}
+    _S["model_on"] = req.get("model_on", True) is True
+    for name, fn in (("test_world_model", test_world_model), ("plan_with_model", plan_with_model)):
+        if _S["model_on"]:
+            _API[name] = fn
+        else:
+            _API.pop(name, None)
     _S.update(valid=req["valid_actions"],
               last_result=req["last_action_result"], numeric=req["numeric_grid"], images=[],
               skip_noops=bool(req.get("skip_noops")) or bool(active_guards.get("block_known_noop")),
@@ -2413,10 +2419,11 @@ def _cell(req):
     if fresh:
         names = dict(vars(builtins), open=_open)
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
-                    "test_world_model": test_world_model, "plan_with_model": plan_with_model,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
                     "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness(),
                     "memo": {}}
+        if _S["model_on"]:
+            _S["ns"].update(test_world_model=test_world_model, plan_with_model=plan_with_model)
         saved_memo = _rpc({"t": "file", "op": "read", "path": "work/.kernel_memo.json"})
         if isinstance(saved_memo.get("data"), str):
             try:

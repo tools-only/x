@@ -37,6 +37,20 @@ async function session(extra: Partial<LayeredConfig> = {}) {
   return { bridge, python };
 }
 
+test("disabling S3 hides model helpers while allowing ordinary model imports", async () => {
+  const { python } = await session({ modelEnabled: false });
+  try {
+    const result = await python.run([
+      "with open('work/model.py', 'w') as f:",
+      "    f.write(\"VALUE = 17\\nHAS_HELPERS = 'plan_with_model' in globals() or 'test_world_model' in globals()\\n\")",
+      "import model",
+      "print(model.VALUE, model.HAS_HELPERS, 'plan_with_model' in globals(), 'test_world_model' in globals())",
+    ].join("\n"));
+    assert.equal(result.error, undefined);
+    assert.match(result.text, /^17 False False False\b/);
+  } finally { python.close(); }
+});
+
 test("win transitions preserve actual pre-action and post-action frames at a level boundary", async () => {
   const { python, bridge } = await session();
   try {
