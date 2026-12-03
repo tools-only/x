@@ -107,5 +107,41 @@
     "focus": "创业点子、用户问题、产品验证与 AI 初创实践",
     "reason": "所有者指定 How to get startup ideas，跟踪 YC 的创业者课程与新文章，并结合 AI 创业案例选题",
     "enabled": true
+  },
+  {
+    "id": "anthropic-research",
+    "name": "Anthropic Research",
+    "type": "web",
+    "url": "https://www.anthropic.com/research",
+    "focus": "agent 可靠性、对齐、可解释性与前沿模型研究",
+    "reason": "所有者要求跟踪前沿 lab 技术报告；Anthropic 研究发布频繁且常有可解析的方法论细节",
+    "enabled": true
+  },
+  {
+    "id": "openai-news",
+    "name": "OpenAI News",
+    "type": "web",
+    "url": "https://openai.com/news/",
+    "focus": "前沿模型发布、能力评估与安全研究",
+    "reason": "所有者要求跟踪前沿企业报告；模型发布与评测细节可作观点选题",
+    "enabled": true
+  },
+  {
+    "id": "google-deepmind",
+    "name": "Google DeepMind Blog",
+    "type": "web",
+    "url": "https://deepmind.google/discover/blog/",
+    "focus": "前沿模型、agent 与科学研究方向的进展",
+    "reason": "所有者要求跟踪前沿 lab；DeepMind 技术博客含一手实验细节",
+    "enabled": true
+  },
+  {
+    "id": "sakana-ai-home",
+    "name": "Sakana AI",
+    "type": "web",
+    "url": "https://sakana.ai/",
+    "focus": "自进化、进化搜索、AI Scientist 等研究发布",
+    "reason": "所有者指定关注的主站入口，与 pub.sakana.ai 互补（首页含最新公告）",
+    "enabled": true
   }
 ]
