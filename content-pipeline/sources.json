@@ -1,29 +1,5 @@
 [
   {
-    "id": "local-dev-workflow",
-    "name": "本地开发工作流文档",
-    "type": "local_doc",
-    "url": "docs/development-workflow.md",
-    "focus": "证据分层、验证纪律与开发流程实践",
-    "reason": "支撑方法论类推文（证据分层、验证与回滚）的本地出处。"
-  },
-  {
-    "id": "local-self-evolution-plan",
-    "name": "本地自进化架构重构计划",
-    "type": "local_doc",
-    "url": "docs/plans/2026-12-02-self-evolution-architecture-refactor.md",
-    "focus": "agent 自进化流程的架构分层、账本与 guard 设计",
-    "reason": "后续系列推文的第一手素材：直接反映本仓库的设计判断。"
-  },
-  {
-    "id": "local-arc-failure-analysis",
-    "name": "本地 ARC-AGI 失败分析",
-    "type": "local_doc",
-    "url": "docs/arc-level-zero-failure-analysis-2026-10-02.md",
-    "focus": "自进化 agent 在 ARC-AGI 上的失败模式与 harness 设计教训",
-    "reason": "已产出 009；第一手实验复盘，补足外部来源不可替代的一手认知。"
-  },
-  {
     "id": "hn-ai-agent",
     "name": "Hacker News (AI agent)",
     "type": "hn_algolia",
