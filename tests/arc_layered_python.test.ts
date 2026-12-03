@@ -524,6 +524,16 @@ test("world model replay reports the first real mismatch and does not count miss
   } finally { python.close(); }
 });
 
+test("model readiness expires when the recorded history advances without revalidation", async () => {
+  const { python } = await session();
+  try {
+    await python.run("with open('work/model.py', 'w') as f:\n    f.write(\"def initial_state(frame): return tuple(tuple(row) for row in frame.grid)\\ndef step(state, action): return state, 'ok'\\ndef render(state): return state\\n\")\nsubmit_actions('DOWN', use_model_guard=False)\nprint(test_world_model())");
+    assert.equal((python.capabilitySnapshot().model as any)?.verified, true);
+    await python.run("submit_actions('DOWN', use_model_guard=False)");
+    assert.equal((python.capabilitySnapshot().model as any)?.verified, false);
+  } finally { python.close(); }
+});
+
 test("world model replay starts anew after RESET on the same level", async () => {
   const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-reset-")), "work");
   const { python } = await session({ workDir });

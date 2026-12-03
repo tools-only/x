@@ -39,7 +39,9 @@ test("integrated v2 describes level lifecycle and optional model services", asyn
   const result = await v2.handlers.before_agent_start({}, {});
   const system = result.systemPrompt;
   assert.match(system, /unknown.*turn-based grid/i);
-  assert.match(system, /predict\(frame, action\)/);
+  assert.doesNotMatch(system, /predict\(frame, action\)/);
+  assert.match(system, /Tool Calling Contract/);
+  assert.match(system, /never a standalone native tool/);
   assert.match(system, /test_world_model\(/);
   assert.match(system, /plan_with_model\(/);
   assert.match(system, /all_history.*all_transitions/);

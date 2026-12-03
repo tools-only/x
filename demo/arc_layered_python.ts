@@ -153,6 +153,8 @@ export class LayeredPython {
   private repeatedSequences = 0;
   private surprises = 0;
   private modelReport: {
+    mode?: "state" | "predict";
+    verified?: boolean;
     funcs?: string[];
     tested: number;
     correct: number;

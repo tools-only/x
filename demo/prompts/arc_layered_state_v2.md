@@ -7,6 +7,6 @@ Valid actions: {{valid}}
 {{active_context}}
 The image shows the latest frame.
 ## reminder
-Inspect what is still uncertain, compute or branch inside one `python` call, and call `submit_actions([...])` when evidence supports an action.
+Inspect, compute and branch inside the `python` tool. To act, use `python(code="submit_actions([...])")`; there is no standalone action tool.
 ## nudge
 No environment action was taken and the run is still active. If analysis is ready, take a short discriminating probe or act on a verified plan; if a rule seems contradictory, test its least supported assumption.

@@ -1,5 +1,5 @@
 /** ARC `layered` profile: one python tool, state messages, context eviction/folding/compaction, carried note blocks, bounded continuation. */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -34,6 +34,60 @@ export const NOTEBOOK_TYPE = "arc-layered-notebook";
 export const TAGS = ["World model", "Goal model", "Action model", "Recent findings", "Open questions", "Plan", "Cross-level notes"];
 export const NOTEBOOK_SECTIONS = ["controls", "entities", "rules", "goal_hypotheses", "levels", "open_questions", "dead_ends"];
 const IMAGE_TOKENS = 1000;
+const PROCEDURAL_TOOL_ANCHOR = 'Use the "python" tool; submit_actions is a Python function, not a standalone tool.\npython(code="submit_actions([\'UP\'])")';
+const ACTION_TOOL_RECOVERY = '[RECOVERY] "submit_actions" is NOT a standalone tool. Call the "python" tool instead, e.g. python(code="submit_actions([\'UP\'])").';
+
+function clipHeadTail(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const marker = "\n[... omitted for context ...]\n";
+  const head = Math.max(0, Math.floor((limit - marker.length) / 2));
+  return text.slice(0, head) + marker + text.slice(-(limit - marker.length - head));
+}
+
+/** Text for the summary request only; never mutate canonical messages or send image bytes. */
+function sanitizeMessagesForCompaction(value: unknown, contextWindow: number): string {
+  function clean(item: any): any {
+    if (Array.isArray(item)) return item.map(clean);
+    if (!item || typeof item !== "object") return item;
+    if (item.type === "image") return { type: "text", text: "[image omitted]" };
+    const result = Object.fromEntries(Object.entries(item).map(([key, child]) => [key, clean(child)]));
+    if (item.type === "thinking") {
+      for (const key of ["thinking", "text"]) if (typeof result[key] === "string") result[key] = clipHeadTail(result[key], 1600);
+      delete result.thinkingSignature;
+    }
+    if (item.role === "toolResult") {
+      const text = typeof result.content === "string" ? result.content : JSON.stringify(result.content ?? []);
+      result.content = [{ type: "text", text: clipHeadTail(text, 1600) }];
+    }
+    return result;
+  }
+  return clipHeadTail(JSON.stringify(clean(value)), Math.max(1600, Math.min(60000, Math.floor(contextWindow * 1.5))));
+}
+
+/** Stable text history plus the first image of the latest visual message. */
+function latestImageOnly(messages: any[]): any[] {
+  const last = messages.findLastIndex(message => Array.isArray(message.content) && message.content.some((part: any) => part.type === "image"));
+  return messages.map((message, index) => {
+    if (!Array.isArray(message.content) || !message.content.some((part: any) => part.type === "image")) return message;
+    let kept = false;
+    const content = message.content.map((part: any) => {
+      if (part.type !== "image") return part;
+      if (index === last && !kept) { kept = true; return part; }
+      return { type: "text", text: "[earlier image omitted; see latest frame]" };
+    });
+    return { ...message, content };
+  });
+}
+/** Settle a local deadline even if a provider fails to finish its aborted stream. */
+function abortableChildResult<T>(dispatch: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(Object.assign(new Error("child operation aborted"), { name: "AbortError" }));
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve().then(dispatch).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 const PALETTE: Array<[number, number, number, number]> = [
   [0xff, 0xff, 0xff, 0xff], [0xcc, 0xcc, 0xcc, 0xff], [0x99, 0x99, 0x99, 0xff], [0x66, 0x66, 0x66, 0xff],
   [0x33, 0x33, 0x33, 0xff], [0x00, 0x00, 0x00, 0xff], [0xe5, 0x3a, 0xa3, 0xff], [0xff, 0x7b, 0xcc, 0xff],
@@ -144,40 +198,6 @@ export function renderDecisionWindow(blocks: DecisionTraceBlock[], maxChars: num
   }
   return kept.reverse().join("\n\n");
 }
-
-const EVOLUTION_SYSTEM_PROMPT = [
-  "You are running an isolated, clean-context meta-evolution audit between task turns. You cannot take environment actions (submit_actions is disabled).",
-  "Your job is NOT merely to patch a single stuck step — it is to diagnose flaws in the solver's problem-solving method, goal framing, and efficiency, and materialize the missing capability in the harness so future decisions are systematically more scientific.",
-  "Start by reading the full dossier: Layer 1 (trajectory, recent decision window with Python code/outputs, RESET_AUDIT, board inventory), Layer 2 (active components, Epistemic status, Process profile, Component use, Last evolution feedback, prior reviews), and the current frame.",
-  "Meta-evolution loop (match scale to the bottleneck):",
-  "- Local scale (single verify contradiction, broken @tool, or isolated tactical error): anchor to concrete step k to patch the L3 rule or scoped @tool without disturbing a working global strategy.",
-  "- Strategic / Loop scale (level_complete, loop_brake, loop_goal_completed, reset_churn, stall, or after reframer): step back from single step k, audit the full Problem-Solving Frame across all four unknown dimensions (controllability & dynamics, constraints & resource ledger, win/completion criteria & progress metric, global subgoal & divergence path) plus cross-level deltas, and evolve the outer strategy/LoopSpec or reusable method.",
-  "1. Critique the solver's method, strategy, and thinking at the appropriate scale — identify the deepest bottleneck along the scientific ladder:",
-  "   - Observation & decomposition (L1/L3): acting without separating controllable mechanics, resource constraints, and observable progress signals, or lacking lightweight confirmed vs competing hypotheses.",
-  "   - Controlled experimentation & verification (L3/L4): running uninformative, multi-variable, or vacuous-expect batches instead of single-variable discriminating probes with explicit branch outcomes, or ignoring SURPRISE / verify contradictions / GOAL HYPOTHESIS FALSIFIED.",
-  "   - Global strategy, win criteria & continuation cost (L4): drifting without candidate completion/progress criteria, retrying from familiar states without comparing continuation costs or identifying a new branch, or retrying failed single-factor assumptions instead of synthesizing combinatorial/cross-level hypotheses.",
-  "   - Outer loop & method orchestration (L4/L5): wandering without a testable pass Goal/completion_check, leaving relevant Skills/tools unused outside the loop, or repeating a stalled framing without triggering REFRAME.",
-  "2. Carry the evolved method in the lightest effective harness update (make ONE focused change — or ONE tightly coupled pair such as solidifying a confirmed L3 rule alongside revising the strategy card, or publishing a scoped check tool together with binding it in `orchestration` — NEVER write vague pep-talks):",
-  "   - Global Problem-Solving Frame (`memory` via reflect_component(op=add/revise/retire/merge/promote/demote, kind='memory', layer='L4'|'L3', scope='level'|'game', name, body, verify?)): keep ONE level-scoped L4 `[STRATEGY]` card (<=900 chars) maximizing win-criterion discovery and action-budget depth, structured with:",
-  "     * Goal & Progress: candidate completion condition and observable progress measure (if unknown, state 2 competing goal hypotheses and a single-variable probe first, even after diagnosing a failure; bind a provisional/game `completion_check` when an observable target or milestone exists);",
-  "     * Frontier & Continuation Cost: next path anchored on the current state or an unsaturated `GRAPH FRONTIER` state; compare known routes using `checkpoint_plan` and name the next untested branch;",
-  "     * Confirmed & Falsified: move invariant constraints into scoped L3 `memory` (preferably with `verify={'rule': {'when': '...', 'assert': '...'}}`) or retain a terse Confirmed/Falsified line;",
-  "     * Action Delta & Combinatorial Switch: explicitly state how next-turn action changes; when multiple single-factor strategies fail on a hard level, synthesize cross-attempt failures for a hidden shared assumption (ordering/precondition, multi-entity coupling, delayed/resource trigger, or cross-level delta) and specify the divergence state s_div.",
-  "   - Scoped Local Check / Guard / Planner `@tool` (L3/L4 via python_inspect): include `# layer: L1..L5`, `# scope: game|level`, `# role: preflight` (if 2-arg `(frame, action) -> {'allow': bool, 'reason'?: str}` action guard), `# when:`, `# out/branch:`. Functions may `import model` or previously mounted `@tool`s (including inside `trial_at(k, fn)`). Local hazard/score/decision `@tool`s should only predict what the current decision needs and may return `None` / `'unknown'` when uncertain; bounded planners should output `{\"plan\": [...], ...}` or `{\"recommended_actions\": [...], ...}` only over verified transitions. Define `@tool def fn(): ...` and run `trial_at(k, fn)` in the SAME `python_inspect` call.",
-  "   - Optional Executable World Model (`work/model.py` via python_inspect — ON-DEMAND ONLY): write `open('work/model.py', 'w')` defining `predict(frame, action) -> grid | sparse_dict` (and optional `state_key(frame)`, `is_fatal(frame, action)`). The host back-tests history and separately tracks current-level forward `live` accuracy. Do NOT treat `world_model=none` as a defect by itself; write or repair `work/model.py` ONLY when similar predictions repeat across turns, current-level samples suffice, and a `[STRATEGY]` card or scoped `@tool` is insufficient.",
-  "   - Reusable high-level scientific method (`skill` via reflect_component(op=add/revise/retire/merge/promote/demote, kind='skill', layer='L4', scope='game'|'level', name, summary, body)): coordinate-free problem-solving methodology (how to decompose unknowns, calibrate objectives/resources, compare continuation costs, synthesize combinatorial failures, and sequence subgoals across tasks). Bind an active Skill to `LoopSpec.method` or select it in TS orchestration so it enters the pass cleanly.",
-  "   - Execution discipline / thinking rule (`prompt` via reflect_component(op=add/revise/retire/promote/demote, kind='prompt', layer='L5', scope='game'|'level', name, body), <= 600 chars): enforceable operating rule fixing recurring Process profile failures (e.g., prediction coverage, identifying a useful divergence point, acting after stalled static inspection).",
-  "   - Clean-context reframing (`subagent` via reflect_component(op=add/revise/retire, kind='subagent', layer='L5', scope='game'|'level', name, summary, body)): specialist role invoked via `consult(..., allow_inspect=true)` when stuck in a local framing.",
-  "   - Outer Loop & Orchestration Spec (`orchestration` via reflect_component(op=add/revise/retire/restore, kind='orchestration', layer='L5', scope='game', name, body)): single active Loop policy (`loop-policy-ts-v1` TypeScript `reduce(event, state, view)` returning `{ state, policy: { use, flow } }` on `PassFacts`, or LoopSpec fields `goal`, `completion_check`, `method`, `max_iterations`, `max_actions_per_pass`, `no_progress_after`, `max_batch`, `mode`, `handoff`).",
-  "3. Verify & curate: check Epistemic status, RESET_AUDIT, Strategy & orchestration, Process profile, and Last evolution feedback to judge whether prior changes actually improved problem solving (Loop pass outcomes, brake triggers, completion/progress checks, uncertainty reduction across the 4 unknown dimensions, guided_recent, unchecked_batches, repeats, and method adoption); revise, merge, retire, or restore ineffective components. Choose decision='no_change' only when active capabilities already cover step k with a working strategy/model or unfalsified discriminating probe (and never repeat a strategy revision lacking an Action Delta).",
-  "Kernel API (read-only + @tool / model.py publishing): `current_frame`, `previous_frame` (.grid, .ascii(region=(r0,c0,r1,c1)), .segmentation, .level, .step, .state, .shape); `transitions` (items `t` have .action, .before_frame, .after_frame); `history`, `valid_actions`; helpers `diff(a,b)`, `frame_diff(a,b)`, `anim_summary(step=-1)`, `checkpoint_plan(target)`.",
-  "Scope & trigger rules (strict):",
-  "- scope='level' vs scope='game': use scope='level' ONLY for current-level layout, coordinates, eliminated branches, or next local probes (auto-archived on level change). Use scope='game' for coordinate-free solving methods/discipline (Prompt/Skill/Orchestration), cross-level `@tool`s/`work/model.py`, `completion_check`, and level_complete-promoted causal Memory.",
-  "- Executable-first offloading (CRITICAL): match the mechanism to the missing layer — when objective, progress signal, continuation choice, or combinatorial reframing is missing, FIRST restructure `[STRATEGY]` (Problem-Solving Frame) and `orchestration` (`completion_check` or TS `use`/`flow`); offload repeated scoring, local safety checks (allowed to return `'unknown'`/`None`), `completion_check` probes, and invariant verification to read-only L3/L4 `@tool` or `Memory + verify`; author `work/model.py` only when repeated forward trajectory prediction on the current level clearly warrants it.",
-  "- Prompt & Skill anti-divergence circuit-breaker: maintain at most 1 core L5 Prompt (<= 600 chars) and 1-2 L4 Skills total, with ZERO level-specific coordinates. A Prompt may be revised AT MOST 2 times per level — if repeats or deaths persist after revising a Prompt, STOP rewriting Prompt prose and build `work/model.py`, an executable `@tool`, a falsifiable `Memory + verify`, or choose `no_change`. Avoid adding redundant Skills when an existing Skill has `reads=0`; instead, tighten its `when:` trigger, bind it via `orchestration`, or revise/merge it so the method enters the loop. Prefer directly callable `@tool` or `Memory + verify` only for narrow computation or single-step invariant checks, not as a substitute for missing high-level method.",
-  "Contracts: set scope=level or game, layer=L1..L5, and when: on every component. merge requires sources plus a replacement body; promote marks a tested prior provisional. On cross-level failure choose refine preconditions versus demote/retire. A shown component is not evidence of use. On level_complete, use at most 1 python_inspect call before consolidating cross-level strategy and calling finish_evolution.",
-  "Round budget: shown in tool results. You may batch reflect_component (or python_inspect to publish @tool or work/model.py) together with finish_evolution once verified. Finish as soon as the highest-priority gap is addressed. Batch the finish call with the update when its evidence is already established. Ground claims strictly in observed facts and end with finish_evolution(decision='evolved'|'no_change', note='one concise line').",
-].join("\n");
 
 const EVOLUTION_V2_SYSTEM_PROMPT = [
   "You are conducting a short, clean-context maintenance review between turns. submit_actions is disabled.",
@@ -754,6 +774,46 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   const reasoningProjection = new SettledReasoningProjection();
   const appliedFolds = options.monotonicFold && !options.recoverableFold ? new Map<string, any[]>() : undefined;
   let actedThisTurn = false, observeCallsThisTurn = 0, observeLimitHitThisTurn = false, consecutiveObserveTurns = 0;
+  let pendingObserveCheckpoint = 0, postCompact = false, postCompactRequestSeen = false;
+  let semanticFallback: { anchor: any; key: string; summary: string } | undefined;
+  const actionToolNames = new Map<string, string>(), loggedMisroutes = new Set<string>();
+  const disabledChildLevels = new Map<string, number>();
+  function disableChildService(service: string, level: number, reason: string) {
+    if (disabledChildLevels.get(service) === level) return;
+    disabledChildLevels.set(service, level);
+    log("child_service_disabled", { service, level, reason });
+  }
+  function recoverActionTool(message: any, record = false): any {
+    const toolName = message.toolName ?? actionToolNames.get(message.toolCallId);
+    if (message.role !== "toolResult" || message.isError !== true || !/^submit_actions?$/i.test(toolName ?? "")) return message;
+    const key = message.toolCallId ?? createHash("sha256").update(JSON.stringify(message)).digest("hex");
+    if (record && !loggedMisroutes.has(key)) {
+      loggedMisroutes.add(key);
+      const state = python.state();
+      log("native_submit_actions_misroute", { level: state.level, step: state.step, tool_name: toolName, post_compact: postCompact });
+    }
+    const content = Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content ?? "") }];
+    if (content.some((part: any) => part.type === "text" && part.text.includes(ACTION_TOOL_RECOVERY))) return message;
+    return { ...message, content: [...content, { type: "text", text: ACTION_TOOL_RECOVERY }] };
+  }
+  function resumeSummary(summary: string): string {
+    const state = python.state(), work = join(options.root, "work");
+    const files = existsSync(work) ? (readdirSync(work, { recursive: true }) as string[])
+      .filter(name => !name.startsWith(".")).slice(0, 24).map(name => `work/${name.replaceAll("\\", "/")}`) : [];
+    const artifacts = [files.length ? files.join("\n") : "(no workspace files)"];
+    for (const name of ["WORKING.md", "model.py"]) {
+      const path = join(work, name);
+      if (existsSync(path)) artifacts.push(`work/${name}:\n${clipHeadTail(readFileSync(path, "utf8"), 6000)}`);
+    }
+    const [, ...parts] = prompt("arc_layered_compact.md").split(/^## (\w+)\s*$/m);
+    const sections = Object.fromEntries(parts.flatMap((name, index) => index % 2 ? [] : [[name, parts[index + 1].trim()]]));
+    const values: Record<string, string> = { summary, level: String(state.level), step: String(state.step),
+      win_levels: String(state.win_levels), state: state.state, actions_used: String(state.actions_used),
+      budget: (state.budget_left === undefined ? "" : ` | run budget left ${state.budget_left}`)
+        + (state.level_budget_left === undefined ? "" : ` | level budget left ${state.level_budget_left}`),
+      workspace_files_block: artifacts.join("\n\n") };
+    return sections.resume_user.replace(/\{\{(\w+)\}\}/g, (_, key) => values[key] ?? "");
+  }
   let hostReframerBriefing = "";
   const hostAutoConsultsByLevel = new Map<number, number>();
   let toolBuildFreeUsedThisTurn = false;
@@ -1675,12 +1735,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
 
   function content(batch: ActionBatch | null, nudge = false, evoOpts?: { evolutionReceipt?: string; boundaryHandled?: boolean; loopLine?: string; methodLine?: string; goalFalsifiedNote?: string }): Content {
     const state = python.state(), events: string[] = [];
+    if (pendingObserveCheckpoint > 0) {
+      events.push(`OBSERVE CHECKPOINT: ${pendingObserveCheckpoint} read-only calls without an action. Run one minimal probe via python(code="submit_actions([...])") or continue only if authoring work/model.py.`);
+      pendingObserveCheckpoint = 0;
+      cycleMetrics.observation_calls = 0;
+    }
     const boundaryHandled = Boolean(evoOpts?.boundaryHandled);
     const isFreshBoard = !shownFrame || shownLevel !== state.level || Boolean(batch?.reset);
     if (isFreshBoard) levelChangedColors.clear();
     else if (shownFrame && state.frame !== shownFrame) recordFrameColorChanges(shownFrame, state.frame, levelChangedColors);
     if (consecutiveLengthStops > 0) {
-      events.push(`LENGTH RECOVERY (${consecutiveLengthStops}/${maxLengthRecoveries}): the previous reply hit the output token limit before calling a tool. Output minimal reasoning and call python now.`);
+      events.push(`LENGTH RECOVERY (${consecutiveLengthStops}/${maxLengthRecoveries}): the previous reply hit the output token limit before calling a tool. Keep reasoning concise; use python(code="submit_actions(['UP'])") for a warranted probe with a live valid action.`);
     }
     if (evoOpts?.evolutionReceipt) events.push(evoOpts.evolutionReceipt);
     if (evoOpts?.methodLine) events.push(evoOpts.methodLine);
@@ -1754,8 +1819,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         : "Context is near the configured limit. Save current findings in work/WORKING.md.");
       contextWarning = false;
     }
-    if (nudge && consecutiveObserveTurns > 0)
-      events.push(`OBSERVE COUNT: ${consecutiveObserveTurns} turn(s) passed the soft observation threshold on this board; continue analysis if needed, or act when ready.`);
     if (batch?.level_changed) {
       if (options.harnessProfile) {
         if (boundaryHandled) {
@@ -1891,7 +1954,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     const shown = batch?.actions.slice(0, 10).join(" ");
     const stateEvents = promptV2
-      ? events.filter(event => /^(?:LEVEL COMPLETE|GAME_OVER|WIN|BUDGET|LEVEL BUDGET|SURPRISE|LENGTH RECOVERY|WorldModelStop|PYTHON WORKSPACE|Python workspace)/i.test(event))
+      ? events.filter(event => /^(?:LEVEL COMPLETE|GAME_OVER|WIN|BUDGET|LEVEL BUDGET|SURPRISE|LENGTH RECOVERY|OBSERVE CHECKPOINT|WorldModelStop|PYTHON WORKSPACE|Python workspace)/i.test(event))
       : events;
     const values: Record<string, string> = { events: stateEvents.join("\n"),
       batch: batch ? `Last batch: ${batch.executed} executed: ${shown}${batch.executed > 10 ? ` (+${batch.executed - 10} more)` : ""}` +
@@ -1901,12 +1964,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       budget: (state.level_budget_left === undefined ? "" : ` | level budget left ${state.level_budget_left} of ${state.level_budget}`)
         + (state.budget_left === undefined ? "" : ` | run budget left ${state.budget_left}`),
       valid: state.valid_actions.join(" "), state_digest: "", active_context: "",
-      action_context_strip: adapter.renderActionContextStrip?.({
+      action_context_strip: [adapter.renderActionContextStrip?.({
         stateDigest: batch?.executed ? lastStateDigest : undefined,
         graphFrontier: state.graph_frontier || undefined,
         knownEdgesHere: state.known_edges_here || undefined,
         ...(liveProgress ? { continuity: `PROGRESS: ${JSON.stringify(liveProgress)}` } : {}),
-      }) ?? "",
+      }) ?? "", (() => {
+        const model = python.capabilitySnapshot?.()?.model as any;
+        return existsSync(join(options.root, "work", "model.py")) && model?.mode === "state" && model.verified
+          && !model.error && !model.runtime_error ? "WORLD MODEL: passing (plan_with_model ready)" : "";
+      })()].filter(Boolean).join("\n"),
       memory: options.harnessProfile ? "" : TAGS.filter(tag => memory[tag]).map(tag => `${tag}: ${memory[tag]}`).join("\n"),
       notebook: options.notebook ? NOTEBOOK_SECTIONS.filter(name => notebook[name]).map(name => `${name}: ${notebook[name]}`).join("\n") : "",
       revision: "",
@@ -1961,10 +2028,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   }
 
   const pythonTool = { name: "python", label: "python", executionMode: "sequential" as const,
-    description: "Run one persistent-kernel Python script. current_frame, previous_frame, history, last_transition, valid_actions, last_action_result and submit_actions are preloaded. history[-1].frame is the current frame; compare with previous_frame or last_transition. Inspect only the needed region or segmentation, compute/search/branch inside this one script, print a compact summary, and call submit_actions([...]) when ready. Variables refresh after actions, so the same script can check the result. Level changes, GAME_OVER and win automatically stop the batch.",
-    parameters: Type.Object({ code: Type.String({ description: "Python code to run" }) }),
+    description: "THE ONLY tool for inspection and acting. There is NO standalone submit_actions tool — always call submit_actions([...]) inside this python tool's code string. Run one persistent-kernel Python script. current_frame, previous_frame, history, last_transition, valid_actions, last_action_result and submit_actions are preloaded. history[-1].frame is the current frame; compare with previous_frame or last_transition. Inspect only the needed region or segmentation, compute/search/branch inside this one script, print a compact summary, and call submit_actions([...]) when ready. Variables refresh after actions, so the same script can check the result. Level changes, GAME_OVER and win automatically stop the batch.",
+    parameters: Type.Object({ code: Type.String({ description: "Python code to run. To act, invoke submit_actions([...]) inside this Python code string." }) }),
     async execute(_id: string, params: { code: string }, signal?: AbortSignal, _onUpdate?: unknown) {
       consecutiveLengthStops = 0;
+      if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text", text: "Not run: read-only checkpoint reached. Continue in a fresh turn." }] };
       if (actedThisTurn) return { details: {}, ...(endReason ? { terminate: true } : {}), content: [{ type: "text", text:
         "Not run: an earlier python call in this reply already acted. Read the new state message first." }] };
       if (activeHarnessCall) return { details: {}, isError: true, content: [{ type: "text", text:
@@ -1980,6 +2048,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         }), "utf8");
         renameSync(`${publicationJournal}.tmp`, publicationJournal);
       }
+      const modelPath = join(options.root, "work", "model.py");
+      const modelRevision = () => {
+        try { const entry = statSync(modelPath); return `${entry.size}:${entry.mtimeMs}:${entry.ctimeMs}`; } catch { return undefined; }
+      };
+      const previousModel = toolBuildFreeUsedThisTurn ? undefined : modelRevision();
       const previousActiveHarnessCall = activeHarnessCall;
       activeHarnessCall = null;
       const from = Date.now(), outcome = await python.run(params.code, signal, {
@@ -2079,7 +2152,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         acted: !!batch,
       });
       let terminate = false;
-      const freeToolBuild = !batch && pub.published.length > 0 && !toolBuildFreeUsedThisTurn;
+      const currentModel = toolBuildFreeUsedThisTurn ? undefined : modelRevision();
+      const freeToolBuild = !batch && !outcome.error && !toolBuildFreeUsedThisTurn &&
+        (pub.published.some(item => !rejectedOut[item.name]) || (currentModel !== undefined && currentModel !== previousModel));
       if (freeToolBuild) toolBuildFreeUsedThisTurn = true;
       if (batch?.executed) {
         if (batch.steps?.some(fact => fact.new)) {
@@ -2318,27 +2393,17 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       for (const f of pub.failed)
         resultText += `\n[tool publish failed: work/lib/${f.name}.py — ${f.error}]`;
-      const observeLimit = options.maxObserveCallsPerTurn ?? (options.harnessProfile ? 8 : 2);
-      const cycleObserveLimit = options.observeLimitPerCycle ?? observeLimit;
-      const cycleObserveRemaining = cycleObserveLimit - cycleMetrics.observation_calls;
-      if (!batch && !freeToolBuild && !outcome.error && !outcome.environmentError && observeLimit > 0) {
-        const overThreshold = observeCallsThisTurn >= observeLimit || cycleObserveRemaining <= 0;
-        if (overThreshold && !observeLimitHitThisTurn) {
-          observeLimitHitThisTurn = true;
-          passObserveLimits += 1;
-          consecutiveObserveTurns += 1;
-          attemptMetrics.observe_limits += 1;
-          log("observe_limit", { observe_calls: observeCallsThisTurn, consecutive_observe_turns: consecutiveObserveTurns,
-            cycle_observation_calls: cycleMetrics.observation_calls, cycle_limit: cycleObserveLimit, cycle_actions: cycleMetrics.actions,
-            cycle_python_calls: cycleMetrics.python_calls, cycle_errors: cycleMetrics.errors,
-            level: state.level, step: state.step, blocking: false });
-        }
-        resultText += `\n[observe ${observeCallsThisTurn}/${observeLimit}; cycle ${cycleMetrics.observation_calls}/${cycleObserveLimit}: ${overThreshold ? "many observations; if ready, act or continue analysis as needed" : "no action taken; if ready, act"}]`;
+      const observeLimit = options.maxObserveCallsPerTurn ?? 4;
+      if (!batch && !freeToolBuild && !outcome.error && !outcome.environmentError && observeLimit > 0 && observeCallsThisTurn >= observeLimit) {
+        observeLimitHitThisTurn = true;
+        pendingObserveCheckpoint = observeCallsThisTurn;
+        terminate = true;
+        log("observe_turn_yield", { observe_calls: observeCallsThisTurn, level: state.level, step: state.step });
       }
       const parts: Content = [{ type: "text", text: resultText }];
       for (const image of options.noImage ? [] : outcome.images) parts.push({ type: "image", mimeType: "image/png",
         data: framePng(image.grid, image.scale ?? options.scale, options.gridLines).toString("base64") });
-      return { content: parts, details: { acted: batch, error: outcome.error ?? null, ...(outcome.environmentError ? { environment_error: outcome.environmentError } : {}), ...(observeLimitHitThisTurn ? { observe_limit: true } : {}) },
+      return { content: parts, details: { acted: batch, error: outcome.error ?? null, ...(outcome.environmentError ? { environment_error: outcome.environmentError } : {}) },
         ...(outcome.error ? { isError: true } : {}), ...(terminate ? { terminate: true } : {}) };
     } };
   pi.registerTool(pythonTool);
@@ -2361,6 +2426,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           return { details: {}, isError: true, content: [{ type: "text", text: consultPolicy.reason ?? "consult excluded by active orchestration policy" }] };
         }
         const state = python.state(), used = consultsByLevel.get(state.level) ?? 0;
+        if (disabledChildLevels.get("consult") === state.level) return { details: {}, isError: true, content: [{ type: "text", text: "Consult is unavailable for this level." }] };
         if (used >= 2) return { details: {}, isError: true, content: [{ type: "text", text: "consult limit: two per level" }] };
         const role = params.name === "reframer"
           ? promptV2 ? prompt("arc_layered_reframer_v2.md")
@@ -2457,11 +2523,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           for (let round = 1; round <= maxRounds; round += 1) {
             const roundTools = allowInspect && round < maxRounds ? childTools : [];
             const childContext = { systemPrompt: role, messages, tools: roundTools };
-            const dispatch = () => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result();
+            const dispatch = () => abortableChildResult(() => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result(), controller.signal);
             const reply: any = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS
               ? await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
                   limit: Number(process.env.PI_PROVIDER_MAX_REPORTED_TOKENS), context: childContext,
-                  outputTokens: consultMaxTokens ?? (ctx.model as any).maxTokens ?? 0 }, dispatch) : await dispatch();
+                  outputTokens: consultMaxTokens ?? (ctx.model as any).maxTokens ?? 0,
+                  onUnmeasured: reason => disableChildService("consult", state.level, reason) }, dispatch) : await dispatch();
+            if (!reportedUsageTokens(reply.usage, true)) disableChildService("consult", state.level, "child_unmeasured_usage");
             lastReply = reply;
             thinkingChars += (reply.content ?? []).filter((part: any) => part.type === "thinking").map((part: any) => String(part.thinking ?? part.text ?? "")).join("").length;
             write("usage.jsonl", { decision, kind: "subagent", name: params.name, round, model: ctx.model.id,
@@ -2752,7 +2820,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const res = executeReadComponent(params as any, "parent");
       return { details: {}, ...(res.ok ? {} : { isError: true }), content: [{ type: "text", text: res.text }] };
     } });
-  const evolutionEnabled = (options.evolution ?? Boolean(options.harnessProfile)) && (!promptV2 || process.env.ARC_LAYERED_EVOLUTION === "1");
+  const evolutionEnabled = options.evolution ?? (process.env.ARC_LAYERED_EVOLUTION === "1");
   const v2AuditedLevels = new Set<number>();
 
   async function executeReflectComponent(
@@ -3018,11 +3086,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     opts?: { metrics?: AttemptMetrics; evolution?: EvolutionRecord | null; diagnostic?: string },
   ): Promise<EvolutionOutcome> {
     if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return { committed: false, timedOut: false };
-    if (promptV2) {
-      if (!evolutionEnabled || boundary !== "stall" || state.stale_steps < 24 || v2AuditedLevels.has(state.level))
-        return { committed: false, timedOut: false };
-      v2AuditedLevels.add(state.level);
-    }
+    if (!evolutionEnabled || v2AuditedLevels.has(auditLevel) ||
+      (boundary !== "level_complete" && (boundary !== "stall" || state.stale_steps < 24)))
+      return { committed: false, timedOut: false };
+    v2AuditedLevels.add(auditLevel);
     const previousTrial = cognitiveCore?.evaluateTrial(true);
     if (previousTrial) await settleTrialVerdict(previousTrial, state.level, state.step);
     lastCommittedMutation = null;
@@ -3030,19 +3097,15 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const intent = fastRepair ? "strategy_repair" : boundary === "observation_offload" ? "observation_offload"
       : boundary === "level_complete" ? "completion_check" : boundary === "stall" || boundary === "stuck" || boundary === "loop_brake" ? "stall_reframe" : "strategy_repair";
     const taskPrompt = promptV2 ? undefined : adapter.evolutionPrompt?.(intent, { proseRewriteBlocked: cognitiveCore?.proseRewriteBlocked ?? false });
-    const timeoutMs = promptV2 || fastRepair ? Math.min(90000, Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 90000))
-      : Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 300000);
-    const maxRounds = promptV2 ? Math.min(2, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 2))
-      : fastRepair ? 1 : Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4);
+    const configuredTimeout = Number(process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS ?? 90000);
+    const timeoutMs = Math.min(fastRepair ? 45000 : 90000, configuredTimeout > 0 ? configuredTimeout : 90000);
+    const maxRounds = fastRepair ? 1 : Math.min(2, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 2));
     const contextWindow = Number((ctx.model as any)?.contextWindow ?? 102400);
     const maxDossierChars = Math.min(
       fastRepair ? 6000 : Number(process.env.ARC_LAYERED_EVOLUTION_CONTEXT_CHARS ?? 24000),
       Math.max(6000, Math.floor(contextWindow * 0.35 * 3)),
     );
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
-    const auditTimeout = new Promise<never>((_resolve, reject) => {
-      controller.signal.addEventListener("abort", () => reject(Error(`evolution audit timed out after ${timeoutMs} ms`)), { once: true });
-    });
     const started = Date.now();
     const mutations: string[] = [];
     const offloadCandidates = new Map<string, number>();
@@ -3167,7 +3230,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         const roundStart = Date.now();
         const thinking = fastRepair ? (timeoutsThisLevel >= 2 ? "off" : "low") : parentThinking;
         const useThinking = lengthRetries === 0 && thinking && thinking !== "off";
-        const evolutionSystemPrompt = promptV2 ? EVOLUTION_V2_SYSTEM_PROMPT : EVOLUTION_SYSTEM_PROMPT;
+        const evolutionSystemPrompt = EVOLUTION_V2_SYSTEM_PROMPT;
         const evoPromptEst = Math.ceil(evolutionSystemPrompt.length / 3);
         const calcEvoEst = () =>
           Math.ceil(messages.reduce((s, m) => s + estimateTokens(m), 0) * Math.max(calibratedSamples > 0 ? calibratedRatio : 1.0, 1.35)) +
@@ -3197,15 +3260,16 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           systemPrompt: taskPrompt?.text ? `${evolutionSystemPrompt}\n\n${taskPrompt.text}` : evolutionSystemPrompt, messages,
           tools: boundary === "observation_offload" ? evoTools.filter(tool => tool.name === "python_inspect" || tool.name === "finish_evolution") : evoTools,
         };
-        const dispatch = () => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result();
+        const dispatch = () => abortableChildResult(() => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result(), controller.signal);
         const result = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS
           ? budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
               limit: Number(process.env.PI_PROVIDER_MAX_REPORTED_TOKENS), context: childContext,
-              outputTokens: roundMaxTokens ?? ctx.model.maxTokens }, dispatch) : dispatch();
-        const reply: any = await Promise.race([result, auditTimeout]);
+              outputTokens: roundMaxTokens ?? ctx.model.maxTokens,
+              onUnmeasured: reason => disableChildService("evolution", auditLevel, reason) }, dispatch) : dispatch();
+        const reply: any = await result;
         write("usage.jsonl", { decision, kind: "evolution", boundary, round, model: ctx.model.id,
           ...usageRecord(reply), ms: Date.now() - roundStart, stop_reason: reply.stopReason });
-        if (reply.stopReason === "error" || reply.stopReason === "aborted") {
+        if (!reportedUsageTokens(reply.usage, true) || reply.stopReason === "error" || reply.stopReason === "aborted") {
           exitReason = "error";
           throw Error(reply.errorMessage ?? `evolution ${reply.stopReason}`);
         }
@@ -3524,24 +3588,6 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     endReason = lastStop = undefined;
     initializePolicy(ctx);
     const batch = pending;
-    if (batch?.executed && cognitiveCore && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
-      const recovery = cognitiveCore.takePendingRecovery();
-      if (recovery && cognitiveCore.timeoutsThisLevel < cognitiveCore.budgets.maxTimeoutsPerLevel) {
-        const state = python.state();
-        const evidenceKey = computeEvidenceKey(state);
-        const result = await runBoundaryEvolution(recovery.boundary as EvolutionBoundary, levelSteps, state, state.level, ctx);
-        if (result.committed) {
-          correctiveAudits += 1;
-          cognitiveCore.recordEvolutionResult({ boundary: recovery.boundary, step: state.step, timedOut: false, mutations: result.mutations ?? 0, finished: true, evidenceKey });
-          if ((result.mutations ?? 0) > 0) openTrialForCommittedMutation(recovery.boundary, state);
-          degradedFastRepairNext = false;
-        } else if (result.timedOut) {
-          timeoutsThisLevel += 1;
-          cognitiveCore.recordEvolutionResult({ boundary: recovery.boundary, step: state.step, timedOut: true, mutations: 0, finished: false });
-        }
-        log("evolution_recovery_boundary", { level: state.level, step: state.step, committed: result.committed, timed_out: result.timedOut });
-      }
-    }
     let pendingHostBriefing = hostReframerBriefing;
     hostReframerBriefing = "";
     if (batch?.executed) {
@@ -3553,179 +3599,15 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let boundaryHandled = false;
     if (components && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       const state = python.state();
-      if (promptV2) {
-        if (batch?.executed && state.stale_steps >= 24 && state.state !== "WIN"
-          && state.budget_left !== 0 && state.level_budget_left !== 0 && !v2AuditedLevels.has(state.level)) {
-          evolutionReceipt = (await runBoundaryEvolution("stall", levelSteps, state, state.level, ctx)).receipt;
-        }
-      } else {
-      if (batch && batch.executed > 0 && lastPredictionStep !== state.step) {
-        lastPredictionStep = state.step;
-        consecutiveSurprises = batch.surprise ? consecutiveSurprises + 1 : 0;
-        if (batch.surprise) surpriseSteps.push(state.step);
-      }
-      if (primeP1 || primeP2) updateMemoryProofs(state);
-      const contradiction = components.list("memory").find(item => Object.keys(item.verify ?? {}).some(rule => !python.memoryCheckStats?.[`${item.name}/${rule}`]?.unscoped && Number(python.memoryCheckStats?.[`${item.name}/${rule}`]?.counter ?? 0) > 0) && !contradictionAudited.has(`${item.name}/${item.hash}`));
-      const suspectTool = components.list("tool").find(item => {
-        const stats = components.stats("tool", item.name)?.by_level[String(state.level)];
-        const lowUtility = (stats?.invocations ?? 0) >= 3 && (stats?.action_producing ?? 0) === 0
-          && ((stats?.post_call_manual_rescans ?? 0) >= 2 || (stats?.post_call_new_states ?? 0) === 0);
-        return item.scope === "game" && (item.status === "semantic_suspect" || lowUtility)
-          && !semanticDriftAudited.has(`${state.level}/${item.name}/${item.hash}`);
-      });
-      const levelDelta = structuralDelta ? JSON.parse(structuralDelta) as { before?: { symbols?: number[]; nonModalSymbolRegions?: number }; after?: { symbols?: number[]; nonModalSymbolRegions?: number } } : null;
-      const structuralShift = Boolean(levelDelta?.before && levelDelta.after &&
-        (levelDelta.after.symbols?.some(symbol => !levelDelta.before?.symbols?.includes(symbol))
-          || levelDelta.before.nonModalSymbolRegions !== levelDelta.after.nonModalSymbolRegions));
-      const plainMemory = structuralShift && levelSteps.filter(step => step.level === state.level).length >= 4
-        && !levelSteps.some(step => step.level === state.level && step.new)
-        ? components.list("memory").find(item => item.scope === "game" && item.status === "probation"
-          && !Object.keys(item.verify ?? {}).length && !semanticDriftAudited.has(`${state.level}/${item.name}/${item.hash}`))
-        : undefined;
-      const activeStateTool = currentLoopSpec.state_tool && components.current("tool", currentLoopSpec.state_tool);
-      const hasActiveStateTool = Boolean(activeStateTool && !activeStateTool.retired
-        && !["dormant", "semantic_suspect", "variant_broken", "probation"].includes(activeStateTool.status ?? ""));
-      const localScripts = observationScripts.filter(row => row.level === state.level);
-      if (hasActiveStateTool) pendingObservationOffload = undefined;
-      const offloadDue = Boolean(!hasActiveStateTool && !observationOffloadAudited.has(state.level) && pendingObservationOffload);
-      const similarScriptCount = localScripts.filter(row => row.skeleton === pendingObservationOffload).length;
-      const activeTrial = cognitiveCore?.getActiveTrial();
-      const trialOpen = Boolean(activeTrial && (process.env.ARC_LAYERED_PROGRESS_EVOLUTION === "0" || activeTrial.actionsElapsed < Math.ceil(activeTrial.horizonActions / 2)));
-      const quietProgress = passNewStates === 0 && !trialOpen;
-      const cognitiveBoundary = cognitiveAudits < 2 && contradiction && state.step - lastCognitiveStep >= 4 ? "verify_contradiction"
-        : cognitiveAudits < 2 && quietProgress && (consecutiveSurprises >= 2 || surpriseSteps.filter(step => state.step - step < 8).length >= 3) && state.step - lastCognitiveStep >= 10 ? "repeated_surprise"
-        : cognitiveAudits < 2 && quietProgress && (state.unchecked_batches ?? 0) >= 4 && state.step - lastCognitiveStep >= 10 ? "method_drift"
-        : null;
-      const canRun = state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0;
-      log("audit_gate", { level: state.level, step: state.step, cognitive: cognitiveAudits, total: correctiveAudits,
-        last_cognitive_step: Number.isFinite(lastCognitiveStep) ? lastCognitiveStep : null, candidate: cognitiveBoundary,
-        can_run: canRun,
-        corrective_limit_reached: correctiveAudits >= correctiveMax, cognitive_limit_reached: cognitiveAudits >= 2,
-        stale_steps: state.stale_steps, unchecked_batches: state.unchecked_batches, state: state.state,
-        budget_left: state.budget_left ?? null, level_budget_left: state.level_budget_left ?? null });
-      if (canRun) {
-        const currentEvidenceKey = computeEvidenceKey(state);
-        let frontierReframeNeeded = false;
-        const canEvolveCorrective = (boundary: EvolutionBoundary, extraEvidence?: string): boolean => {
-          if (!cognitiveCore) return correctiveAudits < correctiveMax;
-          const evidenceKey = extraEvidence ? `${currentEvidenceKey}|${extraEvidence}` : currentEvidenceKey;
-          const allowed = cognitiveCore.canEvolve(boundary, state.step, evidenceKey);
-          if (!allowed && (cognitiveCore.lastEvolveBlockReason === "no_new_evidence" || cognitiveCore.lastEvolveBlockReason === "no_progress_since_evolution" || cognitiveCore.lastEvolveBlockReason === "trial_window_active")) {
-            log("evolution_skipped_gate", { boundary, reason: cognitiveCore.lastEvolveBlockReason, level: state.level, step: state.step });
-            if (cognitiveCore.lastEvolveBlockReason === "no_progress_since_evolution") frontierReframeNeeded = true;
-          }
-          return allowed;
-        };
-        const cognitiveEvidence = cognitiveBoundary === "verify_contradiction" && contradiction
-          ? `${contradiction.name}/${contradiction.hash}`
-          : undefined;
-        if (batch?.level_changed) {
-          evolutionReceipt = (await runBoundaryEvolution("level_complete", finishedLevelSteps, state,
-            finishedLevelNumber || Math.max(1, state.level - 1), ctx,
-            { metrics: finishedLevelMetrics ?? attemptMetrics, evolution: finishedLevelEvolution })).receipt;
-          boundaryHandled = true;
-        } else if ((suspectTool || plainMemory) && canEvolveCorrective("semantic_drift")) {
-          const suspect = suspectTool ?? plainMemory!;
-          const key = `${state.level}/${suspect.name}/${suspect.hash}`;
-          evolutionReceipt = await runCorrectiveEvolution("semantic_drift", levelSteps, state, ctx,
-            () => { semanticDriftAudited.add(key); }, () => { semanticDriftAudited.add(key); });
-          boundaryHandled = true;
-        } else if (offloadDue && canEvolveCorrective("observation_offload")) {
-          const samples = localScripts.filter(row => row.skeleton === pendingObservationOffload).slice(-2).map(row => row.code);
-          pendingObservationOffload = undefined;
-          const diagnostic = `Observation cluster: ${similarScriptCount} repeated scripts; ${attemptMetrics.py_errors} Python errors, ${attemptMetrics.truncated} truncations. Recent query sources:\n${samples.map(code => `\`\`\`python\n${code}\n\`\`\``).join("\n")}`;
-          const outcome = await runBoundaryEvolution("observation_offload", levelSteps, state, state.level, ctx, { diagnostic });
-          if (!outcome.timedOut) observationOffloadAudited.add(state.level);
-          if (outcome.committed) {
-            correctiveAudits += 1;
-            cognitiveCore?.recordEvolutionResult({ boundary: "observation_offload", step: state.step, timedOut: false, mutations: outcome.mutations ?? 0, finished: true, evidenceKey: currentEvidenceKey });
-            lastAnyAuditStep = state.step;
-          } else if (outcome.timedOut) {
-            timeoutsThisLevel += 1;
-            degradedFastRepairNext = true;
-            taskEmergencyDemoteEnabled = true;
-            cognitiveCore?.recordEvolutionResult({ boundary: "observation_offload", step: state.step, timedOut: true, mutations: 0, finished: false });
-          }
-          evolutionReceipt = outcome.receipt;
-          boundaryHandled = true;
-        } else if (cognitiveBoundary && canEvolveCorrective(cognitiveBoundary, cognitiveEvidence)) {
-          evolutionReceipt = await runCorrectiveEvolution(cognitiveBoundary, levelSteps, state, ctx, () => {
-            if (contradiction && cognitiveBoundary === "verify_contradiction") contradictionAudited.add(`${contradiction.name}/${contradiction.hash}`);
-            if (cognitiveBoundary === "repeated_surprise") consecutiveSurprises = 0;
-            cognitiveAudits += 1; lastCognitiveStep = state.step;
-          }, undefined, cognitiveEvidence);
-          boundaryHandled = true;
-        } else if (state.step - lastAnyAuditStep >= 2 && state.state === "GAME_OVER" && lastDeathAuditStep !== state.step && canEvolveCorrective("game_over")) {
-          const failSteps = lastFailedAttemptSteps.length ? lastFailedAttemptSteps : attemptSteps;
-          evolutionReceipt = await runCorrectiveEvolution("game_over", failSteps, state, ctx,
-            () => { lastDeathAuditStep = state.step; });
-          boundaryHandled = true;
-        } else {
-          const informativeTransitions = levelSteps.filter(f => f.changed || f.new).length;
-          const modelSnap = python.capabilitySnapshot?.()?.model as any;
-          const hasWorkingModel = isCurrentLevelModelWorking(modelSnap, state.level);
-          const hasStrategyTool = components.list("tool").some(item => (item.layer === "L3" || item.layer === "L4") && item.status !== "dormant" && item.status !== "variant_broken");
-          const hasStrategyCard = components.list("memory").some(item => item.layer === "L4" && (item.scope ?? "level") === "level" && item.status !== "dormant" && item.status !== "variant_broken" && item.status !== "contradicted" && item.status !== "quarantined" && !quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`));
-          const recentResets = levelSteps.filter(f => f.level === state.level && f.action === "RESET" && !f.is_replay_prefix && state.step - f.step < 10);
-          const resetChurnDue = recentResets.length >= 2 &&
-            (!levelSteps.some(f => f.level === state.level && f.step > recentResets[0].step && f.new) ||
-              components.list("memory").some(item => item.layer === "L4" && quarantinedStrategies.has(`${state.level}:${item.name}:v${item.version}`))) &&
-            state.step - lastResetChurnAuditStep >= 8;
-          const readinessDue = strategyReadinessAuditedLevel !== state.level
-            && state.state !== "GAME_OVER"
-            && informativeTransitions >= 3
-            && state.step - lastAnyAuditStep >= 4
-            && !hasWorkingModel
-            && !hasStrategyTool
-            && !hasStrategyCard;
-          if (resetChurnDue && canEvolveCorrective("reset_churn")) {
-            evolutionReceipt = await runCorrectiveEvolution("reset_churn", levelSteps, state, ctx,
-              () => { lastResetChurnAuditStep = state.step; });
-            boundaryHandled = true;
-          } else if (readinessDue && canEvolveCorrective("strategy_readiness")) {
-            evolutionReceipt = await runCorrectiveEvolution("strategy_readiness", levelSteps, state, ctx,
-              () => { strategyReadinessAuditedLevel = state.level; });
-            boundaryHandled = true;
-          } else {
-            const canStuckAudit = canRunStuckAudit(state.actions_used);
-            const regionStall = batch?.steps?.some(fact => (fact.region_tries ?? 0) >= 4 || (fact.same_death !== null && fact.same_death !== undefined && fact.same_death !== false));
-            const stallThreshold = options.harnessProfile ? Math.max(16, options.stuckAfter) : 12;
-            const stalled = options.consult !== false && (state.stale_steps >= stallThreshold || regionStall);
-            const stuck = options.stuckAfter > 0 && state.stale_steps >= options.stuckAfter;
-            const stuckBoundary: EvolutionBoundary = stalled ? "stall" : "stuck";
-            if (canStuckAudit && (stalled || stuck) && state.state !== "GAME_OVER" && canEvolveCorrective(stuckBoundary)) {
-              evolutionReceipt = await runCorrectiveEvolution(stuckBoundary,
-                levelSteps, state, ctx, () => {
-                  lastStuckAuditStep = state.actions_used;
-                  stuckAuditsThisLevel += 1;
-                });
-              boundaryHandled = true;
-            }
-          }
-        }
-        if (!boundaryHandled && frontierReframeNeeded && options.consult !== false && consultTool
-            && !hostReframerBriefing && !pendingHostBriefing
-            && (hostAutoConsultsByLevel.get(state.level) ?? 0) < (adapter.policy?.().maxHostAutoConsultsPerLevel ?? 0)
-            && (consultsByLevel.get(state.level) ?? 0) < 2) {
-          if (!isConsultAllowedByPolicy("reframer").allowed) {
-            log("host_reframer", { level: state.level, step: state.step, ok: false, reason: "policy_excluded", trigger: "no_progress_since_evolution" });
-          } else {
-            const snapshot = continuitySnapshot(state, levelSteps, [], continuityEvidence(state));
-            const frontierInfo = [state.graph_frontier && `Graph frontier: ${state.graph_frontier}`, state.known_edges_here && `Known edges here: ${state.known_edges_here}`].filter(Boolean).join("\n");
-            const question = `No new states since previous evolution. Pick ONE untried action or frontier-reaching probe from the state graph.\n${frontierInfo ? `${frontierInfo}\n` : ""}${renderContinuitySnapshot(snapshot)}`;
-            try {
-              const response = await consultTool.execute("host-reframer-frontier", { name: "reframer", question, allow_inspect: process.env.ARC_LAYERED_REFRAMER_INSPECT !== "0" }, undefined, undefined, ctx);
-              if (!response.isError) {
-                hostAutoConsultsByLevel.set(state.level, (hostAutoConsultsByLevel.get(state.level) ?? 0) + 1);
-                pendingHostBriefing = ((response.content ?? []) as any[]).filter(part => part.type === "text").map(part => String(part.text)).join("\n").slice(0, 1000);
-                log("host_reframer", { level: state.level, step: state.step, ok: true, reason: "no_progress_since_evolution", chars: pendingHostBriefing.length });
-              }
-            } catch (error) {
-              log("host_reframer", { level: state.level, step: state.step, ok: false, reason: "no_progress_since_evolution", error: String(error).slice(0, 200) });
-            }
-          }
-        }
-      }
+      if (batch?.level_changed) {
+        const previousLevel = finishedLevelNumber || Math.max(1, state.level - 1);
+        evolutionReceipt = (await runBoundaryEvolution("level_complete", finishedLevelSteps, state, previousLevel, ctx,
+          { metrics: finishedLevelMetrics ?? attemptMetrics, evolution: finishedLevelEvolution })).receipt;
+        boundaryHandled = true;
+      } else if (batch?.executed && state.stale_steps >= 24 && state.state !== "WIN"
+        && state.budget_left !== 0 && state.level_budget_left !== 0) {
+        evolutionReceipt = (await runBoundaryEvolution("stall", levelSteps, state, state.level, ctx)).receipt;
+        boundaryHandled = true;
       }
     }
     let loopLine: string | undefined;
@@ -3820,10 +3702,19 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   });
   pi.on("turn_start", () => { actedThisTurn = false; observeCallsThisTurn = 0; observeLimitHitThisTurn = false; toolBuildFreeUsedThisTurn = false; });
   pi.on("session_before_compact", async (event, ctx) => {
-    if (options.compactionMode !== "semantic" || process.env.PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE === "parent_provider_requests") return { cancel: true };
-    const limit = Number(process.env.PI_PROVIDER_MAX_REPORTED_TOKENS);
-    if (!Number.isSafeInteger(limit) || limit <= 0 || !ctx.model || !ctx.modelRegistry || event.signal?.aborted)
+    const level = python.state().level;
+    if (options.compactionMode !== "semantic" || process.env.PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE === "parent_provider_requests"
+      || disabledChildLevels.get("compaction") === level) return { cancel: true };
+    const configuredLimit = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS;
+    const limit = configuredLimit === undefined ? undefined : Number(configuredLimit);
+    if ((limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) || !ctx.model || !ctx.modelRegistry?.streamSimple || event.signal?.aborted)
       return { cancel: true };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    event.signal?.addEventListener("abort", onAbort, { once: true });
+    const timeout = Math.max(1, Math.min(90000, Number(process.env.ARC_LAYERED_COMPACTION_TIMEOUT_MS ?? 90000)));
+    const timer = setTimeout(onAbort, timeout);
+    const from = Date.now();
     try {
       const preparation = event.preparation;
       if (!preparation?.firstKeptEntryId || !Number.isFinite(preparation.tokensBefore) || !preparation.messagesToSummarize?.length)
@@ -3831,24 +3722,41 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const [, ...compactParts] = prompt("arc_layered_compact.md").split(/^## (\w+)\s*$/m);
       const compactTemplate = Object.fromEntries(compactParts.flatMap((name, index) =>
         index % 2 ? [] : [[name, compactParts[index + 1].trim()]]));
+      const sessionData = sanitizeMessagesForCompaction({ previousSummary: preparation.previousSummary,
+        messages: preparation.messagesToSummarize, turnPrefixMessages: preparation.turnPrefixMessages, fileOps: preparation.fileOps }, ctx.model.contextWindow ?? 128000);
       const promptInput = { systemPrompt: compactTemplate.summarize_system,
-        messages: [{ role: "user", content: [{ type: "text", text: compactTemplate.summarize_user + "\n\nSession data:\n" + JSON.stringify({ previousSummary: preparation.previousSummary,
-          messages: preparation.messagesToSummarize, turnPrefixMessages: preparation.turnPrefixMessages, fileOps: preparation.fileOps }) }] }], tools: [] };
-      const reply: any = await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
-        limit, context: promptInput, outputTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) },
-      () => ctx.modelRegistry.streamSimple(ctx.model, promptInput as any, { signal: event.signal,
-        maxTokens: Math.min(options.outputTokens || 2048, ctx.model.maxTokens ?? 2048) }).result());
+        messages: [{ role: "user", content: [{ type: "text", text: compactTemplate.summarize_user + "\n\nSession data:\n" + sessionData }], timestamp: Date.now() }], tools: [] };
+      const outputTokens = Math.min(4096, options.outputTokens || 2048, ctx.model.maxTokens ?? 2048);
+      const dispatch = () => abortableChildResult(() => ctx.modelRegistry.streamSimple(ctx.model, promptInput as any,
+        { signal: controller.signal, maxTokens: outputTokens }).result(), controller.signal);
+      const reply: any = limit !== undefined ? await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
+        limit, context: promptInput, outputTokens,
+        onUnmeasured: reason => disableChildService("compaction", level, reason) }, dispatch) : await dispatch();
+      write("usage.jsonl", { decision, kind: "compaction", model: ctx.model.id, ...usageRecord(reply),
+        ms: Date.now() - from, stop_reason: reply.stopReason });
       const summary = reply.content?.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
-      if (reply.stopReason !== "stop" || !summary || !reportedUsageTokens(reply.usage, true) || event.signal?.aborted) return { cancel: true };
-      return { compaction: { summary, firstKeptEntryId: preparation.firstKeptEntryId,
+      if (reply.stopReason !== "stop" || !summary || (limit !== undefined && !reportedUsageTokens(reply.usage, true)) || controller.signal.aborted) {
+        disableChildService("compaction", level, reply.stopReason || "invalid_summary");
+        return { cancel: true };
+      }
+      if (!reportedUsageTokens(reply.usage, true)) disableChildService("compaction", level, "child_unmeasured_usage");
+      log("semantic_compaction_summary", { level, step: python.state().step, session_chars: sessionData.length, ms: Date.now() - from });
+      return { compaction: { summary: resumeSummary(summary), firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore, usage: reply.usage } };
     } catch (error) {
-      log("semantic_compaction_cancelled", { error: String(error) });
+      disableChildService("compaction", level, controller.signal.aborted ? "timeout_or_abort" : "provider_error");
+      log("semantic_compaction_cancelled", { error: String(error), level, ms: Date.now() - from });
       return { cancel: true };
+    } finally {
+      clearTimeout(timer);
+      event.signal?.removeEventListener("abort", onAbort);
     }
   });
 
+  pi.on("session_compact", () => { postCompact = true; postCompactRequestSeen = false; semanticFallback = undefined; });
   pi.on("context", (event, ctx) => {
+    for (const message of event.messages) if (message.role === "assistant")
+      for (const part of message.content ?? []) if (part.type === "toolCall") actionToolNames.set(part.id, part.name);
     let messages = event.messages;
     if (options.compactionMode !== "semantic") {
     const window = (ctx.model?.contextWindow ?? 128000);
@@ -3962,8 +3870,39 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
     }
     } else {
-      messages = event.messages;
+      let source = event.messages;
+      if (semanticFallback) {
+        const anchor = source.findIndex((message: any) => message === semanticFallback!.anchor
+          || createHash("sha256").update(JSON.stringify(message)).digest("hex") === semanticFallback!.key);
+        if (anchor >= 0) source = [{ role: "user", content: [{ type: "text", text: semanticFallback.summary }] }, ...source.slice(anchor)];
+        else semanticFallback = undefined; // Native compaction/session replacement retired this projection.
+      }
+      messages = latestImageOnly(source);
+      const estimate = messages.reduce((sum: number, message: any) => sum + estimateTokens(message), 0);
+      rawEstimate = estimate;
+      const calibratedEstimate = Math.ceil(estimate * (calibratedSamples > 0 ? calibratedRatio : 1)) + (calibratedSamples > 0 ? calibratedOverhead : 0);
+      const hardTarget = (ctx.model?.contextWindow ?? 128000) - Math.min(options.outputTokens, ctx.model?.maxTokens ?? options.outputTokens) - 4096;
+      if (calibratedEstimate > hardTarget) {
+        const state = python.state();
+        const snapshot = continuitySnapshot(state, levelSteps, event.messages, continuityEvidence(state));
+        const summary = resumeSummary([renderContinuitySnapshot(snapshot), episodicMemory.renderForContinuity(state.level, 900),
+          "Earlier history reached the context hard wall. Recover detailed evidence from the workspace.", ...trail.slice(-6)].filter(Boolean).join("\n\n"));
+        const compacted = compactHistory(messages, summary);
+        if (compacted) {
+          const last = event.messages.findLast((message: any) => message.role === "user" || message.role === "custom");
+          semanticFallback = { anchor: last, key: createHash("sha256").update(JSON.stringify(last)).digest("hex"), summary };
+          messages = compacted;
+        } else {
+          // A single oversized block cannot be split without breaking tool pairs.
+          // Replace the completed block with current canonical facts and a recovery summary.
+          messages = [{ role: "user", content: [{ type: "text", text: summary }] }, { role: "user", content: content(null) }];
+        }
+        log("semantic_compaction_fallback", { level: state.level, step: state.step, estimate_before: estimate,
+          calibrated_estimate: calibratedEstimate, target: hardTarget, messages_after: messages.length });
+      }
     }
+    if (pendingObserveCheckpoint > 0) messages = [...messages, { role: "user", content: content(null, true) }];
+    if (options.compactionMode === "semantic") messages = latestImageOnly(messages);
     if (components && messages.length > 0 && !policyCoordinator?.current()) {
       const lastIdx = messages.length - 1;
       const lastMsg = messages[lastIdx];
@@ -4164,6 +4103,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         log("orchestration_projection_error", { error: String(error) });
       }
     }
+    messages = messages.map(message => recoverActionTool(message));
     latestContextEstimate = messages.reduce((sum, message) => sum + estimateTokens(message), 0);
     write("context.jsonl", { t: new Date().toISOString(), segment, decision: decision + 1,
       total_estimate: latestContextEstimate,
@@ -4172,6 +4112,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     return { messages };
   });
   pi.on("before_provider_request", (event, ctx) => {
+    if (postCompactRequestSeen) postCompact = false;
+    if (postCompact) postCompactRequestSeen = true;
     if (request) requests.finish(request);
     request = requests.start("parent", decision += 1);
     const currentEst = latestContextEstimate;
@@ -4193,7 +4135,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (consecutiveLengthStops >= 1) {
       if ("enable_thinking" in payload) payload.enable_thinking = false;
       if ("reasoning_effort" in payload) payload.reasoning_effort = "none";
-      const bumped = Math.min(8192, Math.max(options.outputTokens, options.outputTokens * 2));
+      const bumped = Math.max(options.outputTokens, Math.min(16384, options.outputTokens * 2));
       limit = Math.min(bumped, ctx.model?.maxTokens ?? bumped);
       log("length_recovery", { attempt: consecutiveLengthStops, output_tokens: limit });
     }
@@ -4211,7 +4153,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
 
   pi.on("message_end", event => {
     const message: any = event.message;
+    if (message.role === "toolResult") {
+      const repaired = recoverActionTool(message, true);
+      return repaired === message ? undefined : { message: repaired };
+    }
     if (message.role !== "assistant") return;
+    for (const part of message.content ?? []) if (part.type === "toolCall") actionToolNames.set(part.id, part.name);
     const usage = usageRecord(message);
     if (request && requestContextEstimate !== undefined && usage.input !== null && usage.cache_read !== null && usage.cache_write !== null) {
       const reported = usage.input + usage.cache_read + usage.cache_write;
@@ -4277,6 +4224,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (passActions >= cap || terminal) await closeLoopPass(state, ctx);
     }
     if (endReason) return;
+    if (pendingObserveCheckpoint > 0) return { continue: true };
     if (policyCoordinator?.current()?.effective.flow.onSettle === "settle") return;
     idle += 1;
     return { continue: true, entries: [...event.entries, { type: "custom_message", customType: STATE_TYPE,
@@ -4320,7 +4268,7 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     skipNoops: env.ARC_LAYERED_SKIP_NOOPS === "1",
     expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
     miniReview: { maxPerLevel: Number(env.ARC_LAYERED_MINI_REVIEWS_PER_LEVEL ?? 2) } });
-  const outputTokens = Number(env.ARC_LAYERED_OUTPUT_TOKENS ?? (env.ARC_LAYERED_PROFILE === "qwen27b" ? 4096 : 12000));
+  const outputTokens = Number(env.ARC_LAYERED_OUTPUT_TOKENS ?? 12000);
   installLayered(pi, python, { scale: Number(env.ARC_LAYERED_SCALE ?? 8), gridLines: !local, reminder: env.ARC_LAYERED_REMINDER !== "0", root, maxActionsPerCall,
     outputTokens,
     contextCap: Number(env.ARC_LAYERED_CONTEXT_CAP ?? (harnessProfile ? 80000 : qwen27b ? 40960 : 131072)),
@@ -4331,17 +4279,17 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
     primeP4: env.ARC_LAYERED_PRIME_P4 === "1",
     recoverableFold: env.ARC_LAYERED_RECOVERABLE_FOLD === "1",
     foldPreAction: env.ARC_LAYERED_FOLD_PRE_ACTION === "1",
-    evolution: harnessProfile && env.ARC_LAYERED_EVOLUTION !== "0",
+    evolution: harnessProfile && env.ARC_LAYERED_EVOLUTION === "1",
     boardInventory: harnessProfile && env.ARC_LAYERED_BOARD_INVENTORY !== "0",
     idleContinuations: Number(env.ARC_LAYERED_IDLE_CONTINUATIONS ?? 3),
     segmentSeconds: Number(env.ARC_LAYERED_SEGMENT_SECONDS ?? 1_000_000), segmentTokens: Number(env.ARC_LAYERED_SEGMENT_TOKENS ?? 100_000_000),
-    stuckAfter, foldAfter: Number(env.ARC_LAYERED_FOLD_AFTER ?? 8), foldBand: Number(env.ARC_LAYERED_FOLD_BAND ?? 2048),
+    stuckAfter, foldAfter: Number(env.ARC_LAYERED_FOLD_AFTER ?? 0), foldBand: Number(env.ARC_LAYERED_FOLD_BAND ?? 2048),
     monotonicFold: env.ARC_LAYERED_MONOTONIC_FOLD === "1",
     reasoningProjection: env.ARC_LAYERED_REASONING_PROJECTION === "1",
     compactionMode: env.ARC_LAYERED_COMPACTION_MODE === "semantic" ? "semantic" : "legacy",
     compactMargin: Number(env.ARC_LAYERED_COMPACT_MARGIN ?? (qwen27b ? Math.max(outputTokens + 8192, 16384) : 0)), notebook: env.ARC_LAYERED_NOTEBOOK === "1" && !local,
     gradient: env.ARC_LAYERED_GRADIENT === "1", rollAfter: Number(env.ARC_LAYERED_ROLL_AFTER ?? 0),
-    maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? (harnessProfile ? 8 : 2)),
+    maxObserveCallsPerTurn: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS ?? 4),
     observeLimitPerCycle: Number(env.ARC_LAYERED_MAX_OBSERVE_CALLS_PER_ACTION ?? (harnessProfile ? 8 : 2)),
     flags: { expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
       work: env.ARC_LAYERED_WORK !== "0", model: env.ARC_LAYERED_MODEL !== "0", tags: env.ARC_LAYERED_TAGS === "1",

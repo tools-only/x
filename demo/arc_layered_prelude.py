@@ -2151,7 +2151,7 @@ def _model_summary():
         "funcs": [name for name in ("state_key", "predict", "is_fatal", "initial_state", "step", "render",
                                       "candidate_actions") if name in model],
         "mode": model.get("mode"),
-        "verified": bool(model.get("validation")),
+        "verified": bool(_H and _verified_world_model(_H[-1])),
         "tested": model.get("tested"),
         "correct": model.get("correct"),
         "by_level": model.get("by_level", {}),

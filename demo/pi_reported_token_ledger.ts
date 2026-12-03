@@ -1,4 +1,4 @@
-/** Shared reported usage and final-request reservations; no Agent-facing protocol. */
+/** Shared usage (including explicit pessimistic child charges) and request reservations. */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -29,10 +29,19 @@ export function readReportedTokenBudget(path: string, limit: number) {
 							throw new Error("invalid request reservation");
 						reservations.set(row.reservation_id, row.tokens);
 					}
-					if (["reported_usage", "unmeasured_usage", "request_declined"].includes(row.event) && row.reservation_id !== undefined) {
+					if (row.event === "child_unmeasured_usage" || row.settlement === "child_abort_pessimistic") {
+						// An estimate may release only its complete live reservation. Validate
+						// before deleting it so malformed records cannot forgive a held request.
+						if ((row.settlement === "child_abort_pessimistic" && row.event !== "reported_usage")
+							|| row.scope !== "child" || typeof row.reservation_id !== "string" || !row.reservation_id
+							|| !Number.isSafeInteger(row.tokens) || row.tokens <= 0
+							|| reservations.get(row.reservation_id) !== row.tokens)
+							throw new Error("invalid bounded child settlement");
+					}
+					if (["reported_usage", "child_unmeasured_usage", "unmeasured_usage", "request_declined"].includes(row.event) && row.reservation_id !== undefined) {
 						if (!reservations.delete(row.reservation_id)) throw new Error("unknown request settlement");
 					}
-					if (row.event === "reported_usage") {
+					if (row.event === "reported_usage" || row.event === "child_unmeasured_usage") {
 						if (!Number.isSafeInteger(row.tokens) || row.tokens < 0) unmeasured = true;
 						else {
 							reported += row.tokens;

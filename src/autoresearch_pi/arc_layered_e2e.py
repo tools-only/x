@@ -249,7 +249,7 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {PROFILES}")
     if max_output_tokens is None:
-        max_output_tokens = 4096 if profile == "qwen27b" else 12000
+        max_output_tokens = 12000
     root = root.resolve()
     if transfer_from is not None and fork_from is not None:
         raise ValueError("transfer and matched-prefix fork are separate experiments")
@@ -266,11 +266,11 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
     effective_env = {**env, **(extension_env or {})}
     semantic_compaction = effective_env.get("ARC_LAYERED_COMPACTION_MODE") == "semantic"
     if semantic_compaction and (
-        type(max_reported_tokens) is not int or not 0 < max_reported_tokens <= 2**53 - 1
-        or benchmark_only
+        (not benchmark_only and max_reported_tokens is not None and
+         (type(max_reported_tokens) is not int or not 0 < max_reported_tokens <= 2**53 - 1))
         or effective_env.get("PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE") == "parent_provider_requests"
     ):
-        raise ValueError("semantic compaction requires a positive reported-token cap, budgeted mode, "
+        raise ValueError("semantic compaction requires a valid configured token cap "
                          "and a checkpoint scope other than parent_provider_requests")
     if watchdog_seconds is None and env.get("ARC_BENCHMARK_WATCHDOG_SECONDS"):
         watchdog_seconds = float(env["ARC_BENCHMARK_WATCHDOG_SECONDS"])
@@ -305,9 +305,9 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         bridge_url = f"http://127.0.0.1:{int(ready['port'])}"
         node, cli = _resolve_pi_cli()
         pi_env = dict(env)
-        if benchmark_only:
-            for key in ("PI_PROVIDER_MAX_REPORTED_TOKENS", "PI_PROVIDER_CONTEXT_ADMISSION", "PI_PROVIDER_REPORTED_ADMISSION"):
-                pi_env.pop(key, None)
+        for name, value in {"ARC_LAYERED_EVOLUTION": "0", "ARC_LAYERED_ORCHESTRATION_TS": "0",
+                            "ARC_LAYERED_FOLD_AFTER": "0"}.items():
+            pi_env.setdefault(name, value)
         if agent_dir is None:
             agent_dir = root / ".pi-agent"
             agent_dir.mkdir(exist_ok=True)
@@ -330,6 +330,9 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                        "ARC_LAYERED_SEGMENT_TOKENS": "Infinity" if benchmark_only else str(segment_tokens),
                        "ARC_LAYERED_IDLE_CONTINUATIONS": str(idle_continuations),
                        **(extension_env or {})})
+        if benchmark_only:
+            for key in ("PI_PROVIDER_MAX_REPORTED_TOKENS", "PI_PROVIDER_CONTEXT_ADMISSION", "PI_PROVIDER_REPORTED_ADMISSION"):
+                pi_env.pop(key, None)
         command = [node, cli, "--mode", "rpc", "--provider", pi_provider, "--model", pi_model, "--session", str(root / "session.jsonl"),
                    "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-builtin-tools",
                    *(["--thinking", thinking] if thinking else []), "--extension", str(EXTENSION)]
@@ -344,7 +347,7 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
             "segment_tokens": None if benchmark_only else segment_tokens, "benchmark_only": benchmark_only, "transfer_from": str(transfer_from.resolve()) if transfer_from else None,
             "idle_continuations": idle_continuations, "max_output_tokens": max_output_tokens, "extension_env": extension_env or {},
             "consult_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_CONSULT") != "0",
-            "evolution_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") != "0",
+            "evolution_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") == "1",
             "board_inventory_enabled": profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_BOARD_INVENTORY") != "0",
             "no_image": pi_env.get("ARC_LAYERED_NO_IMAGE") == "1",
             "watchdog_seconds": watchdog_seconds,
@@ -387,8 +390,8 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         consecutive_constructive, consecutive_length, layered_cursor = 0, 0, 0
         max_length_recoveries = int(pi_env.get("ARC_LAYERED_MAX_LENGTH_RECOVERIES", "2"))
         # Pi acknowledges prompt after before_agent_start, which may run the full boundary Audit.
-        audit_seconds = (float(pi_env.get("ARC_LAYERED_EVOLUTION_TIMEOUT_MS", "240000")) / 1000
-                         if profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") != "0" else 0)
+        audit_seconds = (min(90000, float(pi_env.get("ARC_LAYERED_EVOLUTION_TIMEOUT_MS", "90000"))) / 1000
+                         if profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") == "1" else 0)
         while True:
             now = time.monotonic()
             if now >= deadline:
@@ -531,7 +534,7 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                 status = "completed" if completed else "continuing"
                 continue_text = (f"LOOP PASS {latest_pass.get('pass', 0)}/{latest_pass.get('max_iterations', 3)} "
                                  f"| executed={executed}, new_states={new_states}, failures={failures} | {status}.")
-            prompt = ("Your previous reply hit max output tokens before acting. Call python concisely now."
+            prompt = ("Your previous reply hit max output tokens before acting. Use python(code=\"submit_actions(['UP'])\") for a warranted probe; keep reasoning concise."
                       if activity == "length" else continue_text)
             if activity == "observe_limit":
                 prompt += ("\nObservation allowance was reset for this new segment. The state message already carries "

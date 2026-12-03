@@ -22,4 +22,7 @@ Earlier turns were summarized at level {{level}}, step {{step}}:
 Current runtime facts: level {{level}} of {{win_levels}} | {{state}} | step {{step}} | actions used {{actions_used}}{{budget}}
 Workspace: {{workspace_files_block}}
 
+Use the "python" tool; submit_actions is a Python function, not a standalone tool.
+python(code="submit_actions(['UP'])")
+
 Continue from the latest state. Trust live observations over an inconsistent summary.

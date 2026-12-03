@@ -104,10 +104,8 @@ def runner_rig(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("budgets, scope", [
-    ({"max_reported_tokens": None}, None),
     ({"max_reported_tokens": 0}, None),
     ({"max_reported_tokens": -1}, None),
-    ({"max_reported_tokens": 20000, "benchmark_only": True}, None),
     ({"max_reported_tokens": 20000}, "parent_provider_requests"),
 ])
 def test_semantic_compaction_rejects_unavailable_budget_path_before_bridge(runner_rig, monkeypatch, budgets, scope):
@@ -147,6 +145,31 @@ def test_semantic_compaction_allows_measured_enabled_native_path(runner_rig):
     agent_dir = observed.kernels[0].env["PI_CODING_AGENT_DIR"]
     from pathlib import Path
     assert json.loads((Path(agent_dir) / "settings.json").read_text(encoding="utf-8"))["compaction"]["enabled"] is True
+
+
+@pytest.mark.parametrize("benchmark_only", [False, True])
+def test_semantic_compaction_allows_uncapped_native_path(runner_rig, benchmark_only):
+    run, observed = runner_rig
+    summary, config = run(wall_seconds=None, max_reported_tokens=None, auto_compaction=True,
+                          benchmark_only=benchmark_only,
+                          extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic"})
+    assert summary["stop_reason"] == "budget_exhausted"
+    assert observed.kernels[0].prompts
+    assert "PI_PROVIDER_MAX_REPORTED_TOKENS" not in observed.kernels[0].env
+    assert config["benchmark_only"] is benchmark_only
+    from pathlib import Path
+    setting = Path(observed.kernels[0].env["PI_CODING_AGENT_DIR"]) / "settings.json"
+    assert json.loads(setting.read_text(encoding="utf-8"))["compaction"]["enabled"] is True
+
+
+def test_clean_runner_defaults_are_explicit_and_keep_experiment_overrides(runner_rig):
+    run, observed = runner_rig
+    _, config = run(profile="qwen27b")
+    launched = observed.kernels[0].env
+    assert launched["ARC_LAYERED_EVOLUTION"] == "0"
+    assert launched["ARC_LAYERED_ORCHESTRATION_TS"] == "0"
+    assert launched["ARC_LAYERED_FOLD_AFTER"] == "0"
+    assert config["max_output_tokens"] == 12000
 
 
 @pytest.mark.parametrize("stage", ["prompt", "events"])
