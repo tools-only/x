@@ -4,9 +4,14 @@
     "account_id": "zhuq15974220",
     "account_name": "Loom-Fin",
     "channel": "chrome_gui",
-    "note": "所有者已授权自主发布，并指定 Chrome GUI（AutoGLM 扩展或等效 GUI 工具）；不走 X API，不读取 Cookie。发布后必须在页面核对 URL 再记 published。"
+    "note": "所有者已授权自主发布，并指定 Chrome GUI（AutoGLM 扩展或等效 GUI 工具）；不走 X API，不读取 Cookie。发布后必须在页面核对 URL 再记 published。",
+    "schedule": {
+      "timezone": "Asia/Shanghai",
+      "window": "08:00-23:59",
+      "note": "每小时或不定时发 1 条，全天 16 条左右；23:00 后与睡眠时间不发布，次日恢复。"
+    }
   },
-  "daily_target": 1,
+  "daily_target": 16,
   "max_tweet_weighted_length": 280,
   "topics": [
     "agent 自进化与自我改进流程",
@@ -35,5 +40,6 @@
     "严禁推文内容与所有者个人或其项目相关（本地仓库、私人实验、个人经历、身份信息）",
     "推文素材必须来自公开外部来源，source_url 为公开链接",
     "每条推文必须包含独立观点（判断、取舍或预测），不能只有事实复述"
-  ]
+  ],
+  "daily_max": 16
 }
