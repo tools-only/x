@@ -15,7 +15,7 @@ def main() -> None:
     repo = Path(__file__).resolve().parents[1]
     frontier = Path("/root/frontier-engineering")
     benchmark = "EnergyStorage/BatteryFastChargingProfile"
-    output = repo / "runs/fe-energy-glm53-flash-full-20261203-l5-pipeline"
+    output = repo / "runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r1"
     if output.exists():
         raise RuntimeError(f"output already exists: {output}")
     env = os.environ.copy()
@@ -27,6 +27,14 @@ def main() -> None:
     secret = env.get("OPENAI_API_KEY", "")
     if not secret or env.get("OPENAI_API_BASE", "").rstrip("/") != "https://az.gptplus5.com/v1":
         raise RuntimeError("expected AZ credentials are unavailable")
+    # Windows worktree .git files contain a native absolute gitdir; Git in WSL
+    # needs the mounted path even though it can read all working-tree sources.
+    gitdir = (repo / ".git").read_text().strip().removeprefix("gitdir: ")
+    if len(gitdir) > 2 and gitdir[1] == ":":
+        gitdir = subprocess.check_output(["wslpath", "-u", gitdir], text=True).strip()
+    git = ["git", f"--git-dir={gitdir}", f"--work-tree={repo}"]
+    branch = subprocess.check_output([*git, "branch", "--show-current"], cwd=repo, text=True).strip()
+    commit = subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
     output.mkdir(parents=True)
     source = output / "source"
@@ -43,8 +51,8 @@ def main() -> None:
     manifest = {
         "purpose": "ordinary full-arm real-provider adoption and outcome probe; no seeded components",
         "authorization": "user requested real Frontier validation; prior unlimited-request preference retained",
-        "branch": subprocess.check_output(["git", "branch", "--show-current"], cwd=repo, text=True).strip(),
-        "base_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+        "branch": branch,
+        "base_commit": commit,
         "benchmark": benchmark,
         "benchmark_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=frontier, text=True).strip(),
         "initial_source_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
