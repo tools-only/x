@@ -56,16 +56,26 @@ def weighted_length(body: str) -> int:
 
 
 def load_ledger_hashes() -> dict[str, str]:
-    """返回账本中 published / retired 内容的哈希 → 状态。"""
+    """返回账本中仍生效的 published / retired 内容哈希；作废发布不计重复。"""
     hashes: dict[str, str] = {}
+    invalidated: set[str] = set()
     if not LEDGER_PATH.exists():
         return hashes
     for line in LEDGER_PATH.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         event = json.loads(line)
+        if event.get("event") == "publish_record_invalidated" and event.get("url"):
+            invalidated.add(event["url"])
         if event.get("event") in ("published", "retired") and event.get("content_hash"):
             hashes[event["content_hash"]] = event["event"]
+    if invalidated:
+        for line in LEDGER_PATH.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if event.get("event") == "published" and event.get("url") in invalidated:
+                hashes.pop(event.get("content_hash"), None)
     return hashes
 
 
