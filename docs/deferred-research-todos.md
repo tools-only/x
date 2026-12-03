@@ -225,6 +225,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## A. ARC adapter 职责边界（主要待办）
 
+2026-12-03：Core 通用宿主与 CL/FE 域策略入口已实现并经定向脚本检查；目标分支统一类型 gate 和真实 provider 边界尚未验收。见 [变更记录](plans/2026-12-03-shared-core-cl-fe-implementation.md)。以下待办保持开放。
+
 用户明确的目标边界：狭义 adapter 是 Agent 与 ARC 环境之间的代理，向 Agent 返回环境状态，接收并执行具体 action；研究、上下文管理和执行策略由 Agent 侧承担。Agent 侧包括确定性的 runtime，不要求所有工作都由 LLM 完成。
 
 本次审查判断（后续实施前应按最新源码复核）：Python adapter/bridge 较接近这一边界；Pi ARC extension 同时集成环境工具、观测投影、context hook、研究辅助及 self-harness gate，职责混合。runner 是编排层，不应仅因 ARC 命名便视为 adapter。
@@ -281,6 +283,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 验收方向：child 能完成“假设 → 请求实验 → 新证据 → 修订结论”；父 Agent 能按需查看依据；探索中间 observation 可独立路由给 child，并衡量总 token、动作和延迟成本。
 
 ## D. 压缩后的认知连续性
+
+2026-12-03：CL 已结算 episode 的索引及 Pi `context` 折叠有脚本 hook 检查；尚未核实实际 provider 输入、未持久化实验及跨重启连续性。见 [变更记录](plans/2026-12-03-shared-core-cl-fe-implementation.md)。以下待办保持开放。
 
 2026-10-09 thin 当前机制说明：Self-Harness、上下文重建、定期整理、Analyst 及可选 Ledger/Critic 的关系见 [当前架构与完整流程](plans/2026-10-09-thin-current-architecture.md)。历史先例附原始条件、持久 Critic 研究笔记、证据截止点与实际交付分离的 revision 2 设计仍见 [主设计记录](plans/2026-10-09-lightweight-hypothesis-loop-with-critic.md)，不能视作当前 thin 已用机制。这是文档核对，不是 runtime 或真实 provider 验收；相关 B/C/D 状态不变。
 

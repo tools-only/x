@@ -20,6 +20,57 @@ class AttrDict(dict):
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_domain_policy_controls_cadence_parent_and_precheck(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=2, max_model_calls=3, evolution_arm="full"),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
+            calls: list[dict] = []
+            evaluations: list[str] = []
+
+            def runtime(payload: dict, _env: dict) -> dict:
+                calls.append(dict(payload))
+                if payload["op"] == "settle":
+                    return {"domain_policy": {"controls": {"parentSelection": "root", "editMode": "patch",
+                        "precheckTools": ["guard"]}, "evolution": {"everyNUnits": 0}}}
+                if payload["op"] == "precheck":
+                    return {"error": "unsafe candidate" if payload["code"] == "2" else ""}
+                if payload["op"] == "evolve":
+                    self.fail("disabled evolution should not consume a model call")
+                attempt = root / "run/harness/runtime-attempt.json"
+                attempt.parent.mkdir(parents=True, exist_ok=True)
+                attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
+                return {"code": str(len([call for call in calls if call["op"] == "propose"]))}
+
+            def evaluate(path: Path) -> dict:
+                evaluations.append(path.read_text())
+                return {"valid": 1, "combined_score": float(path.read_text())}
+
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+            with patch.object(runner, "_runtime", side_effect=runtime):
+                asyncio.run(runner.run(task))
+            self.assertEqual(evaluations, ["0", "1"])
+            self.assertEqual([call["code"] for call in calls if call["op"] == "propose"], ["0", "0"])
+            self.assertEqual([call["edit_mode"] for call in calls if call["op"] == "propose"], ["patch", "patch"])
+            self.assertEqual([call["code"] for call in calls if call["op"] == "precheck"], ["1", "2"])
+            result = json.loads((root / "run/result.json").read_text())
+            self.assertEqual(result["model_calls"], 2)
+            self.assertEqual(result["best_score"], 1)
+
     def test_failed_candidate_attempt_continues_and_reports_incomplete_run(self) -> None:
         import importlib
         from unittest.mock import patch

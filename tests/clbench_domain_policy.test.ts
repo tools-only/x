@@ -3,6 +3,7 @@ import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { EpisodeStore } from "../packages/cognitive-harness/src/episodic_store.ts";
 import install from "../integrations/continual_learning_bench/extension.ts";
 const policy = `// loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
@@ -29,5 +30,75 @@ test("CL executable L5 disables periodic ADAPT and indexes settled public episod
     assert.equal(JSON.parse(readFileSync(join(root, "episode-index.json"), "utf8"))[0].receiptSequence, 2);
     const context = await hooks.get("before_agent_start")({ systemPrompt: "base" }, {});
     assert.match(context.systemPrompt, /RECENT SETTLED EPISODES/);
+  } finally { for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value; }
+});
+
+test("settled episode context folds old Pi exchanges and retains current query", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-fold-"));
+  const saved = process.env.CLBENCH_RUN_ROOT;
+  process.env.CLBENCH_RUN_ROOT = root;
+  try {
+    const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook) } as any);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "first" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const action = await tools.get("submit_response").execute("first-action", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: action.details.action_id, status: "executed", episode_complete: true, feedback: "counterexample: old rule failed",
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const old = [{ role: "user", content: "## Current task query\nfirst" },
+      { role: "assistant", content: [{ type: "text", text: "private prior analysis" }] }];
+    assert.equal(hooks.get("context")({ messages: old }), undefined);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("3");
+    const current = { role: "user", content: [{ type: "text", text: "## Feedback from the task\ncounterexample: old rule failed\n## Current task query\nsecond" }] };
+    const folded = hooks.get("context")({ messages: [...old, { role: "toolResult", content: "old tool output" }, current] });
+    assert.deepEqual(folded.messages, [current]);
+    assert.match((await hooks.get("before_agent_start")({ systemPrompt: "base" })).systemPrompt, /RECENT SETTLED EPISODES/);
+  } finally { saved === undefined ? delete process.env.CLBENCH_RUN_ROOT : process.env.CLBENCH_RUN_ROOT = saved; }
+});
+
+test("episode index keeps older contradictions when the recent window fills", () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-index-"));
+  const store = new EpisodeStore(join(root, "episodes.json"), 8);
+  for (let sequence = 1; sequence <= 20; sequence++) store.append({ sequence, inputSequence: sequence * 2 - 1,
+    receiptSequence: sequence * 2, input: "query", receipt: "feedback", outcome: "executed", important: sequence === 2 });
+  assert.equal(store.list().length, 8);
+  assert.ok(store.list().some(item => item.sequence === 2));
+  assert.match(store.render(), /#2 input@3/);
+  assert.match(store.render(), /#20 input@39/);
+  assert.match(store.render(300), /#20 input@39/);
+});
+
+test("CL contradiction wakes review even when a later memory check is supported", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-contradiction-"));
+  const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2", "CLBENCH_PRIME_P3"].map(k => [k, process.env[k]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "1", CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P2: "1", CLBENCH_PRIME_P3: "1" });
+  try {
+    const tools = new Map<string, any>(), commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, command: any) => commands.set(name, command), on: () => undefined } as any);
+    const authored = await tools.get("python").execute("", { code: "@tool\ndef check_bad(args):\n    return {'status': 'counterexample', 'witness': 'bad evidence'}\n@tool\ndef check_good(args):\n    return {'status': 'supported', 'witness': 'good evidence'}" });
+    assert.equal(authored.isError, false, authored.content[0].text);
+    for (const [name, check] of [["bad", "check_bad"], ["good", "check_good"]]) {
+      const defined = await tools.get("reflect_component").execute("", { op: "define", kind: "memory", name, body: `Rule\ncheck:tool:${check}` });
+      assert.equal(defined.isError, false, defined.content[0].text);
+    }
+    const body = `// loop-policy-ts-v1
+import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,onEvents:["contradiction"]}}};}`;
+    const published = await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body });
+    assert.equal(published.isError, false, published.content[0].text);
+    const action = await tools.get("submit_response").execute("a1", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "receipt", receipt: { action_id: action.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const sync = JSON.parse(readFileSync(join(root, "sync-1.json"), "utf8"));
+    assert.equal(sync.ok, true, sync.error);
+    assert.equal(sync.adapt_due, true);
+    const checks = readFileSync(join(root, "memory-checks.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(checks.map(item => item.status), ["counterexample", "supported"]);
   } finally { for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value; }
 });

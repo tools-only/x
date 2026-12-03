@@ -278,7 +278,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     sink.write(json.dumps({"kind": "domain_policy", "after_iteration": index,
                         "source": domain_policy.get("source"), "version": domain_policy.get("version"),
                         "controls": controls, "evolution": policy_evolution}) + "\n")
-            elif policy_evolution is not None:
+            else:
                 controls = {}
                 policy_evolution = None
             if policy_evolution is not None:

@@ -787,8 +787,19 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${inline}${candidates ? `\n${candidates}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
-    if (!projectionEnabled) return;
-    const messages = event.messages.map(message => message.role === "toolResult" && settledToolCalls.has(message.toolCallId)
+    // Only trim at a known public episode boundary. The current query contains the
+    // last feedback; the episode index and component evidence remain in the system prompt.
+    const settled = episodes.list().at(-1);
+    const currentQuery = settled && lastTaskSequence > settled.receiptSequence
+      ? event.messages.findLastIndex(message => message.role === "user" &&
+          (typeof message.content === "string" ? message.content.includes("## Current task query")
+            : Array.isArray(message.content) && message.content.some(part =>
+              part.type === "text" && part.text.includes("## Current task query")))) : -1;
+    const source = currentQuery > 0 ? event.messages.slice(currentQuery) : event.messages;
+    if (currentQuery > 0) recordProcess({ type: "episode_context_fold", before: event.messages.length,
+      after: source.length, settled_receipt: settled?.receiptSequence });
+    if (!projectionEnabled) return currentQuery > 0 ? { messages: source } : undefined;
+    const messages = source.map(message => message.role === "toolResult" && settledToolCalls.has(message.toolCallId)
       && !message.isError && !message.details?.error && !message.details?.environment_error
       ? { ...message, details: { ...message.details, acted: { executed: 1 } } } : message);
     const projected = projection.project(messages, projectionThreshold);
