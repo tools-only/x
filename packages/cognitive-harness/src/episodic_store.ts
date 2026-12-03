@@ -20,12 +20,12 @@ export class EpisodeStore {
     renameSync(this.filePath + ".tmp", this.filePath);
   }
   list(): EpisodeRecord[] { return [...this.entries]; }
-  render(maxChars = 1600): string {
+  render(maxChars = 1600, sourceLog = "public-events.jsonl"): string {
     const important = this.entries.filter(item => item.important).slice(-2);
     const selected = [...new Map([...important, ...this.entries.slice(-4)]
       .map(item => [item.receiptSequence, item])).values()];
     if (!selected.length) return "";
-    const heading = "RECENT SETTLED EPISODES (full public-events.jsonl retained):\n";
+    const heading = `RECENT SETTLED EPISODES (full ${sourceLog} retained):\n`;
     // Reserve space for each selected receipt so a long early episode cannot erase
     // the latest receipt or an older contradiction from the live context.
     const perEntry = Math.max(0, Math.floor((maxChars - heading.length - selected.length) / selected.length));

@@ -619,6 +619,63 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_settled_failure_survives_in_actual_next_provider_input(self) -> None:
+        requests: list[dict] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                content = '{"changes":[]}' if requests[-1]["messages"][0]["content"].startswith("Goal:") else '{"code":"next"}'
+                body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"root": temporary, "task": "test", "history": "", "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 256,
+                    "remaining_model_calls": 1}
+
+                def invoke(op: str, **fields: object) -> dict:
+                    result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({**base, "op": op, **fields}), text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return json.loads(result.stdout)
+
+                feedback = {"iteration": 0, "candidate": "candidate_000.py", "valid": False,
+                    "score": None, "validation_diagnostic": "syntax error at line 7", "improved": False}
+                pass_result = {"pass": 1, "max_iterations": 2, "executed": 1, "new_states": 0,
+                    "failures": 1, "surprises": 0, "completed": False, "no_progress": True, "facts": ["invalid"]}
+                invoke("settle", feedback=feedback, pass_result=pass_result)
+                invoke("settle", feedback=feedback, pass_result=pass_result)
+                invoke("propose", code="current source")
+                view = requests[-1]["messages"][-1]["content"]
+                self.assertIn("syntax error at line 7", view)
+                self.assertIn("candidate_000.py", view)
+                self.assertIn("current source", view)
+                self.assertNotIn("full public-events.jsonl retained", view)
+                ledger = json.loads((Path(temporary) / "harness/fact-ledger.json").read_text())
+                episodes = json.loads((Path(temporary) / "harness/episode-index.json").read_text())
+                self.assertEqual(len(ledger), 1)
+                self.assertEqual(len(episodes), 1)
+                invoke("evolve", feedback=feedback, pass_result=pass_result)
+                self.assertIn("syntax error at line 7", requests[-1]["messages"][-1]["content"])
+                self.assertIn("history.jsonl retained", requests[-1]["messages"][-1]["content"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_compact_candidate_edit_and_empty_reply_diagnostics(self) -> None:
         requests: list[dict] = []
         replies = iter([

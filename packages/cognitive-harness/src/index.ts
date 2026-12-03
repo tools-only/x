@@ -13,3 +13,4 @@ export * from "./harness_host.ts";
 export * from "./domain_policy.ts";
 export * from "./domain_trial.ts";
 export * from "./episodic_store.ts";
+export * from "./fact_ledger.ts";

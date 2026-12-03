@@ -12,6 +12,8 @@ import { compilePolicy } from "../../packages/cognitive-harness/src/layered_orch
 import { evaluateDomainPolicy, isExecutablePolicy } from "../../packages/cognitive-harness/src/domain_policy.ts";
 import { advanceDomainTrial, type DomainTrial } from "../../packages/cognitive-harness/src/domain_trial.ts";
 import { POLICY_FORMAT, type ExactRef, type LoopView } from "../../packages/cognitive-harness/src/layered_orchestration_contract.ts";
+import { EpisodeStore } from "../../packages/cognitive-harness/src/episodic_store.ts";
+import { FactLedger } from "../../packages/cognitive-harness/src/fact_ledger.ts";
 
 type Request = {
   op: "propose" | "evolve" | "settle" | "precheck";
@@ -108,6 +110,8 @@ if (request.op === "precheck") {
   process.exit(0);
 }
 const statePath = join(request.root, "harness", "runtime-state.json");
+const episodeStore = new EpisodeStore(join(request.root, "harness", "episode-index.json"));
+const factLedger = new FactLedger(join(request.root, "harness", "fact-ledger.json"));
 const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
@@ -167,6 +171,19 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
     histories.propose.push({ role: "cycleResult", cycle_id: `candidate-${state.cycle}`,
       valid, executed: valid ? result.executed : 0, content: JSON.stringify({ facts: result.facts, decision: request.feedback?.decision }) });
     if (valid) state.cycle++;
+  }
+  if (request.feedback) {
+    const candidate = String(request.feedback.candidate ?? "unknown");
+    const diagnostic = typeof request.feedback.validation_diagnostic === "string"
+      ? request.feedback.validation_diagnostic : "";
+    const receipt = JSON.stringify({ candidate, valid: request.feedback.valid,
+      score: request.feedback.score, diagnostic: diagnostic || undefined, facts: result.facts });
+    episodeStore.append({ sequence: result.pass, inputSequence: result.pass * 2 - 1,
+      receiptSequence: result.pass * 2, input: candidate, receipt,
+      outcome: valid ? "valid" : "invalid", important: !valid });
+    if (!valid) factLedger.record({ scope: "frontier", kind: "failure",
+      key: `pass-${result.pass}`, step: result.pass,
+      text: `${candidate}: ${diagnostic || "invalid candidate; no diagnostic provided"}` });
   }
   state.evaluatedPass = result.pass;
 }
@@ -350,9 +367,11 @@ const selected = request.op === "propose" && activeUse
     && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) : visible;
 const method = prime.p3 && loop.method ? selected.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
 const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
+const settledContext = [factLedger.render({ scope: "frontier", maxChars: 600 }), episodeStore.render(900, "history.jsonl")]
+  .filter(Boolean).join("\n");
 const user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\nActive harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
-  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\nHistory:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+  ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
+  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 const apiBase = request.api_base.replace(/\/+$/, "");
 const promptComponents = prime.p4 ? selected.filter(item => item.kind === "prompt") : [];
