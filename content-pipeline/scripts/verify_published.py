@@ -2,7 +2,9 @@
 import json
 import pathlib
 import sys
+import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 LEDGER = pathlib.Path(__file__).resolve().parent.parent / "ledger" / "content-ledger.jsonl"
@@ -24,15 +26,22 @@ def live_published_events():
 
 def tweet_exists(url):
     query = urllib.parse.urlencode({"url": url})
-    request = urllib.request.Request(
-        f"https://publish.twitter.com/oembed?{query}",
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return response.status == 200
-    except Exception:
-        return False
+    for attempt in range(3):
+        request = urllib.request.Request(
+            f"https://publish.twitter.com/oembed?{query}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.status == 200
+        except urllib.error.HTTPError as error:
+            if error.code in (429, 500, 502, 503, 504):
+                time.sleep(2 ** attempt)
+                continue
+            return False
+        except (urllib.error.URLError, TimeoutError):
+            time.sleep(2 ** attempt)
+    return False
 
 
 def main():
