@@ -212,6 +212,10 @@ test("ADAPT receives complete public events through the settled boundary", async
     assert.equal(dossiers[1].process_evidence.open_findings[0].version, 1);
     assert.equal(dossiers[1].process_evidence.resources.task.input_tokens, 50);
     assert.equal(dossiers[1].process_evidence.resources.adapt.usage_complete, false);
+    assert.deepEqual(dossiers[0].decision_facts, { reviews_completed: 0, reviews_with_changes: 0,
+      consecutive_reviews_without_change: 0, consecutive_failed_public_receipts: 0, open_findings_without_followup_check: 0 });
+    assert.deepEqual(dossiers[1].decision_facts, { reviews_completed: 1, reviews_with_changes: 0,
+      consecutive_reviews_without_change: 1, consecutive_failed_public_receipts: 0, open_findings_without_followup_check: 1 });
     assert.doesNotMatch(JSON.stringify(dossiers), /private reasoning marker/);
     assert.doesNotMatch(JSON.stringify(dossiers[1]), /unsynchronized query/);
     assert.doesNotMatch(JSON.stringify(dossiers), /hidden-score-marker/);

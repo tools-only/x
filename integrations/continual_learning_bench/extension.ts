@@ -128,8 +128,25 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       .sort((left, right) => left.sequence - right.sequence);
     let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
     const evidence = reviewEvidence(processEvents, checks, reviews, findings, boundary.sequence);
+    let reviewNoChangeStreak = 0;
+    for (let index = reviews.length - 1; index >= 0 && reviews[index].decision !== "evolved"; index--) reviewNoChangeStreak++;
+    const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
+    let failedReceiptStreak = 0;
+    for (let index = pastReceipts.length - 1; index >= 0; index--) {
+      const status = (pastReceipts[index].receipt ?? pastReceipts[index]).status;
+      if (status === "rejected" || status === "environment_error") failedReceiptStreak++;
+      else break;
+    }
+    const decisionFacts = {
+      reviews_completed: reviews.length,
+      reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
+      consecutive_reviews_without_change: reviewNoChangeStreak,
+      consecutive_failed_public_receipts: failedReceiptStreak,
+      open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
+    };
     const dossier = JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
-      active_components: boundary.components, current_loop: boundary.loop, review_policy: boundary.policy, recent_public_events: boundary.recent,
+      active_components: boundary.components, current_loop: boundary.loop, review_policy: boundary.policy,
+      decision_facts: decisionFacts, recent_public_events: boundary.recent,
       process_evidence: { task_recent: processEvents.filter(event => event.sequence >= lastTaskSequence),
         ...evidence,
         recent_events: processEvents.filter(event => event.sequence < lastTaskSequence).slice(-24)

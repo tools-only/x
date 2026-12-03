@@ -24,6 +24,8 @@ A layer names what improves. A component carries that improvement into a later t
 - L4 Experiment strategy: unresolved explanations may warrant a focused comparison, a falsifiable hypothesis, or a revised strategy.
 - L5 Orchestration: repeated stalls or failures to carry findings into verification may warrant adjusting the overall loop.
 
+`decision_facts` in the dossier reports mechanical counts for these patterns: the receipt-failure streak, the review-no-change streak, and open findings without a follow-up check. Weigh the layer patterns against those observed values; the same values can support a change at any layer or `no_change`.
+
 ## Evolution Path
 
 Start with an observed error, repeated effort, or a finding that did not carry into a later decision. Check whether an existing component already covers it. If a change is worth making, choose its form and identify what it could change on the next relevant TASK turn. Use `scope="game"` for reuse across episodes in this run and `scope="level"` for episode-local material. A Python decorator uses `scope="run"` or `scope="episode"`.

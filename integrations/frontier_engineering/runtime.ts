@@ -187,6 +187,14 @@ const actionExamples = [
 ].join("\n");
 const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
 const candidateFormat = 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
+const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
+const decisionFacts = [
+  `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
+  `phase=${graph.phase}`,
+  `no_progress_streak=${state.noProgress ?? 0}`,
+  `remaining_model_calls=${request.remaining_model_calls ?? 1}`,
+  `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
+].join("; ");
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.\n${candidateFormat}${actionGuide}`
   : `Goal:
@@ -196,6 +204,7 @@ Review inputs:
 - Task describes the objective and candidate interface.
 - Latest evaluator feedback gives validity, scores, and any available diagnostics or paired baseline comparison.
 - Pass settlement and Current LoopSpec show the observed progress, current phase, and how the work is organized.
+- Decision facts report the observed pass, phase, no-progress streak, and the remaining model-call and wall-time budget.
 - History and recent messages provide earlier attempts, component changes, action receipts, and usage when recorded. Active harness shows the component bodies and versions currently in view. Previous review outcome, when present, describes the last review failure. The optional candidate decision carries the hypothesis and open questions into later review.
 
 Strategy review:
@@ -208,6 +217,7 @@ Component operations: add publishes a short snake_case name, revise updates its 
 Optimization targets:
 A layer describes what improves. A carrier describes how that improvement reaches later passes. These patterns suggest where to look:
 ${evolutionReview}
+Decision facts in the review input show whether such a pattern is currently observed and what budget remains; the same values can support a change or {"changes":[]}.
 
 Component carriers (kind):
 ${carrierGuide}
@@ -219,7 +229,7 @@ Effect review:
 When a later attempt is scored, use the history and receipts to see which version was shown or used and whether the expected action changed. Compare candidate validity, comparable scores (paired relative scores when available), and recorded effort or model usage. A score change is a clue to review alongside candidate edits and any other harness changes. Later evidence can support keeping, revising, retiring, or restoring a component. An effect can remain open when the evidence is limited.`;
 const user = request.op === "propose"
   ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\nActive harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
-  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nHistory:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\nHistory:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 const apiBase = request.api_base.replace(/\/+$/, "");
 const promptComponents = prime.p4 ? live.filter(item => item.kind === "prompt") : [];

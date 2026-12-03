@@ -504,6 +504,12 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertIn("independent view", requests[6]["messages"][-1]["content"])
                 self.assertEqual(second["settlement"]["result"]["no_progress"], True)
                 self.assertEqual(json.loads((Path(temporary) / "harness" / "runtime-state.json").read_text())["noProgress"], 2)
+                self.assertIn("Decision facts in the review input show whether such a pattern is currently observed",
+                    requests[0]["messages"][0]["content"])
+                self.assertIn("Decision facts: pass=1/4; phase=EXPLOIT; no_progress_streak=0; "
+                    "remaining_model_calls=10; remaining_wall_seconds=unmetered", requests[0]["messages"][-1]["content"])
+                self.assertIn("Decision facts: pass=3/4; phase=REFRAME; no_progress_streak=2; "
+                    "remaining_model_calls=10; remaining_wall_seconds=unmetered", requests[4]["messages"][-1]["content"])
                 final = invoke("propose", code="candidate 1")
                 self.assertEqual(final["code"], "candidate 2")
                 self.assertEqual(final["projected_chars"], 0)
