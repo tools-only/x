@@ -16,6 +16,8 @@ from typing import Any
 from frontier_eval.algorithms.base import Algorithm
 from frontier_eval.tasks.base import Task
 
+from .context import compact_history, prepare_task_context
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "integrations" / "frontier_engineering" / "runtime.ts"
@@ -39,25 +41,18 @@ class CognitiveHarnessAlgorithm(Algorithm):
         candidates = output / "candidates"
         candidates.mkdir(exist_ok=True)
         initial = task.initial_program_path().resolve()
-        context_parts: list[str] = []
         if task.NAME == "unified":
             from frontier_eval.tasks.unified.spec import load_unified_task_spec
 
             spec = load_unified_task_spec(task_cfg=self.cfg.task, repo_root=self.repo_root)
             task_doc = spec.benchmark_dir / "Task.md"
-            if task_doc.is_file():
-                context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
-            if spec.constraints_text:
-                context_parts.append(spec.constraints_text[:3000])
-            for relative in spec.agent_files:
-                allowed = spec.benchmark_dir / relative
-                if allowed.is_file() and allowed != initial and allowed.suffix.lower() in {".md", ".txt"}:
-                    context_parts.append(f"[{relative}]\n{allowed.read_text(encoding='utf-8')[:4000]}")
+            documents = [spec.benchmark_dir / relative for relative in spec.agent_files
+                         if spec.benchmark_dir / relative != initial]
+            context, review_context, context_sources = prepare_task_context(task_doc, documents, spec.constraints_text)
         else:
-            task_doc = initial.parent.parent / "Task.md"
-            if task_doc.is_file():
-                context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
-        context = "\n\n".join(context_parts)[:24000]
+            context, review_context, context_sources = prepare_task_context(initial.parent.parent / "Task.md", [], "")
+        (output / "task-context.json").write_text(json.dumps({"propose": context, "evolve": review_context,
+            "sources": context_sources}, ensure_ascii=False), encoding="utf-8")
         iterations = max(0, int(self.cfg.algorithm.iterations))
         initial_copy = candidates / f"candidate_000{initial.suffix}"
         shutil.copy2(initial, initial_copy)
@@ -175,7 +170,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     parent = next(Path(entry["path"]) for entry in archive if Path(entry["path"]).stem == selection)
                 payload = {
                     "op": "propose", "root": str(output), "task": context,
-                    "code": parent.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "code": parent.read_text(encoding="utf-8"), "history": compact_history(history),
+                    "history_format": "compact-v1", "context_sources": context_sources,
                     "edit_mode": controls.get("editMode"), "unit_id": index,
                     "allow_consult": controls.get("allowConsult", True),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
@@ -336,9 +332,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
             llm_timeout = float(self.cfg.llm.get("timeout", 60))
             evolution_timeout = float(self.cfg.algorithm.get("evolution_timeout", max(llm_timeout, 300.0)))
             review_ready = evaluated_candidates >= max(0, int(self.cfg.algorithm.get("evolution_start_after", 0)))
-            evolution_payload = {"op": "evolve" if review_ready and evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
+            evolution_payload = {"op": "evolve" if review_ready and evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": review_context,
+                               "history_format": "compact-v1", "context_sources": context_sources,
                                "code": candidate.read_text(encoding="utf-8"),
-                               "feedback": feedback, "prior_outputs": prior_outputs, "history": history.read_text(encoding="utf-8")[-8000:],
+                               "feedback": feedback, "prior_outputs": prior_outputs, "history": compact_history(history, latest_iteration=index),
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                                "max_tokens": int(self.cfg.algorithm.get("evolution_max_tokens", self.cfg.llm.max_tokens)),
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
@@ -442,12 +439,13 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "applied": evolution.get("applied", []), "loop": loop,
                             "settlement": evolution.get("settlement"), "model_calls": model_calls,
                             "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
-                            "action_receipts": evolution.get("receipts"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
+                            "action_receipts": evolution.get("receipts"), "review_id": evolution.get("review_id"),
+                            "decision": evolution.get("decision"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
                             "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
                 if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0) or (
                         policy_evolution and evolution_round >= policy_evolution.get("maxRounds", 10000)):
                     break
-                evolution_payload["history"] = history.read_text(encoding="utf-8")[-8000:]
+                evolution_payload["history"] = compact_history(history, latest_iteration=index)
 
             # A newly published/revised/retired policy governs the next candidate.
             if policy_changed:

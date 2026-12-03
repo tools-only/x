@@ -140,3 +140,77 @@ export function reduce(_e:unknown,s:null,v:LoopView):PolicyResult{return {state:
       assert.equal(low.pipeline_outputs["subagent/reviewer"].status, "skipped");
     } finally { server.close(); }
   });
+
+test("evolve uses a stable short prefix, retains current actions, and retires settled reasoning", async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-context-"));
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    const index = requests.length;
+    const output = index === 1 ? { action: { op: "read_context", name: "guide/orchestration" } }
+      : index === 3 ? { action: { op: "read_context", name: "task/Technical.md" } }
+      : { changes: [], decision: "retain the open hypothesis" };
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(output),
+      ...(index === 1 ? { reasoning_content: "CURRENT_REVIEW_REASONING" } : {}) } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { op: "evolve", api_base: `http://127.0.0.1:${(server.address() as any).port}`,
+      task: "Compact interface and constraints", context_sources: { "task/Technical.md": "FULL_TECHNICAL_DETAIL" },
+      history_format: "compact-v1", history: '{"iter":1,"metrics":{"unique_measure":441}}',
+      remaining_model_calls: 2, max_turns: 2 };
+    const feedback = { valid: true, score: 1, metrics: { unique_measure: 441 } };
+    await invoke(root, { ...base, feedback, pass_result: pass(1) });
+    assert.ok(requests[0].messages[0].content.length <= 3000);
+    assert.doesNotMatch(requests[0].messages[0].content, /Use internal thinking/);
+    assert.match(JSON.stringify(requests[1].messages), /CURRENT_REVIEW_REASONING/);
+    assert.match(JSON.stringify(requests[1].messages), /PipelineHooks/);
+    const firstState = JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8"));
+    assert.deepEqual(firstState.histories.evolve, []);
+    const components = new LayeredComponents(join(root, "harness/components"));
+    components.reflect("add", "prompt", "hint", "AUTHOR_GUIDANCE");
+    await invoke(root, { ...base, feedback: { ...feedback, valid: false, validation_diagnostic: "new counterexample" },
+      pass_result: { ...pass(2), failures: 1, no_progress: true } });
+    assert.deepEqual(requests[2].messages.slice(0, 2), requests[0].messages.slice(0, 2));
+    assert.doesNotMatch(JSON.stringify(requests[2].messages), /CURRENT_REVIEW_REASONING/);
+    assert.match(requests[2].messages.at(-1).content, /AUTHOR_GUIDANCE/);
+    assert.match(requests[2].messages.at(-1).content, /new counterexample/);
+    assert.equal(JSON.stringify(requests[2].messages).match(/unique_measure/g)?.length, 1);
+    assert.match(JSON.stringify(requests[3].messages), /FULL_TECHNICAL_DETAIL/);
+    assert.equal(requests.length, 4);
+  } finally { server.close(); }
+});
+
+test("continued evolve retains action receipts until settlement or a new pass", async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-continued-context-"));
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    const index = requests.length;
+    const output = index === 1 ? { action: { op: "read_context", name: "task/detail" } }
+      : { changes: [], continue: index === 2 || index === 4 };
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(output),
+      ...(index === 1 ? { reasoning_content: "UNFINISHED_REVIEW_REASONING" } : {}) } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { op: "evolve", api_base: `http://127.0.0.1:${(server.address() as any).port}`,
+      context_sources: { "task/detail": "CURRENT_ACTION_RECEIPT" },
+      remaining_model_calls: 2, max_turns: 2, pass_result: pass(1) };
+    const continued = await invoke(root, base);
+    assert.equal(continued.continue_evolution, true);
+    assert.ok(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve.length > 0);
+    await invoke(root, base);
+    assert.match(JSON.stringify(requests[2].messages), /CURRENT_ACTION_RECEIPT/);
+    assert.match(JSON.stringify(requests[2].messages), /UNFINISHED_REVIEW_REASONING/);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve, []);
+    await invoke(root, base);
+    await invoke(root, { ...base, pass_result: pass(2) });
+    assert.doesNotMatch(JSON.stringify(requests[4].messages), /CURRENT_ACTION_RECEIPT|UNFINISHED_REVIEW_REASONING|"continue":true/);
+    assert.equal(requests.length, 5);
+  } finally { server.close(); }
+});

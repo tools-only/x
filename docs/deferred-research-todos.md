@@ -284,6 +284,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## D. 压缩后的认知连续性
 
+2026-12-04：Frontier EnergyStorage 复盘在实际 Node 组装与本地脚本 HTTP 回放中核实：同轮动作回执可达，跨结算轮旧思考不再传输，历史反证和原文可按引用恢复。真实模型能否自主恢复、保留并使用关键证据，以及真实 token、耗时和得分收益仍未验证。见 [Frontier 变更记录](plans/2026-12-03-frontier-l5-cross-layer-pipeline.md#2026-12-04frontier-复盘输入去重与轮次隔离p0-123p1-1)。本节待办保持开放。
+
 2026-12-03：CL 已结算 episode 的索引及 Pi `context` 折叠有脚本 hook 检查；尚未核实实际 provider 输入、未持久化实验及跨重启连续性。见 [变更记录](plans/2026-12-03-shared-core-cl-fe-implementation.md)。以下待办保持开放。
 
 2026-10-09 thin 当前机制说明：Self-Harness、上下文重建、定期整理、Analyst 及可选 Ledger/Critic 的关系见 [当前架构与完整流程](plans/2026-10-09-thin-current-architecture.md)。历史先例附原始条件、持久 Critic 研究笔记、证据截止点与实际交付分离的 revision 2 设计仍见 [主设计记录](plans/2026-10-09-lightweight-hypothesis-loop-with-critic.md)，不能视作当前 thin 已用机制。这是文档核对，不是 runtime 或真实 provider 验收；相关 B/C/D 状态不变。

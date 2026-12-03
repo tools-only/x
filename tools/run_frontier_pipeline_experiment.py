@@ -18,14 +18,22 @@ def main() -> None:
     frontier = Path("/root/frontier-engineering")
     benchmark = "EnergyStorage/BatteryFastChargingProfile"
     parser = argparse.ArgumentParser()
-    parser.add_argument("--profile", choices=("matched", "throughput"), default="throughput")
+    parser.add_argument("--profile", choices=("matched", "throughput", "context-v4"), default="throughput")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     throughput = args.profile == "throughput"
-    output = (args.output or repo / f"runs/fe-energy-glm53-flash-full-20261203-l5-{args.profile}").resolve()
-    tokens, timeout = (8192, 180) if throughput else (32768, 1200)
-    review_tokens, review_timeout = (4096, 90) if throughput else (32768, 1200)
-    review_start = 1 if throughput else 0
+    context_v4 = args.profile == "context-v4"
+    default_run = ("fe-energy-glm53-flash-full-20261204-context-v4" if context_v4
+                   else f"fe-energy-glm53-flash-full-20261203-l5-{args.profile}")
+    output = (args.output or repo / "runs" / default_run).resolve()
+    if context_v4:
+        tokens, timeout = 8192, 300
+        review_tokens, review_timeout = 4096, 300
+    else:
+        tokens, timeout = (8192, 180) if throughput else (32768, 1200)
+        review_tokens, review_timeout = (4096, 90) if throughput else (32768, 1200)
+    review_start = 1 if throughput or context_v4 else 0
+    review_effort = "low" if review_start else None
     if output.exists():
         raise RuntimeError(f"output already exists: {output}")
     if find_spec("hydra") is None:
@@ -59,7 +67,9 @@ def main() -> None:
                for path in source.rglob("*") if path.is_file() and "node_modules" not in path.parts}
     env.update(PYTHONPATH=f"{source}:{frontier}", PYTHONUNBUFFERED="1")
     baseline = frontier / "benchmarks" / benchmark / "baseline/solution.py"
-    reference = repo / "runs/fe-energy-glm53-flash-full-20261203-32k/full/result.json"
+    reference_run = ("fe-energy-glm53-flash-full-20261204-context-v3" if context_v4
+                     else "fe-energy-glm53-flash-full-20261203-32k")
+    reference = repo / "runs" / reference_run / "full/result.json"
     manifest = {
         "purpose": "ordinary full-arm real-provider adoption and outcome probe; no seeded components",
         "authorization": "user requested real Frontier validation; prior unlimited-request preference retained",
@@ -76,12 +86,12 @@ def main() -> None:
         "model_parameters": {"temperature": 0.7, "max_tokens": tokens, "timeout_seconds": timeout,
                              "reasoning_effort": "low" if throughput else None,
                              "evolution_max_tokens": review_tokens, "evolution_timeout_seconds": review_timeout,
-                             "evolution_reasoning_effort": "low" if throughput else None,
+                             "evolution_reasoning_effort": review_effort,
                              "evolution_start_after": review_start,
                              "retries": 0, "max_turns": 4, "json_response": True,
                              "max_consults_per_evolution": 1},
         "comparison": {
-            "reference_run": "fe-energy-glm53-flash-full-20261203-32k",
+            "reference_run": reference_run,
             "reference_result": json.loads(reference.read_text()) if reference.exists() else None,
             "primary_measures": ["best valid raw score", "valid candidates", "parent+child tokens",
                                  "wall time", "actual pipeline selection/execution/result consumption"],
@@ -107,7 +117,9 @@ def main() -> None:
         f"paths.repo_root={frontier}", f"run.output_dir={output / 'full'}",
     ]
     if throughput:
-        command.extend(["+llm.reasoning_effort=low", "+algorithm.evolution_reasoning_effort=low"])
+        command.append("+llm.reasoning_effort=low")
+    if review_effort:
+        command.append(f"+algorithm.evolution_reasoning_effort={review_effort}")
     print(f"Starting frozen-source full arm: {output}", flush=True)
     started = time.monotonic()
     with (output / "driver-stdout.log").open("w", encoding="utf-8") as stdout, \
