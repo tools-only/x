@@ -26,17 +26,19 @@ rules and the goal by experimenting, then finish every level.
   introduce the mechanics the new level needs.
 
 ## The python tool
-Use `python` to inspect and act. Its code runs in a kernel that lives for the whole game, and these names are bound fresh at
-the start of every call:
+Use `python` to inspect and act. Temporary cell variables persist within a level and are cleared when the level changes.
+Mounted tools, `memo`, and work files survive that boundary. These live names refresh at each call and after actions:
 - `current_frame` and `previous_frame`: frames with `.ascii` (one letter per cell: {{color_legend}}; call
   `.ascii(region=(r0, c0, r1, c1))` for a crop), `.grid` (numbers
   0-15, rows of columns), `.segmentation` (a dict: `seg['nodes']` lists same-colour 4-connected objects as dicts with
   `id`, `color`, `hash`, `pixels` (a count), `boundary` as [row, col] corners, `children`; `seg['adjacency_list']`), `.level`,
   `.step`, `.state`, `.shape`.
-- `history`: every step so far; `history[i]` has `.action`, `.frame`, `.changed`, `.hash`, `.step`, `.level`, `.state`,
-  `.grid`, and `.shape`. `history[-1].frame` is the current frame. For before/after evidence use `previous_frame` or
-  `last_transition` (`.before_frame`, `.after_frame`, `.result`, `.step`, `.level`, `.changed_cells`, `.before_hash`,
-  `.after_hash`). `transitions` holds all recorded transitions.
+- `history`: observations from the current level; `history[i]` has `.action`, `.frame`, `.changed`, `.hash`, `.step`,
+  `.level`, `.state`, `.grid`, and `.shape`. `history[-1].frame` is the current frame. `transitions` contains transitions
+  within the current level. For before/after evidence use `previous_frame` or `last_transition` (`.before_frame`,
+  `.after_frame`, `.result`, `.step`, `.level`, `.changed_cells`, `.before_hash`, `.after_hash`); both are None at a
+  fresh level. `all_history` and `all_transitions` retain the whole run, including cross-level transitions. Helpers
+  taking a recorded step index, such as `frames_of(step)`, use the whole-run index.
 - `last_action`, `last_action_result`, `valid_actions`.
 - `memo`: a persistent dict for compact JSON-serializable notes and reusable state; it is checkpointed after each
   Python call and restored when the kernel restarts. Keep large grids out of it.

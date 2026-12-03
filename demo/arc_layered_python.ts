@@ -543,6 +543,11 @@ export class LayeredPython {
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const snapshot = { ...request, code: "", reset_history: true, new_history: this.history,
+        valid_actions: this.state().valid_actions, last_action_result: this.lastResult,
+        harness_state: this.harnessState(), startup_source: this.startupSource(),
+        model_source: this.scanModelSource(), claims: this.scanClaims(), lib: this.scanLib(),
+        inactive_tools: this.inactiveTools(), tool_bindings: this.toolBindings(),
+        transition_results: this.transitionResults, active_discovery: this.activeDiscovery,
         forbid_actions: true, parent_readonly_tools: true, publish_tools: false,
         plan_model: { goal: args.goal, max_nodes: args.max_nodes, max_depth: args.max_depth, timeout_s: timeoutS } };
       const run = await worker.run(snapshot, async req => {

@@ -263,6 +263,15 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
     harness = root / "harness"
     harness.mkdir(parents=True, exist_ok=True)
     env = load_project_dotenv(dotenv_root)
+    effective_env = {**env, **(extension_env or {})}
+    semantic_compaction = effective_env.get("ARC_LAYERED_COMPACTION_MODE") == "semantic"
+    if semantic_compaction and (
+        type(max_reported_tokens) is not int or not 0 < max_reported_tokens <= 2**53 - 1
+        or benchmark_only
+        or effective_env.get("PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE") == "parent_provider_requests"
+    ):
+        raise ValueError("semantic compaction requires a positive reported-token cap, budgeted mode, "
+                         "and a checkpoint scope other than parent_provider_requests")
     if watchdog_seconds is None and env.get("ARC_BENCHMARK_WATCHDOG_SECONDS"):
         watchdog_seconds = float(env["ARC_BENCHMARK_WATCHDOG_SECONDS"])
     if watchdog_max_tokens is None and env.get("ARC_BENCHMARK_WATCHDOG_TOKENS"):
@@ -302,9 +311,6 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         if agent_dir is None:
             agent_dir = root / ".pi-agent"
             agent_dir.mkdir(exist_ok=True)
-            semantic_compaction = ((extension_env or {}).get("ARC_LAYERED_COMPACTION_MODE") == "semantic"
-                                   and max_reported_tokens is not None and not benchmark_only
-                                   and pi_env.get("PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE") != "parent_provider_requests")
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": semantic_compaction}}) + "\n", encoding="utf-8")
             if provider_extension is None:
                 settings = resolve_model_settings(env)
@@ -369,9 +375,11 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
                                 event_projector=lambda event: None if event.get("type") == "message_update" else event).start()
 
         kernel = start_kernel()
-        # RPC set_auto_compaction writes the agent dir's settings.json, which may be the user's own profile. The extension
-        # cancels every compaction instead.
+        # Do not toggle a user-supplied agent directory's persistent settings via RPC.
+        # Semantic mode must have a usable native path because its normal context is append-only.
         pi_state = kernel.send("get_state").get("data", {})
+        if semantic_compaction and pi_state.get("autoCompactionEnabled") is not True:
+            raise ValueError("semantic compaction requires native auto-compaction enabled in the selected agent directory")
         summary["pi"] = {"auto_compaction_setting": pi_state.get("autoCompactionEnabled"), "thinking": pi_state.get("thinkingLevel"),
                          "context_window": (pi_state.get("model") or {}).get("contextWindow")}
 

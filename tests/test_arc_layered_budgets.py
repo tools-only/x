@@ -42,7 +42,7 @@ def runner_rig(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_git_snapshot", lambda root: None)
     monkeypatch.setattr("autoresearch_pi.arc_layered_support._get_json", lambda *args, **kwargs: {"status": "ready"})
 
-    def run(*, stage="progress", **budgets):
+    def run(*, stage="progress", auto_compaction=False, **budgets):
         class FakeKernel:
             stderr_tail = ""
 
@@ -59,7 +59,7 @@ def runner_rig(monkeypatch, tmp_path):
 
             def send(self, command):
                 assert command == "get_state"
-                return {"data": {"autoCompactionEnabled": False, "model": {"contextWindow": 102400}}}
+                return {"data": {"autoCompactionEnabled": auto_compaction, "model": {"contextWindow": 102400}}}
 
             def prompt(self, prompt, **kwargs):
                 self.aborted = False
@@ -101,6 +101,52 @@ def runner_rig(monkeypatch, tmp_path):
         return json.loads(path.read_text(encoding="utf-8")), json.loads((root / "run-config.json").read_text(encoding="utf-8"))
 
     return run, observed
+
+
+@pytest.mark.parametrize("budgets, scope", [
+    ({"max_reported_tokens": None}, None),
+    ({"max_reported_tokens": 0}, None),
+    ({"max_reported_tokens": -1}, None),
+    ({"max_reported_tokens": 20000, "benchmark_only": True}, None),
+    ({"max_reported_tokens": 20000}, "parent_provider_requests"),
+])
+def test_semantic_compaction_rejects_unavailable_budget_path_before_bridge(runner_rig, monkeypatch, budgets, scope):
+    run, observed = runner_rig
+    monkeypatch.setattr(runner, "load_project_dotenv", lambda root: (
+        {"PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE": scope} if scope else {}))
+    with pytest.raises(ValueError, match="semantic compaction"):
+        run(extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic"}, **budgets)
+    assert observed.bridge_limits == []
+    assert observed.kernels == []
+
+
+def test_semantic_compaction_checks_effective_checkpoint_override_before_bridge(runner_rig):
+    run, observed = runner_rig
+    with pytest.raises(ValueError, match="semantic compaction"):
+        run(max_reported_tokens=20000, extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic",
+            "PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE": "parent_provider_requests"})
+    assert observed.bridge_limits == []
+
+
+def test_semantic_compaction_refuses_disabled_native_setting_without_gameplay(runner_rig):
+    run, observed = runner_rig
+    summary, _ = run(max_reported_tokens=20000,
+                     extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic"})
+    assert summary["stop_reason"] == "runner_error"
+    assert "semantic compaction" in summary["error"]
+    assert observed.kernels[0].prompts == []
+    assert observed.kernels[0].closed
+
+
+def test_semantic_compaction_allows_measured_enabled_native_path(runner_rig):
+    run, observed = runner_rig
+    summary, _ = run(wall_seconds=None, max_reported_tokens=20000, auto_compaction=True,
+                     extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic"})
+    assert summary["stop_reason"] == "budget_exhausted"
+    assert observed.kernels[0].prompts
+    agent_dir = observed.kernels[0].env["PI_CODING_AGENT_DIR"]
+    from pathlib import Path
+    assert json.loads((Path(agent_dir) / "settings.json").read_text(encoding="utf-8"))["compaction"]["enabled"] is True
 
 
 @pytest.mark.parametrize("stage", ["prompt", "events"])

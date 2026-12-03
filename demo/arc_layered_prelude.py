@@ -767,6 +767,14 @@ def _frame(entry):
     return Frame(entry["raw"], entry["grids"], entry["numeric"])
 
 
+def _mounted_names():
+    names = {name for name, entry in (_S.get("lib") or {}).items() if entry.get("module") is not None}
+    model = _S.get("model") or {}
+    if model.get("source") and not model.get("error"):
+        names.add("model")
+    return names
+
+
 def _bind():
     ns = _S["ns"]
     level = _H[-1]["raw"]["level"]
@@ -774,7 +782,10 @@ def _bind():
     if previous_level is not None and previous_level != level:
         # Only Agent-created cell names are ephemeral. Preserve runtime bindings,
         # persistent memo, mounted tools and their modules across the boundary.
-        for name in _S.get("temporary_names", ()):
+        temporary = set(_S.get("temporary_names", ()))
+        if "cell_reserved_names" in _S:
+            temporary.update(set(ns) - _S["cell_reserved_names"])
+        for name in temporary - _mounted_names():
             ns.pop(name, None)
         _S.pop("temporary_names", None)
     _S["bound_level"] = level
@@ -789,9 +800,10 @@ def _bind():
                 last_action=last.action if last else None, last_action_result=dict(_S["last_result"]),
                 valid_actions=list(_S["valid"]), harness_state=harness)
     ns.update(live)
-    for entry in (_S.get("lib") or {}).values():
+    for name, entry in (_S.get("lib") or {}).items():
         mod = entry.get("module")
         if mod is not None:
+            ns.setdefault(name, mod)
             mod.__dict__.update(live)
     for mod in list(sys.modules.values()):
         if str(getattr(mod, "__file__", "")).startswith("work/lib/"):
@@ -1014,7 +1026,7 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                     if guard_status != "unknown":
                         guard_predicted = model["render"](guard_next)
                 elif "predict" in forecast:
-                    guard_predicted, guard_status = forecast["predict"], "ok"
+                    guard_predicted = forecast["predict"]
                 else:
                     guard_status = "unknown"
             except BaseException as exc:
@@ -1090,7 +1102,8 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                     ": " + guard_error[:120] if guard_error else "")
                 break
             difference = _model_differences(guard_predicted, _H[-1]["grids"][-1], before["grids"][-1])
-            status_error = _model_status_error(guard_status, before, _H[-1])
+            status_error = (_model_status_error(guard_status, before, _H[-1])
+                            if _S["model"]["mode"] == "state" else None)
             if difference.get("error") or difference["diff_count"] or status_error:
                 reason = "world_model_mismatch"
                 _rpc({"t": "model_stop", "reason": reason})
@@ -1962,10 +1975,14 @@ def trial_at(k, fn, *args):
 
 
 def _build_trial_globals(k):
-    history = [HistoryEntry(e["action"], _frame(e), e["changed"], e["hash"]) for e in _H[:k + 1]]
-    transitions = [Transition(t["action"], _frame(t["before"]), _frame(t["after"]), dict(t["result"])) for t in _T[:k]]
+    all_history = [HistoryEntry(e["action"], _frame(e), e["changed"], e["hash"]) for e in _H[:k + 1]]
+    all_transitions = [Transition(t["action"], _frame(t["before"]), _frame(t["after"]), dict(t["result"])) for t in _T[:k]]
+    level = all_history[-1].level
+    history = [entry for entry in all_history if entry.level == level]
+    transitions = [entry for entry in all_transitions if entry.before_frame.level == level and entry.after_frame.level == level]
     last = transitions[-1] if transitions else None
-    return dict(history=history, transitions=transitions, current_frame=history[-1].frame,
+    return dict(history=history, transitions=transitions, all_history=all_history, all_transitions=all_transitions,
+                current_frame=history[-1].frame,
                 previous_frame=last.before_frame if last else None, last_transition=last,
                 last_action=last.action if last else None, last_action_result=last.result if last else {},
                 diff=diff, ascii=ascii, gameplay_changed=gameplay_changed, segment=segment)
@@ -2475,7 +2492,8 @@ def _cell(req):
                 "decorated_tools": [], "type_card": _build_type_card(ns),
                 "model": _model_summary()}
     ns.pop("result", None)
-    reserved_names = set(ns)
+    reserved_names = set(ns) - set(_S.get("temporary_names", ()))
+    _S["cell_reserved_names"] = reserved_names
     out, value, error = io.StringIO(), None, None
     startup_note = _S.pop("startup_error", None)
     if startup_note:
@@ -2497,6 +2515,7 @@ def _cell(req):
         decorated = _extract_decorated_tools(tree, req["code"])
         if decorated and _S.get("parent_readonly_tools") and not _S.get("publish_tools"):
             raise PermissionError("Only boundary evolution can publish @tool")
+        reserved_names.update(name for name, _ in decorated)
         prior_names = {name: (name in ns, ns.get(name)) for name, _ in decorated}
         prior_modules = {name: (name in sys.modules, sys.modules.get(name)) for name, _ in decorated}
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
@@ -2531,7 +2550,8 @@ def _cell(req):
         error = "".join(traceback.format_list(frames)) + "%s: %s" % (type(problem).__name__, problem)
         hint = _introspective_hint(problem, ns)
         if hint: error += "\n" + hint
-    _S.setdefault("temporary_names", set()).update(set(ns) - reserved_names - set(mounted_decorated))
+    _S.setdefault("temporary_names", set()).update(set(ns) - _S.pop("cell_reserved_names"))
+    _S["temporary_names"].difference_update(_mounted_names())
     memo = ns.get("memo")
     if isinstance(memo, dict):
         serializable = {}

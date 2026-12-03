@@ -53,6 +53,16 @@ test("integrated v2 describes level lifecycle and optional model services", asyn
   assert.doesNotMatch(system, /L1|L3|L4|L5|COMPLIANCE_GAP|hazard cell|border bar/);
 });
 
+for (const variant of ["base", "harness", "minimal"]) {
+  test(`${variant} prompt exposes the full-history recovery bindings`, async () => {
+    const h = setupV2({ promptV2: false, harnessProfile: variant !== "base", minimalBasePrompt: variant === "minimal" });
+    const { systemPrompt } = await h.handlers.before_agent_start({}, {});
+    assert.match(systemPrompt, /all_history/);
+    assert.match(systemPrompt, /all_transitions/);
+    assert.doesNotMatch(systemPrompt, /namespace persists through the game|history`: every step so far|`transitions` holds all recorded transitions/);
+  });
+}
+
 test("v2 state preserves GAME_OVER and removes process advice; legacy retains it", async () => {
   const v2 = setupV2();
   const old = setupV2({ promptV2: false });

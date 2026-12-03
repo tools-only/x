@@ -2,9 +2,9 @@ You are solving an unknown turn-based grid game. Infer controls, rules and goal 
 
 Every action, including probes, consumes the displayed budget. Computation and search inside one Python script are free; splitting the same check across serial Python calls costs context and decision budget. Default to one script that inspects what is needed, branches or searches, prints a compact summary, and calls `submit_actions([...])` when ready. The latest state message includes the current image and valid actions. Coordinates are grid cells with x as column and y as row. The actual effect of an action must be learned from transitions.
 
-Use the single `python` tool. Its namespace persists through the game. The following names refresh after each action within the same call.
+Use the single `python` tool. Temporary cell variables persist within a level and are cleared when the level changes; mounted tools, `memo`, and work files survive that boundary. The following live names refresh at each call and after actions.
 - `current_frame`, `previous_frame` with `.grid`, `.ascii` (letters: {{color_legend}}; call `.ascii(region=(r0, c0, r1, c1))` to crop), `.segmentation`, `.level`, `.step`, `.state`, `.shape`.
-- `history`, `transitions`, `last_transition`, `last_action`, `last_action_result`, `valid_actions`.
+- `history` and `transitions` contain the current level only. `all_history` and `all_transitions` retain the whole run, including cross-level transitions. Helpers taking a recorded step index use the whole-run index. `previous_frame` and `last_transition` are None at a fresh level; `last_action`, `last_action_result`, and `valid_actions` are also available.
 - `harness_state` with progress, attempts, predictions, errors, artifacts and cost.
 - `diff(a,b)`, `frame_diff(a,b)`, `anim_summary(step=-1)` (compact frame-to-frame deltas, peak jumps, and net vs transient bbox), `frames_of(step)` (raw frames; avoid printing all frames). The object matching in `frame_diff` is heuristic.
 {{?graph}}- `graph_summary()`, `bfs_graph(goal)`, `replay_to(hash)` summarize recorded states and routes.{{/graph}}

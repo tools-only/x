@@ -52,6 +52,96 @@ test("win transitions preserve actual pre-action and post-action frames at a lev
   } finally { python.close(); }
 });
 
+test("a library mounted in a cell stays callable after the next level boundary", async () => {
+  const { python } = await session();
+  try {
+    const created = await python.run("with open('work/lib/level_probe.py', 'w') as f:\n    f.write('def level_probe(): return current_frame.level\\n')\nprint(level_probe())");
+    assert.equal(created.error, undefined);
+    assert.match(created.text, /^1\b/);
+    await python.run("submit_actions(['UP', 'UP'])");
+    const continued = await python.run("print(level_probe())");
+    assert.equal(continued.error, undefined);
+    assert.match(continued.text, /^2\b/);
+  } finally { python.close(); }
+});
+
+test("unchanged mounted libraries restore a missing namespace binding", async () => {
+  const { python } = await session();
+  try {
+    await python.run("with open('work/lib/level_probe.py', 'w') as f:\n    f.write('def level_probe(): return current_frame.level\\n')\ndel level_probe");
+    const continued = await python.run("print(level_probe())");
+    assert.equal(continued.error, undefined);
+    assert.match(continued.text, /^1\b/);
+  } finally { python.close(); }
+});
+
+test("same-cell level reset retires earlier names and preserves names created afterward", async () => {
+  const { python } = await session();
+  try {
+    await python.run("old = current_frame\nreused = current_frame\nmemo['kept'] = 'evidence'");
+    const crossed = await python.run([
+      "scratch = current_frame",
+      "submit_actions(['UP', 'UP'])",
+      "print('retired', 'scratch' in globals(), 'old' in globals(), 'reused' in globals())",
+      "fresh = current_frame.level",
+      "reused = current_frame.level",
+    ].join("\n"));
+    assert.equal(crossed.error, undefined);
+    assert.match(crossed.text, /retired False False False/);
+    const next = await python.run("print('scratch' in globals(), fresh, reused, memo['kept'], len(history), len(all_history))");
+    assert.equal(next.error, undefined);
+    assert.match(next.text, /^False 2 2 evidence 1 3\b/);
+  } finally { python.close(); }
+});
+
+test("trial_at uses level-local views inside an explicit whole-run prefix", async () => {
+  const { python } = await session();
+  try {
+    await python.run("submit_actions(['UP', 'UP'])");
+    await python.run("submit_actions('DOWN')");
+    const checked = await python.run("def prefix_probe():\n    return current_frame.level, len(history), len(transitions), len(all_history), len(all_transitions)\nprint(trial_at(3, prefix_probe))", undefined, { forbidActions: true });
+    assert.equal(checked.error, undefined);
+    assert.match(checked.text, /^\(2, 2, 1, 4, 3\)/);
+  } finally { python.close(); }
+});
+
+for (const preflight of [false, true]) {
+  test(`publication trials a ${preflight ? "preflight" : "zero-argument"} tool at the current global observation`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "layered-publication-prefix-"));
+    const { python, bridge } = await session({ workDir: join(root, "work") });
+    const { installLayered } = await import("../demo/arc_layered_extension.ts");
+    const handlers: Record<string, any> = {}, tools: Record<string, any> = {};
+    const pi: any = { on: (name: string, fn: any) => { handlers[name] = fn; },
+      registerTool: (tool: any) => { tools[tool.name] = tool; },
+      sendMessage() {}, appendEntry() {}, getActiveTools: () => Object.keys(tools), setActiveTools() {} };
+    const trials: any[] = [];
+    const run = python.run.bind(python);
+    python.run = async (...args: Parameters<typeof run>) => {
+      const result = await run(...args);
+      if (args[0].startsWith("trial_at(")) trials.push(...result.trialCalls ?? []);
+      return result;
+    };
+    try {
+      await python.run("submit_actions(['UP', 'UP'])");
+      installLayered(pi, python, { root, harnessProfile: true, primeP1: true, evolution: false,
+        noImage: true, boardInventory: false, consult: false, scale: 4, gridLines: false,
+        contextTarget: 0, idleContinuations: 2, segmentSeconds: 600, segmentTokens: 100000,
+        maxActionsPerCall: 16, outputTokens: 0, stuckAfter: 16, foldAfter: 0, compactMargin: 0,
+        notebook: false, reminder: false } as any);
+      await handlers.before_agent_start({}, { sessionManager: { getEntries: () => [] } });
+      const code = preflight
+        ? "# role: preflight\n@tool\ndef prefix_probe(frame, action):\n    return {'allow': frame.level == current_frame.level, 'level': current_frame.level}"
+        : "@tool\ndef prefix_probe():\n    return {'level': current_frame.level}";
+      const published = await tools.python.execute("publish", { code }, undefined, undefined, {});
+      assert.equal(published.isError, undefined, JSON.stringify(published.content));
+      assert.equal(trials.length, 1);
+      assert.equal(trials[0].index, 2);
+      assert.deepEqual(trials[0].output, preflight ? { allow: true, level: 2 } : { level: 2 });
+      assert.equal(bridge.used, 2, "read-only publication never advances the environment");
+    } finally { python.close(); }
+  });
+}
+
 test("completion checks accept a saved frame comparison and keep tool calls read-only", async () => {
   const { python, bridge } = await session();
   try {
@@ -471,6 +561,45 @@ test("world model mismatch stops an action batch at its first contradicted frame
   } finally { python.close(); }
 });
 
+for (const terminal of ["level_change", "WIN", "GAME_OVER"]) {
+  test(`direct prediction guard accepts an exact frame on ${terminal}`, async () => {
+    const workDir = join(mkdtempSync(join(tmpdir(), "layered-direct-terminal-")), "work");
+    const { python, bridge } = await session({ workDir });
+    writeFileSync(join(workDir, "model.py"), "def predict(frame, action): return frame.grid\n");
+    try {
+      await python.run("submit_actions('DOWN')");
+      assert.match((await python.run("print(test_world_model())")).text, /'passed': True/);
+      const act = bridge.act.bind(bridge);
+      bridge.act = async payload => {
+        const frame = await act(payload);
+        return { ...frame, state: terminal === "level_change" ? "NOT_FINISHED" : terminal,
+          levels_completed: terminal === "WIN" ? 2 : terminal === "level_change" ? 1 : 0 };
+      };
+      const stopped = await python.run("print(submit_actions('DOWN'))");
+      assert.equal(stopped.error, undefined);
+      assert.equal(stopped.acted?.executed, 1);
+      assert.equal(stopped.acted?.stop_reason, terminal === "WIN" ? "win" : terminal === "GAME_OVER" ? "game_over" : "level_change");
+      assert.doesNotMatch(stopped.text, /world_model_mismatch/);
+      assert.equal(bridge.used, 2);
+    } finally { python.close(); }
+  });
+}
+
+test("direct prediction guard still rejects an incorrect terminal frame", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-direct-mismatch-")), "work");
+  const { python, bridge } = await session({ workDir });
+  writeFileSync(join(workDir, "model.py"), "def predict(frame, action): return frame.grid\n");
+  try {
+    await python.run("submit_actions('DOWN')");
+    assert.match((await python.run("print(test_world_model())")).text, /'passed': True/);
+    const act = bridge.act.bind(bridge);
+    bridge.act = async payload => ({ ...await act(payload), state: "GAME_OVER" });
+    const stopped = await python.run("print(submit_actions('UP'))");
+    assert.equal(stopped.acted?.stop_reason, "world_model_mismatch");
+    assert.match(stopped.text, /diff_count=2/);
+  } finally { python.close(); }
+});
+
 test("world model unknown permits one probe and a stale model cannot keep its old guard", async () => {
   const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-unknown-")), "work");
   const { python, bridge } = await session({ workDir });
@@ -516,6 +645,48 @@ test("bounded world model search returns an Agent-chosen plan without environmen
     assert.equal(bridge.used, 1);
     const limited = await python.run("print(plan_with_model(max_nodes=1, max_depth=1, timeout_s=1))");
     assert.match(limited.text, /'found': False.*'reason': 'node_limit'/);
+    assert.equal(bridge.used, 1);
+  } finally { python.close(); }
+});
+
+for (const existing of [false, true]) {
+  test(`world model planner uses ${existing ? "revised" : "new"} model written in the same cell`, async () => {
+    const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-live-")), "work");
+    const { python, bridge } = await session({ workDir });
+    const source = [
+      "def initial_state(frame): return tuple(tuple(row) for row in frame.grid)",
+      "def step(state, action): return (state, 'win' if action == 'UP' else 'ok')",
+      "def render(state): return state",
+    ].join("\n");
+    if (existing) writeFileSync(join(workDir, "model.py"), source.replace("'win' if action == 'UP' else 'ok'", "'ok'"));
+    try {
+      await python.run("submit_actions('DOWN')");
+      const planned = await python.run(`with open('work/model.py', 'w') as f:\n    f.write(${JSON.stringify(source)})\nprint(plan_with_model(max_nodes=20, timeout_s=2))`);
+      assert.equal(planned.error, undefined);
+      assert.match(planned.text, /'found': True.*'actions': \['UP'\]/);
+      assert.equal(bridge.used, 1, "search never executes the plan");
+    } finally { python.close(); }
+  });
+}
+
+test("world model planner reloads a dependency revised in the same cell", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-model-dependency-")), "work");
+  const { python, bridge } = await session({ workDir });
+  mkdirSync(join(workDir, "lib"), { recursive: true });
+  writeFileSync(join(workDir, "lib", "horizon.py"), "HORIZON = 2\n");
+  writeFileSync(join(workDir, "model.py"), [
+    "import horizon",
+    "def initial_state(frame): return (tuple(tuple(row) for row in frame.grid), 0)",
+    "def step(state, action):",
+    "    grid, count = state",
+    "    return ((grid, count + 1), 'win' if count + 1 >= horizon.HORIZON else 'ok') if action == 'UP' else (state, 'ok')",
+    "def render(state): return state[0]",
+  ].join("\n"));
+  try {
+    await python.run("submit_actions('DOWN')");
+    const planned = await python.run("with open('work/lib/horizon.py', 'w') as f:\n    f.write('HORIZON = 1\\n')\nprint(plan_with_model(max_nodes=20, timeout_s=2))");
+    assert.equal(planned.error, undefined);
+    assert.match(planned.text, /'found': True.*'actions': \['UP'\]/);
     assert.equal(bridge.used, 1);
   } finally { python.close(); }
 });

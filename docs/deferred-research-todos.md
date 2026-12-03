@@ -229,6 +229,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 本次审查判断（后续实施前应按最新源码复核）：Python adapter/bridge 较接近这一边界；Pi ARC extension 同时集成环境工具、观测投影、context hook、研究辅助及 self-harness gate，职责混合。runner 是编排层，不应仅因 ARC 命名便视为 adapter。
 
+2026-12-03 layered S0–S3 集成评审修复：已用合成观测和实际本地 CPython 复现并修正发布试运行的全局索引、试运行/实时关内历史视图，以及跨关临时名称与已挂载库的生命周期；没有改动环境 adapter 的行动语义。全链路真实 Pi/Provider、自主采用与收益仍未验证，本节清单保持开放。见[同一集成记录](plans/2026-12-02-layered-s0-s3-parallel-loop.md#review-fix-pass--2026-12-03)。
+
 - [ ] 明确 environment adapter、Agent runtime、Agent policy/research 的模块契约和依赖方向。
 - [ ] 将模型/provider 配置（如 `resolve_model_settings`）归入 runner/config。
 - [ ] 梳理 Pi ARC extension：重复状态读取投影与 action-cycle 边界已实现于 `demo/arc_layered_extension.ts`（2026-11-29）；`runs/a0-fold-real-20261129-r1/` 观测到机制生效但无对照收益（`docs/reports/2026-11-29-layered-a0-fold-cycle.md`）。历史 frame 移除、checkpoint 和 session 恢复仍待处理。
@@ -285,6 +287,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 2026-10-09 thin 当前机制说明：Self-Harness、上下文重建、定期整理、Analyst 及可选 Ledger/Critic 的关系见 [当前架构与完整流程](plans/2026-10-09-thin-current-architecture.md)。历史先例附原始条件、持久 Critic 研究笔记、证据截止点与实际交付分离的 revision 2 设计仍见 [主设计记录](plans/2026-10-09-lightweight-hypothesis-loop-with-critic.md)，不能视作当前 thin 已用机制。这是文档核对，不是 runtime 或真实 provider 验收；相关 B/C/D 状态不变。
 
 已讨论的风险：原文落盘可恢复，不代表后续模型输入仍保有旧推理；只保留 archive marker 不能保证关键认识延续。已有 task checkpoint、memory、findings 和 context lifecycle，具体运行是否启用及其阈值需重新核实。
+
+2026-12-03 layered 集成补记：语义模式缺少可计量预算、处于 benchmark 模式、命中排除 checkpoint scope，或 native auto-compaction 未开启时，现在显式拒绝启动游戏；三个非 v2 提示也已对齐关内历史与显式全局恢复绑定。仅功能/局部接线检查通过，压缩后的实际 provider 输入、反证保留与后续决策没有新增真实证据，本节清单继续开放。见[同一集成记录](plans/2026-12-02-layered-s0-s3-parallel-loop.md#review-fix-pass--2026-12-03)。
 
 - [ ] 联合检查通用 lifecycle、ARC frame projection、Pi 原生 auto-compaction 和 session rotation 的作用顺序及实际 provider 输入；不能只检查一个字符上限。
 - [ ] 验证当前配置下关键假设、已排除解释、未完成实验及决策理由是否跨压缩/恢复保留。

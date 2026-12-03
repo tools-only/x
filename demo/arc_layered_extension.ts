@@ -798,8 +798,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       let trial = trials.find(row => row.name === name && row.ok && row.output !== undefined);
       if (!trial) {
         const trialCode = isPreflight
-          ? `trial_at(len(history) - 1, ${name}, current_frame, {"action": (valid_actions[0] if valid_actions else "UP")})`
-          : `trial_at(len(history) - 1, ${name})`;
+          ? `trial_at(len(all_history) - 1, ${name}, current_frame, {"action": (valid_actions[0] if valid_actions else "UP")})`
+          : `trial_at(len(all_history) - 1, ${name})`;
         // TASK cannot call trial_at itself. Reuse its isolated read-only evaluator at publication.
         const checked = await python.run(trialCode, signal,
           { forbidActions: true, parentReadonlyTools: true });
