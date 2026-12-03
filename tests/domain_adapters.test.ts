@@ -13,6 +13,13 @@ test("shared trial settles scored, failed, and unscored domain units", () => {
   assert.equal(advanceDomainTrial({ ...base, baseline: 1 }, { valid: true, progress: 0.5, failures: 0, contradictions: 0, costCalls: 0 }).trial.remaining, 1);
   assert.equal(advanceDomainTrial(advanceDomainTrial({ ...base, baseline: 1 }, { valid: false, failures: 1, contradictions: 0, costCalls: 0 }).trial,
     { valid: false, failures: 1, contradictions: 0, costCalls: 0 }).verdict, "rolled_back");
+  const improved = advanceDomainTrial({ ...base, baseline: 1 },
+    { valid: true, progress: 1.1, failures: 0, contradictions: 0, costCalls: 0 }).trial;
+  assert.equal(advanceDomainTrial(improved,
+    { valid: true, progress: 0.6, failures: 0, contradictions: 0, costCalls: 0 }).verdict, "promoted");
+  assert.equal(advanceDomainTrial(advanceDomainTrial({ ...base, baseline: 1 },
+    { valid: true, progress: 0.7, failures: 0, contradictions: 0, costCalls: 0 }).trial,
+    { valid: true, progress: 0.8, failures: 0, contradictions: 0, costCalls: 0 }).verdict, "rolled_back");
 });
 
 test("shared episode index remains bounded and preserves source references", () => {

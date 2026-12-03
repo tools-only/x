@@ -483,7 +483,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
           } else witness = "check must return supported, counterexample, or unknown";
         }
         const record = { sequence, memory: item.name, version: item.version, status, witness: witness.slice(0, 500) };
-        latestCheck = record;
+        if (status === "counterexample" || latestCheck?.sequence !== sequence) latestCheck = record;
         writeFileSync(resolve(root, "memory-checks.jsonl"), JSON.stringify(record) + "\n", { flag: "a" });
         components.recordInvocation("memory", item.name, cycle, cycle, { ok: status === "supported", witness: `${status}: ${witness}` });
         if (status === "counterexample") components.markStatus("memory", item.name, "contradicted");
@@ -575,9 +575,10 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         let orchestration = candidate && eligible(candidate) ? candidate : undefined;
         const receipt = event.receipt ?? event;
         const failed = ["rejected", "environment_error"].includes(receipt.status);
+        const contradicted = latestCheck?.sequence === sequence && latestCheck.status === "counterexample";
         if (domainTrial) {
           const checked = advanceDomainTrial(domainTrial, { valid: !failed,
-            failures: Number(failed), contradictions: Number(latestCheck?.status === "counterexample"), costCalls: 0 });
+            failures: Number(failed), contradictions: Number(contradicted), costCalls: 0 });
           domainTrial = checked.verdict ? undefined : checked.trial;
           if (checked.verdict === "rolled_back") {
             const source = checked.trial.source;
@@ -635,7 +636,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         } else activePolicy = undefined;
         const due = !receipt.run_complete && process.env.CLBENCH_EVOLUTION === "1" &&
           (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed
-            || activePolicy?.evolution?.onEvents?.includes("contradiction") && latestCheck?.status === "counterexample");
+            || activePolicy?.evolution?.onEvents?.includes("contradiction") && contradicted);
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due };
         writeFileSync(resolve(root, "orchestration-decisions.jsonl"), JSON.stringify(decision) + "\n", { flag: "a" });

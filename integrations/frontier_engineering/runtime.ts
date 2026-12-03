@@ -111,6 +111,7 @@ const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number; trialSettledPass?: number; domainTrial?: DomainTrial;
+  policyEvaluation?: { pass: number; hash: string; result: Record<string, unknown> };
   activeUse?: { source: ExactRef; refs: ExactRef[] } } : {};
 const requestId = `${Date.now()}-${process.pid}`;
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
@@ -191,6 +192,9 @@ if (request.op === "settle") {
   const activeOrchestration = prime.p3 ? components.list("orchestration").find(item => !item.retired && item.status !== "dormant") : undefined;
   if (activeOrchestration && isExecutablePolicy(activeOrchestration.body) && request.feedback && request.pass_result) {
     try {
+      if (state.policyEvaluation?.pass === request.pass_result.pass && state.policyEvaluation.hash === activeOrchestration.hash) {
+        domainPolicy = state.policyEvaluation.result;
+      } else {
       const refs: ExactRef[] = components.list().filter(item => !item.retired && item.status !== "dormant" && item.status !== "quarantined")
         .map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
       const view: LoopView = { level: 0, pass: request.pass_result.pass, unitIndex: request.pass_result.pass,
@@ -218,18 +222,21 @@ if (request.op === "settle") {
         || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
         || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
         || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools)
-          || controls.precheckTools.some(name => typeof name !== "string" || !refs.some(ref => ref.kind === "tool" && ref.name === name))))
+          || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name))))
         throw Error("invalid Frontier policy controls");
       state.activeUse = { source: { kind: "orchestration", name: activeOrchestration.name,
         version: activeOrchestration.version, hash: activeOrchestration.hash },
         refs: [...effective.use.memory, ...effective.use.skill, ...effective.use.prompt,
           ...effective.use.tools.componentAllow, ...effective.use.subagent.offer] };
       domainPolicy = { evolution: effective.evolution, controls, source: activeOrchestration.name, version: activeOrchestration.version };
+      state.policyEvaluation = { pass: request.pass_result.pass, hash: activeOrchestration.hash, result: domainPolicy };
       components.recordInvocation("orchestration", activeOrchestration.name, 0, request.pass_result.pass, { ok: true });
+      }
     } catch (error) {
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_error", error: String(error) }) + "\n");
       delete state.activeUse;
       domainPolicy = { evolution: null, controls: {} };
+      state.policyEvaluation = { pass: request.pass_result.pass, hash: activeOrchestration.hash, result: domainPolicy };
     }
   } else delete state.activeUse;
   writeFileSync(statePath, JSON.stringify(state));
@@ -655,6 +662,7 @@ if (request.op === "evolve") {
     state.domainTrial = stagedTrial;
   } else if (applied.some(item => item.kind === "orchestration")) delete state.domainTrial;
   if (applied.some(item => item.kind === "orchestration")) delete state.activeUse;
+  if (applied.some(item => item.kind === "orchestration")) delete state.policyEvaluation;
   if (output.continue !== true) {
     transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
       content: JSON.stringify({ applied }) });
