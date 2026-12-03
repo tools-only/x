@@ -9,14 +9,15 @@ export const isExecutablePolicy = (body: string) => body.trimStart().startsWith(
 
 export async function evaluateDomainPolicy(input: {
   body: string; source: ExactRef; eventId: number; view: LoopView;
+  preview?: boolean; validate?: (policy: EffectivePolicy) => void;
   statePath: string; eligible: ExactRef[]; bounds: HostBounds;
 }): Promise<EffectivePolicy> {
   const previous = existsSync(input.statePath) ? JSON.parse(readFileSync(input.statePath, "utf8")) as {
     source: ExactRef; eventId: number; state: Json;
   } : undefined;
-  if (previous?.source.hash === input.source.hash && previous.eventId >= input.eventId)
+  if (!input.preview && previous?.source.hash === input.source.hash && previous.eventId >= input.eventId)
     throw Error("domain policy event already evaluated");
-  const compiled = await compilePolicy(input.body);
+  const compiled = await compilePolicy(input.body, undefined, 10000);
   const initialize = previous?.source.hash !== input.source.hash;
   const evaluation = { compiled, event: { id: input.eventId, kind: initialize ? "activated" as const : "pass_closed" as const },
     state: initialize ? null : previous!.state, initialize, view: input.view };
@@ -31,6 +32,8 @@ export async function evaluateDomainPolicy(input: {
     skill: policy.use.skill ?? names("skill"),
     subagent: { ...policy.use.subagent, offer: policy.use.subagent?.offer ?? names("subagent") },
   } }, input.eligible, input.bounds);
+  input.validate?.(effective);
+  if (input.preview) return effective;
   const next = { source: input.source, eventId: input.eventId, state: evaluated.result.state };
   writeFileSync(`${input.statePath}.tmp`, JSON.stringify(next));
   renameSync(`${input.statePath}.tmp`, input.statePath);

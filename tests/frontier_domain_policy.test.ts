@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered
 const policy = `// loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
 export function initialState(){return null;}
-export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult{return {state:null,policy:{use:{memory:["chosen"]},flow:{onSettle:"inherit"},evolution:{everyNUnits:0},controls:{editMode:"patch"}}};}`;
+export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult{return {state:null,policy:{use:{memory:["chosen"]},flow:{onSettle:"inherit"},evolution:{everyNUnits:0},controls:{editMode:"patch"},stage:{name:"VERIFY",directive:String(_view.domainFacts?.metrics && JSON.stringify(_view.domainFacts.metrics))}}};}`;
 
 test("Frontier settle selects exact component versions for the next proposal", async () => {
   const root = mkdtempSync(join(tmpdir(), "frontier-domain-"));
@@ -42,12 +42,18 @@ test("Frontier settle selects exact component versions for the next proposal", a
     });
     const pass_result = { pass: 1, max_iterations: 2, executed: 1, new_states: 1,
       failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] };
-    const settled = await invoke({ op: "settle", feedback: { valid: true, score: 1 }, pass_result });
+    const feedback = { valid: true, score: 1, metrics: { observed: 17 } };
+    const preview = await invoke({ op: "test_policy", policy_body: policy, feedback, pass_result });
+    assert.equal(preview.effective.stage.directive, '{"observed":17}');
+    assert.equal(existsSync(join(root, "harness", "domain-policy-state.json")), false);
+    const settled = await invoke({ op: "settle", feedback, pass_result });
+    assert.deepEqual(settled.domain_policy.stage, preview.effective.stage);
     assert.equal(settled.domain_policy.controls.editMode, "patch");
     assert.equal(settled.domain_policy.evolution.everyNUnits, 0);
     const proposed = await invoke({ op: "propose", code: "base", edit_mode: "patch" });
     assert.equal(proposed.code, "candidate");
     assert.match(prompt, /selected hypothesis/);
+    assert.match(prompt, /Current phase: VERIFY/);
     assert.doesNotMatch(prompt, /excluded hypothesis/);
     assert.equal(proposed.shown.length, 2); // selected memory and orchestration
   } finally {

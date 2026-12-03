@@ -30,7 +30,15 @@ export type ActionGuards = {
   preflightTools?: string[];
   hardFatalGuard?: boolean;
 };
+export type StageDirective = { name: string; directive: string };
+export type PipelineHooks = {
+  precheck?: { tools: string[]; maxRepairs?: 0 | 1 };
+  beforeUnit?: { kind: "tool" | "skill"; name: string }[];
+  consult?: { name: string; question?: string };
+};
 export type Policy = {
+  stage?: StageDirective;
+  pipeline?: PipelineHooks;
   use: {
     prompt?: string[]; skill?: string[]; memory?: string[];
     tools?: { nativeAllow?: string[]; componentAllow?: string[]; prefer?: string[] };

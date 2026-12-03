@@ -38,6 +38,21 @@ test("state cap uses serialized UTF-8 bytes", () => {
   assert.throws(() => validateResult({ state: state + "x", policy: { use: {}, flow } }), /8192/);
 });
 
+test("domain hooks need host support and resolve only selected exact versions", () => {
+  const pipeline = { precheck: { tools: ["sample_a"] } };
+  assert.throws(() => resolvePolicy({ use: {}, flow, pipeline }, [tool], bounds), /unsupported/);
+  const host = { ...bounds, domainHooks: { stage: true, precheck: true } };
+  const effective = resolvePolicy({ use: {}, flow, pipeline, stage: { name: "VERIFY", directive: "compare evidence" } }, [tool], host);
+  assert.deepEqual(effective.pipeline?.precheck, { tools: [tool], maxRepairs: 1 });
+  assert.throws(() => resolvePolicy({ use: { tools: { componentAllow: [] } }, flow, pipeline }, [tool], host), /unselected/);
+  for (const stage of [{ name: "", directive: "x" }, { name: "ok", directive: " " }, { name: "ok", directive: "a".repeat(301) }]) {
+    assert.throws(() => validateResult({ state: null, policy: { use: {}, flow, stage } }), /stage/);
+  }
+  for (const invalid of [{ tools: ["sample_a"], maxRepairs: 2 }, { tools: [] }, { tools: ["sample_a", "sample_a"] }]) {
+    assert.throws(() => validateResult({ state: null, policy: { use: {}, flow, pipeline: { precheck: invalid } } }));
+  }
+});
+
 test("rejects non-JSON values and accessors without invoking them", () => {
   let accessed = false;
   const accessor = { get value() { accessed = true; return 1; } };

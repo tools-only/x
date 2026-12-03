@@ -70,13 +70,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
         if iterations and not key:
             raise ValueError("OPENAI_API_KEY is required when algorithm.iterations > 0")
         model_env = {**os.environ, "COGNITIVE_MODEL_API_KEY": key}
-        budget = int(self.cfg.algorithm.get("max_model_calls", iterations * 2))
+        call_limit = self.cfg.algorithm.get("max_model_calls", iterations * 2)
+        budget = math.inf if call_limit is None else int(call_limit)
         model_calls = 0
         best_metrics: dict[str, Any] = {}
         total_usage: dict[str, int] = {}
         failed_model_calls = 0
         evaluated_candidates = 0
         attempted_iterations = 0
+        evaluator_calls = 0
         stop_reason = "iterations_exhausted"
         started_at = time.monotonic()
         max_wall_seconds = float(self.cfg.algorithm.get("max_wall_seconds", float("inf")))
@@ -95,9 +97,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
         allowed_evolution_layers = evolution_arms[evolution_arm]
         archive: list[dict[str, Any]] = []
         controls: dict[str, Any] = {}
+        pipeline: dict[str, Any] = {}
         policy_evolution: dict[str, Any] | None = None
         last_evolution_index = -1
         no_progress_streak = 0
+        stage_name: str | None = None
+
+        def remaining_calls() -> int:
+            # Unlimited globally; each operation retains its turn/consult bounds.
+            return int(budget - model_calls) if math.isfinite(budget) else max_turns + max(0, int(self.cfg.algorithm.get("max_consults_per_evolution", 1))) + 1
 
         def remaining_wall_ms() -> int | None:
             if not math.isfinite(max_wall_seconds):
@@ -117,19 +125,24 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             total_usage[name] = total_usage.get(name, 0) + value
             return calls, record.get("usage", [])
 
+        async def evaluate(candidate: Path):
+            nonlocal evaluator_calls
+            evaluator_calls += 1
+            return await asyncio.to_thread(task.evaluate_program, candidate)
+
         async def paired_score(candidate: Path) -> tuple[Any, dict[str, Any], dict[str, Any]]:
             if not paired_evaluation:
-                result = await asyncio.to_thread(task.evaluate_program, candidate)
+                result = await evaluate(candidate)
                 return result, _metrics(result), {}
             if candidate == initial_copy:
-                result = await asyncio.to_thread(task.evaluate_program, candidate)
+                result = await evaluate(candidate)
                 metrics = _metrics(result)
                 return result, metrics, {"baseline_before": metrics, "baseline_after": metrics,
                     "relative_score": 1.0 if float(metrics.get("valid", 0)) > 0 else None}
-            before = _metrics(await asyncio.to_thread(task.evaluate_program, initial_copy))
-            result = await asyncio.to_thread(task.evaluate_program, candidate)
+            before = _metrics(await evaluate(initial_copy))
+            result = await evaluate(candidate)
             metrics = _metrics(result)
-            after = _metrics(await asyncio.to_thread(task.evaluate_program, initial_copy))
+            after = _metrics(await evaluate(initial_copy))
             valid = float(metrics.get("valid", 0)) > 0 and all(float(item.get("valid", 0)) > 0 for item in (before, after))
             reference = (float(before.get("combined_score", 0)) + float(after.get("combined_score", 0))) / 2
             comparison = {"baseline_before": before, "baseline_after": after,
@@ -163,7 +176,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 payload = {
                     "op": "propose", "root": str(output), "task": context,
                     "code": parent.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
-                    "edit_mode": controls.get("editMode"),
+                    "edit_mode": controls.get("editMode"), "unit_id": index,
+                    "allow_consult": controls.get("allowConsult", True),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                     "max_tokens": int(self.cfg.llm.max_tokens),
                     "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
@@ -176,7 +190,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "max_wall_ms": remaining_wall_ms(),
                     "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                     **prime,
-                    "remaining_model_calls": budget - model_calls,
+                    "remaining_model_calls": remaining_calls(),
                 }
                 if model_calls >= budget:
                     stop_reason = "model_budget_exhausted"
@@ -216,19 +230,47 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 candidate.write_text(code, encoding="utf-8")
 
             precheck_error = ""
-            if index and controls.get("precheckTools"):
-                try:
-                    checked = self._runtime({"op": "precheck", "root": str(output),
-                        "code": candidate.read_text(encoding="utf-8"),
-                        "precheck_tools": controls["precheckTools"], "prime_p1": prime["prime_p1"]}, model_env)
-                    precheck_error = str(checked.get("error", ""))
-                except RuntimeError as error:
-                    precheck_error = str(error)[-500:]
+            prior_outputs: dict[str, Any] = dict(proposal.get("pipeline_outputs") or {})
+            check = pipeline.get("precheck") or {}
+            check_names = [ref["name"] for ref in check.get("tools", [])] or controls.get("precheckTools", [])
+            if index and check_names:
+                for repair in range(2):
+                    try:
+                        checked = self._runtime({"op": "precheck", "root": str(output),
+                            "code": candidate.read_text(encoding="utf-8"), "unit_id": index,
+                            "precheck_tools": check_names, "precheck_refs": check.get("tools"),
+                            "prime_p1": prime["prime_p1"]}, model_env)
+                        precheck_error = str(checked.get("error", ""))
+                        for key, receipt in checked.get("outputs", {}).items():
+                            if key in prior_outputs:
+                                receipt.setdefault("firstCheck", prior_outputs[key])
+                            prior_outputs[key] = receipt
+                    except RuntimeError as error:
+                        precheck_error = str(error)[-500:]
+                        break
+                    if (not precheck_error or not checked.get("repairable") or repair
+                            or check.get("maxRepairs", 0) != 1 or model_calls >= budget
+                            or remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                        break
+                    try:
+                        repaired = self._runtime({**payload, "code": candidate.read_text(encoding="utf-8"),
+                            "repair_diagnostic": precheck_error, "edit_mode": "patch",
+                            "remaining_model_calls": 1, "max_turns": 1, "retries": 0,
+                            "max_wall_ms": remaining_wall_ms()}, model_env)
+                    except RuntimeError:
+                        account_attempt()
+                        failed_model_calls += 1
+                        break
+                    account_attempt()
+                    if repaired.get("error") or not isinstance(repaired.get("code"), str) or not repaired["code"].strip():
+                        failed_model_calls += 1
+                        break
+                    candidate.write_text(repaired["code"], encoding="utf-8")
 
             if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
                 raise RuntimeError("initial program changed during the experiment")
             if precheck_error:
-                result, metrics, comparison = None, {"valid": 0, "combined_score": 0}, {}
+                result, metrics, comparison = None, {"valid": 0}, {}
             else:
                 result, metrics, comparison = await paired_score(candidate)
             if index:
@@ -272,6 +314,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
             event = {"metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
                      "validation_diagnostic": precheck_error or diagnostic, "paired": comparison,
+                     "failure_kind": "precheck" if precheck_error else "evaluation" if not valid else None,
+                     "orchestration_outputs": prior_outputs,
                      "parent": str(parent) if index else None,
                      "score": score if math.isfinite(score) else None, "best_score": best_score, "improved": improved, "model_calls": model_calls,
                      "proposal_usage": proposal.get("usage") if index else None,
@@ -286,12 +330,14 @@ class CognitiveHarnessAlgorithm(Algorithm):
             feedback = dict(event)
             feedback["relative_score"] = relative_score
             feedback["paired_evaluation"] = paired_evaluation
+            feedback["raw_best_score"] = best_metrics.get("combined_score")
             if artifacts is not None:
                 feedback["artifacts"] = artifacts
             llm_timeout = float(self.cfg.llm.get("timeout", 60))
             evolution_timeout = float(self.cfg.algorithm.get("evolution_timeout", max(llm_timeout, 300.0)))
             evolution_payload = {"op": "evolve" if evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
-                               "feedback": feedback, "history": history.read_text(encoding="utf-8")[-8000:],
+                               "code": candidate.read_text(encoding="utf-8"),
+                               "feedback": feedback, "prior_outputs": prior_outputs, "history": history.read_text(encoding="utf-8")[-8000:],
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                                "max_tokens": int(self.cfg.llm.max_tokens),
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
@@ -307,7 +353,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "allow_consult": controls.get("allowConsult", True),
                                "allowed_evolution_layers": allowed_evolution_layers,
                                **prime,
-                               "remaining_model_calls": budget - model_calls,
+                               "remaining_model_calls": remaining_calls(),
                                "pass_result": {"pass": evaluated_candidates + 1, "max_iterations": iterations, "executed": 1,
                                    "new_states": int(improved), "failures": int(not valid), "surprises": 0,
                                    "completed": bool(metrics.get("completed", False)), "no_progress": not improved,
@@ -316,31 +362,43 @@ class CognitiveHarnessAlgorithm(Algorithm):
             settled = self._runtime({**evolution_payload, "op": "settle",
                 "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
             domain_policy = settled.get("domain_policy")
+            next_stage = ((domain_policy or {}).get("stage") or {}).get("name") or (settled.get("settlement") or {}).get("phase")
+            stage_shift = stage_name is not None and next_stage != stage_name
+            stage_name = next_stage
             if isinstance(domain_policy, dict):
                 controls = domain_policy.get("controls") or {}
+                pipeline = domain_policy.get("pipeline") or {}
                 policy_evolution = domain_policy.get("evolution")
                 with history.open("a", encoding="utf-8") as sink:
                     sink.write(json.dumps({"kind": "domain_policy", "after_iteration": index,
                         "source": domain_policy.get("source"), "version": domain_policy.get("version"),
-                        "controls": controls, "evolution": policy_evolution}) + "\n")
+                        "controls": controls, "evolution": policy_evolution,
+                        "stage": domain_policy.get("stage"), "pipeline": pipeline}) + "\n")
             else:
                 controls = {}
+                pipeline = {}
                 policy_evolution = None
             if policy_evolution is not None:
                 interval = policy_evolution.get("everyNUnits", 1)
                 events = policy_evolution.get("onEvents") or []
                 wake = (not valid and "invalid" in events or
                     no_progress_streak >= 2 and "no_progress" in events or
-                    budget - model_calls <= 2 and "budget_low" in events)
+                    budget - model_calls <= 2 and "budget_low" in events or
+                    stage_shift and "stage_shift" in events)
                 due = interval > 0 and evaluated_candidates - last_evolution_index >= interval or wake
                 if not due or policy_evolution.get("maxRounds") == 0:
                     evolution_payload["op"] = "settle"
+                with history.open("a", encoding="utf-8") as sink:
+                    sink.write(json.dumps({"kind": "orchestration.cadence", "after_iteration": index,
+                        "due": bool(due), "next_operation": evolution_payload["op"],
+                        "reason": "event" if wake else "interval" if due else "not_due"}) + "\n")
             evolution_payload["allow_consult"] = controls.get("allowConsult", True)
             if evolution_payload["op"] == "settle":
                 continue
             evolution_round = 0
+            policy_changed = False
             while True:
-                evolution_payload["remaining_model_calls"] = budget - model_calls
+                evolution_payload["remaining_model_calls"] = remaining_calls()
                 evolution_payload["max_wall_ms"] = remaining_wall_ms()
                 if evolution_payload["op"] == "evolve" and (model_calls >= budget or
                         (remaining_wall_ms() is not None and remaining_wall_ms() <= 0)):
@@ -373,6 +431,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                 "receipts": evolution.get("receipts", []), "model_calls": model_calls,
                                 "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
                         break
+                policy_changed |= any(item.get("kind") == "orchestration" for item in evolution.get("applied", []))
                 if "loop" in evolution:
                     evolution_round += 1
                     loop = evolution["loop"]
@@ -389,11 +448,22 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     break
                 evolution_payload["history"] = history.read_text(encoding="utf-8")[-8000:]
 
+            # A newly published/revised/retired policy governs the next candidate.
+            if policy_changed:
+                refreshed = self._runtime({**evolution_payload, "op": "settle",
+                    "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
+                current_policy = refreshed.get("domain_policy") or {}
+                controls = current_policy.get("controls") or {}
+                pipeline = current_policy.get("pipeline") or {}
+                policy_evolution = current_policy.get("evolution")
+                stage_name = (current_policy.get("stage") or {}).get("name") or stage_name
+
         (output / "result.json").write_text(json.dumps({"best_candidate": str(best_path),
             "best_score": best_score, "best_metrics": best_metrics, "model_calls": model_calls,
             "evolution_arm": evolution_arm,
             "planned_iterations": iterations, "attempted_iterations": attempted_iterations,
-            "evaluated_candidates": evaluated_candidates,
+            "evaluated_candidates": evaluated_candidates, "settled_units": evaluated_candidates,
+            "evaluator_calls": evaluator_calls,
             "completed": evaluated_candidates == iterations,
             "stop_reason": stop_reason,
             "usage": total_usage, "failed_model_calls": failed_model_calls,
@@ -408,7 +478,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         retries = int(payload.get("retries", 0))
         retry_delay = float(payload.get("retry_delay_ms", 5000)) / 1000
         max_turns = max(1, int(payload.get("max_turns", 1)))
-        extra_calls = 1 + (max(0, int(payload.get("max_consults_per_evolution", 1))) if payload.get("op") == "evolve" else 0)
+        extra_calls = 1 + (max(0, int(payload.get("max_consults_per_evolution", 1))) if payload.get("op") in ("evolve", "propose") else 0)
         call_slots = max_turns + extra_calls
         if payload.get("remaining_model_calls") is not None:
             call_slots = min(call_slots, max(1, int(payload["remaining_model_calls"])))

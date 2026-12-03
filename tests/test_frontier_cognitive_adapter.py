@@ -136,7 +136,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, max_model_calls=10, evolution_arm="fixed"),
+                    algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_arm="fixed"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 proposals = []
                 settlements = []
@@ -589,6 +589,100 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual(len(proposals), 1)
             self.assertEqual(proposals[0]["context_window_tokens"], 102400)
             self.assertEqual(json.loads((root / "run/result.json").read_text())["evaluated_candidates"], 1)
+
+    def test_policy_checker_repairs_once_before_evaluation(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        for repaired_ok in (True, False):
+            with self.subTest(repaired_ok=repaired_ok), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "initial.py"
+                initial.write_text("0")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=1, max_model_calls=2, evolution_arm="fixed"),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
+                evaluated, checked, settled = [], [], []
+
+                def runtime(payload, _env):
+                    if payload["op"] == "settle":
+                        settled.append(payload)
+                        return {"domain_policy": {"pipeline": {"precheck": {
+                            "tools": [{"name": "guard"}], "maxRepairs": 1}}}}
+                    if payload["op"] == "precheck":
+                        checked.append(payload["code"])
+                        ok = payload["code"] == "2" and repaired_ok
+                        return {"error": "" if ok else "fix draft", "repairable": not ok,
+                            "outputs": {"precheck/guard": {"status": "passed" if ok else "rejected"}}}
+                    attempt = root / "run/harness/runtime-attempt.json"
+                    attempt.parent.mkdir(parents=True, exist_ok=True)
+                    attempt.write_text('{"model_calls":1,"usage":[]}')
+                    if payload.get("repair_diagnostic"):
+                        self.assertEqual(payload["repair_diagnostic"], "fix draft")
+                        self.assertEqual(payload["remaining_model_calls"], 1)
+                        return {"code": "2"}
+                    return {"code": "1"}
+
+                def evaluate(path):
+                    evaluated.append(path.read_text())
+                    return {"valid": 1, "combined_score": int(evaluated[-1])}
+
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                    evaluate_program=evaluate)
+                with patch.object(runner, "_runtime", side_effect=runtime):
+                    asyncio.run(runner.run(task))
+                self.assertEqual(checked, ["1", "2"])
+                self.assertEqual(evaluated, ["0", "2"] if repaired_ok else ["0"])
+                output = settled[-1]["prior_outputs"]["precheck/guard"]
+                self.assertEqual(output["firstCheck"]["status"], "rejected")
+                self.assertEqual(output["status"], "passed" if repaired_ok else "rejected")
+
+    def test_stage_shift_wakes_review_without_periodic_evolution(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "initial.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=2, max_model_calls=4, evolution_arm="full"),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
+            reviews = []
+
+            def runtime(payload, _env):
+                if payload["op"] == "settle":
+                    return {"domain_policy": {"stage": {"name": "EXPLORE" if payload["pass_result"]["pass"] == 1 else "VERIFY"},
+                        "evolution": {"everyNUnits": 0, "onEvents": ["stage_shift"]}}}
+                attempt = root / "run/harness/runtime-attempt.json"
+                attempt.parent.mkdir(parents=True, exist_ok=True)
+                attempt.write_text('{"model_calls":1,"usage":[]}')
+                if payload["op"] == "evolve":
+                    reviews.append(payload["pass_result"]["pass"])
+                    return {"applied": [], "continue_evolution": False}
+                return {"code": "1"}
+
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": float(path.read_text())})
+            with patch.object(runner, "_runtime", side_effect=runtime):
+                asyncio.run(runner.run(task))
+            self.assertEqual(reviews, [2])
 
     def test_runtime_timeout_exceeds_configured_model_timeout(self) -> None:
         import importlib

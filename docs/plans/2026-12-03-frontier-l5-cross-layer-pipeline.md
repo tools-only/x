@@ -1,0 +1,110 @@
+# Frontier L5 跨层编排开发方案
+
+> 实施时按 `superpowers:executing-plans` 逐阶段执行。每阶段先锁定失败用例，再实现、验证和提交，便于单独回退和做消融对照。
+
+**日期** 2026-12-03（Asia/Shanghai）  
+**状态** Frontier 阶段 1–3 已实施并通过免费功能/接线检查，真实 provider 实验待启动。CL-Bench 按用户最新决定后移，其工作区草稿不计入本次交付。自主采用与净收益尚未验证。  
+**目标** 让 Agent 编写的 L5 策略把已结算的公开证据转化为下一候选的工作集、工具调用和有界恢复，并能从日志追到后续行动。  
+**架构** TypeScript `reduce` 根据只读快照返回策略。Frontier 宿主解析到精确组件版本，执行已授权钩子，收集有界回执。Python 驱动继续负责候选循环、官方评测和总预算。  
+**技术栈** TypeScript、QuickJS policy worker、Node runtime、Python Frontier adapter、现有隔离 Python executor、Node test runner 与 pytest。
+
+按 [Meta-harness 开发流程](../development-workflow.md) 使用本文件作为本次唯一变更记录。实施时在相应阶段填入提交、命令退出结果和产物。
+
+## 问题与命题
+
+- **实际机会。** 8K full 运行从 71.28056 到 112.48486。Agent 发布并修订了 memory，发布了声明式 L5。两者进入后续真实 provider 请求，四个候选的调用回执均为空。可执行 TS 策略的 Frontier `view.outputs` 当前为空，`domainFacts` 没有原始分数或分项。已有 `controls.precheckTools` 会检查候选，失败诊断记录在后续历史中，当前候选没有带诊断的修复机会。证据见 [8K 评分与组件轨迹](../../runs/fe-energy-glm53-flash-full-20261203-unlimited/full/history.jsonl)、[结果](../../runs/fe-energy-glm53-flash-full-20261203-unlimited/full/result.json)。
+- **首个窄命题。** 当结算后的现行策略选择了一个有效 checker，且下一候选草稿第一次未通过检查时，将精确诊断交给一次局部修复。修好的候选只送官方评测一次，下一次 L5 结算能读到原诊断、修复及评测回执。相比当前丢弃草稿再开启完整候选请求的路径，应减少有用草稿的丢失与重复上下文；无可修诊断或无预算时允许直接结束该候选。
+- **推翻条件。** 脚本探针出现重复提交、运行未选中组件、下一策略看不到已发生输出、同边界重复收费或旧路径变行为，即为接线失败。真实对照若修复未提高预算内结果或同等质量下总成本，保留诊断能力，暂停默认接入。成功调用次数用来定位路径。
+- **范围。** Frontier 优先。分阶段交付附件中的事实与回执、作者试跑、L1/L3 前置执行、DRAFT 检查和修复、L4 条件咨询、CL-Bench 适配。截断恢复与首次复盘时机各自评估。ARC 旧策略与依赖钉死沿用现有语义，任何新增 ARC 原生分析另议。无 EnergyStorage 专用指标或策略写入宿主和通用模板。
+
+## 设计与成本
+
+对比只补提示、直接铺开双域管线与复用现有 Frontier 门控。只补提示不会产生回执；双域同时加三类钩子会混淆效果，且两域的提交边界不同。首批复用 Frontier precheck，先贯通「结算 → 策略 → 检查 → 修复 → 评测 → 再结算」。后续钩子用同一回执契约。除已有条件外，宿主不从自然语言猜测何时运行工具或咨询。
+
+**契约。** 延续 `// loop-policy-ts-v1` 和原有 `use`、`evolution`。对启用能力的非 ARC 宿主增加可选字段。阶段一只开放 `stage` 和 `pipeline.precheck`，其余字段在对应实现阶段开放。旧宿主显式拒绝未实现的钩子；旧策略省略字段仍按现行规则运行。
+
+```ts
+type StageDirective = { name: string; directive: string };
+type PipelineHooks = {
+  precheck?: { tools: string[]; maxRepairs?: 0 | 1 };
+  beforeUnit?: Array<{ kind: "tool" | "skill"; name: string }>;
+  consult?: { name: string; question?: string };
+};
+```
+
+- `stage.name` 最多 40 字符，`directive` 最多 300 字符，仅替换下一单元的一小段阶段提示。Frontier 保留原 `parentSelection`、`editMode`、`allowConsult`。沿用 `controls.precheckTools`，作为零修复的兼容入口。两种检查配置同时出现时明确拒绝并回报冲突，避免执行两遍。新 `precheck` 省略 `maxRepairs` 时按 1，显式 0 关闭修复。单单元至多 2 个前置项、2 个 checker、1 次咨询，均计入原有预算。
+- `view.domainFacts` 由最新结算组装。Frontier 给出 `valid`、原始 `score`、原始 `bestScore`、`improved`、`pairedRatioDelta`、`noProgressStreak`、`candidateCount`、有界公开 `metrics`、`lastFailureKind`。配对运行中原始最佳分和配对排名口径分开，缺值用 `null`，不把无评测当成零分。CL 的只读视图只用公开 episode/receipt、矛盾计数和已生效 digest 状态。
+- `view.outputs` 由上一已结算单元的实际回执生成。键为 `tool/<name>`、`skill/<name>`、`subagent/<name>` 或 `precheck/<name>`。值含 `unitId`、精确 `ref`、`status`、`summary`、`receiptId`，检查器额外带第一次检查和修复后检查的状态。未执行没有输出条目，预算跳过写事件。热视图最多 6 条、单条摘要 512 字符、总量 4 KiB；路由到父模型时仅给相关回执。完整有界回执留在运行日志，组件改版后旧输出仍可作历史证据，不能冒充新版本结果。
+- 名字在边界一次解析为 `{kind,name,version,hash}`，执行时比对绑定与活动状态。工具须在 `use.tools.componentAllow`，skill 与其绑定工具都须在工作集中，consult 须在 `use.subagent.offer` 且宿主允许。保留层开关、试用/回退、子调用原预算、环境隔离和官方评测权。语义拦截仅由 Agent 已选择的 checker 给出，不设宿主通用质量门。
+- **边界与恢复。** 策略在单元结算时读证据并生成下一单元配置。若同一次结算后的 `evolve` 发布、修订或撤下策略，在下一 `propose` 前刷新当前绑定。以 `(unitId, policy hash)` 缓存策略结果；同一评分不重复写历史、派发工具或推进试用窗。先验证域控制和精确引用，再提交策略状态。运行结果无效时给出回执并回到默认配置。工具钩子用 `unitId + policyHash + phase + componentHash` 关联同一次执行，重复边界和已有完成回执不得重发；未确定是否已发出的付费咨询标为不确定，不自动重放。策略被撤下后，下一边界解除绑定；保留已提交候选和历史证据。
+- **审计与代价。** 复用 `history.jsonl` 与现有模型 trace 的 request ID。运行事件命名空间 `orchestration`，含 policy ref、unit、stage、结构化触发事实/回执引用、所选 hook、实际执行状态、修复/评测 ID、下一动作、演化是否到期及试用结论。人类可读的 `orchestration-trace.jsonl` 如需要从现有日志导出。区分策略请求、宿主执行、下一动作和结果；模型自行解释的因果关系只作为假设。没有适用钩子不增加模型往返。预检修复或咨询会增加至多一次正常请求，计失败与重试开销；优先保护下一候选提交额度。
+
+## 实施任务与完成门槛
+
+### 1. Frontier 结算快照、无副作用策略预览
+
+- **文件与用例。** 修改 `packages/cognitive-harness/src/layered_orchestration_abi.d.ts`、`layered_orchestration_contract.ts`、`domain_policy.ts` 和 `integrations/frontier_engineering/runtime.ts`；在 `tests/frontier_domain_policy.test.ts` 覆盖公开字段、空指令、旧策略、无变更预览、同 pass 不重复结算和发布后立即进入下一候选。先让测试因 `domainFacts.metrics` 缺失或当前策略时序不符而失败。
+- **实现。** 复用 QuickJS worker 做 `test_policy`，它用与真实结算相同的 view、解析器和域约束，返回有界 effective 预览；不提交状态、版本、试用记录，也不执行钩子。先实现可选阶段注入和 `precheck` 参数解析，再联接写盘；现行运行入口回归通过后提交。ABI 源变动时验证旧源码重新编译，既有组件版本引用继续有效。
+- **验收。** 不含新字段的 ARC 策略、非 ARC `use:{}` 继承以及显式 `[]` 均维持旧结果；无权钩子明确报错。执行 `node --experimental-transform-types --test --test-concurrency=1 tests/layered_orchestration_contract.test.ts tests/domain_policy_defaults.test.ts tests/frontier_domain_policy.test.ts tests/clbench_domain_policy.test.ts`，预期 0 失败。
+
+### 2. L1 工具试跑与 checker 修复闭环
+
+- **文件与用例。** 修改 `integrations/frontier_engineering/runtime.ts`、`algorithm.py`；扩充 `tests/test_frontier_cognitive_adapter.py` 和 `tests/frontier_domain_policy.test.ts`。固定脚本场景：checker 拒绝草稿 → proposer 收到精确诊断并提交局部修复 → 重检通过 → 官方 evaluator 仅收到修复版 → 下一次 `reduce` 用回执切换阶段。
+- **实现。** 加 `evolve.test_tool`，使用与实际 `run_tool`/precheck 相同的限时隔离 executor。明确允许受控顶层导入和字面量常量，兼容原单参数函数；不支持的顶层语句给出可修复诊断，显式保留进程、文件和网络边界。作者测试只用当前公开候选及有界指标样本。工具可由 Agent 直接发布，作者测试为按需路径。先复用官方 evaluator 之前已有的 precheck 调用，再把失败回执传给一次修复请求，绑定同一 draft hash 和 checker 版本。修复后的候选重检一次；成功只结算一份候选，失败保留旧 best，记一条拒绝单元且官方评测计数为零。终局拒绝占一个已结算搜索单元；修复不会另开候选单元。复用候选失败上限并分别记录候选尝试、结算单元、官方 evaluator 次数，避免通过预检绕过总轮数。兼容旧 `precheckTools` 计数和拒绝行为。
+- **负例与验收。** 合法草稿零修复；策略未选择 checker、版本失效、试跑无副作用、工具异常、一次修复仍不通过、无额度、重入边界，以及 evaluator 带回真实反证。权限/版本错误不得把草稿错送官方 evaluator；具体 fail-closed 或试用回退沿用有效策略的阻断配置并可见。运行 Node 两个定向文件和 `PYTHONUTF8=1 python -m pytest -q tests/test_frontier_cognitive_adapter.py`（Windows PowerShell 先设置对应环境变量）。执行成功时以真实 Node runtime、脚本 HTTP provider、mock evaluator 标记为接线证据。提交该小闭环后再加入更多钩子。
+
+首条接线探针用通用草稿和一个检查器，不读取评测器源码。脚本 provider 明确排出失败、修复与提交顺序，验证如下可观察结果。
+
+```text
+pass 1 已结算 -> 策略 A@v1 选择 checker@v1，阶段 VERIFY
+unit 2 propose -> draft a；checker@v1 拒绝，receipt r1
+unit 2 repair(r1, draft a) -> draft b；checker@v1 通过，receipt r2
+evaluator(draft b) -> valid, score S；只执行一次
+pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
+                策略依据实际结果切到下一阶段
+负例 -> 修复额度 0 或重检失败时，evaluator 调用次数为 0
+```
+
+### 3. L1/L3 前置执行、L4 咨询与演化节流
+
+- **文件与用例。** 改 `runtime.ts`、`algorithm.py`、对应的 Frontier TS/Python 测试；共享 `domain_policy.ts` 只处理类型化策略及精确引用。先用测试要求前置输出出现在真实首个 proposer payload，并且下一次 `reduce` 确实读到回执；再验证禁用咨询不发 HTTP、同模型顾问结果回到父轮并实际改变下一试验。
+- **实现。** 统一调用现有执行器。L1 前置接收选定父候选和已结算的公开证据。L3 若显式绑定唯一 `tool:<name>`，用一次确定性调用，回执记录 skill 与 tool 的版本；普通文本 skill 保留手动路径。互不混用：无有效绑定的 skill 不能进自动前置。L4 仅在策略返回且原 offer/permission/预算充足时执行一次；保留下一父请求额度，失败或不可用时带短回执继续主任务。复用 `everyNUnits`、`onEvents`、`maxRounds`；周期/唤醒基于实际结算，记录 due 或 skip 原因，对未接线事件给出诊断。运行成功后提交。
+- **验收。** 合成通用 fixture 使用版本化 memory、一个 L1 checker、一个 tool-backed skill 和一个同模型 role，展示「前置结果或检查失败 → 调整下一阶段工作集/操作 → 有预算才咨询 → 反馈给父模型 → 重新结算」；同时包含一轮无需咨询、无额外请求。模板在 `evolve` 提供按需可读的非空示例，使用 `view.components`、真实公开 fields、一个已选 checker 和条件式咨询，不含 benchmark 名称、指标权重或候选内容。
+
+### 4. CL-Bench 映射与恢复策略分别交付
+
+- **CL 文件与用例。** 改 `integrations/continual_learning_bench/extension.ts`、`adapt_prompt.md`，检查 `tests/clbench_domain_policy.test.ts` 与 `tests/clbench_extension.test.ts`。在 episode 边界把已同步公开事件映射到同一回执契约，让有效 mode/stage 生效的前提与 LoopSpec 解耦。只给下一 TASK 在已同步输入后选定的 digest/tool-backed skill；遇到既有 role 与新钩子同一版本时执行一次。复用 `submit_response` 原 checker 路径执行未提交草稿，修复仍由 Agent 发起，失败时只回诊断、保持 pending 边界、避免重复提交；真正提交后的环境回执不可重写。保留 ADAPT consult 禁止、TASK 的已有权限和 CL 公开信息边界。CL 自动咨询另设接入门槛，只有在 TASK 宿主能取得选定模型、统一计入父子预算并取消子调用时才开放。用脚本确认下一 TASK 看到 digest、失败诊断与阶段，以及矛盾/节流确实改变 ADAPT 调度。按窗口先上线 digest+mode，再单独启用草稿修复。
+- **截断恢复文件与用例。** 单独改 `integrations/frontier_engineering/runtime.ts` 和已有 `test_length_recovery...`。固定匹配请求，比较当前恢复与最小可见交接（当前公开反馈、已有决策和动作回执）。如仍缺关键信息，再对比有界、明确标为未验证的推理片段。把 `reasoning_content` 发送与 provider 是否利用分别测量。保留允许空变更的语义、一次恢复机会与原预算。恢复和首轮 `evolve` 的触发时机分开评估，后者先比较 baseline 后与首候选后两种条件。
+
+## 运行前实验协议
+
+1. **免费探针。** 阶段一使用 Windows 类型与契约测试。Frontier 接线使用 WSL ExoCLI、实际 Node runtime、脚本 HTTP provider 和 mock scorer，核对 provider payload、精确 ref、真实 checker 回执、官方 evaluator 的 mock 调用次数与下一候选行为。CL 用 Pi hook fixture 和可用的脚本 smoke。零真实 provider 请求。门槛为预设正反例全数符合语义，零重复提交、零预算越界。
+2. **机制对照，待预算授权。** 同一已结算前缀、同一份 Agent 产出的组件、同模型、同起点、同提示和权限，仅切换策略的管线执行。保留现行可执行 L5 作为主要对照，避免把整个 L5 层和管线实现混同。以 `l1_l4` 作为第二个问题的整层消融，提交计划中固定比较目的。冻结同一 runner/evaluator、网关和模型设置，优先沿用本次的 GLM 与 32K/1200 秒。预拟探索预算为每臂 4 个结算单元、1800 秒墙钟、父子模型请求合计最多 16 次，并采用相同失败停止规则。一对最多 32 次，确认实验另行授权预算。先一对确认有判别力，再做每题至少三对独立运行，AB/BA 交替、串行；EnergyStorage 与一个未用于设计的稳定质量类任务，原样报告采样不可完全对齐的限制。
+3. **自主采用，独立证据。** 去掉预设策略和指定调用顺序，在普通 full 运行中核对 Agent 自主选中机会、编写、验证、发布、执行、消费结果并据反馈修订或合理关闭。组件来源、试跑权限、阶段边界及每次合理不使用都保留。预设策略有实际触发只支持机制可达，不能计作自主创作。
+4. **判定与成本。** 主指标是固定墙钟/总请求下的最佳有效原始分及有效候选率，辅助看达到预注册分数阈值的父子总 token 与墙钟。建议保留门槛为配对结果中位数满足之一：分数不低于对照的 98%、已报告总 token 至少少 10%，且墙钟不增加；或分数至少提高 2%、总 token 和墙钟各不增加超过 5%。以缺测用量和不确定性做敏感性判断，不满足阈值、上下文变长而未替代已有工作或试跑回合过多则继续实验或撤下。不得以 hook 调用、组件数量、报告覆盖率替代收益。
+
+## 实施与验证记录
+
+| 证据层级 | 当前状态 | 实施后填写 |
+| --- | --- | --- |
+| 功能正确 | Frontier 定向通过 | Windows：14 项 Node 契约/域策略测试；36 项 Python 通过，4 项平台跳过；tsc、核心边界检查及 diff 检查通过。CL 不在本次验收范围。 |
+| 全链路可达 | 脚本情境通过 | WSL ExoCLI：4 项真实 Node/bwrap/脚本 HTTP probe；1 项真实 Python driver→Node→bwrap→mock evaluator→下一策略测试。通过修复版本评分一次，原拒绝/重检回执均保留；无真实 provider 采用结论。 |
+| 自主采用 | 未验证 | 普通真实运行的作者和后续语义使用证据 |
+| 净收益 | 未验证 | 同预算独立对照、各样本与父子总成本 |
+
+每阶段执行相关上表定向命令，并在共享边界或 host 变动时运行 `node node_modules/typescript/bin/tsc -p tsconfig.harness.json` 与 `node tools/check_core_boundaries.mjs`。检查 `git diff --check`。记录具体环境、脚本 provider 与真实 evaluator 的区别，失败/取消/未知用量和协议偏离。确认入口回归后独立提交各阶段；回退策略层时保留官方评分历史和既有组件版本。
+
+### Frontier 实施记录与当前真实实验
+
+- 用户最新决定：CL-Bench 后移，优先 Frontier 真实实验。已有 CL 草稿保留在工作区，暂不提交或用于本次运行。截断恢复和首次 evolve 时机不额外调整。
+- 分支 `codex/l5-cross-layer-pipeline`，基于 `5b66a4c`。保留此前的无限请求支持，本次真实运行继续设 `max_model_calls=null`；四个原 EnergyStorage 启动脚本不纳入提交。
+- 真实隔离执行器共用于 `run_tool`、作者 `test_tool`、前置工具及 checker，支持受控计算模块导入和字面量常量。WSL 冷启动证明原 2 秒域编译上限会失败，故非 ARC 域编译入口给 10 秒启动窗口；ARC 缺省及 QuickJS 执行限制不变。
+- 免费命令已执行：`node --experimental-transform-types --test --test-concurrency=1 tests/layered_orchestration_contract.test.ts tests/domain_policy_defaults.test.ts tests/frontier_domain_policy.test.ts`（14/14）；`python -m pytest -q tests/test_frontier_cognitive_adapter.py tests/test_frontier_pipeline.py`（36 通过、4 平台跳过）；WSL `node --experimental-transform-types --test --test-concurrency=1 tests/frontier_pipeline.test.ts`（4/4）；`PYTHONPATH=. python3 tests/test_frontier_pipeline.py`（1/1）；`tsc -p tsconfig.harness.json`、`node tools/check_core_boundaries.mjs`、`git diff --check`（退出 0）。
+- 本次用户已授权真实 Frontier 验证，沿用无全局模型请求上限。首跑使用 GLM-5.3-flash / AZ、32K 输出、1200 秒请求超时、temperature 0.7、无传输重试、4 个候选单元、1800 秒总墙钟；父子与失败调用均计费统计。新启动器 `tools/run_frontier_pipeline_experiment.py` 将 Frontier 和共享核心源码冻结进运行目录再启动，不预置组件或指定 Agent 调用顺序。
+- 固定历史参考为上一 32K full：106.30347496389302、2 个候选、7 次模型调用、133534 总 token、1801.72 秒；8K 的 112.48486 只作额外历史参考。新跑与历史跑是独立采样，首先检查自主采用及结果，不能单独识别 pipeline 的因果收益。若未选择可执行策略/钩子，如实记录对应断点，不把分数上涨归为编排收益。
+
+## 交付决定与后续
+
+首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。现有 32K 运行仅用于诊断输出预算/恢复，不进入本方案机制对照或净收益统计。
+
+[延后研究 §A/§C/§D](../deferred-research-todos.md) 的宿主边界、父子通信成本和真实 provider 输入连续性与本方案直接相关，继续保持开放。局部功能通过时只在此记录实际证据，后续真实对照通过再更新相应待办状态。

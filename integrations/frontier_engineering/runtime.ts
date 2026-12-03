@@ -1,4 +1,5 @@
 import { appendFileSync, cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import * as http from "node:http";
 import * as https from "node:https";
 import { spawnSync } from "node:child_process";
@@ -11,12 +12,12 @@ import { compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGr
 import { compilePolicy } from "../../packages/cognitive-harness/src/layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../../packages/cognitive-harness/src/domain_policy.ts";
 import { advanceDomainTrial, type DomainTrial } from "../../packages/cognitive-harness/src/domain_trial.ts";
-import { POLICY_FORMAT, type ExactRef, type LoopView } from "../../packages/cognitive-harness/src/layered_orchestration_contract.ts";
+import { POLICY_FORMAT, type EffectivePolicy, type ExactRef, type LoopView } from "../../packages/cognitive-harness/src/layered_orchestration_contract.ts";
 import { EpisodeStore } from "../../packages/cognitive-harness/src/episodic_store.ts";
 import { FactLedger } from "../../packages/cognitive-harness/src/fact_ledger.ts";
 
 type Request = {
-  op: "propose" | "evolve" | "settle" | "precheck";
+  op: "propose" | "evolve" | "settle" | "precheck" | "test_policy";
   root: string;
   task: string;
   code?: string;
@@ -46,7 +47,12 @@ type Request = {
   edit_mode?: "patch" | "rewrite";
   allow_consult?: boolean;
   precheck_tools?: string[];
+  precheck_refs?: ExactRef[];
   candidate_ids?: string[];
+  policy_body?: string;
+  unit_id?: number;
+  repair_diagnostic?: string;
+  prior_outputs?: LoopView["outputs"];
 };
 
 const request = JSON.parse(readFileSync(0, "utf8")) as Request;
@@ -64,50 +70,39 @@ const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" |
 const visible = live.filter(item => enabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")
   && (item.status !== "probation" || item.kind === "orchestration"));
 const toolRunner = `import ast,json,sys
-data=json.load(sys.stdin)
-tree=ast.parse(data['source'])
-functions=[node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))]
-name=data['name'] if any(node.name==data['name'] for node in functions) else 'run'
-if name not in [node.name for node in functions]: raise ValueError('tool entry function missing')
-entry=next(node for node in functions if node.name==name)
-if isinstance(entry,ast.AsyncFunctionDef) or len(entry.args.args)!=1 or entry.args.vararg or entry.args.kwarg or entry.args.kwonlyargs: raise ValueError('tool entry requires one argument')
-namespace={}
-exec(compile(ast.Module(body=functions,type_ignores=[]),'<agent-tool>','exec'),namespace)
-print(json.dumps(namespace[name](data['args']),default=str))`;
-if (request.op === "precheck") {
-  let error = "";
-  const policyStatePath = join(request.root, "harness", "runtime-state.json");
-  const policyState = existsSync(policyStatePath) ? JSON.parse(readFileSync(policyStatePath, "utf8")) as {
-    activeUse?: { source: ExactRef; refs: ExactRef[] } } : {};
-  const activePolicySource = policyState.activeUse?.source;
-  const activePolicy = activePolicySource && components.current("orchestration", activePolicySource.name);
-  for (const name of request.precheck_tools ?? []) {
-    const item = components.current("tool", name);
-    if (!prime.p1 || !item || item.retired || item.status === "dormant" || item.status === "quarantined" || item.status === "semantic_suspect"
-      || !activePolicy || activePolicy.hash !== activePolicySource?.hash || activePolicy.version !== activePolicySource.version
-      || !policyState.activeUse?.refs.some(ref => ref.kind === "tool" && ref.name === name && ref.version === item.version && ref.hash === item.hash)) {
-      error = `precheck tool unavailable: ${name}`;
-      break;
-    }
-    const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
-      "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
-      "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
-      "/usr/bin/python3", "-I", "-c", toolRunner], {
-      input: JSON.stringify({ source: item.body, name, args: { code: request.code } }),
-      encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
-    });
-    if (run.status !== 0) error = (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500);
-    else {
-      try {
-        const result = JSON.parse(run.stdout) as { ok?: boolean; error?: string };
-        if (result.ok !== true) error = result.error || `precheck ${name} failed`;
-      } catch { error = `precheck ${name} returned invalid JSON`; }
-    }
-    components.recordInvocation("tool", name, 0, 0, { ok: !error, witness: error || undefined });
-    if (error) break;
-  }
-  process.stdout.write(JSON.stringify({ error }));
-  process.exit(0);
+ data=json.load(sys.stdin)
+ tree=ast.parse(data['source'])
+ allowed={'math','json','re','statistics','itertools','collections','functools','operator','decimal','fractions','typing'}
+ for node in tree.body:
+     if isinstance(node,(ast.Import,ast.ImportFrom)):
+         modules=[item.name.split('.')[0] for item in node.names] if isinstance(node,ast.Import) else [node.module]
+         if isinstance(node,ast.ImportFrom) and node.level or any(m not in allowed for m in modules): raise ValueError('unsupported top-level import; use standard calculation modules')
+     elif isinstance(node,(ast.Assign,ast.AnnAssign)):
+         ast.literal_eval(node.value)
+         targets=node.targets if isinstance(node,ast.Assign) else [node.target]
+         if not all(isinstance(t,ast.Name) for t in targets): raise ValueError('top-level constants require simple names')
+     elif not isinstance(node,ast.FunctionDef): raise ValueError('unsupported top-level statement; use imports, literal constants, and functions')
+ functions=[node for node in tree.body if isinstance(node,ast.FunctionDef)]
+ name=data['name'] if any(node.name==data['name'] for node in functions) else 'run'
+ if name not in [node.name for node in functions]: raise ValueError('tool entry function missing')
+ entry=next(node for node in functions if node.name==name)
+ if len(entry.args.posonlyargs)+len(entry.args.args)!=1 or entry.args.vararg or entry.args.kwarg or entry.args.kwonlyargs: raise ValueError('tool entry requires one argument')
+ namespace={}
+ exec(compile(tree,'<agent-tool>','exec'),namespace)
+ print(json.dumps(namespace[name](data['args']),allow_nan=False))`.replace(/^ /gm, "");
+function executeTool(body: string, name: string, args: unknown) {
+  const remaining = request.max_wall_ms == null ? 5000 : Math.min(5000, request.max_wall_ms - (Date.now() - runtimeStarted));
+  if (remaining <= 0) return { error: "tool wall budget exhausted" };
+  const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
+    "/usr/bin/python3", "-I", "-c", toolRunner], {
+    input: JSON.stringify({ source: body, name, args }), encoding: "utf8", timeout: remaining,
+    maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
+  });
+  if (run.status !== 0) return { error: (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500) };
+  try { return { value: JSON.parse(run.stdout) }; }
+  catch { return { error: "tool returned invalid JSON" }; }
 }
 const statePath = join(request.root, "harness", "runtime-state.json");
 const episodeStore = new EpisodeStore(join(request.root, "harness", "episode-index.json"));
@@ -116,8 +111,127 @@ const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number; trialSettledPass?: number; domainTrial?: DomainTrial;
+  unitHooks?: { unitId: number; policyHash: string; checks: Record<string, { error: string; repairable: boolean; outputs: LoopView["outputs"] }>; outputs: LoopView["outputs"] };
   policyEvaluation?: { pass: number; hash: string; result: Record<string, unknown> };
-  activeUse?: { source: ExactRef; refs: ExactRef[] }; contextTokensPerByte?: number } : {};
+  activeUse?: { source: ExactRef; refs: ExactRef[]; stage?: EffectivePolicy["stage"]; pipeline?: EffectivePolicy["pipeline"]; allowConsult?: boolean }; contextTokensPerByte?: number } : {};
+if (request.op === "precheck") {
+  let error = "";
+  let repairable = false;
+  const outputs: LoopView["outputs"] = {};
+  const binding = state.activeUse;
+  const activePolicy = binding && components.current("orchestration", binding.source.name);
+  const names = request.precheck_refs?.map(ref => ref.name) ?? request.precheck_tools ?? [];
+  const policyValid = activePolicy && admitted(activePolicy) && activePolicy.hash === binding?.source.hash && activePolicy.version === binding.source.version;
+  const unitId = request.unit_id ?? 0;
+  if (!state.unitHooks || state.unitHooks.unitId !== unitId || state.unitHooks.policyHash !== binding?.source.hash)
+    state.unitHooks = { unitId, policyHash: binding?.source.hash ?? "", checks: {}, outputs: {} };
+  const unit = state.unitHooks;
+  const key = createHash("sha256").update(JSON.stringify([names, request.code])).digest("hex");
+  for (const name of names) {
+    const item = components.current("tool", name);
+    const expected = request.precheck_refs?.find(ref => ref.name === name);
+    if (!prime.p1 || !item || !admitted(item) || !policyValid || expected && (expected.hash !== item.hash || expected.version !== item.version)
+      || !binding?.refs.some(ref => ref.kind === "tool" && ref.name === name && ref.hash === item.hash && ref.version === item.version)) {
+      error = `precheck tool unavailable: ${name}`;
+      break;
+    }
+  }
+  if (!error && unit.checks[key]) {
+    process.stdout.write(JSON.stringify(unit.checks[key]));
+    process.exit(0);
+  }
+  if (!error) for (const name of names) {
+    const item = components.current("tool", name)!;
+    const result = executeTool(item.body, name, { code: request.code });
+    const value = result.value;
+    if (result.error) error = result.error;
+    else if (value?.ok === false) { error = String(value.error || `precheck ${name} failed`).slice(0, 500); repairable = true; }
+    else if (value?.ok !== true) error = `precheck ${name} returned no boolean ok`;
+    components.recordInvocation("tool", name, 0, unitId, { ok: !error, witness: error || undefined });
+    const previous = unit.outputs[`precheck/${name}`];
+    outputs[`precheck/${name}`] = { unitId, ref: { kind: item.kind, name, version: item.version, hash: item.hash },
+      status: error ? (repairable ? "rejected" : "error") : "passed", summary: error || "checker passed",
+      receiptId: `${unitId}/${name}/${key}`, ...(previous && { firstCheck: previous }) };
+    if (error) break;
+  }
+  const result = { error, repairable, outputs };
+  unit.checks[key] = result;
+  Object.assign(unit.outputs, outputs);
+  writeFileSync(statePath, JSON.stringify(state));
+  appendFileSync(join(request.root, "harness", "model-trace.jsonl"), JSON.stringify({ kind: "orchestration.precheck",
+    policy: binding?.source, unit: unitId, ...result }) + "\n");
+  process.stdout.write(JSON.stringify(result));
+  process.exit(0);
+}
+function boundedOutputs(outputs: LoopView["outputs"]): LoopView["outputs"] {
+  const bounded: LoopView["outputs"] = {};
+  for (const [key, value] of Object.entries(outputs).slice(-6)) {
+    if (Buffer.byteLength(JSON.stringify({ ...bounded, [key]: value })) <= 4096) bounded[key] = value;
+  }
+  return bounded;
+}
+async function evaluateFrontierPolicy(body: string, source: ExactRef, preview = false) {
+  const pass = request.pass_result;
+  const feedback = request.feedback;
+  if (!pass || !feedback) throw Error("policy evaluation requires a settled unit snapshot");
+  const numberOrNull = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+  const metrics = Object.fromEntries(Object.entries(feedback.metrics ?? {}).filter(([key, value]) =>
+    key.length <= 80 && (typeof value === "boolean" || numberOrNull(value) !== null || typeof value === "string" && value.length <= 100)).slice(0, 24));
+  const validate = (effective: EffectivePolicy) => {
+    for (const ref of effective.pipeline?.beforeUnit ?? []) {
+      if (ref.kind !== "skill") continue;
+      const item = components.current("skill", ref.name)!;
+      const bindings = [...item.body.matchAll(/\btool:([a-z][a-z0-9_]*)\b/g)];
+      if (admitSkill(item).surface !== "active_panel" || !prime.p1 || bindings.length !== 1
+        || !effective.use.tools.componentAllow.some(tool => tool.name === bindings[0][1]))
+        throw Error("beforeUnit skill requires one selected tool:name binding");
+    }
+    if (effective.evolution?.onEvents?.some(event => !["invalid", "no_progress", "budget_low", "stage_shift"].includes(event)))
+      throw Error("unsupported Frontier evolution event");
+    const controls = effective.controls ?? {};
+    if (controls.precheckTools !== undefined && effective.pipeline?.precheck) throw Error("conflicting precheck configurations");
+    if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult"].includes(key))
+      || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string"
+        || !["best", "diverse", "root", ...(request.candidate_ids ?? [])].includes(controls.parentSelection))
+      || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
+      || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
+      || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools)
+        || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name))))
+      throw Error("invalid Frontier policy controls");
+  };
+  const refs: ExactRef[] = components.list().filter(item => admitted(item) && enabled(item.kind))
+    .map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
+  const view: LoopView = { level: 0, pass: pass.pass, unitIndex: pass.pass,
+    lastPass: { failures: pass.failures, no_progress: pass.no_progress,
+      new_states: pass.new_states, completed: pass.completed },
+    budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: request.max_wall_ms ?? 0,
+      callsLeft: request.remaining_model_calls ?? 0, wallLeftMs: request.max_wall_ms ?? 0 },
+    components: refs, outputs: boundedOutputs(request.prior_outputs ?? {}),
+    cadenceFacts: { reviewsCompleted: Number(state.evolutionCycle ?? 1) - 1,
+      consecutiveReviewsWithoutChange: 0, consecutiveFailures: feedback.valid === false ? 1 : 0,
+      openUncheckedFindings: 0, noProgressStreak: state.noProgress ?? 0 },
+    domainFacts: { valid: feedback.valid === true,
+      score: numberOrNull(feedback.score), bestScore: numberOrNull(feedback.raw_best_score ?? feedback.best_score),
+      improved: feedback.improved === true, candidateCount: Math.max(0, pass.pass - 1),
+      metrics, lastFailureKind: typeof feedback.failure_kind === "string" ? feedback.failure_kind.slice(0, 80) : null,
+      pairedRatioDelta: feedback.paired_evaluation === true && typeof feedback.relative_score === "number"
+        ? feedback.relative_score - 1 : null,
+      noProgressStreak: state.noProgress ?? 0 } };
+  return evaluateDomainPolicy({ body, source, preview, validate,
+    eventId: pass.pass, view, statePath: join(request.root, "harness", "domain-policy-state.json"), eligible: refs,
+    bounds: { domainHooks: { stage: true, precheck: true, beforeUnit: true, consult: true }, nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+      maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
+}
+if (request.op === "test_policy") {
+  try {
+    const effective = await evaluateFrontierPolicy(request.policy_body ?? "",
+      { kind: "orchestration", name: "preview", version: 0, hash: createHash("sha256").update(request.policy_body ?? "").digest("hex") }, true);
+    process.stdout.write(JSON.stringify({ effective, model_calls: 0 }));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ error: String(error), model_calls: 0 }));
+  }
+  process.exit(0);
+}
 const requestId = `${Date.now()}-${process.pid}`;
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
 const histories = state.histories ?? { propose: [], evolve: [] };
@@ -207,48 +321,26 @@ if (request.op === "settle") {
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: "rolled_back", source }) + "\n");
     } else if (trial.verdict) appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: trial.verdict, source: trial.trial.source }) + "\n");
   }
-  const activeOrchestration = prime.p3 ? components.list("orchestration").find(item => !item.retired && item.status !== "dormant") : undefined;
+  const activeOrchestration = prime.p3 ? components.list("orchestration").find(admitted) : undefined;
   if (activeOrchestration && isExecutablePolicy(activeOrchestration.body) && request.feedback && request.pass_result) {
     try {
       if (state.policyEvaluation?.pass === request.pass_result.pass && state.policyEvaluation.hash === activeOrchestration.hash) {
         domainPolicy = state.policyEvaluation.result;
       } else {
-      const refs: ExactRef[] = components.list().filter(item => !item.retired && item.status !== "dormant" && item.status !== "quarantined")
-        .map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
-      const view: LoopView = { level: 0, pass: request.pass_result.pass, unitIndex: request.pass_result.pass,
-        lastPass: { failures: request.pass_result.failures, no_progress: request.pass_result.no_progress,
-          new_states: request.pass_result.new_states, completed: request.pass_result.completed },
-        budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: request.max_wall_ms ?? 0,
-          callsLeft: request.remaining_model_calls ?? 0, wallLeftMs: request.max_wall_ms ?? 0 },
-        components: refs, outputs: {},
-        cadenceFacts: { reviewsCompleted: Number(state.evolutionCycle ?? 1) - 1,
-          consecutiveReviewsWithoutChange: 0, consecutiveFailures: request.feedback.valid === false ? 1 : 0,
-          openUncheckedFindings: 0, noProgressStreak: state.noProgress ?? 0 },
-        domainFacts: { valid: request.feedback.valid === true,
-          pairedRatioDelta: request.feedback.paired_evaluation === true && typeof request.feedback.relative_score === "number"
-            ? request.feedback.relative_score - 1 : null,
-          noProgressStreak: state.noProgress ?? 0 } };
-      const effective = await evaluateDomainPolicy({ body: activeOrchestration.body,
-        source: { kind: "orchestration", name: activeOrchestration.name, version: activeOrchestration.version, hash: activeOrchestration.hash },
-        eventId: request.pass_result.pass, view, statePath: join(request.root, "harness", "domain-policy-state.json"), eligible: refs,
-        bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
-          maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
+      const effective = await evaluateFrontierPolicy(activeOrchestration.body,
+        { kind: "orchestration", name: activeOrchestration.name, version: activeOrchestration.version, hash: activeOrchestration.hash });
       const controls = effective.controls ?? {};
-      if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult"].includes(key))
-        || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string"
-          || !["best", "diverse", "root", ...(request.candidate_ids ?? [])].includes(controls.parentSelection))
-        || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
-        || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
-        || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools)
-          || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name))))
-        throw Error("invalid Frontier policy controls");
       state.activeUse = { source: { kind: "orchestration", name: activeOrchestration.name,
         version: activeOrchestration.version, hash: activeOrchestration.hash },
+        stage: effective.stage, pipeline: effective.pipeline, allowConsult: controls.allowConsult === true,
         refs: [...effective.use.memory, ...effective.use.skill, ...effective.use.prompt,
           ...effective.use.tools.componentAllow, ...effective.use.subagent.offer] };
-      domainPolicy = { evolution: effective.evolution, controls, source: activeOrchestration.name, version: activeOrchestration.version };
+      domainPolicy = { evolution: effective.evolution, controls, stage: effective.stage, pipeline: effective.pipeline, source: activeOrchestration.name, version: activeOrchestration.version };
       state.policyEvaluation = { pass: request.pass_result.pass, hash: activeOrchestration.hash, result: domainPolicy };
       components.recordInvocation("orchestration", activeOrchestration.name, 0, request.pass_result.pass, { ok: true });
+      appendFileSync(tracePath, JSON.stringify({ kind: "orchestration.policy", unit: request.pass_result.pass,
+        policy: state.activeUse.source, stage: effective.stage, pipeline: effective.pipeline,
+        inputs: boundedOutputs(request.prior_outputs ?? {}), nextAction: "propose" }) + "\n");
       }
     } catch (error) {
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_error", error: String(error) }) + "\n");
@@ -294,7 +386,7 @@ const carrierGuide = ([
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
-  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use and flow:{onSettle:'inherit'}. Read view.components and select component names for the current phase with use.memory/prompt/skill, use.tools.componentAllow, and use.subagent.offer. Omitted selections inherit eligible components; explicit [] disables that selection. L1 checkers require both tools.componentAllow and controls.precheckTools; L4 consult requires an offered role and controls.allowConsult (plus host budget/permission). Memory/prompt enter context, skill/tool/role selection makes them available for explicit use; selection is not invocation. Keep dependent tools selected with their skills. Use public feedback/state to revise the working set and review cadence; no new component is required. evolution sets everyNUnits/onEvents/maxRounds, controls sets parentSelection, editMode, precheckTools, allowConsult. view.budget.callsLeft and view.domainFacts provide public facts.",
+  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use and flow:{onSettle:'inherit'}. Read view.components and select component names for the current phase with use.memory/prompt/skill, use.tools.componentAllow, and use.subagent.offer. Omitted selections inherit eligible components; explicit [] disables that selection. L1 checkers require tools.componentAllow and pipeline.precheck:{tools:[name],maxRepairs:1}; controls.precheckTools is the legacy zero-repair path; do not combine them. stage:{name,directive} sets the next unit instruction. pipeline.beforeUnit accepts up to two selected tool/skill items; automatic skills require exactly one tool:name binding and the selected tool. pipeline.consult:{name,question} requests one budgeted same-model call before the parent, and requires controls.allowConsult:true. Read view.outputs for previous exact-version receipts; L4 consult requires an offered role and controls.allowConsult (plus host budget/permission). Memory/prompt enter context, skill/tool/role selection makes them available for explicit use; selection is not invocation. Keep dependent tools selected with their skills. Use public feedback/state to revise the working set and review cadence; no new component is required. evolution sets everyNUnits/onEvents/maxRounds, controls sets parentSelection, editMode, precheckTools, allowConsult. view.budget.callsLeft and view.domainFacts provide public facts.",
     name: "current", body: JSON.stringify({ goal: "Identify a bottleneck, verify it with a focused comparison, then refine the strongest candidate. Reframe when the evidence points elsewhere.",
       phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Plan exploration, verification, and refinement" },
 ] as const).flatMap(({ kind, layer, use, name, body, summary }) => {
@@ -309,22 +401,35 @@ const actionExamples = [
   ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
     action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
   })}.`] : []),
-  ...(request.op === "propose" && prime.p1
+  ...(request.op === "propose" && !request.repair_diagnostic && prime.p1
     ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
-  ...(request.op === "propose" && prime.p2
+  ...(request.op === "propose" && !request.repair_diagnostic && prime.p2
     ? ['Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}}.'] : []),
+  ...(request.op === "evolve" && prime.p1
+    ? [`Try a tool without publishing: ${JSON.stringify({ action: { op: "test_tool", name: "sample_count",
+      body: 'def sample_count(args):\n    return len(args["samples"])', args: { samples: [1, 2] } } })}.
+Use the same one-object function contract; top-level calculation imports and literal constants are supported.`] : []),
+  ...(request.op === "evolve" && prime.p3 && request.pass_result
+    ? ['Preview executable orchestration against the current settled unit: {"action":{"op":"test_policy","body":"// loop-policy-ts-v1..."}}.'] : []),
   ...(request.op === "evolve" && prime.p4
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
 ].join("\n");
 const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
-const policyExample = `Minimal executable L5 source (optional, applies at subsequent settle boundaries):
+const policyExample = `Executable L5 example (optional; use checker/role names you authored; publish after test_policy):
 // loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
 export function initialState(){return null;}
 export function reduce(_event:LoopEvent,state:null,view:LoopView):PolicyResult {
+  const checker = view.components.find(c=>c.kind==="tool" && c.name==="checker");
+  const role = view.components.find(c=>c.kind==="subagent");
+  const failed = view.lastPass?.failures !== undefined && view.lastPass.failures > 0;
   return {state,policy:{use:{},flow:{onSettle:"inherit"},
+    stage:{name:failed?"VERIFY":"EXPLORE",directive:"Use the latest public feedback and pipeline receipts to choose one next experiment."},
+    pipeline:{...(checker?{precheck:{tools:[checker.name],maxRepairs:1}}:{}),
+      ...(failed && role && (view.budget.callsLeft ?? 0)>2?{consult:{name:role.name,question:"Which evidence distinguishes the open explanations?"}}:{})},
     evolution:{everyNUnits:1,maxRounds:1},controls:{allowConsult:true}}};
-}`;
+}
+view.domainFacts includes raw score/bestScore, improved, bounded public metrics, candidateCount and lastFailureKind. view.outputs holds actual previous-unit receipts (ref, status, summary, receiptId), including firstCheck after a repair. Inspect those receipts to revise the next working set or disable unhelpful hooks. A selected component is only invoked when its hook or explicit action executes. No pipeline hook is required.`;
 const candidateFormat = request.edit_mode === "patch"
   ? 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits. An optional "decision" string carries the hypothesis.'
   : 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
@@ -379,8 +484,8 @@ const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.k
 const settledContext = [factLedger.render({ scope: "frontier", maxChars: 600 }), episodeStore.render(900, "history.jsonl")]
   .filter(Boolean).join("\n");
 const user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
-  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+  ? `Task:\n${request.task}\n\nCurrent best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.`
+  : `Task:\n${request.task}\n\nCurrent public candidate:\n${request.code ?? "not supplied"}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(request.feedback).slice(0, 8000)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 const apiBase = request.api_base.replace(/\/+$/, "");
 const promptComponents = prime.p4 ? selected.filter(item => item.kind === "prompt") : [];
@@ -405,7 +510,7 @@ let recoverySubmission = false;
 async function callModel(input: typeof messages, scope: string = owner) {
   checkpointHistory();
   let response: { status: number; text: string };
-  const retryCount = Math.max(0, request.retries ?? 0);
+  const retryCount = scope === "pipeline.consult" ? 0 : Math.max(0, request.retries ?? 0);
   const started = Date.now();
   // The byte estimate is a starting point. Successful usage and context errors
   // calibrate it for this provider across the cold-started operations.
@@ -451,7 +556,7 @@ async function callModel(input: typeof messages, scope: string = owner) {
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
   let contextRetried = false;
   for (let attempt = 0; ; attempt++) {
-    if (modelCalls >= (request.remaining_model_calls ?? 1)) throw Error("model call budget exhausted");
+    if (modelCalls >= (request.remaining_model_calls ?? 1) - (scope === "pipeline.consult" ? 1 : 0)) throw Error("model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
     if (wallLeft <= 0) throw Error("wall time budget exhausted");
     modelCalls++;
@@ -551,6 +656,65 @@ async function callModel(input: typeof messages, scope: string = owner) {
 }
 let output: Record<string, unknown> = {};
 let truncationRecovered = false;
+const pipelineOutputs: LoopView["outputs"] = {};
+if (request.op === "propose" && !request.repair_diagnostic && activeUse && state.activeUse?.pipeline) {
+  const binding = state.activeUse;
+  const unitId = request.unit_id ?? state.cycle;
+  if (!state.unitHooks || state.unitHooks.unitId !== unitId || state.unitHooks.policyHash !== binding.source.hash)
+    state.unitHooks = { unitId, policyHash: binding.source.hash, checks: {}, outputs: {} };
+  const unit = state.unitHooks;
+  const hooks = [...(binding.pipeline?.beforeUnit ?? []), ...(binding.pipeline?.consult ? [binding.pipeline.consult.ref] : [])];
+  for (const ref of hooks) {
+    const key = `${ref.kind}/${ref.name}`;
+    const item = components.current(ref.kind, ref.name);
+    const current = item && admitted(item) && item.version === ref.version && item.hash === ref.hash;
+    if (!current) {
+      pipelineOutputs[key] = { unitId, ref, status: "error", summary: "pipeline binding unavailable", receiptId: `${unitId}/${key}/${ref.hash}` };
+      continue;
+    }
+    if (!unit.outputs[key]) {
+      let status = "ok";
+      let summary = "";
+      let toolRef: ExactRef | undefined;
+      if (ref.kind === "subagent") {
+        if (!prime.p4 || request.allow_consult === false || binding.allowConsult !== true
+          || modelCalls + 2 > (request.remaining_model_calls ?? 1)) {
+          status = "skipped";
+          summary = "consult permission or budget unavailable; parent request reserved";
+        } else {
+          unit.outputs[key] = { unitId, ref, status: "uncertain", summary: "consult dispatch started; do not automatically replay", receiptId: `${unitId}/${key}/${ref.hash}` };
+          writeFileSync(statePath, JSON.stringify(state));
+          try {
+            const answer = await callModel([{ role: "system", content: item.body }, { role: "user",
+              content: `${request.task}\n${binding.pipeline?.consult?.question ?? ""}\nPublic parent:\n${request.code}\nSettled evidence:\n${request.history}\nPreparation:\n${JSON.stringify(boundedOutputs(unit.outputs))}` }], "pipeline.consult");
+            summary = String(answer.content).slice(0, 512);
+            consults++;
+          } catch (error) { status = "error"; summary = String(error).slice(0, 512); }
+        }
+      } else {
+        const name = ref.kind === "skill" ? [...item.body.matchAll(/\btool:([a-z][a-z0-9_]*)\b/g)][0]?.[1] : item.name;
+        const tool = name && components.current("tool", name);
+        const expected = binding.refs.find(value => value.kind === "tool" && value.name === name);
+        if (!prime.p1 || !tool || !admitted(tool) || !expected || tool.hash !== expected.hash || tool.version !== expected.version) {
+          status = "error"; summary = "preparation tool binding unavailable";
+        } else {
+          toolRef = expected;
+          const result = executeTool(tool.body, tool.name, { code: request.code, history: request.history });
+          status = result.error ? "error" : "ok";
+          summary = result.error ?? JSON.stringify(result.value).slice(0, 512);
+          if (ref.kind === "skill") components.recordInvocation("tool", tool.name, 0, unitId, { ok: !result.error });
+        }
+      }
+      unit.outputs[key] = { unitId, ref, status, summary, receiptId: `${unitId}/${key}/${ref.hash}`, ...(toolRef && { toolRef }) };
+      writeFileSync(statePath, JSON.stringify(state));
+      appendFileSync(tracePath, JSON.stringify({ kind: "orchestration.hook", policy: binding.source, stage: binding.stage,
+        unit: unitId, output: unit.outputs[key] }) + "\n");
+      if (status === "ok" || status === "error") components.recordInvocation(ref.kind, ref.name, 0, unitId, { ok: status === "ok", witness: summary });
+    }
+    pipelineOutputs[key] = unit.outputs[key];
+  }
+  messages.push({ role: "user", content: `Pipeline receipts: ${JSON.stringify(boundedOutputs(pipelineOutputs))}` });
+}
 let maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, request.remaining_model_calls ?? 1));
 let finalizationGranted = false;
 for (let turn = 0; turn < maxTurns; turn++) {
@@ -576,6 +740,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
     const jsonEnd = content.lastIndexOf("}");
     if (jsonStart < 0 || jsonEnd <= jsonStart) throw Error("model returned no JSON object");
     output = JSON.parse(content.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+    if (request.repair_diagnostic && output.action) throw Error("repair requires edits, without an action");
     if (request.op === "propose" && !output.action) {
       if (Array.isArray(output.edits)) {
         if (!output.edits.length || typeof request.code !== "string") throw Error("candidate edits missing or empty");
@@ -626,7 +791,18 @@ for (let turn = 0; turn < maxTurns; turn++) {
     break;
   }
   let receipt: Record<string, unknown>;
-  if (action.op === "read_component") {
+  if (action.op === "test_tool" && request.op === "evolve" && prime.p1) {
+    if (typeof action.body !== "string" || action.body.length > 10000 || typeof action.name !== "string"
+      || !/^[a-z][a-z0-9_]{0,40}$/.test(action.name) || !action.args || typeof action.args !== "object" || Array.isArray(action.args))
+      receipt = { error: "test_tool requires a name, Python body and JSON object args" };
+    else receipt = executeTool(action.body, action.name, action.args);
+  } else if (action.op === "test_policy" && request.op === "evolve" && prime.p3) {
+    try {
+      const effective = await evaluateFrontierPolicy(String(action.body ?? ""),
+        { kind: "orchestration", name: "preview", version: 0, hash: createHash("sha256").update(String(action.body ?? "")).digest("hex") }, true);
+      receipt = { effective };
+    } catch (error) { receipt = { error: String(error) }; }
+  } else if (action.op === "read_component") {
     const kind = String(action.kind);
     if (!["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(kind)) receipt = { error: "invalid component kind" };
     else if (!enabled(kind as Kind)) receipt = { error: "component layer disabled" };
@@ -652,7 +828,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       used.push(`subagent/${item.name}@v${item.version}`);
       receipt = { answer: answer.content };
     }
-  } else if (action.op === "run_skill" && request.op === "propose" && prime.p2) {
+  } else if (action.op === "run_skill" && request.op === "propose" && !request.repair_diagnostic && prime.p2) {
     const item = components.current("skill", String(action.name));
     if (!item || !selected.some(ref => ref.kind === "skill" && ref.id === item.id) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
     else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
@@ -663,25 +839,15 @@ for (let turn = 0; turn < maxTurns; turn++) {
       used.push(`skill/${item.name}@v${item.version}`);
       receipt = { answer: answer.content };
     }
-  } else if (action.op === "run_tool" && request.op === "propose" && prime.p1) {
+  } else if (action.op === "run_tool" && request.op === "propose" && !request.repair_diagnostic && prime.p1) {
     const name = String(action.name);
     const item = components.current("tool", name);
     if (!item || !selected.some(ref => ref.kind === "tool" && ref.id === item.id) || item.status === "semantic_suspect") receipt = { error: "tool unavailable" };
     else if (typeof action.args !== "object" || action.args === null || Array.isArray(action.args)) receipt = { error: "args must be a JSON object" };
     else {
-      const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
-        "/usr/bin/python3", "-I", "-c", toolRunner], {
-        input: JSON.stringify({ source: item.body, name, args: action.args }), encoding: "utf8", timeout: 5000,
-        maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
-      });
-      let value: unknown;
-      let failure = run.status === 0 ? "" : (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500);
-      if (!failure) {
-        try { value = JSON.parse(run.stdout); }
-        catch { failure = "tool returned invalid JSON"; }
-      }
+      const result = executeTool(item.body, name, action.args);
+      const value = result.value;
+      const failure = result.error ?? "";
       components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: !failure, witness: failure || undefined });
       if (failure) receipt = { error: failure };
       else {
@@ -734,7 +900,7 @@ if (request.op === "evolve") {
     const layer = String(item.layer ?? (kind === "orchestration" ? "L5" : "L3"));
     if (!allowedLayers.includes(layer) || !layerKinds[layer]?.includes(kind))
       throw Error(`evolution layer disabled: ${layer}`);
-    if (kind === "orchestration" && isExecutablePolicy(String(item.body ?? ""))) await compilePolicy(String(item.body));
+    if (kind === "orchestration" && isExecutablePolicy(String(item.body ?? ""))) await compilePolicy(String(item.body), undefined, 10000);
     if (kind === "orchestration" && (op === "add" || op === "revise") && staged.isCandidateRejected(kind, String(item.name), String(item.body ?? ""), 1,
       undefined, isExecutablePolicy(String(item.body ?? "")) ? POLICY_FORMAT : undefined)) throw Error("orchestration candidate previously rolled back");
     const parentVersion = kind === "orchestration" ? staged.current(kind, String(item.name))?.version ?? null : null;
@@ -783,8 +949,8 @@ if (request.op === "evolve") {
   }
   state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
   delete state.recovery;
-  process.stdout.write(JSON.stringify({ applied, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ applied, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 } else {
-  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 }
 writeFileSync(statePath, JSON.stringify(state));
