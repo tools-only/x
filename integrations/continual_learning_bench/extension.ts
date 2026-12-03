@@ -650,7 +650,10 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       }
       if (sync.fresh) kernelGeneration++;
       syncedSequence = sequence;
-      writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({ sequence, ok: true, adapt_due: Boolean(pendingEvolution) }));
+      writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({
+        sequence, ok: true, adapt_due: Boolean(pendingEvolution),
+        ...(pendingEvolution ? { adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds } : {}),
+      }));
       } catch (error) {
         writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({ sequence, ok: false, error: String(error) }));
       }
@@ -668,7 +671,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object. Orchestration may be a declarative policy (goal, phases, adapt_every, adapt_on_failure, adapt_rounds) or // loop-policy-ts-v1 TypeScript with initialState() and reduce(event,state,view) returning {state,policy}. Policy requires use:{} and flow:{onSettle:'inherit'}; evolution sets everyNUnits/onEvents/maxRounds and controls.mode selects EXPLORE, EXPLOIT or REFRAME. Changes govern subsequent public boundaries.",
+    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object. Orchestration may be a declarative policy (goal, phases, adapt_every, adapt_on_failure, adapt_rounds) or // loop-policy-ts-v1 TypeScript with initialState() and reduce(event,state,view) returning {state,policy}. Policy requires use and flow:{onSettle:'inherit'}. Read view.components to select memory/prompt/skill names, tools.componentAllow and subagent.offer for the phase. Omitted selections inherit eligible components; explicit [] deselects them. Memory/prompt enter context; skill/tool availability still needs invocation. L1 digest/checker automation requires its declared role. L4 TASK consult requires an offered role and host permission; ADAPT cannot consult. evolution sets everyNUnits/onEvents/maxRounds and controls.mode selects EXPLORE, EXPLOIT or REFRAME. Changes govern subsequent public boundaries.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()), scope: Type.Optional(Type.Union([Type.Literal("level"), Type.Literal("game")])) }),

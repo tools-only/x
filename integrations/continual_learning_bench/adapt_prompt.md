@@ -35,9 +35,27 @@ Start with an observed error, repeated effort, or a finding that did not carry i
 - A skill can be read by name. For executable reuse, give it exactly one `tool:<name>` reference and identify its TASK caller, such as `harness.run_skill` or an orchestration method.
 - A subagent role is available to TASK via `consult` when enabled. Consult is unavailable in ADAPT.
 - An orchestration can express an overall goal and phase. When enabled, `method: skill:<name>` runs a bound skill after a public receipt, and `completion_check: tool:<name>` supplies an advisory check. The benchmark determines completion.
-- Orchestration can schedule ADAPT by completed episode number with `adapt_every: N` (0 disables periodic review), `adapt_on_failure: true|false`, `adapt_rounds: N` (0 means no round cap), and `adapt_timeout_seconds: N` (1–120). Use JSON or one key per line. Define a schedule directly with `reflect_component`. Revisions and restores apply to subsequent boundaries. Retire the orchestration to resume defaults. Inspect `review_policy` and later public evidence when reconsidering the schedule.
+- Orchestration can schedule ADAPT by completed episode number with `adapt_every: N` (0 disables periodic review), `adapt_on_failure: true|false`, `adapt_rounds: N` (0 means no round cap), and `adapt_timeout_seconds: N` (1–1800, default 600). Use JSON or one key per line. Define a schedule directly with `reflect_component`. Revisions and restores apply to subsequent boundaries. Retire the orchestration to resume defaults. Inspect `review_policy` and later public evidence when reconsidering the schedule.
 - `public_events` is a Python list, not a function or range service; index, slice or iterate it. A minimal publication contract is `@tool(scope="run")` followed by `def name(args): ...`; only `scope` and `role` decorator keywords are accepted. Import dependencies in the cell and keep executable dependencies in the published function or imports.
 - Use the exact field names and nesting from synchronized public input when testing a component; the host does not translate task-specific fields. After revising a tool, test its current binding with a public sample where useful. A tool name or summary does not enable automatic invocation: only an explicit `role="digest"` or `role="checker"` binds the automatic contract. Digest receives `{task, sequence, receipt?}`; checker receives `{task, draft, sequence}`. Read task content in its original representation and author any parsing yourself.
+
+### Executable L5 working sets
+
+An executable orchestration reads `view.components` (eligible names and exact versions), `view.lastPass`, `view.cadenceFacts` and `view.domainFacts` at settled episode boundaries. Select memory/prompt for later context, skills/tools for later work, and subagent roles for TASK consult. Omitted `use` selections inherit eligible components; explicit `[]` disables that selection. In CL-Bench these selections govern memory/prompt injection, automatic tool roles and offered consult; manual component reads and tool/skill calls remain available under their existing host checks. Keep a skill's dependent tool selected. Selection alone does not invoke a tool or establish use. Automatic L1 tools still need their declared `role="digest"` or `role="checker"`. L4 TASK consult requires `use.subagent.offer` and host permission; ADAPT cannot consult. CL-Bench accepts `controls.mode` (EXPLORE, EXPLOIT or REFRAME), not Frontier's precheck/consult controls. Adjust evolution cadence using public feedback; orchestration is optional.
+
+Minimal source, preserving the eligible working set:
+
+```typescript
+// loop-policy-ts-v1
+import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce(_event:LoopEvent,state:null,view:LoopView):PolicyResult {
+  return {state,policy:{use:{},flow:{onSettle:"inherit"},
+    evolution:{everyNUnits:1,maxRounds:1}}};
+}
+```
+
+For a smaller phase working set, choose names from `view.components` in `use.memory`, `use.prompt`, `use.skill`, `use.tools.componentAllow` or `use.subagent.offer`. To disable TASK consult, set `use.subagent.offer: []`. Changes apply at subsequent public boundaries; retirement restores default scheduling. Follow later public receipts to retain or revise the working set.
 
 ## Effect Review
 

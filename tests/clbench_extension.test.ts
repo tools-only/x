@@ -28,7 +28,9 @@ test("author orchestration controls review cadence, revisions, restoration and b
       return JSON.parse(readFileSync(join(root, `sync-${sequence}.json`), "utf8"));
     };
     assert.equal((await settle(1)).adapt_due, false);
-    assert.equal((await settle(2)).adapt_due, true);
+    const boundary2 = await settle(2);
+    assert.equal(boundary2.adapt_due, true);
+    assert.equal(boundary2.adapt_timeout_seconds, 60);
     let calls = 0;
     await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
       streamSimple: () => ({ result: async () => { calls++; return { stopReason: "toolUse", usage: {}, content: [
@@ -46,7 +48,9 @@ test("author orchestration controls review cadence, revisions, restoration and b
     assert.equal((await settle(5)).adapt_due, true);
     await publish("adapt_every: 0", "redefine");
     await tools.get("reflect_component").execute("", { op: "retire", kind: "orchestration", name: "routine" });
-    assert.equal((await settle(6)).adapt_due, true);
+    const boundary6 = await settle(6);
+    assert.equal(boundary6.adapt_due, true);
+    assert.equal(boundary6.adapt_timeout_seconds, 600);
     await publish("adapt_every: 0\nadapt_on_failure: true", "redefine");
     assert.equal((await settle(7, "rejected")).adapt_due, true);
     await publish("adapt_every: 0\nadapt_on_failure: false", "redefine");

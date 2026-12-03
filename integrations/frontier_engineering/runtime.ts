@@ -169,7 +169,7 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
   const pending = histories.propose.some(message => message.cycle_id === `candidate-${state.cycle}` && message.role === "assistant");
   if (pending) {
     histories.propose.push({ role: "cycleResult", cycle_id: `candidate-${state.cycle}`,
-      valid, executed: valid ? result.executed : 0, content: JSON.stringify({ facts: result.facts, decision: request.feedback?.decision }) });
+      valid, executed: valid ? result.executed : 0, content: JSON.stringify({ metrics: request.feedback?.metrics, facts: result.facts, decision: request.feedback?.decision }) });
     if (valid) state.cycle++;
   }
   if (request.feedback) {
@@ -177,7 +177,7 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
     const diagnostic = typeof request.feedback.validation_diagnostic === "string"
       ? request.feedback.validation_diagnostic : "";
     const receipt = JSON.stringify({ candidate, valid: request.feedback.valid,
-      score: request.feedback.score, diagnostic: diagnostic || undefined, facts: result.facts });
+      score: request.feedback.score, metrics: request.feedback.metrics, diagnostic: diagnostic || undefined, facts: result.facts });
     episodeStore.append({ sequence: result.pass, inputSequence: result.pass * 2 - 1,
       receiptSequence: result.pass * 2, input: candidate, receipt,
       outcome: valid ? "valid" : "invalid", important: !valid });
@@ -294,7 +294,7 @@ const carrierGuide = ([
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
-  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use:{} and flow:{onSettle:'inherit'}; evolution sets everyNUnits/onEvents/maxRounds, controls sets parentSelection, editMode, precheckTools, allowConsult. view.budget.callsLeft and view.domainFacts provide public facts.",
+  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use and flow:{onSettle:'inherit'}. Read view.components and select component names for the current phase with use.memory/prompt/skill, use.tools.componentAllow, and use.subagent.offer. Omitted selections inherit eligible components; explicit [] disables that selection. L1 checkers require both tools.componentAllow and controls.precheckTools; L4 consult requires an offered role and controls.allowConsult (plus host budget/permission). Memory/prompt enter context, skill/tool/role selection makes them available for explicit use; selection is not invocation. Keep dependent tools selected with their skills. Use public feedback/state to revise the working set and review cadence; no new component is required. evolution sets everyNUnits/onEvents/maxRounds, controls sets parentSelection, editMode, precheckTools, allowConsult. view.budget.callsLeft and view.domainFacts provide public facts.",
     name: "current", body: JSON.stringify({ goal: "Identify a bottleneck, verify it with a focused comparison, then refine the strongest candidate. Reframe when the evidence points elsewhere.",
       phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Plan exploration, verification, and refinement" },
 ] as const).flatMap(({ kind, layer, use, name, body, summary }) => {
@@ -317,6 +317,14 @@ const actionExamples = [
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
 ].join("\n");
 const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
+const policyExample = `Minimal executable L5 source (optional, applies at subsequent settle boundaries):
+// loop-policy-ts-v1
+import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce(_event:LoopEvent,state:null,view:LoopView):PolicyResult {
+  return {state,policy:{use:{},flow:{onSettle:"inherit"},
+    evolution:{everyNUnits:1,maxRounds:1},controls:{allowConsult:true}}};
+}`;
 const candidateFormat = request.edit_mode === "patch"
   ? 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits. An optional "decision" string carries the hypothesis.'
   : 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
@@ -335,7 +343,8 @@ Review your own harness after a scored attempt. Improvements can help later atte
 
 Review inputs:
 - Task describes the objective and candidate interface.
-- Latest evaluator feedback gives validity, scores, and any available diagnostics or paired baseline comparison.
+- Latest evaluator feedback gives validity, scores, and any available public metrics, diagnostics or paired baseline comparison.
+${policyExample}
 - Pass settlement and Current LoopSpec show the observed progress, current phase, and how the work is organized.
 - Decision facts report the observed pass, phase, no-progress streak, and the remaining model-call and wall-time budget.
 - History and recent messages provide earlier attempts, component changes, action receipts, and usage when recorded. Active harness shows the component bodies and versions currently in view. Previous review outcome, when present, describes the last review failure. The optional candidate decision carries the hypothesis and open questions into later review.
@@ -360,7 +369,7 @@ Relate a pattern in the evidence to the current components and loop. Reusing a c
 
 Effect review:
 When a later attempt is scored, use the history and receipts to see which version was shown or used and whether the expected action changed. Compare candidate validity, comparable scores (paired relative scores when available), and recorded effort or model usage. A score change is a clue to review alongside candidate edits and any other harness changes. Later evidence can support keeping, revising, retiring, or restoring a component. An effect can remain open when the evidence is limited.`;
-const activeUse = request.op === "propose" && orchestration && state.activeUse?.source.hash === orchestration.hash
+const activeUse = orchestration && state.activeUse?.source.hash === orchestration.hash
   && state.activeUse.source.version === orchestration.version ? state.activeUse.refs : undefined;
 const selected = request.op === "propose" && activeUse
   ? visible.filter(item => item.kind === "orchestration" || activeUse.some(ref => ref.kind === item.kind
@@ -392,6 +401,7 @@ function checkpointHistory() {
   savedMessages = messages.length;
   writeFileSync(statePath, JSON.stringify(state));
 }
+let recoverySubmission = false;
 async function callModel(input: typeof messages, scope: string = owner) {
   checkpointHistory();
   let response: { status: number; text: string };
@@ -452,14 +462,15 @@ async function callModel(input: typeof messages, scope: string = owner) {
       projection: projection.metrics }) + "\n");
     writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
     const started = Date.now();
+    const reasoningEffort = recoverySubmission && scope === owner ? "low" : request.reasoning_effort;
     try {
       const url = new URL(`${apiBase}/chat/completions`);
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
-      const timeoutMs = Math.min(request.timeout_ms ?? 60000, wallLeft);
+      const timeoutMs = Math.min(request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
       const body = JSON.stringify({ model: request.model, messages: providerInput, max_tokens: outputLimit,
           temperature: request.temperature ?? 0.7,
-          ...(request.reasoning_effort ? { reasoning_effort: request.reasoning_effort } : {}),
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           ...(request.json_response ? { response_format: { type: "json_object" } } : {}) });
       response = await new Promise((resolve, reject) => {
         const req = transport.request(url, { method: "POST", headers: {
@@ -551,9 +562,10 @@ for (let turn = 0; turn < maxTurns; turn++) {
   if (reply.finish_reason === "length" && !content && !truncationRecovered && turn + 1 < maxTurns
       && modelCalls < (request.remaining_model_calls ?? 1)) {
     truncationRecovered = true;
+    recoverySubmission = true;
     messages.push({ role: "user", content: request.op === "propose"
-      ? `The previous response reached its output token budget before completing the submission. Submit the candidate JSON using the current source and action receipts.\n${candidateFormat}`
-      : 'The previous response reached its output token budget before completing the review. Submit a JSON object with a changes array; {"changes":[]} keeps the current harness.' });
+      ? `The previous response reached its output token budget before completing the submission. Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts. Keep the decision brief; do not request another action.\n${candidateFormat}`
+      : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; {"changes":[]} keeps the current harness.' });
     continue;
   }
   if (!content) throw Error(`model ${request.op} returned no content (finish_reason=${reply.finish_reason ?? "unknown"}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`);
@@ -593,7 +605,8 @@ for (let turn = 0; turn < maxTurns; turn++) {
   if (formatError && reply.finish_reason === "length" && !truncationRecovered
       && turn + 1 < maxTurns && modelCalls < (request.remaining_model_calls ?? 1)) {
     truncationRecovered = true;
-    messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? "candidate JSON using the current source" : "JSON object with a changes array"}.` });
+    recoverySubmission = true;
+    messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? "minimal edits JSON using the current source; keep the decision brief and do not request another action" : "minimal JSON object with a changes array"}.` });
     continue;
   }
   const action = output.action as Record<string, unknown> | undefined;
@@ -629,6 +642,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
   } else if (action.op === "consult" && request.op === "evolve" && prime.p4 && request.allow_consult !== false) {
     const item = components.current("subagent", String(action.name));
     if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "subagent unavailable" };
+    else if (activeUse && !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) receipt = { error: "subagent is not offered by the active policy" };
     else if (consults >= (request.max_consults_per_evolution ?? 1)) receipt = { error: "subagent consult limit reached for this evolution review" };
     else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
     else {

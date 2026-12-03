@@ -84,3 +84,43 @@ export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult
   assert.match(prechecked.error, /precheck tool unavailable/);
   assert.match(readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8"), /orchestration_error/);
 });
+
+for (const offered of [true, false]) test(`Frontier evolve consult obeys L5 offer=${offered}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-offer-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect("add", "subagent", "reviewer", "Review public evidence only.");
+  components.reflect("add", "orchestration", "policy", `// loop-policy-ts-v1
+import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce():PolicyResult{return {state:null,policy:{use:${offered ? "{}" : '{subagent:{offer:[]}}'},flow:{onSettle:"inherit"}}};}`);
+  let calls = 0;
+  const server = createServer(async (req,res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls++;
+    const input = JSON.parse(body);
+    const content = calls === 1 ? '{"action":{"op":"consult","name":"reviewer","question":"Check evidence"}}'
+      : input.messages[0].content === "Review public evidence only." ? "reviewed" : '{"changes":[]}';
+    res.setHeader("Content-Type","application/json");
+    res.end(JSON.stringify({choices:[{message:{content}}]}));
+  });
+  await new Promise<void>(done=>server.listen(0,"127.0.0.1",done));
+  try {
+    const base = {root,task:"test",history:"",model:"scripted",max_tokens:256,max_turns:3,
+      remaining_model_calls:4,api_base:`http://127.0.0.1:${(server.address() as {port:number}).port}`,
+      feedback:{valid:true,score:1},pass_result:{pass:1,max_iterations:2,executed:1,new_states:1,
+        failures:0,surprises:0,completed:false,no_progress:false,facts:[]}};
+    const invoke = (op:string) => new Promise<any>((done,fail)=>{
+      const child=spawn(process.execPath,["--experimental-transform-types",resolve("integrations/frontier_engineering/runtime.ts")]);
+      let stdout="",stderr="";
+      child.stdout.on("data",chunk=>stdout+=chunk);child.stderr.on("data",chunk=>stderr+=chunk);
+      child.on("error",fail);child.on("close",code=>code===0?done(JSON.parse(stdout)):fail(Error(stderr)));
+      child.stdin.end(JSON.stringify({...base,op}));
+    });
+    await invoke("settle");
+    const evolved=await invoke("evolve");
+    assert.equal(calls,offered?3:2);
+    assert.equal(evolved.used.some((name:string)=>name.startsWith("subagent/reviewer@")),offered);
+    if(!offered) assert.match(JSON.stringify(evolved.receipts),/not offered by the active policy/);
+  } finally {server.close();}
+});

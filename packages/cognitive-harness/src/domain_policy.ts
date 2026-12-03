@@ -22,7 +22,15 @@ export async function evaluateDomainPolicy(input: {
     state: initialize ? null : previous!.state, initialize, view: input.view };
   // Domain runtimes start a fresh worker at each boundary; allow its startup overhead.
   const evaluated = { result: validateResult(await policyWorker({ op: "evaluate", input: evaluation }, 2000)) };
-  const effective = resolvePolicy(evaluated.result.policy, input.eligible, input.bounds);
+  const policy = evaluated.result.policy;
+  // Omission inherits the domain working set; explicit [] still deselects it.
+  // Keep ARC's shared resolver and its pinned dependency semantics unchanged.
+  const names = (kind: ExactRef["kind"]) => input.eligible.filter(ref => ref.kind === kind).map(ref => ref.name);
+  const effective = resolvePolicy({ ...policy, use: { ...policy.use,
+    memory: policy.use.memory ?? names("memory"), prompt: policy.use.prompt ?? names("prompt"),
+    skill: policy.use.skill ?? names("skill"),
+    subagent: { ...policy.use.subagent, offer: policy.use.subagent?.offer ?? names("subagent") },
+  } }, input.eligible, input.bounds);
   const next = { source: input.source, eventId: input.eventId, state: evaluated.result.state };
   writeFileSync(`${input.statePath}.tmp`, JSON.stringify(next));
   renameSync(`${input.statePath}.tmp`, input.statePath);
