@@ -23,6 +23,7 @@ type Request = {
   model: string;
   api_base: string;
   max_tokens: number;
+  context_window_tokens?: number;
   reasoning_effort?: string;
   json_response?: boolean;
   temperature?: number;
@@ -112,7 +113,7 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number; trialSettledPass?: number; domainTrial?: DomainTrial;
   policyEvaluation?: { pass: number; hash: string; result: Record<string, unknown> };
-  activeUse?: { source: ExactRef; refs: ExactRef[] } } : {};
+  activeUse?: { source: ExactRef; refs: ExactRef[] }; contextTokensPerByte?: number } : {};
 const requestId = `${Date.now()}-${process.pid}`;
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
 const histories = state.histories ?? { propose: [], evolve: [] };
@@ -377,6 +378,49 @@ async function callModel(input: typeof messages, scope: string = owner) {
   let response: { status: number; text: string };
   const retryCount = Math.max(0, request.retries ?? 0);
   const started = Date.now();
+  // The byte estimate is a starting point. Successful usage and context errors
+  // calibrate it for this provider across the cold-started operations.
+  const contextLimit = request.context_window_tokens;
+  const reserve = contextLimit == null ? 0 : Math.max(1024, Math.ceil(contextLimit / 100));
+  const tokensPerByte = Math.max(1 / 3, state.contextTokensPerByte ?? 0);
+  const desiredOutput = Math.min(request.max_tokens, Math.max(2048, Math.floor(request.max_tokens * 0.75)));
+  let providerInput = input;
+  let omittedExchanges = 0;
+  let compactedSources = 0;
+  if (contextLimit != null && input === messages) {
+    const older = input.slice(1, historyStart);
+    const current = input.slice(historyStart);
+    const fits = () => {
+      const view = [input[0], ...older, ...current];
+      return Math.ceil(Buffer.byteLength(JSON.stringify(view), "utf8") * tokensPerByte)
+        + 8 * view.length + desiredOutput + reserve <= contextLimit;
+    };
+    if (!fits()) for (let index = 0; index < older.length; index++) {
+      const saved = transcript[index];
+      if (saved?.role === "assistant" && saved.settled_content !== undefined
+          && ![saved.signature, saved.encrypted_content, saved.redacted].some(Boolean)
+          && older[index].content !== saved.settled_content) {
+        older[index] = { ...older[index], content: saved.settled_content };
+        compactedSources++;
+      }
+    }
+    while (older.length && !fits()) {
+      const boundary = older.findIndex(message => message.role === "user" && message.content.startsWith("Settlement receipt:"));
+      older.splice(0, boundary < 0 ? older.length : boundary + 1);
+      omittedExchanges++;
+    }
+    if (compactedSources || omittedExchanges) providerInput = [input[0], ...(omittedExchanges ? [{ role: "user",
+      content: `${omittedExchanges} earlier scored exchanges omitted to fit context; the latest scored facts remain in Evaluated history.` }] : []),
+      ...older, ...current];
+  }
+  const inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+  const inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
+  let outputLimit = contextLimit == null ? request.max_tokens : Math.min(request.max_tokens,
+    Math.max(0, contextLimit - inputEstimate - reserve));
+  const minOutput = Math.min(256, request.max_tokens);
+  if (outputLimit < minOutput)
+    throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
+  let contextRetried = false;
   for (let attempt = 0; ; attempt++) {
     if (modelCalls >= (request.remaining_model_calls ?? 1)) throw Error("model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
@@ -384,7 +428,9 @@ async function callModel(input: typeof messages, scope: string = owner) {
     modelCalls++;
     appendFileSync(tracePath, JSON.stringify({ kind: "request", request_id: requestId, call: modelCalls,
       scope, op: request.op, cycle: cycleId, time: new Date().toISOString(), model: request.model,
-      messages: input, projection: projection.metrics }) + "\n");
+      messages: providerInput, max_tokens: outputLimit, estimated_input_tokens: inputEstimate,
+      omitted_exchanges: omittedExchanges, compacted_sources: compactedSources,
+      projection: projection.metrics }) + "\n");
     writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
     const started = Date.now();
     try {
@@ -392,7 +438,7 @@ async function callModel(input: typeof messages, scope: string = owner) {
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
       const timeoutMs = Math.min(request.timeout_ms ?? 60000, wallLeft);
-      const body = JSON.stringify({ model: request.model, messages: input, max_tokens: request.max_tokens,
+      const body = JSON.stringify({ model: request.model, messages: providerInput, max_tokens: outputLimit,
           temperature: request.temperature ?? 0.7,
           ...(request.reasoning_effort ? { reasoning_effort: request.reasoning_effort } : {}),
           ...(request.json_response ? { response_format: { type: "json_object" } } : {}) });
@@ -421,6 +467,21 @@ async function callModel(input: typeof messages, scope: string = owner) {
       });
       appendFileSync(tracePath, JSON.stringify({ kind: "response", request_id: requestId, call: modelCalls,
         scope, status: response.status, elapsed_ms: Date.now() - started, body: response.text }) + "\n");
+      if (response.status === 400 && contextLimit != null && /context.{0,30}(length|window)/i.test(response.text)) {
+        const promptTokens = Number(response.text.match(/(\d{3,})\s+tokens?\s+in\s+(?:the\s+)?(?:messages|prompt|input)/i)?.[1]);
+        if (Number.isFinite(promptTokens) && promptTokens > 0) {
+          state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
+          writeFileSync(statePath, JSON.stringify(state));
+          const nextLimit = Math.min(request.max_tokens, Math.max(0, contextLimit - promptTokens - reserve));
+          if (!contextRetried && nextLimit >= minOutput && nextLimit < outputLimit
+              && modelCalls < (request.remaining_model_calls ?? 1)
+              && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+            outputLimit = nextLimit;
+            contextRetried = true;
+            continue;
+          }
+        }
+      }
       if ((response.status === 429 || response.status >= 500) && attempt < retryCount
           && modelCalls < (request.remaining_model_calls ?? 1)
           && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
@@ -448,6 +509,9 @@ async function callModel(input: typeof messages, scope: string = owner) {
   if (response.status < 200 || response.status >= 300) throw Error(`model HTTP ${response.status}: ${response.text.slice(0, 500)}`);
   const reply = JSON.parse(response.text) as { choices?: Array<{ finish_reason?: string; message?: Partial<FrontierMessage> }>; usage?: unknown };
   usage.push(reply.usage);
+  const promptTokens = (reply.usage as { prompt_tokens?: unknown } | undefined)?.prompt_tokens;
+  if (typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens > 0 && inputBytes > 0)
+    state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
   writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
   if (!reply.choices?.[0]?.message?.content && (reply.choices?.[0]?.finish_reason !== "length" || input !== messages)) {
     const choice = reply.choices?.[0];
@@ -457,7 +521,8 @@ async function callModel(input: typeof messages, scope: string = owner) {
 }
 let output: Record<string, unknown> = {};
 let truncationRecovered = false;
-const maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, request.remaining_model_calls ?? 1));
+let maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, request.remaining_model_calls ?? 1));
+let finalizationGranted = false;
 for (let turn = 0; turn < maxTurns; turn++) {
   const reply = await callModel(messages);
   const content = reply.content ?? "";
@@ -594,9 +659,24 @@ for (let turn = 0; turn < maxTurns; turn++) {
   } else receipt = { error: "unsupported action" };
   receipts.push({ action, receipt });
   messages.push({ role: "user", content: `Action receipt: ${JSON.stringify(receipt)}` });
+  if (turn + 1 === maxTurns && !finalizationGranted && maxTurns < 8
+      && modelCalls < (request.remaining_model_calls ?? 1)
+      && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+    finalizationGranted = true;
+    maxTurns++;
+    messages.push({ role: "user", content: request.op === "propose"
+      ? `One final submission call remains. Submit candidate edits or code now; do not request another action. ${candidateFormat}`
+      : 'One final submission call remains. Submit the changes array now; do not request another action.' });
+  }
   checkpointHistory();
 }
-if (output.action) throw Error(`action not settled into a ${request.op === "propose" ? "candidate" : "change"} within turn budget`);
+if (output.action) {
+  checkpointHistory();
+  process.stdout.write(JSON.stringify({ ...(request.op === "propose" ? { code: null } : { applied: [], continue_evolution: false }),
+    error: "action_exhausted", features: prime, shown: selected.map(item => item.id), used, receipts,
+    model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.exit(0);
+}
 checkpointHistory();
 
 if (request.op === "evolve") {

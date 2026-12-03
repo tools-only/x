@@ -52,14 +52,22 @@ export function projectFrontierHistory(history: FrontierMessage[], previous: Fro
       noopAnchors = 0;
     } else if (detectedChars > 16000 && eligible.size > 0) noopAnchors++;
   }
+  const lastScoredByCycle = new Map<string, number>();
+  history.forEach((message, index) => {
+    if (message.role === "cycleResult" && message.cycle_id) lastScoredByCycle.set(message.cycle_id, index);
+  });
+  const submissions = history.flatMap((message, index) => message.role === "assistant" && message.settled_content !== undefined
+    && message.cycle_id && (lastScoredByCycle.get(message.cycle_id) ?? -1) > index ? [index] : []);
+  const compactedSubmissions = new Set(submissions.slice(0, -DEFAULT_REASONING_POLICY.keepRecentCompletedExchanges));
   let removedChars = 0;
-  const messages = history.map(message => {
+  const messages = history.map((message, index) => {
     if (message.role === "cycleResult") return { role: "user", content: `Settlement receipt: ${message.content}` };
     const { settled_content, cycle_id, valid, executed, ...view } = message;
+    if (settled_content !== undefined && compactedSubmissions.has(index)
+        && !DEFAULT_REASONING_POLICY.protectedFields.some(field => message[field as keyof FrontierMessage])) {
+      view.content = settled_content;
+    }
     if (enabled && cycle_id && removed.has(cycle_id)) {
-      if (settled_content !== undefined && !DEFAULT_REASONING_POLICY.protectedFields.some(field => message[field as keyof FrontierMessage])) {
-        view.content = settled_content;
-      }
       for (const field of ["reasoning_content", "reasoning", "thinking"] as const) {
         const body = message[field];
         if (typeof body !== "string") continue;

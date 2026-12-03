@@ -158,7 +158,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "code": parent.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
                     "edit_mode": controls.get("editMode"),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
-                    "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                    "max_tokens": int(self.cfg.llm.max_tokens),
+                    "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
+                    "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                     "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
                     "json_response": bool(self.cfg.llm.get("json_response", False)),
                     "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
@@ -183,7 +185,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "operation": "propose", "error": str(error)[-2000:], "model_calls": model_calls,
                             "attempt_calls": calls, "usage": recorded_usage}) + "\n")
                     continue
-                account_attempt()
+                calls, recorded_usage = account_attempt()
+                if proposal.get("error"):
+                    failed_model_calls += 1
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "protocol_failure", "iteration": index,
+                            "operation": "propose", "error": proposal["error"],
+                            "receipts": proposal.get("receipts", []), "model_calls": model_calls,
+                            "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
+                    continue
                 code = proposal.get("code")
                 if not isinstance(code, str) or not code.strip():
                     raise RuntimeError(f"candidate {index}: model did not return code")
@@ -250,7 +260,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
             evolution_payload = {"op": "evolve" if index < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
                                "feedback": feedback, "history": history.read_text(encoding="utf-8")[-8000:],
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
-                               "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                               "max_tokens": int(self.cfg.llm.max_tokens),
+                               "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
+                               "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                                "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
                                "json_response": bool(self.cfg.llm.get("json_response", False)),
                                "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
@@ -318,8 +330,16 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
                     break
                 if evolution_payload["op"] == "evolve":
-                    account_attempt()
+                    calls, recorded_usage = account_attempt()
                     last_evolution_index = index
+                    if evolution.get("error"):
+                        failed_model_calls += 1
+                        with history.open("a", encoding="utf-8") as sink:
+                            sink.write(json.dumps({"kind": "protocol_failure", "iteration": index,
+                                "operation": "evolve", "error": evolution["error"],
+                                "receipts": evolution.get("receipts", []), "model_calls": model_calls,
+                                "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
+                        break
                 if "loop" in evolution:
                     evolution_round += 1
                     loop = evolution["loop"]

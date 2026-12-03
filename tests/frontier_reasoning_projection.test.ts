@@ -53,6 +53,38 @@ test("settled submission views retain decisions without rewriting canonical code
   assert.equal(projectFrontierHistory(history, result.state, false).messages[0].thinking, history[0].thinking);
 });
 
+test("settled candidate sources leave the prompt after two passes even without reasoning projection", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 5; index++) {
+    history.push({ role: "assistant", content: `full source ${index}`, settled_content: `candidate ${index}`,
+      cycle_id: `cycle-${index}` });
+    history.push({ role: "cycleResult", content: `scored ${index}`, cycle_id: `cycle-${index}`,
+      valid: true, executed: 1 });
+  }
+  const projected = projectFrontierHistory(history, {}, false);
+  assert.equal(projected.messages[0].content, "candidate 0");
+  assert.equal(projected.messages[4].content, "candidate 2");
+  assert.equal(projected.messages[6].content, "full source 3");
+  assert.equal(history[0].content, "full source 0");
+  assert.equal(projected.metrics.removedChars, 0);
+});
+
+test("failed candidates share a cycle but old sources still retire after scoring", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 5; index++) {
+    history.push({ role: "assistant", content: `source ${index}`, settled_content: `attempt ${index}`,
+      cycle_id: "retry-1", reasoning: `uncertainty ${index}` });
+    history.push({ role: "cycleResult", content: `invalid ${index}`, cycle_id: "retry-1",
+      valid: false, executed: 0 });
+  }
+  const projected = projectFrontierHistory(history, {}, true);
+  assert.equal(projected.messages[0].content, "attempt 0");
+  assert.equal(projected.messages[4].content, "attempt 2");
+  assert.equal(projected.messages[6].content, "source 3");
+  assert.equal(projected.messages[0].reasoning, "uncertainty 0");
+  assert.equal(projected.metrics.removedChars, 0);
+});
+
 test("observation and invalid receipts do not advance the anchor; warnings count distinct valid anchors", () => {
   const history: FrontierMessage[] = [];
   let state = {};
