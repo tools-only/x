@@ -3,7 +3,7 @@
 > 实施时按 `superpowers:executing-plans` 逐阶段执行。每阶段先锁定失败用例，再实现、验证和提交，便于单独回退和做消融对照。
 
 **日期** 2026-12-03（Asia/Shanghai）
-**状态** Frontier 阶段 1–3 已实施并通过免费功能/接线检查，真实 provider 普通 full 实验进行中。CL-Bench 按用户最新决定后移，其工作区草稿不计入本次交付。自主采用与净收益尚未验证。
+**状态** Frontier 阶段 1–3 已实施并通过免费功能/接线检查，真实 provider 普通 full 实验已结束：未采用 L5，未证明编排收益。CL-Bench 按用户最新决定后移，其工作区草稿不计入本次交付。自主采用与净收益尚未验证。
 **目标** 让 Agent 编写的 L5 策略把已结算的公开证据转化为下一候选的工作集、工具调用和有界恢复，并能从日志追到后续行动。
 **架构** TypeScript `reduce` 根据只读快照返回策略。Frontier 宿主解析到精确组件版本，执行已授权钩子，收集有界回执。Python 驱动继续负责候选循环、官方评测和总预算。
 **技术栈** TypeScript、QuickJS policy worker、Node runtime、Python Frontier adapter、现有隔离 Python executor、Node test runner 与 pytest。
@@ -89,8 +89,8 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 | --- | --- | --- |
 | 功能正确 | Frontier 定向通过 | Windows：14 项 Node 契约/域策略测试；36 项 Python 通过，4 项平台跳过；tsc、核心边界检查及 diff 检查通过。CL 不在本次验收范围。 |
 | 全链路可达 | 脚本情境通过 | WSL ExoCLI：4 项真实 Node/bwrap/脚本 HTTP probe；1 项真实 Python driver→Node→bwrap→mock evaluator→下一策略测试。通过修复版本评分一次，原拒绝/重检回执均保留；无真实 provider 采用结论。 |
-| 自主采用 | 未验证 | 普通真实运行的作者和后续语义使用证据 |
-| 净收益 | 未验证 | 同预算独立对照、各样本与父子总成本 |
+| 自主采用 | 本次未采用 L5 | AZ / GLM-5.3-flash：自主发布 memory 和 tool，后续 proposer 收到两者；tool 无调用，未发布 orchestration，管线事件为 0。不能计作跨层管线自主采用。 |
+| 净收益 | 未证实 | 新 32K 最佳分较旧 32K +1.00%，已报告 token +4.96%，均只完成 2/4 个候选；历史独立样本、失败用量缺测，不支持因果收益或预设保留门槛结论。 |
 
 每阶段执行相关上表定向命令，并在共享边界或 host 变动时运行 `node node_modules/typescript/bin/tsc -p tsconfig.harness.json` 与 `node tools/check_core_boundaries.mjs`。检查 `git diff --check`。记录具体环境、脚本 provider 与真实 evaluator 的区别，失败/取消/未知用量和协议偏离。确认入口回归后独立提交各阶段；回退策略层时保留官方评分历史和既有组件版本。
 
@@ -106,8 +106,25 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 - 真实实验启动：`wsl -d ExoCLI -- /root/fe-lean/bin/python tools/run_frontier_pipeline_experiment.py --output runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r2`。基线有效分 71.28056205398363；运行源码与全部源文件 hash 见运行目录 `source/` 和 `manifest.json`。
 - 固定历史参考为上一 32K full：106.30347496389302、2 个候选、7 次模型调用、133534 总 token、1801.72 秒；8K 的 112.48486 只作额外历史参考。新跑与历史跑是独立采样，首先检查自主采用及结果，不能单独识别 pipeline 的因果收益。若未选择可执行策略/钩子，如实记录对应断点，不把分数上涨归为编排收益。
 
+### 真实运行结果（Frontier / AZ / GLM-5.3-flash）
+
+运行已正常退出，返回码 0。结果与原始 trace 均保留在 [实验目录](../../runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r2/manifest.json)，结构化比较见 [analysis.json](../../runs/fe-energy-glm53-flash-full-20261203-l5-pipeline-r2/analysis.json)。冻结源码 commit 为 `7c32aa7`，运行入口记录解释器 `/root/fe-lean/bin/python`。全部 35 个快照源文件与 manifest hash 匹配；实际起始候选与两个历史参考的 SHA-256 均为 `fae9f81e7465a2def7010cdaaa90fdc87a0f5d51ec2d4b3cc7d3dfc3910d6a32`。
+
+| 运行 | 最佳有效原始分 | 新候选完成 | 模型请求 | 已报告总 token | 墙钟秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 旧 8K full（不同输出配置） | 112.48486361809933 | 4/4 | 13 | 176582 | 1271.64 |
+| 旧 32K full（主要历史参考） | 106.30347496389302 | 2/4 | 7 | 133534 | 1801.72 |
+| 新管线 32K full | 107.36915091718528 | 2/4 | 5 | 140155 | 1801.22 |
+
+- 候选分数为 `71.28056205398363 → 90.00800777360861 → 107.36915091718528`，三次均有效（含基线），官方 evaluator 调用 3 次；未出现 checker 拒绝/修复，也没有工具、skill 或 child consult 调用。终止原因 `wall_budget_exhausted`，`completed=false`，并非模型请求上限。
+- 第一次基线后复盘用了 615.632 秒、42373 token，返回空 changes；第二次复盘用了 331.704 秒、32389 token，自主发布 L2 `charging_landscape@v1` 和 L1 `stage_times@v1`。下一 proposer 的实际 payload 暴露两组件，memory 内容进入上下文；没有 tool 调用回执或执行结果，不能把发布/曝光算作工具使用。
+- 第三次复盘在剩余墙钟 163.453 秒处超时，没有响应/usage，且未发布修订。成功响应报告 45725 prompt token、94430 completion token，其中 92194 为 reasoning（已包含于 completion，不能再相加）。已报告复盘成本 74762 token，候选请求成本 65393 token；失败片段用量未知。历史参考也有失败调用缺测，所以表中均为“已报告”，不当作完整计费总量。
+- Agent memory 与 tool 把 `time_score` 截到 1、由此推定综合分约 100 的上限；真实第二候选回执却为 `time_score=1.1474017059720723`、综合分 107.36915。该假设已被公开回执反驳，但最终复盘超时，产物未修订。第二候选自己的 decision 把上限当待验证假设，不能据此说它盲从 memory；工具未调用，也无工具计算收益证据。
+- 采用断点：普通 full 并未创作 L5，没有 policy 选择、hook 执行或消费结果的真实链路。免费受控探针证明功能/接线，不能替代这里缺失的自主采用。分数 +1.00% 不可归为 L5 的贡献，且已报告 token 增加 4.96%，本轮没有达到任何净收益证明。
+- 后续优先采用独立单因素对照：比较“基线后立即 evolve”与“首个新候选评分后首次 evolve”，其他设置不变，检验能否把空复盘消耗的预算用于更多有效候选。该实验与 L5 执行机制分开，未在本次末尾自动启动新付费运行。
+
 ## 交付决定与后续
 
-首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。现有 32K 运行仅用于诊断输出预算/恢复，不进入本方案机制对照或净收益统计。
+首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。旧 32K 仅作历史参考，本次真实 full 为自主采用与运行结果探针，两者均不进入 matched-prefix 机制对照或确认性净收益统计。CL-Bench 按用户要求后移，保留两份未提交草稿。
 
 [延后研究 §A/§C/§D](../deferred-research-todos.md) 的宿主边界、父子通信成本和真实 provider 输入连续性与本方案直接相关，继续保持开放。局部功能通过时只在此记录实际证据，后续真实对照通过再更新相应待办状态。
