@@ -311,7 +311,8 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         if agent_dir is None:
             agent_dir = root / ".pi-agent"
             agent_dir.mkdir(exist_ok=True)
-            (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": semantic_compaction}}) + "\n", encoding="utf-8")
+            compaction_cfg = {"enabled": True, "reserveTokens": 24000, "keepRecentTokens": 20000} if semantic_compaction else {"enabled": False}
+            (agent_dir / "settings.json").write_text(json.dumps({"compaction": compaction_cfg}) + "\n", encoding="utf-8")
             if provider_extension is None:
                 settings = resolve_model_settings(env)
                 pi_env["OPENAI_API_BASE"], pi_env["OPENAI_API_KEY"] = str(settings["base_url"]), str(settings["api_key"])

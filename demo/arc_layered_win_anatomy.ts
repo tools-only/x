@@ -23,8 +23,26 @@ export interface WinAnatomyPacket {
   monotonicFeatureCandidates: MonotonicFeatureCandidate[];
 }
 
-function valid(frame: number[][]): boolean {
-  return frame.length > 0 && frame[0].length > 0 && frame.every(row => row.length === frame[0].length);
+export interface CompactWinTransitionDelta {
+  step: number;
+  action: string;
+  changedCells: number;
+  bbox: [number, number, number, number] | null;
+  sampleDiffs: Array<{ x: number; y: number; before: number; after: number }>;
+  truncatedDiffs?: boolean;
+}
+
+export interface CompactWinAnatomyPacket {
+  completedLevel: number;
+  totalActionsOnLevel: number;
+  finalTransitionDeltas: CompactWinTransitionDelta[];
+  winningAnimationSummary: string | null;
+  invariantRegionsExcluded: string[];
+  monotonicFeatureCandidates: MonotonicFeatureCandidate[];
+}
+
+function valid(frame: number[][] | undefined | null): frame is number[][] {
+  return Array.isArray(frame) && frame.length > 0 && Array.isArray(frame[0]) && frame[0].length > 0 && frame.every(row => Array.isArray(row) && row.length === frame[0].length);
 }
 
 function changed(before: number[][], after: number[][]): string[] {
@@ -108,4 +126,50 @@ export function buildWinAnatomy(level: number, transitions: WinTransition[], tot
     });
   }
   return packet;
+}
+
+function summarizeWinTransition(t: WinTransition, diffCap: number): CompactWinTransitionDelta {
+  const sampleDiffs: Array<{ x: number; y: number; before: number; after: number }> = [];
+  let changedCells = 0;
+  let minX = Infinity, minY = Infinity, maxX = -1, maxY = -1;
+  if (valid(t.before) && valid(t.after) && t.before.length === t.after.length && t.before[0].length === t.after[0].length) {
+    for (let y = 0; y < t.before.length; y++) {
+      for (let x = 0; x < t.before[y].length; x++) {
+        const before = t.before[y][x];
+        const after = t.after[y][x];
+        if (before === after) continue;
+        changedCells++;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        if (sampleDiffs.length < diffCap) sampleDiffs.push({ x, y, before, after });
+      }
+    }
+  }
+  return {
+    step: t.step,
+    action: t.action,
+    changedCells,
+    bbox: changedCells > 0 ? [minX, minY, maxX, maxY] : null,
+    sampleDiffs,
+    ...(changedCells > sampleDiffs.length ? { truncatedDiffs: true } : {}),
+  };
+}
+
+/** Serializes a WinAnatomyPacket without raw 64x64 frame grids so level-complete evolution stays within prompt budgets. */
+export function compactWinAnatomy(packet: WinAnatomyPacket, maxChars = 2400): string {
+  const makeCompact = (diffCap: number, maxTransitions: number): CompactWinAnatomyPacket => ({
+    completedLevel: packet.completedLevel,
+    totalActionsOnLevel: packet.totalActionsOnLevel,
+    finalTransitionDeltas: packet.finalTransitions.slice(-maxTransitions).map(t => summarizeWinTransition(t, diffCap)),
+    winningAnimationSummary: packet.winningAnimationSummary,
+    invariantRegionsExcluded: packet.invariantRegionsExcluded.slice(0, 12),
+    monotonicFeatureCandidates: packet.monotonicFeatureCandidates,
+  });
+  for (const [diffCap, maxTransitions] of [[12, 5], [4, 5], [0, 5], [0, 2], [0, 0]] as const) {
+    const serialized = JSON.stringify(makeCompact(diffCap, maxTransitions));
+    if (serialized.length <= maxChars) return serialized;
+  }
+  return JSON.stringify(makeCompact(0, 0)).slice(0, maxChars);
 }

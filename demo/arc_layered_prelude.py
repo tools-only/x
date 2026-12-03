@@ -2135,12 +2135,44 @@ def _mkdir(path, *args, **kwargs):
     return _os_mkdir(path, *args, **kwargs)
 
 
+def remember(fact, kind="confirmed"):
+    """Persist a verified or fatal atomic fact into work/FACTS.md across compactions."""
+    text = " ".join(str(fact or "").split())[:300].strip()
+    if not text:
+        return {"saved": False, "error": "fact text is empty"}
+    clean_kind = re.sub(r"[^a-z0-9_-]", "", str(kind or "confirmed").lower())[:24] or "confirmed"
+    level = (_S.get("last_result") or {}).get("level")
+    if level is None and _H:
+        level = _H[-1].get("level", 0)
+    level = 0 if level is None else level
+    step = len(_H)
+    entry = "- [L%s s%s %s] %s" % (level, step, clean_kind, text)
+    existing = _rpc({"t": "file", "op": "read", "path": "work/FACTS.md"})
+    raw = existing.get("data") if isinstance(existing.get("data"), str) else ""
+    norm_key = text.lower()
+    kept = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        body = s.split("] ", 1)[1].strip().lower() if "] " in s else s.lower()
+        if body != norm_key:
+            kept.append(s)
+    kept.append(entry)
+    kept = kept[-60:]
+    payload = "\n".join(kept) + "\n"
+    reply = _rpc({"t": "file", "op": "write", "path": "work/FACTS.md", "data": payload})
+    if reply.get("error"):
+        return {"saved": False, "error": reply["error"]}
+    return {"saved": True, "path": "work/FACTS.md", "entry": entry, "count": len(kept)}
+
+
 _os_makedirs, _os_mkdir = os.makedirs, os.mkdir
 os.makedirs, os.mkdir = _makedirs, _mkdir
 _API = dict(open=_open, submit_actions=submit_actions, test_world_model=test_world_model,
             plan_with_model=plan_with_model, diff=diff, ascii=ascii, frames_of=frames_of,
             anim_summary=anim_summary, frame_diff=frame_diff, segment=segment, gameplay_changed=gameplay_changed,
-            tool=tool, harness=_Harness())
+            tool=tool, remember=remember, harness=_Harness())
 
 
 def _model_summary():
@@ -2420,8 +2452,8 @@ def _cell(req):
         names = dict(vars(builtins), open=_open)
         _S["ns"] = {"__builtins__": names, "__name__": "__main__", "submit_actions": submit_actions,
                     "diff": diff, "ascii": ascii, "frames_of": frames_of, "anim_summary": anim_summary,
-                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "harness": _Harness(),
-                    "memo": {}}
+                    "frame_diff": frame_diff, "tool": tool, "trial_at": trial_at, "remember": remember,
+                    "harness": _Harness(), "memo": {}}
         if _S["model_on"]:
             _S["ns"].update(test_world_model=test_world_model, plan_with_model=plan_with_model)
         saved_memo = _rpc({"t": "file", "op": "read", "path": "work/.kernel_memo.json"})

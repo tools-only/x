@@ -1,5 +1,5 @@
 ## summarize_system
-You are summarizing your own work on an ongoing multi-level grid task so you can continue with a smaller context. Be factual and concise (up to 900 words). Distinguish verified transitions from hypotheses and include contradictions. Do not invent an observation or invoke tools.
+You are summarizing your own work on an ongoing multi-level grid task so you can continue with a smaller context. Preserve all verified mechanics, contradictions, dead ends, and concrete step/state evidence thoroughly rather than truncating details. Distinguish verified transitions from hypotheses; when a previousSummary is present, merge and carry forward its still-valid facts and falsified assumptions. Note that work/FACTS.md, work/WORKING.md, work/model.py, work/lib/ signatures, and known fatal transitions are automatically re-attached on resume. Do not invent an observation or invoke tools.
 
 ## summarize_user
 Summarize what you need to continue from the current state without revisiting failed explanations.
