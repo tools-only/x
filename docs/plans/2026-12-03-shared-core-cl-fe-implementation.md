@@ -27,16 +27,16 @@
 
 - `packages/cognitive-harness/src/` 增加通用宿主、域策略求值、试用窗、episode 索引和 ABI；`integrations/continual_learning_bench/extension.ts` 消费域决策、反证、churn、索引及上下文换页；`integrations/frontier_engineering/runtime.ts` 和 `algorithm.py` 消费预算、父候选、edit mode 与预检控制。跨域 adapter 合同由 `tests/domain_adapters.test.ts` 等覆盖。
 - 本地 Node 定向 8 文件：56 passed、0 failed；Frontier Python：24 passed、3 skipped、1 个 Windows GBK 日志读取 warning。`node tools/check_core_boundaries.mjs` 通过（26 Core files、2 integrations、3 single-source artifacts）；`git diff --check` 无 whitespace 错误。
-- `tsc -p tsconfig.harness.json` 在本目标分支未通过：约 93 行诊断，主要来自现有 ARC demo 类型与 CL extension 工具返回签名；新增 `domain_policy`、`domain_trial`、`episodic_store`、`harness_host`、FE runtime 无诊断。`da87043` 的工作树同配置检查通过，但它的 ARC/CL 文件与本分支不同；不能把其通过移植为本分支结果。此问题作为明确未完成的集成 gate，后续应在不改变旧 ARC 运行语义的前提下逐项对齐类型。
+- `tsc -p tsconfig.harness.json --pretty false` 在本工作树通过。修正 ARC demo 与 CL extension 的旧类型签名、CL 工具结果必需的 `details`、回执投影的 details 边界和其他纯类型不一致项；保留既有运行行为。FE precheck 请求现携带 P1 开关，避免关闭 P1 后预检路径默认重新开启工具。
 - 脚本测试证明对给定策略、回执、查询的机械分支及 `context` hook 返回值；尚无实际 provider 请求 payload、Agent 自主发布、跨重启恢复或任务得分的证据。一次 CL 边界折叠可能丢失没有持久化的私有实验，须用真实后续输入及决策检查。
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | 定向通过；统一类型 gate 失败 | 本地 Node/Python scripted | 上述测试、边界检查；类型诊断未清零 |
+| 功能正确 | 定向及统一类型 gate 通过 | 本地 Node/Python scripted | 上述测试、边界检查、`tsc`；GBK 日志 warning 不影响断言 |
 | 全链路可达 | 部分通过 | mock Pi extension / scripted algorithm | sync、context hook、settle/propose 的接线；真实 provider 请求未核实 |
 | 自主采用 | 未验证 | 无真实 provider 运行 | 不声称 L1/L5 自主创建或调用 |
 | 净收益 | 未验证 | 无匹配预算真实对照 | 不声称节省 token 或提高 score |
 
 ## 交付决定
 
-保持实验状态。实现了域控制的机械入口和试用恢复，定向行为通过；统一类型 gate 与真实链路、认知连续性、自主采用和净收益仍需验证。下一项可证伪检查是修复本分支全量类型诊断，并以脚本 Pi provider 捕获折叠后的实际输入，确认旧反证、待办实验和当前查询均可见；付费对照需另定预算和阈值。关联 [adapter 边界 §A 与连续性 §D](../deferred-research-todos.md)。
+保持实验状态。实现了域控制的机械入口和试用恢复，本地行为及统一类型 gate 通过；真实 provider 链路、认知连续性、自主采用和净收益仍需验证。下一项可证伪检查是用脚本 Pi provider 捕获折叠后的实际输入，确认旧反证、待办实验和当前查询均可见；付费对照需另定预算和阈值。关联 [adapter 边界 §A 与连续性 §D](../deferred-research-todos.md)。

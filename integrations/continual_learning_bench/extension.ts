@@ -68,7 +68,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
   let latestRole: { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string } | undefined;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
-  const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], isError });
+  const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
   const mounted = new Set<string>();
   let consultContext: any;
   let evolutionController: AbortController | undefined;
@@ -799,9 +799,14 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     if (currentQuery > 0) recordProcess({ type: "episode_context_fold", before: event.messages.length,
       after: source.length, settled_receipt: settled?.receiptSequence });
     if (!projectionEnabled) return currentQuery > 0 ? { messages: source } : undefined;
-    const messages = source.map(message => message.role === "toolResult" && settledToolCalls.has(message.toolCallId)
-      && !message.isError && !message.details?.error && !message.details?.environment_error
-      ? { ...message, details: { ...message.details, acted: { executed: 1 } } } : message);
+    const messages = source.map(message => {
+      const details = message.role === "toolResult" && message.details && typeof message.details === "object"
+        && !Array.isArray(message.details) ? message.details : {};
+      return message.role === "toolResult" && settledToolCalls.has(message.toolCallId)
+        && !message.isError && !("error" in details && details.error)
+        && !("environment_error" in details && details.environment_error)
+        ? { ...message, details: { ...details, acted: { executed: 1 } } } : message;
+    });
     const projected = projection.project(messages, projectionThreshold);
     if (projected.removedChars) writeFileSync(resolve(root, "projection.jsonl"),
       JSON.stringify({ cycle, removed_chars: projected.removedChars }) + "\n", { flag: "a" });
@@ -842,17 +847,17 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       content: Type.Optional(Type.String()),
     }, { additionalProperties: false }),
     execute: async (_id: string, args: any) => {
-      if (args.op === "list") return { content: [{ type: "text", text: JSON.stringify({ files: workFiles() }) }] };
+      if (args.op === "list") return result({ files: workFiles() });
       const path = resolveWorkFile(args.path);
       if (!path.endsWith(".md")) throw new Error("work files must use the .md extension");
       if (args.op === "read") {
         if (!existsSync(path)) throw new Error("work file not found");
-        return { content: [{ type: "text", text: readFileSync(path, "utf8") }] };
+        return result(readFileSync(path, "utf8"));
       }
       if (args.op === "delete") {
         if (!existsSync(path)) throw new Error("work file not found");
         unlinkSync(path);
-        return { content: [{ type: "text", text: `Deleted work/${relative(workRoot, path).replace(/\\/g, "/")}` }] };
+        return result(`Deleted work/${relative(workRoot, path).replace(/\\/g, "/")}`);
       }
       if (args.op !== "write" || typeof args.content !== "string") throw new Error("write needs string content");
       if (Buffer.byteLength(args.content, "utf8") > FILE_LIMIT) throw new Error(`one work file is limited to ${FILE_LIMIT} bytes`);
@@ -861,7 +866,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       if (total - previous + Buffer.byteLength(args.content, "utf8") > WORK_LIMIT) throw new Error(`work/ is limited to ${WORK_LIMIT} bytes`);
       mkdirSync(resolve(path, ".."), { recursive: true });
       writeFileSync(path, args.content, "utf8");
-      return { content: [{ type: "text", text: `Saved work/${relative(workRoot, path).replace(/\\/g, "/")}` }] };
+      return result(`Saved work/${relative(workRoot, path).replace(/\\/g, "/")}`);
     },
   });
 

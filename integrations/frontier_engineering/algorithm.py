@@ -194,7 +194,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 try:
                     checked = self._runtime({"op": "precheck", "root": str(output),
                         "code": candidate.read_text(encoding="utf-8"),
-                        "precheck_tools": controls["precheckTools"]}, model_env)
+                        "precheck_tools": controls["precheckTools"], "prime_p1": prime["prime_p1"]}, model_env)
                     precheck_error = str(checked.get("error", ""))
                 except RuntimeError as error:
                     precheck_error = str(error)[-500:]

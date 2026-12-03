@@ -5,7 +5,7 @@ export type PolicyRecord = { revision: number; eventId: number; level: number; s
 export type PolicyPersistence = { load(): PolicyRecord | null; commit(expectedRevision: number, next: PolicyRecord): void };
 export type Boundary = { safe: boolean; stopped: boolean; level: number };
 export type CoordinatorPorts = { persistence: PolicyPersistence; eligible(): ExactRef[]; sourceValid?(source: ExactRef, level: number): boolean; bounds(): HostBounds; emit(kind: string, data: Record<string, Json>): void };
-export type PreparedPolicy = { compiled: CompiledPolicy; dependencies: ExactRef[]; sourceDigest: string };
+export type PreparedPolicy = { compiled: CompiledPolicy; dependencies: ExactRef[]; sourceDigest: string; initialGuards?: EffectivePolicy["guards"] };
 const key = (ref: ExactRef) => `${ref.kind}/${ref.name}`;
 const same = (a: ExactRef, b: ExactRef) => key(a) === key(b) && a.version === b.version && a.hash === b.hash;
 function dependencies(effective: EffectivePolicy): ExactRef[] {

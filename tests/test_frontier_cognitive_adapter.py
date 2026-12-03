@@ -67,6 +67,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual([call["code"] for call in calls if call["op"] == "propose"], ["0", "0"])
             self.assertEqual([call["edit_mode"] for call in calls if call["op"] == "propose"], ["patch", "patch"])
             self.assertEqual([call["code"] for call in calls if call["op"] == "precheck"], ["1", "2"])
+            self.assertTrue(all(call["prime_p1"] for call in calls if call["op"] == "precheck"))
             result = json.loads((root / "run/result.json").read_text())
             self.assertEqual(result["model_calls"], 2)
             self.assertEqual(result["best_score"], 1)
