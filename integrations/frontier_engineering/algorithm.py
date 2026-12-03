@@ -335,14 +335,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 feedback["artifacts"] = artifacts
             llm_timeout = float(self.cfg.llm.get("timeout", 60))
             evolution_timeout = float(self.cfg.algorithm.get("evolution_timeout", max(llm_timeout, 300.0)))
-            evolution_payload = {"op": "evolve" if evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
+            review_ready = evaluated_candidates >= max(0, int(self.cfg.algorithm.get("evolution_start_after", 0)))
+            evolution_payload = {"op": "evolve" if review_ready and evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
                                "code": candidate.read_text(encoding="utf-8"),
                                "feedback": feedback, "prior_outputs": prior_outputs, "history": history.read_text(encoding="utf-8")[-8000:],
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
-                               "max_tokens": int(self.cfg.llm.max_tokens),
+                               "max_tokens": int(self.cfg.algorithm.get("evolution_max_tokens", self.cfg.llm.max_tokens)),
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
                                "temperature": float(self.cfg.llm.get("temperature", 0.7)),
-                               "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
+                               "reasoning_effort": self.cfg.algorithm.get("evolution_reasoning_effort", self.cfg.llm.get("reasoning_effort")),
                                "json_response": bool(self.cfg.llm.get("json_response", False)),
                                "timeout_ms": int(evolution_timeout * 1000),
                                "retries": int(self.cfg.llm.get("retries", 3)),

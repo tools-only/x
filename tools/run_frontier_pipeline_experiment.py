@@ -18,8 +18,14 @@ def main() -> None:
     frontier = Path("/root/frontier-engineering")
     benchmark = "EnergyStorage/BatteryFastChargingProfile"
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=repo / "runs/fe-energy-glm53-flash-full-20261203-l5-pipeline")
-    output = parser.parse_args().output.resolve()
+    parser.add_argument("--profile", choices=("matched", "throughput"), default="throughput")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    throughput = args.profile == "throughput"
+    output = (args.output or repo / f"runs/fe-energy-glm53-flash-full-20261203-l5-{args.profile}").resolve()
+    tokens, timeout = (8192, 180) if throughput else (32768, 1200)
+    review_tokens, review_timeout = (4096, 90) if throughput else (32768, 1200)
+    review_start = 1 if throughput else 0
     if output.exists():
         raise RuntimeError(f"output already exists: {output}")
     if find_spec("hydra") is None:
@@ -65,8 +71,13 @@ def main() -> None:
         "harness_sources_sha256": sources,
         "provider": "AZ OpenAI-compatible", "model": "glm-5.3-flash", "arm": "full",
         "python_executable": sys.executable,
+        "profile": args.profile,
         "planned_iterations": 4, "max_model_calls": None, "max_wall_seconds": 1800,
-        "model_parameters": {"temperature": 0.7, "max_tokens": 32768, "timeout_seconds": 1200,
+        "model_parameters": {"temperature": 0.7, "max_tokens": tokens, "timeout_seconds": timeout,
+                             "reasoning_effort": "low" if throughput else None,
+                             "evolution_max_tokens": review_tokens, "evolution_timeout_seconds": review_timeout,
+                             "evolution_reasoning_effort": "low" if throughput else None,
+                             "evolution_start_after": review_start,
                              "retries": 0, "max_turns": 4, "json_response": True,
                              "max_consults_per_evolution": 1},
         "comparison": {
@@ -74,7 +85,7 @@ def main() -> None:
             "reference_result": json.loads(reference.read_text()) if reference.exists() else None,
             "primary_measures": ["best valid raw score", "valid candidates", "parent+child tokens",
                                  "wall time", "actual pipeline selection/execution/result consumption"],
-            "interpretation": "exploratory independent full run; historical comparison cannot isolate pipeline causality",
+            "interpretation": "exploratory independent full run; throughput profile also changes scheduling and model budgets; no isolated pipeline causality",
         },
         "run": None,
     }
@@ -87,11 +98,16 @@ def main() -> None:
         "algorithm.iterations=4", "+algorithm.max_model_calls=null",
         "+algorithm.max_wall_seconds=1800", "+algorithm.max_turns=4",
         "+algorithm.max_consults_per_evolution=1", "+algorithm.evolution_arm=full",
+        f"+algorithm.evolution_start_after={review_start}",
+        f"+algorithm.evolution_max_tokens={review_tokens}",
+        f"+algorithm.evolution_timeout={review_timeout}",
         "+algorithm.reasoning_projection=true", "+llm.json_response=true",
-        "llm.model=glm-5.3-flash", "llm.max_tokens=32768", "llm.timeout=1200",
+        "llm.model=glm-5.3-flash", f"llm.max_tokens={tokens}", f"llm.timeout={timeout}",
         "llm.temperature=0.7", "llm.retries=0", "llm.retry_delay=0",
         f"paths.repo_root={frontier}", f"run.output_dir={output / 'full'}",
     ]
+    if throughput:
+        command.extend(["+llm.reasoning_effort=low", "+algorithm.evolution_reasoning_effort=low"])
     print(f"Starting frozen-source full arm: {output}", flush=True)
     started = time.monotonic()
     with (output / "driver-stdout.log").open("w", encoding="utf-8") as stdout, \

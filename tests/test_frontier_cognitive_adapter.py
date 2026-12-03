@@ -684,6 +684,54 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 asyncio.run(runner.run(task))
             self.assertEqual(reviews, [2])
 
+    def test_review_overrides_skip_baseline_and_preserve_candidate_budget(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "initial.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_arm="full",
+                    evolution_start_after=1, evolution_max_tokens=4096,
+                    evolution_reasoning_effort="low", evolution_timeout=90),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused",
+                    max_tokens=8192, reasoning_effort="medium", timeout=180))
+            reviews, proposals = [], []
+
+            def runtime(payload, _env):
+                if payload["op"] == "settle":
+                    return {}
+                attempt = root / "run/harness/runtime-attempt.json"
+                attempt.parent.mkdir(parents=True, exist_ok=True)
+                attempt.write_text('{"model_calls":1,"usage":[]}')
+                if payload["op"] == "evolve":
+                    reviews.append(dict(payload))
+                    return {"loop": {}, "applied": [], "continue_evolution": False}
+                proposals.append(dict(payload))
+                return {"code": str(len(proposals))}
+
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": float(path.read_text())})
+            with patch.object(runner, "_runtime", side_effect=runtime):
+                asyncio.run(runner.run(task))
+            self.assertEqual([item["pass_result"]["pass"] for item in reviews], [2])
+            self.assertEqual(reviews[0]["max_tokens"], 4096)
+            self.assertEqual(reviews[0]["reasoning_effort"], "low")
+            self.assertEqual(reviews[0]["timeout_ms"], 90000)
+            self.assertEqual([item["max_tokens"] for item in proposals], [8192, 8192])
+            self.assertEqual([item["reasoning_effort"] for item in proposals], ["medium", "medium"])
+            self.assertTrue(json.loads((root / "run/result.json").read_text())["completed"])
+
     def test_runtime_timeout_exceeds_configured_model_timeout(self) -> None:
         import importlib
         from unittest.mock import patch

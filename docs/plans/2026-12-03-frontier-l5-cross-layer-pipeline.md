@@ -123,6 +123,24 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 - 采用断点：普通 full 并未创作 L5，没有 policy 选择、hook 执行或消费结果的真实链路。免费受控探针证明功能/接线，不能替代这里缺失的自主采用。分数 +1.00% 不可归为 L5 的贡献，且已报告 token 增加 4.96%，本轮没有达到任何净收益证明。
 - 后续优先采用独立单因素对照：比较“基线后立即 evolve”与“首个新候选评分后首次 evolve”，其他设置不变，检验能否把空复盘消耗的预算用于更多有效候选。该实验与 L5 执行机制分开，未在本次末尾自动启动新付费运行。
 
+### 反馈后的效率配置（尚未启动新的付费运行）
+
+用户指出 30 分钟只完成两轮。已依照真实 trace 定位：两次成功复盘 947.336 秒，末次复盘超时 163.453 秒；两次候选生成共 683.250 秒，已知输出 94430 token 中 reasoning 为 92194（97.63%）。评测只有三次且单次约 0.3 秒，主要延迟不在 evaluator 或本地 hook 执行。
+
+为便于单独配置复盘，驱动新增三个可选 operator 参数：`evolution_start_after`（默认 0，保持旧行为）、`evolution_max_tokens` 和 `evolution_reasoning_effort`（缺省继承 llm）。现有 `evolution_timeout` 继续表示每次复盘模型请求超时，不改变其语义。
+
+启动器默认 `--profile throughput`，旧对照可显式指定 `--profile matched`：
+
+| 参数 | matched（刚完成运行） | throughput（待真实验证） |
+| --- | --- | --- |
+| 首次复盘 | 基线之后 | 至少一个新候选评分后 |
+| proposer max_tokens / reasoning_effort | 32768 / provider 默认 | 8192 / low |
+| evolve max_tokens / reasoning_effort | 32768 / provider 默认 | 4096 / low |
+| proposer / evolve 单请求超时 | 1200 / 1200 秒 | 180 / 90 秒 |
+| 全局请求数 / 墙钟 / 新候选目标 | 无上限 / 1800 秒 / 4 | 无上限 / 1800 秒 / 4 |
+
+这是一套实用效率配置，同时改变时机与生成预算，不能称为隔离 L5 的单因素对照，也尚无真实质量或速度结论。回归测试先观察到基线依然触发复盘（pass 1、2，失败），实现后只在 pass 2 触发；同时验证复盘独立 token/effort/timeout 覆盖、不修改 proposer 配置、无全局请求上限及完成候选目标。CL-Bench 继续后移。完整 Frontier Python 回归为 38 passed / 4 平台跳过；核心边界检查、启动器 py_compile 与 diff 检查通过。
+
 ## 交付决定与后续
 
 首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。旧 32K 仅作历史参考，本次真实 full 为自主采用与运行结果探针，两者均不进入 matched-prefix 机制对照或确认性净收益统计。CL-Bench 按用户要求后移，保留两份未提交草稿。
