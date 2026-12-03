@@ -171,6 +171,16 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 
 **验证与对照。** 驱动用例重现空批次发起第二轮，并覆盖无全局请求上限、策略上限 0/1/5。脚本 provider 覆盖非空续轮时回执可达、空批次后决策交给 proposer、宿主封顶后已发布版本仍可用、复盘转录清理。Windows Frontier Python 44 项通过、3 项跳过，WSL ExoCLI pipeline 6 项通过，类型和核心边界通过。下一次真实 full 用相同 `context-v4` 参数与独立输出目录，比较完成的候选数、最佳分、复盘总秒数、请求和报告 token；空批次后仍出现同一评分复盘、两轮后未推进候选或决策丢失，都推翻该机制的预期。真实 provider 的速度、采用及净收益须另验证，与 [延后研究 §C/§D](../deferred-research-todos.md) 的通信成本和上下文连续性相关。
 
+**context-v5 真实运行结果。** AZ / `glm-5.3-flash` 的 [冻结源码运行](../../runs/fe-energy-glm53-flash-full-20261204-context-v5/full/result.json) 完成 4/4 候选，最佳 110.9420，663.0 秒，17 次模型请求、101373 已报告 tokens；context-v4 为 3/4、103.6691、1800.6 秒、70 次、713704 tokens。真实回执记录到第 3 个评分后的第二轮 `continuation_stop=no_changes`，之后出现第 4 个候选评分。两个样本有运行重叠和 provider 波动，这些结果表明退出在本样本中到达了真实链路，差值不作为可重复的净收益归因。
+
+### 2026-12-04：发布预检逐项返回整批诊断
+
+**真实断点与命题。** [context-v5 请求轨迹](../../runs/fe-energy-glm53-flash-full-20261204-context-v5/full/harness/model-trace.jsonl) 中，同一批次的首次失败是 `memory/headroom-evidence` 名称非法；修正提交才报告第 3 项 `prompt/next_candidate_hypothesis` 不存在、不能 revise。唯一修正机会耗尽，整批没有发布。窄命题是将可独立定位的问题一次返回，有机会在原请求预算内完成发布，不新增常规模型往返或改变候选策略。
+
+**实现与回路。** Frontier 沿用同一个暂存事务按提交顺序尝试每项变更。通过的暂存项对同批后续项可见，失败项带序号和组件名进入诊断，其他项继续检查。有任何拒绝项时丢弃整个暂存批次，把诊断写入原 `publication_rejected` 并在预算允许时放进同一轮唯一一次修正请求。合法批次一次提交，保留版本、层级和激活边界；失败重试仍使用现有复盘超时和回合限制。宿主不推断 `add` 或 `revise`，模型基于错误回执决定修正或放弃。
+
+**验证与观察。** 使用本地脚本 provider 重现同批名称错误、非法显式层级及缺失修订目标。验收要求第二次请求收到三个诊断，同一批次内先 add 再 revise 的合法项不报错，而且修正请求发出前没有版本泄漏，重交后版本只按提交顺序发布一次。用既有用例验证低预算、禁用层和非法第二项的原子回滚。Windows Frontier Python 44 项通过、3 项跳过；WSL ExoCLI pipeline 6 项通过；类型及核心边界通过。后续真实 full 观察被拒后的同轮修复、下一候选是否看见组件以及父子总成本；没有真实修复样本时保持自主采用和净收益未验证。组件实际使用及 [延后研究 §C/§D](../deferred-research-todos.md) 的成本和连续性维持开放。
+
 ## 交付决定与后续
 
 首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。旧 32K 仅作历史参考，本次真实 full 为自主采用与运行结果探针，两者均不进入 matched-prefix 机制对照或确认性净收益统计。CL-Bench 按用户要求后移，保留两份未提交草稿。

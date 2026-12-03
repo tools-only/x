@@ -749,51 +749,60 @@ if (request.op === "propose" && !request.repair_diagnostic && activeUse && state
   }
   messages.push({ role: "user", content: `Pipeline receipts: ${JSON.stringify(boundedOutputs(pipelineOutputs))}` });
 }
-async function publishEvolution(changes: Array<Record<string, unknown>>) {
+async function publishEvolution(changes: readonly unknown[]) {
   const applied: Array<{ kind: Kind; name: string; version: number }> = [];
   const componentRoot = join(request.root, "harness", "components");
   const staging = join(request.root, "harness", "components-staging");
   const backup = join(request.root, "harness", "components-backup");
   if (existsSync(staging) || existsSync(backup)) throw Error("unfinished component publication");
-  cpSync(componentRoot, staging, { recursive: true });
-  const staged = new LayeredComponents(staging, componentLimits);
+  const defaultLayer = { tool: "L1", memory: "L3", skill: "L3", prompt: "L3", subagent: "L4", orchestration: "L5" } satisfies Record<Kind, NonNullable<Component["layer"]>>;
+  const errors: string[] = [];
   let stagedTrial: DomainTrial | undefined;
-  let nextLoop: ReturnType<typeof effectiveLoopSpec>;
-  let description = "component batch";
+  let nextLoop: ReturnType<typeof effectiveLoopSpec> | undefined;
   try {
-    for (const [index, item] of changes.entries()) {
-      const kind = String(item.kind) as Kind;
-      const name = String(item.name ?? "");
-      description = `change #${index + 1} (${kind}/${name.slice(0, 80)})`;
-      const defaultLayer = { tool: "L1", memory: "L3", skill: "L3", prompt: "L3", subagent: "L4", orchestration: "L5" } satisfies Record<Kind, NonNullable<Component["layer"]>>;
-      const layer = item.layer === undefined ? defaultLayer[kind] : String(item.layer);
-      const permitted = enabled(kind) ? allowedLayers.filter(value => layerKinds[value]?.includes(kind)) : [];
-      if (!permitted.includes(layer))
-        throw Error(`evolution layer disabled: ${layer}; allowed layers for ${kind}: ${permitted.join(", ") || "none"}`);
-      const op = String(item.op);
-      if (op !== "add" && op !== "revise" && op !== "retire" && op !== "restore")
-        throw Error("invalid component operation");
-      if (kind === "orchestration" && isExecutablePolicy(String(item.body ?? ""))) await compilePolicy(String(item.body), undefined, 10000);
-      if (kind === "orchestration" && (op === "add" || op === "revise") && staged.isCandidateRejected(kind, name, String(item.body ?? ""), 1,
-        undefined, isExecutablePolicy(String(item.body ?? "")) ? POLICY_FORMAT : undefined)) throw Error("orchestration candidate previously rolled back");
-      const parentVersion = kind === "orchestration" ? staged.current(kind, name)?.version ?? null : null;
-      const next = staged.reflect(op, kind,
-        name, String(item.body ?? ""), String(item.summary ?? ""),
-        item.version === undefined ? undefined : Number(item.version), undefined,
-        { layer: layer as NonNullable<Component["layer"]>,
-          ...(kind === "orchestration" && isExecutablePolicy(String(item.body ?? "")) ? { format: POLICY_FORMAT } : {}),
-          scope: item.scope === "local" ? "level" : "game" });
-      applied.push({ kind, name: next.name, version: next.version });
-      if (kind === "orchestration" && isExecutablePolicy(next.body) && !next.retired && (op === "add" || op === "revise"))
-        stagedTrial = { source: { kind, name: next.name, version: next.version }, parentVersion,
-          remaining: 2, startedPass: request.pass_result?.pass ?? 0,
-          baseline: typeof request.feedback?.best_score === "number" ? request.feedback.best_score : undefined, deltas: [] };
+    cpSync(componentRoot, staging, { recursive: true });
+    const staged = new LayeredComponents(staging, componentLimits);
+    for (const [index, change] of changes.entries()) {
+      let description = `change #${index + 1}`;
+      try {
+        if (!change || typeof change !== "object" || Array.isArray(change))
+          throw Error("component change must be an object");
+        const item = change as Record<string, unknown>;
+        const kind = String(item.kind) as Kind;
+        const name = String(item.name ?? "");
+        description += ` (${kind.slice(0, 40)}/${name.slice(0, 80)})`;
+        if (!Object.hasOwn(defaultLayer, kind)) throw Error("invalid component kind");
+        const layer = item.layer === undefined ? defaultLayer[kind] : String(item.layer);
+        const permitted = enabled(kind) ? allowedLayers.filter(value => layerKinds[value]?.includes(kind)) : [];
+        if (!permitted.includes(layer))
+          throw Error(`evolution layer disabled: ${layer}; allowed layers for ${kind}: ${permitted.join(", ") || "none"}`);
+        const op = String(item.op);
+        if (op !== "add" && op !== "revise" && op !== "retire" && op !== "restore")
+          throw Error("invalid component operation");
+        if (kind === "orchestration" && isExecutablePolicy(String(item.body ?? ""))) await compilePolicy(String(item.body), undefined, 10000);
+        if (kind === "orchestration" && (op === "add" || op === "revise") && staged.isCandidateRejected(kind, name, String(item.body ?? ""), 1,
+          undefined, isExecutablePolicy(String(item.body ?? "")) ? POLICY_FORMAT : undefined)) throw Error("orchestration candidate previously rolled back");
+        const parentVersion = kind === "orchestration" ? staged.current(kind, name)?.version ?? null : null;
+        const next = staged.reflect(op, kind,
+          name, String(item.body ?? ""), String(item.summary ?? ""),
+          item.version === undefined ? undefined : Number(item.version), undefined,
+          { layer: layer as NonNullable<Component["layer"]>,
+            ...(kind === "orchestration" && isExecutablePolicy(String(item.body ?? "")) ? { format: POLICY_FORMAT } : {}),
+            scope: item.scope === "local" ? "level" : "game" });
+        applied.push({ kind, name: next.name, version: next.version });
+        if (kind === "orchestration" && isExecutablePolicy(next.body) && !next.retired && (op === "add" || op === "revise"))
+          stagedTrial = { source: { kind, name: next.name, version: next.version }, parentVersion,
+            remaining: 2, startedPass: request.pass_result?.pass ?? 0,
+            baseline: typeof request.feedback?.best_score === "number" ? request.feedback.best_score : undefined, deltas: [] };
+      } catch (error) {
+        errors.push(`${description}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500));
+      }
     }
+    if (errors.length) return { ok: false as const, errors };
     const current = staged.list("orchestration")[0];
     nextLoop = effectiveLoopSpec(current && !isExecutablePolicy(current.body) ? parseLoopSpec(current.body) : undefined);
-  } catch (error) {
-    rmSync(staging, { recursive: true, force: true });
-    return { ok: false as const, error: `${description}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 700) };
+  } finally {
+    if (!nextLoop) rmSync(staging, { recursive: true, force: true });
   }
   renameSync(componentRoot, backup);
   try {
@@ -851,13 +860,8 @@ for (let turn = 0; turn < maxTurns; turn++) {
       if (request.edit_mode === "patch" && !Array.isArray(output.edits)) throw Error("patch mode requires edits");
       if (typeof output.code !== "string" || !output.code.trim()) throw Error("candidate code missing");
     }
-    if (request.op === "evolve" && !output.action) {
-      if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
-      for (const change of output.changes) {
-        if (!change || typeof change !== "object" || !["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(change.kind))
-          throw Error("invalid component kind");
-      }
-    }
+    if (request.op === "evolve" && !output.action && !Array.isArray(output.changes))
+      throw Error("evolution must return a changes array");
   } catch (error) {
     formatError = error instanceof Error ? error.message : "invalid reply format";
   }
@@ -879,16 +883,17 @@ for (let turn = 0; turn < maxTurns; turn++) {
   }
   if (!action) {
     if (request.op === "evolve") {
-      publication = await publishEvolution(output.changes as Array<Record<string, unknown>>);
+      publication = await publishEvolution(output.changes as unknown[]);
       if (!publication.ok) {
+        const error = publication.errors.join("\n");
         const retry = !publicationRepair && turn + 1 < maxTurns && modelCalls < (request.remaining_model_calls ?? 1)
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
         appendFileSync(tracePath, JSON.stringify({ kind: "publication_rejected", request_id: requestId,
-          cycle: cycleId, call: modelCalls, error: publication.error, retry }) + "\n");
-        if (!retry) throw Error(publication.error);
+          cycle: cycleId, call: modelCalls, error, retry }) + "\n");
+        if (!retry) throw Error(error);
         publicationRepair = true;
         recoverySubmission = true;
-        messages.push({ role: "user", content: `Publication rejected; zero changes were published. ${publication.error}. Return the corrected full changes array now, or {"changes":[]}.` });
+        messages.push({ role: "user", content: `Publication rejected; zero changes were published.\n${error}\nReturn the corrected full changes array now, or {"changes":[]}.` });
         continue;
       }
     }

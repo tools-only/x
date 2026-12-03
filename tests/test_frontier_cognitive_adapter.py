@@ -1630,10 +1630,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
-    def test_publication_repair_retries_atomically_within_the_same_review(self) -> None:
+    def test_publication_repair_reports_batch_errors_and_preserves_order(self) -> None:
         memory = {"op": "add", "kind": "memory", "name": "strategy", "body": "compare candidates"}
         tool = {"op": "add", "kind": "tool", "name": "count_items",
                 "body": "def count_items(args):\n    return len(args)"}
+        evidence = {"op": "add", "kind": "memory", "name": "headroom_evidence", "body": "retain public evidence"}
+        prompt = {"op": "add", "kind": "prompt", "name": "next_candidate_hypothesis", "body": "choose a testable edit"}
+        revision = {**memory, "op": "revise", "body": "revise the staged memory"}
         requests = []
         storage_during_repair = []
 
@@ -1645,7 +1648,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         (root / "components" / "memory" / "strategy").exists(),
                         (root / "components-staging").exists(),
                     ))
-                changes = [memory, {**tool, "layer": "L3"} if len(requests) == 1 else tool]
+                changes = ([{**evidence, "name": "headroom-evidence"}, {**tool, "layer": "L3"},
+                            {**prompt, "op": "revise"}, memory, revision] if len(requests) == 1
+                           else [evidence, tool, prompt, memory, revision])
                 body = json.dumps({"choices": [{"message": {"content": json.dumps({"changes": changes})}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1674,10 +1679,16 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(evolved["model_calls"], 2)
                 self.assertEqual(storage_during_repair, [(False, False)])
                 feedback = requests[1]["messages"][-1]["content"]
-                for detail in ("change #2", "tool/count_items", "L3", "L1"):
+                for detail in ("change #1 (memory/headroom-evidence)", "component name",
+                               "change #2 (tool/count_items)", "L3", "L1",
+                               "change #3 (prompt/next_candidate_hypothesis)", "component does not exist; use add"):
                     self.assertIn(detail, feedback)
-                self.assertEqual([(item["kind"], item["version"]) for item in evolved["applied"]],
-                                 [("memory", 1), ("tool", 1)])
+                self.assertNotIn("change #4", feedback)
+                self.assertNotIn("change #5", feedback)
+                self.assertEqual([(item["kind"], item["name"], item["version"]) for item in evolved["applied"]],
+                                 [("memory", "headroom_evidence", 1), ("tool", "count_items", 1),
+                                  ("prompt", "next_candidate_hypothesis", 1), ("memory", "strategy", 1),
+                                  ("memory", "strategy", 2)])
                 versions = [json.loads(path.read_text(encoding="utf-8"))
                             for path in (root / "components" / "tool" / "count_items").glob("v*.json")]
                 self.assertEqual([item["layer"] for item in versions], ["L1"])
