@@ -202,6 +202,8 @@ def _sync_work(req, rebuild=False):
                 entry["doc"] = _doc(mod.__doc__ or getattr(mod.__dict__.get(name), "__doc__", None))
                 _note("loaded lib/%s as `%s`%s" % (name, name, ": " + entry["doc"] if entry["doc"] else ""))
             except BaseException as exc:
+                if type(exc).__name__ == "CellTimeoutError":
+                    raise
                 entry["error"] = "%s: %s" % (type(exc).__name__, exc)
                 _note("lib/%s failed to load: %s" % (name, entry["error"]))
             libs[name] = entry
@@ -221,6 +223,8 @@ def _sync_work(req, rebuild=False):
             else:
                 entry["error"] = "defines no callable check(transition)"
         except BaseException as exc:
+            if type(exc).__name__ == "CellTimeoutError":
+                raise
             entry["error"] = "%s: %s" % (type(exc).__name__, exc)
         store[name] = entry
         if entry["error"]:
@@ -275,6 +279,8 @@ def _sync_work(req, rebuild=False):
                      or "defines none of state_key, predict, is_fatal",
                      "; back-test on %d transitions: %d accurate" % (tested, correct) if "predict" in model else ""))
             except BaseException as exc:
+                if type(exc).__name__ == "CellTimeoutError":
+                    raise
                 model["error"] = "%s: %s" % (type(exc).__name__, exc)
                 _note("model.py failed to load: %s" % model["error"])
     if model.get("source") and not model.get("error"):
@@ -977,6 +983,8 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 try:
                     verdict = fn(_frame(before), dict(call))
                 except BaseException as exc:
+                    if type(exc).__name__ == "CellTimeoutError":
+                        raise
                     if not force:
                         _S.setdefault("preflight_invocations", []).append(
                             {"name": pname, "ok": False, "blocked": False, "error": "%s: %s" % (type(exc).__name__, exc)})
@@ -1030,6 +1038,8 @@ def submit_actions(actions, stop_on=None, expect=None, reasoning=None, confirm_f
                 else:
                     guard_status = "unknown"
             except BaseException as exc:
+                if type(exc).__name__ == "CellTimeoutError":
+                    raise
                 guard_status = "unknown"
                 guard_error = "%s: %s" % (type(exc).__name__, exc)
         reply = _rpc({"t": "act", "call": call, "expect": repr(expect) if expect is not None else None})
@@ -1192,6 +1202,8 @@ def _key(entry):
             try:
                 value = "k:" + repr(fn(_frame(entry)))
             except BaseException as exc:
+                if type(exc).__name__ == "CellTimeoutError":
+                    raise
                 _note("model.state_key raised %s: %s" % (type(exc).__name__, exc))
         entry["key"] = value or _grid_hash(_interior(entry["grids"][-1]))
     return entry["key"]
@@ -1233,6 +1245,8 @@ def _forecast(entry, label):
                 if name == "predict":
                     model["runtime_error"] = None
             except BaseException as exc:
+                if type(exc).__name__ == "CellTimeoutError":
+                    raise
                 _note("model.%s raised %s: %s" % (name, type(exc).__name__, exc))
                 hint = _introspective_hint(exc)
                 msg = "%s: %s%s" % (type(exc).__name__, exc, (" | " + hint) if hint else "")
@@ -1252,7 +1266,9 @@ def _off(predicted, actual, before=None):
             return sum(actual[r][c] != predicted[r, c] for r, c in predicted) + len(changed - predicted.keys())
         cells = _cells(predicted)
         return sum(1 for r, row in enumerate(actual) for c, value in enumerate(row) if cells[r][c] != -1 and cells[r][c] != value)
-    except BaseException:
+    except BaseException as exc:
+        if type(exc).__name__ == "CellTimeoutError":
+            raise
         _note("model.predict must return a grid or sparse changed-cell dict; got %s" % type(predicted).__name__)
         return None
 
@@ -1358,6 +1374,8 @@ def test_world_model():
                 report["first_mismatch"] = {"step": initial["raw"]["step"], "action": "<initial>", **initial_diff}
                 return report
         except BaseException as exc:
+            if type(exc).__name__ == "CellTimeoutError":
+                raise
             report["error"] = "initial_state/render: %s: %s" % (type(exc).__name__, exc)
             return report
     for t in trace:
@@ -1367,6 +1385,8 @@ def test_world_model():
                     state = model["initial_state"](_frame(t["after"]))
                     hash(state)
                 except BaseException as exc:
+                    if type(exc).__name__ == "CellTimeoutError":
+                        raise
                     report["error"] = "initial_state after RESET: %s: %s" % (type(exc).__name__, exc)
                     return report
             continue
@@ -1385,6 +1405,8 @@ def test_world_model():
                 status_error = None
             difference = _model_differences(predicted, t["after"]["grids"][-1], t["before"]["grids"][-1])
         except BaseException as exc:
+            if type(exc).__name__ == "CellTimeoutError":
+                raise
             report["error"] = "model transition: %s: %s" % (type(exc).__name__, exc)
             return report
         if difference.get("error") or difference["diff_count"] or status_error:
@@ -1765,6 +1787,8 @@ def _judge_claim(claim_name, claim, t):
     try:
         verdict = claim["fn"](Transition(t["action"], _frame(t["before"]), _frame(t["after"]), dict(t["result"])))
     except BaseException as exc:
+        if type(exc).__name__ == "CellTimeoutError":
+            raise
         claim["error"] = "%s: %s" % (type(exc).__name__, exc)
         _note("claims/%s raised %s" % (claim_name, claim["error"]))
         return None
@@ -1843,6 +1867,8 @@ def _judge_memory(cid, entry, t):
     try:
         verdict = eval(entry["code"], env)
     except BaseException as exc:
+        if type(exc).__name__ == "CellTimeoutError":
+            raise
         hint = _introspective_hint(exc, env)
         entry["stats"]["error"] = "%s: %s%s" % (type(exc).__name__, exc, "\n" + hint if hint else "")
         return None
@@ -2223,6 +2249,8 @@ def _run_completion_check(name):
         try:
             value = mod()
         except BaseException as exc:
+            if type(exc).__name__ == "CellTimeoutError":
+                raise
             return {"done": False, "error": "%s: %s" % (type(exc).__name__, exc)}
         finally:
             _S["forbid_actions"] = previous
@@ -2259,6 +2287,8 @@ def _dry_run_guard_replay(spec):
             else:
                 fn = next((v for k, v in mod_ns.items() if not k.startswith("_") and k not in _API and k != "__builtins__" and callable(v)), None)
         except BaseException as exc:
+            if type(exc).__name__ == "CellTimeoutError":
+                raise
             return {"total_tested": 0, "blocked_progress_steps": [], "blocked_churn_steps": [], "blocked_other_steps": [], "errors": ["%s: %s" % (type(exc).__name__, exc)]}
     elif preflight_name:
         entry = (_S.get("lib") or {}).get(preflight_name)
@@ -2314,6 +2344,8 @@ def _dry_run_guard_replay(spec):
                         if isinstance(verdict, dict) and verdict.get("allow") is False:
                             blocked = True
                     except BaseException as exc:
+                        if type(exc).__name__ == "CellTimeoutError":
+                            raise
                         errors.append("s%s %s: %s: %s" % (t["after"]["raw"].get("step", idx + 1), act, type(exc).__name__, exc))
                 if blocked:
                     step_num = int(t["after"]["raw"].get("step", idx + 1))
@@ -2530,6 +2562,7 @@ def _cell(req):
                 "memory_checks": {cid: dict(item["stats"]) for cid, item in (_S.get("memory_checks") or {}).items()},
                 "decorated_tools": [], "type_card": _build_type_card(ns),
                 "model": _model_summary()}
+    _rpc({"t": "reset_compute_budget"})
     ns.pop("result", None)
     reserved_names = set(ns) - set(_S.get("temporary_names", ()))
     _S["cell_reserved_names"] = reserved_names
@@ -2587,7 +2620,10 @@ def _cell(req):
             else: sys.modules.pop(name, None)
         frames = [f for f in traceback.extract_tb(problem.__traceback__) if f.filename == "<python>"]
         error = "".join(traceback.format_list(frames)) + "%s: %s" % (type(problem).__name__, problem)
-        hint = _introspective_hint(problem, ns)
+        if type(problem).__name__ == "CellTimeoutError":
+            hint = "hint: Compute soft-timeout exceeded; add a node/iteration cap or time.monotonic() guard, or offload repeated work to a helper."
+        else:
+            hint = _introspective_hint(problem, ns)
         if hint: error += "\n" + hint
     _S.setdefault("temporary_names", set()).update(set(ns) - _S.pop("cell_reserved_names"))
     _S["temporary_names"].difference_update(_mounted_names())

@@ -306,7 +306,8 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         node, cli = _resolve_pi_cli()
         pi_env = dict(env)
         for name, value in {"ARC_LAYERED_EVOLUTION": "0", "ARC_LAYERED_ORCHESTRATION_TS": "0",
-                            "ARC_LAYERED_FOLD_AFTER": "0"}.items():
+                            "ARC_LAYERED_FOLD_AFTER": "0", "ARC_LAYERED_IMAGE_KEEP_WINDOW": "6",
+                            "ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL": "2"}.items():
             pi_env.setdefault(name, value)
         if agent_dir is None:
             agent_dir = root / ".pi-agent"
@@ -391,7 +392,8 @@ def run_arc_layered_e2e(root: Path, *, game: str, arc_root: Path, pi_provider: s
         consecutive_constructive, consecutive_length, layered_cursor = 0, 0, 0
         max_length_recoveries = int(pi_env.get("ARC_LAYERED_MAX_LENGTH_RECOVERIES", "2"))
         # Pi acknowledges prompt after before_agent_start, which may run the full boundary Audit.
-        audit_seconds = (min(90000, float(pi_env.get("ARC_LAYERED_EVOLUTION_TIMEOUT_MS", "90000"))) / 1000
+        evo_timeout_raw = pi_env.get("ARC_LAYERED_EVOLUTION_TIMEOUT_MS") or pi_env.get("ARC_LAYERED_EVOLUTION_IDLE_TIMEOUT_MS", "180000")
+        audit_seconds = (float(evo_timeout_raw) / 1000
                          if profile == "qwen27b-harness" and pi_env.get("ARC_LAYERED_EVOLUTION") == "1" else 0)
         while True:
             now = time.monotonic()

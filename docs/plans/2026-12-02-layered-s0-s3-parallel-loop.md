@@ -137,3 +137,61 @@ Evidence status: functional correctness is partially verified, not a green integ
 Functional correctness, full-chain reachability, autonomous adoption, and net benefit have separate status and artifacts per slice. Tests, fixtures and scripted bridge/Pi probes can show function and wiring only. Real-provider ARC acceptance, if later authorized, follows `.agents/skills/self-harness-test-acceptance/SKILL.md` and the matching guide; costs include parent and child requests, failed/pending segments and cache use if available. Native compaction acceptance examines chronological following input and later decisions, not just a summary file.
 
 Related pending checklist entries: [`../deferred-research-todos.md` A](../deferred-research-todos.md) on adapter/history boundaries and D on compaction continuity. Neither is checked complete based on code or mock tests alone.
+
+## Polish & Continuity Repair Pass — 2026-12-03
+
+Implementation base: `eb834e2` (`eb834e2eeb12a7a7b69ec23dc97d7b4735519c4f`, `Checkpoint blank-base S3 capability gating`) on local branch `layered-s0-s3-polish`.
+
+### Root causes and changes
+1. **Level-complete Evolution token overflow, 90s timeout, and quota burn**:
+   - `demo/arc_layered_win_anatomy.ts`, `demo/arc_layered_extension.ts`: added `compactWinAnatomy` to serialize compact `finalTransitionDeltas` (`changedCells`, `bbox`, bounded `sampleDiffs`) instead of five raw 64×64 grids in `WIN ANATOMY PACKET`.
+   - `demo/arc_layered_extension.ts`: added `estimateEvoInputTokens` (system prompt + `evoTools` JSON schemas + `2048`-token image reserve + conservative `2.6` chars/token density + calibrated ratio/overhead), enforced `maxDossierChars` across all dossier sections, defaulted `evoMaxTokens` to `4096` (`2048` in fast-repair/degraded retry), replaced the hardcoded `90s` Evolution wall-clock cap with `consumeStreamWithIdleWatchdog` (`180s` default stream-idle timeout; `ARC_LAYERED_EVOLUTION_TIMEOUT_MS` honored only when explicitly set), moved `v2AuditedLevels.add(auditLevel)` to commit/exhaustion (`evolved`, `no_change`, or `maxFailures = 2`), and added a single text-only `degradedRetry` pass on failed `level_complete` Evolution.
+2. **Sliding-tail compaction and native reserve alignment**:
+   - `demo/arc_layered_extension.ts`: added `compactHistoryWithCut` retaining `minKeepBlocks = 3` / `keepRecentTokens = 16000` (bounded by `targetTokens`), updated `semanticFallback` to anchor at the cut block, updated `session_before_compact` to use stream-idle timeout and attach Pi `CompactionEntry.details` while keeping the 1-strike per-level fuse (`disableChildService`).
+   - `src/autoresearch_pi/arc_layered_e2e.py`: configured `.pi-agent/settings.json` with `{"enabled": True, "reserveTokens": 24000, "keepRecentTokens": 20000}` when semantic compaction is enabled.
+3. **Base Fact Memory, Fatal Ledger, and `RESET` contract**:
+   - Verified `demo/arc_layered_python.ts` preserves `RESET` hidden in `valid_actions` (including `GAME_OVER`) while explicit `submit_actions('RESET')` executes per `tests/arc_layered_action_contract.test.ts`.
+   - `demo/arc_layered_prelude.py`: added `remember(fact, kind="confirmed")` writing deduplicated capped entries to `work/FACTS.md`.
+   - `demo/arc_layered_extension.ts`: tracked `fatalLedgerByLevel` on `fact.death`, mirrored `work/FACTS.md` updates to `pi.appendEntry("arc-fact-memory", ...)`, surfaced `KNOWN FATAL TRANSITIONS`, `KNOWN FACTS`, and `work/lib` signatures across `resumeSummary`, `GAME_OVER`/post-`RESET`/post-compact state events, and Evolution dossiers.
+   - `demo/prompts/arc_layered_compact.md`, `demo/prompts/arc_layered_system_v2.md`: removed the `up to 900 words` summary cap, instructed `previousSummary` merge + workspace re-attachment awareness, and documented `remember(...)` inside `{{?work}}`.
+
+### Verification (Windows, Node, Python 3.12.7)
+- `node --experimental-transform-types --test --test-concurrency=1 tests/arc_layered_recovery.test.ts tests/arc_layered_prompt_v2.test.ts tests/arc_layered_win_anatomy.test.ts tests/arc_layered_action_contract.test.ts tests/arc_layered_python.test.ts tests/pi_reported_token_budget.test.ts tests/layered_child_budget.test.ts`: **210 passed, 0 failed**.
+- `$env:PYTHONPATH="src"; python -m pytest tests/test_arc_layered_budgets.py tests/test_arc_layered_evolution.py tests/test_arc_layered_experiments.py tests/test_arc_layered_real_launcher.py tests/test_arc_layered_s1_lifecycle.py`: **53 passed, 0 failed**.
+- `git diff --check`: clean.
+
+| Evidence layer | Status |
+| --- | --- |
+| Functional correctness | Verified on targeted unit/contract suites (210 Node + 53 pytest passing with synthetic bridges/providers). Note: older legacy assertions in `tests/arc_layered_extension.test.ts` (pre-existing drift on `resumeSummary` wrapping and `child_unmeasured_usage`, plus raw 64×64 `finalTransitions` expectations) remain separate. |
+| Full-chain reachability | Verified locally through extension hooks, CPython kernel (`remember`), and runner `.pi-agent/settings.json` generation; real-Pi multi-compaction provider payload trace remains unverified. |
+| Autonomous adoption | Unverified (`remember()`, post-RESET fatal ledger avoidance, and `level_complete` Evolution convergence require real-provider ARC runs). |
+| Net benefit | Unverified on live `bp35`/`ar25` runs (pending authorized paid run). |
+
+Related open checklist items remain unclosed in [`../deferred-research-todos.md`](../deferred-research-todos.md) Section D (`compaction continuity`) pending real-provider acceptance.
+
+## 2026-12-03 Modules 1–4 Implementation & Verification (`bp35` Convergence, L4/L5 Orchestration, `CellTimeoutError`, KV Prefix Stability)
+
+Implemented on `layered-s0-s3-polish` across [`demo/pi_task_python_kernel.py`](../../demo/pi_task_python_kernel.py), [`demo/arc_layered_prelude.py`](../../demo/arc_layered_prelude.py), [`demo/layered_loop.ts`](../../demo/layered_loop.ts), [`demo/layered_orchestration_abi.d.ts`](../../demo/layered_orchestration_abi.d.ts), [`demo/arc_layered_extension.ts`](../../demo/arc_layered_extension.ts), and [`src/autoresearch_pi/arc_layered_e2e.py`](../../src/autoresearch_pi/arc_layered_e2e.py):
+
+1. **Module 4A (`CellTimeoutError` isolation & timeout budget)**:
+   - Added `reset_compute_budget` RPC handling and exposed `CellTimeoutError` in [`demo/pi_task_python_kernel.py`](../../demo/pi_task_python_kernel.py).
+   - Reset the compute budget immediately before executing the user cell in [`demo/arc_layered_prelude.py`](../../demo/arc_layered_prelude.py), re-raised `CellTimeoutError` inside internal `except BaseException` guards, and surfaced an actionable timeout hint on `<python>` errors.
+   - Added configurable `ARC_LAYERED_PYTHON_TIMEOUT_MS` (default `45000`) in [`demo/arc_layered_extension.ts`](../../demo/arc_layered_extension.ts).
+2. **Module 1 (Auto-persisted semantic summary facts & cross-RESET continuity)**:
+   - Added `extractSummaryFacts`, `mergeFactsIntoWorkspace`, and `renderLevelContinuity` in [`demo/arc_layered_extension.ts`](../../demo/arc_layered_extension.ts) to persist `Verified Mechanics` (`confirmed`) and `Falsified Assumptions & Dead Ends` (`refuted`) from semantic compaction summaries into `work/FACTS.md` and `pi.appendEntry("arc-fact-memory", ...)` and inject `LEVEL CONTINUITY (L...)` on `GAME_OVER`, post-`RESET`, and post-compact turns.
+3. **Module 2 (Self-Evolution convergence, triggers & declarative `LoopSpec v2`)**:
+   - Extended [`demo/layered_loop.ts`](../../demo/layered_loop.ts) with `bind` and eval-free conditional `modes` (`evaluateLoopModes`) and added optional `model`/`factMemory` fields to `LoopView` in [`demo/layered_orchestration_abi.d.ts`](../../demo/layered_orchestration_abi.d.ts), wired through `policyView`, `syncGuardConfig`, `deriveOrchestration`, and `deriveLoopSpec`.
+   - Updated `EVOLUTION_V2_SYSTEM_PROMPT` (preserving existing test contracts), expanded `maxRounds` to `4` (`2` in fast-repair/degraded-retry) + `1` finalization round hiding `python_inspect`, allowed paired `1` non-orchestration + `1` orchestration update per audit, added `low_novelty_churn` and `observation_offload` triggers, made per-level evolution caps configurable via `ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL` (`1` default in extension; `"2"` in `arc_layered_e2e.py`), and removed the `min(90000, ...)` clamp on `audit_seconds` in [`src/autoresearch_pi/arc_layered_e2e.py`](../../src/autoresearch_pi/arc_layered_e2e.py).
+4. **Module 3 (`consult("reframer")` visibility & quota fairness)**:
+   - Lowered `promptV2` `STALL` surfacing threshold (`12` / `regionStall` / `lowNoveltyChurn`) with remaining quota indicator, allowed `STALL|INVARIANT` in `stateEvents`, charged `consultsByLevel` only when `ok === true`, used `consumeStreamWithIdleWatchdog`, and capped default `consultMaxTokens <= 4096`.
+5. **Module 4B (Append-only KV prefix)**:
+   - Added hysteresis batch image eviction to `latestImageOnly(messages, keepWindow)` (`ARC_LAYERED_IMAGE_KEEP_WINDOW`: `1` default in extension, `"6"` in `arc_layered_e2e.py`), appended `## ACTIVE HARNESS` as a trailing message tracked via `activeHarnessMsgs`, and gated `template.reminder` in `promptV2` to initial/nudge/post-compact turns.
+
+| Evidence layer | Status |
+| --- | --- |
+| Functional correctness | Verified on updated regression suites after final edits: `217/217` Node tests passing across `tests/arc_layered_recovery.test.ts`, `tests/arc_layered_prompt_v2.test.ts`, `tests/arc_layered_win_anatomy.test.ts`, `tests/arc_layered_action_contract.test.ts`, `tests/arc_layered_python.test.ts`, `tests/pi_reported_token_budget.test.ts`, and `tests/layered_child_budget.test.ts`; `56/56` pytest passing across `tests/test_arc_layered_budgets.py`, `tests/test_arc_layered_evolution.py`, `tests/test_arc_layered_experiments.py`, `tests/test_arc_layered_real_launcher.py`, `tests/test_arc_layered_s1_lifecycle.py`, and `tests/test_task_python_server.py`; `git diff --check` clean. |
+| Full-chain reachability | Verified locally across TS extension hooks, CPython kernel RPC (`reset_compute_budget`), `LoopSpec v2` policy evaluation, and runner defaults (`ARC_LAYERED_IMAGE_KEEP_WINDOW`, `ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL`). Real-Pi multi-turn provider payload capture and vLLM prefix-cache behavior remain unverified locally. |
+| Autonomous adoption | Unverified (`bp35` single-variable testing, cross-`RESET` `FACTS.md` reuse, L4/L5 `LoopSpec` mode convergence, and earlier `consult("reframer")` adoption require real-provider ARC runs). |
+| Net benefit | Unverified on live `bp35`/`ar25` runs and vLLM KV cache hit rates (e.g., `2 × tp=4 dp=1` deployment; pending authorized paid run). |
+
+Open checklists in [`../deferred-research-todos.md`](../deferred-research-todos.md) (Sections B/C on child-parent communication and Section D on compaction continuity) remain open pending real-provider acceptance.

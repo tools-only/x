@@ -11,7 +11,7 @@ import { buildWinAnatomy, compactWinAnatomy } from "./arc_layered_win_anatomy.ts
 import { arcEnvAdapter } from './arc_env_adapter.ts';
 import { CognitiveCore, inferAutoBindRole, type TrialVerdict } from './layered_cognitive_core.ts';
 import type { LayeredEnvAdapter } from './layered_env_adapter.ts';
-import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopSpec, type PassResult } from './layered_loop.ts';
+import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, evaluateLoopModes, formatPassResult, LOOP_LIMITS, parseLoopSpec, type CompiledLoopGraph, type LoopModeSignals, type LoopSpec, type PassResult } from './layered_loop.ts';
 import { RequestTrace, usageRecord } from "./arc_request_trace.ts";
 import { installProviderTelemetry } from "./pi_provider_telemetry.ts";
 import { installReportedTokenBudget, reportedUsageTokens } from "./pi_reported_token_budget.ts";
@@ -64,15 +64,29 @@ function sanitizeMessagesForCompaction(value: unknown, contextWindow: number): s
   return clipHeadTail(JSON.stringify(clean(value)), Math.max(1600, Math.min(60000, Math.floor(contextWindow * 1.5))));
 }
 
-/** Stable text history plus the first image of the latest visual message. */
-function latestImageOnly(messages: any[]): any[] {
-  const last = messages.findLastIndex(message => Array.isArray(message.content) && message.content.some((part: any) => part.type === "image"));
+/** Stable text history with hysteresis batch eviction for older images so recent prefix blocks stay cacheable. */
+function latestImageOnly(messages: any[], keepWindow = 1): any[] {
+  const imageIndices: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (Array.isArray(messages[i]?.content) && messages[i].content.some((part: any) => part.type === "image")) {
+      imageIndices.push(i);
+    }
+  }
+  const win = Math.max(1, keepWindow);
+  if (imageIndices.length <= win && win > 1) return messages;
+  const keepFrom = win === 1
+    ? imageIndices.length - 1
+    : Math.floor((imageIndices.length - 1) / win) * win;
+  const keepSet = new Set(imageIndices.slice(Math.max(0, keepFrom)));
+  if (win > 1 && keepSet.size === imageIndices.length) return messages;
+  const latest = imageIndices.at(-1) ?? -1;
   return messages.map((message, index) => {
     if (!Array.isArray(message.content) || !message.content.some((part: any) => part.type === "image")) return message;
+    if (win > 1 && keepSet.has(index)) return message;
     let kept = false;
     const content = message.content.map((part: any) => {
       if (part.type !== "image") return part;
-      if (index === last && !kept) { kept = true; return part; }
+      if (index === latest && !kept) { kept = true; return part; }
       return { type: "text", text: "[earlier image omitted; see latest frame]" };
     });
     return { ...message, content };
@@ -258,13 +272,12 @@ export function renderDecisionWindow(blocks: DecisionTraceBlock[], maxChars: num
 
 const EVOLUTION_V2_SYSTEM_PROMPT = [
   "You are conducting a short, clean-context maintenance review between turns. submit_actions is disabled.",
-  "Read recorded transitions, active files/components, and the current frame. Decide whether ONE reusable capability needs adding, repairing, retiring, or no change.",
+  "Read recorded transitions, known facts/fatal transitions, active files/components, and the current frame. Decide whether a reusable capability needs adding, repairing, retiring, or no change.",
   "Prefer no_change when progress is steady or existing work suffices; do not revise prose merely to produce activity.",
-  "Use python_inspect to write and verify a small helper under work/lib/ or work/model.py only when repeated checks or planning justify it.",
-  "For a confirmed non-obvious causal rule, reflect_component(kind='memory', op='add'|'revise', scope='level'|'game', body=...) using observed steps; do not invent evidence.",
-  "Retire a component contradicted by live transitions; keep reusable artifacts coordinate-free unless explicitly level-scoped.",
-  "Make at most one focused change and verify it in the same review; avoid mandatory gates on valid exploration actions.",
-  "Return control promptly with finish_evolution(decision='evolved'|'no_change', note='one concrete line').",
+  "Capability carriers: python_inspect authors & trial_at-tests read-only @tool helpers (state_tool summary, preflight guard, or scope='game' completion_check returning {'done': bool, 'progress': number}) and optional work/model.py; reflect_component manages verified memory, reusable workflow skills, subagents, and declarative JSON orchestration (bind/modes coordinating tools, skills, guards, and max_batch from progress/repeats/failures).",
+  "Retire any component contradicted by live transitions; keep reusable artifacts coordinate-free unless explicitly level-scoped.",
+  "A single review may pair at most one capability change with one orchestration binding update, verified in the same review; avoid mandatory gates on valid exploration actions.",
+  "Manage your round budget and return control promptly with finish_evolution(decision='evolved'|'no_change', note='one concrete line').",
 ].join("\n");
 
 const prompt = (name: string) => readFileSync(new URL(`./prompts/${name}`, import.meta.url), "utf8");
@@ -704,8 +717,18 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let policyEvent = 0, policyLevel = 0;
   let nativeBaseline: string[] = [];
   const policyProjectionParts = new WeakSet<object>();
+  const activeHarnessMsgs = new WeakSet<object>();
   function policyView(): LoopView {
     const s = python.state();
+    const modelSnap = python.capabilitySnapshot?.()?.model as any;
+    const lvlKey = String(s.level);
+    const curBucket = (modelSnap?.live?.[lvlKey]?.tested ?? 0) >= 3 ? modelSnap.live[lvlKey] : modelSnap?.by_level?.[lvlKey];
+    const verified = Boolean(modelSnap && !modelSnap.error && !modelSnap.runtime_error &&
+      (modelSnap.verified || (curBucket?.tested > 0 && curBucket.correct / Math.max(1, curBucket.tested) >= 0.7)));
+    const repeatFatals = levelSteps.filter(f => f.level === s.level && f.death && f.same_death).length;
+    const fatalCount = (fatalLedgerByLevel.get(s.level) ?? []).length;
+    const rawFacts = readFactMemoryText(6000);
+    const factsCount = rawFacts ? rawFacts.split(/\r?\n/).filter(l => l.trim().startsWith("- ")).length : 0;
     return { level: s.level, pass: loopPass,
       lastPass: lastPassResult
         ? {
@@ -723,7 +746,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           }
         : { failures: 0, new_states: 0, no_progress: false, completed: false, same_repeats: 0, observe_limits: 0, untried_here: s.untried_here_count ?? 0, frontier_states: s.frontier_states_count ?? 0, goal_falsified: false },
       budget: { actionsLeft: s.budget_left ?? 0, passActionsLeft: Math.max(0, (currentLoopSpec.max_actions_per_pass ?? 12) - passActions), timeLeftMs: Math.max(0, options.segmentSeconds * 1000 - (Date.now() - segmentStart)) },
-      components: eligibleComponents().map(exact), outputs: {} };
+      components: eligibleComponents().map(exact), outputs: {},
+      model: { exists: Boolean(modelSnap), verified, tested: Number(curBucket?.tested ?? modelSnap?.tested ?? 0), correct: Number(curBucket?.correct ?? modelSnap?.correct ?? 0) },
+      factMemory: { factsCount, fatalCount, repeatFatals } };
   }
   function isConsultAllowedByPolicy(name: string): { allowed: boolean; reason?: string } {
     const effective = policyCoordinator?.current()?.effective;
@@ -745,17 +770,20 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const effective = policyCoordinator?.current()?.effective;
     const live = components?.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken") ?? [];
     const loopSpec = deriveLoopSpec(live);
-    const activePreflights = (autoBindings.preflights?.length ? autoBindings.preflights : autoBindings.preflight ? [autoBindings.preflight] : [])
-      .filter(name => {
-        const item = components?.current("tool", name);
-        return Boolean(item && !item.retired && !["probation", "semantic_suspect", "variant_broken", "dormant"].includes(item.status ?? ""));
-      });
+    const modeOverlay = evaluateLoopModes(loopSpec, computeModeSignals(safeState()));
+    const activePreflights = [...new Set([
+      ...(modeOverlay.preflight ?? []),
+      ...(autoBindings.preflights?.length ? autoBindings.preflights : autoBindings.preflight ? [autoBindings.preflight] : []),
+    ])].filter(name => {
+      const item = components?.current("tool", name);
+      return Boolean(item && !item.retired && !["probation", "semantic_suspect", "variant_broken", "dormant"].includes(item.status ?? ""));
+    });
     const policyPreflights = effective?.guards?.preflightTools.map(ref => ref.name) ?? [];
     const mergedPreflights = [...new Set([...policyPreflights, ...activePreflights])];
     const config: ActiveGuardConfig = {
-      block_known_noop: effective?.guards?.blockKnownNoop ?? (loopSpec.anti_repeat_noop === true),
-      block_known_fatal_edge: effective?.guards?.blockKnownFatalEdge ?? false,
-      hard_fatal_guard: effective?.guards?.hardFatalGuard ?? false,
+      block_known_noop: effective?.guards?.blockKnownNoop ?? (modeOverlay.guards.includes("block_known_noop") || loopSpec.anti_repeat_noop === true),
+      block_known_fatal_edge: effective?.guards?.blockKnownFatalEdge ?? modeOverlay.guards.includes("block_known_fatal_edge"),
+      hard_fatal_guard: effective?.guards?.hardFatalGuard ?? modeOverlay.guards.includes("hard_fatal_guard"),
       preflight_tools: mergedPreflights,
     };
     python.setActiveGuards?.(config);
@@ -855,6 +883,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   let lastStuckAuditStep = -1, stuckAuditsThisLevel = 0, lastDeathAuditStep = -1, lastAuditBoundary = "";
   let strategyReadinessAuditedLevel = -1, lastResetChurnAuditStep = -1;
   let started = false, segment = 0, segmentStart = 0, segmentTokens = 0, segmentActions = 0, idle = 0, decision = 0, extraBlocks = 0;
+  let nonActingPythonCallsThisLevel = 0;
   let rawEstimate = 0, rollThreshold = 0, evictAnchorIndex = 0, foldEstimateAnchor = 0;
   let foldAnchorIndex = Number.NaN;
   const appliedFoldedResults = new Set<string>();
@@ -939,6 +968,65 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (hash === lastFactsHash) return;
     lastFactsHash = hash;
     try { (pi as any).appendEntry?.("arc-fact-memory", { level, step, hash, facts: raw }); } catch {}
+  }
+
+  function extractSummaryFacts(summary: string): Array<{ kind: "confirmed" | "refuted"; text: string }> {
+    const results: Array<{ kind: "confirmed" | "refuted"; text: string }> = [];
+    let currentKind: "confirmed" | "refuted" | null = null;
+    for (const rawLine of summary.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^(?:#+\s*)?(?:\d+\.\s*)?\*{0,2}Verified Mechanics\*{0,2}/i.test(line)) { currentKind = "confirmed"; continue; }
+      if (/^(?:#+\s*)?(?:\d+\.\s*)?\*{0,2}Falsified Assumptions(?:\s*&\s*Dead Ends)?\*{0,2}/i.test(line)) { currentKind = "refuted"; continue; }
+      if (/^(?:#{1,6}\s+|\d+\.\s+\*{2}|Current Position|Open Questions|Cross-Level Knowledge|Workspace Artifacts)/i.test(line)) {
+        currentKind = null; continue;
+      }
+      if (!currentKind) continue;
+      const cleaned = line.replace(/^[-*•]\s*/, "").replace(/\s+/g, " ").trim().slice(0, 240);
+      if (cleaned.length < 6 || /^none$/i.test(cleaned)) continue;
+      results.push({ kind: currentKind, text: cleaned });
+      if (results.length >= 16) break;
+    }
+    return results;
+  }
+
+  function mergeFactsIntoWorkspace(entries: Array<{ kind: "confirmed" | "refuted"; text: string }>, level: number, step: number) {
+    if (!entries.length) return;
+    const workDir = join(options.root, "work");
+    const factsPath = join(workDir, "FACTS.md");
+    let existing = "";
+    try { if (existsSync(factsPath)) existing = readFileSync(factsPath, "utf8"); } catch {}
+    const byKey = new Map<string, string>();
+    const order: string[] = [];
+    for (const rawLine of existing.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const key = (line.includes("] ") ? line.split("] ", 2)[1] : line).trim().toLowerCase();
+      if (!byKey.has(key)) order.push(key);
+      byKey.set(key, line);
+    }
+    for (const item of entries) {
+      const key = item.text.toLowerCase();
+      const formatted = `- [L${level} s${step} ${item.kind}] ${item.text}`;
+      if (!byKey.has(key)) order.push(key);
+      byKey.set(key, formatted);
+    }
+    const lines = order.slice(-60).map(key => byKey.get(key)!).filter(Boolean);
+    try {
+      mkdirSync(workDir, { recursive: true });
+      writeFileSync(factsPath, lines.join("\n") + "\n", "utf8");
+      syncFactMemory(level, step);
+    } catch {}
+  }
+
+  function renderLevelContinuity(state: LayeredState): string {
+    const rows = levelSteps.filter(f => f.level === state.level && f.action !== "RESET");
+    if (!rows.length && !state.action_invariant) return "";
+    const distinctStates = rows.filter(f => f.new).length;
+    const sameRepeats = rows.filter(f => f.same).length;
+    const deaths = rows.filter(f => f.death).length;
+    const inv = state.action_invariant ? ` | invariant_drift: ${state.action_invariant}` : "";
+    return `LEVEL CONTINUITY (L${state.level}): actions=${rows.length}, new_states=${distinctStates}, same_repeats=${sameRepeats}, deaths=${deaths}${inv}`;
   }
 
   function resumeSummary(summary: string): string {
@@ -1078,15 +1166,49 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (!bucket || (bucket.tested ?? 0) <= 0) return false;
     return (bucket.correct / Math.max(1, bucket.tested)) >= 0.7;
   }
+  function computeLowNoveltyChurn(state: LayeredState): boolean {
+    const stepsOnLevel = levelSteps.filter(f => f.level === state.level && f.action !== "RESET");
+    if (stepsOnLevel.length < 16) return false;
+    const recent16 = stepsOnLevel.slice(-16);
+    const recentSame = recent16.filter(f => f.same).length;
+    const levelNew = stepsOnLevel.filter(f => f.new).length;
+    const levelDeaths = stepsOnLevel.filter(f => f.death).length;
+    return recentSame >= 6 || (stepsOnLevel.length >= 20 && (levelNew / stepsOnLevel.length) < 0.35) || levelDeaths >= 3;
+  }
+
+  function computeModeSignals(state: LayeredState): LoopModeSignals {
+    const stepsOnLevel = levelSteps.filter(f => f.level === state.level && f.action !== "RESET");
+    const sameRepeats = stepsOnLevel.filter(f => f.same).length;
+    const deaths = stepsOnLevel.filter(f => f.death).length;
+    const repeatFatals = stepsOnLevel.filter(f => f.death && f.same_death).length;
+    const newStates = stepsOnLevel.filter(f => f.new).length;
+    const modelSnap = python.capabilitySnapshot?.()?.model as any;
+    return {
+      model_verified: isCurrentLevelModelWorking(modelSnap, state.level),
+      progress_delta: lastPassResult?.completion_progress_delta ?? 0,
+      repeat_fatal: repeatFatals,
+      stale_steps: state.stale_steps,
+      goal_falsified: lastGoalFalsified,
+      same_repeats: sameRepeats,
+      repeat_ratio: stepsOnLevel.length ? Number((sameRepeats / stepsOnLevel.length).toFixed(3)) : 0,
+      failures: lastPassResult?.failures ?? deaths,
+      new_states: newStates,
+      observe_calls: nonActingPythonCallsThisLevel,
+      deaths,
+    };
+  }
+
   function deriveOrchestration(state: LayeredState, live: Component[], strategyBroken = false) {
     const orchItem = live.find(item => item.kind === "orchestration" && item.format !== POLICY_FORMAT);
     const parsed = orchItem ? parseOrchestrationBody(orchItem.body) : {};
+    const parsedLoopSpec = orchItem ? parseLoopSpec(orchItem.body) : undefined;
+    const modeOverlay = parsedLoopSpec?.modes ? evaluateLoopModes(parsedLoopSpec, computeModeSignals(state)) : undefined;
     const orchStats = orchItem ? components?.stats("orchestration", orchItem.name) : undefined;
     const orchUpdatedStep = orchStats && orchStats.updated_level === state.level ? orchStats.updated_step : -1;
     const deathsOnLevel = levelSteps.filter(f => f.level === state.level && f.death).length;
     const deathsSinceOrch = levelSteps.filter(f => f.level === state.level && f.death && f.step > orchUpdatedStep).length;
     const reframeThreshold = parsed.reframe_after_failures ?? parsed.reframe_after_deaths ?? 2;
-    const inReframe = deathsSinceOrch >= reframeThreshold || strategyBroken || state.stale_steps >= 16;
+    const inReframe = deathsSinceOrch >= reframeThreshold || strategyBroken || state.stale_steps >= 16 || modeOverlay?.mode === "REFRAME";
     const modelSnap = python.capabilitySnapshot?.()?.model as any;
     const hasWorkingModel = isCurrentLevelModelWorking(modelSnap, state.level);
     const hasStrategyCard = live.some(item => item.kind === "memory" && item.layer === "L4" && (item.scope ?? "level") === "level");
@@ -1099,7 +1221,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const followed = afterDiscovery.filter(f => f.action !== "RESET").length;
     const activeDiscovery = discovery && !afterDiscovery.some(f => f.action === "RESET") && followed < 2 &&
       (!levelSteps.at(-1)?.after_hash || levelSteps.at(-1)?.after_hash === discovery.after_hash);
-    const mode: OrchestrationMode = inReframe ? "REFRAME" : activeDiscovery ? "EXPLOIT" : (primeP3 && compiledLoop ? compiledLoop.phase : (parsed.mode ?? autoMode));
+    const mode: OrchestrationMode = inReframe ? "REFRAME" : (modeOverlay?.mode ?? (activeDiscovery ? "EXPLOIT" : (primeP3 && compiledLoop ? compiledLoop.phase : (parsed.mode ?? autoMode))));
     const hasSkill = live.some(item => item.kind === "skill");
     const defaultHandoff = mode === "REFRAME"
       ? (options.consult !== false ? "consult(reframer/subagent) before repeating failing local tools; revise [STRATEGY]" : "stop repeating failing route; test alternative hypothesis in [STRATEGY]")
@@ -1109,18 +1231,32 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         ? "align with [STRATEGY] subgoal -> run goal-aligned tool/plan -> batch with tight expect="
         : (hasSkill ? "read matching SKILL if when fits -> 1-2 step discriminating probe with tight expect=" : "1-2 step discriminating probe with tight expect= to test [STRATEGY] hypotheses");
     const label = orchItem ? ` (${orchItem.name} v${orchItem.version})` : "";
-    const batchPart = parsed.batch_hint ? ` | batch: ${parsed.batch_hint}` : "";
-    const line = `ORCHESTRATION [${mode}]${label}: ${parsed.handoff ?? parsed.note ?? defaultHandoff}${batchPart}`;
-    return { mode, orchItem, parsed, deathsOnLevel, inReframe, line,
+    const batchPart = modeOverlay?.max_batch !== undefined
+      ? ` | max_batch=${modeOverlay.max_batch}`
+      : parsed.batch_hint ? ` | batch: ${parsed.batch_hint}` : "";
+    const modeTag = modeOverlay?.modeName ? `${mode}/${modeOverlay.modeName}` : mode;
+    const offerPart = modeOverlay?.offer_subagent ? ` | offer=${modeOverlay.offer_subagent}` : "";
+    const line = `ORCHESTRATION [${modeTag}]${label}: ${modeOverlay?.handoff ?? parsed.handoff ?? parsed.note ?? defaultHandoff}${batchPart}${offerPart}`;
+    return { mode, orchItem, parsed, deathsOnLevel, inReframe, line, modeOverlay,
       discovery: activeDiscovery ? { ...discovery!, followups: followed } : undefined };
   }
   function deriveLoopSpec(live: Component[]): LoopSpec {
     const orchItem = live.find(item => item.kind === "orchestration" && item.format !== POLICY_FORMAT);
     const parsed = orchItem ? parseLoopSpec(orchItem.body) : undefined;
+    const overlay = parsed?.modes || parsed?.bind ? evaluateLoopModes(parsed, computeModeSignals(safeState())) : undefined;
+    const merged: LoopSpec | undefined = parsed ? {
+      ...parsed,
+      ...(overlay?.method ? { method: overlay.method } : {}),
+      ...(overlay?.max_batch !== undefined ? { max_batch: overlay.max_batch } : {}),
+      ...(overlay?.max_actions_per_pass !== undefined ? { max_actions_per_pass: overlay.max_actions_per_pass } : {}),
+      ...(overlay?.handoff ? { handoff: overlay.handoff } : {}),
+      ...(overlay?.state_tool && !parsed.state_tool ? { state_tool: overlay.state_tool } : {}),
+      ...(overlay?.completion_check && !parsed.completion_check ? { completion_check: overlay.completion_check } : {}),
+    } : undefined;
     return effectiveLoopSpec(primeP3 && orchItem?._host?.binding_state === "invalid_fallback" && compiledLoop
-      ? { ...parsed, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check,
+      ? { ...merged, goal: compiledLoop.goal, method: compiledLoop.method, completion_check: compiledLoop.completion_check,
           state_tool: compiledLoop.state_tool, anti_repeat_noop: compiledLoop.anti_repeat_noop }
-      : parsed?.state_tool ? parsed : { ...parsed, state_tool: autoBindings.state_tool ?? verifiedOffload(live)?.name, completion_check: parsed?.completion_check ?? autoBindings.completion_check });
+      : merged?.state_tool ? merged : { ...merged, state_tool: autoBindings.state_tool ?? verifiedOffload(live)?.name, completion_check: merged?.completion_check ?? autoBindings.completion_check });
   }
   let compiledLoop: CompiledLoopGraph | undefined;
   let consultContext: any;
@@ -1909,20 +2045,35 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     if (components) {
       const regionStall = batch?.steps?.some(fact => (fact.region_tries ?? 0) >= 4 || (fact.same_death !== null && fact.same_death !== undefined && fact.same_death !== false));
-      const stallThreshold = options.harnessProfile ? Math.max(16, options.stuckAfter) : 12;
-      const stalled = options.consult !== false && (state.stale_steps >= stallThreshold || regionStall);
-      if (stalled && canStuckAudit && !batch?.level_changed && state.state !== "GAME_OVER") {
-        const ep = effortProgressSummary();
-        if (ep) events.push(ep);
-        if (state.action_invariant) events.push(`INVARIANT: ${state.action_invariant} — do not mistake this drift for action-specific progress.`);
-        const audit = dualAudit("stall", attemptSteps.length ? attemptSteps : levelSteps, state, state.level, {
-          compact: true, includeInventory: !inventoryShown,
-        });
-        inventoryShown = true;
-        dualAuditEmitted = true;
-        lastStuckAuditStep = state.actions_used;
-        stuckAuditsThisLevel += 1;
-        events.push(`STALL: ${state.stale_steps} steps without a new state${regionStall ? " or repeated failure/clicks" : ""}; consult("reframer", ...) is available.\n${audit}`);
+      const lowNoveltyChurn = computeLowNoveltyChurn(state);
+      const stallThreshold = options.harnessProfile ? Math.max(12, Math.min(16, options.stuckAfter > 0 ? Math.min(options.stuckAfter, 12) : 12)) : 12;
+      const stalled = options.consult !== false && (state.stale_steps >= stallThreshold || regionStall || lowNoveltyChurn);
+      if (stalled && !batch?.level_changed && state.state !== "GAME_OVER" && (canStuckAudit || promptV2)) {
+        const consultsLeft = Math.max(0, 2 - (consultsByLevel.get(state.level) ?? 0));
+        if (state.action_invariant && !events.some(e => e.startsWith("INVARIANT:"))) {
+          events.push(`INVARIANT: ${state.action_invariant} — do not mistake background drift for action progress.`);
+        }
+        const reasonText = state.stale_steps >= stallThreshold
+          ? `${state.stale_steps} steps without a new state`
+          : regionStall ? "repeated failure/clicks" : "low-novelty repetition window";
+        if (promptV2) {
+          events.push(`STALL: ${reasonText}; consult("reframer", ...) is available (${consultsLeft}/2 left).`);
+          if (canStuckAudit) {
+            lastStuckAuditStep = state.actions_used;
+            stuckAuditsThisLevel += 1;
+          }
+        } else if (canStuckAudit) {
+          const ep = effortProgressSummary();
+          if (ep) events.push(ep);
+          const audit = dualAudit("stall", attemptSteps.length ? attemptSteps : levelSteps, state, state.level, {
+            compact: true, includeInventory: !inventoryShown,
+          });
+          inventoryShown = true;
+          dualAuditEmitted = true;
+          lastStuckAuditStep = state.actions_used;
+          stuckAuditsThisLevel += 1;
+          events.push(`STALL: ${reasonText}; consult("reframer", ...) is available (${consultsLeft}/2 left).\n${audit}`);
+        }
       }
       if (batch?.level_changed) {
         const carried: string[] = [];
@@ -2012,9 +2163,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       const fatalBlock = renderFatalLedger(state.level, 8);
       if (fatalBlock) events.push(fatalBlock);
+      const continuityLine = renderLevelContinuity(state);
+      if (continuityLine) events.push(continuityLine);
     } else if (batch?.actions?.includes("RESET")) {
       const fatalBlock = renderFatalLedger(state.level, 8);
       if (fatalBlock) events.push(fatalBlock);
+      const continuityLine = renderLevelContinuity(state);
+      if (continuityLine) events.push(continuityLine);
     }
     if (pendingFactsInjectAfterCompact) {
       pendingFactsInjectAfterCompact = false;
@@ -2022,6 +2177,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       if (factsText) events.push(`KNOWN FACTS (work/FACTS.md):\n${factsText}`);
       const fatalBlock = renderFatalLedger(state.level, 8);
       if (fatalBlock && !events.includes(fatalBlock)) events.push(fatalBlock);
+      const continuityLine = renderLevelContinuity(state);
+      if (continuityLine && !events.includes(continuityLine)) events.push(continuityLine);
     }
     if (state.state === "WIN") events.push("WIN: the game is finished.");
     if (state.budget_left !== undefined && state.budget_left <= Math.max(5, 0.1 * (state.actions_used + state.budget_left)))
@@ -2115,7 +2272,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     }
     const shown = batch?.actions.slice(0, 10).join(" ");
     const stateEvents = promptV2
-      ? events.filter(event => /^(?:LEVEL COMPLETE|GAME_OVER|WIN|BUDGET|LEVEL BUDGET|SURPRISE|LENGTH RECOVERY|OBSERVE CHECKPOINT|WorldModelStop|PYTHON WORKSPACE|Python workspace|KNOWN FATAL TRANSITIONS|KNOWN FACTS)/i.test(event))
+      ? events.filter(event => /^(?:LEVEL COMPLETE|GAME_OVER|WIN|BUDGET|LEVEL BUDGET|SURPRISE|LENGTH RECOVERY|OBSERVE CHECKPOINT|WorldModelStop|PYTHON WORKSPACE|Python workspace|KNOWN FATAL TRANSITIONS|KNOWN FACTS|LEVEL CONTINUITY|STALL|INVARIANT)/i.test(event))
       : events;
     const values: Record<string, string> = { events: stateEvents.join("\n"),
       batch: batch ? `Last batch: ${batch.executed} executed: ${shown}${batch.executed > 10 ? ` (+${batch.executed - 10} more)` : ""}` +
@@ -2178,9 +2335,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const sendFullTextFrame = Boolean(options.noImage && (!shownFrame || shownLevel !== state.level || batch?.reset));
     shownFrame = state.frame;
     shownLevel = state.level;
+    const showReminder = Boolean(options.reminder) && (!promptV2 || state.step === 0 || nudge || postCompact);
     const text = [nudge ? template.nudge : "", template.state.replace(/\{\{(\w+)\}\}/g, (_, key) => values[key] ?? "") + diffNote,
       sendFullTextFrame ? `Frame ${state.frame[0]?.length ?? 0}x${state.frame.length}:\n${state.frame.map(row => row.map(cell => cell.toString(16)).join("")).join("\n")}` : "",
-      options.reminder ? template.reminder : ""].join("\n").replace(/\n{2,}/g, "\n").trim();
+      showReminder ? template.reminder : ""].join("\n").replace(/\n{2,}/g, "\n").trim();
     const message = { type: "text" as const, text: text.replace(/\{\{(\w+)\}\}/g, (_, key) => values[key] ?? "")
       .replace(options.noImage ? "The image shows the latest frame." : "\0",
         sendFullTextFrame ? "The text frame below shows the latest frame." : "The delta above summarizes the latest frame.") };
@@ -2351,6 +2509,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         terminate = true;
       } else if (!batch && !freeToolBuild && !outcome.error) {
         observeCallsThisTurn += 1;
+        nonActingPythonCallsThisLevel += 1;
         cycleMetrics.observation_calls += 1;
       }
       if (outcome.environmentError) {
@@ -2470,6 +2629,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           finishedLevelEvolution = lastEvolution ? { ...lastEvolution } : null;
           lastReviewPath = writeLevelReview(options.root, levelSteps[0].level, state, levelSteps, outcome.notes ?? [], reviewExtra);
           levelSteps.length = 0;
+          nonActingPythonCallsThisLevel = 0;
           observationScripts.length = 0;
           pendingObservationOffload = undefined;
           attemptSteps.length = 0;
@@ -2596,17 +2756,20 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             : "You are a clean-context reframing specialist. Deliver <= 280 words in 3 parts: (1) Hidden Shared Assumption unexamined across prior failed attempts/strategies; (2) Two mutually exclusive combinatorial or win-criterion hypotheses (H1, H2) covering ordering/preconditions, multi-entity coupling, delayed/resource effects, or cross-level delta; (3) Optimal divergence state s_div (in-place or a cheaper known route) + exact minimal probe sequence and branch outcomes separating H1 vs H2. Cite only observed facts."
           : components.current("subagent", params.name)?.body;
         if (!role || !ctx.model) return { details: {}, isError: true, content: [{ type: "text", text: "unknown subagent or no model selected" }] };
-        consultsByLevel.set(state.level, used + 1);
         log("consult", { name: params.name, level: state.level, step: state.step, attempted: true, allow_inspect: Boolean(params.allow_inspect), after_audit: lastAuditBoundary || null });
-        const consultTimeoutMs = Number(process.env.ARC_LAYERED_CONSULT_TIMEOUT_MS ?? 120000);
-        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), consultTimeoutMs);
+        const consultOuterRaw = process.env.ARC_LAYERED_CONSULT_TIMEOUT_MS;
+        const consultOuterMs = consultOuterRaw ? Math.max(1, Number(consultOuterRaw)) : undefined;
+        const consultIdleMs = Math.max(1000, Number(process.env.ARC_LAYERED_CONSULT_IDLE_TIMEOUT_MS ?? 120000));
+        const effectiveConsultIdleMs = Math.min(consultOuterMs ?? Infinity, consultIdleMs);
+        const controller = new AbortController();
         const abort = () => controller.abort(); signal?.addEventListener("abort", abort, { once: true });
         const started = Date.now();
         let usageRecorded = false;
         const parentThinking = typeof (pi as any).getThinkingLevel === "function" ? (pi as any).getThinkingLevel() : undefined;
+        const modelMax = Number((ctx.model as any)?.maxTokens ?? 4096);
         const consultMaxTokens = process.env.ARC_LAYERED_CONSULT_OUTPUT_TOKENS
           ? Number(process.env.ARC_LAYERED_CONSULT_OUTPUT_TOKENS)
-          : (options.outputTokens || (ctx.model as any).maxTokens || undefined);
+          : Math.min(4096, options.outputTokens || 4096, modelMax);
         try {
           const memories = components.list("memory");
           const falsifiedParts = memories.flatMap(item => {
@@ -2686,7 +2849,12 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           for (let round = 1; round <= maxRounds; round += 1) {
             const roundTools = allowInspect && round < maxRounds ? childTools : [];
             const childContext = { systemPrompt: role, messages, tools: roundTools };
-            const dispatch = () => abortableChildResult(() => ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any).result(), controller.signal);
+            const dispatch = () => consumeStreamWithIdleWatchdog(
+              ctx.modelRegistry.streamSimple(ctx.model, childContext as any, streamOpts as any),
+              effectiveConsultIdleMs,
+              controller,
+              consultOuterMs,
+            );
             const reply: any = process.env.PI_PROVIDER_MAX_REPORTED_TOKENS
               ? await budgetedChildResult({ root: process.env.PI_PROVIDER_TOKEN_BUDGET_ROOT ?? store,
                   limit: Number(process.env.PI_PROVIDER_MAX_REPORTED_TOKENS), context: childContext,
@@ -2734,6 +2902,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             max_tokens: consultMaxTokens ?? null, thinking: parentThinking ?? null, image: useImage,
             after_audit: lastAuditBoundary || null });
           if (!ok) throw Error(lastReply?.errorMessage ?? (answer ? String(lastReply?.stopReason) : `empty output at stopReason=${lastReply?.stopReason ?? "unknown"}`));
+          consultsByLevel.set(state.level, (consultsByLevel.get(state.level) ?? 0) + 1);
           lastEvolution = { kind: "consult", name: params.name, level: state.level, step: state.step,
             actionsSince: 0, newStatesSince: 0, deathsSince: 0 };
           lastConsultOnLevel = { name: params.name, step: state.step, question: params.question.slice(0, 240), answer: answer.slice(0, 600) };
@@ -2749,7 +2918,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           }
           log("consult", { name: params.name, level: state.level, step: state.step, ok: false, error: String(error) });
           return { details: {}, isError: true, content: [{ type: "text", text: `consult unavailable: ${String(error)}` }] };
-        } finally { clearTimeout(timer); signal?.removeEventListener("abort", abort); }
+        } finally { signal?.removeEventListener("abort", abort); }
       } };
     pi.registerTool(consultTool);
   }
@@ -3238,10 +3407,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   }
 
   type EvolutionOutcome = { receipt?: string; committed: boolean; timedOut: boolean; mutations?: number };
-  type EvolutionBoundary = "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed" | "semantic_drift" | "observation_offload";
+  type EvolutionBoundary = "game_over" | "level_complete" | "stall" | "low_novelty_churn" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed" | "semantic_drift" | "observation_offload";
   let timeoutsThisLevel = 0, degradedFastRepairNext = false, taskEmergencyDemoteEnabled = false;
   const evolutionFailuresByLevel = new Map<number, number>();
   const evolutionLastAttemptStepByLevel = new Map<number, number>();
+  const evolutionAuditsByLevel = new Map<number, number>();
+  const evolutionLastCommitStepByLevel = new Map<number, number>();
+  const evolutionEvidenceByLevel = new Map<number, string>();
   async function runBoundaryEvolution(
     boundary: EvolutionBoundary,
     steps: StepFact[],
@@ -3253,12 +3425,21 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     if (!components || !ctx?.model || !ctx?.modelRegistry?.streamSimple) return { committed: false, timedOut: false };
     const degradedRetry = Boolean(opts?.degradedRetry);
     const maxFailures = Math.max(1, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_FAILURES ?? 2));
+    const maxAuditsPerLevel = Math.max(1, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL ?? 1));
+    const auditsOnLevel = evolutionAuditsByLevel.get(auditLevel) ?? 0;
+    const lastCommitStep = evolutionLastCommitStepByLevel.get(auditLevel) ?? -Infinity;
+    const curEvidence = computeEvidenceKey(state);
+    const lastEvidence = evolutionEvidenceByLevel.get(auditLevel);
     const levelFailures = evolutionFailuresByLevel.get(auditLevel) ?? 0;
     const lastAttemptStep = evolutionLastAttemptStepByLevel.get(auditLevel) ?? -Infinity;
-    const cooldownOk = boundary === "level_complete" || degradedRetry || levelFailures === 0 || (state.step - lastAttemptStep) >= 4;
-    if (!evolutionEnabled || v2AuditedLevels.has(auditLevel) || disabledChildLevels.get("evolution") === auditLevel ||
-      levelFailures >= maxFailures || !cooldownOk ||
-      (!degradedRetry && boundary !== "level_complete" && (boundary !== "stall" || state.stale_steps < 24)))
+    const retryCooldownOk = boundary === "level_complete" || degradedRetry || levelFailures === 0 || (state.step - lastAttemptStep) >= 4;
+    const correctiveSpacingOk = boundary === "level_complete" || degradedRetry || auditsOnLevel === 0
+      || ((state.step - lastCommitStep) >= 12 && curEvidence !== lastEvidence);
+    const validBoundary = degradedRetry || boundary === "level_complete" || boundary === "low_novelty_churn"
+      || boundary === "observation_offload" || (boundary === "stall" && state.stale_steps >= 24);
+    if (!evolutionEnabled || v2AuditedLevels.has(auditLevel) || auditsOnLevel >= maxAuditsPerLevel
+      || disabledChildLevels.get("evolution") === auditLevel || levelFailures >= maxFailures
+      || !retryCooldownOk || !correctiveSpacingOk || !validBoundary)
       return { committed: false, timedOut: false };
     evolutionLastAttemptStepByLevel.set(auditLevel, state.step);
     const previousTrial = degradedRetry ? null : cognitiveCore?.evaluateTrial(true);
@@ -3268,7 +3449,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const intent = degradedRetry
       ? (boundary === "level_complete" ? "completion_check" : "strategy_repair")
       : fastRepair ? "strategy_repair" : boundary === "observation_offload" ? "observation_offload"
-      : boundary === "level_complete" ? "completion_check" : boundary === "stall" || boundary === "stuck" || boundary === "loop_brake" ? "stall_reframe" : "strategy_repair";
+      : boundary === "level_complete" ? "completion_check"
+      : boundary === "stall" || boundary === "stuck" || boundary === "loop_brake" || boundary === "low_novelty_churn" ? "stall_reframe"
+      : "strategy_repair";
     const taskPrompt = promptV2 ? undefined : adapter.evolutionPrompt?.(intent, { proseRewriteBlocked: cognitiveCore?.proseRewriteBlocked ?? false });
     const configuredTimeoutRaw = process.env.ARC_LAYERED_EVOLUTION_TIMEOUT_MS;
     const configuredTimeout = configuredTimeoutRaw ? Number(configuredTimeoutRaw) : undefined;
@@ -3276,7 +3459,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const idleDefaultMs = fastRepair ? 120000 : 180000;
     const configuredIdle = Number(process.env.ARC_LAYERED_EVOLUTION_IDLE_TIMEOUT_MS ?? idleDefaultMs);
     const idleTimeoutMs = Math.min(outerTimeoutMs ?? Infinity, configuredIdle > 0 ? configuredIdle : idleDefaultMs);
-    const maxRounds = fastRepair ? 1 : Math.min(2, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 2));
+    const maxRounds = fastRepair ? 2 : Math.max(1, Math.min(6, Number(process.env.ARC_LAYERED_EVOLUTION_MAX_ROUNDS ?? 4)));
     const contextWindow = Number((ctx.model as any)?.contextWindow ?? 102400);
     const maxDossierChars = Math.min(
       fastRepair ? 6000 : Number(process.env.ARC_LAYERED_EVOLUTION_CONTEXT_CHARS ?? 24000),
@@ -3285,6 +3468,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const controller = new AbortController();
     const started = Date.now();
     const mutations: string[] = [];
+    const nonOrchMutations: string[] = [];
+    const orchMutations: string[] = [];
     const offloadCandidates = new Map<string, number>();
     const verifiedOffloadTools = new Set<string>();
     const offloadTrialEvidence = new Map<string, Map<number, string>>();
@@ -3294,7 +3479,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let exitReason: "finish_evolution" | "mutation_committed" | "max_rounds_exhausted" | "deadline_headroom" | "text_stop" | "error" = "max_rounds_exhausted";
     let note = "";
     let roundsRun = 0;
-    let repairUsed = 0, effectiveMaxRounds = maxRounds;
+    let repairUsed = 0, effectiveMaxRounds = maxRounds, finalizationUsed = false;
     let modelMutatedThisAudit = false;
     const parentThinking = typeof (pi as any).getThinkingLevel === "function" ? (pi as any).getThinkingLevel() : undefined;
     const requestedEvoTokens = process.env.ARC_LAYERED_EVOLUTION_OUTPUT_TOKENS
@@ -3350,20 +3535,22 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       const activeBudget = Math.min(fastRepair ? 1600 : 14000, Math.floor(maxDossierChars * 0.25));
       const activeText = [slotLine, ...(activeItems.length ? activeItems : ["none"])].join("\n\n").slice(0, activeBudget);
       const headerPart = `Boundary: ${boundary.toUpperCase()} | level ${state.level}/${state.win_levels}, step ${state.step}, state=${state.state}` +
-        `${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ") ? `, ${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ")}` : ""} | valid: ${(state.valid_actions ?? []).join(" ")}`;
+        `${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ") ? `, ${[state.level_budget_left !== undefined && state.level_budget !== undefined ? `level budget ${state.level_budget_left}/${state.level_budget}` : "", state.budget_left !== undefined ? `run budget ${state.budget_left}` : ""].filter(Boolean).join(", ")}` : ""} | valid: ${(state.valid_actions ?? []).join(" ")} | round budget: up to ${effectiveMaxRounds} (+1 finalization); end with finish_evolution`;
       const typeCardBlock = python.runtimeTypeCard ? `RUNTIME TYPE CARD (auto-introspected):\n${python.runtimeTypeCard}` : "";
       const episodicBlock = episodicMemory.renderForEvolution(auditLevel, 1600);
       const windowBudget = Math.max(2000, maxDossierChars - headerPart.length - auditText.length - activeText.length - typeCardBlock.length - episodicBlock.length - 200);
       const traceSlice = fastRepair ? decisionTrace.slice(-5) : decisionTrace.slice(lastEvoTraceIndex);
       const decisionWindowText = renderDecisionWindow(traceSlice, fastRepair ? Math.min(1200, windowBudget) : windowBudget);
       const levelCompleteRule = fastRepair
-        ? "Boundary rule (FAST_REPAIR): The previous evolution timed out. You have ONE round. Use the last atomic evidence and suspect component source to make ONE precise repair or demotion, or finish no_change. Do not rescan full frames or rewrite long prose."
+        ? "Boundary rule (FAST_REPAIR): The previous evolution failed or timed out. Use concise evidence and suspect component source to make at most one repair/binding update or finish no_change cleanly."
         : boundary === "level_complete"
-        ? "Boundary rule (LEVEL_COMPLETE): use at most 1 python_inspect call (or 0 if dossier facts suffice), then compare the final pre-clear and post-action observations in WIN ANATOMY PACKET to identify an observable win condition and progress measure and make it an early probe on the next level. Priority 1 — author/update a coordinate-free scope='game' `completion_check` @tool returning {'done': bool, 'progress': number}, validated via trial_at on pre-win (done=False) and post-win (done=True). Priority 2 — consolidate invariant mechanics into coordinate-free L3/L4 memory/skill/@tool or TS orchestration and retire level-only hacks; choose no_change only if reusable game-scope capabilities already cover the win criterion and mechanics, then call finish_evolution."
+        ? "Boundary rule (LEVEL_COMPLETE): inspect the final pre-win and post-action transitions in WIN ANATOMY PACKET to identify an observable win condition and progress measure. Priority 1 — author/update a coordinate-free scope='game' `completion_check` @tool returning {'done': bool, 'progress': number}, validated via trial_at on pre-win (done=False) and post-win (done=True). Priority 2 — consolidate invariant mechanics into coordinate-free L3/L4 memory/skill/@tool and optionally bind them in JSON orchestration; choose no_change only if existing game-scope capabilities already cover the win criterion and mechanics, then call finish_evolution."
+        : boundary === "low_novelty_churn"
+          ? "Boundary rule (LOW_NOVELTY_CHURN): repeated transitions or low new-state yield detected despite actions. Isolate the missing controllable variable or invariant drift via a discriminating rule/model/@tool or bind an explore/diagnose/exploit orchestration mode with tight max_batch and guards, then call finish_evolution."
         : boundary === "semantic_drift"
           ? "Boundary rule (SEMANTIC_DRIFT): a carried game-scope tool returned an empty or invariant result across states. Inspect its concrete output and current-level state, repair or retire the suspect version, then verify with trial_at before trusting it again."
         : boundary === "observation_offload"
-          ? "Boundary rule (OBSERVATION_OFFLOAD): repeated read-only Python queries or errors occurred without a bound state tool. Consolidate the repeated queries into one compact zero-argument L2 read-only @tool, verify it on recorded states with trial_at, and bind it as LoopSpec.state_tool."
+          ? "Boundary rule (OBSERVATION_OFFLOAD): repeated read-only Python queries or errors occurred without a bound state tool. Consolidate the repeated queries into one compact zero-argument L2 read-only @tool, verify it on recorded states with trial_at, and bind it as LoopSpec.state_tool (optionally pairing 1 orchestration update)."
         : boundary === "strategy_readiness"
           ? "Boundary rule (STRATEGY_READINESS): enough informative transitions have been observed without a structured [STRATEGY] card, scoped L3/L4 decision @tool, or working current-level model. Prioritize maintaining a structured L4 [STRATEGY] memory card (Goal & Progress + provisional completion_check when an observable target exists / Frontier & Continuation Cost / Confirmed & Falsified / Action Delta & Combinatorial Switch) plus a bounded LoopSpec or TS policy over failure-avoidance-only prose; author work/model.py only when repeated forward trajectory prediction on the current level clearly warrants it."
         : boundary === "reset_churn"
@@ -3403,7 +3590,15 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       let lengthRetries = 0;
       let done = false;
       let previousRoundStarted = started;
-      for (let round = 1; round <= effectiveMaxRounds && !done; round += 1) {
+      for (let round = 1; round <= effectiveMaxRounds + 1 && !done; round += 1) {
+        const isFinalizationRound = round > effectiveMaxRounds;
+        if (isFinalizationRound) {
+          if (finalizationUsed || controller.signal.aborted) break;
+          finalizationUsed = true;
+          messages.push({ role: "user", content: [{ type: "text", text:
+            "Round budget reached. Do NOT call python_inspect. Make at most one reflect_component update if justified, then call finish_evolution(decision='evolved'|'no_change', note=...) now." }],
+            timestamp: Date.now() });
+        }
         const now = Date.now();
         const remainingMs = outerTimeoutMs !== undefined ? outerTimeoutMs - (now - started) : Infinity;
         if (mutations.length && remainingMs < Math.max(45000, now - previousRoundStarted)) {
@@ -3414,11 +3609,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         roundsRun = round;
         try { writeFileSync(join(store, "heartbeat"), String(Date.now())); } catch {}
         const roundStart = Date.now();
-        const thinking = degradedRetry ? "off" : fastRepair ? (timeoutsThisLevel >= 2 ? "off" : "low") : parentThinking;
+        const thinking = isFinalizationRound || degradedRetry ? "off" : fastRepair ? (timeoutsThisLevel >= 2 ? "off" : "low") : parentThinking;
         const useThinking = lengthRetries === 0 && thinking && thinking !== "off";
         const evolutionSystemPrompt = EVOLUTION_V2_SYSTEM_PROMPT;
-        const activeEvoTools = boundary === "observation_offload"
-          ? evoTools.filter(tool => tool.name === "python_inspect" || tool.name === "finish_evolution")
+        const activeEvoTools = isFinalizationRound
+          ? evoTools.filter(tool => tool.name === "reflect_component" || tool.name === "finish_evolution")
+          : boundary === "observation_offload"
+          ? evoTools.filter(tool => tool.name === "python_inspect" || tool.name === "reflect_component" || tool.name === "finish_evolution")
           : evoTools;
         const fullEvoSystemPrompt = taskPrompt?.text ? `${evolutionSystemPrompt}\n\n${taskPrompt.text}` : evolutionSystemPrompt;
         const calcEvoEst = () => estimateEvoInputTokens(
@@ -3492,7 +3689,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (!calls.length) {
           if (reply.stopReason === "length" && !replyText && lengthRetries < 1) {
             lengthRetries += 1;
-            messages.push({ role: "user", content: [{ type: "text", text: `Output concise tool call or finish_evolution now. [evolution round ${round}/${maxRounds}]` }], timestamp: Date.now() });
+            messages.push({ role: "user", content: [{ type: "text", text: `Output concise tool call or finish_evolution now. [evolution round ${round}/${effectiveMaxRounds}]` }], timestamp: Date.now() });
             continue;
           }
           if (replyText) note = replyText.split("\n")[0].trim().slice(0, 160);
@@ -3510,19 +3707,35 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             const blockedStrategyRewrite = cognitiveCore?.proseRewriteBlocked && args.kind === "memory"
               && (args.layer ?? components.current("memory", String(args.name))?.layer) === "L4"
               && ["revise", "redefine"].includes(String(args.op));
-            const res = boundary === "observation_offload"
-              ? { ok: false, text: "Observation offload permits only python_inspect and finish_evolution." }
+            const isOrch = String(args.kind ?? "") === "orchestration";
+            const slotFull = isOrch ? orchMutations.length > 0 : nonOrchMutations.length > 0;
+            const offloadBlocked = boundary === "observation_offload" && !isOrch;
+            const res = offloadBlocked
+              ? { ok: false, text: "Observation offload permits only python_inspect, orchestration binding, and finish_evolution." }
               : blockedStrategyRewrite
               ? { ok: false, text: "Strategy rewrite circuit breaker: repair an executable component or retire the failing card." }
-              : mutations.length
-              ? { ok: false, text: "This audit already changed one component." }
+              : slotFull
+              ? { ok: false, text: isOrch ? "This audit already updated orchestration." : "This audit already changed one capability component (an orchestration update is still allowed)." }
               : await executeReflectComponent(args as any, "evolution");
             text = res.text; isError = !res.ok;
-            if (res.ok && res.label) mutations.push(res.label);
+            if (res.ok && res.label) {
+              mutations.push(res.label);
+              if (isOrch) orchMutations.push(res.label);
+              else nonOrchMutations.push(res.label);
+            }
           } else if (call.name === "read_component") {
             const res = executeReadComponent(args as any, "evolution");
             text = res.text; isError = !res.ok;
           } else if (call.name === "python_inspect") {
+            if (isFinalizationRound) {
+              text = "python_inspect is disabled in the finalization round. Call finish_evolution or reflect_component.";
+              isError = true;
+              turnHadError = true;
+              traceResults.push({ name: call.name, ok: false, preview: text.slice(0, 240) });
+              messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name,
+                content: [{ type: "text", text }], isError: true, timestamp: Date.now() });
+              continue;
+            }
             recoverToolPublication();
             const libDir = join(options.root, "work", "lib");
             const beforeLib = new Map((existsSync(libDir) ? readdirSync(libDir).filter(name => /^[a-z][a-z0-9_]*\.py$/.test(name)) : [])
@@ -3534,13 +3747,13 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
               heads: Object.fromEntries(components.list("tool").map(item => [item.name, item.version])) }), "utf8");
             renameSync(`${publicationJournal}.tmp`, publicationJournal);
             const outcome = await python.run(String(args.code ?? ""), controller.signal, {
-              forbidActions: true, parentReadonlyTools: mutations.length > 0, singleToolWrite: true,
+              forbidActions: true, parentReadonlyTools: nonOrchMutations.length > 0, singleToolWrite: true,
             });
             const hasModelAfter = existsSync(modelFilePath);
             const afterModel = hasModelAfter ? readFileSync(modelFilePath, "utf8") : undefined;
             const modelChanged = hadModelBefore !== hasModelAfter || beforeModel !== afterModel;
             const priorToolHeads = Object.fromEntries(components.list("tool").map(item => [item.name, item.version]));
-            const pub = mutations.length || outcome.error
+            const pub = nonOrchMutations.length || outcome.error
               ? { published: [], failed: [] }
               : publishTools(new Set(outcome.decoratedTools ?? []));
             for (const name of outcome.decoratedTools ?? []) {
@@ -3548,6 +3761,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             }
             for (const p of pub.published) {
               mutations.push(`tool/${p.name} v${p.version}`);
+              nonOrchMutations.push(`tool/${p.name} v${p.version}`);
               const publishedItem = components.current("tool", p.name);
               if (publishedItem && !lastCommittedMutation) {
                 lastCommittedMutation = {
@@ -3580,9 +3794,9 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
             }
             let modelBlocked = false;
             if (modelChanged) {
-              if ((mutations.length > 0 && !modelMutatedThisAudit) || pub.published.length > 0) {
+              if ((nonOrchMutations.length > 0 && !modelMutatedThisAudit) || pub.published.length > 0) {
                 modelBlocked = true;
-                text += "\n[model publish blocked: at most one component or model may be updated per audit]";
+                text += "\n[model publish blocked: at most one capability component or model may be updated per audit]";
               } else if (!outcome.error && pub.failed.length === 0) {
                 const m = python.capabilitySnapshot?.()?.model as any;
                 if (!m || m.error || !(m.funcs?.length)) {
@@ -3593,7 +3807,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
                   const label = `model/world_model${acc}`;
                   const existingIdx = mutations.findIndex(x => x.startsWith("model/world_model"));
                   if (existingIdx >= 0) mutations[existingIdx] = label;
-                  else mutations.push(label);
+                  else {
+                    mutations.push(label);
+                    nonOrchMutations.push(label);
+                  }
                   modelMutatedThisAudit = true;
                   log("model_published", {
                     funcs: m.funcs, tested: m.tested ?? 0, correct: m.correct ?? 0, by_level: m.by_level ?? {},
@@ -3701,7 +3918,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         mode: degradedRetry ? "degraded_retry" : fastRepair ? "fast_repair" : "standard", mutations: uniqueMutations, claimed_decision: claimedDecision,
         note, rounds: roundsRun, repair_rounds: repairUsed, dossier_chars: dossier.length, ms: Date.now() - started });
       if (evoDecision === "evolved" || evoDecision === "no_change") {
-        v2AuditedLevels.add(auditLevel);
+        const nextAudits = auditsOnLevel + 1;
+        evolutionAuditsByLevel.set(auditLevel, nextAudits);
+        evolutionLastCommitStepByLevel.set(auditLevel, state.step);
+        evolutionEvidenceByLevel.set(auditLevel, curEvidence);
+        if (nextAudits >= maxAuditsPerLevel) v2AuditedLevels.add(auditLevel);
         evolutionFailuresByLevel.delete(auditLevel);
       }
       if (evoDecision === "incomplete" && !uniqueMutations.length) return { committed: false, timedOut: false };
@@ -3823,15 +4044,25 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     let boundaryHandled = false;
     if (components && evolutionEnabled && ctx?.model && ctx?.modelRegistry?.streamSimple) {
       const state = python.state();
+      const liveForTrigger = components.list().filter(item => item.status !== "dormant" && item.status !== "variant_broken");
+      const loopForTrigger = deriveLoopSpec(liveForTrigger);
+      const hasBoundStateTool = Boolean(loopForTrigger.state_tool || autoBindings.state_tool);
       if (batch?.level_changed) {
         const previousLevel = finishedLevelNumber || Math.max(1, state.level - 1);
         evolutionReceipt = (await runBoundaryEvolution("level_complete", finishedLevelSteps, state, previousLevel, ctx,
           { metrics: finishedLevelMetrics ?? attemptMetrics, evolution: finishedLevelEvolution })).receipt;
         boundaryHandled = true;
-      } else if (batch?.executed && state.stale_steps >= 24 && state.state !== "WIN"
-        && state.budget_left !== 0 && state.level_budget_left !== 0) {
-        evolutionReceipt = (await runBoundaryEvolution("stall", levelSteps, state, state.level, ctx)).receipt;
-        boundaryHandled = true;
+      } else if (state.state !== "WIN" && state.budget_left !== 0 && state.level_budget_left !== 0) {
+        if (batch?.executed && state.stale_steps >= 24) {
+          evolutionReceipt = (await runBoundaryEvolution("stall", levelSteps, state, state.level, ctx)).receipt;
+          boundaryHandled = true;
+        } else if (batch?.executed && computeLowNoveltyChurn(state)) {
+          evolutionReceipt = (await runBoundaryEvolution("low_novelty_churn", levelSteps, state, state.level, ctx)).receipt;
+          boundaryHandled = true;
+        } else if (nonActingPythonCallsThisLevel >= 6 && !hasBoundStateTool) {
+          evolutionReceipt = (await runBoundaryEvolution("observation_offload", levelSteps, state, state.level, ctx)).receipt;
+          boundaryHandled = true;
+        }
       }
     }
     let loopLine: string | undefined;
@@ -3970,6 +4201,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
       if (!reportedUsageTokens(reply.usage, true)) disableChildService("compaction", level, "child_unmeasured_usage");
       const snapState = python.state();
+      mergeFactsIntoWorkspace(extractSummaryFacts(summary), level, snapState.step);
       log("semantic_compaction_summary", { level, step: snapState.step, session_chars: sessionData.length, ms: Date.now() - from });
       return { compaction: { summary: resumeSummary(summary), firstKeptEntryId: preparation.firstKeptEntryId,
         tokensBefore: preparation.tokensBefore, usage: reply.usage,
@@ -4108,7 +4340,8 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
         if (anchor >= 0) source = [{ role: "user", content: [{ type: "text", text: semanticFallback.summary }] }, ...source.slice(anchor)];
         else semanticFallback = undefined; // Native compaction/session replacement retired this projection.
       }
-      messages = latestImageOnly(source);
+      const imageKeepWindow = Math.max(1, Number(process.env.ARC_LAYERED_IMAGE_KEEP_WINDOW ?? 1));
+      messages = latestImageOnly(source, imageKeepWindow);
       const estimate = messages.reduce((sum: number, message: any) => sum + estimateTokens(message), 0);
       rawEstimate = estimate;
       const calibratedEstimate = Math.ceil(estimate * (calibratedSamples > 0 ? calibratedRatio : 1)) + (calibratedSamples > 0 ? calibratedOverhead : 0);
@@ -4137,7 +4370,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
       }
     }
     if (pendingObserveCheckpoint > 0) messages = [...messages, { role: "user", content: content(null, true) }];
-    if (options.compactionMode === "semantic") messages = latestImageOnly(messages);
+    if (options.compactionMode === "semantic") {
+      const imageKeepWindow = Math.max(1, Number(process.env.ARC_LAYERED_IMAGE_KEEP_WINDOW ?? 1));
+      messages = latestImageOnly(messages, imageKeepWindow);
+    }
+    messages = messages.filter(m => !activeHarnessMsgs.has(m));
     if (components && messages.length > 0 && !policyCoordinator?.current()) {
       const lastIdx = messages.length - 1;
       const lastMsg = messages[lastIdx];
@@ -4299,12 +4536,10 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
           block += `\n${modelLine}`;
         }
         appendConsult();
-        if (block !== "## ACTIVE HARNESS" && !current.includes(block)) {
-          const firstTextIdx = lastMsg.content.findIndex((part: any) => part.type === "text");
-          const nextContent = firstTextIdx >= 0
-            ? lastMsg.content.map((part: any, i: number) => i === firstTextIdx ? { ...part, text: `${part.text}\n${block}` } : part)
-            : [...lastMsg.content, { type: "text", text: block }];
-          messages = messages.map((message, i) => i === lastIdx ? { ...message, content: nextContent } : message);
+        if (block !== "## ACTIVE HARNESS" && !messages.some(m => Array.isArray(m?.content) && m.content.some((p: any) => p.type === "text" && typeof p.text === "string" && p.text.includes(block)))) {
+          const trailingHarness = { role: "user", content: [{ type: "text", text: block }] };
+          activeHarnessMsgs.add(trailingHarness);
+          messages = [...messages, trailingHarness];
         }
       }
       const active = components.list().filter(item => item.kind === "memory" || item.kind === "prompt" || item.kind === "orchestration");
@@ -4499,7 +4734,7 @@ export default function arcLayeredExtension(pi: ExtensionAPI) {
   }
   const python = new LayeredPython(new BridgeClient(env.PI_ARC_BRIDGE_URL!, env.PI_ARC_ACTION_TOKEN!), {
     numericGrid: env.ARC_LAYERED_NUMERIC_GRID !== "0",
-    undo: env.ARC_LAYERED_UNDO === "1", timeoutMs: 30000, outputChars: 4096, maxActionsPerCall, workDir: join(root, "work"),
+    undo: env.ARC_LAYERED_UNDO === "1", timeoutMs: Number(env.ARC_LAYERED_PYTHON_TIMEOUT_MS ?? 45000), outputChars: 4096, maxActionsPerCall, workDir: join(root, "work"),
     skipNoops: env.ARC_LAYERED_SKIP_NOOPS === "1",
     expect: env.ARC_LAYERED_EXPECT !== "0", graph: env.ARC_LAYERED_GRAPH === "1",
     miniReview: { maxPerLevel: Number(env.ARC_LAYERED_MINI_REVIEWS_PER_LEVEL ?? 2) } });

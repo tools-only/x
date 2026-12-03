@@ -159,6 +159,11 @@ class Kernel:
             message = self.incoming.get()
             self.waited += time.monotonic() - waited
             reply = message.get("data") if message.get("type") == "reply" else {"error": "kernel shutting down"}
+        elif kind == "reset_compute_budget":
+            self.budget = self.limits["timeout_ms"] / 1000
+            self.hard_budget = max(0.1, self.limits.get("hard_grace_ms", 5000) / 1000)
+            self.soft_timed_out = False
+            reply = {"ok": True}
         else:
             raise ValueError("unknown kernel frame")
         self.resume()
@@ -167,7 +172,7 @@ class Kernel:
     def run(self):
         error = None
         self.worker_tid = threading.get_ident()
-        namespace = {"__name__": "__main__", "_rpc": self.rpc}
+        namespace = {"__name__": "__main__", "_rpc": self.rpc, "CellTimeoutError": CellTimeoutError}
         rpc = self.rpc
         try:
             namespace["input"] = rpc({"t": "ready"})

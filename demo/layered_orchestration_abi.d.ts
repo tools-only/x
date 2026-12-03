@@ -14,6 +14,8 @@ export type LoopView = {
   level: number; pass: number; lastPass: PassFacts;
   budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number };
   components: ExactRef[]; outputs: Record<string, Json>;
+  model?: { exists: boolean; verified: boolean; tested: number; correct: number };
+  factMemory?: { factsCount: number; fatalCount: number; repeatFatals: number };
 };
 export type ActionGuards = {
   blockKnownNoop?: boolean;

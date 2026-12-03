@@ -373,3 +373,23 @@ def test_module_cli_forwards_watchdog_flags(module_cli):
     assert captured["watchdog_seconds"] == 120
     assert captured["watchdog_max_tokens"] == 50000
     assert captured["watchdog_no_level_seconds"] == 90
+
+
+@pytest.mark.parametrize("compaction_mode, expected", [
+    ("semantic", {"enabled": True, "reserveTokens": 24000, "keepRecentTokens": 20000}),
+    ("legacy", {"enabled": False}),
+])
+def test_semantic_compaction_writes_reserved_and_keep_recent_settings(runner_rig, tmp_path, compaction_mode, expected):
+    run, _ = runner_rig
+    run(max_reported_tokens=50000, auto_compaction=(compaction_mode == "semantic"),
+        extension_env={"ARC_LAYERED_COMPACTION_MODE": compaction_mode})
+    settings = json.loads((tmp_path / "run" / ".pi-agent" / "settings.json").read_text(encoding="utf-8"))
+    assert settings["compaction"] == expected
+
+
+def test_runner_sets_image_keep_window_and_evolution_per_level_defaults(runner_rig):
+    run, observed = runner_rig
+    run(max_reported_tokens=50000, auto_compaction=True, extension_env={"ARC_LAYERED_COMPACTION_MODE": "semantic"})
+    env = observed.kernels[0].env
+    assert env["ARC_LAYERED_IMAGE_KEEP_WINDOW"] == "6"
+    assert env["ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL"] == "2"

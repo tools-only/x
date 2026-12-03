@@ -2290,3 +2290,50 @@ test("guard replay reports an isolated new state as unconfirmed", async () => {
     python.close();
   }
 });
+
+test("remember persists deduplicated atomic facts to work/FACTS.md across kernel restarts", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-remember-")), "work");
+  const { python } = await session({ workDir });
+  try {
+    const first = await python.run([
+      "print(remember('Moving into hazard color triggers death', kind='fatal'))",
+      "print(remember('Moving into hazard color triggers death', kind='confirmed'))",
+      "print(remember('Door opens after pressing switch', kind='rule'))",
+    ].join("\n"));
+    assert.equal(first.error, undefined);
+    assert.match(first.text, /'count': 2/);
+    const facts = readFileSync(join(workDir, "FACTS.md"), "utf8");
+    assert.match(facts, /- \[L\d+ s\d+ confirmed\] Moving into hazard color triggers death/);
+    assert.match(facts, /- \[L\d+ s\d+ rule\] Door opens after pressing switch/);
+    assert.equal((facts.match(/Moving into hazard color triggers death/g) ?? []).length, 1);
+  } finally {
+    python.close();
+  }
+  const restarted = await session({ workDir });
+  try {
+    const again = await restarted.python.run("print(open('work/FACTS.md').read())");
+    assert.match(again.text, /Door opens after pressing switch/);
+  } finally {
+    restarted.python.close();
+  }
+});
+
+test("CellTimeoutError surfaces traceback frame and actionable hint while keeping kernel usable", async () => {
+  const { python } = await session({ timeoutMs: 120 });
+  try {
+    const timed = await python.run([
+      "print('partial_progress')",
+      "while True:",
+      "    pass",
+    ].join("\n"));
+    assert.match(String(timed.error ?? ""), /CellTimeoutError: compute soft-timeout exceeded/);
+    assert.match(String(timed.error ?? ""), /<python>/);
+    assert.match(String(timed.error ?? ""), /node\/iteration cap/);
+    assert.match(timed.text, /partial_progress/);
+    const ok = await python.run("print('recovered_cell')");
+    assert.equal(ok.error, undefined);
+    assert.match(ok.text, /recovered_cell/);
+  } finally {
+    python.close();
+  }
+});

@@ -2,6 +2,45 @@
 
 export type OrchestrationMode = "EXPLORE" | "VERIFY" | "EXPLOIT" | "REFRAME";
 
+export type LoopModeRule = {
+  when?: string;
+  mode?: OrchestrationMode;
+  method?: string;
+  max_batch?: number;
+  max_actions_per_pass?: number;
+  guards?: string[];
+  offer_subagent?: string;
+  handoff?: string;
+};
+
+export type LoopModeSignals = {
+  model_verified?: boolean;
+  progress_delta?: number;
+  repeat_fatal?: number;
+  stale_steps?: number;
+  goal_falsified?: boolean;
+  same_repeats?: number;
+  repeat_ratio?: number;
+  failures?: number;
+  new_states?: number;
+  observe_calls?: number;
+  deaths?: number;
+};
+
+export type ResolvedLoopMode = {
+  modeName?: string;
+  mode?: OrchestrationMode;
+  method?: string;
+  max_batch?: number;
+  max_actions_per_pass?: number;
+  guards: string[];
+  offer_subagent?: string;
+  handoff?: string;
+  state_tool?: string;
+  completion_check?: string;
+  preflight: string[];
+};
+
 export type LoopSpec = {
   phases?: OrchestrationMode[];
   goal?: string;
@@ -19,6 +58,8 @@ export type LoopSpec = {
   reframe_after_failures?: number;
   reframe_after_deaths?: number;
   note?: string;
+  bind?: { state_tool?: string; completion_check?: string; preflight?: string[] };
+  modes?: Record<string, LoopModeRule>;
 };
 
 export type PassResult = {
@@ -124,6 +165,55 @@ export function parseLoopSpec(body: string): LoopSpec {
       parsed.reframe_after_failures = reframe;
       parsed.reframe_after_deaths = reframe;
     }
+    if (typeof obj.bind === "object" && obj.bind !== null && !Array.isArray(obj.bind)) {
+      const rawBind = obj.bind as Record<string, unknown>;
+      const bindState = text(rawBind.state_tool, 120);
+      const bindCompletion = text(rawBind.completion_check, 120);
+      const bindPreflight = Array.isArray(rawBind.preflight)
+        ? rawBind.preflight.map(v => text(v, 120)).filter((v): v is string => Boolean(v)).slice(0, 6)
+        : undefined;
+      if (bindState || bindCompletion || bindPreflight?.length) {
+        parsed.bind = {
+          ...(bindState ? { state_tool: bindState } : {}),
+          ...(bindCompletion ? { completion_check: bindCompletion } : {}),
+          ...(bindPreflight?.length ? { preflight: bindPreflight } : {}),
+        };
+        if (!parsed.state_tool && bindState) parsed.state_tool = bindState;
+        if (!parsed.completion_check && bindCompletion) parsed.completion_check = bindCompletion;
+      }
+    }
+    if (typeof obj.modes === "object" && obj.modes !== null && !Array.isArray(obj.modes)) {
+      const modes: Record<string, LoopModeRule> = {};
+      const validGuards = new Set(["block_known_noop", "block_known_fatal_edge", "hard_fatal_guard"]);
+      for (const [key, rawRule] of Object.entries(obj.modes as Record<string, unknown>).slice(0, 8)) {
+        const modeName = text(key, 48);
+        if (!modeName || typeof rawRule !== "object" || rawRule === null || Array.isArray(rawRule)) continue;
+        const r = rawRule as Record<string, unknown>;
+        const when = text(r.when, 160);
+        const modeVal = String(r.mode ?? "").toUpperCase();
+        const resolvedMode = modeVal === "EXPLORE" || modeVal === "VERIFY" || modeVal === "EXPLOIT" || modeVal === "REFRAME"
+          ? modeVal as OrchestrationMode : undefined;
+        const methodVal = text(r.method, 120);
+        const ruleMaxBatch = clampInt(r.max_batch, LOOP_LIMITS.max_batch.min, LOOP_LIMITS.max_batch.max);
+        const ruleMaxActions = clampInt(r.max_actions_per_pass, LOOP_LIMITS.max_actions_per_pass.min, LOOP_LIMITS.max_actions_per_pass.max);
+        const guards = Array.isArray(r.guards)
+          ? r.guards.map(g => String(g).trim()).filter(g => validGuards.has(g))
+          : undefined;
+        const offerSub = text(r.offer_subagent, 120);
+        const ruleHandoff = displayedText(r.handoff, 140);
+        modes[modeName] = {
+          ...(when ? { when } : {}),
+          ...(resolvedMode ? { mode: resolvedMode } : {}),
+          ...(methodVal ? { method: methodVal } : {}),
+          ...(ruleMaxBatch !== undefined ? { max_batch: ruleMaxBatch } : {}),
+          ...(ruleMaxActions !== undefined ? { max_actions_per_pass: ruleMaxActions } : {}),
+          ...(guards?.length ? { guards } : {}),
+          ...(offerSub ? { offer_subagent: offerSub } : {}),
+          ...(ruleHandoff ? { handoff: ruleHandoff } : {}),
+        };
+      }
+      if (Object.keys(modes).length) parsed.modes = modes;
+    }
   };
   if (trimmed.startsWith("{")) {
     try {
@@ -185,6 +275,7 @@ export function parseLoopSpec(body: string): LoopSpec {
   if (!parsed.mode && !parsed.handoff && !parsed.batch_hint && !parsed.reframe_after_failures && !parsed.goal
       && !parsed.completion_check && !parsed.method && !parsed.max_iterations && !parsed.max_actions_per_pass
       && !parsed.no_progress_after && !parsed.max_batch && !parsed.state_tool
+      && !parsed.bind && !parsed.modes
       && parsed.anti_repeat_noop === undefined) {
     const note = trimmed.split("\n")
       .filter(line => !RESET_DIRECTIVE.test(line))
@@ -192,6 +283,76 @@ export function parseLoopSpec(body: string): LoopSpec {
     if (note) parsed.note = note.slice(0, 140);
   }
   return parsed;
+}
+
+function evalClause(clause: string, signals: LoopModeSignals): boolean {
+  const parts = clause.split("&&").map(s => s.trim()).filter(Boolean);
+  if (!parts.length) return false;
+  const valOf = (name: string): number | boolean | undefined => (signals as Record<string, number | boolean | undefined>)[name];
+  return parts.every(expr => {
+    if (expr.startsWith("!")) {
+      const v = valOf(expr.slice(1).trim());
+      return !v;
+    }
+    const cmp = /^([a-z][a-z0-9_]*)\s*(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?|true|false)$/i.exec(expr);
+    if (cmp) {
+      const left = valOf(cmp[1]);
+      if (left === undefined) return false;
+      const rawRight = cmp[3].toLowerCase();
+      if (rawRight === "true" || rawRight === "false") return Boolean(left) === (rawRight === "true");
+      const numLeft = typeof left === "boolean" ? (left ? 1 : 0) : Number(left);
+      const numRight = Number(rawRight);
+      if (cmp[2] === ">=") return numLeft >= numRight;
+      if (cmp[2] === "<=") return numLeft <= numRight;
+      if (cmp[2] === "==") return numLeft === numRight;
+      if (cmp[2] === "!=") return numLeft !== numRight;
+      if (cmp[2] === ">") return numLeft > numRight;
+      return numLeft < numRight;
+    }
+    const ident = /^[a-z][a-z0-9_]*$/i.exec(expr)?.[0];
+    if (!ident) return false;
+    const v = valOf(ident);
+    return typeof v === "boolean" ? v : Number(v ?? 0) > 0;
+  });
+}
+
+function matchesWhen(when: string, signals: LoopModeSignals): boolean {
+  return when.split("||").map(s => s.trim()).filter(Boolean).some(clause => evalClause(clause, signals));
+}
+
+function inferOrchestrationMode(modeName: string, rule?: LoopModeRule, fallback?: OrchestrationMode): OrchestrationMode | undefined {
+  if (rule?.mode) return rule.mode;
+  const low = modeName.toLowerCase();
+  if (/diagnose|reframe|repair|recover/.test(low)) return "REFRAME";
+  if (/exploit|plan|solve/.test(low)) return "EXPLOIT";
+  if (/verify|check/.test(low)) return "VERIFY";
+  if (/explore|probe/.test(low)) return "EXPLORE";
+  return fallback;
+}
+
+/** Evaluates declarative LoopSpec v2 `modes` & `bind` safely without eval, letting conditional modes override the default mode. */
+export function evaluateLoopModes(spec: LoopSpec | undefined, signals: LoopModeSignals): ResolvedLoopMode {
+  const preflight = spec?.bind?.preflight ?? [];
+  const state_tool = spec?.state_tool ?? spec?.bind?.state_tool;
+  const completion_check = spec?.completion_check ?? spec?.bind?.completion_check;
+  const entries = Object.entries(spec?.modes ?? {});
+  const conditionalMatch = entries.find(([, rule]) => Boolean(rule.when) && matchesWhen(rule.when!, signals));
+  const defaultEntry = entries.find(([, rule]) => !rule.when || rule.when === "default");
+  const chosen = conditionalMatch ?? defaultEntry;
+  const [modeName, rule] = chosen ?? [undefined, undefined];
+  return {
+    modeName,
+    mode: modeName ? inferOrchestrationMode(modeName, rule, spec?.mode) : spec?.mode,
+    method: rule?.method ?? spec?.method,
+    max_batch: rule?.max_batch ?? spec?.max_batch,
+    max_actions_per_pass: rule?.max_actions_per_pass ?? spec?.max_actions_per_pass,
+    guards: rule?.guards ?? [],
+    offer_subagent: rule?.offer_subagent,
+    handoff: rule?.handoff ?? spec?.handoff,
+    state_tool,
+    completion_check,
+    preflight,
+  };
 }
 
 export function effectiveLoopSpec(spec: LoopSpec | undefined): LoopSpec {

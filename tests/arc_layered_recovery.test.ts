@@ -3,20 +3,24 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { installLayered } from "../demo/arc_layered_extension.ts";
+import { consumeStreamWithIdleWatchdog, installLayered } from "../demo/arc_layered_extension.ts";
+import { evaluateLoopModes, parseLoopSpec } from "../demo/layered_loop.ts";
 
 const textOf = (content: any[]) => content.filter(p => p.type === "text").map(p => p.text).join("\n");
 function rig(t: any, overrides: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), "layered-recovery-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const handlers: Record<string, any> = {}, tools: Record<string, any> = {};
+  const entries: Array<{ customType: string; data: unknown }> = [];
   const game: any = { level: 1, levels_completed: 0, win_levels: 3, state: "NOT_FINISHED", step: 0,
     actions_used: 0, budget_left: 100, valid_actions: ["UP", "RESET"], frame: [[0]], stale_steps: 0 };
   const python: any = { next: null, init: async () => game, state: () => game, close() {},
     setMaxActionsPerCall() {}, takeMiniReview: () => null,
     async run() { return { text: "ok", acted: this.next, steps: this.next?.steps ?? [], images: [], metrics: {}, truncated: false }; } };
   const pi: any = { on: (name: string, handler: any) => { handlers[name] = handler; },
-    registerTool: (tool: any) => { tools[tool.name] = tool; }, appendEntry() {}, sendMessage() {},
+    registerTool: (tool: any) => { tools[tool.name] = tool; },
+    appendEntry: (customType: string, data: unknown) => { entries.push({ customType, data }); },
+    sendMessage() {},
     getActiveTools: () => Object.keys(tools), setActiveTools() {} };
   installLayered(pi, python, { root, harnessProfile: true, promptV2: true, noImage: true, reminder: true,
     evolution: false, boardInventory: false, consult: false, scale: 4, gridLines: false,
@@ -27,7 +31,7 @@ function rig(t: any, overrides: Record<string, unknown> = {}) {
   const rows = (file = "layered.jsonl") => existsSync(join(root, "harness", file))
     ? readFileSync(join(root, "harness", file), "utf8").trim().split("\n").filter(Boolean).map(s => JSON.parse(s)) : [];
   const put = (path: string, source: string) => { mkdirSync(join(root, "work"), { recursive: true }); writeFileSync(join(root, "work", path), source); };
-  return { root, handlers, tools, game, python, rows, put };
+  return { root, handlers, tools, game, python, rows, put, entries };
 }
 function env(t: any, values: Record<string, string | undefined>) {
   for (const [name, value] of Object.entries(values)) {
@@ -224,3 +228,344 @@ for (const promptV2 of [false, true]) {
     await act(0, true); assert.equal(calls, 2, "a fresh completed level has one review allowance");
   });
 }
+
+test("level_complete with 5 large 64x64 winTransitions uses compact deltas and caps maxTokens <= 4096", async t => {
+  env(t, { ARC_LAYERED_EVOLUTION: "1" });
+  const h = rig(t, { promptV2: true, evolution: true, noImage: true, outputTokens: 12000 });
+  const before = Array.from({ length: 64 }, (_, y) => Array.from({ length: 64 }, (_, x) => (x + y) % 16));
+  const after = before.map(row => [...row]);
+  after[10][12] = (after[10][12] + 3) % 16;
+  h.python.winTransitions = () => Array.from({ length: 5 }, (_, i) => ({
+    step: i + 1, level: 1, action: "UP", before, after,
+  }));
+  let capturedDossier = "";
+  let capturedMaxTokens = 0;
+  const ctx = {
+    model: { id: "same", maxTokens: 12000, contextWindow: 102400 },
+    modelRegistry: {
+      streamSimple: (_m: any, input: any, opts: any) => {
+        capturedDossier = input.messages[0].content[0].text;
+        capturedMaxTokens = opts.maxTokens;
+        return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "compact ok" } }] }) };
+      },
+    },
+  };
+  await h.handlers.before_agent_start({}, ctx);
+  h.game.level = 2; h.game.levels_completed = 1; h.game.step = 5; h.game.actions_used = 5;
+  h.python.next = { executed: 1, actions: ["UP"], lines: [], level_changed: true, game_over: false, win: false,
+    steps: [{ level: 1, step: 5, action: "UP", changed: true, new: true, death: false, level_up: true, claims_failed: [], claims_held: [] }] };
+  h.handlers.turn_start();
+  await h.tools.python.execute("win", { code: "submit_actions(['UP'])" });
+  await h.handlers.before_agent_start({}, ctx);
+  assert.match(capturedDossier, /^WIN ANATOMY PACKET\n/);
+  const packetText = capturedDossier.split("\n\nBoundary:")[0].slice("WIN ANATOMY PACKET\n".length);
+  const packet = JSON.parse(packetText);
+  assert.equal(packet.finalTransitions, undefined);
+  assert.equal(packet.finalTransitionDeltas.length, 5);
+  assert.equal(packet.finalTransitionDeltas.at(-1).changedCells, 1);
+  assert.ok(packetText.length <= 2400, `packetText too large: ${packetText.length}`);
+  assert.ok(capturedMaxTokens <= 4096, `expected <= 4096, got ${capturedMaxTokens}`);
+});
+
+test("stream-idle watchdog survives active chunking and failed level_complete retries text-only before marking audited", async t => {
+  const controller = new AbortController();
+  const fakeStream = {
+    async *[Symbol.asyncIterator]() {
+      for (let i = 0; i < 3; i++) {
+        await new Promise(r => setTimeout(r, 25));
+        yield { type: "delta" };
+      }
+    },
+    async result() { return { ok: true }; },
+  };
+  const watched = await consumeStreamWithIdleWatchdog<{ ok: boolean }>(fakeStream, 45, controller);
+  assert.equal(watched.ok, true);
+  assert.equal(controller.signal.aborted, false);
+
+  env(t, { ARC_LAYERED_EVOLUTION: "1" });
+  const h = rig(t, { promptV2: true, evolution: true, noImage: false, outputTokens: 12000 });
+  h.game.frame = [[0, 1], [2, 3]];
+  const calls: Array<{ hasImage: boolean; maxTokens: number; dossierLen: number }> = [];
+  const ctx = {
+    model: { id: "same", maxTokens: 12000, contextWindow: 102400 },
+    modelRegistry: {
+      streamSimple: (_m: any, input: any, opts: any) => {
+        const parts = input.messages[0].content;
+        calls.push({
+          hasImage: parts.some((p: any) => p.type === "image"),
+          maxTokens: opts.maxTokens,
+          dossierLen: parts[0].text.length,
+        });
+        if (calls.length === 1) {
+          return { result: async () => reply({ stopReason: "error", errorMessage: "transient timeout" }) };
+        }
+        return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: "fin-retry", name: "finish_evolution", arguments: { decision: "no_change", note: "retry ok" } }] }) };
+      },
+    },
+  };
+  await h.handlers.before_agent_start({}, ctx);
+  h.game.level = 2; h.game.levels_completed = 1; h.game.step = 4; h.game.actions_used = 4;
+  h.python.next = { executed: 1, actions: ["UP"], lines: [], level_changed: true, game_over: false, win: false,
+    steps: [{ level: 1, step: 4, action: "UP", changed: true, new: true, death: false, level_up: true, claims_failed: [], claims_held: [] }] };
+  h.handlers.turn_start();
+  await h.tools.python.execute("win", { code: "submit_actions(['UP'])" });
+  const resumed = await h.handlers.before_agent_start({}, ctx);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].hasImage, true);
+  assert.equal(calls[1].hasImage, false);
+  assert.ok(calls[1].maxTokens <= 2048);
+  assert.ok(calls[1].dossierLen <= 6000);
+  const evoRows = h.rows().filter(r => r.kind === "evolution_round");
+  assert.equal(evoRows.length, 2);
+  assert.equal(evoRows[0].ok, false);
+  assert.equal(evoRows[1].ok, true);
+  assert.equal(evoRows[1].mode, "degraded_retry");
+  assert.equal(evoRows[1].decision, "no_change");
+  assert.match(textOf(resumed.message.content), /LEVEL COMPLETE:/);
+});
+
+test("multi-block semanticFallback keeps sliding tail >= 3 blocks and surfaces FACTS, fatal ledger, and work/lib signatures", async t => {
+  const h = rig(t, { compactionMode: "semantic", outputTokens: 1024 });
+  h.put("FACTS.md", "- [L1 s2 confirmed] DOOR_OPENS_ON_SWITCH\n");
+  h.put("WORKING.md", "KEEP_WORKING_NOTES");
+  h.put("model.py", "# KEEP_MODEL\n");
+  mkdirSync(join(h.root, "work", "lib"), { recursive: true });
+  writeFileSync(join(h.root, "work", "lib", "probe_helper.py"), 'def probe_helper(grid):\n    """Checks door state"""\n    return grid[0][0]\n');
+
+  h.game.level = 1; h.game.step = 3; h.game.state = "GAME_OVER";
+  h.python.next = { executed: 1, actions: ["UP"], lines: [], level_changed: false, game_over: true, win: false,
+    steps: [{ level: 1, step: 3, tries: 1, action: "UP", changed: true, new: false, death: true, change_box: [1, 2, 1, 2], claims_failed: [], claims_held: [] }] };
+  await h.tools.python.execute("die", { code: "submit_actions(['UP'])" });
+
+  const oldBlocks = Array.from({ length: 5 }, (_, i) => ([
+    { role: "user", content: [{ type: "text", text: `OLD_BLK_${i} ` + "X".repeat(2500) }] },
+    { role: "assistant", content: [{ type: "text", text: `OLD_ASST_${i}` }] },
+  ])).flat();
+  const tailBlocks = Array.from({ length: 3 }, (_, i) => ([
+    { role: "user", content: [{ type: "text", text: `RECENT_KEEP_${i}` }] },
+    { role: "assistant", content: [{ type: "text", text: `RECENT_ASST_${i}` }] },
+  ])).flat();
+  const output = h.handlers.context({ messages: [...oldBlocks, ...tailBlocks] }, { model: { contextWindow: 8000 } }).messages;
+  const serialized = JSON.stringify(output);
+  assert.doesNotMatch(serialized, /OLD_BLK_0/);
+  assert.match(serialized, /RECENT_KEEP_0/);
+  assert.match(serialized, /RECENT_KEEP_1/);
+  assert.match(serialized, /RECENT_KEEP_2/);
+  assert.match(serialized, /DOOR_OPENS_ON_SWITCH/);
+  assert.match(serialized, /KNOWN FATAL TRANSITIONS \(L1\)/);
+  assert.match(serialized, /probe_helper\(grid\)/);
+});
+
+test("fatal steps populate KNOWN FATAL TRANSITIONS on GAME_OVER/RESET and work/FACTS.md mirrors to pi.appendEntry and post-compact state", async t => {
+  const h = rig(t, { promptV2: true, compactionMode: "semantic" });
+  h.game.level = 1; h.game.step = 4; h.game.state = "GAME_OVER";
+  h.put("FACTS.md", "- [L1 s1 rule] BLUE_TILE_IS_WALL\n");
+  h.python.next = { executed: 1, actions: ["RIGHT"], lines: [], level_changed: false, game_over: true, win: false,
+    steps: [{ level: 1, step: 4, tries: 2, action: "RIGHT", changed: true, new: false, death: true, change_box: [4, 5, 4, 5], same_death: true, claims_failed: [], claims_held: [] }] };
+  h.handlers.turn_start();
+  await h.tools.python.execute("fatal", { code: "submit_actions(['RIGHT'])" });
+  assert.ok(h.entries.some(e => e.customType === "arc-fact-memory" && String((e.data as any).facts).includes("BLUE_TILE_IS_WALL")));
+  const overMsg = textOf((await h.handlers.before_agent_start({}, {})).message.content);
+  assert.match(overMsg, /KNOWN FATAL TRANSITIONS \(L1\):.*s4 RIGHT try2.*\[REPEAT_FATAL\]/s);
+
+  h.handlers.session_compact();
+  h.game.state = "NOT_FINISHED"; h.game.step = 5;
+  h.python.next = { executed: 1, actions: ["RESET"], lines: [], level_changed: false, game_over: false, win: false,
+    steps: [{ level: 1, step: 5, tries: 1, action: "RESET", changed: true, new: false, death: false, claims_failed: [], claims_held: [] }] };
+  h.handlers.turn_start();
+  await h.tools.python.execute("reset", { code: "submit_actions(['RESET'])" });
+  const afterCompactReset = textOf((await h.handlers.before_agent_start({}, {})).message.content);
+  assert.match(afterCompactReset, /KNOWN FATAL TRANSITIONS \(L1\):.*RIGHT/s);
+  assert.match(afterCompactReset, /KNOWN FACTS \(work\/FACTS\.md\):.*BLUE_TILE_IS_WALL/s);
+  assert.match(afterCompactReset, /LEVEL CONTINUITY \(L1\):/);
+});
+
+test("semantic compaction auto-persists Verified Mechanics and Falsified sections into work/FACTS.md", async t => {
+  env(t, { PI_PROVIDER_MAX_REPORTED_TOKENS: undefined, PI_ARC_NO_LEVEL_CHECKPOINT_SCOPE: undefined });
+  const h = rig(t, { compactionMode: "semantic" });
+  const summaryText = [
+    "1. **Current Position & Goal**: Level 1, reach target",
+    "2. **Verified Mechanics**:",
+    "- Stepping onto tile opens gate",
+    "3. **Falsified Assumptions & Dead Ends**:",
+    "- Edge bounce moves the block",
+    "4. **Open Questions & Next Test**: check switch polarity",
+  ].join("\n");
+  const ctx = {
+    model: { id: "same", maxTokens: 2048 },
+    modelRegistry: { streamSimple: () => ({ result: async () => reply({ content: [{ type: "text", text: summaryText }] }) }) },
+  };
+  const out = await h.handlers.session_before_compact({ preparation: preparation() }, ctx);
+  assert.ok(out.compaction?.summary);
+  const facts = readFileSync(join(h.root, "work", "FACTS.md"), "utf8");
+  assert.match(facts, /\[L1 s0 confirmed\] Stepping onto tile opens gate/);
+  assert.match(facts, /\[L1 s0 refuted\] Edge bounce moves the block/);
+  assert.ok(h.entries.some(e => e.customType === "arc-fact-memory" && String((e.data as any).facts).includes("Stepping onto tile opens gate")));
+});
+
+test("evolution supports 4 rounds + finalization round and pairs 1 capability + 1 orchestration update", async t => {
+  env(t, { ARC_LAYERED_EVOLUTION: "1", ARC_LAYERED_EVOLUTION_MAX_ROUNDS: undefined });
+  const h = rig(t, { promptV2: true, evolution: true });
+  let evoRoundCall = 0;
+  const seenTools: string[][] = [];
+  const ctx = {
+    model: { id: "same", maxTokens: 4096, contextWindow: 102400 },
+    modelRegistry: {
+      streamSimple: (_m: any, input: any) => {
+        evoRoundCall += 1;
+        seenTools.push((input.tools ?? []).map((x: any) => x.name));
+        if (evoRoundCall <= 2) {
+          return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: `p${evoRoundCall}`, name: "python_inspect", arguments: { code: "print(1)" } }] }) };
+        }
+        if (evoRoundCall === 3) {
+          return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: "r3", name: "reflect_component", arguments: { op: "add", kind: "memory", layer: "L3", scope: "level", name: "gate_rule", summary: "gate opens", body: "Switch opens gate" } }] }) };
+        }
+        if (evoRoundCall === 4) {
+          return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: "r4", name: "reflect_component", arguments: { op: "add", kind: "orchestration", scope: "level", name: "mode_ctrl", summary: "mode table", body: JSON.stringify({ modes: { explore: { max_batch: 2 }, exploit: { when: "model_verified", max_batch: 8 } } }) } }] }) };
+        }
+        return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: "fin5", name: "finish_evolution", arguments: { decision: "evolved", note: "paired capability and orchestration" } }] }) };
+      },
+    },
+  };
+  await h.handlers.before_agent_start({}, ctx);
+  h.game.level = 2; h.game.levels_completed = 1; h.game.step = 5; h.game.actions_used = 5;
+  h.python.next = { executed: 1, actions: ["UP"], lines: [], level_changed: true, game_over: false, win: false,
+    steps: [{ level: 1, step: 5, action: "UP", changed: true, new: true, death: false, level_up: true, claims_failed: [], claims_held: [] }] };
+  h.handlers.turn_start();
+  await h.tools.python.execute("win", { code: "submit_actions(['UP'])" });
+  await h.handlers.before_agent_start({}, ctx);
+  assert.equal(evoRoundCall, 5);
+  assert.deepEqual(seenTools[4], ["reflect_component", "finish_evolution"], "finalization round hides python_inspect");
+  const evoRow = h.rows().filter(r => r.kind === "evolution_round").at(-1);
+  assert.equal(evoRow.ok, true);
+  assert.equal(evoRow.decision, "evolved");
+  assert.equal(evoRow.exit_reason, "finish_evolution");
+  assert.equal(evoRow.mutations.length, 2);
+});
+
+test("low_novelty_churn and observation_offload trigger Evolution below stale_steps=24", async t => {
+  env(t, { ARC_LAYERED_EVOLUTION: "1", ARC_LAYERED_EVOLUTION_MAX_PER_LEVEL: "2" });
+  const h = rig(t, { promptV2: true, evolution: true });
+  const boundaries: string[] = [];
+  const ctx = {
+    model: { id: "same", maxTokens: 4096, contextWindow: 102400 },
+    modelRegistry: {
+      streamSimple: (_m: any, input: any) => {
+        const text = String(input.messages?.[0]?.content?.[0]?.text ?? "");
+        const m = /^Boundary:\s+([A-Z_]+)/.exec(text);
+        if (m) boundaries.push(m[1]);
+        return { result: async () => reply({ stopReason: "toolUse", content: [{ type: "toolCall", id: `f-${boundaries.length}`, name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }] }) };
+      },
+    },
+  };
+  await h.handlers.before_agent_start({}, ctx);
+  for (let i = 1; i <= 16; i += 1) {
+    h.game.step = i; h.game.actions_used = i; h.game.stale_steps = 2;
+    h.python.next = { executed: 1, actions: ["LEFT"], lines: [], level_changed: false, game_over: false, win: false,
+      steps: [{ level: 1, step: i, action: "LEFT", changed: false, new: false, same: i >= 8, death: false, claims_failed: [], claims_held: [] }] };
+    h.handlers.turn_start();
+    await h.tools.python.execute(`s${i}`, { code: "submit_actions(['LEFT'])" });
+  }
+  await h.handlers.before_agent_start({}, ctx);
+  assert.equal(boundaries.includes("LOW_NOVELTY_CHURN"), true);
+
+  h.game.level = 2; h.game.step = 20;
+  h.python.next = null;
+  for (let j = 1; j <= 6; j += 1) {
+    h.handlers.turn_start();
+    await h.tools.python.execute(`obs${j}`, { code: "print(current_frame.grid)" });
+  }
+  await h.handlers.before_agent_start({}, ctx);
+  assert.equal(boundaries.includes("OBSERVATION_OFFLOAD"), true);
+});
+
+test("consult reframer does not burn quota on error/timeout, caps default maxTokens<=4096, and STALL surfaces quota in promptV2", async t => {
+  const h = rig(t, { promptV2: true, stuckAfter: 12, outputTokens: 12000, consult: true });
+  await h.handlers.before_agent_start({}, {});
+  h.game.stale_steps = 12;
+  h.python.next = { executed: 1, actions: ["LEFT"], lines: [], level_changed: false, game_over: false, win: false,
+    steps: [{ level: 1, step: 12, action: "LEFT", changed: false, new: false, death: false, claims_failed: [], claims_held: [] }] };
+  await h.tools.python.execute("act", { code: "submit_actions(['LEFT'])" });
+  const stallText = textOf((await h.handlers.before_agent_start({}, {})).message.content);
+  assert.match(stallText, /STALL:.*consult\("reframer".*\(2\/2 left\)/);
+
+  let mode = 0;
+  const maxTokensSeen: number[] = [];
+  const ctx: any = {
+    model: { id: "same", maxTokens: 12000, contextWindow: 102400 },
+    modelRegistry: {
+      streamSimple: (_m: any, _in: any, opts: any) => {
+        maxTokensSeen.push(opts.maxTokens);
+        mode += 1;
+        if (mode <= 2) {
+          return { result: async () => reply({ stopReason: "error", errorMessage: "transient consult fail" }) };
+        }
+        return { result: async () => reply({ content: [{ type: "text", text: "1. assumption\n2. H1 vs H2\n3. probe UP" }] }) };
+      },
+    },
+  };
+  const fail1 = await h.tools.consult.execute("c1", { name: "reframer", question: "q1" }, undefined, undefined, ctx);
+  const fail2 = await h.tools.consult.execute("c2", { name: "reframer", question: "q2" }, undefined, undefined, ctx);
+  const ok1 = await h.tools.consult.execute("c3", { name: "reframer", question: "q3" }, undefined, undefined, ctx);
+  const ok2 = await h.tools.consult.execute("c4", { name: "reframer", question: "q4" }, undefined, undefined, ctx);
+  const capped = await h.tools.consult.execute("c5", { name: "reframer", question: "q5" }, undefined, undefined, ctx);
+  assert.equal(fail1.isError, true);
+  assert.equal(fail2.isError, true);
+  assert.equal(ok1.isError, undefined);
+  assert.equal(ok2.isError, undefined);
+  assert.match(textOf(capped.content), /consult limit: two per level/);
+  assert.ok(maxTokensSeen.every(n => n <= 4096), `expected consult maxTokens <= 4096, got ${maxTokensSeen}`);
+});
+
+test("hysteresis image retention keeps prefix intact in window and ACTIVE HARNESS appends without mutating prior turn", async t => {
+  env(t, { ARC_LAYERED_IMAGE_KEEP_WINDOW: "4" });
+  const root = mkdtempSync(join(tmpdir(), "layered-prefix-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const h = rig(t, { root, compactionMode: "semantic", noImage: false, consult: true });
+  const imgMsg = (id: string) => ({
+    role: "user",
+    content: [{ type: "text", text: `state-${id}` }, { type: "image", data: id, mimeType: "image/png" }],
+  });
+  const msgs4 = [imgMsg("1"), imgMsg("2"), imgMsg("3"), imgMsg("4")];
+  const out4 = h.handlers.context({ messages: msgs4 }, { model: { contextWindow: 128000 } }).messages;
+  assert.deepEqual(out4.flatMap((m: any) => m.content).filter((p: any) => p.type === "image").map((p: any) => p.data), ["1", "2", "3", "4"]);
+
+  const out5 = h.handlers.context({ messages: [...msgs4, imgMsg("5")] }, { model: { contextWindow: 128000 } }).messages;
+  assert.deepEqual(out5.flatMap((m: any) => m.content).filter((p: any) => p.type === "image").map((p: any) => p.data), ["5"]);
+
+  await h.tools.reflect_component.execute("addmem", { op: "add", kind: "memory", layer: "L3", scope: "level", name: "switch_fact", summary: "fact", body: "Switch opens gate" });
+  const baseUser = { role: "user", content: [{ type: "text", text: "immutable_turn_payload" }] };
+  const withHarness = h.handlers.context({ messages: [baseUser] }, { model: { contextWindow: 128000 } }).messages;
+  assert.equal(withHarness.length, 2);
+  assert.equal(textOf(withHarness[0].content), "immutable_turn_payload");
+  assert.match(textOf(withHarness[1].content), /## ACTIVE HARNESS/);
+});
+
+test("parseLoopSpec and evaluateLoopModes switch across explore, exploit, and diagnose modes without eval", () => {
+  const spec = parseLoopSpec(JSON.stringify({
+    bind: { state_tool: "digest", completion_check: "goal_ok", preflight: ["hazard_guard"] },
+    modes: {
+      diagnose: { when: "repeat_fatal >= 2 || stale_steps >= 12", method: "contradiction_audit", max_batch: 1, guards: ["block_known_fatal_edge"], offer_subagent: "reframer" },
+      exploit: { when: "model_verified || progress_delta > 0", method: "plan_execute", max_batch: 8 },
+      explore: { method: "probe_workflow", max_batch: 2, guards: ["block_known_noop"] },
+    },
+  }));
+  const explore = evaluateLoopModes(spec, { model_verified: false, progress_delta: 0, repeat_fatal: 0, stale_steps: 2 });
+  assert.equal(explore.modeName, "explore");
+  assert.equal(explore.mode, "EXPLORE");
+  assert.equal(explore.max_batch, 2);
+  assert.deepEqual(explore.guards, ["block_known_noop"]);
+
+  const exploit = evaluateLoopModes(spec, { model_verified: true, progress_delta: 0, repeat_fatal: 0, stale_steps: 1 });
+  assert.equal(exploit.modeName, "exploit");
+  assert.equal(exploit.mode, "EXPLOIT");
+  assert.equal(exploit.max_batch, 8);
+
+  const diagnose = evaluateLoopModes(spec, { model_verified: true, progress_delta: 0, repeat_fatal: 2, stale_steps: 1 });
+  assert.equal(diagnose.modeName, "diagnose");
+  assert.equal(diagnose.mode, "REFRAME");
+  assert.equal(diagnose.offer_subagent, "reframer");
+  assert.deepEqual(diagnose.guards, ["block_known_fatal_edge"]);
+  assert.equal(diagnose.state_tool, "digest");
+  assert.deepEqual(diagnose.preflight, ["hazard_guard"]);
+});
