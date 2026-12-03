@@ -1,5 +1,6 @@
 """Verify every live published event in the ledger against the public oEmbed endpoint."""
 import json
+import http.client
 import pathlib
 import sys
 import time
@@ -39,7 +40,7 @@ def tweet_exists(url):
                 time.sleep(2 ** attempt)
                 continue
             return False
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, http.client.RemoteDisconnected):
             time.sleep(2 ** attempt)
     return False
 
