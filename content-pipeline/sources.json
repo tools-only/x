@@ -1,0 +1,135 @@
+[
+  {
+    "id": "local-dev-workflow",
+    "name": "本地开发工作流文档",
+    "type": "local_doc",
+    "url": "docs/development-workflow.md",
+    "focus": "证据分层、验证纪律与开发流程实践",
+    "reason": "支撑方法论类推文（证据分层、验证与回滚）的本地出处。"
+  },
+  {
+    "id": "local-self-evolution-plan",
+    "name": "本地自进化架构重构计划",
+    "type": "local_doc",
+    "url": "docs/plans/2026-12-02-self-evolution-architecture-refactor.md",
+    "focus": "agent 自进化流程的架构分层、账本与 guard 设计",
+    "reason": "后续系列推文的第一手素材：直接反映本仓库的设计判断。"
+  },
+  {
+    "id": "local-arc-failure-analysis",
+    "name": "本地 ARC-AGI 失败分析",
+    "type": "local_doc",
+    "url": "docs/arc-level-zero-failure-analysis-2026-10-02.md",
+    "focus": "自进化 agent 在 ARC-AGI 上的失败模式与 harness 设计教训",
+    "reason": "已产出 009；第一手实验复盘，补足外部来源不可替代的一手认知。"
+  },
+  {
+    "id": "hn-ai-agent",
+    "name": "Hacker News (AI agent)",
+    "type": "hn_algolia",
+    "url": "https://hn.algolia.com/api/v1/search_by_date?query=AI%20agent&tags=story&numericFilters=points%3E20",
+    "focus": "AI agent 工程讨论与项目发布",
+    "reason": "从社区讨论中发现有实际实现与争议的选题，回到原始链接核实",
+    "enabled": true
+  },
+  {
+    "id": "hn-llm",
+    "name": "Hacker News (LLM)",
+    "type": "hn_algolia",
+    "url": "https://hn.algolia.com/api/v1/search_by_date?query=LLM&tags=story&numericFilters=points%3E20",
+    "focus": "LLM 工程与应用讨论",
+    "reason": "补充社区对新工具和工程实践的反馈，回到原始链接核实",
+    "enabled": true
+  },
+  {
+    "id": "arxiv-cs-ai",
+    "name": "arXiv cs.AI recent",
+    "type": "rss",
+    "url": "https://rss.arxiv.org/rss/cs.AI",
+    "focus": "AI 研究论文",
+    "reason": "提供可追溯的研究原始来源，优先筛选与 agent 相关的论文",
+    "enabled": true
+  },
+  {
+    "id": "simon-willison",
+    "name": "Simon Willison",
+    "type": "rss",
+    "url": "https://simonwillison.net/atom/everything/",
+    "focus": "LLM 工具与工程实践",
+    "reason": "跟踪附有实现细节和原始引用的实践记录",
+    "enabled": true
+  },
+  {
+    "id": "hugging-face-blog",
+    "name": "Hugging Face blog",
+    "type": "rss",
+    "url": "https://huggingface.co/blog/feed.xml",
+    "focus": "开源 AI 模型与工具",
+    "reason": "跟踪项目团队发布的技术说明和实践案例",
+    "enabled": true
+  },
+  {
+    "id": "tufa-labs",
+    "name": "Tufa Labs Research",
+    "type": "web",
+    "url": "https://tufalabs.ai/research/",
+    "focus": "抽象推理、agent harness 与基础 AI 研究",
+    "reason": "所有者指定关注，研究内容与现有自进化及 ARC-AGI 实践直接相关",
+    "enabled": true
+  },
+  {
+    "id": "sakana-ai",
+    "name": "Sakana AI Publications",
+    "type": "web",
+    "url": "https://pub.sakana.ai/",
+    "focus": "自进化、AI Scientist、agent 研究与进化搜索",
+    "reason": "所有者指定关注，优先跟踪研究原文而非公司动态",
+    "enabled": true
+  },
+  {
+    "id": "lesswrong-curated",
+    "name": "LessWrong Curated",
+    "type": "rss",
+    "url": "https://www.lesswrong.com/feed.xml?view=curated",
+    "focus": "AI 时代的理性、认知、对齐与判断框架",
+    "reason": "所有者指定关注，以精选内容控制论坛噪声，观点需和实证事实区分",
+    "enabled": true
+  },
+  {
+    "id": "metr",
+    "name": "METR Research",
+    "type": "web",
+    "url": "https://metr.org/",
+    "focus": "AI agent 能力评估、任务时间跨度与自主研发能力",
+    "reason": "独立研究机构，测量和评估资料可对照自进化 agent 的运行证据",
+    "enabled": true
+  },
+  {
+    "id": "epoch-ai",
+    "name": "Epoch AI Research",
+    "type": "web",
+    "url": "https://epoch.ai/",
+    "focus": "AI 能力进展、驱动因素、影响与实证分析",
+    "reason": "以数据为基础的独立研究，为 AI 时代认知类选题提供可检验依据",
+    "enabled": true
+  },
+  {
+    "id": "goodfire",
+    "name": "Goodfire Research",
+    "type": "web",
+    "url": "https://www.goodfire.com/research",
+    "focus": "模型可解释性与模型内部机制",
+    "reason": "专注可解释性的研究团队，补充 agent 工程之外的机制性视角",
+    "enabled": true
+  },
+  {
+    "id": "yc-startup-library",
+    "name": "YC Startup Library",
+    "type": "web",
+    "url": "https://www.ycombinator.com/library",
+    "example_url": "https://www.ycombinator.com/library/8g-how-to-get-startup-ideas",
+    "focus": "创业点子、用户问题、产品验证与 AI 初创实践",
+    "reason": "所有者指定 How to get startup ideas，跟踪 YC 的创业者课程与新文章，并结合 AI 创业案例选题",
+    "enabled": true
+  }
+]

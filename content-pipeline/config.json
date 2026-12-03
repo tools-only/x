@@ -1,0 +1,34 @@
+{
+  "publishing": {
+    "enabled": true,
+    "account_id": "zhuq15974220",
+    "account_name": "Loom-Fin",
+    "channel": "chrome_gui",
+    "note": "所有者已授权自主发布，并指定 Chrome GUI（AutoGLM 扩展或等效 GUI 工具）；不走 X API，不读取 Cookie。发布后必须在页面核对 URL 再记 published。"
+  },
+  "daily_target": 1,
+  "max_tweet_weighted_length": 280,
+  "topics": [
+    "agent 自进化与自我改进流程",
+    "LLM 工程实践与踩坑",
+    "AI 编码 agent（pi、Claude Code、Codex 等）使用经验",
+    "ARC-AGI 等推理基准的 harness 设计",
+    "AI 内容创作与自动化工作流"
+  ],
+  "blocked_keywords": [
+    "内幕",
+    "保证收益",
+    "财务自由",
+    "私信我"
+  ],
+  "metrics": {
+    "fields": [
+      "likes",
+      "replies",
+      "reposts",
+      "impressions"
+    ],
+    "source": "chrome_gui",
+    "note": "通过 GUI 打开帖子页面回读可见互动数据；缺失字段留 null，评论另行分析。"
+  }
+}
