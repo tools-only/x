@@ -192,7 +192,10 @@ test("continued evolve retains action receipts until settlement or a new pass", 
     requests.push(JSON.parse(raw));
     const index = requests.length;
     const output = index === 1 ? { action: { op: "read_context", name: "task/detail" } }
-      : { changes: [], continue: index === 2 || index === 4 };
+      : index === 2 || index === 5 ? { changes: [{ op: index === 2 ? "add" : "revise",
+          kind: "memory", name: "evidence", body: `version ${index}` }], continue: true }
+      : index === 4 ? { code: "next candidate" }
+      : { changes: [], continue: true, decision: "EVALUATE_NEXT_CANDIDATE" };
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(output),
       ...(index === 1 ? { reasoning_content: "UNFINISHED_REVIEW_REASONING" } : {}) } }] }));
   });
@@ -200,17 +203,22 @@ test("continued evolve retains action receipts until settlement or a new pass", 
   try {
     const base = { op: "evolve", api_base: `http://127.0.0.1:${(server.address() as any).port}`,
       context_sources: { "task/detail": "CURRENT_ACTION_RECEIPT" },
-      remaining_model_calls: 2, max_turns: 2, pass_result: pass(1) };
+      remaining_model_calls: 3, max_turns: 2, pass_result: pass(1) };
     const continued = await invoke(root, base);
     assert.equal(continued.continue_evolution, true);
     assert.ok(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve.length > 0);
-    await invoke(root, base);
+    const empty = await invoke(root, base);
+    assert.equal(empty.continue_evolution, false);
     assert.match(JSON.stringify(requests[2].messages), /CURRENT_ACTION_RECEIPT/);
     assert.match(JSON.stringify(requests[2].messages), /UNFINISHED_REVIEW_REASONING/);
     assert.deepEqual(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve, []);
-    await invoke(root, base);
-    await invoke(root, { ...base, pass_result: pass(2) });
-    assert.doesNotMatch(JSON.stringify(requests[4].messages), /CURRENT_ACTION_RECEIPT|UNFINISHED_REVIEW_REASONING|"continue":true/);
+    await invoke(root, { ...base, op: "propose", code: "initial" });
+    assert.match(JSON.stringify(requests[3].messages), /EVALUATE_NEXT_CANDIDATE/);
+    assert.doesNotMatch(JSON.stringify(requests[3].messages), /CURRENT_ACTION_RECEIPT|UNFINISHED_REVIEW_REASONING/);
+    const capped = await invoke(root, { ...base, pass_result: pass(2), allow_evolution_continue: false });
+    assert.equal(capped.continue_evolution, false);
+    assert.equal(capped.applied[0].version, 2);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve, []);
     assert.equal(requests.length, 5);
   } finally { server.close(); }
 });

@@ -393,9 +393,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
             evolution_payload["allow_consult"] = controls.get("allowConsult", True)
             if evolution_payload["op"] == "settle":
                 continue
-            evolution_round = 0
+            review_limit = min(2, (policy_evolution or {}).get("maxRounds", 2))
             policy_changed = False
-            while True:
+            for evolution_round in range(1, review_limit + 1):
+                evolution_payload["allow_evolution_continue"] = evolution_round < review_limit
                 evolution_payload["remaining_model_calls"] = remaining_calls()
                 evolution_payload["max_wall_ms"] = remaining_wall_ms()
                 if evolution_payload["op"] == "evolve" and (model_calls >= budget or
@@ -429,21 +430,21 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                 "receipts": evolution.get("receipts", []), "model_calls": model_calls,
                                 "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
                         break
-                policy_changed |= any(item.get("kind") == "orchestration" for item in evolution.get("applied", []))
+                applied = evolution.get("applied", [])
+                policy_changed |= any(item.get("kind") == "orchestration" for item in applied)
                 if "loop" in evolution:
-                    evolution_round += 1
                     loop = evolution["loop"]
                     with history.open("a", encoding="utf-8") as sink:
                         sink.write(json.dumps({"kind": "harness_evolution", "after_iteration": index,
                             "round": evolution_round,
-                            "applied": evolution.get("applied", []), "loop": loop,
+                            "applied": applied, "loop": loop,
+                            "continuation_stop": evolution.get("continuation_stop"),
                             "settlement": evolution.get("settlement"), "model_calls": model_calls,
                             "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
                             "action_receipts": evolution.get("receipts"), "review_id": evolution.get("review_id"),
                             "decision": evolution.get("decision"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
                             "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
-                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0) or (
-                        policy_evolution and evolution_round >= policy_evolution.get("maxRounds", 10000)):
+                if not applied or not evolution.get("continue_evolution") or evolution_round == review_limit:
                     break
                 evolution_payload["history"] = compact_history(history, latest_iteration=index)
 

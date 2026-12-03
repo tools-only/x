@@ -45,6 +45,7 @@ type Request = {
   remaining_model_calls?: number;
   max_consults_per_evolution?: number;
   allowed_evolution_layers?: string[];
+  allow_evolution_continue?: boolean;
   pass_result?: PassResult;
   edit_mode?: "patch" | "rewrite";
   allow_consult?: boolean;
@@ -476,7 +477,7 @@ Review evidence to improve later decisions or replace repeated work. Keep delibe
 Review inputs:
 The fixed task header, compact History, latest details, Current LoopSpec and active components are public evidence. Read omitted context by its ref.
 Output:
-{"changes":[]} keeps the current harness. Each change: {op,kind,name,layer,body,summary}; op is add/revise/retire/restore (restore needs version). Group related changes; optional "decision" preserves a short hypothesis. "continue":true reviews the updated harness before the next candidate. One JSON reply per turn.
+{"changes":[]} ends this review. Each change: {op,kind,name,layer,body,summary}; op is add/revise/retire/restore (restore needs version). Group related changes; optional "decision" preserves a short hypothesis. "continue":true requests one follow-up after published changes, if the host allows it. One JSON reply per turn.
 Optimization targets:
 ${evolutionReview}
 Component carriers:
@@ -509,7 +510,7 @@ const details = request.history_format === "compact-v1" ? {
     ? { ref: "feedback", count: (request.feedback!.action_receipts as unknown[]).length } : undefined,
 } : request.feedback;
 const user = request.op === "propose"
-  ? `Current best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history || settledContext}\n\nActive harness:\n${componentText}\n\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.`
+  ? `Current best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history || settledContext}\n\nActive harness:\n${componentText}${state.lastReview?.decision ? `\n\nLast review decision: ${state.lastReview.decision}` : ""}\n\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.`
   : `Current public candidate:\n${request.code ?? "not supplied"}\n\nLatest authoritative evaluator details:\n${JSON.stringify(details)}\n\nPass settlement:\n${JSON.stringify({ decision: (settlement as any)?.decision })}\n\nDecision facts: ${decisionFacts}\n\nStrategy review:\n${strategyReview}\n\nHistory:\n${request.history || "history.jsonl retained; read_context retrieves public history/N"}\n\nPipeline receipts:\n${JSON.stringify(boundedOutputs(request.prior_outputs ?? {}))}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.lastReview ? `\n\nPrevious review outcome: ${JSON.stringify(state.lastReview)}` : ""}${state.recovery ? `\n\nPrevious review failure: ${state.recovery}` : ""}`;
 const contextSources: Record<string, string> = { ...request.context_sources, "guide/components": carrierGuide,
   ...(prime.p3 && allowedLayers.includes("L5") ? { "guide/orchestration": `${readFileSync(new URL("../../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8")}\n${policyExample}` } : {}),
@@ -1018,7 +1019,12 @@ if (request.op === "evolve") {
   } else if (applied.some(item => item.kind === "orchestration")) delete state.domainTrial;
   if (applied.some(item => item.kind === "orchestration")) delete state.activeUse;
   if (applied.some(item => item.kind === "orchestration")) delete state.policyEvaluation;
-  if (output.continue !== true) {
+  const continuationStop = !applied.length ? "no_changes"
+    : output.continue !== true ? "model_finished"
+    : request.allow_evolution_continue === false ? "round_limit"
+    : modelCalls >= (request.remaining_model_calls ?? 1)
+      || (request.max_wall_ms != null && request.max_wall_ms <= Date.now() - runtimeStarted) ? "budget" : undefined;
+  if (continuationStop) {
     transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
       content: JSON.stringify({ applied }) });
     state.evolutionCycle++;
@@ -1029,7 +1035,7 @@ if (request.op === "evolve") {
     ...(typeof output.decision === "string" ? { decision: output.decision.slice(0, 512) } : {}), actions: receipts.length };
   state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
   delete state.recovery;
-  process.stdout.write(JSON.stringify({ applied, review_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, continue_evolution: output.continue === true, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ applied, review_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, continue_evolution: !continuationStop, continuation_stop: continuationStop, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 } else {
   process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 }

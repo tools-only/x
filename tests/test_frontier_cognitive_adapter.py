@@ -732,6 +732,52 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual([item["reasoning_effort"] for item in proposals], ["medium", "medium"])
             self.assertTrue(json.loads((root / "run/result.json").read_text())["completed"])
 
+    def test_review_returns_to_candidate_on_empty_changes_or_round_limit(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        for publish, policy_limit, expected in [(False, None, [True]), (True, None, [True, False]),
+                                               (True, 1, [False]), (True, 0, []), (True, 5, [True, False])]:
+            with self.subTest(publish=publish, policy_limit=policy_limit), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "initial.py"
+                initial.write_text("0")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_start_after=1),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
+                model_ops, continuation = [], []
+
+                def runtime(payload, _env):
+                    op = payload["op"]
+                    if op == "settle":
+                        return {"domain_policy": {"evolution": {"maxRounds": policy_limit}}} if policy_limit is not None else {}
+                    attempt = root / "run/harness/runtime-attempt.json"
+                    attempt.parent.mkdir(parents=True, exist_ok=True)
+                    attempt.write_text('{"model_calls":1,"usage":[]}')
+                    model_ops.append(op)
+                    if op == "evolve":
+                        self.assertLess(len(continuation), len(expected), "review consumed another candidate's time")
+                        continuation.append(payload.get("allow_evolution_continue"))
+                        return {"loop": {}, "applied": [{"kind": "memory"}] if publish else [],
+                                "continue_evolution": True, "decision": "evaluate before reviewing again"}
+                    return {"code": str(model_ops.count("propose"))}
+
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                    evaluate_program=lambda path: {"valid": 1, "combined_score": float(path.read_text())})
+                with patch.object(runner, "_runtime", side_effect=runtime):
+                    asyncio.run(runner.run(task))
+                self.assertEqual(model_ops, ["propose", *["evolve"] * len(expected), "propose"])
+                self.assertEqual(continuation, expected)
+                self.assertTrue(json.loads((root / "run/result.json").read_text())["completed"])
+
     def test_runtime_timeout_exceeds_configured_model_timeout(self) -> None:
         import importlib
         from unittest.mock import patch
@@ -1693,7 +1739,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         self.assertIn("local strategy", prompts[-1])
                     if "subagent" in expected_carriers:
                         self.assertIn("separate context", prompts[-1])
-                    self.assertIn('{"changes":[]} keeps the current harness', prompts[-1])
+                    self.assertIn('{"changes":[]} ends this review', prompts[-1])
                     self.assertIn('"continue":true', prompts[-1])
                     self.assertNotIn("Only use", prompts[-1])
                     self.assertNotIn("Do not edit", prompts[-1])
@@ -2073,7 +2119,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
-    def test_multiple_evolution_rounds_before_candidate(self) -> None:
+    def test_two_evolution_rounds_then_next_candidate(self) -> None:
         base = types.ModuleType("frontier_eval.algorithms.base")
         base.Algorithm = type("Algorithm", (), {"__init__": lambda self, cfg, repo_root:
             setattr(self, "cfg", cfg) or setattr(self, "repo_root", repo_root)})
@@ -2089,7 +2135,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             "body": "test another route", "layer": "L4"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"new route","mode":"REFRAME"}', "layer": "L5"}], "continue": True},
-            {"changes": []}, {"code": "1"}])
+            {"code": "1"}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -2115,7 +2161,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 initial.parent.mkdir()
                 initial.write_text("0")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=4),
+                    algorithm=AttrDict(iterations=1, max_model_calls=None),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -2130,9 +2176,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
                 asyncio.run(CognitiveHarnessAlgorithm(cfg, root).run(Task()))
                 rows = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text().splitlines()]
-                self.assertEqual([row["round"] for row in rows if row.get("kind") == "harness_evolution"], [1, 2, 3])
+                reviews = [row for row in rows if row.get("kind") == "harness_evolution"]
+                self.assertEqual([row["round"] for row in reviews], [1, 2])
+                self.assertEqual(reviews[-1]["continuation_stop"], "round_limit")
                 self.assertEqual(rows[-1]["components_shown"], ["memory/strategy", "orchestration/current"])
-                self.assertEqual(json.loads((root / "run" / "result.json").read_text())["model_calls"], 4)
+                result = json.loads((root / "run" / "result.json").read_text())
+                self.assertTrue(result["completed"])
+                self.assertEqual(result["model_calls"], 3)
         finally:
             server.shutdown()
             server.server_close()

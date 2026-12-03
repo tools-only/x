@@ -163,6 +163,14 @@ pass 2 reduce -> view.outputs["precheck/checker"] 指向 r1/r2；
 
 **验证。** Windows 本地脚本 provider 先复现 L3 拒绝，修改后验证两次模型请求内原子发布 memory 与 L1 tool，修正请求发出时没有部分版本；预算不足的显式非法层级和第二项非法回滚继续通过。Frontier Python 43 通过、3 跳过。WSL ExoCLI Node pipeline 6 项通过，覆盖 checker、consult 与回执接线。类型、核心边界及启动器语法检查通过。本次功能与脚本链路已验证；新配置的真实采用、耗时与净收益尚待运行。真实 provider 的父子使用成本和压缩后的连续性仍关联 [延后研究 §C/§D](../deferred-research-todos.md)。
 
+### 2026-12-04：有新评分才重复复盘
+
+**观察与命题。** [context-v4 模型轨迹](../../runs/fe-energy-glm53-flash-full-20261204-context-v4/full/harness/model-trace.jsonl) 在同一评分后出现连续 20 次 `changes:[], continue:true`。这些请求已报告 168458 tokens、336.4 秒，期间没有新候选评分。模型的 decision 已写明需要先评估下一候选，但宿主只采纳了 continue。窄命题是空批次结算与每份评分两轮上限能归还候选生成时间，同时保留发布、工具核验及短决策供下一步使用。
+
+**边界与反馈。** 驱动拥有单份评分的复盘上限 2，L5 可用 `maxRounds` 收紧或设为 0；整场请求、候选和墙钟限额各自独立。成功发布且确实还有轮次、请求和墙钟余量时，模型可以要求一次续轮。空批次结算，已结束的复盘转录清理；最后一条短决策直接进入下一次候选输入，完整回执仍可按历史引用读取。现有回合内动作和发布修正沿用原预算。日志的 `continuation_stop` 记录 `no_changes`、`round_limit`、`model_finished` 或 `budget`，用于核对下一次请求是否进入候选生成。下一份评分产生后，新证据才进入下一次复盘。
+
+**验证与对照。** 驱动用例重现空批次发起第二轮，并覆盖无全局请求上限、策略上限 0/1/5。脚本 provider 覆盖非空续轮时回执可达、空批次后决策交给 proposer、宿主封顶后已发布版本仍可用、复盘转录清理。Windows Frontier Python 44 项通过、3 项跳过，WSL ExoCLI pipeline 6 项通过，类型和核心边界通过。下一次真实 full 用相同 `context-v4` 参数与独立输出目录，比较完成的候选数、最佳分、复盘总秒数、请求和报告 token；空批次后仍出现同一评分复盘、两轮后未推进候选或决策丢失，都推翻该机制的预期。真实 provider 的速度、采用及净收益须另验证，与 [延后研究 §C/§D](../deferred-research-todos.md) 的通信成本和上下文连续性相关。
+
 ## 交付决定与后续
 
 首个可交付里程碑为任务 1–2：Frontier 的 **公开事实 → Agent 策略 → L1 checker → 一次局部修复 → 官方评分 → 下一策略**。达到脚本接线门槛后才接入前置执行和咨询。共享 ABI 稳定并证明 Frontier 单元有用后再迁移 CL 边界。旧 32K 仅作历史参考，本次真实 full 为自主采用与运行结果探针，两者均不进入 matched-prefix 机制对照或确认性净收益统计。CL-Bench 按用户要求后移，保留两份未提交草稿。
