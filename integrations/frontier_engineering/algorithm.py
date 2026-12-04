@@ -16,6 +16,7 @@ from typing import Any
 from frontier_eval.algorithms.base import Algorithm
 from frontier_eval.tasks.base import Task
 
+from .arms import EVOLUTION_LAYERS
 from .context import compact_history, component_feedback, prepare_task_context
 
 
@@ -87,16 +88,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
         evolve_max_turns = max(1, min(8, int(self.cfg.algorithm.get("evolve_max_turns", legacy_turns if legacy_turns is not None else 6))))
         request_timeout = self.cfg.llm.get("timeout")
         tool_timeout = self.cfg.algorithm.get("tool_timeout")
-        evolution_arms = {
-            "fixed": [], "l1_l3": ["L1", "L2", "L3"],
-            "l1_l4": ["L1", "L2", "L3", "L4"],
-            "l1_l5": ["L1", "L2", "L3", "L5"],
-            "full": ["L1", "L2", "L3", "L4", "L5"],
-        }
         evolution_arm = str(self.cfg.algorithm.get("evolution_arm", "full"))
-        if evolution_arm not in evolution_arms:
+        if evolution_arm not in EVOLUTION_LAYERS:
             raise ValueError(f"unknown evolution_arm: {evolution_arm}")
-        allowed_evolution_layers = evolution_arms[evolution_arm]
+        allowed_evolution_layers = EVOLUTION_LAYERS[evolution_arm]
         archive: list[dict[str, Any]] = []
         controls: dict[str, Any] = {}
         pipeline: dict[str, Any] = {}
@@ -183,6 +178,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "history_format": "compact-v1", "context_sources": context_sources,
                     "edit_mode": controls.get("editMode"), "unit_id": index,
                     "allow_consult": controls.get("allowConsult", True),
+                    "allowed_evolution_layers": allowed_evolution_layers,
+                    "candidate_budget": {"evaluated": evaluated_candidates, "target": iterations},
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                     "max_tokens": int(self.cfg.llm.max_tokens),
                     "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
@@ -244,7 +241,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         checked = self._runtime({"op": "precheck", "root": str(output),
                             "code": candidate.read_text(encoding="utf-8"), "unit_id": index,
                             "precheck_tools": check_names, "precheck_refs": check.get("tools"),
-                            "prime_p1": prime["prime_p1"], "max_wall_ms": remaining_wall_ms(),
+                            "prime_p1": prime["prime_p1"], "allowed_evolution_layers": allowed_evolution_layers,
+                            "max_wall_ms": remaining_wall_ms(),
                             "tool_timeout_ms": None if tool_timeout is None else int(float(tool_timeout) * 1000)}, model_env)
                         precheck_error = str(checked.get("error", ""))
                         for key, receipt in checked.get("outputs", {}).items():
@@ -403,6 +401,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "max_consults_per_evolution": int(self.cfg.algorithm.get("max_consults_per_evolution", 1)),
                                "allow_consult": controls.get("allowConsult", True),
                                "allowed_evolution_layers": allowed_evolution_layers,
+                               "candidate_budget": {"evaluated": evaluated_candidates, "target": iterations},
                                **prime,
                                "remaining_model_calls": remaining_calls(),
                                "pass_result": {"pass": evaluated_candidates + precheck_rejections + 1, "max_iterations": iterations, "executed": 1,

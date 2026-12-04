@@ -5,7 +5,7 @@ import * as https from "node:https";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { LayeredComponents, admitSkill, type Component, type Kind } from "../../packages/cognitive-harness/src/arc_layered_components.ts";
-import { settleEvidence } from "../../packages/cognitive-harness/src/layered_cognitive_core.ts";
+import { settleLoopPass } from "../../packages/cognitive-harness/src/layered_cognitive_core.ts";
 import { frontierEvidence } from "./env_adapter.ts";
 import { projectFrontierHistory, type FrontierMessage, type FrontierProjectionState } from "./reasoning_projection.ts";
 import { compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGraph, type PassResult } from "../../packages/cognitive-harness/src/layered_loop.ts";
@@ -46,6 +46,7 @@ type Request = {
   remaining_model_calls?: number | null;
   max_consults_per_evolution?: number;
   allowed_evolution_layers?: string[];
+  candidate_budget?: { evaluated: number; target: number };
   allow_evolution_continue?: boolean;
   pass_result?: PassResult;
   edit_mode?: "patch" | "rewrite";
@@ -75,10 +76,13 @@ const admitted = (item: Component) => !item.retired && item.status !== "dormant"
 const live = components.list().filter(admitted);
 const prime = { p1: request.prime_p1 !== false, p2: request.prime_p2 !== false,
   p3: request.prime_p3 !== false, p4: request.prime_p4 !== false };
-const orchestration = prime.p3 ? live.find(item => item.kind === "orchestration") : undefined;
+const allowedLayers = request.allowed_evolution_layers ?? ["L1", "L2", "L3", "L4", "L5"];
+// An empty publication mask freezes existing components. Nonempty masks also define layer ablations.
+const l5Enabled = prime.p3 && (allowedLayers.length === 0 || allowedLayers.includes("L5"));
+const orchestration = l5Enabled ? live.find(item => item.kind === "orchestration") : undefined;
 const loop = effectiveLoopSpec(orchestration && !isExecutablePolicy(orchestration.body) ? parseLoopSpec(orchestration.body) : undefined);
 const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" || kind === "skill" ? prime.p2
-  : kind === "orchestration" ? prime.p3 : prime.p4;
+  : kind === "orchestration" ? l5Enabled : prime.p4;
 const visible = live.filter(item => enabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")
   && (item.status !== "probation" || item.kind === "orchestration"));
 const toolRunner = `import ast,json,sys
@@ -127,6 +131,13 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   unitHooks?: { unitId: number; policyHash: string; checks: Record<string, { error: string; repairable: boolean; outputs: LoopView["outputs"] }>; outputs: LoopView["outputs"] };
   policyEvaluation?: { pass: number; hash: string; result: Record<string, unknown> };
   activeUse?: { source: ExactRef; refs: ExactRef[]; stage?: EffectivePolicy["stage"]; pipeline?: EffectivePolicy["pipeline"]; evolution?: EffectivePolicy["evolution"]; controls?: EffectivePolicy["controls"]; allowConsult?: boolean }; contextTokensPerByte?: number } : {};
+if (!l5Enabled) {
+  delete state.activeUse;
+  delete state.domainTrial;
+  delete state.policyEvaluation;
+  delete state.unitHooks;
+  if (state.lastReview?.applied.some(item => (item as { kind: string }).kind === "orchestration")) delete state.lastReview;
+}
 if (request.op === "precheck") {
   let error = "";
   let repairable = false;
@@ -225,7 +236,9 @@ async function evaluateFrontierPolicy(body: string, source: ExactRef, preview = 
       openUncheckedFindings: 0, noProgressStreak: state.noProgress ?? 0 },
     domainFacts: { valid: feedback.valid === true,
       score: numberOrNull(feedback.score), bestScore: numberOrNull(feedback.raw_best_score ?? feedback.best_score),
-      improved: feedback.improved === true, candidateCount: Math.max(0, pass.pass - 1),
+      improved: feedback.improved === true,
+      candidateCount: request.candidate_budget?.evaluated ?? Math.max(0, pass.pass - 1),
+      candidateTarget: request.candidate_budget?.target ?? pass.max_iterations,
       metrics, lastFailureKind: typeof feedback.failure_kind === "string" ? feedback.failure_kind.slice(0, 80) : null,
       pairedRatioDelta: feedback.paired_evaluation === true && typeof feedback.relative_score === "number"
         ? feedback.relative_score - 1 : null,
@@ -237,6 +250,10 @@ async function evaluateFrontierPolicy(body: string, source: ExactRef, preview = 
       maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
 }
 if (request.op === "test_policy") {
+  if (!l5Enabled) {
+    process.stdout.write(JSON.stringify({ error: "action unavailable", model_calls: 0 }));
+    process.exit(0);
+  }
   try {
     const effective = await evaluateFrontierPolicy(request.policy_body ?? "",
       { kind: "orchestration", name: "preview", version: 0, hash: createHash("sha256").update(request.policy_body ?? "").digest("hex") }, true);
@@ -289,14 +306,22 @@ if (prime.p3 && request.op !== "propose" && request.feedback && Number(request.p
     failures: feedback.valid === false ? 1 : 0, surprises: 0, completed: false, no_progress: feedback.improved !== true,
     facts: [`candidate=${String(feedback.candidate ?? "unknown")}`, `valid=${String(feedback.valid)}`, `score=${String(feedback.score)}`] };
   const evidence = frontierEvidence({ ...feedback, task: request.task }, baseResult.new_states > 0);
-  const settled = settleEvidence(evidence, baseResult.pass, loop, graph, state.noProgress ?? 0);
-  const streak = baseResult.executed ? settled.streak : state.noProgress ?? 0;
-  const result: PassResult = { ...baseResult, no_progress: streak > 0 };
+  const streak = baseResult.executed ? evidence.progressed ? 0 : (state.noProgress ?? 0) + 1 : state.noProgress ?? 0;
+  const result: PassResult = { ...baseResult, max_iterations: baseResult.max_iterations ?? loop.max_iterations!,
+    facts: baseResult.facts ?? evidence.facts, no_progress: streak > 0 };
+  const budgetResult = request.candidate_budget
+    ? { ...result, pass: request.candidate_budget.evaluated, max_iterations: request.candidate_budget.target }
+    : result;
+  const settled = settleLoopPass(budgetResult, loop, graph, streak, {
+    budgetExhausted: request.remaining_model_calls != null && request.remaining_model_calls <= 0,
+    timeExhausted: wallLeft() <= 0,
+  });
   graph = settled.graph;
   state.graph = graph;
   state.pass = baseResult.pass;
   state.noProgress = streak;
-  settlement = { result, decision: settled.decision, phase: graph.phase, evidence };
+  settlement = { result, decision: settled.decision, phase: graph.phase, evidence,
+    ...(request.candidate_budget ? { candidate_budget: request.candidate_budget } : {}) };
   state.settlement = settlement;
 }
 
@@ -344,7 +369,7 @@ if (request.op === "settle") {
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: "rolled_back", source }) + "\n");
     } else if (trial.verdict) appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: trial.verdict, source: trial.trial.source }) + "\n");
   }
-  const activeOrchestration = prime.p3 ? components.list("orchestration").find(admitted) : undefined;
+  const activeOrchestration = l5Enabled ? components.list("orchestration").find(admitted) : undefined;
   if (activeOrchestration && isExecutablePolicy(activeOrchestration.body) && request.feedback && request.pass_result) {
     try {
       if (state.policyEvaluation?.pass === request.pass_result.pass && state.policyEvaluation.hash === activeOrchestration.hash) {
@@ -378,7 +403,6 @@ if (request.op === "settle") {
 }
 
 
-const allowedLayers = request.allowed_evolution_layers ?? ["L1", "L2", "L3", "L4", "L5"];
 const carrierLayers = {
   tool: ["L1"], memory: ["L2"], prompt: ["L3", "L4"], skill: ["L3", "L4"],
   subagent: ["L4"], orchestration: ["L5"],
@@ -386,6 +410,16 @@ const carrierLayers = {
 const kinds = Object.keys(carrierLayers) as Kind[];
 const permittedLayers = (kind: Kind) => enabled(kind)
   ? (carrierLayers[kind] as readonly string[]).filter(layer => allowedLayers.includes(layer)) : [];
+const carrierPurpose: Record<Kind, string> = {
+  tool: "replaces repeated deterministic work with Python; test_tool checks it, run_tool uses it.",
+  memory: "retains evidence and excluded hypotheses in later candidates' live context.",
+  skill: "saves a reusable procedure; read_component retrieves it and run_skill applies it.",
+  subagent: "provides an independent analysis role; consult returns its same-model assessment to the parent.",
+  prompt: "keeps reusable guidance or templates in later system context through live injection.",
+  orchestration: "selects authored components and arranges checks, consultation, stages and review cadence.",
+};
+const carrierPurposes = kinds.filter(kind => permittedLayers(kind).length)
+  .map(kind => `${kind} ${carrierPurpose[kind]}`).join("\n");
 const changeSchema = `Changes: add/revise {op,kind,name,body,summary?,layer?}; retire {op,kind,name}; restore {op,kind,name,version}. Names match [a-z][a-z0-9_]{0,40}; skill needs a one-line summary. Allowed layers (first is default): ${kinds.flatMap(kind => {
   const layers = permittedLayers(kind);
   return layers.length ? [`${kind}=${layers.join("/")}`] : [];
@@ -426,7 +460,7 @@ const actionExamples = [
     ? [`Try a tool without publishing: ${JSON.stringify({ action: { op: "test_tool", name: "sample_count",
       body: 'def sample_count(args):\n    return len(args["samples"])', args: { samples: [1, 2] } } })}.
 Use the same one-object function contract; top-level calculation imports and literal constants are supported.`] : []),
-  ...(request.op === "evolve" && prime.p3 && request.pass_result
+  ...(request.op === "evolve" && l5Enabled && request.pass_result
     ? ['Preview executable orchestration against the current settled unit: {"action":{"op":"test_policy","body":"// loop-policy-ts-v1..."}}.'] : []),
   ...(request.op === "evolve" && prime.p4
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
@@ -452,28 +486,39 @@ const candidateFormat = request.edit_mode === "patch"
   : 'Candidate JSON: {"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits, or {"code":"complete replacement program"} for a full submission. An optional "decision" string can carry the hypothesis, expected result, and unresolved questions into later attempts.';
 const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
 const decisionFacts = [
-  `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
-  `phase=${graph.phase}`,
+  `scored_unit_index=${state.pass ?? 0}`,
+  ...(request.candidate_budget ? [`evaluated_candidates=${request.candidate_budget.evaluated}/${request.candidate_budget.target}`] : []),
+  ...(l5Enabled ? [`phase=${graph.phase}`] : []),
   `no_progress_streak=${state.noProgress ?? 0}`,
   `remaining_model_calls=${request.remaining_model_calls ?? "unmetered"}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
 ].join("; ");
-const minimalPolicy = prime.p3 && allowedLayers.includes("L5") ? `
-Optional executable L5 (full ABI: read_context guide/orchestration):
+const minimalPolicy = l5Enabled ? `
+Optional L5 using your authored checker/role (ABI and full example at guide/orchestration):
+\x60\x60\x60ts
 // loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
 export function initialState(){return null;}
-export function reduce(e:LoopEvent,s:null,v:LoopView):PolicyResult{return {state:s,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:2,maxRounds:1}}};}
-use:{} inherits eligible components; [] deselects. pipeline.precheck: selected tools accept {code}, return {ok,error}; beforeUnit accepts {code,history}, skills bind one selected tool:name; consult needs offered role, allowConsult and budget.` : "";
+export function reduce(e:LoopEvent,s:null,v:LoopView):PolicyResult {
+ const t=v.components.find(c=>c.kind==="tool"&&c.name==="checker");
+ const r=v.components.find(c=>c.kind==="subagent");
+ return {state:s,policy:{flow:{onSettle:"inherit"},use:{tools:{componentAllow:t?[t.name]:[]},subagent:{offer:r?[r.name]:[]}},
+ stage:{name:"VERIFY",directive:"Compare the public evidence before choosing the next edit."},
+ pipeline:{...(t?{precheck:{tools:[t.name],maxRepairs:1}}:{}),...(r&&(v.budget.callsLeft??Infinity)>1?{consult:{name:r.name,question:"Which evidence distinguishes the hypotheses?"}}:{})},
+ controls:{allowConsult:true},evolution:{everyNUnits:2,maxRounds:1}}};
+}
+\x60\x60\x60
+Checker contract accepts {code}, returns {ok,error}. Omitted use selections inherit; [] deselects. beforeUnit skills require one selected tool:name binding. Host permissions and budgets apply.` : "";
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review evidence to improve later decisions or replace repeated work. Keep deliberation brief; return executable changes or an empty changes array.
+Maintain reusable harness components. Put next-candidate edits or parameter suggestions in decision, which reaches the next propose. Component bodies hold reusable knowledge, calculations, procedures, guidance or controls; code and templates are welcome. Keep deliberation brief.
 Review inputs:
-The fixed task header, compact History, latest details, Current LoopSpec and active components are public evidence. Read omitted context by its ref.
+The fixed task header, compact History, latest details, ${l5Enabled ? "Current LoopSpec and " : ""}active components are public evidence. Read omitted context by its ref.
 Output:
 {"changes":[]} ends this review. ${changeSchema} Group related changes; optional "decision" preserves a short hypothesis. "continue":true requests one follow-up only after new test or dependency-repair evidence, if the host allows it. One JSON reply per turn.
 ${actionGuide}
+${carrierPurposes}
 Read full examples at guide/components. Context also accepts history/N and review/id.
 ${minimalPolicy}
 Evolution path:
@@ -501,7 +546,7 @@ function recordUse(ref: ExactRef, use?: string, failure?: string, read = false) 
   const id = `${ref.kind}/${ref.name}@v${ref.version}`;
   if (use && !used.includes(id)) used.push(id);
 }
-const method = prime.p3 && loop.method ? selected.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
+const method = l5Enabled && loop.method ? selected.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
 const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
 const settledContext = request.history ? "" : episodeStore.render(900, "history.jsonl");
 const details = request.history_format === "compact-v1" ? {
@@ -515,11 +560,12 @@ const details = request.history_format === "compact-v1" ? {
 } : request.feedback;
 const useFeedback = request.component_feedback && Object.keys(request.component_feedback).length
   ? `\n\nCandidate component feedback (causal effect unknown; history/N has full receipts):\n${JSON.stringify(request.component_feedback)}` : "";
+const { max_iterations: _legacyLoopIterations, ...policySettings } = loop;
 const user = request.op === "propose"
-  ? `Current best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history || settledContext}\n\nActive harness:\n${componentText}${state.lastReview?.decision ? `\n\nLast review decision: ${state.lastReview.decision}` : ""}\n\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.`
-  : `Current public candidate:\n${request.code ?? "not supplied"}\n\nLatest authoritative evaluator details:\n${JSON.stringify(details)}${useFeedback}\n\nPass settlement:\n${JSON.stringify({ decision: (settlement as any)?.decision })}\n\nDecision facts: ${decisionFacts}\n\nStrategy review:\n${strategyReview}\n\nHistory:\n${request.history || "history.jsonl retained; read_context retrieves public history/N"}\n\nPipeline receipts:\n${JSON.stringify(boundedOutputs(request.prior_outputs ?? {}))}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.lastReview ? `\n\nPrevious review outcome: ${JSON.stringify(state.lastReview)}` : ""}${state.recovery ? `\n\nPrevious review failure: ${state.recovery}` : ""}`;
+  ? `Current best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history || settledContext}\n\nActive harness:\n${componentText}${state.lastReview?.decision ? `\n\nLast review decision: ${state.lastReview.decision}` : ""}${l5Enabled ? `\n\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.` : ""}`
+  : `Latest authoritative evaluator details:\n${JSON.stringify(details)}${useFeedback}\n\nDecision facts: ${decisionFacts}\nCandidate evaluations follow evaluated_candidates/target; scored_unit_index includes baseline and rejected units. Review turns are shown separately in Remaining turns.${l5Enabled ? `\n\nPass settlement:\n${JSON.stringify({ decision: (settlement as any)?.decision })}` : ""}\n\nStrategy review:\n${strategyReview}\n\nHistory:\n${request.history || "history.jsonl retained; read_context retrieves public history/N"}${l5Enabled ? `\n\nPipeline receipts:\n${JSON.stringify(boundedOutputs(request.prior_outputs ?? {}))}` : ""}\n\nActive harness:\n${componentText}${l5Enabled ? `\n\nCurrent LoopSpec settings (candidate limits are owned by the driver):\n${JSON.stringify(policySettings)}` : ""}${state.lastReview ? `\n\nPrevious review outcome: ${JSON.stringify(state.lastReview)}` : ""}${state.recovery ? `\n\nPrevious review failure: ${state.recovery}` : ""}\n\nCurrent public candidate (reference for reusable improvements):\n${request.code ?? "not supplied"}`;
 const contextSources: Record<string, string> = { ...request.context_sources, "guide/components": `${changeSchema}\n\n${carrierGuide}`,
-  ...(prime.p3 && allowedLayers.includes("L5") ? { "guide/orchestration": `${readFileSync(new URL("../../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8")}\n${policyExample}` } : {}),
+  ...(l5Enabled ? { "guide/orchestration": `${readFileSync(new URL("../../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8")}\n${policyExample}` } : {}),
   feedback: JSON.stringify(request.feedback ?? {}),
   ledger: JSON.stringify(factLedger.list({ scope: "frontier" })),
   episodes: JSON.stringify(episodeStore.list()),
@@ -535,7 +581,7 @@ projectedChars = projection.metrics.removedChars;
 if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warning}\n`);
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
 const systemMessage = { role: "system", content: request.op === "evolve" ? system
-  : `${system}\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nCarry key hypotheses, excluded alternatives, and the next expected result in a brief decision or a component.` };
+  : `${system}\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nCarry key hypotheses, excluded alternatives, and the next expected result in a brief decision.` };
 const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
 const prefix = [systemMessage, { role: "user", content: `Task:\n${request.task}` }];
 const messages: FrontierMessage[] = [...prefix, ...priorMessages, { role: "user", content: user }];
@@ -846,7 +892,7 @@ async function publishEvolution(changes: readonly unknown[]) {
           [`skill/${skill.name}`, `tool/${name}`]);
       }
     }
-    const orchestrationHeads = stagedLive.filter(item => item.kind === "orchestration");
+    const orchestrationHeads = l5Enabled ? stagedLive.filter(item => item.kind === "orchestration") : [];
     const activeHead = orchestrationHeads[0];
     for (const current of orchestrationHeads) {
       const spec = !isExecutablePolicy(current.body) ? parseLoopSpec(current.body) : undefined;
@@ -888,6 +934,7 @@ async function publishEvolution(changes: readonly unknown[]) {
 
 let publication: Awaited<ReturnType<typeof publishEvolution>> | undefined;
 let pendingChanges: unknown[] | undefined;
+let pendingDecision: string | undefined;
 let repairSlots: number[] = [];
 let submissionRepair = false;
 let dependencyRepair = false;
@@ -937,6 +984,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
     }
     if (request.op === "evolve" && !output.action) {
       if (pendingChanges) {
+        if (typeof output.decision !== "string" && pendingDecision !== undefined) output.decision = pendingDecision;
         if (!output.repairs || typeof output.repairs !== "object" || Array.isArray(output.repairs))
           throw Error("publication repair requires a repairs object keyed by failed change number");
         const repairs = output.repairs as Record<string, unknown>;
@@ -979,6 +1027,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
         if (!retry) throw Error(error);
         submissionRepair = true;
         pendingChanges = output.changes as unknown[];
+        pendingDecision = typeof output.decision === "string" ? output.decision : undefined;
         repairSlots = publication.failed;
         recoverySubmission = true;
         messages.push({ role: "user", content: `Publication rejected; zero changes were published.\n${error}\nKeep validated changes. Return {"repairs":{"N": corrected change or null to withdraw}} for exactly failed change numbers ${repairSlots.map(index => index + 1).join(", ")}.` });
@@ -1010,7 +1059,8 @@ for (let turn = 0; turn < maxTurns; turn++) {
           best_score: record.best_score, metrics: record.metrics, paired: record.paired,
           decision: record.decision, diagnostic: record.validation_diagnostic,
           receipts: record.action_receipts, shown: record.components_shown, used: record.components_used,
-          component_usage: record.component_usage, pipeline_outputs: record.orchestration_outputs, orchestration: record.orchestration,
+          component_usage: record.component_usage,
+          ...(l5Enabled ? { pipeline_outputs: record.orchestration_outputs, orchestration: record.orchestration } : {}),
         } : { applied: record.applied, decision: record.decision, receipts: record.action_receipts });
       }
       receipt = text === undefined ? { error: "unknown public context source", sources: Object.keys(contextSources), history: "history/N", reviews: "review/id" } : {
@@ -1023,7 +1073,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       || !/^[a-z][a-z0-9_]{0,40}$/.test(action.name) || !action.args || typeof action.args !== "object" || Array.isArray(action.args))
       receipt = { error: "test_tool requires a name, Python body and JSON object args" };
     else receipt = executeTool(action.body, action.name, action.args);
-  } else if (action.op === "test_policy" && request.op === "evolve" && prime.p3) {
+  } else if (action.op === "test_policy" && request.op === "evolve" && l5Enabled) {
     try {
       const effective = await evaluateFrontierPolicy(String(action.body ?? ""),
         { kind: "orchestration", name: "preview", version: 0, hash: createHash("sha256").update(String(action.body ?? "")).digest("hex") }, true);
@@ -1110,7 +1160,7 @@ if (!submitted) {
 }
 checkpointHistory();
 
-const orchestrationReceipt = request.op === "propose" ? {
+const orchestrationReceipt = request.op === "propose" && l5Enabled ? {
   ...(activeUse && state.activeUse ? { source: state.activeUse.source, resolved: activeUse, stage: state.activeUse.stage, evolution: state.activeUse.evolution, controls: state.activeUse.controls } : {}),
   phase: graph.phase, next_action: { unit: request.unit_id ?? state.cycle, op: "propose", code_hash: createHash("sha256").update(String(output.code)).digest("hex") },
 } : undefined;

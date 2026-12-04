@@ -1285,9 +1285,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(json.loads((Path(temporary) / "harness" / "runtime-state.json").read_text())["noProgress"], 2)
                 self.assertIn("Decision facts in the review input",
                     requests[0]["messages"][0]["content"])
-                self.assertIn("Decision facts: pass=1/4; phase=EXPLOIT; no_progress_streak=0; "
+                self.assertIn("Decision facts: scored_unit_index=1; phase=EXPLOIT; no_progress_streak=0; "
                     "remaining_model_calls=10; remaining_wall_seconds=unmetered", requests[0]["messages"][-1]["content"])
-                self.assertIn("Decision facts: pass=3/4; phase=REFRAME; no_progress_streak=2; "
+                self.assertIn("Decision facts: scored_unit_index=3; phase=REFRAME; no_progress_streak=2; "
                     "remaining_model_calls=10; remaining_wall_seconds=unmetered", requests[4]["messages"][-1]["content"])
                 final = invoke("propose", code="candidate 1")
                 self.assertEqual(final["code"], "candidate 2")
@@ -1598,8 +1598,12 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             thread.join()
 
     def test_evolution_arm_blocks_disallowed_layer_before_publication(self) -> None:
-        replies = iter([{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
-            "body": "try another path", "summary": "strategy", "layer": "L4"}]}])
+        replies = iter([
+            {"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
+                "body": "try another path", "summary": "strategy", "layer": "L4"}]},
+            {"changes": [{"op": "add", "kind": "orchestration", "name": "scheduler",
+                "body": '{"max_iterations": 5}', "summary": "scheduler", "layer": "L5"}]},
+        ])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -1618,18 +1622,23 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with tempfile.TemporaryDirectory() as temporary:
-                runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
-                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
-                    input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
-                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
-                        "max_tokens": 100, "remaining_model_calls": 1,
-                        "allowed_evolution_layers": ["L1", "L2", "L3"],
-                        "feedback": {"valid": True, "score": 1}}),
-                    text=True, capture_output=True, timeout=20)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("evolution layer disabled: L4", result.stderr)
-                self.assertFalse((Path(temporary) / "harness" / "components" / "memory" / "strategy").exists())
+            for layers, disabled, error in [
+                (["L1", "L2", "L3"], "L4", "evolution layer disabled: L4"),
+                (["L1", "L2", "L3", "L4"], "L5", "evolution disabled for orchestration"),
+            ]:
+                with self.subTest(disabled=disabled), tempfile.TemporaryDirectory() as temporary:
+                    runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
+                    result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
+                            "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                            "max_tokens": 100, "remaining_model_calls": 1,
+                            "allowed_evolution_layers": layers,
+                            "feedback": {"valid": True, "score": 1}}),
+                        text=True, capture_output=True, timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    heads = Path(temporary) / "harness/components/HEAD.json"
+                    self.assertFalse(heads.exists())
         finally:
             server.shutdown()
             server.server_close()
@@ -1746,7 +1755,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     self.assertEqual([line for line in prompt_lines if line in sections], sections)
                     self.assertIn("paired relative scores when available", prompts[-1])
                     self.assertIn("whether the expected action changed", prompts[-1])
-                    self.assertLessEqual(len(prompts[-1]), 3000)
+                    self.assertLessEqual(len(prompts[-1]), 4500 if "L5" in expected_layers else 3400)
                     self.assertIn("read_context", prompts[-1])
                     for kind, layer in expected_carriers.items():
                         self.assertIn(f"{kind}={layer}", prompts[-1])

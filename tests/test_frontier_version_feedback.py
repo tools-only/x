@@ -39,7 +39,7 @@ def test_published_versions_reach_next_review_with_evaluator_evidence(tmp_path):
             nonlocal proposals
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages = payload["messages"]
-            if "Review evidence" in messages[0]["content"]:
+            if "Maintain reusable harness components" in messages[0]["content"]:
                 reviews.append((list(evaluated), messages))
                 if len(reviews) == 1:
                     response = {"changes": [
