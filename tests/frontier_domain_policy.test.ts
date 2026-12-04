@@ -55,6 +55,10 @@ test("Frontier settle selects exact component versions for the next proposal", a
     assert.match(prompt, /selected hypothesis/);
     assert.match(prompt, /Current phase: VERIFY/);
     assert.doesNotMatch(prompt, /excluded hypothesis/);
+    assert.deepEqual(proposed.component_usage.find((item: any) => item.ref.name === "omitted").uses, []);
+    assert.equal(proposed.component_usage.find((item: any) => item.ref.name === "omitted").selected, false);
+    assert.equal(proposed.orchestration.source.hash, settled.domain_policy.ref.hash);
+    assert.equal(proposed.orchestration.stage.name, "VERIFY");
     assert.equal(proposed.shown.length, 2); // selected memory and orchestration
   } finally {
     server.close();

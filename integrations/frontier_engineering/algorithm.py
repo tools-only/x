@@ -16,7 +16,7 @@ from typing import Any
 from frontier_eval.algorithms.base import Algorithm
 from frontier_eval.tasks.base import Task
 
-from .context import compact_history, prepare_task_context
+from .context import compact_history, component_feedback, prepare_task_context
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,7 +101,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
         controls: dict[str, Any] = {}
         pipeline: dict[str, Any] = {}
         policy_evolution: dict[str, Any] | None = None
-        last_evolution_index = -1
+        last_evolution_index = -1 if self.cfg.algorithm.get("evolution_every_n_units") == 1 else 0
+        last_review_iteration = -1
+        seen_review_events: set[str] = set()
         no_progress_streak = 0
         stage_name: str | None = None
 
@@ -270,6 +272,36 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         failed_model_calls += 1
                         break
                     candidate.write_text(repaired["code"], encoding="utf-8")
+                    proposal.setdefault("receipts", []).extend(repaired.get("receipts") or [])
+                    for entry in repaired.get("component_usage") or []:
+                        previous = next((item for item in proposal.get("component_usage", []) if item["ref"] == entry["ref"]), None)
+                        if previous:
+                            previous["uses"] = sorted(set(previous["uses"] + entry["uses"]))
+                            previous["failures"].extend(entry["failures"])
+                        else:
+                            proposal.setdefault("component_usage", []).append(entry)
+
+            # Checker executions happen outside propose; attach their exact versions to the same scored unit.
+            for key, receipt in prior_outputs.items():
+                if not key.startswith("precheck/"):
+                    continue
+                ref = receipt["ref"]
+                entry = next((item for item in proposal.get("component_usage", []) if item["ref"] == ref), None)
+                if entry is None:
+                    entry = {"ref": ref, "shown": False, "selected": True, "reads": 0,
+                             "uses": [], "failures": [], "changed_action": "unknown"}
+                    proposal.setdefault("component_usage", []).append(entry)
+                for check_receipt in [receipt.get("firstCheck"), receipt]:
+                    if not check_receipt:
+                        continue
+                    if check_receipt["status"] in ("passed", "rejected") and "bound_invocation" not in entry["uses"]:
+                        entry["uses"].append("bound_invocation")
+                    if check_receipt["status"] != "passed":
+                        entry["failures"].append(check_receipt["summary"][:160])
+                if entry["uses"]:
+                    identifier = f"{ref['kind']}/{ref['name']}@v{ref['version']}"
+                    if identifier not in proposal.setdefault("used", []):
+                        proposal["used"].append(identifier)
 
             if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
                 raise RuntimeError("initial program changed during the experiment")
@@ -320,11 +352,17 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     public_metrics = entry
                 if len(public_metrics) >= 64:
                     break
+            if proposal.get("orchestration"):
+                action_receipt = proposal["orchestration"]["next_action"]
+                action_receipt["proposal_code_hash"] = action_receipt["code_hash"]
+                action_receipt["code_hash"] = hashlib.sha256(candidate.read_bytes()).hexdigest()
             event = {"kind": "baseline" if index == 0 else "precheck_rejection" if precheck_error else "candidate_evaluation", "metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
                      "validation_diagnostic": precheck_error or diagnostic, "paired": comparison,
                      "failure_kind": "precheck" if precheck_error else "evaluation" if not valid else None,
                      "orchestration_outputs": prior_outputs,
+                     "component_usage": proposal.get("component_usage", []),
+                     "orchestration": proposal.get("orchestration"),
                      "parent": str(parent) if index else None,
                      "score": score if math.isfinite(score) else None, "best_score": best_score, "improved": improved, "model_calls": model_calls,
                      "proposal_usage": proposal.get("usage") if index else None,
@@ -348,6 +386,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "history_format": "compact-v1", "context_sources": context_sources,
                                "code": candidate.read_text(encoding="utf-8"),
                                "feedback": feedback, "prior_outputs": prior_outputs,
+                               "component_feedback": component_feedback(history, last_review_iteration),
                                "candidate_ids": [Path(entry["path"]).stem for entry in archive], "history": compact_history(history, latest_iteration=index),
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                                "max_tokens": int(self.cfg.algorithm.get("evolution_max_tokens", self.cfg.llm.max_tokens)),
@@ -385,25 +424,42 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     sink.write(json.dumps({"kind": "domain_policy", "after_iteration": index,
                         "source": domain_policy.get("source"), "version": domain_policy.get("version"),
                         "controls": controls, "evolution": policy_evolution,
-                        "stage": domain_policy.get("stage"), "pipeline": pipeline}) + "\n")
+                        "stage": domain_policy.get("stage"), "pipeline": pipeline,
+                        "ref": domain_policy.get("ref"), "resolved": domain_policy.get("resolved")}) + "\n")
             else:
                 controls = {}
                 pipeline = {}
                 policy_evolution = None
+            # Default reviews happen between evaluated candidates, with novel failures waking early.
+            event_keys = set()
+            if not valid:
+                event_keys.add("invalid/" + (precheck_error or diagnostic or str(event["failure_kind"])))
+            for entry in event.get("component_usage") or []:
+                for failure in entry["failures"]:
+                    event_keys.add(json.dumps([entry["ref"], failure], sort_keys=True))
+            for receipt in prior_outputs.values():
+                if receipt.get("status") == "error":
+                    event_keys.add(json.dumps([receipt.get("ref"), receipt.get("summary")], sort_keys=True))
+            if no_progress_streak >= 3:
+                event_keys.add("stagnation/" + str(best_score))
             if policy_evolution is not None:
                 interval = policy_evolution.get("everyNUnits", 1)
                 events = policy_evolution.get("onEvents") or []
                 wake = (not valid and "invalid" in events or
                     no_progress_streak >= 2 and "no_progress" in events or
-                    budget - model_calls <= 2 and "budget_low" in events or
+                    math.isfinite(budget) and budget - model_calls <= 2 and "budget_low" in events or
                     stage_shift and "stage_shift" in events)
-                due = interval > 0 and evaluated_candidates - last_evolution_index >= interval or wake
-                if not due or policy_evolution.get("maxRounds") == 0:
-                    evolution_payload["op"] = "settle"
-                with history.open("a", encoding="utf-8") as sink:
-                    sink.write(json.dumps({"kind": "orchestration.cadence", "after_iteration": index,
-                        "due": bool(due), "next_operation": evolution_payload["op"],
-                        "reason": "event" if wake else "interval" if due else "not_due"}) + "\n")
+            else:
+                interval = max(0, int(self.cfg.algorithm.get("evolution_every_n_units", 3)))
+                wake = index > 0 and bool(event_keys - seen_review_events)
+            due = interval > 0 and evaluated_candidates - last_evolution_index >= interval or wake
+            if not due or (policy_evolution or {}).get("maxRounds") == 0:
+                evolution_payload["op"] = "settle"
+            with history.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps({"kind": "orchestration.cadence", "after_iteration": index,
+                    "source": "L5" if policy_evolution is not None else "default",
+                    "due": bool(due), "next_operation": evolution_payload["op"],
+                    "reason": "event" if wake else "interval" if due else "not_due"}) + "\n")
             evolution_payload["allow_consult"] = controls.get("allowConsult", True)
             if evolution_payload["op"] == "settle":
                 continue
@@ -436,6 +492,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 if evolution_payload["op"] == "evolve":
                     calls, recorded_usage = account_attempt()
                     last_evolution_index = evaluated_candidates
+                    last_review_iteration = index
+                    seen_review_events.update(event_keys)
                     if evolution.get("error"):
                         failed_model_calls += 1
                         with history.open("a", encoding="utf-8") as sink:
@@ -453,12 +511,13 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "round": evolution_round,
                             "applied": applied, "loop": loop,
                             "continuation_stop": evolution.get("continuation_stop"),
+                            "continuation_evidence": evolution.get("continuation_evidence", []),
                             "settlement": evolution.get("settlement"), "model_calls": model_calls,
                             "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
-                            "action_receipts": evolution.get("receipts"), "review_id": evolution.get("review_id"),
+                            "action_receipts": evolution.get("receipts"), "component_usage": evolution.get("component_usage"), "review_id": evolution.get("review_id"),
                             "decision": evolution.get("decision"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
                             "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
-                if not applied or not evolution.get("continue_evolution") or evolution_round == review_limit:
+                if not applied or not evolution.get("continue_evolution") or not evolution.get("continuation_evidence") or evolution_round == review_limit:
                     break
                 evolution_payload["history"] = compact_history(history, latest_iteration=index)
 

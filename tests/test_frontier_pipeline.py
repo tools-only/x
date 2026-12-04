@@ -1,6 +1,7 @@
 """Real driver → Node → bwrap wiring, with a scripted HTTP model and mock scorer."""
 from __future__ import annotations
 
+import hashlib
 import asyncio
 import importlib
 import json
@@ -93,6 +94,8 @@ c.reflect("add","orchestration","pipeline",{json.dumps(policy)});"""
                 check = last["orchestration_outputs"]["precheck/guard"]
                 self.assertEqual(check["status"], "passed")
                 self.assertEqual(check["firstCheck"]["status"], "rejected")
+                self.assertEqual(last["orchestration"]["next_action"]["code_hash"], hashlib.sha256(b"4").hexdigest())
+                self.assertEqual(last["orchestration"]["next_action"]["proposal_code_hash"], hashlib.sha256(b"1").hexdigest())
         finally:
             server.shutdown()
             server.server_close()

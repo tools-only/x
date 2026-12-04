@@ -270,6 +270,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## C. 在线研究与父子通信
 
+2026-12-04 Frontier 第二批：精确版本使用回执与公开评分已自动进入下一 evolve；生产 driver/Node/bwrap 的脚本 provider 和测试 scorer 验证可达。真实自主消费、父子总成本与连续性仍未验证，C/D待办继续开放。见 [变更记录](plans/2026-12-04-frontier-version-feedback-cadence.md)。
+
 用户提出：child 请求探索动作，由父 Agent 转发；父子可通过完整、压缩或局部公开状态通信，构造不同研究条件。runtime broker/lease 是讨论中的候选实现，尚未选定。
 
 - [ ] 比较逐步审批、结构化 probe 转发和有界 research lease 的成本与自治程度。

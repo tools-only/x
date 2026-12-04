@@ -128,6 +128,13 @@ export function reduce(_e:unknown,s:null,v:LoopView):PolicyResult{return {state:
       assert.match(JSON.stringify(requests[1]), /try value 4/);
       assert.match(JSON.stringify(requests[1]), /observed/);
       assert.equal(first.pipeline_outputs["skill/measure"].status, "ok");
+      assert.ok(first.used.includes("skill/measure@v1"));
+      assert.ok(first.used.includes("tool/prepare@v1"));
+      assert.ok(first.used.includes("subagent/reviewer@v1"));
+      assert.equal(first.orchestration.stage.name, "VERIFY");
+      assert.equal(first.orchestration.source.kind, "orchestration");
+      assert.ok(first.orchestration.next_action.code_hash);
+      assert.deepEqual(first.component_usage.find((item: any) => item.ref.name === "reviewer").uses, ["consult_parent_received"]);
       assert.equal(requests[0].model, requests[1].model);
       await invoke(root, { ...base, remaining_model_calls: 1 });
       assert.equal(requests.length, 3); // Parent retry reuses preparation and consult.
@@ -191,7 +198,10 @@ test("continued evolve retains action receipts until settlement or a new pass", 
     for await (const chunk of req) raw += chunk;
     requests.push(JSON.parse(raw));
     const index = requests.length;
-    const output = index === 1 ? { action: { op: "read_context", name: "task/detail" } }
+    const output = index === 1 ? { action: { op: "test_policy", body: `// loop-policy-ts-v1
+import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"inherit"}}};}` } }
       : index === 2 || index === 5 ? { changes: [{ op: index === 2 ? "add" : "revise",
           kind: "memory", name: "evidence", body: `version ${index}` }], continue: true }
       : index === 4 ? { code: "next candidate" }
@@ -203,13 +213,13 @@ test("continued evolve retains action receipts until settlement or a new pass", 
   try {
     const base = { op: "evolve", api_base: `http://127.0.0.1:${(server.address() as any).port}`,
       context_sources: { "task/detail": "CURRENT_ACTION_RECEIPT" },
-      remaining_model_calls: 3, max_turns: 2, pass_result: pass(1) };
+      remaining_model_calls: 3, max_turns: 2, feedback: { valid: true }, pass_result: pass(1) };
     const continued = await invoke(root, base);
     assert.equal(continued.continue_evolution, true);
     assert.ok(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve.length > 0);
     const empty = await invoke(root, base);
     assert.equal(empty.continue_evolution, false);
-    assert.match(JSON.stringify(requests[2].messages), /CURRENT_ACTION_RECEIPT/);
+    assert.match(JSON.stringify(requests[2].messages), /effective/);
     assert.match(JSON.stringify(requests[2].messages), /UNFINISHED_REVIEW_REASONING/);
     assert.deepEqual(JSON.parse(readFileSync(join(root, "harness/runtime-state.json"), "utf8")).histories.evolve, []);
     await invoke(root, { ...base, op: "propose", code: "initial" });
@@ -246,7 +256,7 @@ test("four exploration turns leave submission and partial repair within six unli
     assert.equal(result.model_calls, 6);
     assert.equal(result.usage.length, 6);
     assert.equal(result.receipts.length, 4);
-    assert.deepEqual(result.applied, [{ kind: "memory", name: "evidence", version: 1 }]);
+    assert.deepEqual(result.applied.map(({ hash, ...ref }) => ref), [{ kind: "memory", name: "evidence", version: 1 }]);
     assert.match(requests[0].messages.at(-1).content, /Remaining turns: 6; exploration actions: 4; model calls: unmetered/);
     assert.match(requests[4].messages.at(-1).content, /Remaining turns: 2; exploration actions: 0/);
     assert.match(requests[5].messages.at(-1).content, /skill\/method needs tool\/missing/);

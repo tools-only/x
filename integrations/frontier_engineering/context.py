@@ -101,3 +101,45 @@ def compact_history(path: Path, latest_iteration: int | None = None, max_chars: 
             selected.add(i)
             size += len(encoded[i]) + (len(selected) > 1)
     return "\n".join(encoded[i] for i in sorted(selected))
+
+
+def component_feedback(path: Path, after_iteration: int, max_chars: int = 3500) -> dict[str, Any]:
+    rows = [event for line in path.read_text(encoding="utf-8").splitlines()
+            if (event := json.loads(line)).get("candidate") and event["iteration"] > after_iteration]
+    if not rows or not any(row.get("component_usage") or row.get("orchestration") for row in rows):
+        return {}
+    feedback: dict[str, Any] = {"since": after_iteration, "history_refs": [f"history/{row['iteration']}" for row in rows[-12:]],
+                               "omitted": len(rows), "candidates": []}
+    ordered = [rows[-1], *reversed([row for row in rows[:-1] if not row["valid"]]), *reversed(rows[:-1])]
+    included: dict[int, dict[str, Any]] = {}
+    for row in ordered:
+        index = row["iteration"]
+        if index in included:
+            continue
+        components = sorted(row.get("component_usage", []), key=lambda item: (not item["failures"], not item["uses"]))
+        detail = {"history": f"history/{index}", "valid": row["valid"], "score": row["score"],
+                  "metrics": {}, "components": [], "other_components": len(components)}
+        trial = {**feedback, "candidates": [*included.values(), detail]}
+        if len(json.dumps(trial, ensure_ascii=False)) > max_chars:
+            continue
+        included[index] = detail
+        if row.get("orchestration"):
+            detail["orchestration"] = {key: value for key, value in row["orchestration"].items()
+                                       if key in ("source", "phase", "stage", "evolution", "next_action")}
+            if len(json.dumps(trial, ensure_ascii=False)) > max_chars:
+                del detail["orchestration"]
+        for key, value in row.get("metrics", {}).items():
+            if key in ("valid", "combined_score"):
+                continue
+            detail["metrics"][key] = value
+            if len(json.dumps(trial, ensure_ascii=False)) > max_chars:
+                del detail["metrics"][key]
+        for item in components:
+            detail["components"].append({**item, "version": f"{item['ref']['kind']}/{item['ref']['name']}@v{item['ref']['version']}"})
+            if len(json.dumps(trial, ensure_ascii=False)) > max_chars:
+                detail["components"].pop()
+            else:
+                detail["other_components"] -= 1
+    feedback["candidates"] = [included[index] for index in sorted(included)]
+    feedback["omitted"] -= len(included)
+    return feedback

@@ -57,6 +57,7 @@ type Request = {
   unit_id?: number;
   repair_diagnostic?: string;
   prior_outputs?: LoopView["outputs"];
+  component_feedback?: Record<string, unknown>;
 };
 
 const request = JSON.parse(readFileSync(0, "utf8")) as Request;
@@ -121,11 +122,11 @@ const factLedger = new FactLedger(join(request.root, "harness", "fact-ledger.jso
 const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: FrontierMessage[]; evolve: FrontierMessage[] }; projections?: { propose?: FrontierProjectionState; evolve?: FrontierProjectionState };
-  reviewPass?: number; lastReview?: { ref: string; applied: unknown[]; decision?: string; actions: number };
+  reviewPass?: number; reviewEvidence?: string[]; lastReview?: { ref: string; applied: unknown[]; decision?: string; actions: number };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number; trialSettledPass?: number; domainTrial?: DomainTrial;
   unitHooks?: { unitId: number; policyHash: string; checks: Record<string, { error: string; repairable: boolean; outputs: LoopView["outputs"] }>; outputs: LoopView["outputs"] };
   policyEvaluation?: { pass: number; hash: string; result: Record<string, unknown> };
-  activeUse?: { source: ExactRef; refs: ExactRef[]; stage?: EffectivePolicy["stage"]; pipeline?: EffectivePolicy["pipeline"]; allowConsult?: boolean }; contextTokensPerByte?: number } : {};
+  activeUse?: { source: ExactRef; refs: ExactRef[]; stage?: EffectivePolicy["stage"]; pipeline?: EffectivePolicy["pipeline"]; evolution?: EffectivePolicy["evolution"]; controls?: EffectivePolicy["controls"]; allowConsult?: boolean }; contextTokensPerByte?: number } : {};
 if (request.op === "precheck") {
   let error = "";
   let repairable = false;
@@ -265,6 +266,7 @@ state.cycle ??= 1;
 state.evolutionCycle ??= 1;
 if (request.op === "evolve") {
   const pass = request.pass_result?.pass ?? Number(request.feedback?.iteration ?? state.pass ?? 0);
+  if (state.reviewPass !== pass) state.reviewEvidence = [];
   if (state.reviewPass !== pass || histories.evolve.some(message => message.role === "cycleResult")) {
     histories.evolve.length = 0;
     delete state.projections.evolve;
@@ -353,10 +355,10 @@ if (request.op === "settle") {
       const controls = effective.controls ?? {};
       state.activeUse = { source: { kind: "orchestration", name: activeOrchestration.name,
         version: activeOrchestration.version, hash: activeOrchestration.hash },
-        stage: effective.stage, pipeline: effective.pipeline, allowConsult: controls.allowConsult === true,
+        stage: effective.stage, pipeline: effective.pipeline, evolution: effective.evolution, controls, allowConsult: controls.allowConsult === true,
         refs: [...effective.use.memory, ...effective.use.skill, ...effective.use.prompt,
           ...effective.use.tools.componentAllow, ...effective.use.subagent.offer] };
-      domainPolicy = { evolution: effective.evolution, controls, stage: effective.stage, pipeline: effective.pipeline, source: activeOrchestration.name, version: activeOrchestration.version };
+      domainPolicy = { evolution: effective.evolution, controls, stage: effective.stage, pipeline: effective.pipeline, source: activeOrchestration.name, version: activeOrchestration.version, ref: state.activeUse.source, resolved: state.activeUse.refs };
       state.policyEvaluation = { pass: request.pass_result.pass, hash: activeOrchestration.hash, result: domainPolicy };
       components.recordInvocation("orchestration", activeOrchestration.name, 0, request.pass_result.pass, { ok: true });
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration.policy", unit: request.pass_result.pass,
@@ -470,7 +472,7 @@ Review evidence to improve later decisions or replace repeated work. Keep delibe
 Review inputs:
 The fixed task header, compact History, latest details, Current LoopSpec and active components are public evidence. Read omitted context by its ref.
 Output:
-{"changes":[]} ends this review. ${changeSchema} Group related changes; optional "decision" preserves a short hypothesis. "continue":true requests one follow-up after published changes, if the host allows it. One JSON reply per turn.
+{"changes":[]} ends this review. ${changeSchema} Group related changes; optional "decision" preserves a short hypothesis. "continue":true requests one follow-up only after new test or dependency-repair evidence, if the host allows it. One JSON reply per turn.
 ${actionGuide}
 Read full examples at guide/components. Context also accepts history/N and review/id.
 ${minimalPolicy}
@@ -483,6 +485,22 @@ const activeUse = orchestration && state.activeUse?.source.hash === orchestratio
 const selected = request.op === "propose" && activeUse
   ? visible.filter(item => item.kind === "orchestration" || activeUse.some(ref => ref.kind === item.kind
     && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) : visible;
+const exactRef = ({ kind, name, version, hash }: ExactRef): ExactRef => ({ kind, name, version, hash });
+const componentUsage = live.filter(item => enabled(item.kind)).map(item => ({
+  ref: exactRef(item), shown: selected.includes(item), selected: selected.includes(item), reads: 0,
+  uses: [] as string[], failures: [] as string[], changed_action: "unknown",
+}));
+function recordUse(ref: ExactRef, use?: string, failure?: string, read = false) {
+  const entry = componentUsage.find(item => item.ref.kind === ref.kind && item.ref.name === ref.name
+    && item.ref.version === ref.version && item.ref.hash === ref.hash);
+  if (entry) {
+    if (read) entry.reads++;
+    if (use && !entry.uses.includes(use)) entry.uses.push(use);
+    if (failure && !entry.failures.includes(failure.slice(0, 160))) entry.failures.push(failure.slice(0, 160));
+  }
+  const id = `${ref.kind}/${ref.name}@v${ref.version}`;
+  if (use && !used.includes(id)) used.push(id);
+}
 const method = prime.p3 && loop.method ? selected.find(item => item.kind === "skill" && item.name === loop.method && admitSkill(item).admissible) : undefined;
 const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}] ${item.body}`).join("\n\n");
 const settledContext = request.history ? "" : episodeStore.render(900, "history.jsonl");
@@ -495,9 +513,11 @@ const details = request.history_format === "compact-v1" ? {
   receipts: (request.feedback?.action_receipts as unknown[] | undefined)?.length
     ? { ref: "feedback", count: (request.feedback!.action_receipts as unknown[]).length } : undefined,
 } : request.feedback;
+const useFeedback = request.component_feedback && Object.keys(request.component_feedback).length
+  ? `\n\nCandidate component feedback (causal effect unknown; history/N has full receipts):\n${JSON.stringify(request.component_feedback)}` : "";
 const user = request.op === "propose"
   ? `Current best program:\n${request.code}${request.repair_diagnostic ? `\n\nRepair this draft using the selected checker diagnostic; return only the necessary edits: ${request.repair_diagnostic}` : ""}\n\nEvaluated history:\n${request.history || settledContext}\n\nActive harness:\n${componentText}${state.lastReview?.decision ? `\n\nLast review decision: ${state.lastReview.decision}` : ""}\n\nCurrent phase: ${activeUse && state.activeUse?.stage ? `${state.activeUse.stage.name}: ${state.activeUse.stage.directive}` : graph.phase}; bound method: ${method?.body ?? "none"}.`
-  : `Current public candidate:\n${request.code ?? "not supplied"}\n\nLatest authoritative evaluator details:\n${JSON.stringify(details)}\n\nPass settlement:\n${JSON.stringify({ decision: (settlement as any)?.decision })}\n\nDecision facts: ${decisionFacts}\n\nStrategy review:\n${strategyReview}\n\nHistory:\n${request.history || "history.jsonl retained; read_context retrieves public history/N"}\n\nPipeline receipts:\n${JSON.stringify(boundedOutputs(request.prior_outputs ?? {}))}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.lastReview ? `\n\nPrevious review outcome: ${JSON.stringify(state.lastReview)}` : ""}${state.recovery ? `\n\nPrevious review failure: ${state.recovery}` : ""}`;
+  : `Current public candidate:\n${request.code ?? "not supplied"}\n\nLatest authoritative evaluator details:\n${JSON.stringify(details)}${useFeedback}\n\nPass settlement:\n${JSON.stringify({ decision: (settlement as any)?.decision })}\n\nDecision facts: ${decisionFacts}\n\nStrategy review:\n${strategyReview}\n\nHistory:\n${request.history || "history.jsonl retained; read_context retrieves public history/N"}\n\nPipeline receipts:\n${JSON.stringify(boundedOutputs(request.prior_outputs ?? {}))}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.lastReview ? `\n\nPrevious review outcome: ${JSON.stringify(state.lastReview)}` : ""}${state.recovery ? `\n\nPrevious review failure: ${state.recovery}` : ""}`;
 const contextSources: Record<string, string> = { ...request.context_sources, "guide/components": `${changeSchema}\n\n${carrierGuide}`,
   ...(prime.p3 && allowedLayers.includes("L5") ? { "guide/orchestration": `${readFileSync(new URL("../../packages/cognitive-harness/src/layered_orchestration_abi.d.ts", import.meta.url), "utf8")}\n${policyExample}` } : {}),
   feedback: JSON.stringify(request.feedback ?? {}),
@@ -589,6 +609,18 @@ async function callModel(input: typeof messages, scope: string = owner) {
     writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
     const started = Date.now();
     const reasoningEffort = recoverySubmission && scope === owner ? "low" : request.reasoning_effort;
+    if (request.op === "propose" && scope === owner) {
+      for (const item of selected.filter(item => item.kind === "memory" || item.kind === "prompt"))
+        recordUse(item, "live_injection");
+      if (method) recordUse(method, "live_injection");
+      for (const output of Object.values(boundedOutputs(pipelineOutputs))) {
+        const receipt = output as { ref: ExactRef; toolRef?: ExactRef; status: string; summary: string };
+        if (receipt.status === "ok") {
+          recordUse(receipt.ref, receipt.ref.kind === "subagent" ? "consult_parent_received" : receipt.ref.kind === "skill" ? "read" : "bound_invocation");
+          if (receipt.toolRef) recordUse(receipt.toolRef, "bound_invocation");
+        } else if (receipt.status === "error") recordUse(receipt.toolRef ?? receipt.ref, undefined, receipt.summary);
+      }
+    }
     try {
       const url = new URL(`${apiBase}/chat/completions`);
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
@@ -727,6 +759,7 @@ if (request.op === "propose" && !request.repair_diagnostic && activeUse && state
       writeFileSync(statePath, JSON.stringify(state));
       appendFileSync(tracePath, JSON.stringify({ kind: "orchestration.hook", policy: binding.source, stage: binding.stage,
         unit: unitId, output: unit.outputs[key] }) + "\n");
+      if (ref.kind === "skill") components.recordRead("skill", ref.name, 0, unitId);
       if (status === "ok" || status === "error") components.recordInvocation(ref.kind, ref.name, 0, unitId, { ok: status === "ok", witness: summary });
     }
     pipelineOutputs[key] = unit.outputs[key];
@@ -734,7 +767,7 @@ if (request.op === "propose" && !request.repair_diagnostic && activeUse && state
   messages.push({ role: "user", content: `Pipeline receipts: ${JSON.stringify(boundedOutputs(pipelineOutputs))}` });
 }
 async function publishEvolution(changes: readonly unknown[]) {
-  const applied: Array<{ kind: Kind; name: string; version: number }> = [];
+  const applied: Array<ExactRef> = [];
   const componentRoot = join(request.root, "harness", "components");
   const staging = join(request.root, "harness", "components-staging");
   const backup = join(request.root, "harness", "components-backup");
@@ -788,7 +821,7 @@ async function publishEvolution(changes: readonly unknown[]) {
             scope: item.scope === "local" ? "level" : "game",
           } : undefined);
         changed.set(`${kind}/${next.name}`, index);
-        applied.push({ kind, name: next.name, version: next.version });
+        applied.push(exactRef(next));
         if (kind === "orchestration" && !next.retired && authoring && isExecutablePolicy(next.body))
           stagedTrial = { source: { kind, name: next.name, version: next.version }, parentVersion,
             remaining: 2, startedPass: request.pass_result?.pass ?? 0,
@@ -857,6 +890,7 @@ let publication: Awaited<ReturnType<typeof publishEvolution>> | undefined;
 let pendingChanges: unknown[] | undefined;
 let repairSlots: number[] = [];
 let submissionRepair = false;
+let dependencyRepair = false;
 let submitted = false;
 const maxTurns = Math.max(1, Math.min(8, request.max_turns ?? (request.op === "evolve" ? 6 : 4)));
 for (let turn = 0; turn < maxTurns; turn++) {
@@ -938,6 +972,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       publication = await publishEvolution(output.changes as unknown[]);
       if (!publication.ok) {
         const error = publication.errors.join("\n");
+        dependencyRepair = publication.errors.some(error => /\bneeds\b|binding|selected tool/.test(error));
         const retry = !submissionRepair && turnsLeft >= 2 && modelCalls < callLimit && wallLeft() > 0;
         appendFileSync(tracePath, JSON.stringify({ kind: "publication_rejected", request_id: requestId,
           cycle: cycleId, call: modelCalls, error, retry }) + "\n");
@@ -975,6 +1010,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
           best_score: record.best_score, metrics: record.metrics, paired: record.paired,
           decision: record.decision, diagnostic: record.validation_diagnostic,
           receipts: record.action_receipts, shown: record.components_shown, used: record.components_used,
+          component_usage: record.component_usage, pipeline_outputs: record.orchestration_outputs, orchestration: record.orchestration,
         } : { applied: record.applied, decision: record.decision, receipts: record.action_receipts });
       }
       receipt = text === undefined ? { error: "unknown public context source", sources: Object.keys(contextSources), history: "history/N", reviews: "review/id" } : {
@@ -1007,7 +1043,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
         available: components.list(kind as Kind).map(({ kind, name, version, retired }) => ({ kind, name, version, retired })) };
       else {
         components.recordRead(item.kind, item.name, 0, Number(state.pass ?? 0));
-        used.push(`${item.kind}/${item.name}@v${item.version}`);
+        recordUse(item, item.kind === "skill" ? "read" : undefined, undefined, true);
         receipt = { kind: item.kind, name: item.name, version: item.version, body: item.body };
       }
     }
@@ -1021,7 +1057,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
       consults++;
       components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
-      used.push(`subagent/${item.name}@v${item.version}`);
+      recordUse(item, "consult_parent_received");
       receipt = { answer: answer.content };
     }
   } else if (action.op === "run_skill" && request.op === "propose" && !request.repair_diagnostic && prime.p2) {
@@ -1032,7 +1068,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       const answer = await callModel([{ role: "system", content: item.body },
         { role: "user", content: `${request.task}\nCurrent candidate:\n${request.code}\n${String(action.input).slice(0, 1000)}` }], "run_skill");
       components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: true });
-      used.push(`skill/${item.name}@v${item.version}`);
+      recordUse(item, "run_skill_parent_received");
       receipt = { answer: answer.content };
     }
   } else if (action.op === "run_tool" && request.op === "propose" && !request.repair_diagnostic && prime.p1) {
@@ -1045,9 +1081,9 @@ for (let turn = 0; turn < maxTurns; turn++) {
       const value = result.value;
       const failure = result.error ?? "";
       components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: !failure, witness: failure || undefined });
-      if (failure) receipt = { error: failure };
+      if (failure) { recordUse(item, undefined, failure); receipt = { error: failure }; }
       else {
-        used.push(`tool/${name}@v${item.version}`);
+        recordUse(item, "bound_invocation");
         receipt = { value };
       }
     }
@@ -1056,19 +1092,38 @@ for (let turn = 0; turn < maxTurns; turn++) {
     const targetKind = action.op === "consult" ? "subagent" : action.op === "run_skill" ? "skill" : action.op === "run_tool" ? "tool" : undefined;
     if (targetKind) receipt.available = selected.filter(item => item.kind === targetKind).map(({ kind, name, version }) => ({ kind, name, version }));
   }
-  receipts.push({ action, receipt });
+  const actionItem = action.op === "run_tool" ? components.current("tool", String(action.name))
+    : action.op === "run_skill" ? components.current("skill", String(action.name))
+    : action.op === "consult" ? components.current("subagent", String(action.name))
+    : action.op === "read_component" && ["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(String(action.kind))
+      ? components.current(action.kind as Kind, String(action.name)) : undefined;
+  receipts.push({ action, receipt, ...(actionItem && { ref: exactRef(actionItem) }) });
   messages.push({ role: "user", content: `Action receipt: ${JSON.stringify(receipt)}` });
   checkpointHistory();
 }
 if (!submitted) {
   checkpointHistory();
   process.stdout.write(JSON.stringify({ ...(request.op === "propose" ? { code: null } : { applied: [], continue_evolution: false }),
-    error: "action_exhausted", features: prime, shown: selected.map(item => item.id), used, receipts,
+    error: "action_exhausted", features: prime, shown: selected.map(item => item.id), used, receipts, component_usage: componentUsage,
     model_calls: modelCalls, projected_chars: projectedChars, usage }));
   process.exit(0);
 }
 checkpointHistory();
 
+const orchestrationReceipt = request.op === "propose" ? {
+  ...(activeUse && state.activeUse ? { source: state.activeUse.source, resolved: activeUse, stage: state.activeUse.stage, evolution: state.activeUse.evolution, controls: state.activeUse.controls } : {}),
+  phase: graph.phase, next_action: { unit: request.unit_id ?? state.cycle, op: "propose", code_hash: createHash("sha256").update(String(output.code)).digest("hex") },
+} : undefined;
+if (orchestrationReceipt?.source) recordUse(orchestrationReceipt.source, "resolved_candidate");
+const continuationEvidence = receipts.flatMap(({ action, receipt }) => {
+  const test = action as Record<string, unknown>;
+  return ["test_tool", "test_policy"].includes(String(test?.op)) && !(receipt as any)?.error
+    ? [{ op: test.op, hash: createHash("sha256").update(JSON.stringify([test, receipt])).digest("hex") }] : [];
+});
+if (request.op === "evolve" && dependencyRepair && publication?.ok && publication.applied.length)
+  continuationEvidence.push({ op: "dependency_repair", hash: createHash("sha256").update(JSON.stringify(publication.applied)).digest("hex") });
+const newEvidence = continuationEvidence.filter(item => !state.reviewEvidence?.includes(item.hash));
+state.reviewEvidence = [...new Set([...(state.reviewEvidence ?? []), ...newEvidence.map(item => item.hash)])];
 if (request.op === "evolve") {
   if (!publication?.ok) throw Error("evolution publication missing");
   const { applied, nextLoop, stagedTrial } = publication;
@@ -1082,7 +1137,8 @@ if (request.op === "evolve") {
     : output.continue !== true ? "model_finished"
     : request.allow_evolution_continue === false ? "round_limit"
     : modelCalls >= callLimit
-      || (request.max_wall_ms != null && request.max_wall_ms <= Date.now() - runtimeStarted) ? "budget" : undefined;
+      || (request.max_wall_ms != null && request.max_wall_ms <= Date.now() - runtimeStarted) ? "budget"
+    : !newEvidence.length ? "no_new_evidence" : undefined;
   if (continuationStop) {
     transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
       content: JSON.stringify({ applied }) });
@@ -1094,8 +1150,8 @@ if (request.op === "evolve") {
     ...(typeof output.decision === "string" ? { decision: output.decision.slice(0, 512) } : {}), actions: receipts.length };
   state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
   delete state.recovery;
-  process.stdout.write(JSON.stringify({ applied, review_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, continue_evolution: !continuationStop, continuation_stop: continuationStop, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ applied, review_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, continue_evolution: !continuationStop, continuation_stop: continuationStop, continuation_evidence: newEvidence, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, component_usage: componentUsage, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 } else {
-  process.stdout.write(JSON.stringify({ code: output.code, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  process.stdout.write(JSON.stringify({ code: output.code, orchestration: orchestrationReceipt, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, component_usage: componentUsage, pipeline_outputs: boundedOutputs(pipelineOutputs), model_calls: modelCalls, projected_chars: projectedChars, usage }));
 }
 writeFileSync(statePath, JSON.stringify(state));

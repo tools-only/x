@@ -37,7 +37,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=3, evolution_arm="full"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=3, evolution_arm="full"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
             calls: list[dict] = []
             evaluations: list[str] = []
@@ -92,7 +92,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=2, evolution_arm="fixed"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=2, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
             attempts = 0
 
@@ -139,7 +139,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_arm="fixed"),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=None, evolution_arm="fixed"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 proposals = []
                 settlements = []
@@ -188,7 +188,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=2, evolution_arm="fixed"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=2, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=256))
             attempts = 0
 
@@ -210,6 +210,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             with patch.object(runner, "_runtime", side_effect=runtime):
                 asyncio.run(runner.run(task))
             rows = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+            rows = [row for row in rows if row.get("kind") != "orchestration.cadence"]
             self.assertEqual(rows[1]["kind"], "protocol_failure")
             self.assertEqual(rows[1]["error"], "action_exhausted")
             self.assertEqual(rows[1]["receipts"][0]["action"]["op"], "read_component")
@@ -235,7 +236,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=1, max_model_calls=3, evolution_arm="full"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=3, evolution_arm="full"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=256))
             receipt = {"action": {"op": "read_component", "name": "missing"},
                 "receipt": {"error": "component unavailable"}}
@@ -256,6 +257,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             with patch.object(runner, "_runtime", side_effect=runtime):
                 asyncio.run(runner.run(task))
             rows = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+            rows = [row for row in rows if row.get("kind") != "orchestration.cadence"]
             failures = [row for row in rows if row.get("kind") == "protocol_failure"]
             self.assertEqual(len(failures), 1)
             self.assertEqual(failures[0]["operation"], "evolve")
@@ -571,7 +573,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=1, max_model_calls=1, evolution_arm="fixed"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=1, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused",
                     max_tokens=32768, context_window_tokens=102400))
             proposals: list[dict] = []
@@ -611,7 +613,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=2, evolution_arm="fixed"),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=2, evolution_arm="fixed"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
                 evaluated, checked, settled = [], [], []
 
@@ -624,7 +626,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         checked.append(payload["code"])
                         ok = payload["code"] == "2" and repaired_ok
                         return {"error": "" if ok else "fix draft", "repairable": not ok,
-                            "outputs": {"precheck/guard": {"status": "passed" if ok else "rejected"}}}
+                            "outputs": {"precheck/guard": {"ref": {"kind": "tool", "name": "guard", "version": 1, "hash": "guard-v1"}, "summary": "" if ok else "fix draft", "status": "passed" if ok else "rejected"}}}
                     attempt = root / "run/harness/runtime-attempt.json"
                     attempt.parent.mkdir(parents=True, exist_ok=True)
                     attempt.write_text('{"model_calls":1,"usage":[]}')
@@ -665,7 +667,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=4, evolution_arm="full"),
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=4, evolution_arm="full"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
             reviews = []
 
@@ -704,7 +706,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_arm="full",
+                algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=None, evolution_arm="full",
                     evolution_start_after=1, evolution_max_tokens=4096,
                     evolution_reasoning_effort="low", evolution_timeout=90),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused",
@@ -754,7 +756,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, max_model_calls=None, evolution_start_after=1),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=2, max_model_calls=None, evolution_start_after=1),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=512))
                 model_ops, continuation = [], []
 
@@ -770,7 +772,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         self.assertLess(len(continuation), len(expected), "review consumed another candidate's time")
                         continuation.append(payload.get("allow_evolution_continue"))
                         return {"loop": {}, "applied": [{"kind": "memory"}] if publish else [],
-                                "continue_evolution": True, "decision": "evaluate before reviewing again"}
+                                "continue_evolution": True, "continuation_evidence": [{"op": "test_tool"}], "decision": "evaluate before reviewing again"}
                     return {"code": str(model_ops.count("propose"))}
 
                 task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
@@ -831,8 +833,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
                     evaluate_program=lambda path: {"valid": 1, "combined_score": int(path.read_text())})
                 for configured_algo, expected_timeout_ms in (
-                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full"), 60000),
-                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full", evolution_timeout=450), 450000),
+                    (AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=2, evolution_arm="full"), 60000),
+                    (AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=2, evolution_arm="full", evolution_timeout=450), 450000),
                 ):
                     runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                     runner.repo_root = root
@@ -1458,7 +1460,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 history = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len([row for row in history if row.get("valid")]), 4)
                 self.assertEqual([row["after_iteration"] for row in history if row.get("kind") == "harness_evolution"], [0, 1, 2])
-                self.assertEqual(history[-1]["components_shown"], ["orchestration/current"])
+                self.assertEqual(next(row for row in reversed(history) if row.get("candidate"))["components_shown"], ["orchestration/current"])
                 self.assertEqual(len(model_inputs), 6)
                 self.assertIn("preserve validity", model_inputs[1])
                 self.assertIn("max_actions_per_pass", model_inputs[1])
@@ -1510,7 +1512,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=2),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -1529,7 +1531,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(result["model_calls"], 4)
                 history = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len([row for row in history if row.get("kind") == "harness_evolution"]), 2)
-                self.assertEqual(history[-1]["components_shown"], ["orchestration/current"])
+                self.assertEqual(next(row for row in reversed(history) if row.get("candidate"))["components_shown"], ["orchestration/current"])
         finally:
             server.shutdown()
             server.server_close()
@@ -1579,13 +1581,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
                 feedback = {"valid": True, "score": 1, "improved": True}
                 first = invoke("evolve", feedback=feedback)
-                self.assertEqual(first["applied"], [{"kind": "prompt", "name": "strategy", "version": 1}])
+                self.assertEqual([{key: value for key, value in item.items() if key != "hash"} for item in first["applied"]], [{"kind": "prompt", "name": "strategy", "version": 1}])
                 self.assertIn("Latest authoritative evaluator details", prompts[0])
                 self.assertIn("Current LoopSpec", prompts[0])
                 invoke("propose", code="base")
                 self.assertIn("Test one change", prompts[1])
                 second = invoke("evolve", feedback={**feedback, "iteration": 1, "improved": False})
-                self.assertEqual(second["applied"], [{"kind": "orchestration", "name": "current", "version": 1}])
+                self.assertEqual([{key: value for key, value in item.items() if key != "hash"} for item in second["applied"]], [{"kind": "orchestration", "name": "current", "version": 1}])
                 proposal = invoke("propose", code="candidate one")
                 self.assertEqual(proposal["code"], "candidate two")
                 self.assertIn("test a different bottleneck", prompts[-1])
@@ -1869,7 +1871,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=3, max_model_calls=6),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=3, max_model_calls=6),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -1887,7 +1889,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 changes = [row for row in history if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["after_iteration"] for row in changes], [0, 1, 2])
                 self.assertEqual([row["applied"][0]["kind"] for row in changes[:2]], ["prompt", "orchestration"])
-                self.assertEqual(history[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
+                self.assertEqual(next(row for row in reversed(history) if row.get("candidate"))["components_shown"], ["prompt/strategy", "orchestration/current"])
                 self.assertIn("Current phase: REFRAME", prompts[3])
                 self.assertEqual(len(prompts), 6)
         finally:
@@ -2036,6 +2038,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
         replies = iter([
+            {"action": {"op": "test_policy", "body": '// loop-policy-ts-v1\nimport type {PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"inherit"}}};}'}},
             {"changes": [{"op": "add", "kind": "prompt", "name": "strategy", "body": "test a smaller input",
                 "summary": "strategy", "layer": "L4"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
@@ -2067,7 +2070,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=3),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=4),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -2085,8 +2088,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 changes = [row for row in history if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["after_iteration"] for row in changes], [0, 0])
                 self.assertEqual([row["applied"][0]["kind"] for row in changes], ["prompt", "orchestration"])
-                self.assertEqual(history[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
-                self.assertEqual(json.loads((root / "run" / "result.json").read_text())["model_calls"], 3)
+                self.assertEqual(next(row for row in reversed(history) if row.get("candidate"))["components_shown"], ["prompt/strategy", "orchestration/current"])
+                self.assertEqual(json.loads((root / "run" / "result.json").read_text())["model_calls"], 4)
         finally:
             server.shutdown()
             server.server_close()
@@ -2141,7 +2144,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             "frontier_eval.tasks.base": task_base})
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
-        replies = iter([{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
+        replies = iter([
+            {"action": {"op": "test_policy", "body": '// loop-policy-ts-v1\nimport type {PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"inherit"}}};}'}},{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
             "body": "test another route", "layer": "L4"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"new route","mode":"REFRAME"}', "layer": "L5"}], "continue": True},
@@ -2171,7 +2175,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 initial.parent.mkdir()
                 initial.write_text("0")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=None),
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=None),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -2189,10 +2193,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 reviews = [row for row in rows if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["round"] for row in reviews], [1, 2])
                 self.assertEqual(reviews[-1]["continuation_stop"], "round_limit")
-                self.assertEqual(rows[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
+                self.assertEqual(next(row for row in reversed(rows) if row.get("candidate"))["components_shown"], ["prompt/strategy", "orchestration/current"])
                 result = json.loads((root / "run" / "result.json").read_text())
                 self.assertTrue(result["completed"])
-                self.assertEqual(result["model_calls"], 3)
+                self.assertEqual(result["model_calls"], 4)
         finally:
             server.shutdown()
             server.server_close()
@@ -2257,7 +2261,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     assertTrue = self.assertTrue
 
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=1, max_wall_seconds=40,
+                    algorithm=AttrDict(evolution_every_n_units=1, iterations=1, max_model_calls=1, max_wall_seconds=40,
                         pi_cli=str(Path(__file__).resolve().parents[1] / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=100, timeout=10, reasoning_effort="low"))
