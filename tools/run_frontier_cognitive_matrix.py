@@ -70,6 +70,7 @@ def main() -> None:
         env.pop("OPENAI_API_KEY", None)
     env["PYTHONPATH"] = f"{REPO}:{FRONTIER}"
     output.mkdir(exist_ok=True)
+    call_limit = "null" if benchmark_full else 0 if args.preflight else 5 if args.full_formatfix else 4
     manifest = {
         "frontier_revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=FRONTIER, text=True
@@ -83,11 +84,11 @@ def main() -> None:
         "block": args.formal_block, "paired_evaluation": bool(args.formal_block),
         "benchmark": "Cryptographic/SHA-256",
         "initial_sha256": hashlib.sha256((FRONTIER / "benchmarks/Cryptographic/SHA-256/baseline/SHA-256.cpp").read_bytes()).hexdigest(),
-        "max_model_calls_per_arm": 3200 if benchmark_full else 4,
+        "max_model_calls_per_arm": None if benchmark_full else call_limit,
         "max_wall_seconds_per_arm": None if benchmark_full else 240,
         "candidate_iterations_per_arm": 100 if benchmark_full else 2,
-        "model_parameters": {"temperature": 0.7, "max_tokens": 32768, "timeout_seconds": 1200,
-                             "retries": 3, "retry_delay_seconds": 5, "max_turns": 4} if benchmark_full else
+        "model_parameters": {"temperature": 0.7, "max_tokens": 32768, "timeout_seconds": None,
+                             "retries": 3, "retry_delay_seconds": 5, "propose_max_turns": 4, "evolve_max_turns": 6} if benchmark_full else
                             {"temperature": 0.7, "max_tokens": 4096, "timeout_seconds": 90, "reasoning_effort": "low"},
         "runs": [],
     }
@@ -103,17 +104,19 @@ def main() -> None:
             "task=unified", "task.benchmark=Cryptographic/SHA-256",
             "algorithm=openevolve", f"algorithm.name={'bare_pi' if arm == 'bare_pi' else 'cognitive_harness'}",
             f"algorithm.iterations={0 if args.preflight else (100 if benchmark_full else 2)}",
-            f"+algorithm.max_model_calls={0 if args.preflight else (3200 if benchmark_full else 5 if args.full_formatfix else 4)}",
+            f"+algorithm.max_model_calls={call_limit}",
             f"+algorithm.paired_evaluation={'true' if args.formal_block else 'false'}",
             "+algorithm.reasoning_projection=true", "+algorithm.prime_p1=true",
             "+algorithm.prime_p2=true", "+algorithm.prime_p3=true",
             "+algorithm.prime_p4=true", "llm.model=glm-5.3-flash",
             f"llm.max_tokens={32768 if benchmark_full else 4096}",
-            f"llm.timeout={1200 if benchmark_full else 90}", "llm.temperature=0.7",
+            f"llm.timeout={'null' if benchmark_full else 90}", "llm.temperature=0.7",
             "llm.retries=3", "llm.retry_delay=5",
-            "+algorithm.max_turns=4", "+llm.json_response=true",
+            "+algorithm.propose_max_turns=4", "+algorithm.evolve_max_turns=6", "+llm.json_response=true",
             f"paths.repo_root={FRONTIER}", f"run.output_dir={run}",
         ]
+        if benchmark_full:
+            command.extend(["+algorithm.max_wall_seconds=null", "+algorithm.tool_timeout=null", "+algorithm.evolution_timeout=null"])
         if arm != "bare_pi":
             command.append(f"+algorithm.evolution_arm={arm}")
         else:
@@ -143,7 +146,8 @@ def main() -> None:
             data = json.loads(result.read_text(encoding="utf-8"))
             status.update({key: data.get(key) for key in (
                 "best_score", "model_calls", "failed_model_calls", "usage", "elapsed_seconds",
-                "planned_iterations", "attempted_iterations", "evaluated_candidates", "completed", "stop_reason")})
+                "planned_iterations", "attempted_iterations", "baseline_evaluated", "evaluated_candidates",
+                "precheck_rejections", "completed", "stop_reason")})
         manifest["runs"].append(status)
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         print(json.dumps(status), flush=True)

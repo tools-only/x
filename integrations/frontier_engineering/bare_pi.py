@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -60,13 +61,15 @@ class BarePiAlgorithm(Algorithm):
         package = cli.parents[2] / "package.json"
         if iterations and (not package.is_file() or json.loads(package.read_text())["version"] != "0.87.0"):
             raise RuntimeError("bare Pi requires the pinned 0.87.0 CLI; set algorithm.pi_cli to the local installation")
-        call_limit = int(self.cfg.algorithm.get("max_model_calls", iterations * 2))
-        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds", 240))
+        configured_calls = self.cfg.algorithm.get("max_model_calls")
+        call_limit = math.inf if configured_calls is None else int(configured_calls)
+        configured_wall = self.cfg.algorithm.get("max_wall_seconds")
+        wall_limit = math.inf if configured_wall is None else float(configured_wall)
         if wall_limit <= 0 or call_limit < 0:
             raise ValueError("invalid bare Pi budget")
         gateway = str(self.cfg.llm.api_base).rstrip("/")
         counters: dict[str, object] = {"calls": 0, "usage": [], "rejected": 0, "failures": 0}
-        deadline = time.monotonic() + wall_limit
+        deadline = None if not math.isfinite(wall_limit) else time.monotonic() + wall_limit
         lock = threading.Lock()
 
         class Proxy(BaseHTTPRequestHandler):
@@ -75,7 +78,7 @@ class BarePiAlgorithm(Algorithm):
                     self.send_error(404)
                     return
                 with lock:
-                    if int(counters["calls"]) >= call_limit or time.monotonic() >= deadline:
+                    if int(counters["calls"]) >= call_limit or deadline is not None and time.monotonic() >= deadline:
                         counters["rejected"] = int(counters["rejected"]) + 1
                         self.send_error(429, "model budget exhausted")
                         return
@@ -84,7 +87,11 @@ class BarePiAlgorithm(Algorithm):
                 request = Request(f"{gateway}/chat/completions", body,
                     {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}, method="POST")
                 try:
-                    with urlopen(request, timeout=float(self.cfg_timeout)) as response:
+                    timeout = self.cfg_timeout
+                    wall_left = None if deadline is None else max(0.001, deadline - time.monotonic())
+                    if wall_left is not None:
+                        timeout = wall_left if timeout is None else min(timeout, wall_left)
+                    with urlopen(request, timeout=timeout) as response:
                         payload = response.read()
                         status = response.status
                 except HTTPError as error:
@@ -108,7 +115,8 @@ class BarePiAlgorithm(Algorithm):
             def log_message(self, *_args: object) -> None:
                 pass
 
-        Proxy.cfg_timeout = float(self.cfg.llm.get("timeout", 90))
+        configured_timeout = self.cfg.llm.get("timeout")
+        Proxy.cfg_timeout = None if configured_timeout is None else float(configured_timeout)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -125,6 +133,8 @@ class BarePiAlgorithm(Algorithm):
         best_score: float | None = None
         best_path = candidates / f"candidate_000{initial.suffix}"
         failures = 0
+        evaluated_candidates = 0
+        stop_reason = "iterations_exhausted"
         feedback = ""
         try:
             for index in range(iterations + 1):
@@ -132,6 +142,7 @@ class BarePiAlgorithm(Algorithm):
                 if index:
                     remaining = wall_limit - (time.monotonic() - started)
                     if remaining <= 0 or int(counters["calls"]) >= call_limit:
+                        stop_reason = "wall_budget_exhausted" if remaining <= 0 else "model_budget_exhausted"
                         break
                     prompt = (f"{task_text}\n\nEdit only {target.name} in the current directory. "
                         "The evaluator and benchmark files are inaccessible. Do not change the interface. "
@@ -154,16 +165,19 @@ class BarePiAlgorithm(Algorithm):
                             if name not in {"OPENAI_API_KEY", "OPENAI_API_BASE", "COGNITIVE_MODEL_API_KEY"}}
                         completed = subprocess.run(command, capture_output=True, text=True,
                             env={**pi_env, "PI_CODING_AGENT_DIR": "/root/.pi"},
-                            timeout=remaining)
+                            timeout=remaining if math.isfinite(remaining) else None)
                         (output / f"pi-{index:03d}.jsonl").write_text(completed.stdout)
                         if completed.returncode:
                             failures += 1
+                            stop_reason = "pi_failure"
                             break
                     except subprocess.TimeoutExpired:
                         failures += 1
+                        stop_reason = "wall_budget_exhausted"
                         break
                     if not target.is_file():
                         failures += 1
+                        stop_reason = "candidate_missing"
                         break
                 shutil.copy2(target, candidate)
                 before = after = None
@@ -174,6 +188,7 @@ class BarePiAlgorithm(Algorithm):
                     before = _metrics(await asyncio.to_thread(task.evaluate_program, baseline))
                 result = await asyncio.to_thread(task.evaluate_program, candidate)
                 metrics = _metrics(result)
+                evaluated_candidates += int(index > 0)
                 if paired_evaluation and index:
                     after = _metrics(await asyncio.to_thread(task.evaluate_program, baseline))
                 artifacts = getattr(result, "artifacts", None)
@@ -181,7 +196,7 @@ class BarePiAlgorithm(Algorithm):
                 score = float(metrics.get("combined_score", float("-inf")))
                 reference = (float(before.get("combined_score", 0)) + float(after.get("combined_score", 0))) / 2 if before and after else None
                 relative_score = (score / reference if valid and reference and reference > 0 and all(float(item.get("valid", 0)) > 0 for item in (before, after)) else None) if index and paired_evaluation else 1.0 if paired_evaluation and valid else score
-                improved = relative_score is not None and (best_score is None or relative_score > best_score)
+                improved = valid and relative_score is not None and math.isfinite(relative_score) and (best_score is None or relative_score > best_score)
                 if improved:
                     best_score, best_path = relative_score, candidate
                 diagnostic = ""
@@ -193,7 +208,7 @@ class BarePiAlgorithm(Algorithm):
                 feedback = json.dumps({"valid": valid, "score": score, "relative_score": relative_score, "metrics": metrics,
                     "validation_diagnostic": diagnostic}, default=str)[:8000]
                 with (output / "history.jsonl").open("a", encoding="utf-8") as sink:
-                    sink.write(json.dumps({"iteration": index, "candidate": str(candidate), "valid": valid,
+                    sink.write(json.dumps({"kind": "baseline" if index == 0 else "candidate_evaluation", "iteration": index, "candidate": str(candidate), "valid": valid,
                         "score": score, "relative_score": relative_score,
                         "baseline_before": before, "baseline_after": after, "validation_diagnostic": diagnostic,
                         "improved": improved, "model_calls": counters["calls"]}) + "\n")
@@ -202,6 +217,8 @@ class BarePiAlgorithm(Algorithm):
             server.server_close()
             thread.join()
         (output / "result.json").write_text(json.dumps({"best_candidate": str(best_path),
-            "best_score": best_score, "model_calls": counters["calls"], "usage": counters["usage"],
+            "best_score": best_score, "baseline_evaluated": True, "planned_iterations": iterations,
+            "evaluated_candidates": evaluated_candidates, "completed": evaluated_candidates == iterations,
+            "stop_reason": stop_reason, "model_calls": counters["calls"], "usage": counters["usage"],
             "budget_rejections": counters["rejected"], "failed_model_calls": counters["failures"], "failed_runs": failures,
             "elapsed_seconds": time.monotonic() - started}, indent=2))

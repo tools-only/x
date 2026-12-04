@@ -55,14 +55,14 @@ const __reduce:(e:__Event,s:ReturnType<typeof initialState>,v:__View)=>__Result=
   return { ...compiled, artifactHash: artifactHash(compiled) };
 }
 
-async function evaluate(input: import("./layered_orchestration_evaluator.ts").EvaluationInput) {
+async function evaluate(input: import("./layered_orchestration_evaluator.ts").EvaluationInput & { executionTimeoutMs?: number | null }) {
   const { getQuickJS } = await import("quickjs-emscripten");
   const QuickJS = await getQuickJS();
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(8 * 1024 * 1024);
   runtime.setMaxStackSize(256 * 1024);
-  const deadline = Date.now() + 50;
-  runtime.setInterruptHandler(() => Date.now() > deadline);
+  const deadline = input.executionTimeoutMs === null ? null : Date.now() + (input.executionTimeoutMs ?? 50);
+  if (deadline !== null) runtime.setInterruptHandler(() => Date.now() > deadline);
   const context = runtime.newContext({ intrinsics: { BaseObjects: true, Eval: true, JSON: true, MapSet: true, RegExp: true, StringNormalize: true } });
   try {
     // Capture serialization before untrusted source can replace it. No host bindings.

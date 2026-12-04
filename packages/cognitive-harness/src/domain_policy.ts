@@ -9,7 +9,7 @@ export const isExecutablePolicy = (body: string) => body.trimStart().startsWith(
 
 export async function evaluateDomainPolicy(input: {
   body: string; source: ExactRef; eventId: number; view: LoopView;
-  preview?: boolean; validate?: (policy: EffectivePolicy) => void;
+  timeoutMs?: number | null; preview?: boolean; validate?: (policy: EffectivePolicy) => void;
   statePath: string; eligible: ExactRef[]; bounds: HostBounds;
 }): Promise<EffectivePolicy> {
   const previous = existsSync(input.statePath) ? JSON.parse(readFileSync(input.statePath, "utf8")) as {
@@ -17,12 +17,12 @@ export async function evaluateDomainPolicy(input: {
   } : undefined;
   if (!input.preview && previous?.source.hash === input.source.hash && previous.eventId >= input.eventId)
     throw Error("domain policy event already evaluated");
-  const compiled = await compilePolicy(input.body, undefined, 10000);
+  const compiled = await compilePolicy(input.body, undefined, input.timeoutMs === undefined ? 10000 : input.timeoutMs);
   const initialize = previous?.source.hash !== input.source.hash;
   const evaluation = { compiled, event: { id: input.eventId, kind: initialize ? "activated" as const : "pass_closed" as const },
     state: initialize ? null : previous!.state, initialize, view: input.view };
   // Domain runtimes start a fresh worker at each boundary; allow its startup overhead.
-  const evaluated = { result: validateResult(await policyWorker({ op: "evaluate", input: evaluation }, 2000)) };
+  const evaluated = { result: validateResult(await policyWorker({ op: "evaluate", input: { ...evaluation, executionTimeoutMs: input.timeoutMs === undefined ? 50 : input.timeoutMs } }, input.timeoutMs === undefined ? 2000 : input.timeoutMs)) };
   const policy = evaluated.result.policy;
   // Omission inherits the domain working set; explicit [] still deselects it.
   // Keep ARC's shared resolver and its pinned dependency semantics unchanged.

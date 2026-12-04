@@ -63,14 +63,17 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
             with patch.object(runner, "_runtime", side_effect=runtime):
                 asyncio.run(runner.run(task))
-            self.assertEqual(evaluations, ["0", "1"])
-            self.assertEqual([call["code"] for call in calls if call["op"] == "propose"], ["0", "0"])
-            self.assertEqual([call["edit_mode"] for call in calls if call["op"] == "propose"], ["patch", "patch"])
-            self.assertEqual([call["code"] for call in calls if call["op"] == "precheck"], ["1", "2"])
+            self.assertEqual(evaluations, ["0", "1", "3"])
+            self.assertEqual([call["code"] for call in calls if call["op"] == "propose"], ["0", "0", "0"])
+            self.assertEqual([call["edit_mode"] for call in calls if call["op"] == "propose"], ["patch", "patch", "patch"])
+            self.assertEqual([call["code"] for call in calls if call["op"] == "precheck"], ["1", "2", "3"])
             self.assertTrue(all(call["prime_p1"] for call in calls if call["op"] == "precheck"))
             result = json.loads((root / "run/result.json").read_text())
-            self.assertEqual(result["model_calls"], 2)
-            self.assertEqual(result["best_score"], 1)
+            self.assertEqual(result["model_calls"], 3)
+            self.assertEqual(result["best_score"], 3)
+            self.assertEqual(result["evaluated_candidates"], 2)
+            self.assertEqual(result["precheck_rejections"], 1)
+            self.assertTrue(result["baseline_evaluated"])
 
     def test_failed_candidate_attempt_continues_and_reports_incomplete_run(self) -> None:
         import importlib
@@ -478,7 +481,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(request)
                 reply = ({"action": {"op": "read_component", "kind": "memory", "name": "missing"}}
-                    if len(requests) <= 4 else {"code": "usable candidate"})
+                    if len(requests) <= 2 else {"code": "usable candidate"})
                 body = json.dumps({"choices": [{"finish_reason": "stop",
                     "message": {"content": json.dumps(reply)}}], "usage": {"total_tokens": 3}}).encode()
                 self.send_response(200)
@@ -503,10 +506,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(response.returncode, 0, response.stderr)
                 proposal = json.loads(response.stdout)
                 self.assertEqual(proposal["code"], "usable candidate")
-                self.assertEqual(proposal["model_calls"], 5)
-                self.assertEqual(len(proposal["receipts"]), 4)
-                self.assertIn("Action receipt:", requests[4]["messages"][-2]["content"])
-                self.assertIn("candidate", requests[4]["messages"][-1]["content"].lower())
+                self.assertEqual(proposal["model_calls"], 3)
+                self.assertEqual(len(proposal["receipts"]), 2)
+                self.assertIn("Action receipt:", requests[2]["messages"][-1]["content"])
+                self.assertIn("Submit now", requests[2]["messages"][-1]["content"])
         finally:
             server.shutdown()
             server.server_close()
@@ -543,9 +546,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 failure = json.loads(response.stdout)
                 self.assertIsNone(failure["code"])
                 self.assertEqual(failure["error"], "action_exhausted")
-                self.assertEqual(len(failure["receipts"]), 4)
-                self.assertEqual(failure["model_calls"], 4)
-                self.assertEqual(len(requests), 4)
+                self.assertEqual(len(failure["receipts"]), 3)
+                self.assertEqual(failure["model_calls"], 3)
+                self.assertEqual(len(requests), 3)
         finally:
             server.shutdown()
             server.server_close()
@@ -795,7 +798,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
             with patch.object(algorithm.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout="{}", stderr="")) as run:
                 algorithm.CognitiveHarnessAlgorithm._runtime({"op": "settle", "timeout_ms": 300000}, {})
-                self.assertGreater(run.call_args.kwargs["timeout"], 300)
+                self.assertIsNone(run.call_args.kwargs["timeout"])
 
     def test_evolve_runtime_timeout_accounts_for_finalization_and_consult_and_driver_default(self) -> None:
         import importlib
@@ -817,7 +820,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     algorithm.CognitiveHarnessAlgorithm._runtime({
                         "op": "evolve", "root": temporary, "timeout_ms": 300000, "max_turns": 4, "max_consults_per_evolution": 1, "retries": 0,
                     }, {})
-                    self.assertGreaterEqual(run.call_args.kwargs["timeout"], 300 * 6 + 30)
+                    self.assertIsNone(run.call_args.kwargs["timeout"])
                     algorithm.CognitiveHarnessAlgorithm._runtime({
                         "op": "evolve", "root": temporary, "timeout_ms": 300000, "max_turns": 4, "max_consults_per_evolution": 1, "retries": 0, "max_wall_ms": 45000,
                     }, {})
@@ -828,7 +831,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
                     evaluate_program=lambda path: {"valid": 1, "combined_score": int(path.read_text())})
                 for configured_algo, expected_timeout_ms in (
-                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full"), 300000),
+                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full"), 60000),
                     (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full", evolution_timeout=450), 450000),
                 ):
                     runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
@@ -1030,13 +1033,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertIn("edits", requests[1]["messages"][0]["content"])
                 self.assertEqual(requests[1]["reasoning_effort"], "low")
                 self.assertEqual(requests[1]["response_format"], {"type": "json_object"})
-                ambiguous = invoke("propose", code="return 2; return 2;")
+                ambiguous = invoke("propose", code="return 2; return 2;", max_turns=1)
                 self.assertNotEqual(ambiguous.returncode, 0)
                 self.assertIn("match exactly once", ambiguous.stderr)
-                missing = invoke("propose", code="int main() { return 2; }")
+                missing = invoke("propose", code="int main() { return 2; }", max_turns=1)
                 self.assertNotEqual(missing.returncode, 0)
                 self.assertIn("match exactly once", missing.stderr)
-                failure = invoke("propose", code="int main() { return 2; }")
+                failure = invoke("propose", code="int main() { return 2; }", max_turns=1)
                 self.assertNotEqual(failure.returncode, 0)
                 self.assertIn("finish_reason=length", failure.stderr)
                 self.assertIn("reasoning_chars=800", failure.stderr)
@@ -1534,7 +1537,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_strategy_and_loop_revisions_reach_later_candidates(self) -> None:
         replies = iter([
-            {"changes": [{"op": "add", "kind": "memory", "name": "strategy",
+            {"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
                 "body": "Test one change and preserve the public interface", "summary": "candidate strategy", "layer": "L4"}]},
             {"code": "candidate one"},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
@@ -1576,7 +1579,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
                 feedback = {"valid": True, "score": 1, "improved": True}
                 first = invoke("evolve", feedback=feedback)
-                self.assertEqual(first["applied"], [{"kind": "memory", "name": "strategy", "version": 1}])
+                self.assertEqual(first["applied"], [{"kind": "prompt", "name": "strategy", "version": 1}])
                 self.assertIn("Latest authoritative evaluator details", prompts[0])
                 self.assertIn("Current LoopSpec", prompts[0])
                 invoke("propose", code="base")
@@ -1593,7 +1596,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             thread.join()
 
     def test_evolution_arm_blocks_disallowed_layer_before_publication(self) -> None:
-        replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
+        replies = iter([{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
             "body": "try another path", "summary": "strategy", "layer": "L4"}]}])
 
         class Handler(BaseHTTPRequestHandler):
@@ -1651,7 +1654,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 changes = ([{**evidence, "name": "headroom-evidence"}, {**tool, "layer": "L3"},
                             {**prompt, "op": "revise"}, memory, revision] if len(requests) == 1
                            else [evidence, tool, prompt, memory, revision])
-                body = json.dumps({"choices": [{"message": {"content": json.dumps({"changes": changes})}}]}).encode()
+                body = json.dumps({"choices": [{"message": {"content": json.dumps({"changes": changes} if len(requests) == 1 else {"repairs": {"1": evidence, "2": tool, "3": prompt}})}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -1721,7 +1724,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temporary:
                 runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
                 all_layers = ["L1", "L2", "L3", "L4", "L5"]
-                sections = ["Goal:", "Review inputs:", "Output:", "Optimization targets:", "Evolution path:", "Effect review:"]
+                sections = ["Goal:", "Review inputs:", "Output:", "Evolution path:", "Effect review:"]
                 base_carriers = {"prompt": "L3", "memory": "L2", "skill": "L3", "tool": "L1"}
                 for layers, prime, expected_layers, expected_carriers in [
                     (all_layers, {}, all_layers, {**base_carriers, "subagent": "L4", "orchestration": "L5"}),
@@ -1743,13 +1746,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     self.assertIn("whether the expected action changed", prompts[-1])
                     self.assertLessEqual(len(prompts[-1]), 3000)
                     self.assertIn("read_context", prompts[-1])
-                    self.assertEqual([line[:2] for line in prompt_lines if line[:2] in all_layers], expected_layers)
-                    for kind in expected_carriers:
-                        self.assertTrue(any(line.startswith(f"{kind}: ") for line in prompt_lines))
-                    if "skill" in expected_carriers:
-                        self.assertIn("local strategy", prompts[-1])
-                    if "subagent" in expected_carriers:
-                        self.assertIn("separate context", prompts[-1])
+                    for kind, layer in expected_carriers.items():
+                        self.assertIn(f"{kind}={layer}", prompts[-1])
+                    self.assertIn("guide/components", prompts[-1])
                     self.assertIn('{"changes":[]} ends this review', prompts[-1])
                     self.assertIn('"continue":true', prompts[-1])
                     self.assertNotIn("Only use", prompts[-1])
@@ -1798,7 +1797,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
                 base = {"op": "evolve", "root": temporary, "task": "test", "history": "", "model": "scripted",
                     "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 100,
-                    "max_turns": 4, "remaining_model_calls": 4, "max_consults_per_evolution": 1,
+                    "max_turns": 4, "remaining_model_calls": 5, "max_consults_per_evolution": 1,
                     "feedback": {"valid": False, "improved": False, "validation_diagnostic": "incorrect output"}}
 
                 def invoke() -> dict:
@@ -1811,8 +1810,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 result = invoke()
                 self.assertEqual(result["model_calls"], 4)
                 self.assertEqual(len(result["receipts"]), 2)
-                self.assertEqual(result["receipts"][1]["receipt"],
-                    {"error": "subagent consult limit reached for this evolution review"})
+                self.assertEqual(result["receipts"][1]["receipt"]["error"],
+                    "subagent consult limit reached for this evolution review")
                 self.assertIn("separate a correctness repair", dynamic_prompts[0])
                 self.assertEqual(prompts.count("Review hypotheses independently"), 1)
         finally:
@@ -1833,7 +1832,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
         replies = iter([
-            {"changes": [{"op": "add", "kind": "memory", "name": "strategy", "body": "Check the next candidate",
+            {"changes": [{"op": "add", "kind": "prompt", "name": "strategy", "body": "Check the next candidate",
                 "summary": "strategy", "layer": "L4"}]},
             {"code": "1"},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
@@ -1887,8 +1886,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 history = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text().splitlines()]
                 changes = [row for row in history if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["after_iteration"] for row in changes], [0, 1, 2])
-                self.assertEqual([row["applied"][0]["kind"] for row in changes[:2]], ["memory", "orchestration"])
-                self.assertEqual(history[-1]["components_shown"], ["memory/strategy", "orchestration/current"])
+                self.assertEqual([row["applied"][0]["kind"] for row in changes[:2]], ["prompt", "orchestration"])
+                self.assertEqual(history[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
                 self.assertIn("Current phase: REFRAME", prompts[3])
                 self.assertEqual(len(prompts), 6)
         finally:
@@ -1898,7 +1897,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_evolution_can_publish_l4_and_l5_together(self) -> None:
         replies = iter([{"changes": [
-            {"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
+            {"op": "add", "kind": "prompt", "name": "strategy", "body": "test a smaller input",
                 "summary": "strategy", "layer": "L4"},
             {"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"test a smaller input","mode":"REFRAME"}',
@@ -1935,9 +1934,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
                 evolved = invoke("evolve", feedback={"valid": True, "score": 1})
                 self.assertEqual([(item["kind"], item["version"]) for item in evolved["applied"]],
-                    [("memory", 1), ("orchestration", 1)])
+                    [("prompt", 1), ("orchestration", 1)])
                 proposal = invoke("propose", code="initial")
-                self.assertEqual(proposal["shown"], ["memory/strategy", "orchestration/current"])
+                self.assertEqual(proposal["shown"], ["prompt/strategy", "orchestration/current"])
                 self.assertEqual(proposal["code"], "candidate")
         finally:
             server.shutdown()
@@ -1946,9 +1945,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_invalid_second_change_does_not_publish_first(self) -> None:
         replies = iter([{"changes": [
-            {"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
+            {"op": "add", "kind": "prompt", "name": "strategy", "body": "test a smaller input",
                 "summary": "strategy", "layer": "L4"},
-            {"op": "add", "kind": "memory", "name": "Invalid Name", "body": "bad",
+            {"op": "add", "kind": "prompt", "name": "Invalid Name", "body": "bad",
                 "summary": "bad", "layer": "L4"}]}])
 
         class Handler(BaseHTTPRequestHandler):
@@ -1988,8 +1987,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_evolution_format_feedback_recovers_within_shared_budget(self) -> None:
         replies = iter([{"changes": [{"op": "add", "kind": "L2", "name": "strategy"}]},
-            {"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-                "body": "compare the next result", "summary": "retain evidence", "layer": "L2"}]}])
+            {"repairs": {"1": {"op": "add", "kind": "memory", "name": "strategy",
+                "body": "compare the next result", "summary": "retain evidence", "layer": "L2"}}}])
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -2037,7 +2036,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
         replies = iter([
-            {"changes": [{"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
+            {"changes": [{"op": "add", "kind": "prompt", "name": "strategy", "body": "test a smaller input",
                 "summary": "strategy", "layer": "L4"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"test a smaller input","mode":"REFRAME"}',
@@ -2085,8 +2084,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 history = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text().splitlines()]
                 changes = [row for row in history if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["after_iteration"] for row in changes], [0, 0])
-                self.assertEqual([row["applied"][0]["kind"] for row in changes], ["memory", "orchestration"])
-                self.assertEqual(history[-1]["components_shown"], ["memory/strategy", "orchestration/current"])
+                self.assertEqual([row["applied"][0]["kind"] for row in changes], ["prompt", "orchestration"])
+                self.assertEqual(history[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
                 self.assertEqual(json.loads((root / "run" / "result.json").read_text())["model_calls"], 3)
         finally:
             server.shutdown()
@@ -2094,7 +2093,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             thread.join()
 
     def test_evolution_batch_failure_preserves_previous_heads(self) -> None:
-        replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
+        replies = iter([{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
             "body": "use evidence", "layer": "L4"}, {"op": "add", "kind": "orchestration",
             "name": "current", "body": "", "layer": "L5"}]}])
 
@@ -2142,7 +2141,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             "frontier_eval.tasks.base": task_base})
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
-        replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
+        replies = iter([{"changes": [{"op": "add", "kind": "prompt", "name": "strategy",
             "body": "test another route", "layer": "L4"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"new route","mode":"REFRAME"}', "layer": "L5"}], "continue": True},
@@ -2190,7 +2189,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 reviews = [row for row in rows if row.get("kind") == "harness_evolution"]
                 self.assertEqual([row["round"] for row in reviews], [1, 2])
                 self.assertEqual(reviews[-1]["continuation_stop"], "round_limit")
-                self.assertEqual(rows[-1]["components_shown"], ["memory/strategy", "orchestration/current"])
+                self.assertEqual(rows[-1]["components_shown"], ["prompt/strategy", "orchestration/current"])
                 result = json.loads((root / "run" / "result.json").read_text())
                 self.assertTrue(result["completed"])
                 self.assertEqual(result["model_calls"], 3)

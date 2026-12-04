@@ -222,3 +222,36 @@ test("continued evolve retains action receipts until settlement or a new pass", 
     assert.equal(requests.length, 5);
   } finally { server.close(); }
 });
+
+test("four exploration turns leave submission and partial repair within six unlimited-call turns", async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-six-turns-"));
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.parse(raw));
+    const turn = requests.length;
+    const output = turn <= 4 ? { action: { op: "read_context", name: "task/details" } }
+      : turn === 5 ? { changes: [
+          { op: "add", kind: "memory", name: "evidence", body: "keep the result" },
+          { op: "add", kind: "skill", name: "method", summary: "use checker", body: "Apply tool:missing first" },
+        ] } : { repairs: { "2": null } };
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(output) } }], usage: { total_tokens: 3 } }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const result = await invoke(root, { op: "evolve", api_base: `http://127.0.0.1:${(server.address() as any).port}`,
+      remaining_model_calls: null, max_wall_ms: null, timeout_ms: null, tool_timeout_ms: null,
+      context_sources: { "task/details": "Public evidence" } });
+    assert.equal(result.model_calls, 6);
+    assert.equal(result.usage.length, 6);
+    assert.equal(result.receipts.length, 4);
+    assert.deepEqual(result.applied, [{ kind: "memory", name: "evidence", version: 1 }]);
+    assert.match(requests[0].messages.at(-1).content, /Remaining turns: 6; exploration actions: 4; model calls: unmetered/);
+    assert.match(requests[4].messages.at(-1).content, /Remaining turns: 2; exploration actions: 0/);
+    assert.match(requests[5].messages.at(-1).content, /skill\/method needs tool\/missing/);
+    const registry = new LayeredComponents(join(root, "harness/components"));
+    assert.equal(registry.current("memory", "evidence")?.layer, "L2");
+    assert.equal(registry.current("skill", "method"), undefined);
+  } finally { server.close(); }
+});

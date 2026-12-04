@@ -12,7 +12,7 @@ export type PassFacts = {
 };
 export type LoopView = {
   level: number; pass: number; lastPass: PassFacts;
-  budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number;
+  budget: { actionsLeft: number; passActionsLeft: number; timeLeftMs: number | null;
     callsLeft?: number; wallLeftMs?: number; unitsLeft?: number };
   unitIndex?: number;
   cadenceFacts?: { reviewsCompleted: number; consecutiveReviewsWithoutChange: number;
