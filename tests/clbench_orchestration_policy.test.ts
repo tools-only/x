@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reviewPolicy } from "../integrations/continual_learning_bench/orchestration_policy.ts";
+import { reviewPolicy } from "../packages/cognitive-harness/src/kernel/legacy_review_policy.ts";
 
 test("review policy supports author scheduling and default restoration", () => {
   assert.deepEqual(reviewPolicy("adapt_every: 4\nadapt_rounds: 8\nadapt_timeout_seconds: 90\nadapt_on_failure: false"),

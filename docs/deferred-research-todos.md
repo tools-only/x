@@ -225,6 +225,10 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## A. ARC adapter 职责边界（主要待办）
 
+2026-12-06：最小 Self-Evolution System 已将 CL-Bench/Frontier 的发布、试用、复盘和连续状态接入共享 Kernel，并补充独立库与真实 Python Toy 跨运行闭环；最终离线验收记录见 [S0–S4 主计划](plans/2026-12-05-minimal-self-evolution-kernel.md#九实际实现与验证记录)。ARC Adapter 迁移属于未授权的 S5，未实施；真实自主采用及净收益未验证，A 的质量待办保持开放。
+
+2026-12-04：三平面通用 Core ADR 与切片 1（`CapabilityLayer × CarrierKind` 正交模型、Core `onScopeTransition` 去 ARC 坐标耦合、Frontier/CL-Bench 跨层发布与独立载体拦截）已在 `integrate_arc_frontier_features` 实现并通过本地边界/类型/定向回归检查；真实 provider 自主采用与净收益未验证。见 [通用 Core ADR 与切片 1 变更记录](plans/2026-12-04-universal-meta-harness-core.md)。以下待办保持开放。
+
 2026-12-03：Core 通用宿主与 CL/FE 域策略入口已实现并经定向脚本检查；目标分支统一类型 gate 和真实 provider 边界尚未验收。见 [变更记录](plans/2026-12-03-shared-core-cl-fe-implementation.md)。以下待办保持开放。
 
 用户明确的目标边界：狭义 adapter 是 Agent 与 ARC 环境之间的代理，向 Agent 返回环境状态，接收并执行具体 action；研究、上下文管理和执行策略由 Agent 侧承担。Agent 侧包括确定性的 runtime，不要求所有工作都由 LLM 完成。
@@ -284,6 +288,42 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## D. 压缩后的认知连续性
 
+2026-12-06：S0–S4 已完成共享 ContinuityState 的持久锚点、预算投影、反证来源与实际 CL/Frontier 上下文投递，35 行真实 Python Toy 验证跨运行继承及失败隔离。最终范围内 Node 回归 523/523、Python 联合 90 passed/10 skipped、CL 10 passed，类型/边界检查通过；历史 memory 检查偶发失败根因仍未定位，最新联合未复现。证据仅覆盖功能与离线接线，不证明真实模型压缩后认知质量、自主采用或净收益；D 的质量待办保持开放。详见 [S0–S4 验收记录](plans/2026-12-05-minimal-self-evolution-kernel.md#2026-12-06-s0s4-授权范围验收收口)。
+
+2026-12-05: Fresh full Frontier regression first exposed an intermittent policy-stop failure (57 passed/3 skipped/1 failed); focused and full reruns passed (58/3 skipped). Root cause remains unresolved; assertion now preserves phase and policy-error evidence.15 focused Node tests, tsc, boundary33 and whitespace passed. No real-provider experiment or RSI gain claim. [Record](plans/2026-12-04-universal-meta-harness-core.md#fresh-regression-audit-and-unresolved-intermittent-stop-failure-2026-12-05). D remains open.
+
+2026-12-05: Failed Python source is now retained as last_failed_cell for voluntary local repair in the existing workspace. Separately, Frontier action receipts expose whether the existing final submission slot remains (without changing call budget). Core/actual scripted HTTP/ExoCLI repairs plus budget positive/negative checks passed; 27 related tests, tsc, boundary33 and diff check passed. Real use and RSI benefit remain unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#expose-the-existing-final-submission-opportunity-2026-12-05). D remains open.
+
+2026-12-05: Existing Python workspace retains last_failed_cell code/error for short local repair, preserves it across successful cells and clears on kernel restart. Core and actual scripted HTTP/ExoCLI repair-to-submission checks passed; ephemeral recovery is not cross-restart cognitive continuity.25 related Node tests/type/boundary33/whitespace passed. Real voluntary use and RSI benefit unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#repair-failed-cells-inside-the-existing-workspace-2026-12-05). D remains open.
+
+2026-12-05: Ordinary latest-feedback diagnostic closed at180s:5 requests,1 timeout,45,985 reported tokens; evaluator rejected only generated candidate4/10,baseline retained. Latest provenance/diagnostic reached actual next provider request and Agent voluntarily queried failed_candidate, but no completed repair/component publication/reuse or RSI benefit. Valid-but-slower paired-response condition not exercised. [Record](plans/2026-12-04-universal-meta-harness-core.md#feedback-reaction-diagnostic-closed-actual-receipt-delivery-no-valid-improvement). D remains open.
+
+2026-12-05: Latest seeded checker diagnostic reached exact-byte valid submission but paired score was 0.823545; inline validation was voluntary, named checker execution automatic, no new publication or demonstrated net benefit. Diagnostic stop was wrapper-owned. Proposal now receives full latest settled scoring feedback (paired ratio/provenance included) through the existing receipt projection; actual HTTP RED/GREEN covers 80/100 ->0.8. Real feedback-driven consolidation and cross-compaction continuity remain unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#latest-paired-receipt-reaches-proposal-directly-2026-12-05). D remains open.
+
+2026-12-05: Checker-role run_tool calls without args.code receive a direct contract error and workspace-specific recovery options, without successful-use credit; prior actual HTTP/ExoCLI check proves the feedback is readable and repairable. Full Frontier56/3 skipped passed. Autonomous repair and RSI task benefit still unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#checker-argument-feedback-at-its-existing-call-boundary-2026-12-05). D remains open.
+
+2026-12-05: Latest seeded real checker diagnostic observed voluntary call with wrong argument, automatic rejection and incomplete repair, no task gain (5 completed provider requests; action_exhausted is protocol failure). Precheck evidence now labeled agent_precheck with null task score, preserving evaluator provenance. [Record](plans/2026-12-04-universal-meta-harness-core.md#failed-source-diagnostic-closed-actual-voluntary-call-interface-misuse-and-correctness-failure). D remains open.
+
+2026-12-05: Frontier Python workspace receives exact public failed_candidate_code and latest_failure, clears stale values, preserves current edit base; actual HTTP/sandbox restart test passed. One isolated provider probe completed in38s but returned invalid Python; no transport fix or RSI benefit inferred. [Record](plans/2026-12-04-universal-meta-harness-core.md#failed-source-available-inside-the-existing-workspace-2026-12-05). D remains open.
+
+2026-12-05: Copied-prefix real-provider checker on/off diagnostic exercised an unchanged Agent-created checker (559ms rejection before evaluator), but checker-arm repair request timed out; control repaired validity below baseline. No RSI task/net benefit proven; seeded setup is not ordinary autonomous adoption. [Record](plans/2026-12-04-universal-meta-harness-core.md#copied-prefix-diagnostic-closed-checker-executed-task-benefit-unproven). D remains open.
+
+2026-12-05: Frontier checker precheck receipts now include host elapsed time, and exact component outcome association summarizes timed-check counts and total elapsed ms in later review input. Focused ExoCLI check and process-evidence tests pass; this measures local overhead, not causal benefit. Provider adoption/task-cost comparison remains open. See [change record](plans/2026-12-04-universal-meta-harness-core.md#checker-precheck-cost-telemetry-2026-12-05). Section D remains open.
+
+2026-12-05: Frontier driver now injects complete projected history records instead of raw8000-character tails; latest oversized decision retained, source receipts remain queryable.56 scripted tests passed/3 skipped; real continuity and RSI benefit unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#complete-history-records-instead-of-raw-character-tails-2026-12-05).
+
+2026-12-05: Review feedback no longer loses evaluator diagnostics behind long duplicate action receipts; complete receipts remain available through existing paging (feedback source). Function/scripted retrieval verified; real cognitive continuity and RSI benefit unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#authoritative-feedback-survives-long-action-receipts-2026-12-05).
+
+2026-12-05: Equal-budget in_task/events pair closed with zero reusable-component adoption. Neither arm reached an evolve request, so the intended schedule difference was not exercised; no causal benefit claim. [Record](plans/2026-12-04-universal-meta-harness-core.md#schedule-pair-closed-intervention-not-exercised). D remains open.
+
+2026-12-05: The live Frontier evidence index now includes recent action receipts independent of transport events (bounded output/time/publication facts, source via existing paging). Scripted input checks pass; real consolidation, continuity and benefit remain unverified. See [change record](plans/2026-12-04-universal-meta-harness-core.md#recent-process-outcomes-in-the-live-evidence-index-2026-12-05).
+
+2026-12-05: Frontier same-request reflected-tool activation and exact bound-use/outcome association pass scripted lifecycle checks (55 passed / 3 skipped). Real reusable-capability adoption, net benefit and cognitive continuity remain unverified; D stays open. See [change record](plans/2026-12-04-universal-meta-harness-core.md#same-request-reflected-tool-activation-2026-12-05).
+
+2026-12-04 切片 4：真实运行暴露自然语言 TERMINAL 未进入 runner 终止状态；已新增 Core 显式 stop 契约、Frontier propose/evolve/policy 消费点与同哈希 duplicate_of 事实。免费脚本验证停止保留最佳/成本、重复仍送评；真实停止采用和总成本收益未验证。该修复不关闭跨压缩连续性问题，原冻结运行未热改，见[同一记录切片 4](plans/2026-12-04-universal-meta-harness-core.md#切片-4结构化停止与重复事实2026-12-04)。
+
+2026-12-04：通用 Core 切片 2 已接入 Frontier 上下文溢出路径，本地 scripted HTTP 检查反例与排除理由进入下一请求、同模型摘要进入重启后的请求，以及预算不足时的结构化兜底。切片 3 已以默认关闭的 Frontier `python_workspace` 接入持久 Python worker，覆盖公开输入、隔离 scratch、工具自动固化/复用和 kernel 恢复。最终 Node 190 项通过，Frontier pytest 40 passed / 3 skipped，类型与 Core 边界（32 files）检查通过；仅功能/脚本链路证据，任意未结构化推理、真实 provider 认知连续性、组件自主采用与收益未验证，以下项目保持开放。见[主变更记录](plans/2026-12-04-universal-meta-harness-core.md)。
+
 2026-12-03：CL 已结算 episode 的索引及 Pi `context` 折叠有脚本 hook 检查；尚未核实实际 provider 输入、未持久化实验及跨重启连续性。见 [变更记录](plans/2026-12-03-shared-core-cl-fe-implementation.md)。以下待办保持开放。
 
 2026-10-09 thin 当前机制说明：Self-Harness、上下文重建、定期整理、Analyst 及可选 Ledger/Critic 的关系见 [当前架构与完整流程](plans/2026-10-09-thin-current-architecture.md)。历史先例附原始条件、持久 Critic 研究笔记、证据截止点与实际交付分离的 revision 2 设计仍见 [主设计记录](plans/2026-10-09-lightweight-hypothesis-loop-with-critic.md)，不能视作当前 thin 已用机制。这是文档核对，不是 runtime 或真实 provider 验收；相关 B/C/D 状态不变。
@@ -311,6 +351,10 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 2026-11-11 PPT v2：同一模型的 B1/B2 进入同根 floor 审阅，但没有有效结案、任务交付或运行自修订，也未发生 reset。接口与预算关闭的脚本接线检查通过，最终补丁的真实模型诊断在小预检被远端断开；不能据此证明认知连续性或净收益，本节各项继续开放。见 [v2 结果、成本及剩余偏差](reports/ROUND-v2.md)。
 
 2026-11-11 PPT v3（第三/最终轮）：同一 az/qwen3.8-27b 的实际 B 请求已只重发最近 reasoning，旧块留在同根 ledger，任务文本/工具事实保留；功能与实际 Pi/Edge 脚本接线通过。两 B 在合法出口前因下一请求许可不足停止，无产物、reset、自改或真实恢复使用，不能据此验收跨压缩连续性、采用或净收益。本节待办继续开放，后续研究须区分输入表示、必测臂暴露和语义保留。见 [v3 真实结果与三轮比较](reports/ROUND-v3.md)。
+
+
+2026-12-05: Six focused stop checks passed; intermittent failure remains unresolved. Initial diagnostic launch failed before provider calls because Windows interpreted a Linux source path; preserve that incomplete snapshot and launch via ExoCLI into source-wsl. WSL source mount verified. Protocol remains3 attempts/12 requests/180 seconds, no extension. Real repair adoption and RSI net benefit unverified. See [record](plans/2026-12-04-universal-meta-harness-core.md#local-repair-real-diagnostic-protocol-2026-12-05).
+
 
 ## 后续更新
 
@@ -424,3 +468,9 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 2026-10-20 关卡复盘（level review）：native 在每次过关后恢复一个无动作的复盘轮（2026-10-12 的 D2 曾将其关闭），由 agent 自己重写 `prompts/lessons.md`：胜利条件怎样被发现、本关的字面条件（只限本关）与可迁移模式、推进与浪费、下一关先测的 2–4 个候选胜利条件；它作为 active prompt 在每个决策下发，每次过关重写。runtime 只提供该关记录（按尝试列出动作、完成该关的动作、预测过关的动作、RESET/GAME_OVER、该关写过/检验过/删除的假设、重复结果与重复 python），复盘轮最多 8 次工具调用；过关后由 refinement 新增的规则行须写明关卡号，否则退回一次。这是 D“归档前语义 consolidation”的一种按关卡、由 agent 写进版本化 prompt 的形式，不涉及压缩或 checkpoint。四个配对 fork（从第一关快照分出，r04 `1a1a763d`，共 16.3M 预算 token）：每次复盘都写出并加载了 lessons.md（qwen 每次 43k–84k，gpt-6.1-sol 18k–127k）；qwen 第二关 0/3（源运行 0/3），前 30 步的目标测试没有增加（1、0、0 对 1、2、0），候选第一项总是上一关的模式；一个 qwen 运行把 lessons.md 当作被否定胜利条件的记录（10 个版本）；gpt-6.1-sol 在同预算内仍为四关，写出的模式与游戏一致。p13 fork 暴露“规则争议”事件每步重触发、使系统提示频繁变化（每动作成本 2.7 倍），已由 `9e6a9a45` 修复，未再运行。命题对 qwen 不成立，净收益未显示，D 保持开放。见[变更记录](plans/2026-10-20-level-review-lessons.md#results-of-the-forks-2026-10-20-r04-1a1a763d-runsarc-lessons-20261020)。
 
 2026-11-09 reflective v1?????? process ??????? decision/feedback ?????????????? installed-Pi/mock-ARC ? office ???????????????????????????????????????? provider ???????????????????????A/C/D ?????????? worker??[?????](../.scratch/reflective-core/result-evolution-v1.md)?
+
+2026-12-05: Ordinary one-window SHA3 diagnostic reached a valid candidate, voluntary local compile/vector checks, exact-hash scratch submission and paired score1.14505; baseline50.30, candidate56.66, all10/10 valid. Three attempts/six calls/172s; two failures, one incomplete-token timeout accounting, no component creation/reuse. Positive single-task signal; last_failed_cell causality and matched net benefit unproven. [Record](plans/2026-12-04-universal-meta-harness-core.md#local-repair-diagnostic-closed-2026-12-05). D remains open.
+
+2026-12-05: A real malformed scratch-hash reply consumed a candidate despite an available reserved submission call. Format rejection now grants that existing slot under the same model-call, wall-time and eight-turn gates; exact validation is unchanged. RED reproduced; focused Frontier tests4 pass, tsc/boundary33/diff check pass. No paid rerun. Adoption/benefit of this repair unverified. [Record](plans/2026-12-04-universal-meta-harness-core.md#reserved-final-submission-also-applies-to-format-rejection-2026-12-05). D remains open.
+
+2026-12-05: Fresh full Frontier adapter suite59 passed/3 skipped. Two failures in a preceding run were stale fixtures implicitly assuming zero recovery calls; updated those fixtures to set their intended budget explicitly. Six focused affected tests pass, along with Node workspace/scratch/process8, tsc, boundary33 and diff check. The earlier intermittent policy-stop observation remains separate and unresolved. [Record](plans/2026-12-04-universal-meta-harness-core.md#reserved-final-submission-also-applies-to-format-rejection-2026-12-05).

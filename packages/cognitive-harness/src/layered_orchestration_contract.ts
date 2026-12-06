@@ -51,7 +51,7 @@ export function validateResult(raw: unknown): PolicyResult {
   const policy = fields(result.policy, "policy", ["use", "flow", "guards", "evolution", "controls"]);
   const use = fields(policy.use, "use", ["prompt", "skill", "memory", "tools", "subagent"]);
   const flow = fields(policy.flow, "flow", ["onSettle", "maxActionsPerPass"]);
-  if (flow.onSettle !== "inherit" && flow.onSettle !== "continue" && flow.onSettle !== "settle") return invalid("onSettle");
+  if (!["inherit", "continue", "settle", "stop"].includes(String(flow.onSettle))) return invalid("onSettle");
   const cap = flow.maxActionsPerPass;
   if (cap !== undefined && (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1)) return invalid("maxActionsPerPass");
   for (const key of ["prompt", "skill", "memory"]) names(use[key], key);
@@ -78,7 +78,8 @@ export function validateResult(raw: unknown): PolicyResult {
     names(guards.preflightTools, "guards.preflightTools");
   }
   if (policy.evolution !== undefined) {
-    const evolution = fields(policy.evolution, "evolution", ["everyNUnits", "onEvents", "maxRounds"]);
+    const evolution = fields(policy.evolution, "evolution", ["mode", "everyNUnits", "onEvents", "maxRounds"]);
+    if (evolution.mode !== undefined && !["in_task", "on_events", "periodic"].includes(String(evolution.mode))) return invalid("evolution.mode");
     for (const key of ["everyNUnits", "maxRounds"] as const) {
       const value = evolution[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 10000)) return invalid(`evolution.${key}`);

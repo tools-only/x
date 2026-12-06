@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { projectFrontierHistory, type FrontierMessage } from "../integrations/frontier_engineering/reasoning_projection.ts";
+import { projectServeHistory as projectFrontierHistory, type ServeMessage as FrontierMessage } from "../packages/cognitive-harness/src/kernel/reasoning_projection.ts";
 
 test("valid cycles batch-project plaintext while preserving canonical, recent and failed work", () => {
   const history: FrontierMessage[] = [];

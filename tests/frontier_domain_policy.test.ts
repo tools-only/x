@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
@@ -49,10 +50,124 @@ test("Frontier settle selects exact component versions for the next proposal", a
     assert.equal(proposed.code, "candidate");
     assert.match(prompt, /selected hypothesis/);
     assert.doesNotMatch(prompt, /excluded hypothesis/);
+    assert.match(prompt, /latestAuthoritativeOutcome/, "next provider input must include shared continuity");
     assert.equal(proposed.shown.length, 2); // selected memory and orchestration
+    assert.ok(existsSync(join(root, "harness", "events.jsonl")), "Serve host must persist shared kernel events");
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(events.some(event => event.kind === "unit_outcome" && event.provenance === "evaluator"));
+    assert.ok(events.some(event => event.kind === "component_exposure" && event.payload.component.name === "chosen"));
+    assert.ok(existsSync(join(root, "harness", "continuity-state.json")));
   } finally {
     server.close();
   }
+});
+
+test("Frontier batch publication feeds one shared scored trial and preserves failed batches", async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-shared-trial-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect("add", "orchestration", "policy", policy);
+  const changes = [
+    [{ op: "add", kind: "memory", name: "discarded", body: "discard me" },
+      { op: "revise", kind: "orchestration", name: "policy", body: "// loop-policy-ts-v1\nexport const broken = true;" }],
+    [{ op: "revise", kind: "orchestration", name: "policy", body: policy.replace('editMode:"patch"', 'editMode:"rewrite"') }],
+  ];
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) {}
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ changes: changes.shift() }) } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const invoke = (payload: Record<string, unknown>) => new Promise<any>((done, fail) => {
+      const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts")]);
+      let stdout = "", stderr = "";
+      child.stdout.on("data", chunk => stdout += chunk);
+      child.stderr.on("data", chunk => stderr += chunk);
+      child.on("error", fail);
+      child.on("close", code => code === 0 ? done(JSON.parse(stdout)) : fail(Error(stderr)));
+      child.stdin.end(JSON.stringify({ root, task: "test", history: "", model: "scripted", max_tokens: 1024,
+        remaining_model_calls: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, ...payload }));
+    });
+    const pass = (number: number) => ({ pass: number, max_iterations: 4, executed: 1, new_states: 0,
+      failures: 0, surprises: 0, completed: false, no_progress: true, facts: [] });
+    const feedback = { valid: true, score: 1, best_score: 1 };
+    await invoke({ op: "settle", feedback, pass_result: pass(1) });
+    await assert.rejects(() => invoke({ op: "evolve", feedback, pass_result: pass(1) }));
+    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("memory", "discarded"), undefined);
+    await invoke({ op: "evolve", feedback, pass_result: pass(1) });
+    await invoke({ op: "settle", feedback: { ...feedback, score: 0.7 }, pass_result: pass(2) });
+    await invoke({ op: "settle", feedback: { ...feedback, score: 0.8 }, pass_result: pass(3) });
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events.filter(event => event.kind === "publication").length, 1);
+    assert.equal(events.filter(event => event.kind === "activation").length, 1);
+    assert.equal(events.filter(event => event.kind === "trial").at(-1)?.payload.verdict, "rolled_back");
+    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "policy")?.body, policy);
+  } finally { server.close(); }
+});
+
+test("Serve schedules event reviews from settled units and bounds continuation rounds", async () => {
+  const root = mkdtempSync(join(tmpdir(), "serve-schedule-"));
+  let reviewCalls = 0;
+  let exhaustReview = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const propose = JSON.parse(body).messages[0].content.includes("You are optimizing");
+    if (!propose) reviewCalls++;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(propose ? { code: "candidate" }
+      : exhaustReview ? { action: { op: "read_process_evidence", source: "process", offset: 0, limit: 1 } }
+      : { changes: [], continue: true }) } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts"), "--serve"]);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.on("data", chunk => stderr += chunk);
+  const closed = new Promise<void>(done => child.on("close", () => done()));
+  const invoke = async (payload: Record<string, unknown>) => {
+    child.stdin.write(JSON.stringify({ root, task: "test", history: "", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 8, max_turns: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      default_evolution: { mode: "on_events", everyNUnits: 0, onEvents: ["invalid", "no_progress"], maxRounds: 1 },
+      ...payload }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false, stderr);
+    const output = JSON.parse(line.value!);
+    assert.equal(output.runtime_error, undefined);
+    return output;
+  };
+  try {
+    const scheduled: boolean[] = [];
+    const matched: string[][] = [];
+    for (let index = 0; index < 6; index++) {
+      const valid = index !== 2, improved = [0, 1, 5].includes(index);
+      const pass_result = { pass: index + 1, max_iterations: 5, executed: 1, new_states: Number(improved),
+        failures: Number(!valid), surprises: 0, completed: false, no_progress: !improved, facts: [] };
+      const settled = await invoke({ op: "settle", feedback: { valid, score: 1 }, pass_result, review_available: index < 5 });
+      assert.ok(settled.review_schedule, "Core must return its scheduling decision");
+      scheduled.push(settled.review_schedule.scheduled);
+      matched.push(settled.review_schedule.matched_events);
+      const repeated = await invoke({ op: "settle", feedback: { valid, score: 1 }, pass_result, review_available: index < 5 });
+      assert.deepEqual(repeated.review_schedule, settled.review_schedule);
+      if (settled.review_schedule.scheduled) {
+        const reviewed = await invoke({ op: "evolve", feedback: { valid, score: 1 }, pass_result });
+        assert.equal(reviewed.review_schedule.scheduled, false, "maxRounds=1 must stop an explicit continuation");
+      }
+      if (index < 5) await invoke({ op: "propose", code: "base" });
+    }
+    assert.deepEqual(scheduled, [false, false, true, false, true, false]);
+    assert.deepEqual(matched[2], ["invalid"]);
+    assert.deepEqual(matched[4], ["no_progress"]);
+    assert.equal(reviewCalls, 2);
+    const stopped = await invoke({ op: "settle", default_evolution: { mode: "in_task", everyNUnits: 1 },
+      feedback: { valid: false }, pass_result: { pass: 7, executed: 1, failures: 1, no_progress: true, facts: [] } });
+    assert.equal(stopped.review_schedule.scheduled, false);
+    exhaustReview = true;
+    const exhausted = await invoke({ op: "evolve", remaining_model_calls: 2 });
+    assert.equal(exhausted.error, "action_exhausted");
+    assert.equal(exhausted.review_schedule?.scheduled, false, "exhaustion must close the shared review schedule");
+    assert.equal(JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8")).reviewSchedule.scheduled, false);
+  } finally { child.stdin.end(); await closed; server.close(); }
 });
 
 test("Frontier precheck rejects a tool omitted from L5 use", async () => {
@@ -83,6 +198,53 @@ export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult
   const prechecked = await invoke({ op: "precheck", code: "candidate", precheck_tools: ["guard"] });
   assert.match(prechecked.error, /precheck tool unavailable/);
   assert.match(readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8"), /orchestration_error/);
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("revise", "orchestration", "policy", `// loop-policy-ts-v1
+import type {PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce():PolicyResult{return {state:null,policy:{use:{tools:{componentAllow:["guard"]}},flow:{onSettle:"inherit"},guards:{preflightTools:["guard"]}}};}`);
+  const guarded = await invoke({ op: "settle", feedback: { valid: true, score: 1 }, pass_result: { ...pass_result, pass: 2 } });
+  assert.equal(guarded.domain_policy.guards?.preflightTools[0]?.name, "guard");
+  const checked = await invoke({ op: "precheck", code: "candidate" });
+  assert.equal(checked.checks[0]?.name, "guard", "policy guards must run without domain precheck controls");
+  assert.equal(checked.checks[0]?.hash, store.current("tool", "guard")?.hash);
+});
+
+for (const kind of ["skill", "memory"] as const) test(`Serve keeps a repeatedly used ${kind} active with exact lifecycle events`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-on-demand-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  const item = components.reflect("add", kind, "helper", "Apply the fixture method.", "Fixture method");
+  let calls = 0;
+  const action = kind === "skill" ? { op: "run_skill", name: "helper", input: "check" } : { op: "read_component", kind, name: "helper" };
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) {}
+    const phase = calls++ % (kind === "skill" ? 3 : 2);
+    const content = phase === 0 ? JSON.stringify({ action }) : phase === 1 && kind === "skill" ? "usable method result" : '{"code":"candidate"}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const invoke = (payload: Record<string, unknown>) => new Promise<any>((done, fail) => {
+    const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts")]);
+    let stdout = "", stderr = "";
+    child.stdout.on("data", chunk => stdout += chunk);
+    child.stderr.on("data", chunk => stderr += chunk);
+    child.on("error", fail);
+    child.on("close", code => code === 0 ? done(JSON.parse(stdout)) : fail(Error(stderr)));
+    child.stdin.end(JSON.stringify({ root, task: "test", history: "", model: "scripted", max_tokens: 256,
+      max_turns: 2, remaining_model_calls: 3, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, ...payload }));
+  });
+  try {
+    for (let pass = 1; pass <= 3; pass++) {
+      await invoke({ op: "propose", code: "base" });
+      await invoke({ op: "settle", feedback: { valid: true, score: 1 }, pass_result: { pass, max_iterations: 4,
+        executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] } });
+    }
+    assert.notEqual(new LayeredComponents(components.root).current(kind, "helper")?.status, "dormant");
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const uses = events.filter(event => event.kind === (kind === "skill" ? "bound_use" : "component_read") && event.payload.component.hash === item.hash);
+    assert.equal(uses.length, 3);
+  } finally { server.close(); }
 });
 
 for (const offered of [true, false]) test(`Frontier evolve consult obeys L5 offer=${offered}`, async () => {
@@ -122,5 +284,10 @@ export function reduce():PolicyResult{return {state:null,policy:{use:${offered ?
     assert.equal(calls,offered?3:2);
     assert.equal(evolved.used.some((name:string)=>name.startsWith("subagent/reviewer@")),offered);
     if(!offered) assert.match(JSON.stringify(evolved.receipts),/not offered by the active policy/);
+    else {
+      const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const use = events.find(event => event.kind === "bound_use" && event.payload.component.name === "reviewer");
+      assert.equal(use?.payload.component.hash, components.current("subagent", "reviewer")?.hash);
+    }
   } finally {server.close();}
 });

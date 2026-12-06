@@ -6,6 +6,31 @@ import test from "node:test";
 import { LayeredComponents } from "../demo/arc_layered_components.ts";
 import install from "../integrations/continual_learning_bench/extension.ts";
 
+test("public synchronization and workspace publication feed the shared kernel event log", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-kernel-"));
+  const previous = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1"].map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1" });
+  const hooks = new Map<string, any>();
+  try {
+    const tools = new Map<string, any>(), commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (name: string, fn: any) => hooks.set(name, fn),
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "check values" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const response = await tools.get("python").execute("publish", { code: '@tool\ndef normalize(args):\n    return args["value"]\nnormalize({"value": 4})' });
+    assert.equal(response.isError, false);
+    assert.ok(existsSync(join(root, "events.jsonl")), "production Pi host must record shared kernel events");
+    const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(events.some(event => event.kind === "input"));
+    assert.ok(events.some(event => event.kind === "publication" && event.payload.name === "normalize"));
+    assert.ok(events.some(event => event.kind === "bound_use" && event.payload.component.name === "normalize"));
+    assert.ok(existsSync(join(root, "continuity-state.json")));
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
+
 test("author orchestration controls review cadence, revisions, restoration and budgets", async () => {
   const root = mkdtempSync(join(tmpdir(), "clbench-schedule-"));
   const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P3", "CLBENCH_PRIME_P1"];
@@ -189,6 +214,12 @@ test("ADAPT receives complete public events through the settled boundary", async
       },
     } };
     await commands.get("_cognitive_adapt").handler("", context);
+    const state = JSON.parse(readFileSync(join(root, "continuity-state.json"), "utf8"));
+    assert.equal(state.epistemic.openQuestions.find((question: any) => question.id === "unresolved_method")?.statement, "Needs public verification");
+    const taskContext = (await hooks.get("before_agent_start")({ systemPrompt: "base" }, {})).systemPrompt;
+    assert.match(taskContext, /Needs public verification/);
+    assert.match(taskContext, /Inspect later public evidence/);
+    assert.match(taskContext, /open_questions=1/);
     const nextInput = { sequence: 3, type: "input", task: { prompt: "next query" } };
     appendFileSync(log, JSON.stringify(nextInput) + "\n");
     await commands.get("_cognitive_sync").handler("3");
@@ -319,8 +350,11 @@ test("persistent Python keeps state and publishes a decorated tool", async () =>
     const second = await python("", { code: "count += 1\ncount" });
     assert.match(second.content[0].text, /5/);
     const shared = await python("", { code: "def helper(value):\n    return value * 3\n@tool\ndef scale(args):\n    return helper(args['value'])\nscale({'value': 2})" });
-    assert.equal(shared.isError, true);
-    assert.equal(tools.has("scale"), false);
+    assert.equal(shared.isError, false);
+    assert.match(shared.content[0].text, /6/);
+    assert.equal(tools.has("scale"), true);
+    const scaled = await tools.get("scale").execute("", { args: { value: 3 } });
+    assert.equal(JSON.parse(scaled.content[0].text), 9);
     assert.equal(tools.has("add"), true);
     const bound = await tools.get("add").execute("", { args: { value: 2 } });
     assert.equal(JSON.parse(bound.content[0].text), 6);
@@ -924,6 +958,51 @@ test("public_events exposes only synchronized history across episodes and kernel
     assert.equal(restored.isError, false, restored.content[0].text);
     assert.match(restored.content[0].text, /scan two.*public score.*3/);
     assert.equal(JSON.parse(restored.content[0].text).kernel_restarted, true);
+  } finally {
+    if (previous === undefined) delete process.env.CLBENCH_RUN_ROOT;
+    else process.env.CLBENCH_RUN_ROOT = previous;
+  }
+});
+
+test("reflect_component accepts orthogonal layer and domain-neutral scopes and transitions run-scoped items to probation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-layer-scope-"));
+  const previous = process.env.CLBENCH_RUN_ROOT;
+  process.env.CLBENCH_RUN_ROOT = root;
+  try {
+    const tools = new Map<string, any>();
+    const commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: () => undefined,
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "ep1" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+
+    const stratMem = await tools.get("reflect_component").execute("mem-1", {
+      op: "define", kind: "memory", name: "causal_rule", body: "No 2D coords here; track scalar invariants.",
+      summary: "L4 memory", layer: "L4", scope: "run",
+    });
+    assert.equal(stratMem.isError, false);
+
+    const localMem = await tools.get("reflect_component").execute("mem-2", {
+      op: "define", kind: "memory", name: "ep_note", body: "Current episode note.",
+      summary: "L2 local", layer: "L2", scope: "local",
+    });
+    assert.equal(localMem.isError, false);
+
+    const storeBefore = new LayeredComponents(join(root, "components"));
+    assert.equal(storeBefore.current("memory", "causal_rule")?.layer, "L4");
+    assert.equal(storeBefore.current("memory", "causal_rule")?.scope, "game");
+    assert.equal(storeBefore.current("memory", "ep_note")?.layer, "L2");
+    assert.equal(storeBefore.current("memory", "ep_note")?.scope, "level");
+
+    const action = await tools.get("submit_response").execute("ep1-act", { action: { answer: "a" } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: action.details.action_id, status: "executed", episode_complete: true, run_complete: false,
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+
+    const storeAfter = new LayeredComponents(join(root, "components"));
+    assert.equal(storeAfter.current("memory", "causal_rule")?.status, "probation");
+    assert.equal(storeAfter.current("memory", "ep_note")?.status, "dormant");
   } finally {
     if (previous === undefined) delete process.env.CLBENCH_RUN_ROOT;
     else process.env.CLBENCH_RUN_ROOT = previous;

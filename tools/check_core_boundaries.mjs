@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const ROOT = resolve(process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url)));
 const CODE_EXTS = new Set([".ts", ".js", ".mjs", ".py"]);
 const IGNORE_DIRS = new Set(["node_modules", "__pycache__", ".git", "runs"]);
 
@@ -44,6 +44,8 @@ for (const file of coreFiles) {
     ...scanLines(file, [
       { label: "core references demo/", regex: /['"`][^'"`]*\bdemo\// },
       { label: "core references integrations/", regex: /['"`][^'"`]*\bintegrations\// },
+      ...(relative(ROOT, file).replaceAll("\\", "/").includes("/src/kernel/") ? [{ label: "domain-specific kernel contract",
+        regex: /\b(?:frontier_engineering|continual_learning_bench|CLBENCH|Frontier|candidate_code|failed_candidate_code|public_metrics|evaluated_history|parentSelection|editMode|pairedRatioDelta|relative_score|best_score|candidate_ids)\b/ }] : []),
     ]),
   );
 }
@@ -63,6 +65,10 @@ for (const domain of domains) {
       regex: new RegExp(`['"\`][^'"\`]*\\bintegrations/${other}/`),
     });
   }
+  if (["continual_learning_bench", "frontier_engineering"].includes(domain)) patterns.push(
+    { label: "integration bypasses kernel runtime", regex: /(?:import|export).*['"][^'"]*(?:arc_layered_components|domain_trial|domain_policy|evolution_session|layered_orchestration_(?:compiler|evaluator|coordinator)|kernel\/(?:trial_controller|evolution_gate|policy_engine))\.[tj]s['"]/ },
+    { label: "integration implements component lifecycle", regex: /\.(?:recordLineage|updateLineageVerdict|reflect|markStatus)\s*\(/ },
+  );
   for (const file of walkFiles(join(integrationsDir, domain))) {
     violations.push(...scanLines(file, patterns));
   }

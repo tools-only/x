@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reviewEvidence, reviseFinding } from "../integrations/continual_learning_bench/review_evidence.ts";
+import { reviewEvidence, reviseFinding } from "../packages/cognitive-harness/src/kernel/review_evidence.ts";
 
 test("version evidence keeps publication, task adoption and author checks separate", () => {
   const events = [

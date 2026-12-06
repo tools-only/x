@@ -1,9 +1,36 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { HarnessHost } from "../packages/cognitive-harness/src/harness_host.ts";
+
+for (const domain of ["continual_learning_bench", "frontier_engineering"]) test(`boundary checker rejects ${domain} lifecycle bypasses`, t => {
+  const root = mkdtempSync(join(tmpdir(), "core-boundaries-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const core = join(root, "packages", "cognitive-harness", "src");
+  const adapter = join(root, "integrations", domain);
+  mkdirSync(core, { recursive: true }); mkdirSync(adapter, { recursive: true });
+  for (const name of ["layered_orchestration_abi.d.ts", "pi_task_python_kernel.py", "pi_task_python_runtime.py"]) writeFileSync(join(core, name), "");
+  writeFileSync(join(adapter, "extension.ts"), 'import { TrialController } from "../../packages/cognitive-harness/src/kernel/trial_controller.ts";');
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../tools/check_core_boundaries.mjs", import.meta.url)), root], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bypasses kernel runtime/);
+});
+
+test("boundary checker rejects domain contracts inside the kernel", t => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-boundaries-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const core = join(root, "packages", "cognitive-harness", "src");
+  mkdirSync(join(core, "kernel"), { recursive: true });
+  for (const name of ["layered_orchestration_abi.d.ts", "pi_task_python_kernel.py", "pi_task_python_runtime.py"]) writeFileSync(join(core, name), "");
+  writeFileSync(join(core, "kernel", "host.ts"), "const context = {candidate_code: ''};");
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../tools/check_core_boundaries.mjs", import.meta.url)), root], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /domain-specific kernel contract/);
+});
 
 test("host assembly reads the current admitted version on each boundary", t => {
   const root = mkdtempSync(join(tmpdir(), "harness-host-"));

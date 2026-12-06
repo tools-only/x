@@ -7,6 +7,12 @@ const bounds = { nativeAllowed: ["python_inspect", "read_component"], nativeRequ
   componentsAllowed: ["sample_a"], maxActionsPerPass: 12, maxActionsPerCall: 8, remainingPassActions: 3 };
 const tool = { kind: "tool", name: "sample_a", version: 1, hash: "a".repeat(64) } as const;
 
+test("stop flow survives policy validation and host resolution", () => {
+  const result = validateResult({ state: null, policy: { use: {}, flow: { onSettle: "stop" } } });
+  assert.equal(resolvePolicy(result.policy, [tool], bounds).flow.onSettle, "stop");
+  assert.throws(() => validateResult({ state: null, policy: { use: {}, flow: { onSettle: "terminate" } } }), /onSettle/);
+});
+
 test("omitted allowances inherit and empty allowances keep only required native tools", () => {
   const inherited = resolvePolicy({ use: {}, flow }, [tool], bounds);
   assert.deepEqual(inherited.use.tools.nativeAllow, ["python_inspect", "read_component"]);

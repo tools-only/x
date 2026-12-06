@@ -16,13 +16,13 @@ Use `reflect_component` with `define`, `redefine`, or `restore`, or publish a co
 
 ## Optimization Targets
 
-A layer names what improves. A component carries that improvement into a later turn.
+A layer names the cognitive capability being improved (L1–L5). A carrier (`tool`, `memory`, `skill`, `prompt`, `subagent`, `orchestration`) is how that improvement enters later turns. Any enabled carrier may implement any layer.
 
-- L1 Operations: repeated manual calculations or transformations may warrant a callable tool.
-- L2 Evidence: rediscovered observations or repeated dead ends may warrant a memory with evidence and scope.
-- L3 Procedures: a recurring local decision process may warrant a reusable skill or prompt.
-- L4 Experiment strategy: unresolved explanations may warrant a focused comparison, a falsifiable hypothesis, or a revised strategy.
-- L5 Orchestration: repeated stalls or failures to carry findings into verification may warrant adjusting the overall loop.
+- L1 Perception & Extraction: repeated manual parsing, diffing, or extraction from raw observations or receipts.
+- L2 State & Progress: rediscovered state, dead ends, invariants, or progress measures across instances.
+- L3 Mechanisms & Constraints: unclear or unverified causal rules, constraints, or recurring local procedures.
+- L4 Decision & Experiment Strategy: untested assumptions, weak experiment selection, or unresolved competing explanations.
+- L5 Meta-Control & Orchestration: repeated stalls, poor budget/cadence allocation, or findings that never enter verification.
 
 `decision_facts` in the dossier reports mechanical counts for these patterns: the receipt-failure streak, the review-no-change streak, and open findings without a follow-up check. Weigh the layer patterns against those observed values; the same values can support a change at any layer or `no_change`.
 

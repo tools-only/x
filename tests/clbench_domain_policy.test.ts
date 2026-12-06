@@ -10,14 +10,100 @@ import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
 export function initialState(){return {count:0};}
 export function reduce(_event:LoopEvent,state:{count:number},_view:LoopView):PolicyResult{return {state:{count:state.count+1},policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:1},controls:{mode:"EXPLOIT"}}};}`;
 
-test("CL executable L5 disables periodic ADAPT and indexes settled public episode", async () => {
+for (const explicitGuard of [false, true]) test(`CL submission enforces Python preflight; policy guard=${explicitGuard}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-preflight-"));
+  const previous = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P3"].map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P3: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, value: any) => commands.set(name, value),
+      on: (name: string, hook: any) => hooks.set(name, hook) } as any);
+    const authored = await tools.get("python").execute("", { code: `${explicitGuard ? "@tool" : "@tool(role='preflight')"}\ndef guard(args):\n    return {'ok': False, 'reason': 'draft failed'} ` });
+    assert.equal(authored.isError, false, authored.content[0].text);
+    if (explicitGuard) {
+      const body = policy.replace('controls:{mode:"EXPLOIT"}', 'guards:{preflightTools:["guard"]}');
+      assert.equal((await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body })).isError, false);
+      const initial = await tools.get("submit_response").execute("initial", { action: { answer: 1 } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "receipt", receipt: {
+        action_id: initial.details.action_id, status: "executed", episode_complete: true } }) + "\n");
+      await commands.get("_cognitive_sync").handler("1");
+    }
+    const blocked = await tools.get("submit_response").execute("blocked", { action: { answer: 2 } });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, /draft failed/);
+    assert.equal(blocked.details.clbench_action, undefined);
+    const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(events.some(event => event.kind === "receipt" && event.provenance === "agent_precheck" && event.payload.valid === false));
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL submission rejects a policy guard after its exact tool version changes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-stale-preflight-"));
+  const previous = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P3"].map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P3: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, value: any) => commands.set(name, value),
+      on: (name: string, hook: any) => hooks.set(name, hook) } as any);
+    assert.equal((await tools.get("python").execute("", { code: "@tool\ndef guard(args):\n    return {'ok': True}" })).isError, false);
+    const body = policy.replace('controls:{mode:"EXPLOIT"}', 'guards:{preflightTools:["guard"]}');
+    assert.equal((await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body })).isError, false);
+    const initial = await tools.get("submit_response").execute("initial", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "receipt", receipt: {
+      action_id: initial.details.action_id, status: "executed", episode_complete: true } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    assert.equal((await tools.get("reflect_component").execute("", { op: "redefine", kind: "tool", name: "guard",
+      body: "def guard(args):\n    return {'ok': False, 'reason': 'revised guard'}" })).isError, false);
+    const blocked = await tools.get("submit_response").execute("stale", { action: { answer: 2 } });
+    assert.equal(blocked.isError, true);
+    assert.equal(blocked.details.clbench_action, undefined);
+    assert.match(blocked.content[0].text, /preflight tool is not available under the active policy/);
+    const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events.filter(event => event.kind === "bound_use" && event.payload.component?.name === "guard").length, 0);
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL L5 tool deselection reaches mounted tools and persistent Python bindings", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-tool-selection-"));
+  const previous = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P3"].map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P3: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, value: any) => commands.set(name, value),
+      on: (name: string, hook: any) => hooks.set(name, hook) } as any);
+    assert.equal((await tools.get("python").execute("", { code: "@tool\ndef helper(args):\n    return 7" })).isError, false);
+    assert.equal((await tools.get("helper").execute("", { args: {} })).isError, false);
+    const body = policy.replace("use:{}", "use:{tools:{componentAllow:[]}}");
+    assert.equal((await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body })).isError, false);
+    const initial = await tools.get("submit_response").execute("initial", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "receipt", receipt: {
+      action_id: initial.details.action_id, status: "executed", episode_complete: true } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    assert.equal((await tools.get("reflect_component").execute("", { op: "redefine", kind: "tool", name: "helper", body: "def helper(args):\n    return 8" })).isError, false);
+    const mounted = await tools.get("helper").execute("", { args: {} });
+    assert.equal(mounted.isError, true);
+    assert.match(mounted.content[0].text, /active policy/);
+    assert.equal((await tools.get("python").execute("", { code: "helper({})" })).isError, true);
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+for (const inTask of [false, true]) test(`CL executable L5 disables periodic ADAPT and indexes settled public episode; in_task=${inTask}`, async () => {
   const root = mkdtempSync(join(tmpdir(), "cl-domain-"));
   const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P3"].map(k => [k, process.env[k]]));
   Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "1", CLBENCH_PRIME_P3: "1" });
   try {
     const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
     install({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, hook: any) => hooks.set(name, hook) } as any);
-    const published = await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body: policy });
+    const published = await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body: inTask ? policy.replace("everyNUnits:0", 'mode:"in_task",everyNUnits:1') : policy });
     assert.equal(published.isError, false, published.content[0].text);
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "example" } }) + "\n");
     await commands.get("_cognitive_sync").handler("1");

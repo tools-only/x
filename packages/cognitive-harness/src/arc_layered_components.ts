@@ -1,18 +1,22 @@
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { POLICY_FORMAT, SOURCE_BYTES } from "./layered_orchestration_contract.ts";
+import { isValidScopeInput, normalizeScope, type CapabilityLayer, type ScopeInput } from "./capability_model.ts";
 
 type SourceFormat = typeof POLICY_FORMAT;
 const validFormat = (kind: Kind, format: unknown) => format === undefined || kind === "orchestration" && format === POLICY_FORMAT;
 
 export type Kind = "memory" | "skill" | "prompt" | "subagent" | "tool" | "orchestration";
-export type VerifyRuleInput = string | { when: string; assert: string };
+export type VerifyRuleInput = string | { when: string; assert: string } | { kind: "tool_check"; tool: string };
+export type ProofResult = { outcome: "supported" | "counterexample" | "unknown"; evidenceRefs: string[]; witness?: string };
 export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "probation" | "semantic_suspect" | "quarantined" | "review_due" | "variant_broken" | "dormant";
 export interface SkillAdmissionResult { admissible: boolean; surface: "active_panel" | "index_only" | "suppressed"; reason: string; conflictsWith?: string }
-export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: "L1" | "L2" | "L3" | "L4" | "L5"; scope?: "level" | "game"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
+export interface ScopeTransitionPolicy { keepActiveOnTransfer?: (item: Component) => boolean }
+export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: CapabilityLayer; scope?: "level" | "game" | "library"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
 export type HostBindingMeta = {
+  proof?: ProofResult & { counterexample?: ProofResult };
   refs?: Array<{ kind: Kind; name: string; version?: number; callable?: string; resolved: boolean }>;
   binding_state?: BindingState;
   binding_note?: string;
@@ -34,7 +38,7 @@ export type RefinementEvent = {
 export type ReflectOp = "define" | "redefine" | "restore" | "add" | "revise" | "retire" | "merge" | "promote" | "demote";
 export type StatsBucket = { invocations: number; ok: number; action_producing: number; reads: number; failures: number;
   post_call_new_states?: number; post_call_manual_rescans?: number; semantic_anomalies?: number };
-export type LineageVerdict = "trial" | "promoted" | "rejected" | "rolled_back" | "epistemic_falsified" | "superseded";
+export type LineageVerdict = "trial" | "promoted" | "rejected" | "rolled_back" | "epistemic_falsified" | "superseded" | "inconclusive";
 export type TrialMetricsSnapshot = {
   actions: number;
   level_ups: number;
@@ -136,7 +140,11 @@ function scanTopLevel(expr: string): { hasIfElse: boolean; hasOr: boolean; andCl
 }
 const OUTCOME_REF = /\b(?:after_frame|frame_diff|result|changed)\b|\bdiff\s*\(/;
 export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
-  if (raw && typeof raw === "object") {
+  if (raw && typeof raw === "object" && "kind" in raw) {
+    if (raw.kind !== "tool_check" || !NAME.test(raw.tool)) throw Error("invalid tool check reference");
+    return `check:tool:${raw.tool}`;
+  }
+  if (raw && typeof raw === "object" && "when" in raw) {
     const whenExpr = String(raw.when ?? "").trim();
     const assertExpr = String(raw.assert ?? "").trim();
     if (!whenExpr || !assertExpr || whenExpr.includes("\n") || assertExpr.includes("\n"))
@@ -146,6 +154,10 @@ export function normalizeVerifyExpr(raw: VerifyRuleInput): string {
     return formatted;
   }
   let expr = String(raw ?? "").trim();
+  if (expr.startsWith("check:")) {
+    if (!/^check:tool:[a-z][a-z0-9_]{0,40}$/.test(expr)) throw Error("invalid tool check reference");
+    return expr;
+  }
   if (!expr || expr.includes("\n")) throw Error("verify expression must be one line of 1–320 characters");
   const { hasIfElse, hasOr, andClauses } = scanTopLevel(expr);
   if (!hasIfElse && !hasOr && andClauses.length >= 2) {
@@ -184,7 +196,7 @@ export class LayeredComponents {
   private lineage: LineageEntry[] = [];
   private refinementSeq = 0;
   private readonly limits: Partial<Record<Kind, number | null>>;
-  constructor(private root: string, options: LayeredComponentsOptions = {}) {
+  constructor(readonly root: string, options: LayeredComponentsOptions = {}) {
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
     mkdirSync(root, { recursive: true });
     const path = join(root, "HEAD.json");
@@ -205,6 +217,24 @@ export class LayeredComponents {
         if (match) this.refinementSeq = Math.max(this.refinementSeq, Number(match[1]));
       }
   }
+  async transaction<T>(apply: (store: LayeredComponents) => Promise<T>): Promise<T> {
+    const staging = `${this.root}.staging-${randomUUID()}`;
+    const backup = `${this.root}.backup-${randomUUID()}`;
+    cpSync(this.root, staging, { recursive: true });
+    try {
+      const staged = new LayeredComponents(staging, { limits: this.limits });
+      const result = await apply(staged);
+      renameSync(this.root, backup);
+      try { renameSync(staging, this.root); }
+      catch (error) { renameSync(backup, this.root); throw error; }
+      this.heads = staged.heads;
+      this.metrics = staged.metrics;
+      this.lineage = staged.lineage;
+      this.refinementSeq = staged.refinementSeq;
+      rmSync(backup, { recursive: true, force: true });
+      return result;
+    } finally { rmSync(staging, { recursive: true, force: true }); }
+  }
   private key(kind: Kind, name: string) { return `${kind}/${name}`; }
   private path(kind: Kind, name: string, version: number) { return join(this.root, kind, name, `v${version}.json`); }
   private saveStats() {
@@ -214,7 +244,7 @@ export class LayeredComponents {
   }
   private saveLineage() {
     const file = join(this.root, "lineage.json"), temp = `${file}.tmp`;
-    writeFileSync(temp, JSON.stringify(this.lineage.slice(-200)), "utf8");
+    writeFileSync(temp, JSON.stringify(this.lineage), "utf8");
     renameSync(temp, file);
   }
   recordLineage(entry: Omit<LineageEntry, "updated_at">): LineageEntry {
@@ -222,7 +252,6 @@ export class LayeredComponents {
     const idx = this.lineage.findIndex(item => item.id === full.id);
     if (idx >= 0) this.lineage[idx] = full;
     else this.lineage.push(full);
-    if (this.lineage.length > 200) this.lineage = this.lineage.slice(-200);
     this.saveLineage();
     return full;
   }
@@ -305,6 +334,11 @@ export class LayeredComponents {
     const component = { ...current, status, _host: autoScope ? { ...current._host, auto_scope: { ...current._host?.auto_scope, ...autoScope } } : current._host };
     writeFileSync(this.path(kind, name, current.version), JSON.stringify(component), "utf8");
     return component;
+  }
+  markLibrary(kind: Kind, name: string): Component {
+    const current = this.current(kind, name);
+    if (!current) throw Error("component does not exist");
+    return this.writeImported({ ...current, scope: "library", status: "provisional" });
   }
   markReviewDue(kind: Kind, name: string): Component {
     const current = this.current(kind, name);
@@ -394,6 +428,70 @@ export class LayeredComponents {
     if (!bucket) return false;
     return bucket.override_progress >= 2 && bucket.override_progress > bucket.override_negative;
   }
+  exportHistoryTo(target: LayeredComponents, kind: Kind, name: string) {
+    const history = this.lineageFor(kind, name);
+    const versions = readdirSync(join(this.root, kind, name)).flatMap(file => {
+      const match = /^v(\d+)\.json$/.exec(file);
+      return match ? [this.read(kind, name, Number(match[1]))] : [];
+    });
+    for (const item of versions) {
+      const file = target.path(kind, name, item.version);
+      if (existsSync(file) && target.read(kind, name, item.version).hash !== item.hash) throw Error("library component version conflict");
+    }
+    for (const item of versions) target.importVersion(item, history.find(entry => entry.version === item.version), false);
+  }
+  exportLibraryTo(target: LayeredComponents) {
+    for (const [key, version] of this.heads) {
+      const [kind, name] = key.split("/");
+      const item = this.read(kind as Kind, name, version);
+      if (item.scope !== "library") continue;
+      this.exportHistoryTo(target, item.kind, item.name);
+      if (item.retired) continue;
+      target.importVersion(item, this.lineageFor(item.kind, item.name).find(entry => entry.version === item.version));
+      target.markStatus(item.kind, item.name, item.status === "contradicted" || item._host?.proof?.counterexample ? "contradicted" : "probation");
+    }
+  }
+  importVersion(item: Component, lineage?: LineageEntry, activate = true) {
+    if (!NAME.test(item.name) || !Number.isInteger(item.version) || item.version < 1
+      || !validFormat(item.kind, item.format) || digest(item.body, item.verify, item.format) !== item.hash) throw Error("invalid library component");
+    const file = this.path(item.kind, item.name, item.version);
+    const existing = existsSync(file) ? this.read(item.kind, item.name, item.version) : undefined;
+    if (existing && existing.hash !== item.hash) throw Error("library component version conflict");
+    const counterexample = existing?._host?.proof?.counterexample ?? item._host?.proof?.counterexample;
+    const imported: Component = { ...item, scope: item.scope === "library" ? "library" : "game", status: counterexample ? "contradicted" : "probation",
+      _host: { ...item._host, proof: counterexample
+        ? { outcome: "counterexample", evidenceRefs: [...counterexample.evidenceRefs], witness: counterexample.witness, counterexample }
+        : undefined } };
+    return this.writeImported(!activate && existing ? existing : imported, lineage, activate);
+  }
+  private writeImported(item: Component, lineage?: LineageEntry, activate = true) {
+    const folder = join(this.root, item.kind, item.name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(this.path(item.kind, item.name, item.version), JSON.stringify(item), "utf8");
+    if (activate) {
+      const nextHeads = new Map(this.heads);
+      nextHeads.set(this.key(item.kind, item.name), item.version);
+      const head = join(this.root, "HEAD.json");
+      writeFileSync(`${head}.tmp`, JSON.stringify(Object.fromEntries(nextHeads)), "utf8");
+      renameSync(`${head}.tmp`, head);
+      this.heads = nextHeads;
+    }
+    if (lineage) {
+      const index = this.lineage.findIndex(entry => entry.id === lineage.id);
+      if (index < 0) this.lineage.push({ ...lineage });
+      else if (!["rolled_back", "epistemic_falsified"].includes(this.lineage[index].verdict)) this.lineage[index] = { ...lineage };
+      this.saveLineage();
+    }
+    return item;
+  }
+  promoteToLibrary(kind: Kind, name: string, version: number, hash: string, target: LayeredComponents) {
+    const item = this.read(kind, name, version);
+    if (item.hash !== hash) throw Error("component version changed before library promotion");
+    this.exportHistoryTo(target, kind, name);
+    const libraryItem = { ...item, scope: "library" as const, status: "provisional" as const };
+    target.writeImported(libraryItem, this.lineageFor(kind, name).find(entry => entry.version === version));
+    return target.current(kind, name)!;
+  }
   current(kind: Kind, name: string): Component | undefined {
     const version = this.heads.get(this.key(kind, name));
     return version ? this.read(kind, name, version) : undefined;
@@ -411,26 +509,41 @@ export class LayeredComponents {
       .map(([key, version]) => { const [k, name] = key.split("/"); return this.read(k as Kind, name, version); })
       .filter(component => !component.retired);
   }
-  onLevelTransition(fromLevel: number, toLevel: number) {
-    if (fromLevel === toLevel) return;
+  onScopeTransition(fromScope: number, toScope: number, policy?: ScopeTransitionPolicy) {
+    if (fromScope === toScope) return;
     for (const item of this.list()) {
       if (item.status === "dormant") continue;
       if ((item.scope ?? "level") === "level") {
         this.markStatus(item.kind, item.name, "dormant");
         continue;
       }
-      if (item.kind === "tool" && /^\s*#\s*role:\s*preflight\b/mi.test(item.body) && isCoordinateFree(item.body)) {
-        this.markStatus(item.kind, item.name, "active", { cross_level_watch: toLevel, probation_level: undefined });
-        continue;
-      }
-      if (item.kind === "memory" && item.status === "confirmed" && isCoordinateFree(item.body)) {
-        this.markStatus(item.kind, item.name, "confirmed", { cross_level_watch: toLevel, probation_level: undefined });
+      if (policy?.keepActiveOnTransfer?.(item)) {
+        const nextStatus: LifecycleStatus = item.kind === "memory" && item.status === "confirmed" ? "confirmed" : "active";
+        this.markStatus(item.kind, item.name, nextStatus, { cross_level_watch: toScope, probation_level: undefined });
         continue;
       }
       if (item.kind === "tool" || item.kind === "memory" || item.kind === "skill") {
-        this.markStatus(item.kind, item.name, "probation", { probation_level: toLevel, cross_level_watch: undefined });
+        this.markStatus(item.kind, item.name, "probation", { probation_level: toScope, cross_level_watch: undefined });
       }
     }
+  }
+  onLevelTransition(fromLevel: number, toLevel: number, policy?: ScopeTransitionPolicy) {
+    const legacyArcPolicy: ScopeTransitionPolicy = policy ?? {
+      keepActiveOnTransfer: item =>
+        (item.kind === "tool" && /^\s*#\s*role:\s*preflight\b/mi.test(item.body) && isCoordinateFree(item.body))
+        || (item.kind === "memory" && item.status === "confirmed" && isCoordinateFree(item.body)),
+    };
+    this.onScopeTransition(fromLevel, toLevel, legacyArcPolicy);
+  }
+  recordProof(name: string, result: ProofResult): Component | undefined {
+    const item = this.current("memory", name);
+    if (!item || item.retired || item.status === "dormant" || !Object.keys(item.verify ?? {}).length) return;
+    const counterexample = result.outcome === "counterexample" ? result : item._host?.proof?.counterexample;
+    const component: Component = { ...item,
+      status: counterexample ? "contradicted" : result.outcome === "supported" ? "confirmed" : item.status,
+      _host: { ...item._host, proof: { ...result, ...(counterexample ? { counterexample } : {}) } } };
+    writeFileSync(this.path("memory", name, item.version), JSON.stringify(component), "utf8");
+    return component;
   }
   updateProof(name: string, level: number, buckets: Record<string, { support: number; counter: number }>) {
     const item = this.current("memory", name);
@@ -441,7 +554,7 @@ export class LayeredComponents {
     const failed = (bucket?.counter ?? 0) > 0;
     const confirmed = (item.status === "provisional" && level !== item.last_promoted_level &&
       (bucket?.support ?? 0) >= 3 && !failed && Object.entries(buckets).some(([key, value]) => Number(key) !== level && value.support > 0))
-      || (item.status === "probation" && item.scope === "game" && (bucket?.support ?? 0) >= 2 && !failed);
+      || (item.status === "probation" && (item.scope === "game" || item.scope === "library") && (bucket?.support ?? 0) >= 2 && !failed);
     if (failed && item.status !== "contradicted" || confirmed) {
       const settledHost = item._host?.auto_scope?.cross_level_watch !== undefined
         ? { ...item._host, auto_scope: { ...item._host.auto_scope, cross_level_watch: undefined } }
@@ -451,9 +564,9 @@ export class LayeredComponents {
     }
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
-          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: Component["scope"]; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
+          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: ScopeInput; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
     if (!NAME.test(name)) throw Error("component name must be lowercase letters, digits or underscore");
-    if (metadata?.scope && !["level", "game"].includes(metadata.scope)) throw Error("invalid component scope");
+    if (metadata?.scope !== undefined && !isValidScopeInput(metadata.scope)) throw Error("invalid component scope");
     if (metadata?.layer && !/^L[1-5]$/.test(metadata.layer)) throw Error("invalid component layer");
     const current = this.current(kind, name);
     const adding = op === "define" || op === "add";
@@ -483,7 +596,7 @@ export class LayeredComponents {
       summary = prior.summary;
       verify = prior.verify;
       retired = Boolean(prior.retired);
-      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level };
+      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, _host: prior._host };
     }
     if (format === POLICY_FORMAT) {
       if (!body?.trim() || Buffer.byteLength(body, "utf8") > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);
@@ -495,8 +608,15 @@ export class LayeredComponents {
     if (kind === "skill" && !summary.trim()) throw Error("skill needs a one-line summary");
     if (summary.includes("\n")) throw Error("summary must be one line");
     const clean = cleanVerify(kind, verify);
-    const next = (current?.version ?? 0) + 1;
-    const component: Component = { layer: metadata?.layer ?? current?.layer ?? (kind === "orchestration" ? "L5" : undefined), scope: current?.scope ?? (kind === "tool" || kind === "skill" || kind === "orchestration" ? "game" : "level"), status: op === "revise" || op === "merge" ? "active" : current?.status ?? "active", last_promoted_level: current?.last_promoted_level, ...metadata, ...(op === "promote" ? { scope: "game" as const, status: "provisional" as const } : op === "demote" ? { scope: "level" as const, status: "dormant" as const } : {}), id: this.key(kind, name), kind, name, version: next, body,
+    const folder = join(this.root, kind, name);
+    const versions = existsSync(folder) ? readdirSync(folder).flatMap(file => {
+      const match = /^v(\d+)\.json$/.exec(file);
+      return match ? [Number(match[1])] : [];
+    }) : [];
+    const next = Math.max(current?.version ?? 0, ...versions) + 1;
+    const { scope: requestedScope, ...restMeta } = metadata ?? {};
+    const normalizedScope = requestedScope !== undefined ? normalizeScope(requestedScope) : undefined;
+    const component: Component = { layer: metadata?.layer ?? current?.layer ?? (kind === "orchestration" ? "L5" : undefined), scope: current?.scope ?? (kind === "tool" || kind === "skill" || kind === "orchestration" ? "game" : "level"), status: op === "revise" || op === "merge" ? "active" : current?.status ?? "active", last_promoted_level: current?.last_promoted_level, ...restMeta, ...(normalizedScope !== undefined ? { scope: normalizedScope } : {}), ...(op === "promote" ? { scope: "game" as const, status: "provisional" as const } : op === "demote" ? { scope: "level" as const, status: "dormant" as const } : {}), id: this.key(kind, name), kind, name, version: next, body,
       ...(retired ? { retired: true } : {}),
       ...(format ? { format } : {}),
       summary: summary.slice(0, 120), ...(clean ? { verify: clean } : {}), hash: digest(body, clean, format) };
@@ -518,15 +638,21 @@ export class LayeredComponents {
   }
 }
 
-export function admitSkill(skill: Component, currentResetPolicy?: string, currentStrategy?: string): SkillAdmissionResult {
+export function admitSkill(skill: Component, currentResetPolicy?: string, currentStrategy?: string, conflictCheck?: (skill: Component) => string | null): SkillAdmissionResult {
   if (skill.kind !== "skill" || skill.retired || skill.status === "dormant") return { admissible: false, surface: "suppressed", reason: "inactive" };
   if (skill._host?.binding_state === "unbound" || skill._host?.binding_state === "stale_ref")
     return { admissible: false, surface: "index_only", reason: skill._host.binding_state };
   if (skill.status === "probation") return { admissible: false, surface: "index_only", reason: "cross-level probation" };
-  const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always|then)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
-  if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
-    || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
-    return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
+  if (currentResetPolicy !== undefined || currentStrategy !== undefined) {
+    const directsReset = /\b(?:submit_actions\s*\(\s*['"]RESET|(?:first|immediately|always|then)\s+RESET|RESET\s+(?:first|immediately))\b/i.test(skill.body + "\n" + (skill.when ?? ""));
+    if (directsReset && (currentResetPolicy === "confirm_only" || currentResetPolicy === "avoid_unless_dead"
+      || /(?:avoid|do not|don't)\s+RESET/i.test(currentStrategy ?? "")))
+      return { admissible: false, surface: "suppressed", reason: "conflicting reset instruction", conflictsWith: "current strategy/reset_policy" };
+  }
+  const conflictReason = conflictCheck?.(skill);
+  if (conflictReason) {
+    return { admissible: false, surface: "suppressed", reason: conflictReason, conflictsWith: "domain conflict policy" };
+  }
   return { admissible: true, surface: "active_panel", reason: "bound" };
 }
 

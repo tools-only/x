@@ -1,3 +1,4 @@
+import { workspaceToolAstSource } from "../packages/cognitive-harness/src/workspace_tool_bridge.ts";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "./pi_task_python.ts";
@@ -192,7 +193,7 @@ export class LayeredPython {
     const limits = { timeout_ms: config.timeoutMs };
     this.kernel = new PythonKernel({ format: TASK_PYTHON_FORMAT, limits,
       effective_limits: { ...taskPythonLimits(limits), hard_grace_ms: config.hardGraceMs ?? 5000 },
-      runtime: taskPythonRuntimeIdentity(), source: readFileSync(new URL("./arc_layered_prelude.py", import.meta.url), "utf8") });
+      runtime: taskPythonRuntimeIdentity(), source: workspaceToolAstSource() + "\n" + readFileSync(new URL("./arc_layered_prelude.py", import.meta.url), "utf8") });
     this.workDir = resolve(config.workDir);
     this.maxActionsPerCall = config.maxActionsPerCall;
     mkdirSync(this.workDir, { recursive: true });

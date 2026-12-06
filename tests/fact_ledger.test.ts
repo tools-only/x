@@ -4,6 +4,25 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+test("render prioritizes counterexamples with evidence references over newer hypotheses", async () => {
+  const { FactLedger } = await import("../packages/cognitive-harness/src/index.ts");
+  const root = mkdtempSync(join(tmpdir(), "fact-evidence-"));
+  try {
+    const ledger = new FactLedger(join(root, "facts.json"));
+    ledger.record({ scope: "run", kind: "refuted", key: "claim", text: "Negative input disproves monotonicity",
+      step: 1, sourceRef: "events.jsonl#1", refutes: ["memory/monotonic@v1"], evidenceRefs: ["receipt#1"] });
+    for (let step = 2; step < 8; step++) ledger.record({ scope: "run", kind: "hypothesis",
+      key: `guess${step}`, text: "Unverified guess", step });
+    const restored = new FactLedger(join(root, "facts.json"));
+    const view = restored.render({ scope: "run", maxChars: 1000 });
+    assert.match(view, /Negative input disproves monotonicity/);
+    assert.match(view, /events.jsonl#1/);
+    assert.match(view, /memory\/monotonic@v1/);
+    assert.match(view, /receipt#1/);
+    assert.ok(view.indexOf("[refuted") < view.indexOf("[hypothesis"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("settled failure facts survive restart, update by key and remain bounded per scope", async () => {
   const exports = await import("../packages/cognitive-harness/src/index.ts") as Record<string, any>;
   assert.equal(typeof exports.FactLedger, "function", "Core must expose a persisted fact ledger");

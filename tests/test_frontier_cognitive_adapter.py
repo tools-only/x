@@ -20,6 +20,823 @@ class AttrDict(dict):
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_history_projection_keeps_latest_oversized_decision_and_complete_records(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "history.jsonl"
+            latest = {"iteration": 2, "valid": False, "decision": "excluded witness " * 600,
+                "action_receipts": [{"action": {"code": "duplicate script" * 1000}}]}
+            path.write_text(json.dumps({"iteration": 1, "valid": True}) + "\n" + json.dumps(latest) + "\n", encoding="utf-8")
+            view = algorithm._history_context(path)
+            records = [json.loads(line) for line in view.splitlines()]
+            self.assertEqual(records[-1]["decision"], latest["decision"])
+            self.assertFalse(records[-1]["valid"])
+            self.assertNotIn("duplicate script", view)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8").splitlines()[-1]), latest)
+
+    def test_paired_evaluator_receipt_reaches_next_proposal(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        requests = []
+        replies = iter([{"code": "1"}, {"stop": True, "reason": "measurement complete"}])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=2, max_candidate_attempts=2, max_model_calls=2,
+                    evolution_schedule="in_task", paired_evaluation=True),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=500))
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": 80 if path.read_text() == "1" else 100})
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            try:
+                asyncio.run(runner.run(task))
+            finally:
+                server.shutdown(); thread.join()
+            current = next(m["content"] for m in requests[-1]["messages"] if m["content"].startswith("Task:"))
+            self.assertIn("Latest authoritative evaluator feedback:\n", current)
+            text = current.split("Latest authoritative evaluator feedback:\n", 1)[1]
+            receipt, _ = json.JSONDecoder().raw_decode(text)
+            self.assertEqual(receipt["relative_score"], 0.8)
+            self.assertEqual(receipt["paired"]["baseline_before"]["combined_score"], 100)
+            self.assertEqual(receipt["evaluation_source"], "evaluator")
+            self.assertEqual(receipt["candidate"].split("candidate_")[-1], "001.py")
+            self.assertFalse(receipt["improved"])
+            self.assertNotIn("action_receipts", receipt)
+
+    def test_evaluator_failure_evidence_reaches_next_proposal_without_raw_artifacts(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        requests = []
+        replies = iter([{"code": "1"}, {"changes": []},
+            {"action": {"op": "read_process_evidence", "source": "failed_candidate", "offset": 0, "limit": 20}},
+            {"code": "2"}])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=2, max_model_calls=4, max_candidate_attempts=2, evolution_schedule="events"),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=500))
+
+            def evaluate(path):
+                value = int(path.read_text())
+                return types.SimpleNamespace(metrics={"valid": int(value != 1), "combined_score": value}, artifacts={
+                    "failure_summary": "Public check failed",
+                    "user_artifact::validate_detail": "first example\x00\nsecond example differs",
+                    "benchmark_stderr_full": "PRIVATE_EVALUATOR_TRACE"} if value == 1 else {})
+
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                asyncio.run(runner.run(task))
+            finally:
+                server.shutdown(); thread.join()
+            self.assertEqual(len(requests), 4)
+            for received in requests[1:]:
+                current = next(message["content"] for message in received["messages"] if message["content"].startswith("Task:"))
+                self.assertIn("Public check failed", current)
+                self.assertIn("second example differs", current)
+                self.assertIn("candidate_001.py", current)
+                self.assertNotIn("PRIVATE_EVALUATOR_TRACE", json.dumps(received))
+            next_proposal = next(m["content"] for m in requests[-1]["messages"] if m["content"].startswith("Task:"))
+            self.assertIn("Latest failed evaluation", next_proposal)
+            failure_payload = next_proposal.split("Latest failed evaluation (may differ from the current edit base):\n", 1)[1]
+            failure, _end = json.JSONDecoder().raw_decode(failure_payload)
+            self.assertEqual(failure["candidate"], "candidate_001.py")
+            import hashlib
+            self.assertEqual(failure["sha256"], hashlib.sha256(b"1").hexdigest())
+            self.assertNotIn("\x00", failure["validation_diagnostic"])
+            self.assertEqual(failure["metrics"]["valid"], 0)
+            self.assertNotIn("candidate_000.py", json.dumps(failure))
+            receipt_text = requests[-1]["messages"][-1]["content"].split("Action receipt: ", 1)[1].split("\n", 1)[0]
+            receipt = json.loads(receipt_text)
+            fields = {row["field"]: row.get("text", row.get("value")) for row in receipt["records"]}
+            self.assertEqual(fields["code"], "1")
+            self.assertEqual(fields["sha256"], failure["sha256"])
+            self.assertEqual(fields["candidate"], "candidate_001.py")
+
+    def test_propose_can_reflect_and_read_components_without_separate_review(self):
+        requests = []
+        replies = iter([
+            {"action": {"op": "reflect_component", "changes": [
+                {"op": "add", "kind": "skill", "name": "validate", "layer": "L3", "body": "Check the public result before submitting.", "summary": "Validate before submission"},
+                {"op": "add", "kind": "tool", "name": "identity", "body": "def identity(args): return args", "summary": "Return input"}]}},
+            {"action": {"op": "read_component", "kind": "skill", "name": "validate"}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "skill", "name": "validate"}]}},
+            {"action": {"op": "read_component", "kind": "skill", "name": "validate"}},
+            {"code": "candidate"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 500,
+                        "max_turns": 5, "remaining_model_calls": 5}), text=True, capture_output=True, timeout=20)
+                self.assertEqual(response.returncode, 0, response.stderr)
+                output = json.loads(response.stdout)
+                self.assertEqual(output["receipts"][0]["receipt"]["applied"][0]["version"], 1)
+                self.assertIn("Check the public result", output["receipts"][0]["receipt"]["activated"][0]["body"])
+                self.assertIn("skill/validate@v1", output["used"])
+                self.assertNotIn("tool/identity@v1", output["used"])
+                evidence = [json.loads(line) for line in (Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines()]
+                activation = next(row for row in evidence if row.get("type") == "exposure" and row.get("source") == "reflect_component")
+                self.assertEqual(next(ref for ref in activation["components"] if ref["kind"] == "tool")["name"], "identity")
+                self.assertNotIn("skill/validate@v1", next(row for row in evidence if row.get("type") == "action")["used"])
+                self.assertIn("Check the public result", output["receipts"][1]["receipt"]["body"])
+                self.assertEqual(output["receipts"][2]["receipt"]["applied"][0]["version"], 2)
+                self.assertEqual(output["receipts"][3]["receipt"]["error"], "component unavailable")
+                self.assertEqual(output["code"], "candidate")
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed workspace requires WSL on Windows")
+    def test_reflected_tool_is_callable_and_retires_within_same_request(self):
+        replies = iter([
+            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 1", "summary": "Increment input"}]}},
+            {"action": {"op": "run_tool", "name": "increment", "args": {"value": 6}}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "revise", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 2", "summary": "Increment by two"}]}},
+            {"action": {"op": "python_eval", "code": "increment({'value': 6})"}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "tool", "name": "increment"}]}},
+            {"action": {"op": "run_tool", "name": "increment", "args": {"value": 6}}},
+            {"action": {"op": "python_eval", "code": "increment({'value': 6})"}},
+            {"code": "candidate"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as temporary:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            try:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "python_workspace": True, "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 500, "max_turns": 8, "remaining_model_calls": 8}),
+                    text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["receipts"][1]["receipt"].get("value"), 7)
+                self.assertEqual(output["receipts"][3]["receipt"]["text"], "8")
+                self.assertEqual(output["receipts"][5]["receipt"]["error"], "tool unavailable")
+                self.assertIn("NameError", output["receipts"][6]["receipt"]["error"])
+                self.assertIn("tool/increment@v1", output["used"])
+                self.assertIn("tool/increment@v2", output["used"])
+                self.assertNotIn("tool/increment@v3", output["used"])
+                events = [json.loads(line) for line in (Path(temporary) / "harness/process-evidence.jsonl").read_text().splitlines()]
+                calls = [event for event in events if event.get("type") == "bound_use"]
+                self.assertEqual([(event["component"]["version"], event["ok"]) for event in calls], [(1, True), (2, True)])
+            finally:
+                server.shutdown(); thread.join()
+
+    def test_in_task_reflection_keeps_atomicity_and_carrier_permissions(self):
+        replies = iter([
+            {"action": {"op": "reflect_component", "changes": [
+                {"op": "add", "kind": "skill", "name": "partial", "body": "procedure", "summary": "procedure"},
+                {"op": "add", "kind": "skill", "name": "invalid", "body": "procedure"}]}},
+            {"action": {"op": "read_component", "kind": "skill", "name": "partial"}},
+            {"action": {"op": "reflect_component", "changes": [
+                {"op": "add", "kind": "tool", "name": "blocked", "body": "def blocked(args): return args"}]}},
+            {"code": "candidate"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 500,
+                        "allowed_carriers": ["skill"], "max_turns": 4, "remaining_model_calls": 4}), text=True, capture_output=True, timeout=20)
+                self.assertEqual(response.returncode, 0, response.stderr)
+                receipts = json.loads(response.stdout)["receipts"]
+                self.assertIn("skill needs a one-line summary", receipts[0]["receipt"]["error"])
+                self.assertEqual(receipts[1]["receipt"]["error"], "component unavailable")
+                self.assertIn("carrier disabled: tool", receipts[2]["receipt"]["error"])
+                self.assertFalse((Path(temporary)/"harness/components-staging").exists())
+                head_path = Path(temporary)/"harness/components/HEAD.json"
+                heads = json.loads(head_path.read_text()) if head_path.exists() else {}
+                self.assertEqual(heads, {})
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    def test_reflect_component_uses_next_request_context_and_records_lifecycle(self):
+        replies = iter([
+            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "memory", "name": "note", "body": "remember this", "summary": "note", "layer": "L2"}]}},
+            {"code": "candidate"},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "memory", "name": "note"}]}},
+            {"code": "next candidate"},
+            {"code": "final candidate"},
+        ])
+        prompts = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                prompts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body=json.dumps({"choices":[{"message":{"content":json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self,*args): pass
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime=Path(__file__).resolve().parents[1]/"integrations/frontier_engineering/runtime.ts"
+                result=subprocess.run(["node","--experimental-transform-types",str(runtime)],input=json.dumps({"op":"propose","root":temporary,"task":"test","history":"","code":"base","model":"scripted","api_base":f"http://127.0.0.1:{server.server_port}","max_tokens":500,"max_turns":2,"remaining_model_calls":2}),text=True,capture_output=True,timeout=20)
+                self.assertEqual(result.returncode,0,result.stderr); output=json.loads(result.stdout)
+                self.assertEqual(output["code"],"candidate")
+                self.assertTrue(any(x.get("type")=="publication" for x in map(json.loads,(Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines())))
+                self.assertIn("remember this", output["receipts"][0]["receipt"]["activated"][0]["body"])
+                self.assertNotIn("memory/note", output["shown"])
+                self.assertIn("memory/note@v1", output["used"])
+                evidence = [json.loads(line) for line in (Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines()]
+                activation = [row for row in evidence if row.get("type") == "exposure" and row.get("source") == "reflect_component"]
+                self.assertEqual(activation[0]["components"][0]["name"], "note")
+                self.assertEqual(activation[0]["components"][0]["version"], 1)
+                payload = {"op":"propose","root":temporary,"task":"test","history":"","code":"candidate","model":"scripted","api_base":f"http://127.0.0.1:{server.server_port}","max_tokens":500,"max_turns":2,"remaining_model_calls":2}
+                second = subprocess.run(["node","--experimental-transform-types",str(runtime)],input=json.dumps(payload),text=True,capture_output=True,timeout=20)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertIn("memory/note", json.loads(second.stdout)["shown"])
+                second_task_input = next(message["content"] for message in prompts[2]["messages"] if message["role"] == "user" and message["content"].startswith("Task:"))
+                self.assertIn("remember this", second_task_input)
+                self.assertIn("memory/note v1", second_task_input)
+                third = subprocess.run(["node","--experimental-transform-types",str(runtime)],input=json.dumps(payload),text=True,capture_output=True,timeout=20)
+                self.assertEqual(third.returncode, 0, third.stderr)
+                self.assertNotIn("memory/note", json.loads(third.stdout)["shown"])
+                third_task_input = next(message["content"] for message in prompts[4]["messages"] if message["role"] == "user" and message["content"].startswith("Task:"))
+                self.assertNotIn("memory/note v", third_task_input)
+                # Retired definitions can remain in historical exchanges; check the new active panel, not the entire transcript.
+        finally: server.shutdown(); server.server_close(); thread.join()
+
+    def test_review_can_retrieve_prior_process_and_candidate_evidence(self):
+        self._check_process_evidence_access("evolve")
+
+    def test_proposal_can_retrieve_prior_process_and_candidate_evidence(self):
+        self._check_process_evidence_access("propose")
+
+    def _check_process_evidence_access(self, operation):
+        requests = []
+        replies = iter([
+            {"action": {"op": "read_process_evidence", "source": "process", "offset": 0, "limit": 1}},
+            {"action": {"op": "read_process_evidence", "source": "candidate", "offset": 0, "limit": 20}},
+            {"action": {"op": "read_process_evidence", "source": "components", "offset": 0, "limit": 20}},
+            {"action": {"op": "read_process_evidence", "source": "../../private", "offset": 0, "limit": 1}},
+            {"action": {"op": "read_process_evidence", "source": "feedback", "offset": 0, "limit": 20}},
+            {"changes": []} if operation == "evolve" else {"code": "replacement-source"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "harness").mkdir()
+                (root / "harness/process-evidence.jsonl").write_text(json.dumps({
+                        "sequence": 1, "request_id": "proposal-1", "type": "action", "operation": "propose", "action": {"op": "python_eval", "code": "check_candidate()"},
+                    "receipt": {"error": "local validation failed", "text": "comparison witness retained", "published": [], "metrics": {"compute_ms": 42}}}) + "\n" + json.dumps({"sequence": 2, "type": "exposure", "operation": "propose", "request_id": "proposal-1",
+                    "components": [{"kind": "skill", "name": "validate", "version": 1, "hash": "exact-hash"}]}) + "\n" + json.dumps({"type": "bound_use", "operation": "propose", "request_id": "proposal-1", "component": {"kind": "tool", "name": "new_check", "version": 1, "hash": "new-exact-hash"}, "ok": True}) + "\n", encoding="utf-8")
+                (root / "history.jsonl").write_text(json.dumps({"kind": "protocol_failure", "error": "earlier submission truncated"}) + "\n" + json.dumps({
+                    "iteration": 1, "process_request_id": "proposal-1", "valid": False, "score": 0,
+                    "sha256": "artifact", "components_used": ["skill/validate@v1"]}) + "\n", encoding="utf-8")
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"root": str(root), "op": operation, "task": "test", "history": "",
+                        "code": "replacement-source", "candidate_evidence": {"parent_sha256": "parent-ref", "diff": "-old-source\n+replacement-source"},
+                        "feedback": {"action_receipts": [{"action": {"code": "REPEATED_SOURCE" * 600}}], "valid": False, "score": 0, "validation_diagnostic": "authoritative diagnostic after long receipts", "latest_failure": {"candidate": "failed.py", "sha256": "failed-hash", "validation_diagnostic": "line mismatch"}}, "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 1000, "remaining_model_calls": 6, "max_turns": 6}),
+                    text=True, capture_output=True, timeout=25)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = json.loads(result.stdout)
+                self.assertIn("process_evidence", requests[0]["messages"][-1]["content"])
+                if operation == "evolve":
+                    live = requests[0]["messages"][-1]["content"]
+                    self.assertIn("authoritative diagnostic after long receipts", live)
+                    self.assertNotIn("REPEATED_SOURCE", live)
+                index_text = requests[0]["messages"][-1]["content"].split("process_evidence:\n", 1)[1]
+                index, _ = json.JSONDecoder().raw_decode(index_text)
+                activity = index["recent_actions"][0]
+                self.assertEqual(activity["request_id"], "proposal-1")
+                self.assertEqual(activity["output"], "comparison witness retained")
+                self.assertEqual(activity["compute_ms"], 42)
+                self.assertNotIn("code", activity)
+                self.assertEqual(activity["published"], [])
+                self.assertIn("check_candidate()", requests[1]["messages"][-1]["content"])
+                self.assertEqual(output["receipts"][0]["receipt"]["next_offset"], 1)
+                self.assertIn("replacement-source", requests[2]["messages"][-1]["content"])
+                self.assertIn("parent-ref", requests[2]["messages"][-1]["content"])
+                self.assertIn("component_outcomes", requests[0]["messages"][-1]["content"])
+                self.assertIn("exact-hash", requests[0]["messages"][-1]["content"])
+                associations = output["receipts"][2]["receipt"]["records"]
+                self.assertEqual(next(row for row in associations if row["name"] == "validate")["explicitUseAttempts"], 1)
+                self.assertEqual(next(row for row in associations if row["name"] == "validate")["validAttempts"], 0)
+                self.assertEqual(len(associations), 2)
+                created = next(row for row in associations if row["name"] == "new_check")
+                self.assertEqual(created["shownRequests"], 0)
+                self.assertEqual(created["explicitUseAttempts"], 1)
+                self.assertEqual(created["hash"], "new-exact-hash")
+                self.assertIn("unknown evidence source", requests[4]["messages"][-1]["content"])
+                fragments = output["receipts"][4]["receipt"]["records"]
+                restored = json.loads("".join(row["json_fragment"] for row in fragments))
+                self.assertEqual(restored["action_receipts"][0]["action"]["code"], "REPEATED_SOURCE" * 600)
+                self.assertEqual(restored["validation_diagnostic"], "authoritative diagnostic after long receipts")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed workspace requires WSL on Windows")
+    def test_failed_workspace_cell_is_locally_repairable(self):
+        requests = []
+        replies = iter([
+            {"action": {"op": "python_eval", "code": "answer = (41 + 1"}},
+            {"action": {"op": "python_eval", "code": "exec(last_failed_cell['code'] + ')')\nanswer"}},
+            {"code": "candidate"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as temporary:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            try:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "python_workspace": True, "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 500, "remaining_model_calls": 3, "max_turns": 3}),
+                    text=True, capture_output=True, timeout=25)
+                self.assertEqual(response.returncode, 0, response.stderr)
+                output = json.loads(response.stdout)
+                self.assertIn("SyntaxError", output["receipts"][0]["receipt"]["error"])
+                self.assertEqual(output["receipts"][1]["receipt"]["text"], "42")
+                self.assertIsNone(output["receipts"][1]["receipt"]["error"])
+                self.assertFalse(output["receipts"][1]["receipt"]["kernel_fresh"])
+                self.assertIn("last_failed_cell holds {code,error}", requests[0]["messages"][0]["content"])
+                self.assertEqual(output["code"], "candidate")
+            finally:
+                server.shutdown(); thread.join()
+
+    def test_scratch_submission_runtime_preserves_exact_bytes(self):
+        import hashlib
+        raw = b"// utf8\r\nint main() {}\r\n"
+        digest = hashlib.sha256(raw).hexdigest()
+        declared = {"path": "candidate.cpp", "sha256": digest}
+        requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                reply = {"action": {"op": "read_component", "kind": "skill", "name": "absent"}} if len(requests) == 1 else {"action": {"op": "submit_scratch", **declared}}
+                body=json.dumps({"choices":[{"message":{"content":json.dumps(reply)}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self,*args): pass
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary); scratch=root/"harness/python-scratch";scratch.mkdir(parents=True)
+                (scratch/"candidate.cpp").write_bytes(raw)
+                runtime=Path(__file__).resolve().parents[1]/"integrations/frontier_engineering/runtime.ts"
+                payload={"op":"propose","root":str(root),"task":"test","history":"","code":"old","edit_mode":"patch",
+                    "python_workspace":True,"model":"scripted","api_base":f"http://127.0.0.1:{server.server_port}",
+                    "max_tokens":1000,"remaining_model_calls":2,"max_turns":1}
+                def invoke():
+                    return subprocess.run(["node","--experimental-transform-types",str(runtime)], input=json.dumps(payload),
+                        text=True,capture_output=True,timeout=20)
+                response=invoke()
+                self.assertEqual(response.returncode,0,response.stderr)
+                result=json.loads(response.stdout)
+                instructions = requests[0]["messages"][0]["content"]
+                self.assertLess(instructions.index('Candidate JSON: {"submit_scratch"'), instructions.index('{"edits"'))
+                self.assertIn("Do not print the full file merely to transfer it", instructions)
+                self.assertIn("Submit the scratch file reference and byte hash", requests[1]["messages"][-1]["content"])
+                self.assertEqual(result["code"].encode("utf-8"),raw)
+                self.assertEqual(result["submission"]["sha256"],digest)
+                self.assertEqual(result["submission"]["validation"],"hash_matched")
+                payload["remaining_model_calls"]=1
+                declared["sha256"]="0"*64
+                rejected=invoke()
+                self.assertNotEqual(rejected.returncode,0)
+                self.assertIn("hash mismatch",rejected.stderr)
+                declared["sha256"]=digest
+                payload["python_workspace"]=False
+                disabled=invoke()
+                self.assertNotEqual(disabled.returncode,0)
+                self.assertIn("requires python_workspace",disabled.stderr)
+                events=[json.loads(line) for line in (root/"harness/process-evidence.jsonl").read_text().splitlines()]
+                self.assertEqual(len([row for row in events if row.get("validation")=="rejected"]),2)
+        finally:
+            server.shutdown();server.server_close();thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed workspace requires WSL on Windows")
+    def test_workspace_persists_across_reviews_and_recovers_tools(self) -> None:
+        requests = []
+        replies = iter([
+            {"action": {"op": "python_eval", "code": "scratch_value = public_metrics['score'] + 2\n@tool(layer='L3', scope='run')\ndef doubled(args):\n    return args['x'] * 2"}},
+            {"changes": []},
+            {"action": {"op": "python_eval", "code": "(scratch_value, doubled({'x': 4}), candidate_code, failed_candidate_code, latest_failure.get('candidate'))"}},
+            {"action": {"op": "run_tool", "name": "doubled", "args": {"x": 9}}},
+            {"code": "candidate2"},
+            {"action": {"op": "python_eval", "code": "import os\nos._exit(1)"}},
+            {"action": {"op": "python_eval", "code": "(doubled({'x': 5}), failed_candidate_code, latest_failure)"}},
+            {"code": "candidate3"},
+            {"action": {"op": "python_eval", "code": "import os\n(open('/scratch/note', 'w').write('kept'), os.path.exists(private_path), os.path.exists(baseline_path))"}},
+            {"code": "candidate4"},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                reply = next(replies)
+                action = reply.get("action", {})
+                if "private_path" in action.get("code", ""):
+                    action["code"] = f"private_path, baseline_path = {guest_paths!r}\n" + action["code"]
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        process = None
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                private = Path(temporary) / "evaluator-private.py"
+                baseline = Path(temporary) / "baseline.py"
+                for path in (private, baseline):
+                    path.write_text("sentinel", encoding="utf-8")
+                guest_paths = [str(path).replace("\\", "/") for path in (private, baseline)]
+                if sys.platform == "win32":
+                    guest_paths = [subprocess.check_output(["wsl.exe", "-d", os.environ["FRONTIER_CHECK_WSL_DISTRO"],
+                        "--", "wslpath", "-a", "-u", path], stderr=subprocess.DEVNULL, text=True).strip() for path in guest_paths]
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"root": temporary, "task": "test", "history": "", "code": "candidate1", "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 500,
+                    "remaining_model_calls": 5, "max_turns": 4, "python_workspace": True,
+                    "feedback": {"metrics": {"score": 5}}}
+                process = subprocess.Popen(["node", "--experimental-transform-types", str(runtime), "--serve"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+                def invoke(op, **extra):
+                    process.stdin.write(json.dumps({**base, "op": op, **extra}) + "\n")
+                    process.stdin.flush()
+                    response = process.stdout.readline()
+                    self.assertTrue(response, "persistent runtime closed unexpectedly")
+                    result = json.loads(response)
+                    self.assertNotIn("runtime_error", result)
+                    return result
+
+                evolved = invoke("evolve")
+                self.assertEqual(evolved["receipts"][0]["receipt"]["published"], ["doubled"])
+                proposed = invoke("propose", failed_candidate_code="exact failed bytes",
+                    feedback={"metrics": {"score": 5}, "latest_failure": {"candidate": "failed-version", "validation_diagnostic": "public failure"}})
+                self.assertIn("(7, 8, 'candidate1', 'exact failed bytes', 'failed-version')", proposed["receipts"][0]["receipt"]["text"])
+                self.assertEqual(proposed["receipts"][1]["receipt"]["value"], 18)
+                recovered = invoke("propose")
+                self.assertIn("error", recovered["receipts"][0]["receipt"])
+                self.assertEqual(recovered["receipts"][1]["receipt"]["text"], "(10, None, {})")
+                isolated = invoke("propose")
+                self.assertIn("False, False", isolated["receipts"][0]["receipt"]["text"])
+                self.assertEqual((Path(temporary) / "harness" / "python-scratch" / "note").read_text(), "kept")
+                self.assertIn("tool/doubled@v1", proposed["used"])
+                self.assertTrue(any("python_eval" in p["messages"][0]["content"] for p in requests))
+                evidence = [json.loads(line) for line in (Path(temporary) / "harness" / "model-trace.jsonl").read_text().splitlines()]
+                self.assertTrue(any(row.get("kind") == "workspace_publication" and row.get("layer") == "L3" for row in evidence))
+                self.assertEqual({row["source"] for row in evidence if row.get("kind") == "tool_invocation"
+                    and row.get("name") == "doubled" and row.get("version") == 1 and row.get("ok")}, {"python_eval", "run_tool"})
+                self.assertEqual(private.read_text(encoding="utf-8"), "sentinel")
+                self.assertEqual(baseline.read_text(encoding="utf-8"), "sentinel")
+        finally:
+            if process:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_semantic_summary_enters_next_request_and_survives_restart(self) -> None:
+        requests: list[dict] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(payload)
+                summary = payload["messages"][0]["content"].startswith("Summarize the supplied history")
+                content = ("Current State & Goal\nContinue.\nFalsified Assumptions & Dead Ends\n"
+                    "Constant model failed negative input at receipt#1.\nOpen Questions & Next Test\nTest a varying model."
+                    if summary else json.dumps({"code": "candidate"}))
+                body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                harness = root / "harness"
+                harness.mkdir()
+                (harness / "runtime-state.json").write_text(json.dumps({"histories": {"propose": [
+                    {"role": "user", "content": "old experiment " * 900, "cycle_id": "candidate-0"},
+                    {"role": "assistant", "content": json.dumps({"decision": "Constant model failed negative input"}),
+                        "cycle_id": "candidate-0"}], "evolve": []}}), encoding="utf-8")
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"op": "propose", "root": temporary, "task": "test", "history": "", "code": "x" * 18000,
+                    "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                    "max_tokens": 500, "remaining_model_calls": 2, "max_turns": 1, "context_window_tokens": 10000,
+                    "json_response": True}
+                for code in [base["code"], "current"]:
+                    process = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({**base, "code": code}), text=True, capture_output=True, timeout=20)
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                self.assertEqual(len(requests), 3)
+                self.assertNotIn("response_format", requests[0])
+                self.assertEqual(requests[0]["model"], requests[1]["model"])
+                for payload in requests[1:]:
+                    view = json.dumps(payload["messages"])
+                    self.assertIn("Constant model failed negative input at receipt#1", view)
+                    self.assertEqual(view.count("Current State & Goal"), 1)
+                trace = (harness / "model-trace.jsonl").read_text(encoding="utf-8")
+                self.assertIn('"mode":"semantic"', trace)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed checks on Windows require FRONTIER_CHECK_WSL_DISTRO")
+    def test_memory_counterexample_survives_context_compaction_in_next_request(self) -> None:
+        requests: list[dict] = []
+        replies = [
+            {"changes": [
+                {"op": "add", "kind": "tool", "name": "validate", "layer": "L3",
+                 "body": "def validate(args):\n return {'status':'counterexample','witness':'negative input disproves monotonicity'}"},
+                {"op": "add", "kind": "memory", "name": "claim", "layer": "L3", "body": "monotonicity hypothesis",
+                 "verify": {"valid": {"kind": "tool_check", "tool": "validate"}}}]},
+            {"code": "candidate", "decision": "Excluded constant model because negative input failed"},
+            {"code": "candidate2"},
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(replies[len(requests) - 1])}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"root": temporary, "task": "test", "history": "", "code": "initial", "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 500,
+                    "remaining_model_calls": 1, "max_turns": 1}
+
+                def invoke(op: str, **fields: object) -> dict:
+                    response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({**base, "op": op, **fields}), text=True, capture_output=True, timeout=20)
+                    self.assertEqual(response.returncode, 0, response.stderr)
+                    return json.loads(response.stdout)
+
+                invoke("evolve", feedback={})
+                invoke("propose", code="x" * 30000)
+                invoke("settle", feedback={"valid": True, "score": 1},
+                    pass_result={"pass": 1, "executed": 1, "failures": 0, "new_states": 1,
+                        "no_progress": False, "completed": False, "surprises": 0, "facts": ["score=1"]})
+                state_path = Path(temporary) / "harness/runtime-state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                state["histories"]["propose"].insert(0, {"role": "user", "content": "old experiment " * 4000,
+                    "cycle_id": "candidate-0"})
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                invoke("propose", context_window_tokens=9000)
+                view = json.dumps(requests[-1]["messages"])
+                self.assertIn("contradicted", view)
+                self.assertIn("negative input disproves monotonicity", view)
+                self.assertIn("Excluded constant model because negative input failed", view)
+                trace = (Path(temporary) / "harness/model-trace.jsonl").read_text(encoding="utf-8")
+                self.assertIn('"kind":"compaction"', trace)
+                self.assertIn('"mode":"structured"', trace)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_event_review_schedule_preserves_settlement_and_agent_override(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        for schedule, policy, decisions, expected in [
+            ("events", None, [False, False, True, False, True, False], [2, 4]),
+            ("in_task", None, [False] * 6, []),
+            ("in_task", {"everyNUnits": 1}, [True, True, True, True, True, False], [0, 1, 2, 3, 4]),
+            ("periodic", None, [True, True, True, True, True, False], [0, 1, 2, 3, 4]),
+            ("events", {"everyNUnits": 1}, [True, True, True, True, True, False], [0, 1, 2, 3, 4]),
+            ("events", {"everyNUnits": 0}, [False] * 6, []),
+            ("in_task", None, [False, False, True, False, False, False], [2]),
+        ]:
+            with self.subTest(schedule=schedule, policy=policy), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "baseline.py"
+                initial.write_text("0")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=5, max_model_calls=20, evolution_schedule=schedule),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
+                calls = []
+                proposals = 0
+
+                def runtime(payload, _env):
+                    nonlocal proposals
+                    calls.append(dict(payload))
+                    if payload["op"] == "settle":
+                        index = payload["feedback"]["iteration"]
+                        return {"domain_policy": {"evolution": policy}, "review_schedule": {
+                            "scheduled": decisions[index], "due": decisions[index], "source": "scripted_core",
+                            "matched_events": ["invalid"] if index == 2 else ["no_progress"] if index == 4 else []}}
+                    attempt = root / "run/harness/runtime-attempt.json"
+                    attempt.parent.mkdir(parents=True, exist_ok=True)
+                    attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
+                    if payload["op"] == "evolve":
+                        return {}
+                    proposals += 1
+                    return {"code": str(proposals), "decision": "excluded alternative witness",
+                        "receipts": [{"action": {"code": "DUPLICATE_SCRIPT" * 1000}}]}
+
+                # Baseline 0; improvement 1; invalid 2; two stalled attempts 3/4;
+                # improvement 5 is final and must settle without another review.
+                def evaluate(path):
+                    number = int(path.read_text())
+                    return {"valid": int(number != 2), "combined_score": [0, 1, 0, 1, 1, 2][number]}
+
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                with patch.object(runner, "_runtime", side_effect=runtime):
+                    asyncio.run(runner.run(task))
+                self.assertEqual([c["feedback"]["iteration"] for c in calls if c["op"] == "evolve"], expected)
+                self.assertEqual([c["feedback"]["iteration"] for c in calls if c["op"] == "settle"], list(range(6)))
+                second_input = [c for c in calls if c["op"] == "propose"][1]["history"]
+                projected = [json.loads(line) for line in second_input.splitlines()]
+                self.assertNotIn("DUPLICATE_SCRIPT", second_input)
+                self.assertTrue(any(row.get("decision") == "excluded alternative witness" for row in projected))
+                raw = (root / "run/history.jsonl").read_text()
+                self.assertIn("DUPLICATE_SCRIPT", raw)
+
+                if schedule == "in_task" and policy is None and not expected:
+                    self.assertEqual(len([c for c in calls if c["op"] == "propose"]), 5)
+                    self.assertTrue(all(c["allowed_evolution_layers"] for c in calls if c["op"] == "propose"))
+                if schedule == "events" and policy is None:
+                    rows = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+                    decisions = [row for row in rows if row.get("kind") == "review_schedule"]
+                    self.assertEqual([r["scheduled"] for r in decisions], [False, False, True, False, True, False])
+                    self.assertEqual(decisions[2]["matched_events"], ["invalid"])
+                    self.assertEqual(decisions[4]["matched_events"], ["no_progress"])
+                    # Scheduling facts enter the next actual proposal input.
+                    proposal_inputs = [c for c in calls if c["op"] == "propose"]
+                    self.assertIn('"kind": "review_schedule"', proposal_inputs[0]["history"])
+
+    def test_duplicate_score_variation_does_not_reset_artifact_progress(self):
+        import importlib
+        from unittest.mock import patch
+        base=types.ModuleType("frontier_eval.algorithms.base");base.Algorithm=type("Algorithm",(),{})
+        task_base=types.ModuleType("frontier_eval.tasks.base");task_base.Task=type("Task",(),{})
+        with patch.dict(sys.modules,{"frontier_eval.algorithms.base":base,"frontier_eval.tasks.base":task_base}):
+            algorithm=importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);initial=root/"baseline.py";initial.write_text("0")
+            runner=algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root=root
+            runner.cfg=AttrDict(run=AttrDict(output_dir=str(root/"run")),
+                algorithm=AttrDict(iterations=4,max_model_calls=10,evolution_schedule="events"),
+                llm=AttrDict(api_key="scripted",model="scripted",api_base="http://unused",max_tokens=100))
+            calls=[];evaluations=[]
+            def runtime(payload,_env):
+                calls.append(dict(payload))
+                if payload["op"]=="settle":
+                    return {"review_schedule": {"scheduled": payload["feedback"]["iteration"] == 3}}
+                if payload["op"]=="precheck": self.fail("exact duplicate must bypass checker")
+                attempt=root/"run/harness/runtime-attempt.json";attempt.parent.mkdir(parents=True,exist_ok=True)
+                attempt.write_text(json.dumps({"model_calls":1,"usage":[]}))
+                if payload["op"]=="evolve": return {"continue_evolution":False}
+                return {"code":"1"}
+            scores=iter([1,10,11,12,13])
+            def evaluate(path):
+                evaluations.append(path.read_bytes())
+                return {"valid":1,"combined_score":next(scores)}
+            task=types.SimpleNamespace(NAME="scripted",initial_program_path=lambda:initial,evaluate_program=evaluate)
+            with patch.object(runner,"_runtime",side_effect=runtime): asyncio.run(runner.run(task))
+            self.assertEqual(evaluations,[b"0",b"1",b"1",b"1",b"1"])
+            history=[json.loads(line) for line in (root/"run/history.jsonl").read_text().splitlines()]
+            candidates=[row for row in history if "score" in row]
+            duplicate=candidates[2]
+            self.assertTrue(duplicate["valid"])
+            self.assertEqual(duplicate["duplicate_of"],"candidate_001.py")
+            self.assertFalse(duplicate["improved"])
+            self.assertTrue(duplicate["score_record_improved"])
+            self.assertEqual(duplicate["same_artifact_scores"],{"observations":2,"min":10.0,"max":11.0})
+            self.assertEqual([call["feedback"]["iteration"] for call in calls if call["op"]=="evolve"],[3])
+            review=next(call for call in calls if call["op"]=="evolve")
+            self.assertIn('"same_artifact_scores"',review["history"])
+            result=json.loads((root/"run/result.json").read_text())
+            self.assertEqual(result["evaluated_candidates"],4)
+            self.assertEqual(result["best_score"],13)
+
     def test_domain_policy_controls_cadence_parent_and_precheck(self) -> None:
         import importlib
         from unittest.mock import patch
@@ -45,8 +862,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             def runtime(payload: dict, _env: dict) -> dict:
                 calls.append(dict(payload))
                 if payload["op"] == "settle":
+                    first = len([call for call in calls if call["op"] == "settle"]) == 1
                     return {"domain_policy": {"controls": {"parentSelection": "root", "editMode": "patch",
-                        "precheckTools": ["guard"]}, "evolution": {"everyNUnits": 0}}}
+                        **({} if first else {"precheckTools": ["guard"]})},
+                        "guards": {"preflightTools": [{"name": "guard"}]} if first else {}, "evolution": {"everyNUnits": 0}}}
                 if payload["op"] == "precheck":
                     return {"error": "unsafe candidate" if payload["code"] == "2" else ""}
                 if payload["op"] == "evolve":
@@ -117,6 +936,107 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual(result["attempted_iterations"], 2)
             self.assertFalse(result["completed"])
             self.assertEqual(result["stop_reason"], "model_budget_exhausted")
+
+    def test_agent_stop_preserves_best_and_does_not_score_new_candidate(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        for phase in ("propose", "evolve"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "baseline.py"
+                initial.write_text("1")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=3, max_model_calls=4, evolution_arm="fixed" if phase == "propose" else "full"),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
+                def runtime(payload, _env):
+                    if payload["op"] == "settle": return {"review_schedule": {"scheduled": payload["review_available"]}}
+                    attempt = root / "run/harness/runtime-attempt.json"
+                    attempt.parent.mkdir(exist_ok=True)
+                    attempt.write_text(json.dumps({"model_calls": 1, "usage": [{"total_tokens": 7}]}))
+                    return {"stop": True, "reason": "enough evidence", "evidence": ["receipt#0"]}
+                evaluations = []
+                def evaluate(path):
+                    evaluations.append(path)
+                    return {"valid": 1, "combined_score": 1}
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                with patch.object(runner, "_runtime", side_effect=runtime): asyncio.run(runner.run(task))
+                result = json.loads((root / "run/result.json").read_text())
+                self.assertEqual(result["stop_reason"], "agent_stopped")
+                self.assertEqual(result["stop_detail"]["reason"], "enough evidence")
+                self.assertEqual(result["model_calls"], 1)
+                self.assertEqual(len(evaluations), 1)
+                self.assertEqual(result["best_score"], 1)
+
+    def test_http_stop_is_validated_and_duplicate_resubmission_is_scored(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            CognitiveHarnessAlgorithm = importlib.import_module("integrations.frontier_engineering.algorithm").CognitiveHarnessAlgorithm
+        for phase in ("propose", "evolve", "policy"):
+            requests = []
+            policy = '// loop-policy-ts-v1\nexport function initialState(){return null;}\nexport function reduce():import("@harness/orchestration").PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"stop"}}};}'
+            stop = {"stop": True, "reason": "plateau", "evidence": ["receipt#1"]}
+            replies = iter(([{"stop": True, "reason": ""}, {"code": "1"}, stop] if phase == "propose" else
+                [{"changes": []}, {"code": "1"}, stop] if phase == "evolve" else
+                [{"changes": [{"op": "add", "kind": "orchestration", "name": "finish", "body": policy}]}, {"code": "1"}]))
+            class Handler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}], "usage": {"total_tokens": 7}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def log_message(self, *_args): pass
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    initial = root / "baseline.py"
+                    initial.write_text("1")
+                    runner = CognitiveHarnessAlgorithm.__new__(CognitiveHarnessAlgorithm)
+                    runner.repo_root = root
+                    runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                        algorithm=AttrDict(iterations=4, max_model_calls=6, max_turns=2, evolution_arm="fixed" if phase == "propose" else "full"),
+                        llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=1000))
+                    evaluations = []
+                    def evaluate(path):
+                        evaluations.append(path)
+                        return {"valid": 1, "combined_score": 1}
+                    task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                    asyncio.run(runner.run(task))
+                    result = json.loads((root / "run/result.json").read_text())
+                    trace = root / "run/harness/model-trace.jsonl"
+                    policy_errors = [json.loads(line) for line in trace.read_text().splitlines()
+                        if json.loads(line).get("kind") == "orchestration_error"] if trace.exists() else []
+                    self.assertEqual(result["stop_reason"], "agent_stopped", (phase, policy_errors))
+                    self.assertEqual(len(evaluations), 2)
+                    self.assertEqual(result["model_calls"], len(requests))
+                    self.assertEqual(result["usage"]["total_tokens"], len(requests) * 7)
+                    history = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+                    duplicate = next(row for row in history if row.get("iteration") == 1 and "score" in row)
+                    self.assertEqual(duplicate["duplicate_of"], "candidate_000.py")
+                    self.assertTrue(any(row.get("kind") == "agent_stop" for row in history))
+                    if phase == "propose":
+                        self.assertIn("format feedback", requests[1]["messages"][-1]["content"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
     def test_retries_preserve_candidate_target_and_bound_repeated_failures(self) -> None:
         import importlib
@@ -215,6 +1135,124 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual(result["best_score"], 1)
             self.assertEqual(result["failed_model_calls"], 1)
 
+    def test_candidate_attempt_budget_counts_failures_without_scoring_them(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        for failure in ("model", "protocol", "none"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "baseline.py"
+                initial.write_text("0")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=6, max_candidate_attempts=2, max_model_calls=10,
+                        max_consecutive_failures=10, evolution_arm="fixed"),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
+                proposals = []
+                evaluations = []
+
+                def runtime(payload, _env):
+                    if payload["op"] == "settle":
+                        return {}
+                    proposals.append(payload)
+                    attempt = root / "run/harness/runtime-attempt.json"
+                    attempt.parent.mkdir(parents=True, exist_ok=True)
+                    attempt.write_text('{"model_calls":1,"usage":[]}')
+                    if failure == "model":
+                        raise RuntimeError("provider unavailable")
+                    if failure == "protocol":
+                        return {"error": "action_exhausted"}
+                    return {"code": str(len(proposals))}
+
+                def evaluate(path):
+                    evaluations.append(path)
+                    return {"valid": 1, "combined_score": int(path.read_text())}
+
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                with patch.object(runner, "_runtime", side_effect=runtime):
+                    asyncio.run(runner.run(task))
+                result = json.loads((root / "run/result.json").read_text())
+                self.assertEqual(len(proposals), 2)
+                self.assertEqual(result["attempted_iterations"], 2)
+                self.assertEqual(result["max_candidate_attempts"], 2)
+                self.assertEqual(result["stop_reason"], "candidate_attempt_budget_exhausted")
+                self.assertEqual(result["evaluated_candidates"], 2 if failure == "none" else 0)
+                self.assertEqual(len(evaluations), 3 if failure == "none" else 1)
+                self.assertEqual(result["model_calls"], 2)
+                self.assertFalse(result["completed"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=6, max_candidate_attempts=0, max_model_calls=10, evolution_arm="fixed"),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
+            def unexpected_runtime(payload, _env):
+                if payload["op"] == "settle":
+                    return {}
+                raise AssertionError(f"no provider call expected: {payload['op']}")
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": 0})
+            with patch.object(runner, "_runtime", side_effect=unexpected_runtime):
+                asyncio.run(runner.run(task))
+            result = json.loads((root / "run/result.json").read_text())
+            self.assertEqual(result["attempted_iterations"], 0)
+            self.assertEqual(result["stop_reason"], "candidate_attempt_budget_exhausted")
+            self.assertFalse(result["completed"])
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed checks require WSL on Windows")
+    def test_fixed_arm_preserves_python_but_cannot_publish_components(self):
+        requests = []
+        replies = iter([
+            {"action": {"op": "python_eval", "code": "scratch_value = 6\nscratch_value + 1"}},
+            {"action": {"op": "python_eval", "code": '@tool(layer="L3")\ndef identity(args):\n    return args'}},
+            {"action": {"op": "reflect_component", "changes": [
+                {"op": "add", "kind": "memory", "name": "note", "body": "claim", "summary": "claim"}]}},
+            {"action": {"op": "python_eval", "code": "scratch_value + 2"}},
+            {"code": "candidate"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "python_workspace": True, "allowed_evolution_layers": [], "model": "scripted",
+                        "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 500,
+                        "max_turns": 5, "remaining_model_calls": 5}), text=True, capture_output=True, timeout=30)
+                self.assertEqual(response.returncode, 0, response.stderr)
+                output = json.loads(response.stdout)
+                receipts = [row["receipt"] for row in output["receipts"]]
+                self.assertEqual(receipts[0]["text"], "7")
+                self.assertIn("evolution layer disabled", receipts[1]["error"])
+                self.assertEqual(receipts[1]["published"], [])
+                self.assertIn("no allowed layers", receipts[2]["error"])
+                self.assertEqual(receipts[3]["text"], "8")
+                self.assertEqual(output["code"], "candidate")
+                evidence = [json.loads(line) for line in (Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines()]
+                self.assertFalse(any(row["type"] == "publication" for row in evidence))
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
     def test_driver_records_exhausted_evolution_actions(self) -> None:
         import importlib
         from unittest.mock import patch
@@ -239,7 +1277,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
             def runtime(payload: dict, _env: dict) -> dict:
                 if payload["op"] == "settle":
-                    return {}
+                    return {"review_schedule": {"scheduled": payload["review_available"]}}
                 attempt = root / "run/harness/runtime-attempt.json"
                 attempt.parent.mkdir(parents=True, exist_ok=True)
                 attempt.write_text('{"model_calls":1,"usage":[]}')
@@ -506,7 +1544,15 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(proposal["model_calls"], 5)
                 self.assertEqual(len(proposal["receipts"]), 4)
                 self.assertIn("Action receipt:", requests[4]["messages"][-2]["content"])
+                budget_receipt = requests[4]["messages"][-2]["content"]
+                self.assertIn('"model_calls_left":1', budget_receipt.replace(" ", ""))
+                self.assertIn('"action_turns_left":0', budget_receipt.replace(" ", ""))
                 self.assertIn("candidate", requests[4]["messages"][-1]["content"].lower())
+                # Four action replies plus the existing final submission slot: after
+                # action 3, both one more action and submission are still available.
+                earlier = requests[3]["messages"][-1]["content"]
+                self.assertIn('"action_turns_left":1', earlier.replace(" ", ""))
+                self.assertIn('"submission_calls_left":1', earlier.replace(" ", ""))
         finally:
             server.shutdown()
             server.server_close()
@@ -546,10 +1592,55 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(len(failure["receipts"]), 4)
                 self.assertEqual(failure["model_calls"], 4)
                 self.assertEqual(len(requests), 4)
+                first_budget = requests[1]["messages"][-1]["content"]
+                self.assertIn('"submission_calls_left":0', first_budget.replace(" ", ""))
         finally:
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_invalid_final_submission_uses_reserved_slot_within_budget(self) -> None:
+        requests = []
+        always_invalid = False
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                reply = {"submit_scratch": {"path": "candidate.py", "sha256": "PLACEHOLDER"}} if always_invalid or len(requests) == 1 else {"code": "repaired"}
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for budget, turns, always_invalid in ((2, 1, False), (1, 1, False), (3, 1, True), (9, 8, True)):
+                    with self.subTest(budget=budget, turns=turns), tempfile.TemporaryDirectory() as temporary:
+                        requests.clear()
+                        runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                        response = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                            input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "",
+                                "code": "baseline", "python_workspace": True, "model": "scripted",
+                                "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 256,
+                                "max_turns": turns, "remaining_model_calls": budget}),
+                            text=True, capture_output=True, timeout=20)
+                        if not always_invalid and budget == 2:
+                            self.assertEqual(response.returncode, 0, response.stderr)
+                            self.assertEqual(json.loads(response.stdout)["code"], "repaired")
+                            self.assertEqual(len(requests), 2)
+                            self.assertIn("scratch sha256", requests[1]["messages"][-1]["content"])
+                        else:
+                            self.assertNotEqual(response.returncode, 0)
+                            self.assertEqual(len(requests), min(budget, turns + (turns < 8)))
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_driver_passes_configured_context_window_to_propose(self) -> None:
         import importlib
@@ -662,7 +1753,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                             attempt.parent.mkdir(parents=True, exist_ok=True)
                             attempt.write_text('{"model_calls":1,"usage":[]}')
                             return {"code": "1"}
-                        return {}
+                        return {"review_schedule": {"scheduled": payload["review_available"]}}
 
                     with patch.object(runner, "_runtime", side_effect=runtime):
                         asyncio.run(runner.run(task))
@@ -829,7 +1920,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
                 base = {"root": temporary, "task": "test", "history": "", "model": "scripted",
                     "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 1024,
-                    "remaining_model_calls": 3}
+                    "remaining_model_calls": 1}
 
                 def invoke(op: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
                     return subprocess.run(["node", "--experimental-transform-types", str(runtime)],
@@ -1077,6 +2168,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 first = invoke("propose", code="candidate 0")
                 self.assertEqual(first["code"], "candidate 1")
                 self.assertEqual(first["used"], ["memory/hypothesis@v1"])
+                self.assertIn("verification=unverified", requests[1]["messages"][-1]["content"])
+                memory_receipt = first["receipts"][0]["receipt"]
+                self.assertEqual(memory_receipt["verification"], "unverified")
+                self.assertEqual(memory_receipt["status"], "active")
                 self.assertEqual(first["model_calls"], 2)
                 feedback = {"iteration": 1, "candidate": "candidate_001", "valid": True, "score": 1, "improved": False}
                 pass_result = {**pass_result, "pass": 2, "new_states": 0, "no_progress": True}
@@ -1276,6 +2371,194 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed workspace requires WSL on Windows")
+    def test_workspace_driver_uses_run_scoped_worker(self) -> None:
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {"__init__": lambda self, cfg, repo_root: setattr(self, "cfg", cfg) or setattr(self, "repo_root", repo_root)})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        sys.modules.update({"frontier_eval": types.ModuleType("frontier_eval"),
+            "frontier_eval.algorithms": types.ModuleType("frontier_eval.algorithms"),
+            "frontier_eval.algorithms.base": base, "frontier_eval.tasks": types.ModuleType("frontier_eval.tasks"),
+            "frontier_eval.tasks.base": task_base})
+        from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
+
+        replies = iter([
+            {"action": {"op": "python_eval", "code": "persisted = 11"}},
+            {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
+                "body": '{"goal":"improve score","max_actions_per_pass":2,"no_progress_after":2}',
+                "summary": "two evaluations per pass", "layer": "L5"}]},
+            {"action": {"op": "python_eval", "code": "from pathlib import Path\nPath('/scratch/final.py').write_bytes(bytes([50,13,10]))\npersisted + 1"}},
+            {"code": "1"},
+            {"changes": []},
+            {"submit_scratch": {"path": "final.py", "sha256": "df4e26a04a444901b95afef44e4a96cfae34690fff2ad2c66389c70079cdff2b"}},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                content = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}],
+                                      "usage": {"total_tokens": 3}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                script = root / "task" / "scripts" / "init.py"
+                script.parent.mkdir(parents=True)
+                script.write_text("0", encoding="utf-8")
+                cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=2, python_workspace=True, max_model_calls=6),
+                    llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
+                        model="scripted", max_tokens=1024))
+
+                class Task:
+                    NAME = "scripted"
+
+                    def initial_program_path(self) -> Path:
+                        return script
+
+                    def evaluate_program(self, program_path: Path) -> dict[str, float]:
+                        if program_path.name == "candidate_002.py":
+                            assert program_path.read_bytes() == b"2\r\n"
+                        return {"valid": 1.0, "combined_score": float(program_path.read_text(encoding="utf-8"))}
+
+                asyncio.run(CognitiveHarnessAlgorithm(cfg, root).run(Task()))
+                result = json.loads((root / "run" / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(result["best_score"], 2.0)
+                self.assertEqual((root / "run/candidates/candidate_002.py").read_bytes(), b"2\r\n")
+                self.assertEqual(result["model_calls"], 6)
+                history = [json.loads(line) for line in (root / "run" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len([row for row in history if row.get("kind") == "harness_evolution"]), 2)
+                self.assertEqual(history[-1]["components_shown"], ["orchestration/current"])
+                self.assertEqual(history[-1]["submission"]["sha256"], history[-1]["sha256"])
+                candidate_event = next(row for row in history if row.get("iteration") == 1 and row.get("action_receipts"))
+                self.assertEqual(candidate_event["action_receipts"][0]["receipt"]["text"], "12")
+                process = [json.loads(line) for line in (root / "run/harness/process-evidence.jsonl").read_text().splitlines()]
+                action = next(row for row in process if row.get("request_id") == candidate_event["process_request_id"] and row.get("type") == "action")
+                self.assertEqual(action["receipt"]["text"], "12")
+                exposures = [row for row in process if row.get("operation") == "evolve" and row.get("type") == "exposure"]
+                self.assertEqual(exposures[-1]["candidate"]["candidate"], "candidate_001.py")
+                self.assertNotEqual(exposures[-1]["candidate"]["sha256"], exposures[-1]["candidate"]["parent_sha256"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed checks require WSL on Windows")
+    def test_declared_workspace_checker_guards_submission_without_orchestration(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        requests = []
+        replies = iter([
+            {"action": {"op": "python_eval", "code": 'def accepted(value):\n    return value.strip() != "1"\n@tool(layer="L3", role="checker")\ndef nonempty_result(args):\n    from pathlib import Path\n    import subprocess\n    Path("/scratch/input.txt").write_text(args["code"])\n    observed = subprocess.run(["/usr/bin/cat", "/scratch/input.txt"], capture_output=True, text=True, check=True).stdout\n    return {"ok": accepted(observed), "error": "rejected test value"}'}},
+            {"code": "1"},
+            {"action": {"op": "run_tool", "name": "nonempty_result", "args": {"code_ref": "scratch:input.txt"}}},
+            {"action": {"op": "python_eval", "code": "nonempty_result({'code': failed_candidate_code})"}},
+            {"code": "2"},
+        ])
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                initial = root / "baseline.py"
+                initial.write_text("0")
+                runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+                runner.repo_root = root
+                runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                    algorithm=AttrDict(iterations=2, max_model_calls=5, python_workspace=True, evolution_schedule="in_task"),
+                    llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=2000))
+                scored = []
+                def evaluate(path):
+                    code = path.read_text()
+                    scored.append(code)
+                    self.assertNotEqual(code, "1", "rejected program reached evaluator")
+                    return {"valid": 1, "combined_score": float(code)}
+                task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial, evaluate_program=evaluate)
+                asyncio.run(runner.run(task))
+                self.assertEqual(scored, ["0", "2"])
+                rows = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+                rejected = next(row for row in rows if row.get("iteration") == 1 and "valid" in row)
+                self.assertFalse(rejected["valid"])
+                self.assertEqual(rejected["evaluation_source"], "agent_precheck")
+                self.assertIsNone(rejected["score"])
+                self.assertNotIn("combined_score", rejected["metrics"])
+                self.assertEqual(rejected["precheck_checks"][0]["version"], 1)
+                self.assertEqual(rejected["precheck_checks"][0]["ok"], False)
+                self.assertIn("rejected test value", rejected["validation_diagnostic"])
+                self.assertIn("rejected test value", json.dumps(requests[2]["messages"]))
+                accepted = next(row for row in rows if row.get("iteration") == 2 and "valid" in row)
+                self.assertTrue(accepted["precheck_checks"][0]["ok"])
+                self.assertEqual(accepted["evaluation_source"], "evaluator")
+                self.assertEqual(accepted["score"], 2)
+                self.assertIn('"evaluation_source":"agent_precheck"', requests[2]["messages"][-1]["content"])
+                self.assertGreaterEqual(accepted["precheck_checks"][0]["elapsed_ms"], 0)
+                self.assertGreaterEqual(rejected["precheck_checks"][0]["elapsed_ms"], 0)
+                outcomes = requests[2]["messages"][-1]["content"]
+                self.assertIn('"timedChecks":1', outcomes)
+                self.assertIn('"precheckElapsedMs":' + str(rejected["precheck_checks"][0]["elapsed_ms"]), outcomes)
+                error_receipt = requests[3]["messages"][-1]["content"]
+                self.assertIn("checker expects args.code to be a string", error_receipt)
+                self.assertIn("failed_candidate_code", error_receipt)
+                actions = accepted["action_receipts"]
+                self.assertIn("checker expects args.code to be a string", actions[0]["receipt"]["error"])
+                self.assertIn("'ok': False", actions[1]["receipt"]["text"])
+                events = [json.loads(line) for line in (root / "run/harness/process-evidence.jsonl").read_text().splitlines()]
+                self.assertFalse(any(event.get("type") == "bound_use" and event.get("request_id") == accepted["process_request_id"]
+                    and event.get("sequence") < next(event["sequence"] for event in events
+                        if event.get("type") == "action" and event.get("action", {}).get("op") == "run_tool") for event in events))
+                self.assertEqual(len(requests), 5)
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                for overrides in [{"prime_p1": False}, {"allowed_carriers": ["memory"]}, {"precheck_tools": []}]:
+                    result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({"op": "precheck", "root": str(root / "run"), "python_workspace": True,
+                            "code": "1", **overrides}), capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"error": "", "checks": []})
+                # Retirement removes the automatic call point without needing a policy.
+                retire = "import {LayeredComponents} from './packages/cognitive-harness/src/arc_layered_components.ts'; const c=new LayeredComponents(process.argv[1]); c.reflect('retire','tool','nonempty_result');"
+                result = subprocess.run(["node", "--experimental-transform-types", "--input-type=module", "-e", retire,
+                    str(root / "run/harness/components")], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "precheck", "root": str(root / "run"), "python_workspace": True, "code": "1"}),
+                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"error": "", "checks": []})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_score_feedback_changes_next_harness_pass(self) -> None:
         base = types.ModuleType("frontier_eval.algorithms.base")
         base.Algorithm = type("Algorithm", (), {"__init__": lambda self, cfg, repo_root: setattr(self, "cfg", cfg) or setattr(self, "repo_root", repo_root)})
@@ -1467,25 +2750,29 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
                 all_layers = ["L1", "L2", "L3", "L4", "L5"]
                 sections = ["Goal:", "Review inputs:", "Output:", "Optimization targets:", "Evolution path:", "Effect review:"]
-                base_carriers = {"prompt": "L3", "memory": "L2", "skill": "L3", "tool": "L1"}
-                for layers, prime, expected_layers, expected_carriers in [
-                    (all_layers, {}, all_layers, {**base_carriers, "subagent": "L4", "orchestration": "L5"}),
-                    (["L1", "L2", "L3", "L5"], {}, ["L1", "L2", "L3", "L5"], {**base_carriers, "orchestration": "L5"}),
-                    (["L1", "L2", "L3"], {}, ["L1", "L2", "L3"], base_carriers),
+                for layers, extra, expected_layers, expected_carriers in [
+                    (all_layers, {}, all_layers, {"prompt": "L3", "memory": "L2", "skill": "L3", "tool": "L1", "subagent": "L4", "orchestration": "L5"}),
+                    (["L1", "L2", "L3", "L5"], {}, ["L1", "L2", "L3", "L5"],
+                     {"prompt": "L3", "memory": "L2", "skill": "L3", "tool": "L1", "subagent": "L1", "orchestration": "L5"}),
+                    (["L1", "L2", "L3"], {}, ["L1", "L2", "L3"],
+                     {"prompt": "L3", "memory": "L2", "skill": "L3", "tool": "L1", "subagent": "L1", "orchestration": "L1"}),
                     (all_layers, {"prime_p1": False, "prime_p2": False, "prime_p3": False},
-                     ["L3", "L4"], {"prompt": "L3", "subagent": "L4"}),
+                     all_layers, {"prompt": "L3", "subagent": "L4"}),
+                    (all_layers, {"allowed_carriers": ["tool", "memory"]},
+                     all_layers, {"memory": "L2", "tool": "L1"}),
                 ]:
                     result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
                         input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
                             "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
                             "max_tokens": 100, "remaining_model_calls": 1,
-                            "allowed_evolution_layers": layers, "feedback": {"valid": True, "score": 1}, **prime}),
+                            "allowed_evolution_layers": layers, "feedback": {"valid": True, "score": 1}, **extra}),
                         text=True, capture_output=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     prompt_lines = prompts[-1].splitlines()
                     self.assertEqual([line for line in prompt_lines if line in sections], sections)
                     self.assertIn("paired relative scores when available", prompts[-1])
                     self.assertIn("whether the expected action changed", prompts[-1])
+                    self.assertIn("Any enabled carrier may implement any allowed layer", prompts[-1])
                     examples = [json.loads(line)["changes"][0] for line in prompt_lines
                         if line.startswith('{"changes":[{')]
                     self.assertEqual([line[:2] for line in prompt_lines if line[:2] in all_layers], expected_layers)
@@ -1506,6 +2793,70 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         loop_spec = json.loads(orchestration["body"])
                         self.assertEqual(loop_spec["mode"], "EXPLORE")
                         self.assertEqual(loop_spec["phases"], ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_evolution_allows_cross_layer_carrier_combinations(self) -> None:
+        replies = iter([
+            {"changes": [
+                {"op": "add", "kind": "tool", "name": "surrogate_check", "body": "def surrogate_check(args):\n    return args", "summary": "L3 tool", "layer": "L3"},
+                {"op": "add", "kind": "tool", "name": "search_planner", "body": "def search_planner(args):\n    return args", "summary": "L4 tool", "layer": "L4"},
+                {"op": "add", "kind": "memory", "name": "search_policy", "body": "Vary one parameter per trial.", "summary": "L4 memory", "layer": "L4"},
+                {"op": "add", "kind": "prompt", "name": "meta_rhythm", "body": "Stop narrowing when score plateaus.", "summary": "L5 prompt", "layer": "L5"},
+            ]},
+            {"changes": [{"op": "add", "kind": "tool", "name": "blocked_tool", "body": "def blocked_tool(args):\n    return args", "summary": "blocked", "layer": "L1"}]},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
+                published = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 100, "remaining_model_calls": 1,
+                        "allowed_evolution_layers": ["L1", "L2", "L3", "L4", "L5"],
+                        "feedback": {"valid": True, "score": 1}}),
+                    text=True, capture_output=True, timeout=20)
+                self.assertEqual(published.returncode, 0, published.stderr)
+                components_dir = Path(temporary) / "harness" / "components"
+                for kind, name, expected_layer in [
+                    ("tool", "surrogate_check", "L3"),
+                    ("tool", "search_planner", "L4"),
+                    ("memory", "search_policy", "L4"),
+                    ("prompt", "meta_rhythm", "L5"),
+                ]:
+                    data = json.loads((components_dir / kind / name / "v1.json").read_text(encoding="utf-8"))
+                    self.assertEqual(data["layer"], expected_layer)
+
+                blocked = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 100, "remaining_model_calls": 1,
+                        "allowed_evolution_layers": ["L1", "L2", "L3", "L4", "L5"],
+                        "allowed_carriers": ["memory", "skill"],
+                        "feedback": {"valid": True, "score": 1}}),
+                    text=True, capture_output=True, timeout=20)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("component carrier disabled: tool", blocked.stderr)
+                self.assertFalse((components_dir / "tool" / "blocked_tool").exists())
         finally:
             server.shutdown()
             server.server_close()

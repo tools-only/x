@@ -1304,7 +1304,9 @@ test("@tool mounts callable module with imports and live globals, tracks usedLib
 
 test("syncMemoryChecks ignores None in checked denominator, backtests history, scores live actions, and survives restart", async () => {
   const { python } = await session({ timeoutMs: 300, hardGraceMs: 150 });
-  await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
+  const setup = await python.run("submit_actions(['UP', 'DOWN'], stop_on_noop=False)");
+  assert.equal(setup.error, undefined, JSON.stringify(setup));
+  assert.equal(setup.acted?.executed, 2, JSON.stringify(setup));
   const stats = await python.syncMemoryChecks([
     { id: "rules/up_changes", expr: "diff(t.before_frame, t.after_frame)['count'] > 0 if t.action == 'UP' else None" },
     { id: "rules/down_moves", expr: "diff(t.before_frame, t.after_frame)['count'] > 0 if t.action == 'DOWN' else None" },
@@ -1605,6 +1607,22 @@ test("@tool accepts explicit game scope and rejects invalid scope", async () => 
   } finally {
     python.close();
   }
+});
+
+test("@tool accepts canonical scopes and cross-layer metadata", async () => {
+  const workDir = join(mkdtempSync(join(tmpdir(), "layered-canonical-tool-")), "work");
+  const { python } = await session({ workDir });
+  try {
+    for (const [scope, storedScope, layer] of [["local", "level", "L3"], ["run", "game", "L4"], ["episode", "level", "L1"]]) {
+      const name = `helper_${scope}`;
+      const result = await python.run(`@tool(scope='${scope}', layer='${layer}', role='checker')\ndef ${name}(args):\n    return bool(args)`, undefined, { publishTools: true });
+      assert.equal(result.error, undefined);
+      const saved = readFileSync(join(workDir, "lib", `${name}.py`), "utf8");
+      assert.match(saved, new RegExp(`# scope: ${storedScope}`));
+      assert.match(saved, new RegExp(`# layer: ${layer}`));
+      assert.match(saved, /# role: checker/);
+    }
+  } finally { python.close(); }
 });
 
 

@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { advanceLoopGraph, compileLoopGraph, effectiveLoopSpec, evaluateLoopChecks, formatPassResult, LOOP_LIMITS, parseLoopSpec } from "../demo/layered_loop.ts";
 import { arcEnvAdapter } from "../demo/arc_env_adapter.ts";
+import { parseAgentStop } from "../packages/cognitive-harness/src/layered_loop.ts";
+
+test("explicit stop validates intent without interpreting prose", () => {
+  assert.equal(parseAgentStop({ decision: "stop now" }), undefined);
+  assert.equal(parseAgentStop({ stop: false, code: "candidate" }), undefined);
+  assert.deepEqual(parseAgentStop({ stop: true, reason: " sufficient evidence ", evidence: ["receipt#1"] }),
+    { kind: "stop", reason: "sufficient evidence", evidence: ["receipt#1"] });
+  for (const value of [{ stop: "true", reason: "done" }, { stop: true, reason: " " },
+    { stop: true, reason: "done", code: "candidate" }, { stop: true, reason: "done", changes: [] },
+    { stop: true, reason: "done", evidence: [1] }]) assert.throws(() => parseAgentStop(value), /stop/);
+});
 
 test("P3 compiles text phases and advances from pass evidence", () => {
   const graph = compileLoopGraph(parseLoopSpec("goal: test a hypothesis\nphases: explore -> exploit -> reframe"));

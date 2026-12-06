@@ -1624,9 +1624,8 @@ def _sync_memory(checks, force_rebacktest=False):
             del store[cid]
 
 
-def tool(fn=None, *, scope=None):
-    if scope not in (None, "level", "game"):
-        raise ValueError("@tool scope must be level or game")
+def tool(fn=None, *, scope=None, layer=None, role=None):
+    _workspace_tool_options(scope, layer, role, legacy=True)
     if fn is None:
         return lambda decorated: decorated
     return fn
@@ -1792,33 +1791,24 @@ def _run_readonly_trial(fn, prefix_globals, *args):
 
 
 def _extract_decorated_tools(tree, code):
-    imports = []
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            seg = ast.get_source_segment(code, stmt)
-            if seg:
-                imports.append(seg)
-    header = ("\n".join(imports) + "\n\n") if imports else ""
     src_lines = code.splitlines()
     out = []
-    for node in tree.body:
-        if not isinstance(node, ast.FunctionDef):
-            continue
-        tool_decorators = [d for d in node.decorator_list
-                           if isinstance(d, ast.Name) and d.id == "tool"
-                           or isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "tool"]
-        if not tool_decorators:
-            continue
+    for node, tool_decorators, imports in _workspace_decorated_functions(tree, code):
+        header = "".join(segment + "\n" for segment in imports if segment)
+        if header:
+            header += "\n"
         if len(tool_decorators) != 1:
             raise ValueError("@tool may appear only once")
         decorator = tool_decorators[0]
         scope = None
+        layer = None
+        role = None
         if isinstance(decorator, ast.Call):
-            if decorator.args or len(decorator.keywords) != 1 or decorator.keywords[0].arg != "scope" \
-                    or not isinstance(decorator.keywords[0].value, ast.Constant) \
-                    or decorator.keywords[0].value.value not in ("level", "game"):
-                raise ValueError("@tool requires scope=\"level\" or scope=\"game\"")
-            scope = decorator.keywords[0].value.value
+            keywords = {keyword.arg: keyword.value for keyword in decorator.keywords}
+            if decorator.args or len(keywords) != len(decorator.keywords) or set(keywords) - {"scope", "layer", "role"} \
+                    or any(not isinstance(value, ast.Constant) for value in keywords.values()):
+                raise ValueError("@tool accepts only scope, layer and role keywords")
+            scope, layer, role = _workspace_tool_options(**{key: value.value for key, value in keywords.items()}, legacy=True)
         if not re.match(r"^[a-z][a-z0-9_]{0,40}$", node.name):
             raise ValueError("@tool function name must be lowercase letters, digits or underscore: %r" % node.name)
         seg = ast.get_source_segment(code, node)
@@ -1833,6 +1823,10 @@ def _extract_decorated_tools(tree, code):
         if scope is not None:
             leading_comments = [line for line in leading_comments if not re.match(r"^\s*#\s*scope\s*:", line)]
             leading_comments.append("# scope: " + scope)
+        for key, value in (("layer", layer), ("role", role)):
+            if value is not None:
+                leading_comments = [line for line in leading_comments if not re.match(r"^\s*#\s*" + key + r"\s*:", line)]
+                leading_comments.append("# " + key + ": " + value)
         comment_block = ("\n".join(leading_comments) + "\n") if leading_comments else ""
         is_preflight = bool(re.search(r"^\s*#\s*role\s*:\s*preflight\b", comment_block + seg, re.M))
         a = node.args

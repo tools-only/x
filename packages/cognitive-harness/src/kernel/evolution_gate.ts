@@ -1,0 +1,85 @@
+import { resolveEvolutionLayer, type CapabilityLayer, type CarrierKind, type ScopeInput } from "../capability_model.ts";
+import { validatePythonTool, workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
+import { taskPythonRuntimeIdentity, type TaskPythonRuntime } from "../pi_task_python.ts";
+import { toCanonicalScope } from "../capability_model.ts";
+import { LayeredComponents, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, normalizeVerifyExpr } from "../arc_layered_components.ts";
+import { componentBodyHash } from "../arc_layered_components.ts";
+import { compilePolicy } from "../layered_orchestration_compiler.ts";
+import { POLICY_FORMAT } from "../layered_orchestration_contract.ts";
+import { reviewPolicy } from "./legacy_review_policy.ts";
+import { parseLoopSpec } from "../layered_loop.ts";
+
+export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean };
+export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
+  validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
+
+export class EvolutionGate {
+  constructor(private readonly store: LayeredComponents, private readonly options: EvolutionGateOptions) {}
+
+  publishWorkspace(request: WorkspaceToolRequest, runtime: TaskPythonRuntime = taskPythonRuntimeIdentity()) {
+    return this.publish(workspaceToolCandidate(request, { runtime }));
+  }
+
+  async applyChanges(changes: unknown[]): Promise<Array<{ item: Component; unchanged: boolean }>> {
+    if (!changes.length) return [];
+    return this.store.transaction(async staged => {
+      const gate = new EvolutionGate(staged, this.options);
+      const results: Array<{ item: Component; unchanged: boolean }> = [];
+      for (const raw of changes) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid component change");
+        const change = raw as Record<string, unknown>;
+        const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
+          allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
+        if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
+        const { kind, layer } = resolved;
+        if (typeof change.name !== "string") throw Error("component name is required");
+        if (change.op === "retire") {
+          results.push({ item: staged.reflect("retire", kind, change.name), unchanged: false });
+          continue;
+        }
+        if (!["add", "revise", "restore"].includes(String(change.op))) throw Error("invalid component operation");
+        const restored = change.op === "restore" ? staged.read(kind, change.name, Number(change.version)) : undefined;
+        const body = restored?.body ?? change.body;
+        if (typeof body !== "string") throw Error("component body is required");
+        const verify = restored?.verify ?? (change.verify === undefined ? undefined : Object.fromEntries(
+          Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
+        results.push(await gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
+          scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
+          summary: restored?.summary ?? String(change.summary ?? ""), verify, host: restored?._host,
+          legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) }));
+      }
+      return results;
+    });
+  }
+
+  async publish(candidate: PublishCandidate): Promise<{ item: Component; unchanged: boolean }> {
+    const resolved = resolveEvolutionLayer({ kind: candidate.kind, requestedLayer: candidate.layer,
+      allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
+    if (!resolved.ok) throw new Error("error" in resolved ? resolved.error : "invalid evolution candidate");
+    if (!candidate.body.trim()) throw new Error("component body is required");
+    if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
+    const format = candidate.kind === "orchestration" && !candidate.legacyOrchestration ? POLICY_FORMAT : undefined;
+    if (candidate.kind === "orchestration" && candidate.legacyOrchestration) { reviewPolicy(candidate.body); parseLoopSpec(candidate.body); }
+    if (format) {
+      if (!candidate.body.trimStart().startsWith(`// ${format}`)) throw new Error("invalid orchestration format");
+      await compilePolicy(candidate.body);
+    }
+    const validation = await this.options.validate?.(candidate);
+    if (validation && !validation.ok) throw new Error(validation.reason ?? "candidate validation rejected");
+    const level = this.options.level ?? 1;
+    const rejected = this.store.isCandidateRejected(candidate.kind, candidate.name, candidate.body, level, candidate.verify, format);
+    if (rejected) throw new Error("candidate body was previously rejected");
+    const current = this.store.current(candidate.kind, candidate.name);
+    const bodyHash = componentBodyHash(candidate.body, candidate.verify, format);
+    if (current && !current.retired && current.layer === resolved.layer && current.hash === bodyHash
+      && toCanonicalScope(current.scope) === toCanonicalScope(candidate.scope)
+      && JSON.stringify(current._host) === JSON.stringify(candidate.host)) return { item: current, unchanged: true };
+    const item = this.store.reflect(current ? "revise" : "add", candidate.kind, candidate.name, candidate.body,
+      candidate.summary ?? "Agent-authored component", undefined, candidate.verify,
+      { format, layer: resolved.layer, scope: candidate.scope, status: "active", _host: candidate.host });
+    this.store.recordLineage({ id: `${candidate.kind}/${candidate.name}@v${item.version}`, kind: candidate.kind,
+      name: candidate.name, version: item.version, parent_version: current?.version ?? null, level, step: 0,
+      body_hash: item.hash, hypothesis_tag: `${candidate.kind}/${candidate.name}`, verdict: "trial" });
+    return { item, unchanged: false };
+  }
+}

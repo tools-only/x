@@ -1,0 +1,63 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { associateComponentOutcomes, pageProcessEvidence, processResourceBreakdown } from "../process_evidence.ts";
+import type { ProcessExposure, ProcessOutcome } from "../process_evidence.ts";
+
+export type Provenance = "evaluator" | "agent_precheck" | "host";
+export type KernelEventKind = "input" | "action" | "receipt" | "unit_outcome" | "bound_use"
+  | "component_exposure" | "component_read" | "publication" | "activation" | "trial" | "review"
+  | "compaction" | "usage" | "budget" | "scope_changed";
+export interface KernelEvent {
+  seq: number; ts: string; unitId: number; requestId?: string;
+  actor: "task" | "task_child" | "review" | "system";
+  kind: KernelEventKind; provenance?: Provenance; payload: Record<string, unknown>;
+}
+export type EventLogView = Pick<EventLog, "list" | "page" | "associateComponents" | "resourceBreakdown">;
+
+export class EventLog {
+  private events: KernelEvent[];
+  constructor(readonly filePath: string) {
+    this.events = existsSync(filePath) ? readFileSync(filePath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+    for (const [index, event] of this.events.entries()) {
+      if (event.seq !== index + 1) throw new Error("non-contiguous event sequence");
+    }
+  }
+  append(input: Omit<KernelEvent, "seq" | "ts">): KernelEvent {
+    const event: KernelEvent = structuredClone({ ...input, seq: this.events.length + 1, ts: new Date().toISOString() });
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    appendFileSync(this.filePath, JSON.stringify(event) + "\n", { encoding: "utf8", flush: true });
+    this.events.push(event);
+    return structuredClone(event);
+  }
+  list(sinceSeq = 0): KernelEvent[] {
+    return structuredClone(this.events.filter(event => event.seq > sinceSeq));
+  }
+  page(source: "events", query: { offset: unknown; limit: unknown }) {
+    if (source !== "events") throw new Error("unknown evidence source");
+    return pageProcessEvidence(this.events, query);
+  }
+  resourceBreakdown(sinceSeq = 0) { return processResourceBreakdown(this.events, sinceSeq); }
+  associateComponents() {
+    const exposures: ProcessExposure[] = [];
+    const outcomesByRequest = new Map<string, ProcessOutcome>();
+    const calls: Array<{ requestId: string; component: ProcessExposure["components"][number]; ok: boolean }> = [];
+    for (const event of this.events) {
+      if (!event.requestId) continue;
+      const payload = event.payload;
+      if (event.kind === "component_exposure") exposures.push({ requestId: event.requestId,
+        components: payload.component ? [payload.component as ProcessExposure["components"][number]] : payload.components as ProcessExposure["components"] });
+      if (event.kind === "receipt" || event.kind === "unit_outcome") {
+        const previous = outcomesByRequest.get(event.requestId) ?? { requestId: event.requestId };
+        if (event.provenance === "evaluator")
+          outcomesByRequest.set(event.requestId, { ...previous, ...payload, requestId: event.requestId,
+            checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] } as ProcessOutcome);
+        else if (event.provenance === "agent_precheck")
+          outcomesByRequest.set(event.requestId, { ...previous,
+            checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] });
+      }
+      if (event.kind === "bound_use") calls.push({ requestId: event.requestId,
+        component: payload.component as ProcessExposure["components"][number], ok: payload.ok === true });
+    }
+    return associateComponentOutcomes(exposures, [...outcomesByRequest.values()], calls);
+  }
+}

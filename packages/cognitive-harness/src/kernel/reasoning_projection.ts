@@ -1,6 +1,6 @@
-import { DEFAULT_REASONING_POLICY, plaintextReasoningAdapter } from "../../packages/cognitive-harness/src/arc_layered_reasoning.ts";
+import { DEFAULT_REASONING_POLICY, plaintextReasoningAdapter } from "../arc_layered_reasoning.ts";
 
-export type FrontierMessage = {
+export type ServeMessage = {
   role: string;
   content: string;
   cycle_id?: string;
@@ -16,13 +16,13 @@ export type FrontierMessage = {
   executed?: number;
 };
 
-export type FrontierProjectionState = {
+export type ServeProjectionState = {
   removedCycles?: string[];
   lastAnchor?: string;
   noopAnchors?: number;
 };
 
-export function projectFrontierHistory(history: FrontierMessage[], previous: FrontierProjectionState = {},
+export function projectServeHistory(history: ServeMessage[], previous: ServeProjectionState = {},
   enabled = true, threshold = DEFAULT_REASONING_POLICY.charThreshold) {
   const completed = history.filter(message => message.role === "cycleResult" && message.valid === true
     && Number(message.executed) > 0 && message.cycle_id).map(message => message.cycle_id!);
@@ -64,7 +64,7 @@ export function projectFrontierHistory(history: FrontierMessage[], previous: Fro
     if (message.role === "cycleResult") return { role: "user", content: `Settlement receipt: ${message.content}` };
     const { settled_content, cycle_id, valid, executed, ...view } = message;
     if (settled_content !== undefined && compactedSubmissions.has(index)
-        && !DEFAULT_REASONING_POLICY.protectedFields.some(field => message[field as keyof FrontierMessage])) {
+        && !DEFAULT_REASONING_POLICY.protectedFields.some(field => message[field as keyof ServeMessage])) {
       view.content = settled_content;
     }
     if (enabled && cycle_id && removed.has(cycle_id)) {

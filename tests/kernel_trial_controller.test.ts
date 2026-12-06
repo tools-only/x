@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as core from "../packages/cognitive-harness/src/index.ts";
+
+test("trial controller supersedes an active slot and rolls back after invalid units", () => {
+  const controller = new core.TrialController({ window: 3, invalidStreak: 2 });
+  controller.activate({ kind: "tool", name: "one", version: 2, hash: "a" }, 1);
+  const superseded = controller.activate({ kind: "tool", name: "two", version: 1, hash: "b" }, 2);
+  assert.equal(superseded.status, "superseded");
+  controller.record({ unitId: 1, valid: false, failures: 1 });
+  const result = controller.record({ unitId: 2, valid: false, failures: 1 });
+  assert.equal(result.verdict, "rolled_back");
+});
+
+test("trial rollback restores the parent body and records the rejected exact hash", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-rollback-")), "components"));
+  const parent = store.reflect("add", "prompt", "method", "Use verified values", "baseline");
+  const candidate = store.reflect("revise", "prompt", "method", "Use guessed values", "candidate", undefined, undefined, { status: "probation" });
+  const controller = new core.TrialController({ store, window: 3 });
+  controller.activate(candidate, 1);
+  controller.record({ unitId: 1, valid: false, failures: 1 });
+  controller.record({ unitId: 2, valid: false, failures: 1 });
+  assert.equal(store.current("prompt", "method")?.body, parent.body);
+  assert.ok(store.isRejectedHash("prompt", "method", candidate.hash, 1));
+});
+
+test("a trial without valid evidence remains probation instead of being promoted", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-inconclusive-")), "components"));
+  const candidate = store.reflect("add", "prompt", "method", "candidate", "candidate", undefined, undefined, { status: "probation" });
+  const controller = new core.TrialController({ store, window: 1 });
+  controller.activate(candidate, 1);
+  assert.equal(controller.record({ unitId: 1, valid: false, failures: 1 }).verdict, "inconclusive");
+  assert.equal(store.current("prompt", "method")?.status, "probation");
+});
+
+test("trial rollback follows the recorded parent after a restore", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-parent-")), "components"));
+  const parent = store.reflect("add", "prompt", "method", "baseline", "baseline");
+  store.reflect("revise", "prompt", "method", "rejected", "rejected");
+  const candidate = store.reflect("revise", "prompt", "method", "candidate", "candidate");
+  store.recordLineage({ id: "prompt/method@v3", kind: "prompt", name: "method", version: 3, parent_version: 1,
+    level: 1, step: 0, body_hash: candidate.hash, hypothesis_tag: "method", verdict: "trial" });
+  const controller = new core.TrialController({ store, invalidStreak: 1 });
+  controller.activate(candidate, 1);
+  controller.record({ unitId: 1, valid: false, failures: 1 });
+  assert.equal(store.current("prompt", "method")?.body, parent.body);
+});
+
+test("inconclusive trial lineage survives reopening the component store", () => {
+  const root = join(mkdtempSync(join(tmpdir(), "trial-lineage-")), "components");
+  const store = new core.LayeredComponents(root);
+  const candidate = store.reflect("add", "prompt", "method", "candidate", "candidate");
+  const controller = new core.TrialController({ store, window: 1 });
+  controller.activate(candidate, 1);
+  controller.record({ unitId: 1, valid: true, failures: 0, authoritative: false });
+  assert.equal(new core.LayeredComponents(root).lineageFor("prompt", "method").at(-1)?.verdict, "inconclusive");
+});
+
+test("scored trials roll back valid regressions against their activation baseline", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-score-")), "components"));
+  const parent = store.reflect("add", "prompt", "method", "baseline", "baseline");
+  const candidate = store.reflect("revise", "prompt", "method", "regression", "candidate");
+  const controller = new core.TrialController({ store, window: 2 });
+  controller.activate(candidate, 1, { baselineScore: 1 });
+  controller.record({ unitId: 2, valid: true, failures: 0, score: 0.7 });
+  assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 0.8 }).verdict, "rolled_back");
+  assert.equal(store.current("prompt", "method")?.body, parent.body);
+});
+
+test("scored trials ignore precheck scores and keep an improving valid result", () => {
+  const controller = new core.TrialController({ window: 2 });
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  controller.activate(ref, 1, { baselineScore: 1 });
+  controller.record({ unitId: 2, valid: true, failures: 0, score: 1.1 });
+  assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 0.8 }).verdict, "promoted");
+  controller.activate(ref, 3, { baselineScore: 1 });
+  controller.record({ unitId: 4, valid: true, failures: 0, score: 10, authoritative: false });
+  assert.equal(controller.record({ unitId: 5, valid: true, failures: 0, score: 20, authoritative: false }).verdict, "inconclusive");
+});
+
+test("unused observations do not make a newer component version dormant", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-dormant-")), "components"));
+  const old = store.reflect("add", "tool", "helper", "first", "baseline");
+  store.reflect("revise", "tool", "helper", "second", "revision");
+  const controller = new core.TrialController({ store, dormantAfter: 1 });
+  controller.observeOnDemand(old, { shown: true, used: false });
+  assert.notEqual(store.current("tool", "helper")?.status, "dormant");
+});
+
+test("trial rollback does not overwrite a newer component head", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-stale-")), "components"));
+  store.reflect("add", "prompt", "method", "baseline", "baseline");
+  const candidate = store.reflect("revise", "prompt", "method", "candidate", "candidate");
+  const controller = new core.TrialController({ store, invalidStreak: 1 });
+  controller.activate(candidate, 1);
+  const newer = store.reflect("revise", "prompt", "method", "newer", "newer");
+  controller.record({ unitId: 1, valid: false, failures: 1 });
+  assert.equal(store.current("prompt", "method")?.hash, newer.hash);
+});
+
+test("trial controller makes unused on-demand components dormant after repeated shown units", () => {
+  const controller = new core.TrialController({ dormantAfter: 2 });
+  controller.observeOnDemand({ kind: "tool", name: "unused", version: 1, hash: "u" }, { shown: true, used: false });
+  const result = controller.observeOnDemand({ kind: "tool", name: "unused", version: 1, hash: "u" }, { shown: true, used: false });
+  assert.equal(result.status, "dormant");
+});

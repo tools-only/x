@@ -24,7 +24,8 @@ SOURCES = (
     "integrations/frontier_engineering/bare_pi.py",
     "integrations/frontier_engineering/__main__.py",
     "integrations/frontier_engineering/runtime.ts",
-    "integrations/frontier_engineering/reasoning_projection.ts",
+    "packages/cognitive-harness/src/kernel/reasoning_projection.ts",
+    "packages/cognitive-harness/src/kernel/host_serve.ts",
     "demo/arc_layered_reasoning.ts",
 )
 
