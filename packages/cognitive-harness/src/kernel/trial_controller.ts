@@ -23,10 +23,13 @@ export class TrialController {
     const trial = { ...this.active, remaining: this.active.remaining - 1, invalidStreak, deltas: [...this.active.deltas, outcome] };
     const valid = trial.deltas.filter(delta => delta.authoritative !== false && delta.valid);
     const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
+    const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
     const verdict = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
-      ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0 && (trial.baselineScore === undefined || scores.length > 0) ? "promoted" : "inconclusive" : undefined;
+      ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
+        && (trial.baselineScore === undefined || (trial.kind === "prompt" ? improved : scores.length > 0))
+        ? "promoted" : "inconclusive" : undefined;
     this.active = verdict ? { ...trial, status: verdict } : trial;
     if (verdict && this.options.store) {
       this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, verdict);

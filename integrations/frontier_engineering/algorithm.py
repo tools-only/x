@@ -130,7 +130,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         initial_copy = candidates / f"candidate_000{initial.suffix}"
         shutil.copy2(initial, initial_copy)
         initial_hash = hashlib.sha256(initial_copy.read_bytes()).hexdigest()
-        paired_evaluation = bool(self.cfg.algorithm.get("paired_evaluation", True))
+        paired_evaluation = bool(self.cfg.algorithm.get("paired_evaluation", False))
         best_path = initial_copy
         best_score: float | None = None
         history = output / "history.jsonl"

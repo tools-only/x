@@ -131,3 +131,19 @@ test("trial controller makes unused on-demand components dormant after repeated 
   const result = controller.observeOnDemand({ kind: "tool", name: "unused", version: 1, hash: "u" }, { shown: true, used: false });
   assert.equal(result.status, "dormant");
 });
+
+test("passive prompt trial without score gain over baseline remains inconclusive while active tool can promote", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-prompt-gain-")), "components"));
+  const promptItem = store.reflect("add", "prompt", "note", "Try harder", "note");
+  const controller = new core.TrialController({ store, window: 2 });
+  controller.activate(promptItem, 1, { baselineScore: 0.6 });
+  controller.record({ unitId: 2, valid: true, failures: 0, score: 0.6, interventions: 1 });
+  assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 0.6, interventions: 1 }).verdict, "inconclusive");
+  assert.equal(store.current("prompt", "note")?.status, "probation");
+
+  const toolItem = store.reflect("add", "tool", "guard", "def guard(a): return {'ok': True}", "guard");
+  controller.activate(toolItem, 3, { baselineScore: 0.6 });
+  controller.record({ unitId: 4, valid: true, failures: 0, score: 0.6, interventions: 1 });
+  assert.equal(controller.record({ unitId: 5, valid: true, failures: 0, score: 0.6, interventions: 1 }).verdict, "promoted");
+  assert.equal(store.current("tool", "guard")?.status, "active");
+});

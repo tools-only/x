@@ -406,3 +406,68 @@ export function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{on
   assert.deepEqual(disabled.checks, []);
   assert.equal(disabled.error, "");
 });
+
+test("Default events review exponentially backs off on stalled no_progress and purges probation freezing orchestration", async () => {
+  const root = mkdtempSync(join(tmpdir(), "serve-roi-backoff-"));
+  const prompts: string[] = [];
+  let reviewCalls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const propose = payload.messages[0].content.includes("You are optimizing");
+    if (propose) prompts.push(payload.messages.at(-1).content);
+    else reviewCalls++;
+    const content = propose
+      ? JSON.stringify({ code: "candidate" })
+      : reviewCalls === 1
+        ? JSON.stringify({ changes: [{ op: "add", kind: "orchestration", name: "current", layer: "L5",
+            body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed.", max_iterations: 1, max_actions_per_pass: 2 }),
+            summary: "Freeze search" }] })
+        : JSON.stringify({ changes: [] });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts"), "--serve"]);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.on("data", chunk => stderr += chunk);
+  const closed = new Promise<void>(done => child.on("close", () => done()));
+  const invoke = async (payload: Record<string, unknown>) => {
+    child.stdin.write(JSON.stringify({ root, task: "optimize", history: "", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 20, max_turns: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      default_evolution: { mode: "on_events", everyNUnits: 0, onEvents: ["invalid", "no_progress"], maxRounds: 1 },
+      ...payload }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false, stderr);
+    const output = JSON.parse(line.value!);
+    assert.equal(output.runtime_error, undefined);
+    return output;
+  };
+  try {
+    const scheduledPasses: number[] = [];
+    for (let pass = 1; pass <= 15; pass++) {
+      const improved = pass === 1;
+      const pass_result = { pass, max_iterations: 20, executed: 1, new_states: Number(improved),
+        failures: 0, surprises: 0, completed: false, no_progress: !improved, facts: [] };
+      const settled = await invoke({ op: "settle", feedback: { valid: true, score: 0.6, best_score: 0.6 }, pass_result, review_available: true });
+      assert.notEqual(settled.settlement?.decision?.reason, "max_iterations", "legacy max_iterations:1 must not brake host budget");
+      if (settled.review_schedule.scheduled) {
+        scheduledPasses.push(pass);
+        await invoke({ op: "evolve", feedback: { valid: true, score: 0.6, best_score: 0.6 }, pass_result });
+      }
+      await invoke({ op: "propose", code: "base" });
+    }
+    // Exponential backoff on stalled no_progress: fires at 3 (+2 from 0), 7 (+4), 15 (+8) => 3 reviews instead of 7+.
+    assert.deepEqual(scheduledPasses, [3, 7, 15]);
+    assert.equal(reviewCalls, 3);
+    // After 2-pass inconclusive trial (passes 4 & 5), the freezing legacy orchestration is demoted to probation and purged from propose prompts.
+    assert.match(prompts[3], /TASK COMPLETE/);
+    assert.doesNotMatch(prompts.at(-1)!, /TASK COMPLETE/);
+  } finally {
+    child.stdin.end();
+    await closed;
+    server.close();
+  }
+});

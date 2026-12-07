@@ -119,10 +119,10 @@ const evolutionSystem = createSelfEvolutionSystem({ ...systemOptions, components
     return !head || head.hash !== use.source.hash || head.version !== use.source.version
       || use.refs.some((ref: ExactRef) => ref.kind === "tool" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash);
   } });
-const orchestration = carrierEnabled("orchestration") ? live.find(item => item.kind === "orchestration") : undefined;
+const orchestration = carrierEnabled("orchestration") ? live.find(item => item.kind === "orchestration" && item.status !== "probation") : undefined;
 const loop = effectiveLoopSpec(orchestration && !isExecutablePolicy(orchestration.body) ? parseLoopSpec(orchestration.body) : undefined);
 const visible = live.filter(item => carrierEnabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")
-  && (item.status !== "probation" || item.kind === "orchestration"));
+  && item.status !== "probation");
 const toolRunner = `import ast,json,sys
 data=json.load(sys.stdin)
 tree=ast.parse(data['source'])
@@ -212,7 +212,7 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   histories?: { propose: ServeMessage[]; evolve: ServeMessage[] }; projections?: { propose?: ServeProjectionState; evolve?: ServeProjectionState };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number;
   policyEvaluation?: { pass: number; hash: string; result?: Record<string, unknown> };
-  reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number;
+  reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number; noProgressReviewStreak?: number;
   activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[]; ownsPrecheck?: boolean };
   lastEvolutionHandoff?: { unitId: number; changes: Array<{ kind: string; name: string; version: number; role?: string; summary: string; retired?: boolean }> };
   contextTokensPerByte?: number } : {};
@@ -317,13 +317,16 @@ if (prime.p3 && request.op !== "propose" && request.op !== "refresh_policy" && r
     failures: feedback.valid === false ? 1 : 0, surprises: 0, completed: false, no_progress: feedback.improved !== true,
     facts: [`candidate=${String(feedback.candidate ?? "unknown")}`, `valid=${String(feedback.valid)}`, `score=${String(feedback.score)}`] };
   const evidence = options.evidence(request, baseResult.new_states > 0);
-  const settled = settleEvidence(evidence, baseResult.pass, loop, graph, state.noProgress ?? 0);
+  const settleLoop = request.pass_result?.max_iterations != null
+    ? { ...loop, max_iterations: Math.max(loop.max_iterations ?? 0, baseResult.max_iterations) } : loop;
+  const settled = settleEvidence(evidence, baseResult.pass, settleLoop, graph, state.noProgress ?? 0);
   const streak = baseResult.executed ? settled.streak : state.noProgress ?? 0;
   const result: PassResult = { ...baseResult, no_progress: streak > 0 };
   graph = settled.graph;
   state.graph = graph;
   state.pass = baseResult.pass;
   state.noProgress = streak;
+  if (baseResult.new_states > 0) state.noProgressReviewStreak = 0;
   settlement = { result, decision: settled.decision, phase: graph.phase, evidence };
   state.settlement = settlement;
 }
@@ -368,14 +371,23 @@ if (request.op !== "propose" && request.op !== "refresh_policy" && request.pass_
   const trial = evolutionSystem.trials.current();
   if (trial && trial.status !== "trial") {
     appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: trial.status, source: trial }) + "\n");
-    if (trial.status === "rolled_back") { delete state.activeUse; delete state.policyEvaluation; }
+    if (trial.status === "rolled_back" || trial.status === "inconclusive") {
+      delete state.activeUse;
+      delete state.policyEvaluation;
+      if (trial.kind === "orchestration") {
+        const fallbackOrch = components.list("orchestration").find(item => admitted(item) && item.status !== "probation");
+        const fallbackLoop = effectiveLoopSpec(fallbackOrch && !isExecutablePolicy(fallbackOrch.body) ? parseLoopSpec(fallbackOrch.body) : undefined);
+        graph = compileLoopGraph(fallbackLoop);
+        state.graph = graph;
+      }
+    }
   }
   state.evaluatedPass = result.pass;
 }
 writeFileSync(statePath, JSON.stringify(state));
 if (request.op === "settle" || request.op === "refresh_policy") {
   let domainPolicy: Record<string, unknown> | undefined;
-  const activeOrchestration = carrierEnabled("orchestration") ? evolutionSystem.live().find(item => item.kind === "orchestration" && isExecutablePolicy(item.body)) : undefined;
+  const activeOrchestration = carrierEnabled("orchestration") ? evolutionSystem.live().find(item => item.kind === "orchestration" && item.status !== "probation" && isExecutablePolicy(item.body)) : undefined;
   if (request.pass_result) {
     const pass = request.pass_result.pass;
     const hash = activeOrchestration?.hash ?? "default";
@@ -421,8 +433,9 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const cadence = evaluated.policy.evolution;
       const explicitEvolution = activeOrchestration && effective.evolution !== undefined;
       const defaultEvents = !explicitEvolution && cadence?.mode === "on_events";
+      const noProgressCooldown = 2 << Math.min(3, state.noProgressReviewStreak ?? 0);
       const matched = signals.filter(signal => cadence?.onEvents?.includes(signal)
-        && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= 2));
+        && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= noProgressCooldown));
       const due = evaluated.due && (!defaultEvents || evolutionSystem.log.list().some(event => event.kind === "input") && matched.length > 0);
       const scheduled = due && evaluated.reviewRounds > 0 && request.review_available !== false
         && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
@@ -508,7 +521,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose.
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Never declare the task complete, claim a score ceiling, or instruct the solver to stop proposing new candidates while evaluation reports completed=false and iteration budget remains.
 
 Review inputs:
 - Task describes the objective and candidate interface.
@@ -785,18 +798,38 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         scope, status: response.status, elapsed_ms: Date.now() - started, body: response.text }) + "\n");
       recordProcess({ type: "model_response", call: modelCalls, scope, status: response.status, elapsed_ms: Date.now() - started,
         trace_ref: `model-trace.jsonl:${requestId}:${modelCalls}` });
-      if (response.status === 400 && contextLimit != null && /context.{0,30}(length|window)/i.test(response.text)) {
-        const promptTokens = Number(response.text.match(/(\d{3,})\s+tokens?\s+in\s+(?:the\s+)?(?:messages|prompt|input)/i)?.[1]);
-        if (Number.isFinite(promptTokens) && promptTokens > 0) {
-          state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
+      if (response.status === 400 && /context.{0,30}(length|window)/i.test(response.text)) {
+        const maxCtxMatch = response.text.match(/maximum\s+context\s+(?:length|window)\s+(?:is\s+)?(\d{3,})/i);
+        const reportedContext = maxCtxMatch ? Number(maxCtxMatch[1]) : NaN;
+        const effectiveContextLimit = Number.isFinite(reportedContext) && reportedContext > 0
+          ? Math.min(contextLimit ?? Infinity, reportedContext) : contextLimit;
+        const promptMatch = response.text.match(/(\d{3,})\s+tokens?\s+in\s+(?:the\s+)?(?:messages|prompt|input)/i)
+          ?? response.text.match(/(?:prompt|input|messages)\s+contains\s+(?:at\s+least\s+)?(\d{3,})\s+(?:input\s+)?tokens?/i)
+          ?? response.text.match(/(\d{3,})\s+input\s+tokens?/i);
+        const promptTokens = Number(promptMatch?.[1]);
+        if (effectiveContextLimit != null && Number.isFinite(promptTokens) && promptTokens > 0) {
+          state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.02);
           writeFileSync(statePath, JSON.stringify(state));
-          const nextLimit = Math.min(outputTokenLimit, Math.max(0, contextLimit - promptTokens - reserve));
-          if (!contextRetried && nextLimit >= minOutput && nextLimit < outputLimit
-              && modelCalls < modelCallLimit
+          const effectiveReserve = Math.max(1024, Math.ceil(effectiveContextLimit / 100));
+          const nextLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - promptTokens - effectiveReserve));
+          if (!contextRetried && modelCalls < modelCallLimit
               && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
-            outputLimit = nextLimit;
-            contextRetried = true;
-            continue;
+            if (nextLimit >= minOutput && (nextLimit < outputLimit || request.max_tokens === null)) {
+              outputLimit = nextLimit;
+              contextRetried = true;
+              continue;
+            }
+            if (nextLimit < minOutput && providerInput.length > 2) {
+              providerInput = [providerInput[0], providerInput[providerInput.length - 1]];
+              const trimmedBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+              const trimmedEstimate = Math.ceil(trimmedBytes * state.contextTokensPerByte) + 8 * providerInput.length;
+              const trimmedLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - trimmedEstimate - effectiveReserve));
+              if (trimmedLimit >= minOutput) {
+                outputLimit = trimmedLimit;
+                contextRetried = true;
+                continue;
+              }
+            }
           }
         }
       }
@@ -858,7 +891,7 @@ async function applyComponentChanges(changes: unknown[]) {
     }
   }
   evolutionSystem.activate();
-  const current = components.list("orchestration").find(admitted);
+  const current = components.list("orchestration").find(item => admitted(item) && item.status !== "probation");
   const nextLoop = effectiveLoopSpec(current && !isExecutablePolicy(current.body) ? parseLoopSpec(current.body) : undefined);
   if (applied.some(item => item.kind === "orchestration")) { delete state.activeUse; delete state.policyEvaluation; }
   state.graph = compileLoopGraph(nextLoop, applied.some(item => item.kind === "orchestration" && nextLoop.mode) ? undefined : state.graph);
@@ -1197,6 +1230,9 @@ if (request.op === "evolve") {
     state.evolutionCycle++;
   }
   delete state.recovery;
+  if (state.reviewSchedule?.matched_events?.includes("no_progress")) {
+    state.noProgressReviewStreak = (state.noProgressReviewStreak ?? 0) + 1;
+  }
   state.lastReviewUnit = request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId;
   state.reviewRoundsRemaining = Math.max(0, (state.reviewRoundsRemaining ?? adapter.describe().defaultEvolution?.maxRounds ?? 10000) - 1);
   const continuing = output.continue === true && state.reviewRoundsRemaining > 0

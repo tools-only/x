@@ -3690,10 +3690,17 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             async def fake_exec(*_args: object, **_kwargs: object) -> FakeProcess:
                 return FakeProcess()
 
+            eval_calls = 0
+
+            def evaluate(_path: Path) -> dict[str, int]:
+                nonlocal eval_calls
+                eval_calls += 1
+                return {"valid": 1, "combined_score": 2}
+
             task = types.SimpleNamespace(
                 NAME="scripted",
                 initial_program_path=lambda: initial,
-                evaluate_program=lambda _path: {"valid": 1, "combined_score": 2},
+                evaluate_program=evaluate,
             )
             with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
                 asyncio.run(runner.run(task))
@@ -3704,6 +3711,51 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertFalse(propose_payload["allow_agent_stop"])
             settle_payload = next(p for p in seen if p["op"] == "settle")
             self.assertEqual(settle_payload["default_evolution"]["mode"], "on_events")
+            # paired_evaluation defaults to False: 1 eval for baseline + 1 eval for candidate = 2 total (not 4).
+            self.assertEqual(eval_calls, 2)
+
+    def test_provider_vllm_context_error_calibrates_and_retries_with_null_max_tokens(self) -> None:
+        requests: list[dict] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(request)
+                max_tokens = request.get("max_tokens")
+                accepted = max_tokens is not None and 76799 + max_tokens <= 102400
+                body = (json.dumps({"choices": [{"message": {"content": '{"code":"candidate"}'}}],
+                    "usage": {"prompt_tokens": 76799, "completion_tokens": 12}}) if accepted else
+                    json.dumps({"error": {"message": "This model's maximum context length is 102400 tokens. "
+                        "However, you requested 25602 output tokens and your prompt contains at least 76799 input tokens."}})).encode()
+                self.send_response(200 if accepted else 400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                payload = {"op": "propose", "root": temporary, "task": "test", "history": "",
+                    "code": "x" * 180000, "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": None,
+                    "context_window_tokens": 102400, "remaining_model_calls": 2, "max_turns": 1}
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps(payload), text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["code"], "candidate")
+                self.assertEqual(len(requests), 2)
+                self.assertNotIn("max_tokens", requests[0])
+                self.assertLessEqual(requests[1]["max_tokens"], 24577)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 if __name__ == "__main__":
