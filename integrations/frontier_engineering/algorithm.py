@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,25 @@ def _metrics(result: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError("Frontier evaluator returned neither metrics mapping nor EvaluationResult")
     return value
+
+
+def _repo_revision_meta(repo_root: Path) -> dict[str, Any]:
+    def run_git(args: list[str]) -> str | None:
+        try:
+            proc = subprocess.run(["git", "-C", str(repo_root), *args],
+                capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    head = run_git(["rev-parse", "HEAD"])
+    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status = run_git(["status", "--porcelain"])
+    return {
+        "git_head": head,
+        "git_branch": branch,
+        "git_dirty": None if status is None else bool(status),
+    }
 
 
 def _history_context(path: Path) -> str:
@@ -187,6 +207,18 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "mode": "periodic", "everyNUnits": 1, "maxRounds": 10000}
         latest_failure = None
         failed_candidate_code = None
+        run_meta = {
+            **_repo_revision_meta(ROOT),
+            "runtime_path": str(RUNTIME),
+            "model": str(self.cfg.llm.model),
+            "evolution_arm": evolution_arm,
+            "iterations": iterations,
+            "paired_evaluation": paired_evaluation,
+            "max_tokens": self.cfg.llm.get("max_tokens"),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        (output / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
+        print(json.dumps({"kind": "run_meta", **run_meta}, ensure_ascii=False))
 
         def remaining_wall_ms() -> int | None:
             if not math.isfinite(max_wall_seconds):

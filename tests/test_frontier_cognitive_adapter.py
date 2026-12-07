@@ -3758,6 +3758,45 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_run_writes_revision_fingerprint_run_meta_json(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("baseline", encoding="utf-8")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(
+                run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(iterations=0, evolution_arm="full"),
+                llm=AttrDict(api_key="", model="scripted", max_tokens=1024, timeout=30, api_base="http://127.0.0.1:1"),
+            )
+            task = types.SimpleNamespace(
+                NAME="scripted",
+                initial_program_path=lambda: initial,
+                evaluate_program=lambda _path: {"valid": 1, "combined_score": 1},
+            )
+            asyncio.run(runner.run(task))
+            run_meta_path = root / "run" / "run_meta.json"
+            self.assertTrue(run_meta_path.is_file())
+            meta = json.loads(run_meta_path.read_text(encoding="utf-8"))
+            for key in ("git_head", "git_branch", "git_dirty", "runtime_path", "model", "evolution_arm", "started_at"):
+                self.assertIn(key, meta)
+            self.assertEqual(meta["runtime_path"], str(algorithm.RUNTIME))
+            self.assertEqual(meta["model"], "scripted")
+            self.assertEqual(meta["evolution_arm"], "full")
+            self.assertIsInstance(meta["git_head"], str)
+            self.assertEqual(len(meta["git_head"]), 40)
+
 
 if __name__ == "__main__":
     unittest.main()

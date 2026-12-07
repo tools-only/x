@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { isHollowSubcallAnswer, LayeredComponents } from "../packages/cognitive-harness/src/index.ts";
+
+function invokeRuntime(payload: Record<string, unknown>) {
+  return new Promise<any>((done, fail) => {
+    const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts")]);
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
+    child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
+    child.on("error", fail);
+    child.on("close", code => code === 0 ? done(JSON.parse(stdout)) : fail(Error(stderr || stdout)));
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+test("isHollowSubcallAnswer distinguishes status-only shells from concise substantive text", () => {
+  assert.equal(isHollowSubcallAnswer(undefined), true);
+  assert.equal(isHollowSubcallAnswer("   "), true);
+  assert.equal(isHollowSubcallAnswer("{}"), true);
+  assert.equal(isHollowSubcallAnswer("OK"), true);
+  assert.equal(isHollowSubcallAnswer('{"reasoning_truncated":false,"status":"ok"}'), true);
+  assert.equal(isHollowSubcallAnswer('{"status":"ok","done":true}'), true);
+  assert.equal(isHollowSubcallAnswer("reviewed"), false);
+  assert.equal(isHollowSubcallAnswer('{"recommendation":"replace istreambuf_iterator with 64KB fread"}'), false);
+});
+
+test("P1: callModel uses Connection: close and retries transient ECONNRESET", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-econnreset-"));
+  let attempts = 0;
+  const seenConnectionHeaders: Array<string | undefined> = [];
+  const server = createServer((req, res) => {
+    attempts++;
+    seenConnectionHeaders.push(req.headers.connection);
+    req.resume();
+    req.on("end", () => {
+      if (attempts === 1) {
+        req.socket.destroy();
+        return;
+      }
+      res.setHeader("Content-Type", "text/event-stream");
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '{"changes":[]}' }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 3 } })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "evolve",
+      task: "optimize",
+      history: "",
+      model: "scripted",
+      max_tokens: 256,
+      retries: 2,
+      retry_delay_ms: 10,
+      remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      feedback: { valid: true, score: 1 },
+      pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    assert.equal(attempts, 2);
+    assert.deepEqual(seenConnectionHeaders, ["close", "close"]);
+    assert.deepEqual(out.applied, []);
+    const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const reqErr = trace.find(entry => entry.kind === "request_error");
+    assert.ok(reqErr);
+    assert.equal(reqErr.code, "ECONNRESET");
+  } finally {
+    server.close();
+  }
+});
+
+test("P2: consult omits json_object response_format and rejects hollow subagent replies", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-hollow-consult-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect("add", "subagent", "reviewer", "Analyze bottleneck and propose single-variable test.");
+
+  let subcallReply = '{"reasoning_truncated":false,"status":"ok"}';
+  const requests: Array<{ scope: string; response_format?: unknown }> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const isConsult = payload.messages[0].content === "Analyze bottleneck and propose single-variable test.";
+    requests.push({ scope: isConsult ? "consult" : "evolve", response_format: payload.response_format });
+    let content = '{"changes":[]}';
+    if (isConsult) {
+      content = subcallReply;
+    } else if (requests.filter(r => r.scope === "evolve").length % 2 === 1) {
+      content = '{"action":{"op":"consult","name":"reviewer","question":"Check metrics"}}';
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts"), "--serve"]);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.on("data", chunk => stderr += chunk);
+  const closed = new Promise<void>(done => child.on("close", () => done()));
+  const invoke = async (payload: Record<string, unknown>) => {
+    child.stdin.write(JSON.stringify({
+      root,
+      task: "optimize",
+      history: "",
+      model: "scripted",
+      max_tokens: 256,
+      max_turns: 4,
+      json_response: true,
+      remaining_model_calls: 10,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      feedback: { valid: true, score: 1 },
+      pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+      ...payload,
+    }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false, stderr);
+    return JSON.parse(line.value!);
+  };
+  try {
+    await invoke({ op: "settle" });
+    const first = await invoke({ op: "evolve" });
+    assert.equal(first.runtime_error, undefined);
+    assert.deepEqual(first.used, []);
+    assert.match(JSON.stringify(first.receipts), /subagent returned no substantive content/);
+
+    const consultReqs = requests.filter(r => r.scope === "consult");
+    const evolveReqs = requests.filter(r => r.scope === "evolve");
+    assert.equal(consultReqs.length, 1);
+    assert.equal(consultReqs[0]?.response_format, undefined);
+    assert.deepEqual(evolveReqs[0]?.response_format, { type: "json_object" });
+
+    const statsAfterHollow = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
+    assert.equal(statsAfterHollow["subagent/reviewer"].total.ok, 0);
+    assert.equal(statsAfterHollow["subagent/reviewer"].total.failures, 1);
+
+    const eventsAfterHollow = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const hollowBoundUse = eventsAfterHollow.find(event => event.kind === "bound_use" && event.payload.component.name === "reviewer");
+    assert.equal(hollowBoundUse?.payload.ok, false);
+    assert.equal(hollowBoundUse?.payload.error, "hollow_subcall_reply");
+
+    subcallReply = "Measure fread vs istreambuf_iterator on 1MiB input first.";
+    const second = await invoke({ op: "evolve" });
+    assert.equal(second.runtime_error, undefined);
+    assert.deepEqual(second.used, ["subagent/reviewer@v1"]);
+    const statsAfterValid = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
+    assert.equal(statsAfterValid["subagent/reviewer"].total.ok, 1);
+    assert.equal(statsAfterValid["subagent/reviewer"].total.failures, 1);
+  } finally {
+    child.stdin.end();
+    await closed;
+    server.close();
+  }
+});
+
+test("P3: evolve repairs malformed batch changes in-turn via Evolution format feedback instead of crashing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-evolve-repair-"));
+  const prompts: string[] = [];
+  let call = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    prompts.push(JSON.stringify(payload.messages));
+    call++;
+    const content = call === 1
+      ? JSON.stringify({
+        changes: [
+          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2" },
+          { op: "revise", kind: "skill", name: null, body: "Missing name should trigger feedback", summary: "Fix me", layer: "L3" },
+        ],
+      })
+      : JSON.stringify({
+        changes: [
+          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2" },
+          { op: "add", kind: "skill", name: "io_probe", body: "Check stdin read speed.", summary: "IO probe", layer: "L3" },
+        ],
+      });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "evolve",
+      task: "optimize",
+      history: "",
+      model: "scripted",
+      max_tokens: 256,
+      max_turns: 2,
+      remaining_model_calls: 4,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      feedback: { valid: true, score: 1 },
+      pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(call, 2);
+    assert.match(prompts[1] ?? "", /Evolution format feedback: invalid component changes: \[1\] revise skill\/<missing>: component name is required/);
+    assert.equal(out.applied.length, 2);
+    const store = new LayeredComponents(join(root, "harness", "components"));
+    assert.equal(store.current("memory", "io_finding")?.version, 1);
+    assert.equal(store.current("skill", "io_probe")?.version, 1);
+  } finally {
+    server.close();
+  }
+});

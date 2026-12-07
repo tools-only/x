@@ -208,3 +208,34 @@ test("evolution gate blocks revising unexercised on-demand components while allo
   usage.set("tool/draft_tool", { uses: 0, shown: 1 });
   await assert.rejects(exposureGate.applyChanges([{ op: "revise", kind: "tool", name: "draft_tool", body: "def draft_tool(args):\n    return {'y': args}" }]), /cannot revise unexercised tool\/draft_tool/);
 });
+
+test("validateChanges collects all per-item errors non-destructively without mutating the store", async () => {
+  const root = join(mkdtempSync(join(tmpdir(), "gate-validate-batch-")), "components");
+  const store = new core.LayeredComponents(root);
+  const gate = new core.EvolutionGate(store, {
+    allowedLayers: ["L1", "L2", "L3"],
+    allowedCarriers: ["tool", "memory", "skill"],
+  });
+  await gate.applyChanges([{ op: "add", kind: "memory", name: "base_fact", body: "Initial fact", layer: "L2" }]);
+  const beforeHash = store.current("memory", "base_fact")?.hash;
+
+  const issues = await gate.validateChanges([
+    { op: "revise", kind: "memory", name: "base_fact", body: "Updated fact", layer: "L2" },
+    { op: "revise", kind: "skill", name: null, body: "Missing name", summary: "No name", layer: "L3" },
+    { op: "add", kind: "tool", name: "bad_role", body: "def bad_role(args):\n    return args", role: "unknown" },
+    { op: "add", kind: "memory", name: "valid_after_errors", body: "Should roll back", layer: "L2" },
+  ]);
+
+  assert.equal(issues.length, 2);
+  assert.equal(issues[0]?.index, 1);
+  assert.equal(issues[0]?.kind, "skill");
+  assert.match(issues[0]?.error ?? "", /component name is required/);
+  assert.equal(issues[1]?.index, 2);
+  assert.equal(issues[1]?.name, "bad_role");
+  assert.match(issues[1]?.error ?? "", /invalid tool role/);
+
+  // Live store must remain completely untouched after validateChanges.
+  assert.equal(store.current("memory", "base_fact")?.version, 1);
+  assert.equal(store.current("memory", "base_fact")?.hash, beforeHash);
+  assert.equal(store.current("memory", "valid_after_errors"), undefined);
+});

@@ -80,6 +80,31 @@ export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
   wslDistro?: string;
 };
 
+const HOLLOW_LITERAL_SET = new Set(["{}", "[]", "null", "ok", "done", "success"]);
+const HOLLOW_META_KEYS = new Set(["status", "ok", "reasoning_truncated", "done", "success", "empty", "truncated", "error"]);
+const HOLLOW_TRIVIAL_VALUES = new Set(["", "ok", "done", "success", "true", "false", "null"]);
+
+export function isHollowSubcallAnswer(content: unknown): boolean {
+  if (typeof content !== "string") return true;
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (HOLLOW_LITERAL_SET.has(trimmed.toLowerCase())) return true;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed as Record<string, unknown>);
+        if (entries.length === 0) return true;
+        return entries.every(([key, val]) => HOLLOW_META_KEYS.has(key) && (
+          val === null || typeof val === "boolean" || typeof val === "number"
+          || (typeof val === "string" && HOLLOW_TRIVIAL_VALUES.has(val.trim().toLowerCase()))
+        ));
+      }
+    } catch { /* non-JSON text is substantive */ }
+  }
+  return false;
+}
+
 export async function serveHost<Request extends ServeRequest>(options: ServeHostOptions<Request>) {
 const workspaces = new Map<string, ReturnType<typeof createWorkspaceKernel>>();
 async function runRequest(request: Request) {
@@ -764,11 +789,12 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           ...(request.max_tokens !== null || scope === "compaction" || contextRetried ? { max_tokens: outputLimit } : {}),
           temperature: request.temperature ?? 0.7,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-          ...(request.json_response && scope !== "compaction" ? { response_format: { type: "json_object" } } : {}) });
+          ...(request.json_response && scope === owner ? { response_format: { type: "json_object" } } : {}) });
       response = await new Promise((resolve, reject) => {
-        const req = transport.request(url, { method: "POST", signal, headers: {
+        const req = transport.request(url, { method: "POST", agent: false, signal, headers: {
           "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
           "Content-Length": Buffer.byteLength(body),
+          Connection: "close",
         } }, res => {
           const status = res.statusCode ?? 0;
           const streaming = status >= 200 && status < 300 && res.headers["content-type"]?.includes("text/event-stream");
@@ -881,10 +907,12 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
         ? error.code : cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string"
         ? cause.code : "unknown";
-      const retryable = ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)
+      const message = error instanceof Error ? error.message : String(error ?? "");
+      const retryable = ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "EPIPE", "ETIMEDOUT"].includes(code)
+        || /socket hang up|econnreset/i.test(message)
         || error instanceof Error && error.name === "TimeoutError";
       appendFileSync(tracePath, JSON.stringify({ kind: "request_error", request_id: requestId, call: modelCalls,
-        scope, elapsed_ms: Date.now() - started, name: error instanceof Error ? error.name : "unknown", code }) + "\n");
+        scope, elapsed_ms: Date.now() - started, name: error instanceof Error ? error.name : "unknown", code, message }) + "\n");
       if (retryable && attempt < retryCount && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
         await new Promise(resolve => setTimeout(resolve, Math.max(0, request.retry_delay_ms ?? 5000)));
@@ -978,9 +1006,15 @@ for (let turn = 0; turn < maxTurns; turn++) {
     if (output.submission) recordProcess({ type: "scratch_submission", ...output.submission as object });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
-      for (const change of output.changes) {
-        if (!change || typeof change !== "object" || !["memory", "skill", "prompt", "subagent", "tool", "orchestration"].includes(change.kind))
-          throw Error("invalid component kind");
+      const issues = await evolutionSystem.validateChanges(output.changes);
+      if (issues.length > 0) {
+        const canRepair = (turn + 1 < maxTurns || (maxTurns > 1 && !finalizationGranted && maxTurns < 8))
+          && modelCalls < modelCallLimit
+          && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
+        if (canRepair) {
+          const detail = issues.map(issue => `[${issue.index}] ${issue.op ?? "?"} ${issue.kind ?? "?"}/${issue.name ?? "<missing>"}: ${issue.error}`).join("; ");
+          throw Error(`invalid component changes: ${detail}`);
+        }
       }
     }
   } catch (error) {
@@ -1024,7 +1058,11 @@ for (let turn = 0; turn < maxTurns; turn++) {
       ? { stop: true, reason: output.reason, evidence: output.evidence }
       : request.op === "propose"
       ? { submitted: "candidate", decision: output.decision }
-      : { submitted: "component changes", changes: (output.changes as Array<Record<string, unknown>>).map(({ body, ...change }) => change) });
+      : { submitted: "component changes", changes: (output.changes as unknown[]).map(raw => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+        const { body: _body, ...change } = raw as Record<string, unknown>;
+        return change;
+      }) });
     checkpointHistory();
     break;
   }
@@ -1091,10 +1129,16 @@ for (let turn = 0; turn < maxTurns; turn++) {
     else {
       const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
       consults++;
-      components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
-      recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
-      used.push(`subagent/${item.name}@v${item.version}`);
-      receipt = { answer: answer.content };
+      if (isHollowSubcallAnswer(answer.content)) {
+        components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });
+        recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "hollow_subcall_reply" });
+        receipt = { error: "subagent returned no substantive content", raw_preview: String(answer.content ?? "").slice(0, 200) };
+      } else {
+        components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
+        recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
+        used.push(`subagent/${item.name}@v${item.version}`);
+        receipt = { answer: answer.content };
+      }
     }
   } else if (action.op === "run_skill" && request.op === "propose" && carrierEnabled("skill")) {
     const item = components.current("skill", String(action.name));
@@ -1103,10 +1147,16 @@ for (let turn = 0; turn < maxTurns; turn++) {
     else {
       const answer = await callModel([{ role: "system", content: item.body },
         { role: "user", content: `${request.task}\nCurrent candidate:\n${request.code}\n${String(action.input).slice(0, 1000)}` }], "run_skill");
-      components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: true });
-      recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
-      used.push(`skill/${item.name}@v${item.version}`);
-      receipt = { answer: answer.content };
+      if (isHollowSubcallAnswer(answer.content)) {
+        components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: false });
+        recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "hollow_subcall_reply" });
+        receipt = { error: "skill returned no substantive content", raw_preview: String(answer.content ?? "").slice(0, 200) };
+      } else {
+        components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: true });
+        recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
+        used.push(`skill/${item.name}@v${item.version}`);
+        receipt = { answer: answer.content };
+      }
     }
   } else if (action.op === "run_tool" && request.op === "propose" && carrierEnabled("tool")) {
     const name = String(action.name);

@@ -221,6 +221,9 @@ export function createSelfEvolutionSystem(options: {
     async publish(candidate: PublishCandidate) {
       return recordPublication(await gate.publish(candidate));
     },
+    validateChanges(changes: unknown[]) {
+      return gate.validateChanges(changes);
+    },
     async applyChanges(changes: unknown[]) {
       return (await gate.applyChanges(changes)).map(recordPublication);
     },

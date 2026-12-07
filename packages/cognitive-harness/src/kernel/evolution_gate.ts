@@ -10,11 +10,24 @@ import { reviewPolicy } from "./legacy_review_policy.ts";
 import { parseLoopSpec } from "../layered_loop.ts";
 
 export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
+export type ChangeValidationIssue = { index: number; op?: string; kind?: string; name?: string; error: string };
 export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
   objectiveCompleted?: () => boolean;
   componentUsage?: (kind: Kind, name: string) => { uses: number; shown: number };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
+
+const VALIDATE_ROLLBACK = Symbol("validate_rollback");
+
+function describeRawChange(raw: unknown): { op?: string; kind?: string; name?: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  return {
+    ...(typeof record.op === "string" ? { op: record.op } : {}),
+    ...(typeof record.kind === "string" ? { kind: record.kind } : {}),
+    ...(typeof record.name === "string" ? { name: record.name } : {}),
+  };
+}
 
 function detectSimulatedStopMaxIterations(body: string): boolean {
   const trimmed = body.trim();
@@ -68,43 +81,70 @@ export class EvolutionGate {
     return this.publish(workspaceToolCandidate(request, { runtime }));
   }
 
+  private async applyOneChange(staged: LayeredComponents, gate: EvolutionGate, raw: unknown): Promise<{ item: Component; unchanged: boolean }> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid component change");
+    const change = raw as Record<string, unknown>;
+    const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
+      allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
+    if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
+    const { kind, layer } = resolved;
+    if (typeof change.name !== "string") throw Error("component name is required");
+    if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(change.role as string | null)))
+      throw Error("invalid tool role");
+    if (change.op === "retire") {
+      return { item: staged.reflect("retire", kind, change.name), unchanged: false };
+    }
+    if (!["add", "revise", "restore"].includes(String(change.op))) throw Error("invalid component operation");
+    const restored = change.op === "restore" ? staged.read(kind, change.name, Number(change.version)) : undefined;
+    const body = restored?.body ?? change.body;
+    if (typeof body !== "string") throw Error("component body is required");
+    const verify = restored?.verify ?? (change.verify === undefined ? undefined : Object.fromEntries(
+      Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
+    const previousHost = restored?._host ?? staged.current(kind, change.name)?._host;
+    const role = Object.hasOwn(change, "role") ? change.role || undefined : previousHost?.auto_scope?.role;
+    const host = kind === "tool" ? (restored?._host
+      ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role } }
+      : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role }).host) : restored?._host;
+    return gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
+      scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
+      summary: restored?.summary ?? String(change.summary ?? ""), verify,
+      host,
+      restoring: change.op === "restore",
+      legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) });
+  }
+
+  async validateChanges(changes: unknown[]): Promise<ChangeValidationIssue[]> {
+    if (!changes.length) return [];
+    const issues: ChangeValidationIssue[] = [];
+    try {
+      await this.store.transaction(async staged => {
+        const gate = new EvolutionGate(staged, this.options);
+        for (let index = 0; index < changes.length; index++) {
+          const raw = changes[index];
+          try {
+            await this.applyOneChange(staged, gate, raw);
+          } catch (error) {
+            issues.push({
+              index,
+              ...describeRawChange(raw),
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        throw VALIDATE_ROLLBACK;
+      });
+    } catch (error) {
+      if (error !== VALIDATE_ROLLBACK) throw error;
+    }
+    return issues;
+  }
+
   async applyChanges(changes: unknown[]): Promise<Array<{ item: Component; unchanged: boolean }>> {
     if (!changes.length) return [];
     return this.store.transaction(async staged => {
       const gate = new EvolutionGate(staged, this.options);
       const results: Array<{ item: Component; unchanged: boolean }> = [];
-      for (const raw of changes) {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid component change");
-        const change = raw as Record<string, unknown>;
-        const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
-          allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
-        if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
-        const { kind, layer } = resolved;
-        if (typeof change.name !== "string") throw Error("component name is required");
-        if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(change.role as string | null)))
-          throw Error("invalid tool role");
-        if (change.op === "retire") {
-          results.push({ item: staged.reflect("retire", kind, change.name), unchanged: false });
-          continue;
-        }
-        if (!["add", "revise", "restore"].includes(String(change.op))) throw Error("invalid component operation");
-        const restored = change.op === "restore" ? staged.read(kind, change.name, Number(change.version)) : undefined;
-        const body = restored?.body ?? change.body;
-        if (typeof body !== "string") throw Error("component body is required");
-        const verify = restored?.verify ?? (change.verify === undefined ? undefined : Object.fromEntries(
-          Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
-        const previousHost = restored?._host ?? staged.current(kind, change.name)?._host;
-        const role = Object.hasOwn(change, "role") ? change.role || undefined : previousHost?.auto_scope?.role;
-        const host = kind === "tool" ? (restored?._host
-          ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role } }
-          : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role }).host) : restored?._host;
-        results.push(await gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
-          scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
-          summary: restored?.summary ?? String(change.summary ?? ""), verify,
-          host,
-          restoring: change.op === "restore",
-          legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) }));
-      }
+      for (const raw of changes) results.push(await this.applyOneChange(staged, gate, raw));
       return results;
     });
   }
