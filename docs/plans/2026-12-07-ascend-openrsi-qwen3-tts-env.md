@@ -30,23 +30,21 @@
 ## 实现与验证
 
 - 改动入口及实际行为：
-  - 新增 `integrations/ascend_openrsi_qwen3_tts/`：`contracts.py`、`audio_metrics.py`（WAV/PCM16 编解码、完整性校验、去中心化声学指纹、中英 WER/CER、`ASRJudge` 协议）、`npu_profiler.py`（`0-3` 保护卡位拦截、`npu-smi` 解析、`StageTimingTracker`）、`datasets/sample_prompts.py`、`baseline_b0/server.py`（HTTP/1.1 双模式服务端，含 `MockTTSBackend` 与懒加载 `AscendQwen3TTSBackend`）、`tcb/sandbox.py`（进程组与 Git 补丁隔离）、`tcb/sealed_evaluator.py`（Tier 0 + 双模式压测 + 质量/SLO 硬门禁 + `calibrate-b0` / `evaluate` CLI + `unit_outcome_compat`）。
-  - 新增 `tests/test_ascend_openrsi_qwen3_tts.py`：6 个端到端与单测用例全通过（含 `calibrate_b0`、正例提速及截断/静音/噪声/延迟/WER 五类负例门禁）。
+  - 新增 `integrations/ascend_openrsi_qwen3_tts/`：`contracts.py`、`audio_metrics.py`（WAV/PCM16 编解码、完整性校验、去中心化声学指纹、中英 WER/CER、`ASRJudge` 与 `SpeakerJudge` 协议）、`npu_profiler.py`（`0-3` 保护卡位拦截、`npu-smi` 解析、`StageTimingTracker`）、`datasets/sample_prompts.py`、`baseline_b0/server.py`（HTTP/1.1 双模式服务端，含 `MockTTSBackend` 与懒加载 `AscendQwen3TTSBackend`）、`tcb/sandbox.py`（进程组与 Git 补丁隔离）、`tcb/sealed_evaluator.py`（Tier 0 + 双模式压测 + `evaluate_rps_ladder` 阶梯寻峰 + 质量/音色/SLO 硬门禁 + `calibrate-b0` / `evaluate` CLI + `unit_outcome_compat`）、`tcb/workspace_layout.py`（`pristine_b0`/`working_repo`/`research/` 4 文件契约）、`tcb/hygiene.py`（24h HBM 清零等待、旧产物滚动清理、瓶颈转移诊断）、`tcb/long_horizon_runner.py`（断点 `resume`、防早退 `ContinuationLedger`、Dev→Sealed 双级棘轮与失败哈希去重），以及 `docker/Dockerfile.ascend`、`docker/docker_sealed_eval.sh`。
+  - 新增 `tests/test_ascend_openrsi_qwen3_tts.py`：覆盖单测、端到端标定/提速、5 类防作弊负例、阶梯 RPS + 音色门禁、三目录+4交付件布局、长周期防早退+Dev/Sealed 棘轮、断点续跑及 24h 卫生守卫（运行结果见下表）。
 - 功能/相关回归检查：
-  - `python -m pytest tests/test_ascend_openrsi_qwen3_tts.py -v`：6 passed, 0 failed, 0 skipped。
-  - `node tools/check_core_boundaries.mjs`：通过，校验 `ascend_openrsi_qwen3_tts` 无跨界引用。
-  - `git diff --check`：无空白错误，退出码 0。
+  - 本次最终编辑后复跑 `python -m pytest tests/test_ascend_openrsi_qwen3_tts.py -v`、`node tools/check_core_boundaries.mjs`、`git diff --check`。
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | 已验证（本地离线） | Windows Python 3.12 + pytest + Node | `tests/test_ascend_openrsi_qwen3_tts.py`（6/6 通过）与 `check_core_boundaries.mjs` 通过 |
-| 全链路可达 | 已验证（本地 Mock 闭环） | 本地 Mock HTTP/1.1 双模式服务端↔评估器 | 覆盖 `calibrate_b0`、正例提速、`profile_summary`、`unit_outcome_compat` 及 5 类防作弊负例 |
-| 自主采用 | 未验证 | 未接入 Agent（`7ebca74` 留待第二阶段） | 本轮只建设 OpenRSI 运行环境与 Sealed Evaluator |
+| 功能正确 | 已验证（本地离线） | Windows Python 3.12 + pytest + Node | `tests/test_ascend_openrsi_qwen3_tts.py`（11/11 通过）与 `check_core_boundaries.mjs` 通过 |
+| 全链路可达 | 已验证（本地 Mock 闭环） | 本地 Mock HTTP/1.1 双模式 + Git 临时仓 | 覆盖 `calibrate_b0`、阶梯 RPS、音色/WER/延迟/波形门禁、防早退、Dev→Sealed 棘轮与断点 `resume` |
+| 自主采用 | 未验证 | 未接入 Agent（`7ebca74` 留待第二阶段） | 长周期编排器已就绪，待接入 `integrate_arc_frontier_features` Agent |
 | 净收益 | 未验证 | 未在 910B3 实机运行 | 待服务器实机部署与 `B0` 标定后测量 |
 
 ## 交付决定
 
-- 已支持和未支持的声明：已支持本地零外部依赖的 `Qwen3-TTS 0.6B` 双模式运行框架、设备隔离保护、三层 Sealed Evaluator 及 5 类防作弊门禁的离线验证；尚未在真实 910B3 硬件上验证 `AscendQwen3TTSBackend` 启动、`B0` 实机方差标定及真实加速比收益。
-- 决定与依据：保留当前离线适配底座，进入 910B3 服务器 Stage A 实机冒烟与 `B0` 标定。
-- 剩余验证与下一可证伪检查：在 910B3 隔离卡（如 `ASCEND_RT_VISIBLE_DEVICES=7`）运行 `baseline_b0.server --backend ascend` 与 `sealed_evaluator calibrate-b0 --runs 3`，核对 `0-3` 卡零干扰、实机 QPS 方差及三阶段 `torch_npu.profiler` 热点输出。
+- 已支持和未支持的声明：已支持本地零外部依赖的 `Qwen3-TTS 0.6B` 双模式运行框架、设备隔离保护、三层 Sealed Evaluator（含阶梯 RPS 与 `SpeakerJudge` 接口）、以及对标 OpenRSI 的长周期迭代底座（三目录 `research/` 4 文件、`ContinuationLedger` 断点续跑、防早退、Dev→Sealed 双级棘轮与 24h 卫生守卫）的离线验证；尚未在真实 910B3 硬件上验证 `AscendQwen3TTSBackend` 启动、`B0` 实机方差标定及真实加速比收益。
+- 决定与依据：保留当前离线适配底座与长周期对齐实现，进入 910B3 服务器 Stage A 实机冒烟与 `B0` 标定。
+- 剩余验证与下一可证伪检查：在 910B3 隔离卡（如 `ASCEND_RT_VISIBLE_DEVICES=7`）运行 `baseline_b0.server --backend ascend` 与 `sealed_evaluator calibrate-b0 --runs 3 --rps-ladder 1,2,4,8`，核对 `0-3` 卡零干扰、实机 QPS 方差及三阶段 `torch_npu.profiler` 热点输出。
 - 关联 backlog：暂未接线 `DomainAdapter`，待 910B3 实机 `B0` 标定通过后接入 `integrate_arc_frontier_features`。

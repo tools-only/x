@@ -1,0 +1,19 @@
+# Ascend 910B3 OpenRSI Qwen3-TTS 0.6B isolated runtime & sealed evaluator image
+ARG BASE_IMAGE=ascend-cann9.1-pytorch:latest
+FROM ${BASE_IMAGE}
+
+WORKDIR /workspace
+
+# Install optional lightweight TTS / judge helpers only inside the isolated container
+RUN pip install --no-cache-dir qwen-tts || true
+
+# Preserve pristine B0 snapshot at /opt/rsi-source (read-only convention, mirroring OpenRSI)
+COPY integrations/ascend_openrsi_qwen3_tts /opt/rsi-source/integrations/ascend_openrsi_qwen3_tts
+COPY integrations/ascend_openrsi_qwen3_tts /workspace/target/integrations/ascend_openrsi_qwen3_tts
+
+RUN mkdir -p /workspace/research /workspace/artifacts /sealed_data
+
+ENV PYTHONPATH=/workspace/target
+ENV PYTHONUNBUFFERED=1
+
+CMD ["bash"]

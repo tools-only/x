@@ -20,6 +20,8 @@ class EvalThresholds:
     min_speedup_for_improvement: float = 1.03
     min_audio_duration_sec: float = 0.15
     min_rms: float = 1e-4
+    max_speaker_similarity_drop: float = 0.02
+    min_speaker_similarity: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,6 +122,8 @@ class QualityReport:
     cer_mean: float | None
     wer_backend: str
     acoustic_similarity_mean: float | None
+    speaker_similarity_mean: float | None = None
+    speaker_backend: str = "disabled"
     failed_samples: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -127,7 +131,8 @@ class QualityReport:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> QualityReport:
-        return cls(**data)
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 @dataclass
@@ -167,6 +172,8 @@ class EvalResult:
     profile_summary: StageProfileSummary | None
     b0_reference: dict[str, Any] | None
     unit_outcome_compat: dict[str, Any]
+    rps_ladder: list[dict[str, Any]] | None = None
+    max_sustainable_rps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +189,8 @@ class EvalResult:
             "profile_summary": self.profile_summary.to_dict() if self.profile_summary else None,
             "b0_reference": self.b0_reference,
             "unit_outcome_compat": self.unit_outcome_compat,
+            "rps_ladder": self.rps_ladder,
+            "max_sustainable_rps": self.max_sustainable_rps,
         }
 
     @classmethod
@@ -201,4 +210,85 @@ class EvalResult:
             else None,
             b0_reference=data.get("b0_reference"),
             unit_outcome_compat=dict(data.get("unit_outcome_compat", {})),
+            rps_ladder=data.get("rps_ladder"),
+            max_sustainable_rps=data.get("max_sustainable_rps"),
         )
+
+
+@dataclass
+class RpsStepResult:
+    """Result of one stepped arrival-rate streaming load probe."""
+
+    target_rps: float
+    achieved_qps: float
+    success_rate: float
+    ttfa_p99_ms: float
+    itl_p99_ms: float
+    underrun_rate: float
+    passed_slo: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RpsStepResult:
+        return cls(**data)
+
+
+@dataclass
+class ExperimentRecord:
+    """Single experiment ledger row stored in OpenRSI-style research/experiments.json."""
+
+    round_id: int
+    timestamp: str
+    parent_commit: str
+    candidate_commit: str | None
+    diff_hash: str
+    hypothesis: str
+    dev_valid: bool
+    dev_speedup: float
+    sealed_triggered: bool
+    sealed_valid: bool | None
+    sealed_speedup: float | None
+    retained: bool
+    failure_signature: str | None
+    dominant_stage: str | None
+    elapsed_sec: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExperimentRecord:
+        return cls(**data)
+
+
+@dataclass
+class ContinuationLedger:
+    """Persistent crash-safe state for 24h anti-early-stop long-horizon optimization."""
+
+    run_id: str
+    started_at: float
+    elapsed_sec: float
+    max_wall_sec: float
+    max_rounds: int
+    rounds_completed: int
+    best_commit: str
+    best_dev_speedup: float
+    best_sealed_speedup: float
+    no_progress_streak: int
+    consecutive_hw_failures: int
+    early_stop_rejections: int
+    dominant_bottleneck: str
+    bottleneck_history: list[dict[str, Any]] = field(default_factory=list)
+    rejected_diff_hashes: list[str] = field(default_factory=list)
+    last_status: str = "initialized"
+    halted_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ContinuationLedger:
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in known})

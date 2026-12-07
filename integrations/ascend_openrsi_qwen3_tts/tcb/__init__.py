@@ -1,6 +1,23 @@
-"""Trusted Computing Base (TCB): isolated sandbox and sealed evaluator."""
+"""Trusted Computing Base (TCB): isolated sandbox, workspace layout, hygiene, evaluator, and runner."""
 
+from .hygiene import describe_bottleneck_shift, detect_dominant_bottleneck, prune_old_artifacts, wait_for_npu_memory_clear
+from .long_horizon_runner import CandidateProposal, LongHorizonConfig, LongHorizonRunner
 from .sandbox import GitPatchSandbox, IsolatedServerProcess
-from .sealed_evaluator import calibrate_b0, evaluate_server
+from .sealed_evaluator import calibrate_b0, evaluate_rps_ladder, evaluate_server
+from .workspace_layout import OpenRSIWorkspaceLayout
 
-__all__ = ["GitPatchSandbox", "IsolatedServerProcess", "calibrate_b0", "evaluate_server"]
+__all__ = [
+    "CandidateProposal",
+    "GitPatchSandbox",
+    "IsolatedServerProcess",
+    "LongHorizonConfig",
+    "LongHorizonRunner",
+    "OpenRSIWorkspaceLayout",
+    "calibrate_b0",
+    "describe_bottleneck_shift",
+    "detect_dominant_bottleneck",
+    "evaluate_rps_ladder",
+    "evaluate_server",
+    "prune_old_artifacts",
+    "wait_for_npu_memory_clear",
+]

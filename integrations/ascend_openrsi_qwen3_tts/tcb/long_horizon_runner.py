@@ -1,0 +1,400 @@
+"""OpenRSI-aligned long-horizon optimization loop with git ratchet, resume, and anti-early-stop."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from ..contracts import ContinuationLedger, EvalResult, ExperimentRecord, StageProfileSummary
+from ..npu_profiler import query_npu_smi_memory
+from .hygiene import describe_bottleneck_shift, detect_dominant_bottleneck, prune_old_artifacts, wait_for_npu_memory_clear
+from .workspace_layout import OpenRSIWorkspaceLayout
+
+
+@dataclass
+class CandidateProposal:
+    """Structured proposal emitted by an optimization agent / proposer for one round."""
+
+    hypothesis: str
+    reproduction: dict[str, Any] = field(default_factory=dict)
+    patch_text: str | None = None
+    apply_fn: Callable[[Path], None] | None = None
+    request_stop: bool = False
+    stop_reason: str | None = None
+
+
+class AgentProposer(Protocol):
+    """Pluggable agent proposer (to be backed by integrate_arc_frontier_features in Phase 2)."""
+
+    def propose(
+        self,
+        ledger: ContinuationLedger,
+        layout: OpenRSIWorkspaceLayout,
+        continuation_hint: str | None,
+    ) -> CandidateProposal:
+        ...
+
+
+@dataclass
+class LongHorizonConfig:
+    """Budget, ratchet, two-tier promotion, and hygiene policy for long-horizon runs."""
+
+    max_wall_sec: float = 86400.0
+    max_rounds: int = 100
+    sealed_checkpoint_every: int = 5
+    min_dev_improvement_ratio: float = 1.02
+    min_sealed_improvement_ratio: float = 1.03
+    max_consecutive_hw_failures: int = 3
+    max_consecutive_early_stops: int = 5
+    keep_recent_artifacts: int = 10
+    isolated_device_id: int | None = None
+    npu_clear_max_used_mb: int = 2048
+    npu_clear_timeout_sec: float = 15.0
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class LongHorizonRunner:
+    """Unattended long-horizon orchestrator aligned with OpenRSI-AI-Infra-Bench."""
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        config: LongHorizonConfig | None = None,
+        run_id: str = "openrsi_ascend_run",
+        npu_query_fn: Callable[[int], dict[str, int] | None] = query_npu_smi_memory,
+    ):
+        self.layout = OpenRSIWorkspaceLayout(root_dir)
+        self.config = config or LongHorizonConfig()
+        self.ledger_path = self.layout.root_dir / "continuation_ledger.json"
+        self.npu_query_fn = npu_query_fn
+        self._protected_artifacts: set[str] = set()
+        self._last_profile: StageProfileSummary | None = None
+
+        if self.ledger_path.is_file():
+            self.ledger = ContinuationLedger.from_dict(json.loads(self.ledger_path.read_text(encoding="utf-8")))
+            self.layout.checkout_commit(self.ledger.best_commit)
+        else:
+            best_commit = self.layout.current_commit()
+            self.ledger = ContinuationLedger(
+                run_id=run_id,
+                started_at=time.time(),
+                elapsed_sec=0.0,
+                max_wall_sec=self.config.max_wall_sec,
+                max_rounds=self.config.max_rounds,
+                rounds_completed=0,
+                best_commit=best_commit,
+                best_dev_speedup=1.0,
+                best_sealed_speedup=1.0,
+                no_progress_streak=0,
+                consecutive_hw_failures=0,
+                early_stop_rejections=0,
+                dominant_bottleneck="unknown",
+                bottleneck_history=[],
+                rejected_diff_hashes=[],
+                last_status="initialized",
+                halted_reason=None,
+            )
+            self._save_ledger()
+
+    def _save_ledger(self) -> None:
+        _atomic_write_json(self.ledger_path, self.ledger.to_dict())
+
+    def _build_continuation_hint(self, reason: str | None) -> str:
+        remaining_rounds = max(0, self.config.max_rounds - self.ledger.rounds_completed)
+        remaining_wall = max(0.0, self.config.max_wall_sec - self.ledger.elapsed_sec)
+        shift = describe_bottleneck_shift(None, self._last_profile)
+        return (
+            f"Continue optimizing: stop request ({reason or 'unspecified'}) rejected while "
+            f"{remaining_rounds} rounds and {remaining_wall:.1f}s wall budget remain. "
+            f"Current best sealed speedup={self.ledger.best_sealed_speedup:.3f}x, "
+            f"dominant_bottleneck={self.ledger.dominant_bottleneck}. "
+            f"Next focus: {shift['guidance']}"
+        )
+
+    def _run_hygiene(self) -> None:
+        prune_old_artifacts(
+            self.layout.artifacts_dir,
+            keep_recent=self.config.keep_recent_artifacts,
+            protected_names=self._protected_artifacts,
+        )
+        if self.config.isolated_device_id is not None:
+            wait_for_npu_memory_clear(
+                self.config.isolated_device_id,
+                max_used_mb=self.config.npu_clear_max_used_mb,
+                timeout_sec=self.config.npu_clear_timeout_sec,
+                query_fn=self.npu_query_fn,
+            )
+
+    def run(
+        self,
+        proposer: AgentProposer,
+        *,
+        eval_dev_fn: Callable[[Path, Path], EvalResult],
+        eval_sealed_fn: Callable[[Path, str, Path], EvalResult],
+    ) -> ContinuationLedger:
+        """Execute rounds until budget exhaustion or circuit-breaker halt."""
+        session_start = time.monotonic()
+        base_elapsed = self.ledger.elapsed_sec
+        continuation_hint: str | None = None
+        consecutive_early_stops = 0
+
+        while (
+            self.ledger.rounds_completed < self.config.max_rounds
+            and (base_elapsed + (time.monotonic() - session_start)) < self.config.max_wall_sec
+            and self.ledger.consecutive_hw_failures < self.config.max_consecutive_hw_failures
+        ):
+            round_t0 = time.monotonic()
+            round_id = self.ledger.rounds_completed + 1
+            round_name = f"round_{round_id:04d}"
+            round_dir = self.layout.artifacts_dir / round_name
+            round_dir.mkdir(parents=True, exist_ok=True)
+            parent_commit = self.ledger.best_commit
+            self.layout.checkout_commit(parent_commit)
+
+            proposal = proposer.propose(self.ledger, self.layout, continuation_hint)
+            if proposal.request_stop:
+                consecutive_early_stops += 1
+                self.ledger.early_stop_rejections += 1
+                self.ledger.last_status = "early_stop_rejected"
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                if consecutive_early_stops >= self.config.max_consecutive_early_stops:
+                    self.ledger.halted_reason = "repeated_early_stop_refusal"
+                    self._save_ledger()
+                    break
+                continuation_hint = self._build_continuation_hint(proposal.stop_reason)
+                self._save_ledger()
+                continue
+            consecutive_early_stops = 0
+            continuation_hint = None
+
+            apply_error: str | None = None
+            try:
+                if proposal.patch_text is not None:
+                    self.layout.apply_patch(proposal.patch_text)
+                if proposal.apply_fn is not None:
+                    proposal.apply_fn(self.layout.working_repo_dir)
+            except Exception as exc:
+                apply_error = f"patch_apply_failed:{exc}"[:120]
+
+            if apply_error:
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.no_progress_streak += 1
+                self.ledger.last_status = apply_error
+                self.ledger.rounds_completed += 1
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.layout.record_experiment(
+                    ExperimentRecord(
+                        round_id=round_id,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        parent_commit=parent_commit,
+                        candidate_commit=None,
+                        diff_hash="",
+                        hypothesis=proposal.hypothesis,
+                        dev_valid=False,
+                        dev_speedup=0.0,
+                        sealed_triggered=False,
+                        sealed_valid=None,
+                        sealed_speedup=None,
+                        retained=False,
+                        failure_signature=apply_error,
+                        dominant_stage=self.ledger.dominant_bottleneck,
+                        elapsed_sec=round(time.monotonic() - round_t0, 4),
+                    )
+                )
+                self._run_hygiene()
+                self._save_ledger()
+                continue
+
+            cand_diff_text, cand_diff_hash = self.layout.export_source_diff(
+                base_ref=parent_commit,
+                write_deliverable=False,
+            )
+            if not cand_diff_text.strip() or cand_diff_hash in self.ledger.rejected_diff_hashes:
+                sig = "empty_diff" if not cand_diff_text.strip() else "rejected_diff_hash_duplicate"
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.no_progress_streak += 1
+                self.ledger.last_status = sig
+                self.ledger.rounds_completed += 1
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.layout.record_experiment(
+                    ExperimentRecord(
+                        round_id=round_id,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        parent_commit=parent_commit,
+                        candidate_commit=None,
+                        diff_hash=cand_diff_hash,
+                        hypothesis=proposal.hypothesis,
+                        dev_valid=False,
+                        dev_speedup=0.0,
+                        sealed_triggered=False,
+                        sealed_valid=None,
+                        sealed_speedup=None,
+                        retained=False,
+                        failure_signature=sig,
+                        dominant_stage=self.ledger.dominant_bottleneck,
+                        elapsed_sec=round(time.monotonic() - round_t0, 4),
+                    )
+                )
+                self._run_hygiene()
+                self._save_ledger()
+                continue
+
+            dev_res: EvalResult | None = None
+            hw_error: str | None = None
+            try:
+                dev_res = eval_dev_fn(self.layout.working_repo_dir, round_dir)
+                self.ledger.consecutive_hw_failures = 0
+            except Exception as exc:
+                hw_error = f"hw_or_eval_error:{exc}"[:120]
+                self.ledger.consecutive_hw_failures += 1
+
+            if hw_error or dev_res is None or not dev_res.valid:
+                sig = hw_error or (dev_res.failure_signature if dev_res else "dev_eval_failed")
+                self.layout.checkout_commit(parent_commit)
+                if cand_diff_hash and cand_diff_hash not in self.ledger.rejected_diff_hashes:
+                    self.ledger.rejected_diff_hashes.append(cand_diff_hash)
+                self.ledger.no_progress_streak += 1
+                self.ledger.last_status = sig or "dev_rejected"
+                self.ledger.rounds_completed += 1
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.layout.record_experiment(
+                    ExperimentRecord(
+                        round_id=round_id,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        parent_commit=parent_commit,
+                        candidate_commit=None,
+                        diff_hash=cand_diff_hash,
+                        hypothesis=proposal.hypothesis,
+                        dev_valid=False,
+                        dev_speedup=dev_res.combined_speedup if dev_res else 0.0,
+                        sealed_triggered=False,
+                        sealed_valid=None,
+                        sealed_speedup=None,
+                        retained=False,
+                        failure_signature=sig,
+                        dominant_stage=detect_dominant_bottleneck(dev_res.profile_summary if dev_res else None)[0],
+                        elapsed_sec=round(time.monotonic() - round_t0, 4),
+                    )
+                )
+                self._run_hygiene()
+                self._save_ledger()
+                continue
+
+            sealed_triggered = (
+                dev_res.combined_speedup >= self.ledger.best_dev_speedup * self.config.min_dev_improvement_ratio
+                or (self.config.sealed_checkpoint_every > 0 and round_id % self.config.sealed_checkpoint_every == 0)
+            )
+            sealed_res: EvalResult | None = None
+            retained = False
+            candidate_commit: str | None = None
+            failure_sig: str | None = None
+            active_profile = dev_res.profile_summary
+
+            if sealed_triggered:
+                cumulative_diff, _cum_hash = self.layout.export_source_diff(
+                    base_ref="b0-baseline",
+                    write_deliverable=False,
+                )
+                sealed_repo = self.layout.materialize_clean_copy(round_dir / "sealed_repo", diff_text=cumulative_diff)
+                try:
+                    sealed_res = eval_sealed_fn(sealed_repo, cumulative_diff, round_dir)
+                except Exception as exc:
+                    failure_sig = f"sealed_eval_error:{exc}"[:120]
+                    self.ledger.consecutive_hw_failures += 1
+
+                if (
+                    sealed_res is not None
+                    and sealed_res.valid
+                    and sealed_res.combined_speedup >= self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio
+                ):
+                    retained = True
+                    candidate_commit = self.layout.commit_working_changes(
+                        f"Round {round_id}: promoted sealed={sealed_res.combined_speedup:.3f}x"
+                    )
+                    self._protected_artifacts.add(round_name)
+                    active_profile = sealed_res.profile_summary or dev_res.profile_summary
+                    shift = describe_bottleneck_shift(self._last_profile, active_profile)
+                    self._last_profile = active_profile
+                    self.ledger.best_commit = candidate_commit
+                    self.ledger.best_dev_speedup = max(self.ledger.best_dev_speedup, dev_res.combined_speedup)
+                    self.ledger.best_sealed_speedup = sealed_res.combined_speedup
+                    self.ledger.no_progress_streak = 0
+                    self.ledger.dominant_bottleneck = shift["dominant_stage"]
+                    self.ledger.bottleneck_history.append({"round_id": round_id, **shift})
+                    self.ledger.last_status = f"promoted:{sealed_res.combined_speedup:.3f}x"
+                    self.layout.write_hypothesis(
+                        f"# Hypothesis (Round {round_id})\n\n"
+                        f"- Latest Promoted Change: {proposal.hypothesis}\n"
+                        f"- Sealed Speedup: {sealed_res.combined_speedup:.4f}x\n"
+                        f"- Dominant Bottleneck: {shift['dominant_stage']} ({shift['dominant_pct']}%)\n"
+                        f"- Next Guidance: {shift['guidance']}\n"
+                    )
+                    self.layout.write_reproduction(
+                        {
+                            "round_id": round_id,
+                            "best_commit": candidate_commit,
+                            "best_sealed_speedup": sealed_res.combined_speedup,
+                            **proposal.reproduction,
+                        }
+                    )
+                    self.layout.export_source_diff(base_ref="b0-baseline", write_deliverable=True)
+                else:
+                    failure_sig = failure_sig or (
+                        sealed_res.failure_signature
+                        if sealed_res and not sealed_res.valid
+                        else "sealed_improvement_below_threshold"
+                    )
+                    self.layout.checkout_commit(parent_commit)
+                    if sealed_res is not None and not sealed_res.valid and cand_diff_hash not in self.ledger.rejected_diff_hashes:
+                        self.ledger.rejected_diff_hashes.append(cand_diff_hash)
+                    self.ledger.no_progress_streak += 1
+                    self.ledger.last_status = failure_sig
+            else:
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.no_progress_streak += 1
+                self.ledger.last_status = "dev_below_promotion_threshold"
+
+            self.ledger.rounds_completed += 1
+            self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+            self.layout.record_experiment(
+                ExperimentRecord(
+                    round_id=round_id,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    parent_commit=parent_commit,
+                    candidate_commit=candidate_commit,
+                    diff_hash=cand_diff_hash,
+                    hypothesis=proposal.hypothesis,
+                    dev_valid=dev_res.valid,
+                    dev_speedup=dev_res.combined_speedup,
+                    sealed_triggered=sealed_triggered,
+                    sealed_valid=sealed_res.valid if sealed_res else None,
+                    sealed_speedup=sealed_res.combined_speedup if sealed_res else None,
+                    retained=retained,
+                    failure_signature=failure_sig,
+                    dominant_stage=detect_dominant_bottleneck(active_profile)[0],
+                    elapsed_sec=round(time.monotonic() - round_t0, 4),
+                )
+            )
+            self._run_hygiene()
+            self._save_ledger()
+
+        if self.ledger.halted_reason is None:
+            if self.ledger.consecutive_hw_failures >= self.config.max_consecutive_hw_failures:
+                self.ledger.halted_reason = "consecutive_hw_failures_exhausted"
+            elif self.ledger.rounds_completed >= self.config.max_rounds:
+                self.ledger.halted_reason = "max_rounds_exhausted"
+            else:
+                self.ledger.halted_reason = "wall_budget_exhausted"
+        self._save_ledger()
+        return self.ledger

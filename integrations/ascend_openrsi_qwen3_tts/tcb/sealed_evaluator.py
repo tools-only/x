@@ -17,11 +17,14 @@ from ..audio_metrics import (
     ASRJudge,
     LocalASRJudge,
     NullASRJudge,
+    NullSpeakerJudge,
+    SpeakerJudge,
     check_audio_integrity,
     compute_cer,
     compute_wer,
     cosine_similarity,
     decode_audio_to_pcm16,
+    encode_wav_pcm16,
     extract_acoustic_fingerprint,
     percentile,
 )
@@ -32,6 +35,7 @@ from ..contracts import (
     PromptSample,
     QualityReport,
     RequestMeasurement,
+    RpsStepResult,
     StageProfileSummary,
 )
 from ..datasets.sample_prompts import DEV_PROMPTS, SEALED_DEFAULT_PROMPTS, load_prompts_jsonl
@@ -356,6 +360,8 @@ def _build_unit_outcome_compat(
         "wer_mean": quality.wer_mean,
         "acoustic_similarity_mean": quality.acoustic_similarity_mean,
     }
+    if quality.speaker_similarity_mean is not None:
+        domain_facts["speaker_similarity_mean"] = quality.speaker_similarity_mean
     if profile_summary is not None:
         domain_facts.update(
             {
@@ -375,6 +381,55 @@ def _build_unit_outcome_compat(
     }
 
 
+def evaluate_rps_ladder(
+    base_url: str,
+    prompts: list[PromptSample],
+    target_rps_list: list[float],
+    thresholds: EvalThresholds,
+    *,
+    b0_ttfa_p99_ms: float | None = None,
+    b0_itl_p99_ms: float | None = None,
+    timeout_sec: float = 30.0,
+) -> tuple[list[RpsStepResult], float]:
+    """Probe streaming throughput across ascending arrival rates and find max sustainable RPS."""
+    steps: list[RpsStepResult] = []
+    max_sustainable = 0.0
+    for rps in sorted(float(x) for x in target_rps_list if float(x) > 0):
+        interval = 1.0 / rps
+        futures = []
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=max(2, min(32, int(math.ceil(rps * 4))))) as pool:
+            for idx, sample in enumerate(prompts):
+                target_t = t0 + idx * interval
+                delay = target_t - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                futures.append(pool.submit(_send_streaming, base_url, sample, thresholds, timeout_sec))
+            items = [f.result()[0] for f in futures]
+        wall_sec = max(1e-6, time.perf_counter() - t0)
+        metrics = _aggregate_mode("streaming", items, wall_sec)
+        passed = (
+            metrics.success_rate >= 1.0
+            and metrics.underrun_rate <= thresholds.max_underrun_rate
+            and (b0_ttfa_p99_ms is None or b0_ttfa_p99_ms <= 0 or metrics.ttfa_p99_ms <= b0_ttfa_p99_ms * thresholds.max_ttfa_p99_ratio)
+            and (b0_itl_p99_ms is None or b0_itl_p99_ms <= 0 or metrics.itl_p99_ms <= b0_itl_p99_ms * thresholds.max_itl_p99_ratio)
+        )
+        steps.append(
+            RpsStepResult(
+                target_rps=rps,
+                achieved_qps=metrics.qps,
+                success_rate=metrics.success_rate,
+                ttfa_p99_ms=metrics.ttfa_p99_ms,
+                itl_p99_ms=metrics.itl_p99_ms,
+                underrun_rate=metrics.underrun_rate,
+                passed_slo=passed,
+            )
+        )
+        if passed:
+            max_sustainable = max(max_sustainable, rps)
+    return steps, max_sustainable
+
+
 def evaluate_server(
     base_url: str,
     prompts: list[PromptSample] | None = None,
@@ -382,6 +437,8 @@ def evaluate_server(
     b0_baseline: dict[str, Any] | None = None,
     thresholds: EvalThresholds | None = None,
     asr_judge: ASRJudge | None = None,
+    speaker_judge: SpeakerJudge | None = None,
+    rps_ladder: list[float] | None = None,
     concurrency: int = 2,
     timeout_sec: float = 30.0,
     run_tier0_smoke: bool = True,
@@ -389,6 +446,7 @@ def evaluate_server(
     """Run Tier 0 smoke + Dual-Mode benchmark + Sealed quality & latency guardrails."""
     cfg = thresholds or EvalThresholds()
     judge: ASRJudge = asr_judge or NullASRJudge()
+    spk_judge: SpeakerJudge = speaker_judge or NullSpeakerJudge()
     dataset = list(prompts or SEALED_DEFAULT_PROMPTS)
     if not dataset:
         raise ValueError("Evaluation prompts must not be empty")
@@ -487,12 +545,36 @@ def evaluate_server(
     wer_mean = round(sum(wers) / len(wers), 6) if wers else None
     cer_mean = round(sum(cers) / len(cers), 6) if cers else None
 
+    # Optional speaker embedding similarity against reference audio or B0 saved WAVs.
+    spk_sims: list[float] = []
+    ref_audio_dir = b0_baseline.get("reference_audio_dir") if b0_baseline else None
+    if spk_judge.name != "disabled":
+        for m in ns_items:
+            if not m.ok:
+                continue
+            cand_pcm = ns_audio.get(m.sample_id, b"")
+            sample = prompt_by_id[m.sample_id]
+            ref_pcm: bytes | None = None
+            if sample.ref_audio_path and Path(sample.ref_audio_path).is_file():
+                ref_pcm, _ = decode_audio_to_pcm16(Path(sample.ref_audio_path).read_bytes(), cfg.sample_rate)
+            elif ref_audio_dir:
+                candidate_ref = Path(str(ref_audio_dir)) / f"{sample.id}.wav"
+                if candidate_ref.is_file():
+                    ref_pcm, _ = decode_audio_to_pcm16(candidate_ref.read_bytes(), cfg.sample_rate)
+            if ref_pcm:
+                sim = spk_judge.similarity(cand_pcm, ref_pcm, cfg.sample_rate)
+                if sim is not None:
+                    spk_sims.append(float(sim))
+    speaker_similarity_mean = round(sum(spk_sims) / len(spk_sims), 6) if spk_sims else None
+
     quality = QualityReport(
         integrity_pass_rate=round(integrity_pass_rate, 6),
         wer_mean=wer_mean,
         cer_mean=cer_mean,
         wer_backend=judge.name,
         acoustic_similarity_mean=acoustic_similarity_mean,
+        speaker_similarity_mean=speaker_similarity_mean,
+        speaker_backend=spk_judge.name,
         failed_samples=failed_samples,
     )
 
@@ -505,6 +587,8 @@ def evaluate_server(
     speedup_streaming = 1.0
     speedup_non_streaming = 1.0
     combined_speedup = 1.0
+    b0_ttfa_p99_ref: float | None = None
+    b0_itl_p99_ref: float | None = None
     if b0_baseline:
         b0_st = b0_baseline["streaming"]
         b0_ns = b0_baseline["non_streaming"]
@@ -515,11 +599,13 @@ def evaluate_server(
         combined_speedup = round(math.sqrt(max(0.0, speedup_streaming * speedup_non_streaming)), 6)
 
         b0_ttfa_p99 = float(b0_st.get("ttfa_p99_ms", 0.0))
+        b0_ttfa_p99_ref = b0_ttfa_p99 if b0_ttfa_p99 > 0 else None
         if b0_ttfa_p99 > 0 and streaming.ttfa_p99_ms > b0_ttfa_p99 * cfg.max_ttfa_p99_ratio:
             guardrail_failures.append(
                 f"ttfa_p99_regression:{streaming.ttfa_p99_ms:.2f}>{b0_ttfa_p99 * cfg.max_ttfa_p99_ratio:.2f}"
             )
         b0_itl_p99 = float(b0_st.get("itl_p99_ms", 0.0))
+        b0_itl_p99_ref = b0_itl_p99 if b0_itl_p99 > 0 else None
         if b0_itl_p99 > 0 and streaming.itl_p99_ms > b0_itl_p99 * cfg.max_itl_p99_ratio:
             guardrail_failures.append(
                 f"itl_p99_regression:{streaming.itl_p99_ms:.2f}>{b0_itl_p99 * cfg.max_itl_p99_ratio:.2f}"
@@ -531,6 +617,34 @@ def evaluate_server(
         b0_wer = b0_baseline.get("quality", {}).get("wer_mean")
         if wer_mean is not None and b0_wer is not None and wer_mean > float(b0_wer) + cfg.max_wer_regression:
             guardrail_failures.append(f"wer_regression:{wer_mean:.4f}>{float(b0_wer) + cfg.max_wer_regression:.4f}")
+        b0_spk = b0_baseline.get("quality", {}).get("speaker_similarity_mean")
+        if speaker_similarity_mean is not None:
+            if b0_spk is not None and speaker_similarity_mean < float(b0_spk) - cfg.max_speaker_similarity_drop:
+                guardrail_failures.append(
+                    f"speaker_similarity_regression:{speaker_similarity_mean:.4f}<{float(b0_spk) - cfg.max_speaker_similarity_drop:.4f}"
+                )
+            elif cfg.min_speaker_similarity is not None and speaker_similarity_mean < cfg.min_speaker_similarity:
+                guardrail_failures.append(
+                    f"speaker_similarity_below_min:{speaker_similarity_mean:.4f}<{cfg.min_speaker_similarity:.4f}"
+                )
+    elif speaker_similarity_mean is not None and cfg.min_speaker_similarity is not None and speaker_similarity_mean < cfg.min_speaker_similarity:
+        guardrail_failures.append(
+            f"speaker_similarity_below_min:{speaker_similarity_mean:.4f}<{cfg.min_speaker_similarity:.4f}"
+        )
+
+    ladder_dicts: list[dict[str, Any]] | None = None
+    max_sust_rps: float | None = None
+    if rps_ladder:
+        steps, max_sust_rps = evaluate_rps_ladder(
+            base_url,
+            dataset,
+            rps_ladder,
+            cfg,
+            b0_ttfa_p99_ms=b0_ttfa_p99_ref,
+            b0_itl_p99_ms=b0_itl_p99_ref,
+            timeout_sec=timeout_sec,
+        )
+        ladder_dicts = [s.to_dict() for s in steps]
 
     valid = len(guardrail_failures) == 0
     failure_signature = guardrail_failures[0][:120] if guardrail_failures else None
@@ -547,6 +661,8 @@ def evaluate_server(
         failure_signature=failure_signature,
         profile_summary=profile,
     )
+    if max_sust_rps is not None:
+        outcome["domainFacts"]["max_sustainable_rps"] = max_sust_rps
     b0_ref_summary = (
         {
             "streaming_qps": b0_baseline["streaming"]["qps"],
@@ -570,6 +686,8 @@ def evaluate_server(
         profile_summary=profile,
         b0_reference=b0_ref_summary,
         unit_outcome_compat=outcome,
+        rps_ladder=ladder_dicts,
+        max_sustainable_rps=max_sust_rps,
     )
 
 
@@ -581,12 +699,15 @@ def calibrate_b0(
     runs: int = 3,
     thresholds: EvalThresholds | None = None,
     asr_judge: ASRJudge | None = None,
+    speaker_judge: SpeakerJudge | None = None,
+    rps_ladder: list[float] | None = None,
     concurrency: int = 2,
     timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
     """Calibrate B0 across repeated runs, record median baseline metrics and acoustic fingerprints."""
     cfg = thresholds or EvalThresholds()
     judge: ASRJudge = asr_judge or NullASRJudge()
+    spk_judge: SpeakerJudge = speaker_judge or NullSpeakerJudge()
     dataset = list(prompts or SEALED_DEFAULT_PROMPTS)
     if runs < 1:
         raise ValueError("runs must be >= 1")
@@ -618,13 +739,44 @@ def calibrate_b0(
     ordered = sorted(run_results, key=lambda r: r.streaming.qps + r.non_streaming.qps)
     median_res = ordered[len(ordered) // 2]
 
-    ns_items, _ns_audio, _ns_wall = _run_mode_batch(base_url, dataset, "non_streaming", 1, cfg, timeout_sec)
+    ns_items, ns_audio, _ns_wall = _run_mode_batch(base_url, dataset, "non_streaming", 1, cfg, timeout_sec)
     ref_fingerprints = {
         m.sample_id: m.acoustic_fingerprint for m in ns_items if m.ok and m.acoustic_fingerprint
     }
 
+    ref_audio_dir: str | None = None
+    quality_dict = median_res.quality.to_dict()
+    quality_dict["speaker_backend"] = spk_judge.name
+    if output_path is not None and spk_judge.name != "disabled":
+        ref_dir = Path(output_path).parent / "ref_audio"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        spk_sims: list[float] = []
+        for m in ns_items:
+            if not m.ok:
+                continue
+            pcm = ns_audio.get(m.sample_id, b"")
+            if pcm:
+                (ref_dir / f"{m.sample_id}.wav").write_bytes(encode_wav_pcm16(pcm, cfg.sample_rate))
+                sim = spk_judge.similarity(pcm, pcm, cfg.sample_rate)
+                if sim is not None:
+                    spk_sims.append(float(sim))
+        ref_audio_dir = str(ref_dir)
+        quality_dict["speaker_similarity_mean"] = round(sum(spk_sims) / len(spk_sims), 6) if spk_sims else None
+
+    ladder_dicts: list[dict[str, Any]] | None = None
+    max_sust_rps: float | None = None
+    if rps_ladder:
+        steps, max_sust_rps = evaluate_rps_ladder(
+            base_url,
+            dataset,
+            rps_ladder,
+            cfg,
+            timeout_sec=timeout_sec,
+        )
+        ladder_dicts = [s.to_dict() for s in steps]
+
     baseline = {
-        "version": 1,
+        "version": 2,
         "runs": runs,
         "num_prompts": len(dataset),
         "concurrency": concurrency,
@@ -632,9 +784,12 @@ def calibrate_b0(
         "spread_non_streaming": round(spread_ns, 6),
         "streaming": median_res.streaming.to_dict(),
         "non_streaming": median_res.non_streaming.to_dict(),
-        "quality": median_res.quality.to_dict(),
+        "quality": quality_dict,
         "profile_summary": median_res.profile_summary.to_dict() if median_res.profile_summary else None,
         "reference_fingerprints": ref_fingerprints,
+        "reference_audio_dir": ref_audio_dir,
+        "rps_ladder": ladder_dicts,
+        "max_sustainable_rps": max_sust_rps,
     }
     if output_path is not None:
         out = Path(output_path)
@@ -647,6 +802,12 @@ def _build_prompts_from_arg(dataset_path: str | None, split: str) -> list[Prompt
     if dataset_path:
         return load_prompts_jsonl(Path(dataset_path))
     return DEV_PROMPTS if split == "dev" else SEALED_DEFAULT_PROMPTS
+
+
+def _parse_rps_ladder(raw: str | None) -> list[float] | None:
+    if not raw or not raw.strip():
+        return None
+    return [float(x.strip()) for x in raw.split(",") if x.strip()]
 
 
 def main() -> None:
@@ -663,6 +824,7 @@ def main() -> None:
         p.add_argument("--asr-model-path", default=None)
         p.add_argument("--asr-backend", choices=["auto", "faster_whisper", "transformers"], default="auto")
         p.add_argument("--asr-device", default="cpu")
+        p.add_argument("--rps-ladder", default=None, help="Comma-separated target RPS ladder, e.g. 1,2,4,8")
         if name == "calibrate-b0":
             p.add_argument("--runs", type=int, default=3)
             p.add_argument("--output", required=True)
@@ -677,6 +839,7 @@ def main() -> None:
         if args.asr_model_path
         else NullASRJudge()
     )
+    ladder = _parse_rps_ladder(args.rps_ladder)
 
     if args.cmd == "calibrate-b0":
         baseline = calibrate_b0(
@@ -685,6 +848,7 @@ def main() -> None:
             output_path=args.output,
             runs=args.runs,
             asr_judge=judge,
+            rps_ladder=ladder,
             concurrency=args.concurrency,
             timeout_sec=args.timeout_sec,
         )
@@ -697,6 +861,7 @@ def main() -> None:
         prompts,
         b0_baseline=b0,
         asr_judge=judge,
+        rps_ladder=ladder,
         concurrency=args.concurrency,
         timeout_sec=args.timeout_sec,
     )

@@ -365,6 +365,105 @@ class LocalASRJudge:
                 pass
 
 
+class SpeakerJudge(Protocol):
+    """Protocol for speaker-embedding / voice-consistency similarity verification."""
+
+    name: str
+
+    def similarity(self, cand_pcm: bytes, ref_pcm: bytes, sample_rate: int) -> float | None:
+        ...
+
+
+class NullSpeakerJudge:
+    """No-op speaker judge when neural speaker verification is disabled."""
+
+    name = "disabled"
+
+    def similarity(self, cand_pcm: bytes, ref_pcm: bytes, sample_rate: int) -> float | None:
+        return None
+
+
+class CallableSpeakerJudge:
+    """Deterministic callable wrapper for tests and custom speaker similarity judges."""
+
+    def __init__(self, fn: Callable[[bytes, bytes, int], float], name: str = "callable"):
+        self._fn = fn
+        self.name = name
+
+    def similarity(self, cand_pcm: bytes, ref_pcm: bytes, sample_rate: int) -> float | None:
+        return float(self._fn(cand_pcm, ref_pcm, sample_rate))
+
+
+class LocalSpeakerJudge:
+    """Lazy-loading neural speaker embedding judge (ModelScope CAM++ or SpeechBrain ECAPA)."""
+
+    def __init__(
+        self,
+        model_id: str = "iic/speech_campplus_sv_zh-cn_16k-common",
+        backend: str = "auto",
+        device: str = "cpu",
+    ):
+        self.model_id = model_id
+        self.backend = backend
+        self.device = device
+        self.name = f"local:{backend}:{model_id}"
+        self._engine: Any = None
+        self._engine_kind: str | None = None
+
+    def _ensure_loaded(self) -> None:
+        if self._engine is not None:
+            return
+        if self.backend in ("auto", "modelscope"):
+            try:
+                from modelscope.pipelines import pipeline  # type: ignore
+
+                self._engine = pipeline(task="speaker-verification", model=self.model_id, device=self.device)
+                self._engine_kind = "modelscope"
+                return
+            except ImportError:
+                if self.backend == "modelscope":
+                    raise
+        from speechbrain.inference.speaker import EncoderClassifier  # type: ignore
+
+        self._engine = EncoderClassifier.from_hparams(source=self.model_id, run_opts={"device": self.device})
+        self._engine_kind = "speechbrain"
+
+    def similarity(self, cand_pcm: bytes, ref_pcm: bytes, sample_rate: int) -> float | None:
+        import os
+        import tempfile
+
+        self._ensure_loaded()
+        cand_wav = encode_wav_pcm16(cand_pcm, sample_rate=sample_rate)
+        ref_wav = encode_wav_pcm16(ref_pcm, sample_rate=sample_rate)
+        fd1, p1 = tempfile.mkstemp(suffix=".wav")
+        fd2, p2 = tempfile.mkstemp(suffix=".wav")
+        try:
+            with os.fdopen(fd1, "wb") as h1:
+                h1.write(cand_wav)
+            with os.fdopen(fd2, "wb") as h2:
+                h2.write(ref_wav)
+            if self._engine_kind == "modelscope":
+                out = self._engine([p1, p2])
+                if isinstance(out, dict) and "score" in out:
+                    return float(out["score"])
+                return float(out[0])
+            import torch  # type: ignore
+            import torchaudio  # type: ignore
+
+            w1, _ = torchaudio.load(p1)
+            w2, _ = torchaudio.load(p2)
+            e1 = self._engine.encode_batch(w1).squeeze()
+            e2 = self._engine.encode_batch(w2).squeeze()
+            score = torch.nn.functional.cosine_similarity(e1.unsqueeze(0), e2.unsqueeze(0)).item()
+            return float(score)
+        finally:
+            for p in (p1, p2):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
 def percentile(values: list[float], p: float) -> float:
     """Linear-interpolated percentile over [0, 100]; returns 0.0 for empty input."""
     if not values:
