@@ -7,7 +7,7 @@
   "api_key_env": "OPENAI_API_KEY",
   "model": "glm-5.3-flash",
   "api": "openai-completions",
-  "thinking": null,
+  "thinking": "high",
   "thinking_format": "openai",
   "profile": "qwen27b-harness",
   "config": "api-research",

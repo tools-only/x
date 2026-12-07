@@ -28,3 +28,8 @@ def test_real_preset_passes_budget_controls(tmp_path, monkeypatch):
     assert calls[0]['wall_seconds'] == 120
     assert calls[0]['max_actions'] == 10
     assert calls[0]['max_output_tokens'] == 4096
+
+
+def test_az_glm_preset_uses_supported_thinking_level():
+    preset = json.loads((Path(__file__).resolve().parents[1] / 'config/arc-layered-real-az-glm53flash-l5.json').read_text(encoding='utf-8'))
+    assert preset['thinking'] == 'high'
