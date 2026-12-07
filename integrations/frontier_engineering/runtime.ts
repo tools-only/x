@@ -1,7 +1,95 @@
+import { spawnSync } from "node:child_process";
 import { serveHost, type ServeRequest } from "../../packages/cognitive-harness/src/kernel/host_serve.ts";
-import type { DomainAdapter, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
+import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 import { frontierEvidence } from "./env_adapter.ts";
 import { readScratchSubmission } from "./scratch_submission.ts";
+
+const CHECKER_CONTRACT_AST_SCRIPT = `import ast, json, sys
+fn_name = sys.argv[1]
+try:
+    tree = ast.parse(sys.stdin.read())
+except SyntaxError:
+    sys.exit(0)
+entries = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == fn_name]
+if not entries:
+    sys.exit(0)
+fn = entries[0]
+pos = list(fn.args.posonlyargs) + list(fn.args.args)
+if not pos:
+    sys.exit(0)
+param = pos[0].arg
+
+accessed = []
+returns = []
+
+def walk(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and node is not fn:
+        return
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == param:
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value not in accessed:
+            accessed.append(sl.value)
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == param and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value not in accessed:
+                accessed.append(arg0.value)
+    elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        if isinstance(node.comparators[0], ast.Name) and node.comparators[0].id == param:
+            if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and node.left.value not in accessed:
+                accessed.append(node.left.value)
+    elif isinstance(node, ast.Return):
+        returns.append(node.value)
+    for child in ast.iter_child_nodes(node):
+        walk(child)
+
+for stmt in fn.body:
+    walk(stmt)
+
+def static_non_ok_return(expr):
+    if expr is None:
+        return True
+    if isinstance(expr, (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.Compare)):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return True
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in {"bool", "int", "float", "str", "list", "tuple", "set", "len"}:
+        return True
+    if isinstance(expr, ast.Dict):
+        if any(key is None for key in expr.keys):
+            return False
+        if any(not (isinstance(key, ast.Constant) and isinstance(key.value, str)) for key in expr.keys):
+            return False
+        return not any(isinstance(key, ast.Constant) and key.value == "ok" for key in expr.keys)
+    return False
+
+if accessed and "code" not in accessed:
+    print(json.dumps({"ok": False, "reason": f"preflight/checker tool {fn_name} accessed args keys {accessed} without reading 'code'; automatic precheck passes {{'code': <source>}}, so read args['code'] or args.get('code', '')" }))
+    sys.exit(0)
+if returns and all(static_non_ok_return(expr) for expr in returns):
+    print(json.dumps({"ok": False, "reason": f"preflight/checker tool {fn_name} must return a JSON object containing boolean 'ok' (e.g. {{'ok': True}} or {{'ok': False, 'error': '...'}})" }))
+    sys.exit(0)
+print(json.dumps({"ok": True}))
+`;
+
+function validateFrontierCheckerCandidate(candidate: PublishCandidate): { ok: boolean; reason?: string } {
+  if (candidate.kind !== "tool") return { ok: true };
+  const role = String(candidate.host?.auto_scope?.role ?? "");
+  if (!["checker", "preflight"].includes(role)) return { ok: true };
+  for (const bin of ["python", "python3"]) {
+    const run = spawnSync(bin, ["-I", "-c", CHECKER_CONTRACT_AST_SCRIPT, candidate.name],
+      { input: candidate.body, encoding: "utf8", timeout: 5000, windowsHide: true });
+    if ((run.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+    if (run.status === 0 && run.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(run.stdout.trim()) as { ok?: boolean; reason?: string };
+        if (parsed.ok === false) return { ok: false, reason: parsed.reason };
+      } catch { /* fallback ok */ }
+    }
+    break;
+  }
+  return { ok: true };
+}
 
 function normalizeFailureSignature(diagnostic: unknown): string | undefined {
   const line = String(diagnostic ?? "").split(/\r?\n/).map(part => part.trim()).find(Boolean);
@@ -32,6 +120,7 @@ class FrontierAdapter implements DomainAdapter {
   }
   workspaceContext() { return { candidate_code: this.request.code ?? "", public_metrics: this.request.feedback?.metrics ?? {}, evaluated_history: this.request.history,
     failed_candidate_code: this.request.failed_candidate_code ?? null, latest_failure: this.request.feedback?.latest_failure ?? {} }; }
+  validateCandidate(candidate: PublishCandidate) { return validateFrontierCheckerCandidate(candidate); }
 }
 
 await serveHost<FrontierRequest>({

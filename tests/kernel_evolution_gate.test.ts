@@ -151,3 +151,60 @@ test("orchestration rejects max_iterations<=0 and unverified completion claims u
   await gate.applyChanges([{ op: "revise", kind: "orchestration", name: "current", body: JSON.stringify({ goal: "TASK COMPLETE" }) }]);
   assert.equal(store.current("orchestration", "current")?.version, 2);
 });
+
+test("evolution gate blocks revising unexercised on-demand components while allowing hook binding, retire, restore, add, and used revisions", async () => {
+  const usage = new Map<string, { uses: number; shown: number }>([
+    ["skill/playbook", { uses: 0, shown: 2 }],
+    ["subagent/reviewer", { uses: 0, shown: 1 }],
+    ["tool/lint", { uses: 0, shown: 0 }],
+    ["memory/note", { uses: 0, shown: 3 }],
+  ]);
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-unexercised-")), "components"));
+  const alwaysGate = new core.EvolutionGate(store, {
+    allowedLayers: ["L1", "L2", "L3", "L4"],
+    allowedCarriers: ["tool", "memory", "skill", "subagent"],
+    enforceUsageForRevise: "always",
+    componentUsage: (kind, name) => usage.get(`${kind}/${name}`) ?? { uses: 0, shown: 0 },
+  });
+  await alwaysGate.applyChanges([
+    { op: "add", kind: "skill", name: "playbook", body: "Step 1", summary: "Playbook", layer: "L3" },
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check", summary: "Reviewer", layer: "L4" },
+    { op: "add", kind: "tool", name: "lint", body: "def lint(args):\n    return {'ok': True}", summary: "Lint", layer: "L1" },
+    { op: "add", kind: "memory", name: "note", body: "Initial hypothesis", summary: "Note", layer: "L2" },
+  ]);
+  await assert.rejects(alwaysGate.applyChanges([{ op: "revise", kind: "skill", name: "playbook", body: "Step 2", summary: "Playbook v2" }]), /cannot revise unexercised skill\/playbook/);
+  await assert.rejects(alwaysGate.applyChanges([{ op: "revise", kind: "subagent", name: "reviewer", body: "Check 2", summary: "Reviewer v2" }]), /cannot revise unexercised subagent\/reviewer/);
+  await assert.rejects(alwaysGate.applyChanges([{ op: "revise", kind: "tool", name: "lint", body: "def lint(args):\n    return {'ok': False}" }]), /cannot revise unexercised tool\/lint/);
+
+  // Passive memory revisions remain allowed, and adding a new component remains allowed.
+  await alwaysGate.applyChanges([
+    { op: "revise", kind: "memory", name: "note", body: "Refined hypothesis", summary: "Note v2" },
+    { op: "add", kind: "skill", name: "new_method", body: "Step A", summary: "New skill", layer: "L3" },
+  ]);
+
+  // Attaching an automatic role hook to an unexercised manual tool is allowed so it enters the loop.
+  await alwaysGate.applyChanges([{ op: "revise", kind: "tool", name: "lint", body: "def lint(args):\n    return {'ok': 'bad' not in args.get('code', '')}", role: "preflight" }]);
+  assert.equal(store.current("tool", "lint")?._host?.auto_scope?.role, "preflight");
+
+  // Once exercised, revising the skill succeeds; retiring and restoring unexercised components also remain allowed.
+  usage.set("skill/playbook", { uses: 1, shown: 2 });
+  await alwaysGate.applyChanges([
+    { op: "revise", kind: "skill", name: "playbook", body: "Step 1 refined from feedback", summary: "Playbook v2" },
+    { op: "retire", kind: "subagent", name: "reviewer" },
+  ]);
+  assert.equal(store.current("skill", "playbook")?.version, 2);
+  await alwaysGate.applyChanges([{ op: "restore", kind: "skill", name: "playbook", version: 1 }]);
+  assert.equal(store.current("skill", "playbook")?.version, 3);
+
+  // after_exposure mode permits same-turn revisions when shown=0, but blocks once shown without use.
+  const exposureGate = new core.EvolutionGate(store, {
+    allowedLayers: ["L1", "L3"],
+    allowedCarriers: ["tool", "skill"],
+    enforceUsageForRevise: "after_exposure",
+    componentUsage: (kind, name) => usage.get(`${kind}/${name}`) ?? { uses: 0, shown: 0 },
+  });
+  await exposureGate.applyChanges([{ op: "add", kind: "tool", name: "draft_tool", body: "def draft_tool(args):\n    return args" }]);
+  await exposureGate.applyChanges([{ op: "revise", kind: "tool", name: "draft_tool", body: "def draft_tool(args):\n    return {'x': args}" }]);
+  usage.set("tool/draft_tool", { uses: 0, shown: 1 });
+  await assert.rejects(exposureGate.applyChanges([{ op: "revise", kind: "tool", name: "draft_tool", body: "def draft_tool(args):\n    return {'y': args}" }]), /cannot revise unexercised tool\/draft_tool/);
+});

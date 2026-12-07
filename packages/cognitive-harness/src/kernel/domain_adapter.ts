@@ -1,6 +1,7 @@
 import type { KernelEvent, Provenance, EventLog } from "./event_log.ts";
 import type { PublishCandidate } from "./evolution_gate.ts";
 import type { EvolutionControl } from "../layered_orchestration_contract.ts";
+export type { PublishCandidate };
 
 export type UnitOutcome = { unitId: number; valid: boolean; score?: number | null; done: boolean; failures: number; noProgress?: boolean; provenance: Provenance; summary: string; artifactHash?: string; checks?: Array<Record<string, unknown>>; failureSignature?: string; domainFacts?: Record<string, unknown> };
 export interface DomainAdapter {

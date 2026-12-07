@@ -57,9 +57,9 @@ export class EventLog {
           outcomesByRequest.set(targetRequestId, { ...previous,
             checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] });
       }
-      if (event.kind === "bound_use") calls.push({
+      if (event.kind === "bound_use" || event.kind === "component_read" && event.actor !== "review") calls.push({
         requestId: typeof payload.proposalRequestId === "string" && payload.proposalRequestId ? payload.proposalRequestId : event.requestId,
-        component: payload.component as ProcessExposure["components"][number], ok: payload.ok === true });
+        component: payload.component as ProcessExposure["components"][number], ok: event.kind === "component_read" || payload.ok === true });
     }
     return associateComponentOutcomes(exposures, [...outcomesByRequest.values()], calls);
   }

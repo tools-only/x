@@ -410,3 +410,29 @@ test("a fresh run retains a counterexample found after library publication", asy
   assert.equal(second.store.current("memory", "claim")?.status, "contradicted");
   assert.equal(second.store.current("memory", "claim")?._host?.proof?.counterexample?.witness, "new negative witness");
 });
+
+test("unused streak persists across run restarts to retire unexercised skills while keeping exposed memory active", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toy-unused-persist-"));
+  const r1 = core.createSelfEvolutionSystem({ adapter, runDir: root });
+  const skill = await r1.publish({ kind: "skill", name: "playbook", body: "Do step 1", summary: "Playbook", scope: "run" });
+  const memory = await r1.publish({ kind: "memory", name: "fact", body: "Passive fact", scope: "run" });
+  r1.activate();
+  for (const unitId of [1, 2]) {
+    r1.append([
+      { unitId, actor: "task", kind: "component_exposure", payload: { component: skill } },
+      { unitId, actor: "task", kind: "component_exposure", payload: { component: memory } },
+    ]);
+    r1.close(unitId);
+  }
+  assert.equal(r1.store.current("skill", "playbook")?.status, "active");
+
+  const r2 = core.createSelfEvolutionSystem({ adapter, runDir: root });
+  assert.deepEqual(r2.trials.exportUnused(), { "skill/playbook": 2 });
+  r2.append([
+    { unitId: 3, actor: "task", kind: "component_exposure", payload: { component: skill } },
+    { unitId: 3, actor: "task", kind: "component_exposure", payload: { component: memory } },
+  ]);
+  r2.close(3);
+  assert.equal(r2.store.current("skill", "playbook")?.status, "dormant");
+  assert.equal(r2.store.current("memory", "fact")?.status, "active");
+});

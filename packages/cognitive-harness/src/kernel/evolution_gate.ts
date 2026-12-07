@@ -9,9 +9,11 @@ import { POLICY_FORMAT } from "../layered_orchestration_contract.ts";
 import { reviewPolicy } from "./legacy_review_policy.ts";
 import { parseLoopSpec } from "../layered_loop.ts";
 
-export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean };
+export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
 export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
   objectiveCompleted?: () => boolean;
+  componentUsage?: (kind: Kind, name: string) => { uses: number; shown: number };
+  enforceUsageForRevise?: "always" | "after_exposure" | "off";
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
 
 function detectSimulatedStopMaxIterations(body: string): boolean {
@@ -100,6 +102,7 @@ export class EvolutionGate {
           scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
           summary: restored?.summary ?? String(change.summary ?? ""), verify,
           host,
+          restoring: change.op === "restore",
           legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) }));
       }
       return results;
@@ -142,6 +145,22 @@ export class EvolutionGate {
     if (current && !current.retired && current.layer === resolved.layer && current.hash === bodyHash
       && toCanonicalScope(current.scope) === toCanonicalScope(candidate.scope)
       && JSON.stringify(current._host) === JSON.stringify(candidate.host)) return { item: current, unchanged: true };
+    const reviseMode = this.options.enforceUsageForRevise ?? "off";
+    if (current && !current.retired && !candidate.restoring && this.options.componentUsage && reviseMode !== "off") {
+      const prevRole = current._host?.auto_scope?.role;
+      const nextRole = candidate.host?.auto_scope?.role;
+      const isManualOnDemand = candidate.kind === "skill"
+        || candidate.kind === "subagent"
+        || (candidate.kind === "tool" && !prevRole && !nextRole);
+      if (isManualOnDemand) {
+        const usage = this.options.componentUsage(candidate.kind, candidate.name);
+        if (usage.uses === 0 && (reviseMode === "always" || usage.shown > 0)) {
+          throw new Error(
+            `cannot revise unexercised ${candidate.kind}/${candidate.name} (uses=0, shown=${usage.shown}) without execution feedback; leave it to be exercised, ${candidate.kind === "tool" ? 'attach an automatic role ("preflight"|"checker"|"digest"), ' : ""}retire it, or add a new component for a new issue`,
+          );
+        }
+      }
+    }
     const item = this.store.reflect(current ? "revise" : "add", candidate.kind, candidate.name, candidate.body,
       candidate.summary ?? "Agent-authored component", undefined, candidate.verify,
       { format, layer: resolved.layer, scope: candidate.scope, status: "active", _host: candidate.host });

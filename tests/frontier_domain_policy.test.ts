@@ -500,3 +500,76 @@ test("Default events review exponentially backs off on stalled no_progress, reje
     server.close();
   }
 });
+
+test("Evolve surfaces usage counts, blocks blind revision of unexercised skills, and rejects broken checker contracts at publish time", async () => {
+  const root = mkdtempSync(join(tmpdir(), "serve-usage-closed-loop-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  const skill = components.reflect("add", "skill", "playbook", "Unused step 1", "Unused playbook", undefined, undefined, { layer: "L3" });
+  const seenPrompts: string[] = [];
+  let mode: "bad_revise" | "bad_checker_key" | "bad_checker_ret" | "good_checker" = "bad_revise";
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const propose = payload.messages[0].content.includes("You are optimizing");
+    if (!propose) seenPrompts.push(payload.messages.at(-1).content);
+    const content = propose
+      ? JSON.stringify({ code: "candidate" })
+      : mode === "bad_revise"
+        ? JSON.stringify({ changes: [{ op: "revise", kind: "skill", name: "playbook", body: "Blind v2", summary: "Still unused", layer: "L3" }] })
+        : mode === "bad_checker_key"
+          ? JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_source", layer: "L1", role: "preflight",
+              body: "def lint_source(args):\n    src = args.get('source', '')\n    return {'ok': len(src) > 0}", summary: "Bad key" }] })
+          : mode === "bad_checker_ret"
+            ? JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_bool", layer: "L1", role: "checker",
+                body: "def lint_bool(args):\n    return len(args.get('code', '')) > 0", summary: "Bad return" }] })
+            : JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_code", layer: "L1", role: "preflight",
+                body: "def lint_code(args):\n    return {'ok': len(args.get('code', '')) > 0}", summary: "Valid preflight" }] });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts"), "--serve"]);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.on("data", chunk => stderr += chunk);
+  const closed = new Promise<void>(done => child.on("close", () => done()));
+  const invoke = async (payload: Record<string, unknown>) => {
+    child.stdin.write(JSON.stringify({ root, task: "optimize", history: "", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 20, max_turns: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      ...payload }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false, stderr);
+    return JSON.parse(line.value!);
+  };
+  try {
+    await invoke({ op: "propose", code: "base" });
+    await invoke({ op: "settle", feedback: { valid: true, score: 0.5 }, pass_result: { pass: 1, max_iterations: 5, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] } });
+
+    mode = "bad_revise";
+    const blockedRevise = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
+    assert.match(seenPrompts[0], /skill\/playbook v1; active; uses=0 \(unexercised; shown=1\)/);
+    assert.match(String(blockedRevise.runtime_error), /cannot revise unexercised skill\/playbook/);
+    assert.equal(new LayeredComponents(components.root).current("skill", "playbook")?.hash, skill.hash);
+
+    mode = "bad_checker_key";
+    const blockedKey = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
+    assert.match(String(blockedKey.runtime_error), /without reading 'code'/);
+    assert.equal(new LayeredComponents(components.root).current("tool", "lint_source"), undefined);
+
+    mode = "bad_checker_ret";
+    const blockedRet = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
+    assert.match(String(blockedRet.runtime_error), /containing boolean 'ok'/);
+    assert.equal(new LayeredComponents(components.root).current("tool", "lint_bool"), undefined);
+
+    mode = "good_checker";
+    const ok = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
+    assert.equal(ok.runtime_error, undefined);
+    assert.equal(ok.applied[0]?.name, "lint_code");
+    assert.equal(new LayeredComponents(components.root).current("tool", "lint_code")?._host?.auto_scope?.role, "preflight");
+  } finally {
+    child.stdin.end();
+    await closed;
+    server.close();
+  }
+});

@@ -123,6 +123,7 @@ const objectiveCompletion = (() => {
   return { verified: false, reason: targetScore !== undefined ? `evaluator completed=false; target_score=${targetScore} not met` : "evaluator completed=false; no target_score met" };
 })();
 const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedCarriers, trialWindow: 2,
+  enforceUsageForRevise: (request.op === "evolve" ? "always" : "after_exposure") as "always" | "after_exposure",
   trialBaselineScore: options.baselineScore?.(request),
   objectiveCompleted: () => objectiveCompletion.verified,
   allowedLayers: (request.allowed_evolution_layers ?? [...CAPABILITY_LAYERS]).filter(isCapabilityLayer) };
@@ -541,7 +542,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Strictly distinguish evidence-backed claims (corroborated by evaluator receipts, check:tool proofs, or executed code) from unverified hypotheses: store hypotheses in memory rather than converting intent or hypotheses into LoopSpec orchestration. Completion is determined solely by objective evidence (completed=true, completion_check passed, or target_score met); never declare "TASK COMPLETE", claim a score ceiling, or simulate stopping in orchestration - frame a score plateau as a "local optimum hypothesis" and explore alternative search strategies instead.
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Keep passive prose lean: do not copy a skill's procedure or a tool's calculated output into memory or prompt text (doing so shadows the active component and keeps it unexercised). Do not revise the body of an unexercised (uses=0) skill, subagent, or manual tool without execution feedback; instead attach an automatic hook (role="preflight"|"checker"|"digest" for a tool), retire it, leave it to be exercised, or add a new component. Strictly distinguish evidence-backed claims (corroborated by evaluator receipts, check:tool proofs, or executed code) from unverified hypotheses: store hypotheses in memory rather than converting intent or hypotheses into LoopSpec orchestration. Completion is determined solely by objective evidence (completed=true, completion_check passed, or target_score met); never declare "TASK COMPLETE", claim a score ceiling, or simulate stopping in orchestration - frame a score plateau as a "local optimum hypothesis" and explore alternative search strategies instead.
 
 Review inputs:
 - Task describes the objective and candidate interface.
@@ -604,7 +605,14 @@ const memoryVerificationTag = (item: Component) => {
   if (v === "supported") return "; verification=supported; evidence-backed";
   return `; verification=${v}`;
 };
-const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const usageTag = (item: Component) => {
+  if (request.op !== "evolve" || !["skill", "subagent", "tool"].includes(item.kind)) return "";
+  const stats = evolutionSystem.componentUsage(item.kind, item.name);
+  return stats.uses === 0
+    ? `; uses=0 (unexercised; shown=${stats.shown})`
+    : `; uses=${stats.uses} (v${item.version}=${stats.currentUses}; shown=${stats.shown})`;
+};
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${usageTag(item)}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
 const handoffItems = request.op === "propose" && state.lastEvolutionHandoff?.changes.length
   ? state.lastEvolutionHandoff.changes.filter(change => change.retired
     || selected.some(item => item.kind === change.kind && item.name === change.name && item.version === change.version))

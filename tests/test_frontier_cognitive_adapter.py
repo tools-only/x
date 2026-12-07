@@ -3711,6 +3711,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertFalse(propose_payload["allow_agent_stop"])
             settle_payload = next(p for p in seen if p["op"] == "settle")
             self.assertEqual(settle_payload["default_evolution"]["mode"], "on_events")
+            self.assertEqual(settle_payload["default_evolution"]["maxRounds"], 1)
             # paired_evaluation defaults to False: 1 eval for baseline + 1 eval for candidate = 2 total (not 4).
             self.assertEqual(eval_calls, 2)
 

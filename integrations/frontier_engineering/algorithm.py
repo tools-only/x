@@ -182,7 +182,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         archive: list[dict[str, Any]] = []
         controls: dict[str, Any] = {}
         guards: dict[str, Any] = {}
-        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "no_progress"], "maxRounds": 10000} if evolution_schedule == "events" else {
+        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "no_progress"], "maxRounds": 1} if evolution_schedule == "events" else {
             "mode": "in_task", "everyNUnits": 0, "maxRounds": 0} if evolution_schedule == "in_task" else {
             "mode": "periodic", "everyNUnits": 1, "maxRounds": 10000}
         latest_failure = None

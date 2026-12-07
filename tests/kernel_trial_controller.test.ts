@@ -153,3 +153,24 @@ test("passive prompt trial without score gain over baseline remains inconclusive
   assert.equal(controller.record({ unitId: 7, valid: true, failures: 0, score: 0.6, interventions: 1 }).verdict, "inconclusive");
   assert.equal(store.current("orchestration", "policy")?.status, "probation");
 });
+
+test("revising an unused component preserves its lineage unused count across versions and export/hydrate", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-lineage-unused-")), "components"));
+  const v1 = store.reflect("add", "skill", "playbook", "Step 1", "Playbook v1");
+  const firstController = new core.TrialController({ store, dormantAfter: 2 });
+  assert.equal(firstController.observeOnDemand(v1, { shown: true, used: false }).status, "active");
+  const exported = firstController.exportUnused();
+  assert.deepEqual(exported, { "skill/playbook": 1 });
+
+  const v2 = store.reflect("revise", "skill", "playbook", "Step 1 and 2", "Playbook v2");
+  const secondController = new core.TrialController({ store, dormantAfter: 2 });
+  secondController.hydrateUnused(exported);
+  assert.equal(secondController.observeOnDemand(v2, { shown: true, used: false }).status, "dormant");
+  assert.equal(store.current("skill", "playbook")?.status, "dormant");
+
+  secondController.observeOnDemand(v2, { shown: true, used: true });
+  assert.deepEqual(secondController.exportUnused(), {});
+  secondController.hydrateUnused({ "tool/helper": 2 });
+  secondController.resetUnused("tool", "helper");
+  assert.deepEqual(secondController.exportUnused(), {});
+});

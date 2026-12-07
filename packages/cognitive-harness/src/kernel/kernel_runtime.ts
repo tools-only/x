@@ -4,7 +4,7 @@ import { EventLog, type KernelEvent } from "./event_log.ts";
 import { ContinuityStateStore } from "./continuity_state.ts";
 import { FactLedger } from "../fact_ledger.ts";
 import { EpisodeStore } from "../episodic_store.ts";
-import { LayeredComponents, type Component, type ProofResult } from "../arc_layered_components.ts";
+import { LayeredComponents, type Component, type Kind, type ProofResult } from "../arc_layered_components.ts";
 import { EvolutionGate, type PublishCandidate } from "./evolution_gate.ts";
 import { TrialController, type TrialState } from "./trial_controller.ts";
 import { PolicyEngine, type PolicyEvent } from "./policy_engine.ts";
@@ -23,6 +23,7 @@ export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
   allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
   trialWindow?: number; trialBaselineScore?: number;
+  enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
   toolAllowed?: (item: Component) => boolean;
@@ -37,19 +38,48 @@ export function createSelfEvolutionSystem(options: {
   const library = options.storeDir ? new LayeredComponents(join(options.storeDir, "components")) : undefined;
   const fresh = !existsSync(join(options.runDir, "trial-state.json"));
   if (fresh && library && library.root !== store.root) library.exportLibraryTo(store);
+  const componentUsage = (kind: Kind, name: string) => {
+    const head = store.current(kind, name);
+    let uses = 0, shown = 0, currentUses = 0, currentShown = 0;
+    const refsIn = (event: KernelEvent): Array<Partial<Component>> => {
+      const one = event.payload.component as Partial<Component> | undefined;
+      const many = event.payload.components as Array<Partial<Component>> | undefined;
+      return one ? [one] : Array.isArray(many) ? many : [];
+    };
+    const isCurrent = (ref: Partial<Component>) => Boolean(head && ref.version === head.version && ref.hash === head.hash);
+    for (const event of log.list()) {
+      const refs = refsIn(event).filter(ref => ref.kind === kind && ref.name === name);
+      if (!refs.length) continue;
+      if (event.kind === "component_exposure" && event.actor !== "review") {
+        shown++;
+        if (refs.some(isCurrent)) currentShown++;
+      } else if (
+        (kind === "skill" && event.actor !== "review" && (event.kind === "bound_use" || event.kind === "component_read"))
+        || ((kind === "tool" || kind === "subagent") && event.kind === "bound_use")
+        || (!["skill", "tool", "subagent"].includes(kind) && (event.kind === "bound_use" || (event.kind === "component_read" && event.actor !== "review")))
+      ) {
+        uses++;
+        if (refs.some(isCurrent)) currentUses++;
+      }
+    }
+    return { uses, shown, currentUses, currentShown };
+  };
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
+    componentUsage,
+    enforceUsageForRevise: options.enforceUsageForRevise ?? "after_exposure",
     objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
       || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
     validate: candidate => options.adapter.validateCandidate?.(candidate, log) ?? { ok: true } });
   const trials = new TrialController({ store, window: options.trialWindow });
   const trialPath = join(options.runDir, "trial-state.json");
-  const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; pending: Component[] } : undefined;
+  const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; pending: Component[]; unused?: Record<string, number> } : undefined;
   trials.hydrate(saved?.trial);
+  trials.hydrateUnused(saved?.unused);
   const automaticComponent = (item: Component) => item.kind === "prompt" || item.kind === "orchestration" || Boolean(item._host?.auto_scope?.role);
   let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
   const persistTrial = () => {
-    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), pending }));
+    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), pending, unused: trials.exportUnused() }));
     renameSync(`${trialPath}.tmp`, trialPath);
   };
   const syncLibraryCounterexample = (item: Component) => {
@@ -109,6 +139,8 @@ export function createSelfEvolutionSystem(options: {
   const recordPublication = (result: { item: Component; unchanged: boolean }) => {
     if (result.unchanged) return result.item;
     append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...result.item } }]);
+    if (!result.item.retired && result.item._host?.auto_scope?.role)
+      trials.resetUnused(result.item.kind, result.item.name);
     if (!result.item.retired && automaticComponent(result.item)) pending.push(result.item);
     if (!result.item.retired && result.item.scope === "library" && !automaticComponent(result.item) && library && library.root !== store.root)
       store.promoteToLibrary(result.item.kind, result.item.name, result.item.version, result.item.hash, library);
@@ -177,7 +209,7 @@ export function createSelfEvolutionSystem(options: {
   };
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate,
-    append, activate, live,
+    append, activate, live, componentUsage,
     async invokeTool(kind: "tool", name: string, args: unknown) {
       const item = live().find(candidate => candidate.kind === kind && candidate.name === name);
       if (!item) throw Error(`tool/${name} is unavailable`);
@@ -262,9 +294,12 @@ export function createSelfEvolutionSystem(options: {
         }
       }
       const events = log.list().filter(event => event.unitId === outcome.unitId);
-      for (const item of live().filter(item => !["prompt", "orchestration"].includes(item.kind) && !item._host?.auto_scope?.role)) {
+      for (const item of live().filter(item => !["prompt", "orchestration", "memory"].includes(item.kind) && !item._host?.auto_scope?.role)) {
         const matches = (event: KernelEvent) => { const ref = event.payload.component as Component | undefined; return ref?.kind === item.kind && ref.name === item.name && ref.version === item.version && ref.hash === item.hash; };
-        trials.observeOnDemand(item, { shown: events.some(event => event.kind === "component_exposure" && matches(event)), used: events.some(event => ["bound_use", "component_read"].includes(event.kind) && matches(event)) });
+        trials.observeOnDemand(item, {
+          shown: events.some(event => event.kind === "component_exposure" && event.actor !== "review" && matches(event)),
+          used: events.some(event => matches(event) && (event.kind === "bound_use" || event.kind === "component_read" && event.actor !== "review")),
+        });
       }
       persistTrial(); syncCapabilities();
       return outcome;

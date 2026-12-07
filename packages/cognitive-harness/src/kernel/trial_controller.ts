@@ -47,13 +47,30 @@ export class TrialController {
     return { trial: this.active, ...(verdict ? { verdict } : {}) };
   }
   observeOnDemand(ref: Ref, observation: { shown: boolean; used: boolean }): { status: "active" | "dormant" } {
-    const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
-    const count = observation.shown && !observation.used ? (this.unused.get(key) ?? 0) + 1 : 0;
-    this.unused.set(key, count);
-    const status = count >= (this.options.dormantAfter ?? 3) ? "dormant" : "active";
     const head = this.options.store?.current(ref.kind, ref.name);
+    if (this.options.store && (!head || head.version !== ref.version || head.hash !== ref.hash))
+      return { status: "active" };
+    const key = `${ref.kind}/${ref.name}`;
+    const prev = this.unused.get(key) ?? 0;
+    const count = observation.used ? 0 : observation.shown ? prev + 1 : prev;
+    if (count > 0) this.unused.set(key, count);
+    else this.unused.delete(key);
+    const status = count >= (this.options.dormantAfter ?? 3) ? "dormant" : "active";
     if (status === "dormant" && head?.version === ref.version && head.hash === ref.hash)
       this.options.store!.markStatus(ref.kind, ref.name, "dormant");
     return { status };
+  }
+  exportUnused(): Record<string, number> {
+    return Object.fromEntries([...this.unused.entries()].filter(([, count]) => count > 0));
+  }
+  hydrateUnused(saved?: Record<string, number>): void {
+    this.unused.clear();
+    for (const [key, value] of Object.entries(saved ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value) && value > 0)
+        this.unused.set(key, Math.trunc(value));
+    }
+  }
+  resetUnused(kind: Component["kind"], name: string): void {
+    this.unused.delete(`${kind}/${name}`);
   }
 }
