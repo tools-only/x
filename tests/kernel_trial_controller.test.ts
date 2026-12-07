@@ -70,11 +70,35 @@ test("scored trials roll back valid regressions against their activation baselin
   assert.equal(store.current("prompt", "method")?.body, parent.body);
 });
 
+test("a high-scoring trial without intervention remains inconclusive", () => {
+  const controller = new core.TrialController({ window: 2 });
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  controller.activate(ref, 1, { baselineScore: 1 });
+  controller.record({ unitId: 2, valid: true, failures: 0, score: 1.1, interventions: 0 });
+  assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 1.2, interventions: 0 }).verdict, "inconclusive");
+});
+
+test("promoting an intervening trial does not mark it as library scope", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-local-")), "components"));
+  const candidate = store.reflect("add", "prompt", "method", "candidate", "candidate");
+  const controller = new core.TrialController({ store, window: 1 });
+  controller.activate(candidate, 1);
+  assert.equal(controller.record({ unitId: 2, valid: true, failures: 0, interventions: 1 }).verdict, "promoted");
+  assert.notEqual(store.current("prompt", "method")?.scope, "library");
+});
+
+test("an intervening trial can be promoted", () => {
+  const controller = new core.TrialController({ window: 1 });
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  controller.activate(ref, 1);
+  assert.equal(controller.record({ unitId: 2, valid: true, failures: 0, score: 1, interventions: 1 }).verdict, "promoted");
+});
+
 test("scored trials ignore precheck scores and keep an improving valid result", () => {
   const controller = new core.TrialController({ window: 2 });
   const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
   controller.activate(ref, 1, { baselineScore: 1 });
-  controller.record({ unitId: 2, valid: true, failures: 0, score: 1.1 });
+  controller.record({ unitId: 2, valid: true, failures: 0, score: 1.1, interventions: 1 });
   assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 0.8 }).verdict, "promoted");
   controller.activate(ref, 3, { baselineScore: 1 });
   controller.record({ unitId: 4, valid: true, failures: 0, score: 10, authoritative: false });

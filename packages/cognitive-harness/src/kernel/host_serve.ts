@@ -25,21 +25,22 @@ import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
 
 export type ServeRequest = {
-  op: "propose" | "evolve" | "settle" | "precheck";
+  op: "propose" | "evolve" | "settle" | "refresh_policy" | "precheck";
   root: string;
   task: string;
   code?: string;
   history: string;
   candidate_evidence?: Record<string, unknown>;
+  process_request_id?: string;
   feedback?: Record<string, unknown>;
   model: string;
   api_base: string;
-  max_tokens: number;
-  context_window_tokens?: number;
+  max_tokens: number | null;
+  context_window_tokens?: number | null;
   reasoning_effort?: string;
   json_response?: boolean;
   temperature?: number;
-  timeout_ms?: number;
+  timeout_ms?: number | null;
   retries?: number;
   retry_delay_ms?: number;
   reasoning_projection?: boolean;
@@ -49,12 +50,13 @@ export type ServeRequest = {
   prime_p4?: boolean;
   max_turns?: number;
   max_wall_ms?: number;
-  remaining_model_calls?: number;
+  remaining_model_calls?: number | null;
   max_consults_per_evolution?: number;
   allowed_evolution_layers?: string[];
   allowed_carriers?: Kind[];
   pass_result?: PassResult;
   allow_consult?: boolean;
+  allow_agent_stop?: boolean;
   precheck_tools?: string[];
   python_workspace?: boolean;
   default_evolution?: EvolutionControl;
@@ -81,6 +83,8 @@ export async function serveHost<Request extends ServeRequest>(options: ServeHost
 const workspaces = new Map<string, ReturnType<typeof createWorkspaceKernel>>();
 async function runRequest(request: Request) {
 const runtimeStarted = Date.now();
+const modelCallLimit = request.remaining_model_calls === null ? Infinity : request.remaining_model_calls ?? 1;
+const outputTokenLimit = request.max_tokens ?? Infinity;
 const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
 let components = new LayeredComponents(join(request.root, "harness", "components"), componentLimits);
 const pythonWorkspace = request.python_workspace === true;
@@ -152,19 +156,23 @@ async function runAutomaticTool(item: Component, args: unknown): Promise<unknown
   return JSON.parse(run.stdout);
 }
 if (request.op === "precheck") {
+  const requestId = randomUUID();
   let error = "";
   const checks: Array<Record<string, unknown>> = [];
   const policyStatePath = join(request.root, "harness", "runtime-state.json");
   const policyState = existsSync(policyStatePath) ? JSON.parse(readFileSync(policyStatePath, "utf8")) as {
-    activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[] } } : {};
+    activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[]; ownsPrecheck?: boolean } } : {};
   const activePolicySource = policyState.activeUse?.source;
   const activePolicy = activePolicySource && components.current("orchestration", activePolicySource.name);
-  const automatic = pythonWorkspace && !(orchestration && isExecutablePolicy(orchestration.body)) && request.precheck_tools === undefined;
+  const policySelected = Boolean(activePolicy && activePolicySource && activePolicy.hash === activePolicySource.hash && activePolicy.version === activePolicySource.version);
+  const policyOwnsPrecheck = policySelected && policyState.activeUse?.ownsPrecheck === true;
+  const automatic = pythonWorkspace && !policyOwnsPrecheck && request.precheck_tools === undefined;
   const roleNames = automatic ? live.filter(item => carrierEnabled("tool") && item.kind === "tool" && item.status !== "contradicted"
     && item.status !== "probation" && item.status !== "variant_broken"
-    && item._host?.auto_scope?.workspace === true && ["checker", "preflight"].includes(String(item._host?.auto_scope?.role))).map(item => item.name)
+    && item._host?.auto_scope?.workspace === true && ["checker", "preflight"].includes(String(item._host?.auto_scope?.role))
+    && (!policySelected || policyState.activeUse?.refs.some(ref => ref.kind === "tool" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash))).map(item => item.name)
     : request.precheck_tools ?? [];
-  const guardNames = activePolicy?.hash === activePolicySource?.hash && activePolicy?.version === activePolicySource?.version
+  const guardNames = policySelected
     ? (policyState.activeUse?.preflightTools ?? []).map(ref => ref.name) : [];
   const checkNames = [...new Set([...roleNames, ...guardNames])];
   for (const name of checkNames) {
@@ -176,18 +184,24 @@ if (request.op === "precheck") {
       error = `precheck tool unavailable: ${name}`;
       break;
     }
+    let completed = false;
     try {
       const result = await runAutomaticTool(item, { code: request.code }) as { ok?: boolean; error?: string };
+      completed = true;
       if (result?.ok !== true) error = result?.error || `precheck ${name} failed`;
     } catch (caught) { error = String(caught).slice(0, 500); }
+    evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "task", kind: "bound_use",
+      payload: { component: item, proposalRequestId: request.process_request_id, ok: completed, error: completed ? undefined : error, elapsed_ms: Date.now() - checkStarted } },
+    { unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck",
+      payload: { component: item, valid: !error, intervention: false, changed_action: Boolean(error), error: error || undefined } }]);
     components.recordInvocation("tool", name, 0, 0, { ok: !error, witness: error || undefined });
-    const check = { name, version: item.version, hash: item.hash, ok: !error, elapsed_ms: Date.now() - checkStarted, error: error || undefined };
+    const check = { kind: "tool", name, version: item.version, hash: item.hash, requestId, proposalRequestId: request.process_request_id, ok: !error, elapsed_ms: Date.now() - checkStarted, error: error || undefined };
     checks.push(check);
     appendFileSync(join(request.root, "harness", "model-trace.jsonl"), JSON.stringify({ kind: "precheck", ...check }) + "\n");
     if (error) break;
   }
-  evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { valid: !error, error, checks } }]);
-  process.stdout.write(JSON.stringify({ error, checks }));
+  evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { valid: !error, error, checks, proposalRequestId: request.process_request_id } }]);
+  process.stdout.write(JSON.stringify({ error, checks, precheck_request_id: requestId }));
   return;
 }
 const statePath = join(request.root, "harness", "runtime-state.json");
@@ -199,7 +213,9 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number;
   policyEvaluation?: { pass: number; hash: string; result?: Record<string, unknown> };
   reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number;
-  activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[] }; contextTokensPerByte?: number } : {};
+  activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[]; ownsPrecheck?: boolean };
+  lastEvolutionHandoff?: { unitId: number; changes: Array<{ kind: string; name: string; version: number; role?: string; summary: string; retired?: boolean }> };
+  contextTokensPerByte?: number } : {};
 const requestId = randomUUID();
 if (request.op === "propose") await evolutionSystem.input({ ...request, unitId: evolutionSystem.continuity.snapshot().unitId + 1 });
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
@@ -292,9 +308,9 @@ let modelCalls = 0;
 let consults = 0;
 let projectedChars = 0;
 const usage: unknown[] = [];
-if (request.op !== "settle") writeFileSync(attemptPath, JSON.stringify({ model_calls: 0, usage }));
+if (request.op !== "settle" && request.op !== "refresh_policy") writeFileSync(attemptPath, JSON.stringify({ model_calls: 0, usage }));
 let settlement = state.settlement;
-if (prime.p3 && request.op !== "propose" && request.feedback && Number(request.pass_result?.pass ?? -1) !== state.pass) {
+if (prime.p3 && request.op !== "propose" && request.op !== "refresh_policy" && request.feedback && Number(request.pass_result?.pass ?? -1) !== state.pass) {
   const feedback = request.feedback;
   const baseResult: PassResult = request.pass_result ?? { pass: Number(feedback.iteration ?? 0) + 1,
     max_iterations: loop.max_iterations ?? 3, executed: 1, new_states: feedback.improved === true ? 1 : 0,
@@ -312,7 +328,7 @@ if (prime.p3 && request.op !== "propose" && request.feedback && Number(request.p
   state.settlement = settlement;
 }
 
-if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== request.pass_result.pass) {
+if (request.op !== "propose" && request.op !== "refresh_policy" && request.pass_result && state.evaluatedPass !== request.pass_result.pass) {
   const result = request.pass_result;
   const valid = request.feedback?.valid === true && result.failures === 0 && result.executed > 0;
   const pending = histories.propose.some(message => message.cycle_id === `candidate-${state.cycle}` && message.role === "assistant");
@@ -345,7 +361,10 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
       text: proof.witness || "check returned a counterexample", step: result.pass, sourceRef: `events.jsonl#${event.seq}`,
       evidenceRefs: proof.evidenceRefs, refutes: [`memory/${memory.name}@v${memory.version}`] });
   }
-  evolutionSystem.close(request);
+  const outcome = evolutionSystem.close(request);
+  settlement = { ...settlement, components: outcome.domainFacts?.components ?? [] };
+  state.settlement = settlement;
+  recordProcess({ type: "settlement", unitId: outcome.unitId, components: outcome.domainFacts?.components ?? [] });
   const trial = evolutionSystem.trials.current();
   if (trial && trial.status !== "trial") {
     appendFileSync(tracePath, JSON.stringify({ kind: "orchestration_trial", verdict: trial.status, source: trial }) + "\n");
@@ -354,7 +373,7 @@ if (request.op !== "propose" && request.pass_result && state.evaluatedPass !== r
   state.evaluatedPass = result.pass;
 }
 writeFileSync(statePath, JSON.stringify(state));
-if (request.op === "settle") {
+if (request.op === "settle" || request.op === "refresh_policy") {
   let domainPolicy: Record<string, unknown> | undefined;
   const activeOrchestration = carrierEnabled("orchestration") ? evolutionSystem.live().find(item => item.kind === "orchestration" && isExecutablePolicy(item.body)) : undefined;
   if (request.pass_result) {
@@ -378,7 +397,7 @@ if (request.op === "settle") {
           consecutiveFailures: diagnostics.stagnation.consecutiveInvalidUnits,
           openUncheckedFindings: diagnostics.epistemicGaps.openQuestionCount, noProgressStreak: noProgress },
         domainFacts: options.domainFacts(request, noProgress) };
-      const evaluated = await evolutionSystem.evaluatePolicy({ kind: "unit_closed", id: pass, signals }, {
+      const evaluated = await evolutionSystem.evaluatePolicy({ kind: request.op === "refresh_policy" ? "scope_changed" : "unit_closed", id: pass, signals }, {
         source: activeOrchestration, view,
         bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
           maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 },
@@ -388,7 +407,8 @@ if (request.op === "settle") {
       if (activeOrchestration && !evaluated.fallback) {
         state.activeUse = { source: { kind: "orchestration", name: activeOrchestration.name, version: activeOrchestration.version, hash },
           refs: [...effective.use.memory, ...effective.use.skill, ...effective.use.prompt, ...effective.use.tools.componentAllow, ...effective.use.subagent.offer],
-          preflightTools: effective.guards?.preflightTools };
+          preflightTools: effective.guards?.preflightTools,
+          ownsPrecheck: effective.controls?.precheckTools !== undefined || Boolean(effective.guards?.preflightTools?.length) };
         domainPolicy = { flow: effective.flow, guards: effective.guards, evolution: effective.evolution, controls: effective.controls ?? {}, source: activeOrchestration.name, version: activeOrchestration.version };
         components.recordInvocation("orchestration", activeOrchestration.name, 0, pass, { ok: true });
       } else {
@@ -405,10 +425,12 @@ if (request.op === "settle") {
         && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= 2));
       const due = evaluated.due && (!defaultEvents || evolutionSystem.log.list().some(event => event.kind === "input") && matched.length > 0);
       const scheduled = due && evaluated.reviewRounds > 0 && request.review_available !== false
-        && (request.remaining_model_calls ?? 1) > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
-      state.reviewSchedule = { scheduled, due, source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
-        matched_events: matched, maxRounds: evaluated.reviewRounds };
-      state.reviewRoundsRemaining = scheduled ? evaluated.reviewRounds : 0;
+        && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
+      if (request.op === "settle") {
+        state.reviewSchedule = { scheduled, due, source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
+          matched_events: matched, maxRounds: evaluated.reviewRounds };
+        state.reviewRoundsRemaining = scheduled ? evaluated.reviewRounds : 0;
+      }
       state.policyEvaluation = { pass, hash, result: domainPolicy };
     }
   }
@@ -430,7 +452,7 @@ const carrierGuide = ([
     name: "describe_expected_evidence", body: "Frame each candidate around the evidence its result would provide.", summary: "Frame candidate proposals" },
   { kind: "memory", layer: "L2", use: "Carry observations, hypotheses, or decisions into later attempts. The body appears in the active harness context and can be read by name.",
     name: "score_fields", body: "The evaluator reports validity and score separately.", summary: "Record score fields" },
-  { kind: "skill", layer: "L3", use: "Package a procedure or a local strategy for a focused part of the task. The body can describe steps and how to choose among them. The candidate turn can apply it to an input via run_skill.",
+  { kind: "skill", layer: "L3", use: "Package a procedure or a local strategy for a focused part of the task. The index is shown in context; read the body by name when needed, then apply it to a concrete decision.",
     name: "compare_trials", body: "Compare valid trials under comparable conditions. When the results reflect several changes at once, propose a follow-up that varies one factor.", summary: "Compare trials and choose a follow-up" },
   { kind: "tool", layer: "L1", use: "Run a deterministic operation from a candidate turn via run_tool. The body is a Python function from a JSON object to a JSON value.",
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
@@ -477,13 +499,16 @@ const decisionFacts = [
   `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
   `phase=${graph.phase}`,
   `no_progress_streak=${state.noProgress ?? 0}`,
-  `remaining_model_calls=${request.remaining_model_calls ?? 1}`,
+  `remaining_model_calls=${request.remaining_model_calls === null ? "unmetered" : request.remaining_model_calls ?? 1}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
 ].join("; ");
+const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
+  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Prefer leveraging active harness capabilities (auto-running checkers/digests, callable workspace tools, verified memories, indexed skills, and active policy) instead of rewriting repeated checks or parsing from scratch. When repeating validation, extraction, or analysis across attempts, encapsulating it into a reusable component (@tool or reflect_component) is available when reuse justifies the effort; creating nothing remains valid when unnecessary."
+  : "";
 const system = request.op === "propose"
-  ? `You are optimizing a candidate program that implements the task interface.\n${candidateFormat}${actionGuide}`
+  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work.
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose.
 
 Review inputs:
 - Task describes the objective and candidate interface.
@@ -525,7 +550,28 @@ const memoryEvidence = (item: Component) => item.kind === "memory" ? {
   verify: item.verify,
   proof: item._host?.proof,
 } : {};
-const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${item.kind === "memory" ? `; verification=${memoryEvidence(item).verification}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.body}`).join("\n\n");
+const mountTag = (item: Component) => {
+  const role = item._host?.auto_scope?.role;
+  if (item.kind === "tool") {
+    if (role === "checker" || role === "preflight") return `auto-runs before submission; callable as ${item.name}({"code": ...}) in python_eval or run_tool`;
+    if (role === "digest") return "auto-runs on inputs/receipts -> Settled evidence index";
+    return `callable as ${item.name}(args) in python_eval or run_tool`;
+  }
+  if (item.kind === "skill") return "index only; read_component or run_skill on demand";
+  if (item.kind === "prompt") return "active in system instructions";
+  if (item.kind === "memory") return "active in context";
+  if (item.kind === "subagent") return "available via consult";
+  if (item.kind === "orchestration") return "active loop policy";
+  return "";
+};
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${item.kind === "memory" ? `; verification=${memoryEvidence(item).verification}` : ""}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const handoffItems = request.op === "propose" && state.lastEvolutionHandoff?.changes.length
+  ? state.lastEvolutionHandoff.changes.filter(change => change.retired
+    || selected.some(item => item.kind === change.kind && item.name === change.name && item.version === change.version))
+  : [];
+const handoffBlock = handoffItems.length
+  ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; capabilities just prepared by self-evolution):\n${handoffItems.map(change => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"}`).join("\n")}\n\n`
+  : "";
 const settledContext = [evolutionSystem.continuity.render(), request.op === "evolve"
   ? JSON.stringify(evolutionSystem.diagnostics()) : renderDiagnosticSummary(evolutionSystem.diagnostics()),
   factLedger.render({ scope: "run", maxChars: 600 }), episodeStore.render(900, "history.jsonl")]
@@ -533,13 +579,17 @@ const settledContext = [evolutionSystem.continuity.render(), request.op === "evo
 const reviewFeedback = request.feedback ? Object.fromEntries(Object.entries(request.feedback)
   .filter(([key]) => key !== "action_receipts")) : undefined;
 let user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method?.body ?? "none"}.`
+  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
   : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 if (request.op === "propose" && request.feedback)
   user += `\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}`;
-if (request.op === "propose" && latestFailure)
+if (latestFailure) {
   user += `\n\nLatest failed evaluation (may differ from the current edit base):\n${JSON.stringify(latestFailure)}${evidenceSources.failed_candidate ? "\nQuery source failed_candidate for the exact submitted source." : ""}`;
+  const failedSource = evidenceSources.failed_candidate?.filter(row => row.field === "code")
+    .sort((a, b) => Number(a.char_offset) - Number(b.char_offset)).map(row => row.text).join("");
+  if (failedSource) user += `\n\nFailed candidate source:\n${failedSource.length <= 8000 ? failedSource : failedSource.slice(0, 4000) + "\n[Source truncated; read source failed_candidate for the complete submitted bytes.]"}`;
+}
 if (evidenceEnabled) user += `\n\nprocess_evidence:\n${JSON.stringify(evidenceIndex)}`;
 recordProcess({ type: "exposure", components: selected.map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash })),
   candidate: evidenceIndex.candidate });
@@ -552,7 +602,8 @@ state.projections[owner] = projection.state;
 projectedChars = projection.metrics.removedChars;
 if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warning}\n`);
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
-const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
+const allowAgentStop = request.allow_agent_stop !== false;
+const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
 const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
 const messages: ServeMessage[] = [systemMessage, ...priorMessages, { role: "user", content: user }];
 let historyStart = messages.length - 1;
@@ -573,7 +624,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   const contextLimit = request.context_window_tokens;
   const reserve = contextLimit == null ? 0 : Math.max(1024, Math.ceil(contextLimit / 100));
   const tokensPerByte = Math.max(1 / 3, state.contextTokensPerByte ?? 0);
-  const desiredOutput = Math.min(request.max_tokens, Math.max(2048, Math.floor(request.max_tokens * 0.75)));
+  const desiredOutput = request.max_tokens === null ? 2048 : Math.min(outputTokenLimit, Math.max(2048, Math.floor(outputTokenLimit * 0.75)));
   let providerInput = input;
   let omittedExchanges = 0;
   let compactedSources = 0;
@@ -614,7 +665,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       const episodes = episodeStore.render(1200, "history.jsonl");
       const summaryInput = [{ role: "system", content: SEMANTIC_COMPACTION_PROMPT },
         { role: "user", content: JSON.stringify(prefix.map(({ role, content }) => ({ role, content }))) }];
-      const canSummarize = modelCalls + 2 <= (request.remaining_model_calls ?? 1)
+      const canSummarize = modelCalls + 2 <= modelCallLimit
         && Math.ceil(Buffer.byteLength(JSON.stringify(summaryInput)) * tokensPerByte) + 2048 + reserve <= contextLimit;
       const compacted = await compactSemanticHistory({ messages: prefix, keepRecentBudget: 0, evidence, episodes,
         canSummarize, continuity: evolutionSystem.continuity, timeoutMs: Math.min(15000, request.timeout_ms ?? 15000),
@@ -634,15 +685,15 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   }
   const inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
   const inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
-  let outputLimit = contextLimit == null ? request.max_tokens : Math.min(request.max_tokens,
+  let outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit,
     Math.max(0, contextLimit - inputEstimate - reserve));
   if (scope === "compaction") outputLimit = Math.min(outputLimit, 1024);
-  const minOutput = Math.min(256, request.max_tokens);
+  const minOutput = Math.min(256, outputTokenLimit);
   if (outputLimit < minOutput)
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
   let contextRetried = false;
   for (let attempt = 0; ; attempt++) {
-    if (modelCalls >= (request.remaining_model_calls ?? 1)) throw Error("model call budget exhausted");
+    if (modelCalls >= modelCallLimit) throw Error("model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
     if (wallLeft <= 0) throw Error("wall time budget exhausted");
     modelCalls++;
@@ -659,8 +710,9 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       const url = new URL(`${apiBase}/chat/completions`);
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
-      const timeoutMs = Math.min(scope === "compaction" ? 15000 : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
-      const body = JSON.stringify({ model: request.model, messages: providerInput, max_tokens: outputLimit,
+      const timeoutMs = Math.min(scope === "compaction" ? 15000 : request.timeout_ms === null ? Infinity : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
+      const body = JSON.stringify({ model: request.model, messages: providerInput, stream: true,
+          ...(request.max_tokens !== null || scope === "compaction" || contextRetried ? { max_tokens: outputLimit } : {}),
           temperature: request.temperature ?? 0.7,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           ...(request.json_response && scope !== "compaction" ? { response_format: { type: "json_object" } } : {}) });
@@ -669,18 +721,60 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
           "Content-Length": Buffer.byteLength(body),
         } }, res => {
-          const chunks: Buffer[] = [];
-          res.on("data", chunk => chunks.push(Buffer.from(chunk)));
+          const status = res.statusCode ?? 0;
+          const streaming = status >= 200 && status < 300 && res.headers["content-type"]?.includes("text/event-stream");
+          const tracePhase = (kind: string) => appendFileSync(tracePath, JSON.stringify({ kind, request_id: requestId,
+            call: modelCalls, scope, status, elapsed_ms: Date.now() - started }) + "\n");
+          tracePhase("response_headers");
+          const message: Record<string, string> = {};
+          let pending = "", finishReason: string | undefined, streamUsage: unknown, done = false, received = false;
+          function fail(error: Error) {
+            clearTimeout(timer);
+            reject(error);
+            req.destroy();
+          }
+          res.setEncoding("utf8");
+          res.on("error", fail);
+          res.on("data", (chunk: string) => {
+            if (!received) { received = true; tracePhase("response_first_byte"); }
+            pending += chunk;
+            if (!streaming || done) return;
+            const lines = pending.split("\n");
+            pending = lines.pop()!;
+            try {
+              for (const line of lines) {
+                if (!line.startsWith("data:")) continue;
+                const data = line.slice(5).trim();
+                if (data === "[DONE]") {
+                  done = true;
+                  clearTimeout(timer);
+                  resolve({ status, text: JSON.stringify({ choices: [{ message, finish_reason: finishReason }], usage: streamUsage }) });
+                  res.destroy();
+                  return;
+                }
+                const event = JSON.parse(data);
+                if (event.error) throw Error("model returned a streaming error");
+                if (event.usage != null) streamUsage = event.usage;
+                const choice = event.choices?.find((item: { index?: number }) => (item.index ?? 0) === 0);
+                if (choice?.finish_reason != null) finishReason = choice.finish_reason;
+                for (const [key, value] of Object.entries(choice?.delta ?? {})) {
+                  if (["content", "reasoning_content", "reasoning", "thinking", "signature", "encrypted_content", "redacted"].includes(key)
+                    && typeof value === "string") message[key] = (message[key] ?? "") + value;
+                }
+              }
+            } catch (error) { fail(error as Error); }
+          });
           res.on("end", () => {
             clearTimeout(timer);
-            resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+            if (streaming && !done) { fail(Error("model stream ended before [DONE]")); return; }
+            if (!streaming) resolve({ status, text: pending });
           });
         });
-        const timer = setTimeout(() => {
+        const timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
           const error = new Error(`model request timed out after ${timeoutMs}ms`);
           error.name = "TimeoutError";
           req.destroy(error);
-        }, timeoutMs);
+        }, timeoutMs) : undefined;
         req.on("error", error => {
           clearTimeout(timer);
           reject(error);
@@ -696,9 +790,9 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         if (Number.isFinite(promptTokens) && promptTokens > 0) {
           state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
           writeFileSync(statePath, JSON.stringify(state));
-          const nextLimit = Math.min(request.max_tokens, Math.max(0, contextLimit - promptTokens - reserve));
+          const nextLimit = Math.min(outputTokenLimit, Math.max(0, contextLimit - promptTokens - reserve));
           if (!contextRetried && nextLimit >= minOutput && nextLimit < outputLimit
-              && modelCalls < (request.remaining_model_calls ?? 1)
+              && modelCalls < modelCallLimit
               && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
             outputLimit = nextLimit;
             contextRetried = true;
@@ -707,7 +801,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         }
       }
       if ((response.status === 429 || response.status >= 500) && attempt < retryCount
-          && modelCalls < (request.remaining_model_calls ?? 1)
+          && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
         await new Promise(resolve => setTimeout(resolve, Math.max(0, request.retry_delay_ms ?? 5000)));
         continue;
@@ -722,7 +816,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         || error instanceof Error && error.name === "TimeoutError";
       appendFileSync(tracePath, JSON.stringify({ kind: "request_error", request_id: requestId, call: modelCalls,
         scope, elapsed_ms: Date.now() - started, name: error instanceof Error ? error.name : "unknown", code }) + "\n");
-      if (retryable && attempt < retryCount && modelCalls < (request.remaining_model_calls ?? 1)
+      if (retryable && attempt < retryCount && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms - (Date.now() - runtimeStarted) > 0)) {
         await new Promise(resolve => setTimeout(resolve, Math.max(0, request.retry_delay_ms ?? 5000)));
         continue;
@@ -733,6 +827,9 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   }
   if (response.status < 200 || response.status >= 300) throw Error(`model HTTP ${response.status}: ${response.text.slice(0, 500)}`);
   const reply = JSON.parse(response.text) as { choices?: Array<{ finish_reason?: string; message?: Partial<ServeMessage> }>; usage?: unknown };
+  if (scope === "propose") for (const item of promptComponents)
+    evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "task", kind: "receipt",
+      payload: { component: item, intervention: true, injected: true } }]);
   usage.push(reply.usage);
   recordProcess({ type: "usage", call: modelCalls, scope, usage: reply.usage ?? null });
   const promptTokens = (reply.usage as { prompt_tokens?: unknown } | undefined)?.prompt_tokens;
@@ -745,9 +842,21 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   }
   return { ...reply.choices[0].message, finish_reason: reply.choices[0].finish_reason };
 }
+type HandoffChange = NonNullable<typeof state.lastEvolutionHandoff>["changes"][number];
+const evolveHandoffChanges: HandoffChange[] = [];
 async function applyComponentChanges(changes: unknown[]) {
   const published = await evolutionSystem.applyChanges(changes);
   const applied = published.map(({ kind, name, version }) => ({ kind, name, version }));
+  if (request.op === "evolve") {
+    for (const item of published) {
+      evolveHandoffChanges.push({
+        kind: item.kind, name: item.name, version: item.version,
+        ...(item._host?.auto_scope?.role ? { role: String(item._host.auto_scope.role) } : {}),
+        summary: item.summary ?? "",
+        ...(item.retired ? { retired: true } : {}),
+      });
+    }
+  }
   evolutionSystem.activate();
   const current = components.list("orchestration").find(admitted);
   const nextLoop = effectiveLoopSpec(current && !isExecutablePolicy(current.body) ? parseLoopSpec(current.body) : undefined);
@@ -759,7 +868,7 @@ async function applyComponentChanges(changes: unknown[]) {
 }
 let output: Record<string, unknown> = {};
 let truncationRecovered = false;
-let maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, request.remaining_model_calls ?? 1));
+let maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, modelCallLimit));
 let finalizationGranted = false;
 for (let turn = 0; turn < maxTurns; turn++) {
   const reply = await callModel(messages);
@@ -768,7 +877,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
   messages.push({ role: "assistant", content, reasoning_content, reasoning, thinking, signature, encrypted_content, redacted });
   checkpointHistory();
   if (reply.finish_reason === "length" && !content && !truncationRecovered && turn + 1 < maxTurns
-      && modelCalls < (request.remaining_model_calls ?? 1)) {
+      && modelCalls < modelCallLimit) {
     truncationRecovered = true;
     recoverySubmission = true;
     messages.push({ role: "user", content: request.op === "propose"
@@ -776,16 +885,27 @@ for (let turn = 0; turn < maxTurns; turn++) {
       : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; {"changes":[]} keeps the current harness.' });
     continue;
   }
-  if (!content) throw Error(`model ${request.op} returned no content (finish_reason=${reply.finish_reason ?? "unknown"}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`);
+  if (!content) {
+    const truncated = reply.finish_reason === "length";
+    const error = truncated
+      ? `model output truncated (finish_reason=length, model_calls_remaining=${Math.max(0, modelCallLimit - modelCalls)}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`
+      : `model ${request.op} returned no content (finish_reason=${reply.finish_reason ?? "unknown"}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`;
+    recordProcess({ type: "protocol_error", reason: truncated ? "output_truncated" : "empty_content",
+      error, call: modelCalls, model_calls_remaining: Math.max(0, modelCallLimit - modelCalls) });
+    throw Error(error);
+  }
   output = {};
   let formatError = "";
+  let jsonParsed = false;
   try {
     const jsonStart = content.indexOf("{");
     const jsonEnd = content.lastIndexOf("}");
     if (jsonStart < 0 || jsonEnd <= jsonStart) throw Error("model returned no JSON object");
     output = JSON.parse(content.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+    jsonParsed = true;
     options.normalizeCandidate(request, output);
     const stopping = parseAgentStop(output);
+    if (stopping && !allowAgentStop) throw Error("early search stop is disabled for this run");
     if (output.submission) recordProcess({ type: "scratch_submission", ...output.submission as object });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
@@ -800,7 +920,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
       declared: output.submit_scratch, error: formatError });
   }
   if (formatError && reply.finish_reason === "length" && !truncationRecovered
-      && turn + 1 < maxTurns && modelCalls < (request.remaining_model_calls ?? 1)) {
+      && turn + 1 < maxTurns && modelCalls < modelCallLimit) {
     truncationRecovered = true;
     recoverySubmission = true;
     messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? (pythonWorkspace ? "submission JSON using a scratch file reference and exact byte hash when available, otherwise minimal edits using the current source; keep the decision brief and do not request another action" : "minimal edits JSON using the current source; keep the decision brief and do not request another action") : "minimal JSON object with a changes array"}.` });
@@ -808,14 +928,22 @@ for (let turn = 0; turn < maxTurns; turn++) {
   }
   const action = output.action as Record<string, unknown> | undefined;
   if (formatError) {
+    if (!jsonParsed && reply.finish_reason === "length" && (modelCalls >= modelCallLimit
+        || (turn + 1 >= maxTurns && (finalizationGranted || maxTurns >= 8)))) {
+      const remaining = Math.max(0, modelCallLimit - modelCalls);
+      const error = `model output truncated (finish_reason=length, model_calls_remaining=${remaining}, reasoning_chars=${reply.reasoning_content?.length ?? 0})`;
+      recordProcess({ type: "protocol_error", reason: "output_truncated", error, parse_error: formatError, call: modelCalls,
+        model_calls_remaining: remaining });
+      throw Error(error);
+    }
     recordProcess({ type: "protocol_error", error: formatError, call: modelCalls });
     if (turn + 1 === maxTurns && !finalizationGranted && maxTurns < 8
-        && modelCalls < (request.remaining_model_calls ?? 1)
+        && modelCalls < modelCallLimit
         && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
       finalizationGranted = true;
       maxTurns++;
     }
-    if (turn + 1 >= maxTurns || modelCalls >= (request.remaining_model_calls ?? 1)) throw Error(formatError);
+    if (turn + 1 >= maxTurns || modelCalls >= modelCallLimit) throw Error(formatError);
     messages.push({ role: "user", content: request.op === "propose"
       ? `Candidate format feedback: ${formatError}.\n${candidateFormat}`
       : `Evolution format feedback: ${formatError}. Return one JSON object with a changes array. Each change needs an op, an allowed kind, name, and appropriate body/layer; {"changes":[]} is valid.` });
@@ -856,7 +984,9 @@ for (let turn = 0; turn < maxTurns; turn++) {
           if (activeUse && !activeUse.some(ref => ref.kind === item.kind && ref.name === item.name
               && ref.version === item.version && ref.hash === item.hash)) return [];
           if (item.kind === "orchestration" && item.format === POLICY_FORMAT) return [];
-          return [{ kind: item.kind, name: item.name, version: item.version, hash: item.hash, body: item.body, status: item.status ?? "active", ...memoryEvidence(item) }];
+          return [{ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
+            ...(item.kind === "skill" ? { summary: item.summary } : { body: item.body }),
+            status: item.status ?? "active", ...memoryEvidence(item) }];
         });
         if (activated.length) recordProcess({ type: "exposure", source: "reflect_component",
           components: activated.map(({ kind, name, version, hash }) => ({ kind, name, version, hash })) });
@@ -888,7 +1018,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
     if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "subagent unavailable" };
     else if (activeUse && !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) receipt = { error: "subagent is not offered by the active policy" };
     else if (consults >= (request.max_consults_per_evolution ?? 1)) receipt = { error: "subagent consult limit reached for this evolution review" };
-    else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
+    else if (modelCalls + 2 > modelCallLimit) receipt = { error: "model call budget exhausted" };
     else {
       const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
       consults++;
@@ -900,7 +1030,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
   } else if (action.op === "run_skill" && request.op === "propose" && carrierEnabled("skill")) {
     const item = components.current("skill", String(action.name));
     if (!item || !admitted(item) || !selected.some(ref => ref.kind === "skill" && ref.id === item.id) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
-    else if (modelCalls + 2 > (request.remaining_model_calls ?? 1)) receipt = { error: "model call budget exhausted" };
+    else if (modelCalls + 2 > modelCallLimit) receipt = { error: "model call budget exhausted" };
     else {
       const answer = await callModel([{ role: "system", content: item.body },
         { role: "user", content: `${request.task}\nCurrent candidate:\n${request.code}\n${String(action.input).slice(0, 1000)}` }], "run_skill");
@@ -999,13 +1129,13 @@ for (let turn = 0; turn < maxTurns; turn++) {
   recordProcess({ type: "action", action, receipt: action.op === "read_process_evidence" ? { error: receipt.error, next_offset: receipt.next_offset } : receipt,
     elapsed_ms: Date.now() - actionStarted, used: used.slice(usedBeforeAction) });
   receipts.push({ action, receipt });
-  const modelCallsLeft = Math.max(0, (request.remaining_model_calls ?? 1) - modelCalls);
+  const modelCallsLeft = Math.max(0, modelCallLimit - modelCalls);
   const actionTurnsLeft = Math.max(0, Math.min(maxTurns - turn - 1, modelCallsLeft));
   const submissionCallsLeft = !finalizationGranted && maxTurns < 8 && modelCallsLeft > actionTurnsLeft
     && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted) ? 1 : 0;
   messages.push({ role: "user", content: `Action receipt: ${JSON.stringify(receipt)}\nRemaining budget: ${JSON.stringify({ model_calls_left: modelCallsLeft, action_turns_left: actionTurnsLeft, submission_calls_left: submissionCallsLeft })}` });
   if (turn + 1 === maxTurns && !finalizationGranted && maxTurns < 8
-      && modelCalls < (request.remaining_model_calls ?? 1)
+      && modelCalls < modelCallLimit
       && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
     finalizationGranted = true;
     maxTurns++;
@@ -1031,7 +1161,7 @@ if (output.action) {
 }
 checkpointHistory();
 
-const stopped = parseAgentStop(output);
+const stopped = allowAgentStop ? parseAgentStop(output) : null;
 if (stopped) {
   delete state.recovery;
   appendFileSync(tracePath, JSON.stringify({ kind: "agent_stop", op: request.op, ...stopped }) + "\n");
@@ -1044,6 +1174,23 @@ if (request.op === "evolve") {
   const changes = output.changes;
   if (!Array.isArray(changes)) throw Error("evolution must return a changes array");
   const { applied, nextLoop } = await applyComponentChanges(changes);
+  for (const ref of requestPublishedTools.values()) {
+    if (evolveHandoffChanges.some(c => c.kind === "tool" && c.name === ref.name && c.version === ref.version)) continue;
+    const item = components.current("tool", ref.name);
+    if (item && item.version === ref.version) {
+      evolveHandoffChanges.push({
+        kind: item.kind, name: item.name, version: item.version,
+        ...(item._host?.auto_scope?.role ? { role: String(item._host.auto_scope.role) } : {}),
+        summary: item.summary ?? "",
+      });
+    }
+  }
+  if (evolveHandoffChanges.length > 0) {
+    state.lastEvolutionHandoff = {
+      unitId: request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId,
+      changes: evolveHandoffChanges,
+    };
+  }
   if (output.continue !== true) {
     transcript.push({ role: "cycleResult", cycle_id: cycleId, valid: true, executed: 1,
       content: JSON.stringify({ applied }) });
@@ -1053,9 +1200,9 @@ if (request.op === "evolve") {
   state.lastReviewUnit = request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId;
   state.reviewRoundsRemaining = Math.max(0, (state.reviewRoundsRemaining ?? adapter.describe().defaultEvolution?.maxRounds ?? 10000) - 1);
   const continuing = output.continue === true && state.reviewRoundsRemaining > 0
-    && modelCalls < (request.remaining_model_calls ?? 1) && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
+    && modelCalls < modelCallLimit && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
   state.reviewSchedule = { scheduled: continuing, due: output.continue === true, source: "review_continuation", matched_events: [], maxRounds: state.reviewRoundsRemaining };
-  evolutionSystem.append([{ unitId: state.lastReviewUnit, actor: "review", kind: "review", payload: { completed: true, changes: applied.length } }]);
+  evolutionSystem.append([{ unitId: state.lastReviewUnit, actor: "review", kind: "review", payload: { completed: true, changes: applied.length, elapsed_ms: Date.now() - runtimeStarted } }]);
   process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
 } else {
   process.stdout.write(JSON.stringify({ code: output.code, submission: output.submission, process_request_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));

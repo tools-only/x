@@ -55,7 +55,7 @@ export class ContinuityStateStore {
       if (!payload.valid) {
         this.state.operational.latestFailure = { unitId, summary, provenance, sourceRef,
           artifactRef: typeof payload.artifactRef === "string" ? payload.artifactRef : undefined };
-        this.sources.facts.record({ scope: "run", kind: "failure", key: `receipt_${event.seq}`, text: summary, step: event.seq, sourceRef });
+        this.sources.facts.record({ scope: "run", kind: "failure", key: `unit_${unitId}_${provenance}`, text: summary, step: event.seq, sourceRef });
       }
     }
     if (event.kind === "input" && typeof payload.goalSummary === "string") this.state.operational.goalSummary = payload.goalSummary;
@@ -90,8 +90,16 @@ export class ContinuityStateStore {
     this.state.operational.digests = [...this.state.operational.digests.filter(item => item.componentRef !== componentRef), { componentRef, output, updatedSeq }];
     this.save();
   }
+  private renderedState(): ContinuityState {
+    const state = this.snapshot();
+    const { latestAuthoritativeOutcome: outcome, latestFailure: failure } = state.operational;
+    if (outcome && failure && !failure.artifactRef && outcome.unitId === failure.unitId
+      && outcome.summary === failure.summary && outcome.provenance === failure.provenance && !outcome.valid)
+      delete state.operational.latestFailure;
+    return state;
+  }
   anchors(): string {
-    return JSON.stringify({ continuity: this.state,
+    return JSON.stringify({ continuity: this.renderedState(),
       facts: this.sources.facts.list().sort((a, b) => {
         const priority = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
         return priority[a.kind] - priority[b.kind] || b.step - a.step;
@@ -115,7 +123,7 @@ export class ContinuityStateStore {
     ];
     const entries = [
       { prefix: `state ${JSON.stringify({ unitId: this.state.unitId, lastEventSeq: this.state.lastEventSeq, stateRef: this.filePath })} `, text: "" },
-      ...[this.state.operational.latestAuthoritativeOutcome, this.state.operational.latestFailure].filter(Boolean)
+      ...[this.state.operational.latestAuthoritativeOutcome, this.renderedState().operational.latestFailure].filter(Boolean)
         .map(item => ({ prefix: JSON.stringify({ ...item, summary: undefined }) + " ", text: item!.summary })),
       ...groups.flatMap(group => group.slice(0, 1)), ...groups.flatMap(group => group.slice(1)),
     ];

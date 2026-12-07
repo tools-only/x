@@ -82,7 +82,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const recordProcess = (event: Record<string, unknown>) => {
     writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
-      : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure" : undefined;
+      : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
+      : event.type === "component_injection" ? "receipt" : undefined;
     if (kind) {
       const component = event.kind && event.name && event.version ? components.read(event.kind as Kind, String(event.name), Number(event.version)) : undefined;
       system.append([{ unitId: system.continuity.snapshot().unitId, actor: event.actor === "task_child" ? "task_child" : evolutionController ? "review" : "task",
@@ -272,6 +273,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           return output;
         } },
     ];
+    const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
     evolutionController = new AbortController();
     const started = Date.now();
     let review;
@@ -280,7 +282,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
         systemPrompt: ADAPT_PROMPT, dossier, tools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
     } finally { evolutionController = undefined; }
-    writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({ sequence: boundary.sequence, ...review }));
+    const changedComponents = components.list().flatMap(item => {
+      const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
+      if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
+      const role = roleOf(item);
+      return [{ kind: item.kind, name: item.name, version: item.version,
+        ...(role ? { role: String(role) } : {}),
+        summary: (item.summary ?? "").slice(0, 120),
+        ...(item.retired ? { retired: true } : {}) }];
+    });
+    writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({ sequence: boundary.sequence, ...review, changed_components: changedComponents }));
     writeFileSync(reviewsPath, JSON.stringify({ sequence: boundary.sequence, elapsed_ms: Date.now() - started, ...review }) + "\n", { flag: "a" });
   };
   const restorePythonState = async () => {
@@ -681,10 +692,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
+      role: Type.Optional(Type.Union([Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"), Type.Literal(""), Type.Null()])),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     async execute(_id, args) {
       try {
+        if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(args.role)))
+          throw new Error("invalid tool role");
         if (args.op === "retire" && args.kind !== "orchestration") throw new Error("retire is only available for orchestration");
         if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
         if (args.kind === "tool" && reserved.includes(args.name))
@@ -715,10 +729,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(restored?.body ?? args.body ?? "") });
         system.activate();
         if (item.kind === "tool") {
-          const role = roleOf(restoredTool ?? previousTool ?? {});
-          components.refreshHostMeta("tool", item.name, { binding_state: "bound",
+          const previousHost = (restoredTool ?? previousTool)?._host;
+          const role = Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {});
+          components.refreshHostMeta("tool", item.name, { ...previousHost, binding_state: "bound",
             binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
-            auto_scope: role ? { role } : undefined });
+            auto_scope: { ...previousHost?.auto_scope, role } });
         }
         components.recordChange(item.kind, item.name, cycle, cycle);
         recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
@@ -778,22 +793,44 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const active = components.list();
     const scheduleComponent = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
     const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) && !isExecutablePolicy(scheduleComponent!.body) ? scheduleComponent!.body : ""))}`;
-    const inline = scheduleContext + "\n" + active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
-      && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory.some(ref => ref.name === item.name && ref.version === item.version)
-        : activePolicy.use.prompt.some(ref => ref.name === item.name && ref.version === item.version))))
+    const injected = active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
+      && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
+        .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
+    const inline = scheduleContext + "\n" + injected
       .map(item => `${item.kind.toUpperCase()} ${item.name} v${item.version}: ${item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body}`).join("\n");
     const candidates = prime[1] ? active.filter(item => item.kind === "memory" && item.status === "probation")
       .map(item => `MEMORY ${item.name} v${item.version} (candidate, verify against current public evidence before use): ${item.body.slice(0, 1800)}${item.body.length > 1800 ? "\n[Truncated; read_component for full body]" : ""}`).join("\n") : "";
     const index = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item))
-      .map(item => `${item.kind}/${item.name}@v${item.version}: ${item.summary}`).join("\n");
+      .map(item => {
+        const role = roleOf(item);
+        const mode = item.kind === "tool"
+          ? (role === "digest" ? " [auto-runs on input/receipt]"
+            : role === "checker" || role === "preflight" ? " [auto-runs before submission]"
+            : " [callable in python]")
+          : item.kind === "skill" ? " [read_component or harness.run_skill on demand]" : "";
+        return `${item.kind}/${item.name}@v${item.version}${mode}: ${item.summary}`;
+      }).join("\n");
+    const latestAdaptPath = resolve(root, "evolution-latest.json");
+    const latestAdapt = existsSync(latestAdaptPath) ? JSON.parse(readFileSync(latestAdaptPath, "utf8")) as {
+      sequence?: number; decision?: string; note?: string; mutations?: string[];
+      changed_components?: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
+    } : undefined;
+    const adaptChanges = (latestAdapt?.changed_components ?? []).filter(change => change.retired
+      || active.some(item => item.kind === change.kind && item.name === change.name && item.version === change.version && eligible(item)));
+    const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0)
+      ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
+        latestAdapt.note ? `note=${latestAdapt.note.slice(0, 120)}` : "",
+        ...adaptChanges.map(change => `${change.kind}/${change.name}@v${change.version}${change.role ? `[role=${change.role}]` : ""}${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`),
+      ].filter(Boolean).join("; ")}`
+      : "";
     const review = active.filter(item => item.status === "probation" || item.status === "contradicted" || item.status === "semantic_suspect")
       .map(item => `${item.kind}/${item.name}@v${item.version}: ${item.status}; read_component for evidence or revision`).join("\n");
-    for (const item of active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
-      && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt).some(ref => ref.name === item.name && ref.version === item.version)))) {
+    for (const item of injected) {
       components.recordRead(item.kind, item.name, cycle, cycle);
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
+      recordProcess({ type: "component_injection", kind: item.kind, name: item.name, version: item.version, injected: true, intervention: true });
     }
-    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the

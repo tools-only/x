@@ -19,7 +19,69 @@ class AttrDict(dict):
     __getattr__ = dict.__getitem__
 
 
+def legacy_algorithm(**kwargs: object) -> AttrDict:
+    return AttrDict({
+        "python_workspace": False,
+        "paired_evaluation": False,
+        "reasoning_projection": False,
+        "evolution_schedule": "periodic",
+        "allow_agent_stop": True,
+        "max_turns": 4,
+        **kwargs,
+    })
+
+
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_null_limits_reach_provider_without_output_cap_or_watchdog(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [{"message": {"content": '{"code":"candidate"}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("baseline")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(iterations=1, max_model_calls=None, max_wall_seconds=None,
+                    evolution_schedule="in_task"),
+                llm=AttrDict(api_key="scripted", model="scripted", max_tokens=None, timeout=None,
+                    api_base=f"http://127.0.0.1:{server.server_port}"))
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": 1})
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                asyncio.run(runner.run(task))
+            finally:
+                server.shutdown()
+                thread.join()
+            self.assertEqual(len(requests), 1)
+            self.assertNotIn("max_tokens", requests[0])
+            result = json.loads((root / "run/result.json").read_text())
+            self.assertTrue(result["completed"])
+            self.assertEqual(result["evaluated_candidates"], 1)
+            self.assertIsNone(runner._runtime_timeout({"op": "propose", "timeout_ms": None}))
+
     def test_history_projection_keeps_latest_oversized_decision_and_complete_records(self):
         import importlib
         from unittest.mock import patch
@@ -65,7 +127,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_candidate_attempts=2, max_model_calls=2,
+                algorithm=legacy_algorithm(iterations=2, max_candidate_attempts=2, max_model_calls=2,
                     evolution_schedule="in_task", paired_evaluation=True),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=500))
             task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
@@ -116,7 +178,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=4, max_candidate_attempts=2, evolution_schedule="events"),
+                algorithm=legacy_algorithm(iterations=2, max_model_calls=4, max_candidate_attempts=2, evolution_schedule="events"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=500))
 
             def evaluate(path):
@@ -186,17 +248,32 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(response.returncode, 0, response.stderr)
                 output = json.loads(response.stdout)
                 self.assertEqual(output["receipts"][0]["receipt"]["applied"][0]["version"], 1)
-                self.assertIn("Check the public result", output["receipts"][0]["receipt"]["activated"][0]["body"])
+                self.assertNotIn("body", output["receipts"][0]["receipt"]["activated"][0])
                 self.assertIn("skill/validate@v1", output["used"])
                 self.assertNotIn("tool/identity@v1", output["used"])
                 evidence = [json.loads(line) for line in (Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines()]
                 activation = next(row for row in evidence if row.get("type") == "exposure" and row.get("source") == "reflect_component")
                 self.assertEqual(next(ref for ref in activation["components"] if ref["kind"] == "tool")["name"], "identity")
                 self.assertNotIn("skill/validate@v1", next(row for row in evidence if row.get("type") == "action")["used"])
-                self.assertIn("Check the public result", output["receipts"][1]["receipt"]["body"])
+                self.assertNotIn("Check the public result", requests[1]["messages"][-1]["content"])
+                self.assertNotIn("Check the public result", json.dumps(output["receipts"][0]["receipt"]))
+                self.assertIn("Check the public result", json.dumps(requests[2]))
                 self.assertEqual(output["receipts"][2]["receipt"]["applied"][0]["version"], 2)
                 self.assertEqual(output["receipts"][3]["receipt"]["error"], "component unavailable")
                 self.assertEqual(output["code"], "candidate")
+                settlement = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "settle", "root": temporary, "task": "test", "history": "",
+                        "feedback": {"valid": True, "score": 1},
+                        "pass_result": {"pass": 1, "executed": 1, "failures": 0, "new_states": 1,
+                            "completed": False, "no_progress": False, "surprises": 0, "facts": []}}),
+                    text=True, capture_output=True, timeout=20)
+                self.assertEqual(settlement.returncode, 0, settlement.stderr)
+                facts = json.loads(settlement.stdout)["settlement"]["components"]
+                skill = next(ref for ref in facts if ref["kind"] == "skill" and ref["version"] == 1)
+                self.assertEqual(skill["interventions"], 1)
+                self.assertTrue(skill["shown"])
+                evidence = [json.loads(line) for line in (Path(temporary)/"harness/process-evidence.jsonl").read_text().splitlines()]
+                self.assertEqual(next(row for row in evidence if row.get("type") == "settlement")["components"], facts)
         finally:
             server.shutdown(); server.server_close(); thread.join()
 
@@ -738,7 +815,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=5, max_model_calls=20, evolution_schedule=schedule),
+                    algorithm=legacy_algorithm(iterations=5, max_model_calls=20, evolution_schedule=schedule),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 calls = []
                 proposals = 0
@@ -751,6 +828,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         return {"domain_policy": {"evolution": policy}, "review_schedule": {
                             "scheduled": decisions[index], "due": decisions[index], "source": "scripted_core",
                             "matched_events": ["invalid"] if index == 2 else ["no_progress"] if index == 4 else []}}
+                    if payload["op"] == "refresh_policy":
+                        return {"domain_policy": {"controls": {"editMode": "rewrite"}}}
                     attempt = root / "run/harness/runtime-attempt.json"
                     attempt.parent.mkdir(parents=True, exist_ok=True)
                     attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
@@ -770,6 +849,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 with patch.object(runner, "_runtime", side_effect=runtime):
                     asyncio.run(runner.run(task))
                 self.assertEqual([c["feedback"]["iteration"] for c in calls if c["op"] == "evolve"], expected)
+                self.assertEqual([c["feedback"]["iteration"] for c in calls if c["op"] == "refresh_policy"], expected)
+                for index, call in enumerate(calls):
+                    if call["op"] == "refresh_policy":
+                        next_proposal = next(c for c in calls[index + 1:] if c["op"] == "propose")
+                        self.assertEqual(next_proposal["edit_mode"], "rewrite")
+                for review in [c for c in calls if c["op"] == "evolve" and c["feedback"]["iteration"] == 2]:
+                    self.assertEqual(review.get("failed_candidate_code"), "2")
                 self.assertEqual([c["feedback"]["iteration"] for c in calls if c["op"] == "settle"], list(range(6)))
                 second_input = [c for c in calls if c["op"] == "propose"][1]["history"]
                 projected = [json.loads(line) for line in second_input.splitlines()]
@@ -803,7 +889,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner=algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root=root
             runner.cfg=AttrDict(run=AttrDict(output_dir=str(root/"run")),
-                algorithm=AttrDict(iterations=4,max_model_calls=10,evolution_schedule="events"),
+                algorithm=legacy_algorithm(iterations=4,max_model_calls=10,evolution_schedule="events"),
                 llm=AttrDict(api_key="scripted",model="scripted",api_base="http://unused",max_tokens=100))
             calls=[];evaluations=[]
             def runtime(payload,_env):
@@ -854,7 +940,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=3, evolution_arm="full"),
+                algorithm=legacy_algorithm(iterations=2, max_model_calls=3, evolution_arm="full"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
             calls: list[dict] = []
             evaluations: list[str] = []
@@ -867,13 +953,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                         **({} if first else {"precheckTools": ["guard"]})},
                         "guards": {"preflightTools": [{"name": "guard"}]} if first else {}, "evolution": {"everyNUnits": 0}}}
                 if payload["op"] == "precheck":
-                    return {"error": "unsafe candidate" if payload["code"] == "2" else ""}
+                    return {"error": "unsafe candidate" if payload["code"] == "2" else "", "checks": [{"name": "guard", "version": 1}], "precheck_request_id": "check-" + payload["code"]}
                 if payload["op"] == "evolve":
                     self.fail("disabled evolution should not consume a model call")
                 attempt = root / "run/harness/runtime-attempt.json"
                 attempt.parent.mkdir(parents=True, exist_ok=True)
                 attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
-                return {"code": str(len([call for call in calls if call["op"] == "propose"]))}
+                return {"code": str(len([call for call in calls if call["op"] == "propose"])), "process_request_id": "proposal-fixture"}
 
             def evaluate(path: Path) -> dict:
                 evaluations.append(path.read_text())
@@ -887,6 +973,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertEqual([call["edit_mode"] for call in calls if call["op"] == "propose"], ["patch", "patch"])
             self.assertEqual([call["code"] for call in calls if call["op"] == "precheck"], ["1", "2"])
             self.assertTrue(all(call["prime_p1"] for call in calls if call["op"] == "precheck"))
+            self.assertEqual([call.get("process_request_id") for call in calls if call["op"] == "precheck"], ["proposal-fixture", "proposal-fixture"])
+            self.assertEqual([call["feedback"].get("precheck_request_id") for call in calls if call["op"] == "settle"], [None, "check-1", "check-2"])
             result = json.loads((root / "run/result.json").read_text())
             self.assertEqual(result["model_calls"], 2)
             self.assertEqual(result["best_score"], 1)
@@ -908,7 +996,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=2, evolution_arm="fixed"),
+                algorithm=legacy_algorithm(iterations=2, max_model_calls=2, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
             attempts = 0
 
@@ -954,7 +1042,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=3, max_model_calls=4, evolution_arm="fixed" if phase == "propose" else "full"),
+                    algorithm=legacy_algorithm(iterations=3, max_model_calls=4, evolution_arm="fixed" if phase == "propose" else "full"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 def runtime(payload, _env):
                     if payload["op"] == "settle": return {"review_schedule": {"scheduled": payload["review_available"]}}
@@ -1011,7 +1099,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     runner = CognitiveHarnessAlgorithm.__new__(CognitiveHarnessAlgorithm)
                     runner.repo_root = root
                     runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                        algorithm=AttrDict(iterations=4, max_model_calls=6, max_turns=2, evolution_arm="fixed" if phase == "propose" else "full"),
+                        algorithm=legacy_algorithm(iterations=4, max_model_calls=6, max_turns=2, evolution_arm="fixed" if phase == "propose" else "full"),
                         llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=1000))
                     evaluations = []
                     def evaluate(path):
@@ -1056,7 +1144,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, max_model_calls=10, evolution_arm="fixed"),
+                    algorithm=legacy_algorithm(iterations=2, max_model_calls=10, evolution_arm="fixed"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 proposals = []
                 settlements = []
@@ -1105,7 +1193,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=2, max_model_calls=2, evolution_arm="fixed"),
+                algorithm=legacy_algorithm(iterations=2, max_model_calls=2, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=256))
             attempts = 0
 
@@ -1153,7 +1241,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=6, max_candidate_attempts=2, max_model_calls=10,
+                    algorithm=legacy_algorithm(iterations=6, max_candidate_attempts=2, max_model_calls=10,
                         max_consecutive_failures=10, evolution_arm="fixed"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
                 proposals = []
@@ -1196,7 +1284,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=6, max_candidate_attempts=0, max_model_calls=10, evolution_arm="fixed"),
+                algorithm=legacy_algorithm(iterations=6, max_candidate_attempts=0, max_model_calls=10, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100))
             def unexpected_runtime(payload, _env):
                 if payload["op"] == "settle":
@@ -1270,7 +1358,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=1, max_model_calls=3, evolution_arm="full"),
+                algorithm=legacy_algorithm(iterations=1, max_model_calls=3, evolution_arm="full"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=256))
             receipt = {"action": {"op": "read_component", "name": "missing"},
                 "receipt": {"error": "component unavailable"}}
@@ -1659,7 +1747,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
             runner.repo_root = root
             runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                algorithm=AttrDict(iterations=1, max_model_calls=1, evolution_arm="fixed"),
+                algorithm=legacy_algorithm(iterations=1, max_model_calls=1, evolution_arm="fixed"),
                 llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused",
                     max_tokens=32768, context_window_tokens=102400))
             proposals: list[dict] = []
@@ -1731,8 +1819,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
                     evaluate_program=lambda path: {"valid": 1, "combined_score": int(path.read_text())})
                 for configured_algo, expected_timeout_ms in (
-                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full"), 300000),
-                    (AttrDict(iterations=1, max_model_calls=2, evolution_arm="full", evolution_timeout=450), 450000),
+                    (legacy_algorithm(iterations=1, max_model_calls=2, evolution_arm="full"), 300000),
+                    (legacy_algorithm(iterations=1, max_model_calls=2, evolution_arm="full", evolution_timeout=450), 450000),
                 ):
                     runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                     runner.repo_root = root
@@ -2221,6 +2309,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = iter([
             {"changes": [{"op": "add", "kind": "skill", "name": "review", "body": "Review the candidate",
                 "summary": "review", "layer": "L3"}]},
+            {"action": {"op": "read_component", "kind": "skill", "name": "review"}},
             {"action": {"op": "run_skill", "name": "review", "input": "Find an improvement"}},
             None,
             {"code": "candidate"},
@@ -2266,10 +2355,14 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 invoke("evolve", feedback={"iteration": 0, "valid": True, "score": 1})
                 proposal = invoke("propose", code="old candidate")
                 self.assertEqual(proposal["code"], "candidate")
-                self.assertEqual(proposal["used"], ["skill/review@v1"])
-                self.assertEqual(proposal["receipts"][0]["receipt"], {"answer": "Review result"})
-                self.assertEqual(requests[2]["messages"][0]["content"], "Review the candidate")
-                self.assertNotIn("CHILD_PRIVATE_SKILL", json.dumps(requests[3]))
+                self.assertEqual(proposal["used"], ["skill/review@v1", "skill/review@v1"])
+                self.assertEqual(proposal["receipts"][0]["receipt"]["body"], "Review the candidate")
+                self.assertEqual(proposal["receipts"][1]["receipt"], {"answer": "Review result"})
+                self.assertNotIn("Review the candidate", json.dumps(requests[1]))
+                self.assertIn("skill/review", json.dumps(requests[1]))
+                self.assertIn("Review the candidate", json.dumps(requests[2]))
+                self.assertEqual(requests[3]["messages"][0]["content"], "Review the candidate")
+                self.assertNotIn("CHILD_PRIVATE_SKILL", json.dumps(requests[4]))
                 self.assertIn("CHILD_PRIVATE_SKILL", (Path(temporary) / "harness/model-trace.jsonl").read_text())
                 stats = json.loads((Path(temporary) / "harness" / "components" / "stats.json").read_text())
                 self.assertEqual(stats["skill/review"]["total"]["ok"], 1)
@@ -2418,7 +2511,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, python_workspace=True, max_model_calls=6),
+                    algorithm=legacy_algorithm(iterations=2, python_workspace=True, max_model_calls=6),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -2494,7 +2587,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
                 runner.repo_root = root
                 runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2, max_model_calls=5, python_workspace=True, evolution_schedule="in_task"),
+                    algorithm=legacy_algorithm(iterations=2, max_model_calls=5, python_workspace=True, evolution_schedule="in_task"),
                     llm=AttrDict(api_key="scripted", model="scripted", api_base=f"http://127.0.0.1:{server.server_port}", max_tokens=2000))
                 scored = []
                 def evaluate(path):
@@ -2535,6 +2628,12 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertFalse(any(event.get("type") == "bound_use" and event.get("request_id") == accepted["process_request_id"]
                     and event.get("sequence") < next(event["sequence"] for event in events
                         if event.get("type") == "action" and event.get("action", {}).get("op") == "run_tool") for event in events))
+                kernel_events = [json.loads(line) for line in (root / "run/harness/events.jsonl").read_text().splitlines()]
+                outcomes = [event for event in kernel_events if event["kind"] == "unit_outcome"]
+                blocked = next(event for event in outcomes if event["payload"]["provenance"] == "agent_precheck")
+                checker_facts = next(ref for ref in blocked["payload"]["domainFacts"]["components"] if ref["name"] == "nonempty_result")
+                self.assertEqual(checker_facts["interventions"], 1)
+                self.assertTrue(checker_facts["changed_action"])
                 self.assertEqual(len(requests), 5)
                 runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
                 for overrides in [{"prime_p1": False}, {"allowed_carriers": ["memory"]}, {"precheck_tools": []}]:
@@ -2602,7 +2701,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=2),
+                    algorithm=legacy_algorithm(iterations=2),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -2968,7 +3067,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=3, max_model_calls=6),
+                    algorithm=legacy_algorithm(iterations=3, max_model_calls=6),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -3166,7 +3265,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 script.parent.mkdir(parents=True)
                 script.write_text("0", encoding="utf-8")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=3),
+                    algorithm=legacy_algorithm(iterations=1, max_model_calls=3),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -3270,7 +3369,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 initial.parent.mkdir()
                 initial.write_text("0")
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=4),
+                    algorithm=legacy_algorithm(iterations=1, max_model_calls=4),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=1024))
 
@@ -3352,7 +3451,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     assertTrue = self.assertTrue
 
                 cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
-                    algorithm=AttrDict(iterations=1, max_model_calls=1, max_wall_seconds=40,
+                    algorithm=legacy_algorithm(iterations=1, max_model_calls=1, max_wall_seconds=40,
                         pi_cli=str(Path(__file__).resolve().parents[1] / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")),
                     llm=AttrDict(api_key="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
                         model="scripted", max_tokens=100, timeout=10, reasoning_effort="low"))
@@ -3368,6 +3467,243 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_propose_receives_cooperation_and_evolution_handoff(self) -> None:
+        requests: list[dict] = []
+        replies = iter([
+            {"finish_reason": "stop", "message": {"content": json.dumps({"code": "base_1"})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [
+                {"op": "add", "kind": "tool", "name": "my_tool", "body": 'def my_tool(args):\n    return {"ok": True}', "summary": "Validate candidate fast", "layer": "L4"},
+                {"op": "add", "kind": "skill", "name": "my_skill", "body": "Run checks carefully.", "summary": "Check before submit", "layer": "L3"},
+            ]})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"code": "base_2"})}},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [next(replies)], "usage": {"total_tokens": 5}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"root": temporary, "task": "test", "history": "valid baseline", "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 2048,
+                    "python_workspace": True, "remaining_model_calls": 4, "max_turns": 3}
+
+                def invoke(**payload: object) -> dict:
+                    result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({**base, **payload}), text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return json.loads(result.stdout)
+
+                invoke(op="propose", code="baseline", allowed_evolution_layers=[])
+                self.assertNotIn("self-evolution review share one goal", requests[0]["messages"][0]["content"])
+
+                invoke(op="evolve", feedback={"valid": True, "score": 1},
+                    pass_result={"pass": 1, "max_iterations": 2, "executed": 1, "new_states": 1,
+                        "failures": 0, "surprises": 0, "completed": False, "no_progress": False, "facts": ["valid"]})
+                self.assertIn("Latest evolution handoff", requests[1]["messages"][0]["content"])
+
+                invoke(op="propose", code="baseline", allowed_evolution_layers=["L1", "L2", "L3", "L4", "L5"])
+                propose_system = requests[2]["messages"][0]["content"]
+                propose_user = requests[2]["messages"][-1]["content"]
+                self.assertIn("self-evolution review share one goal", propose_system)
+                self.assertIn('role="digest" tool receives {raw,sequence,receipt?}', propose_system)
+                self.assertIn("Latest evolution handoff", propose_user)
+                self.assertIn("tool/my_tool@v1: Validate candidate fast", propose_user)
+                self.assertIn("skill/my_skill@v1: Check before submit", propose_user)
+                self.assertIn("callable as my_tool(args) in python_eval or run_tool", propose_user)
+                self.assertIn("index only; read_component or run_skill on demand", propose_user)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    @unittest.skipIf(sys.platform == "win32" and not os.environ.get("FRONTIER_CHECK_WSL_DISTRO"),
+        "sandboxed workspace requires WSL on Windows")
+    def test_executable_policy_inherits_workspace_checker_unless_precheck_overridden(self) -> None:
+        replies = iter([
+            {"finish_reason": "stop", "message": {"content": json.dumps({"action": {"op": "python_eval", "code": '@tool(layer="L4", role="checker")\ndef guard(args):\n    return {"ok": "bad" not in args["code"], "error": "rejected bad"}'}})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"code": "good"})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "add", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"}}};}'}]})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "revise", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"},controls:{precheckTools:[]}}};}'}]})}},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"choices": [next(replies)], "usage": {"total_tokens": 5}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                base = {"root": temporary, "task": "test", "history": "", "model": "scripted",
+                    "api_base": f"http://127.0.0.1:{server.server_port}", "max_tokens": 2048,
+                    "python_workspace": True, "remaining_model_calls": 4, "max_turns": 3}
+
+                def invoke(**payload: object) -> dict:
+                    result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                        input=json.dumps({**base, **payload}), text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return json.loads(result.stdout)
+
+                invoke(op="propose", code="baseline")
+                pass_one = {"pass": 1, "max_iterations": 2, "executed": 1, "new_states": 1,
+                    "failures": 0, "surprises": 0, "completed": False, "no_progress": False, "facts": []}
+                invoke(op="evolve", feedback={"valid": True, "score": 1}, pass_result=pass_one)
+                settled = invoke(op="settle", feedback={"valid": True, "score": 1}, pass_result=pass_one)
+                self.assertEqual(settled["domain_policy"]["source"], "policy")
+
+                inherited = invoke(op="precheck", code="bad")
+                self.assertEqual(inherited["error"], "rejected bad")
+                self.assertEqual(inherited["checks"][0]["name"], "guard")
+
+                pass_two = {**pass_one, "pass": 2}
+                invoke(op="evolve", feedback={"valid": True, "score": 1}, pass_result=pass_two)
+                invoke(op="settle", feedback={"valid": True, "score": 1}, pass_result=pass_two)
+                disabled = invoke(op="precheck", code="bad")
+                self.assertEqual(disabled["error"], "")
+                self.assertEqual(disabled["checks"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_allow_agent_stop_false_omits_stop_instruction_and_rejects_early_stop(self) -> None:
+        requests: list[dict] = []
+        replies = iter([
+            {"finish_reason": "stop", "message": {"content": json.dumps({"stop": True, "reason": "done", "evidence": ["x"]})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"code": "candidate_1"})}},
+        ])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                body = json.dumps({"choices": [next(replies)], "usage": {"total_tokens": 5}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations/frontier_engineering/runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "propose", "root": temporary, "task": "test", "history": "", "code": "base",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 1024, "max_turns": 3, "remaining_model_calls": 3, "allow_agent_stop": False}),
+                    text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["code"], "candidate_1")
+                self.assertNotIn('You may end the whole search with {"stop":true', requests[0]["messages"][0]["content"])
+                self.assertIn("early search stop is disabled for this run", requests[1]["messages"][-1]["content"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_algorithm_defaults_use_real_run_configuration(self) -> None:
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("1", encoding="utf-8")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(
+                run=AttrDict(output_dir=str(root / "run")),
+                algorithm=AttrDict(iterations=1),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100),
+            )
+            seen: list[dict[str, object]] = []
+            replies: list[bytes] = []
+
+            class FakeStdin:
+                def write(self, data: bytes) -> None:
+                    payload = json.loads(data.decode("utf-8"))
+                    seen.append(payload)
+                    if payload["op"] == "precheck":
+                        reply = {"error": "", "checks": []}
+                    elif payload["op"] == "settle":
+                        reply = {"review_schedule": {"scheduled": False}}
+                    else:
+                        reply = {"code": "2", "usage": [], "shown": [], "used": [], "receipts": []}
+                    replies.append((json.dumps(reply) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            class FakeStdout:
+                async def readline(self) -> bytes:
+                    return replies.pop(0) if replies else b""
+
+            class FakeProcess:
+                def __init__(self) -> None:
+                    self.stdin = FakeStdin()
+                    self.stdout = FakeStdout()
+                    self.returncode = 0
+
+                async def wait(self) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            async def fake_exec(*_args: object, **_kwargs: object) -> FakeProcess:
+                return FakeProcess()
+
+            task = types.SimpleNamespace(
+                NAME="scripted",
+                initial_program_path=lambda: initial,
+                evaluate_program=lambda _path: {"valid": 1, "combined_score": 2},
+            )
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+                asyncio.run(runner.run(task))
+            propose_payload = next(p for p in seen if p["op"] == "propose")
+            self.assertTrue(propose_payload["python_workspace"])
+            self.assertTrue(propose_payload["reasoning_projection"])
+            self.assertEqual(propose_payload["max_turns"], 6)
+            self.assertFalse(propose_payload["allow_agent_stop"])
+            settle_payload = next(p for p in seen if p["op"] == "settle")
+            self.assertEqual(settle_payload["default_evolution"]["mode"], "on_events")
 
 
 if __name__ == "__main__":

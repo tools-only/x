@@ -61,3 +61,23 @@ test("precheck attempts retain exact hashes and timing without overwriting autho
   assert.deepEqual(associated[0].scoreRange, [-2, -2]);
   assert.equal(associated[0].hash, "exact");
 });
+
+test("precheck receipts with proposalRequestId merge with the proposal exposure and evaluator outcome", () => {
+  const log = new core.EventLog(join(mkdtempSync(join(tmpdir(), "kernel-precheck-link-")), "events.jsonl"));
+  const ref = { kind: "tool", name: "guard", version: 1, hash: "h1" };
+  log.append({ unitId: 1, requestId: "propose-1", actor: "system", kind: "component_exposure", payload: { components: [ref] } });
+  log.append({ unitId: 1, requestId: "precheck-1", actor: "task", kind: "bound_use",
+    payload: { component: ref, proposalRequestId: "propose-1", ok: true } });
+  log.append({ unitId: 1, requestId: "precheck-1", actor: "system", kind: "receipt", provenance: "agent_precheck",
+    payload: { proposalRequestId: "propose-1", valid: true, checks: [{ ...ref, ok: true, elapsed_ms: 9 }] } });
+  log.append({ unitId: 1, requestId: "propose-1", actor: "system", kind: "receipt", provenance: "evaluator",
+    payload: { valid: true, score: 1.5 } });
+  const associated = log.associateComponents();
+  assert.equal(associated.length, 1);
+  assert.equal(associated[0].shownRequests, 1);
+  assert.equal(associated[0].exposedAttempts, 1);
+  assert.equal(associated[0].explicitUseAttempts, 1);
+  assert.equal(associated[0].precheckAttempts, 1);
+  assert.equal(associated[0].acceptedChecks, 1);
+  assert.deepEqual(associated[0].scoreRange, [1.5, 1.5]);
+});

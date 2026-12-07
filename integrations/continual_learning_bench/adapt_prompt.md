@@ -1,6 +1,6 @@
 ## Goal
 
-Review how the harness handled the completed CL-Bench episode. Improve a later related decision or reduce work that the task agent would otherwise repeat. ADAPT cannot take environment actions.
+Review how the harness handled the completed CL-Bench episode. Improve a later related decision or reduce work that the task agent would otherwise repeat. ADAPT cannot take environment actions. Your updated components and finish note are handed off to the next TASK turn as `Latest ADAPT handoff`, so write actionable summaries and prefer executable hooks/tools for recurring work.
 
 ## Review Inputs
 
@@ -28,7 +28,7 @@ A layer names the cognitive capability being improved (L1–L5). A carrier (`too
 
 ## Evolution Path
 
-Start with an observed error, repeated effort, or a finding that did not carry into a later decision. Check whether an existing component already covers it. If a change is worth making, choose its form and identify what it could change on the next relevant TASK turn. Use `scope="game"` for reuse across episodes in this run and `scope="level"` for episode-local material. A Python decorator uses `scope="run"` or `scope="episode"`.
+Start with an observed error, repeated effort, or a finding that did not carry into a later decision. Check whether an existing component already covers it. If a change is worth making, choose its form and identify what it could change on the next relevant TASK turn. Use canonical `scope="run"` (legacy `scope="game"` accepted) for reuse across episodes in this run and `scope="local"` (legacy `level`/`episode`) for episode-local material. A Python decorator uses `scope="run"` or `scope="local"` (`episode` accepted).
 
 - Memory and prompt enter later TASK context subject to lifecycle status. A memory can bind a public evidence check with `check:tool:<name>`.
 - A Python tool takes one JSON object and can be called by name in TASK. For a justified automatic public-input/receipt summary or draft check, declare `role="digest"` or `role="checker"` respectively. When practical, try the function on a small public sample.

@@ -1,7 +1,7 @@
 import type { Component, LayeredComponents } from "../arc_layered_components.ts";
 
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
-export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean };
+export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number };
 export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[] };
 export class TrialController {
   private active?: TrialState;
@@ -26,7 +26,7 @@ export class TrialController {
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
     const verdict = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
-      ? valid.length > 0 && (trial.baselineScore === undefined || scores.length > 0) ? "promoted" : "inconclusive" : undefined;
+      ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0 && (trial.baselineScore === undefined || scores.length > 0) ? "promoted" : "inconclusive" : undefined;
     this.active = verdict ? { ...trial, status: verdict } : trial;
     if (verdict && this.options.store) {
       this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, verdict);
@@ -38,7 +38,7 @@ export class TrialController {
       } else if (verdict === "inconclusive" && head?.version === trial.version && head.hash === trial.hash) {
         this.options.store.markStatus(trial.kind, trial.name, "probation");
       } else if (verdict === "promoted" && head?.version === trial.version && head.hash === trial.hash) {
-        this.options.store.markLibrary(trial.kind, trial.name);
+        this.options.store.markStatus(trial.kind, trial.name, "active");
       }
     }
     return { trial: this.active, ...(verdict ? { verdict } : {}) };

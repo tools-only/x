@@ -29,8 +29,11 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
   const groups = new Map<string, DiagnosticSnapshot["repetition"]["repeatedActionFingerprints"][number]>();
   for (const event of actions) {
     const payload = event.payload;
+    const action = payload.action && typeof payload.action === "object" ? payload.action as Record<string, unknown> : undefined;
     const fingerprint = typeof payload.fingerprint === "string" ? payload.fingerprint : createHash("sha256")
-      .update(JSON.stringify([payload.action, payload.code, payload.arguments])).digest("hex");
+      .update(JSON.stringify([action?.op ?? payload.action, action?.code ?? payload.code, action?.args ?? payload.arguments],
+        (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)).digest("hex");
     const group = groups.get(fingerprint) ?? { fingerprint, count: 0, totalElapsedMs: 0, sampleSeqs: [] };
     group.count++;
     if (typeof payload.elapsed_ms === "number") group.totalElapsedMs += payload.elapsed_ms;
@@ -69,11 +72,19 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
     unitId: events.at(-1)?.unitId ?? options.continuity.unitId,
     repetition: {
       repeatedActionFingerprints: [...groups.values()].filter(group => group.count > 1),
-      recentActions: actions.slice(-8).map(event => ({ seq: event.seq, action: String(event.payload.action ?? ""),
-        elapsedMs: typeof event.payload.elapsed_ms === "number" ? event.payload.elapsed_ms : undefined,
-        errorPreview: typeof event.payload.error === "string" ? event.payload.error.slice(0, 160) : undefined,
-        outputPreview: typeof event.payload.output === "string" ? event.payload.output.slice(0, 160) : undefined,
-        published: Array.isArray(event.payload.published) ? event.payload.published as string[] : undefined })),
+      recentActions: actions.slice(-8).map(event => {
+        const payload = event.payload;
+        const action = payload.action && typeof payload.action === "object" ? payload.action as Record<string, unknown> : undefined;
+        const receipt = payload.receipt && typeof payload.receipt === "object" ? payload.receipt as Record<string, unknown> : {};
+        const error = payload.error ?? receipt.error;
+        const output = payload.output ?? receipt.text;
+        const published = payload.published ?? receipt.published;
+        return { seq: event.seq, action: String(action?.op ?? payload.action ?? ""),
+          elapsedMs: typeof payload.elapsed_ms === "number" ? payload.elapsed_ms : undefined,
+          errorPreview: typeof error === "string" ? error.slice(0, 160) : undefined,
+          outputPreview: typeof output === "string" ? output.slice(0, 160) : undefined,
+          published: Array.isArray(published) ? published as string[] : undefined };
+      }),
     },
     stagnation: { noProgressStreak: streak(payload => payload.noProgress === true), consecutiveInvalidUnits: streak(payload => payload.valid === false),
       repeatedFailureSignatures: [...failures.values()].filter(group => group.count > 1) },

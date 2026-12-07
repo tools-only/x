@@ -102,6 +102,11 @@ test("host lifecycle activates policies at batch boundaries and enforces their s
   assert.equal(await handlers.settle({ id: 2 }), "stop");
   const context = await handlers.context({ messages: [] });
   assert.match(context.systemPrompt, /Check values/);
+  const injectedPrompt = system.log.list().filter(event => event.kind === "receipt" && event.payload.injected === true);
+  assert.equal(injectedPrompt.length, 1);
+  assert.equal((injectedPrompt[0].payload.component as any).name, "method");
+  assert.equal(injectedPrompt[0].payload.intervention, true);
+  assert.equal((system.close(system.continuity.snapshot().unitId).domainFacts?.components as any[]).find(item => item.name === "method")?.interventions, 1);
   assert.ok(handlers.tools.some((tool: any) => tool.name === "reflect_component"));
   const restored = core.createSelfEvolutionSystem({ adapter, runDir: root });
   assert.equal(restored.trials.current()?.name, "scheduler");

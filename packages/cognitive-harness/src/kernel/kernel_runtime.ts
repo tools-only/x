@@ -137,8 +137,10 @@ export function createSelfEvolutionSystem(options: {
       ...(verify ? { receipt: events.at(-1)?.payload ?? raw } : {}) };
     for (const item of live().filter(item => item.kind === "tool" && item._host?.auto_scope?.role === "digest" && toolAllowed(item))) {
       const result = await invoke(item, args);
-      if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output))
+      if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
+        append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } }]);
+      }
     }
     if (verify && (!options.allowedCarriers || options.allowedCarriers.includes("memory"))) {
       for (const memory of live().filter(item => item.kind === "memory" && Object.keys(item.verify ?? {}).length > 0)) {
@@ -161,7 +163,7 @@ export function createSelfEvolutionSystem(options: {
         const proved = store.current(memory.kind, memory.name);
         if (proved) syncLibraryCounterexample(proved);
         const [event] = append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck",
-          payload: { component: memory, proof } }]);
+          payload: { component: memory, proof, intervention: evidenceRefs.length > 0, changed_action: memory.status !== proved?.status } }]);
         if (outcome === "counterexample") facts.record({ scope: "run", kind: "refuted", key: `memory-${memory.name}`,
           text: proof.witness || "check returned a counterexample", step: event.seq, sourceRef: `events.jsonl#${event.seq}`,
           evidenceRefs, refutes: [`memory/${memory.name}@v${memory.version}:${memory.hash}`] });
@@ -192,11 +194,15 @@ export function createSelfEvolutionSystem(options: {
     receipt(raw: unknown) { return automatic(raw, append(options.adapter.onReceipt(raw)), true); },
     async evaluatePolicy(event: PolicyEvent, context?: typeof policyContext) {
       policyContext = context;
+      const previous = JSON.stringify(effective);
       const result = await policies.evaluate(event);
       policyContext = undefined;
       policySource = result.fallback ? undefined : context?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
       if (result.fallback) effective = resolvePolicy(inherit(defaultPolicy), live(), bounds());
+      const source = policySource;
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "review", payload: { event, fallback: result.fallback ?? false, reviewRounds: result.reviewRounds } }]);
+      if (source) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt",
+        payload: { component: source, intervention: true, changed_action: previous !== JSON.stringify(effective) } }]);
       return { ...result, effective };
     },
     async toolsCompleted(batch: { id: number; signals?: PolicyEvent["signals"] }) {
@@ -205,15 +211,38 @@ export function createSelfEvolutionSystem(options: {
       if (result.reviewRounds && options.host) await options.host.callModelForReview({ context: JSON.stringify(system.diagnostics()), maxRounds: result.reviewRounds });
     },
     close(raw: unknown) {
-      activate();
       const outcome = options.adapter.closeUnit(raw);
-      if (log.list().some(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId)) return outcome;
+      const settled = log.list().find(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId);
+      if (settled) return settled.payload as unknown as typeof outcome;
+      activate();
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; interventions: number; changed_action: boolean }>();
+      for (const event of log.list().filter(event => event.unitId === outcome.unitId && event.actor !== "review")) {
+        const ref = event.payload.component as Component | undefined;
+        if (!ref) continue;
+        const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
+        const activation = log.list().find(entry => {
+          const component = entry.payload.component as Component | undefined;
+          return entry.kind === "activation" && component?.kind === ref.kind && component.name === ref.name
+            && component.version === ref.version && component.hash === ref.hash;
+        });
+        if (activation && event.seq < activation.seq) continue;
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
+        facts.shown ||= event.kind === "component_exposure";
+        if (event.kind === "component_read"
+            || event.kind === "bound_use" && event.payload.ok === true
+            || event.kind === "receipt" && event.payload.intervention === true) facts.interventions++;
+        facts.changed_action ||= event.payload.changed_action === true;
+        components.set(key, facts);
+      }
+      outcome.domainFacts = { ...outcome.domainFacts, components: [...components.values()] };
       append([{ unitId: outcome.unitId, actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
       if (trials.current()?.status === "trial") {
-        const trial = trials.record({ unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures, score: outcome.score, authoritative: outcome.provenance === "evaluator" });
-        append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, ...trial.trial } }]);
-        if (trial.verdict === "promoted" && library && library.root !== store.root)
-          store.promoteToLibrary(trial.trial.kind, trial.trial.name, trial.trial.version, trial.trial.hash, library);
+        const activeTrial = trials.current()!;
+        const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
+        const interventions = trialFacts?.interventions ?? 0;
+        const trial = trials.record({ unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
+          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions });
+        append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, interventions, ...trial.trial } }]);
         if (trial.verdict === "rolled_back" && library && library.root !== store.root) {
           const { kind, name, version, hash } = trial.trial;
           const durable = library.current(kind, name);
@@ -250,6 +279,7 @@ export function createSelfEvolutionSystem(options: {
       const selected = [...effective.use.prompt, ...effective.use.memory];
       const injected = selected.flatMap(ref => { const item = store.current(ref.kind, ref.name); return item?.hash === ref.hash ? [item] : []; });
       for (const item of live()) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "component_exposure", payload: { component: item } }]);
+      for (const item of injected) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "receipt", payload: { component: item, injected: true, intervention: true } }]);
       return { ...request, systemPrompt: [request.systemPrompt, description.taskPrompt, continuity.render(), renderDiagnosticSummary(system.diagnostics()), ...injected.map(item => item.body)].filter(Boolean).join("\n\n") };
     });
     options.host.onBeforeTool(async call => {

@@ -15,7 +15,8 @@ const adapter: core.DomainAdapter = {
 };
 
 test("the toy driver executes an agent-published tool in real Python and reuses it across runs", async () => {
-  const driver = createToyDriver(mkdtempSync(join(tmpdir(), "toy-driver-")));
+  const root = mkdtempSync(join(tmpdir(), "toy-driver-"));
+  const driver = createToyDriver(root);
   const first = driver.openRun("first");
   try {
     assert.deepEqual(first.store.list(), []);
@@ -27,6 +28,7 @@ test("the toy driver executes an agent-published tool in real Python and reuses 
     await first.publish({ kind: "memory", name: "method", scope: "library", body: "Double each input value" });
     const policy = await first.publish({ kind: "orchestration", name: "strategy", scope: "run", body:
       '// loop-policy-ts-v1\nimport type {PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"stop"},evolution:{mode:"in_task"}}};}' });
+    first.append([{ unitId: 3, actor: "task", kind: "input", payload: {} }]);
     await first.toolsCompleted({ id: 1 });
     const evaluated = await first.evaluatePolicy({ kind: "tools_completed", id: 2 });
     assert.equal(evaluated.effective.flow.onSettle, "stop");
@@ -35,6 +37,8 @@ test("the toy driver executes an agent-published tool in real Python and reuses 
     assert.deepEqual(output, [4, 8]);
     assert.equal((await driver.submit(first, 3, [2, 4], output)).valid, true);
     assert.equal(first.trials.current()?.status, "promoted");
+    first.store.promoteToLibrary(policy.kind, policy.name, policy.version, policy.hash,
+      new core.LayeredComponents(join(root, "library", "components")));
     const second = driver.openRun("second", 3);
     assert.equal(second.store.current("tool", "double")?.hash, tool.hash);
     assert.equal(second.store.current("orchestration", "strategy")?.hash, policy.hash);
@@ -53,6 +57,37 @@ test("the toy driver executes an agent-published tool in real Python and reuses 
     assert.equal(second.store.current("orchestration", "strategy")?.hash, policy.hash);
     assert.equal(second.store.lineageFor("orchestration", "strategy").find(item => item.version === degraded.version)?.verdict, "rolled_back");
   } finally { driver.close(); }
+});
+
+test("executable policy evaluation records an exact intervention only in its execution unit", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "toy-policy-facts-")) });
+  const policy = await run.publish({ kind: "orchestration", name: "strategy", body:
+    '// loop-policy-ts-v1\nimport type {PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"stop"},evolution:{mode:"in_task"}}};}' });
+  run.activate();
+  run.append([{ unitId: 1, actor: "task", kind: "input", payload: {} }]);
+  await run.evaluatePolicy({ kind: "tools_completed", id: 1 });
+  const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
+  assert.equal(facts.find(ref => ref.hash === policy.hash)?.interventions, 1);
+  assert.equal(facts.find(ref => ref.hash === policy.hash)?.changed_action, true);
+  assert.deepEqual(run.close(2).domainFacts?.components, []);
+});
+
+test("repeated settlement does not activate a newly published component", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "toy-repeat-close-")) });
+  run.close(1);
+  await run.publish({ kind: "prompt", name: "later", body: "later guidance" });
+  const before = run.log.list().length;
+  run.close(1);
+  assert.equal(run.log.list().length, before);
+  assert.equal(run.trials.current(), undefined);
+});
+
+test("trial attribution excludes component reads before activation", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "toy-preactivation-")), trialWindow: 1 });
+  const component = await run.publish({ kind: "prompt", name: "method", body: "guidance" });
+  run.append([{ unitId: 1, actor: "task", kind: "component_read", payload: { component } }]);
+  run.close(1);
+  assert.equal(run.trials.current()?.status, "inconclusive");
 });
 
 test("toy receipts retain the evaluated unit identity", async () => {
@@ -159,30 +194,69 @@ test("a shared library keeps run and local components out of a fresh working sto
   assert.equal(second.continuity.snapshot().operational.latestAuthoritativeOutcome, undefined);
 });
 
-test("successful trials enter the library with exact identity and start a fresh probation window", async () => {
+test("digest and memory verification report actual intervention and state changes", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter: { ...adapter,
+    onInput: () => [{ unitId: 1, actor: "task", kind: "input", payload: {} }] },
+    runDir: mkdtempSync(join(tmpdir(), "toy-automatic-facts-")),
+    runTool: async item => item.name === "digest" ? { summary: "folded" } : { status: "counterexample", witness: "negative" } });
+  await run.publish({ kind: "tool", name: "digest", body: "def digest(args):\n    return {}", host: { auto_scope: { role: "digest" } } });
+  await run.publish({ kind: "tool", name: "check", body: "def check(args):\n    return {}" });
+  await run.publish({ kind: "memory", name: "claim", body: "positive", verify: { check: "check:tool:check" } });
+  run.activate();
+  await run.input({});
+  await run.receipt({});
+  const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
+  assert.equal(facts.find(ref => ref.name === "digest")?.interventions, 2);
+  assert.equal(facts.find(ref => ref.name === "digest")?.changed_action, true);
+  assert.equal(facts.find(ref => ref.name === "claim")?.interventions, 1);
+  assert.equal(facts.find(ref => ref.name === "claim")?.changed_action, true);
+});
+
+test("settlement reports exact component facts and excludes review reads and failed calls", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "toy-interventions-")) });
+  const component = await run.publish({ kind: "skill", name: "method", body: "Inspect values", scope: "run" });
+  run.append([
+    { unitId: 1, actor: "task", kind: "component_exposure", payload: { component } },
+    { unitId: 1, actor: "review", kind: "component_read", payload: { component } },
+    { unitId: 1, actor: "task", kind: "bound_use", payload: { component, ok: false } },
+    { unitId: 2, actor: "task", kind: "component_read", payload: { component } },
+    { unitId: 1, actor: "task", kind: "component_read", payload: { component: { ...component, hash: "other" } } },
+    { unitId: 1, actor: "task", kind: "component_read", payload: { component } },
+  ]);
+  const outcome = run.close(1);
+  const facts = outcome.domainFacts?.components as Array<Record<string, unknown>>;
+  assert.ok(facts);
+  assert.deepEqual(facts.find(ref => ref.hash === component.hash), {
+    kind: "skill", name: "method", version: component.version, hash: component.hash,
+    shown: true, interventions: 1, changed_action: false,
+  });
+  assert.deepEqual(run.close(1), outcome);
+  assert.deepEqual(run.log.list().find(event => event.kind === "unit_outcome")?.payload.domainFacts, outcome.domainFacts);
+});
+
+test("successful local trials stay out of the shared library without recorded intervention", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toy-local-trial-library-")), storeDir = join(root, "library");
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "run"), storeDir, trialWindow: 1 });
+  const candidate = await run.publish({ kind: "prompt", name: "method", body: "local candidate", scope: "run" });
+  run.close(1);
+  assert.equal(run.trials.current()?.status, "inconclusive");
+  assert.equal(run.store.current("prompt", "method")?.hash, candidate.hash);
+  assert.equal(new core.LayeredComponents(join(storeDir, "components")).current("prompt", "method"), undefined);
+});
+
+test("successful local trials do not export their exact component to the library", async () => {
   const root = mkdtempSync(join(tmpdir(), "toy-trial-library-")), storeDir = join(root, "library");
   const first = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "run-one"), storeDir, trialWindow: 2 });
-  const parent = await first.publish({ kind: "prompt", name: "method", body: "baseline method", scope: "run" });
   const candidate = await first.publish({ kind: "prompt", name: "method", body: "reusable method", scope: "run" });
+  first.activate();
+  first.append([{ unitId: 1, actor: "task", kind: "component_read", payload: { component: candidate } }]);
   first.close(1);
   first.close(2);
   assert.equal(first.trials.current()?.status, "promoted");
-  assert.equal(first.store.current("prompt", "method")?.version, candidate.version);
-  assert.equal(first.store.current("prompt", "method")?.scope, "library");
-  const durable = new core.LayeredComponents(join(storeDir, "components"));
-  assert.equal(durable.current("prompt", "method")?.scope, "library");
-  assert.equal(durable.current("prompt", "method")?.version, candidate.version);
-  const second = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "run-two"), storeDir, trialWindow: 2 });
-  assert.equal(second.store.current("prompt", "method")?.hash, candidate.hash);
-  assert.equal(second.store.current("prompt", "method")?.status, "probation");
-  assert.equal(second.log.list().filter(event => event.kind === "unit_outcome").length, 0);
-  second.activate();
-  assert.equal(second.trials.current()?.remaining, 2);
-  assert.deepEqual(second.trials.current()?.deltas, []);
-  assert.equal(second.store.stats("prompt", "method"), undefined);
-  assert.equal(second.store.current("prompt", "method")?._host?.proof?.outcome, undefined);
-  assert.equal(second.store.read("prompt", "method", parent.version).hash, parent.hash);
-  assert.equal(second.store.lineageFor("prompt", "method").find(entry => entry.version === candidate.version)?.parent_version, parent.version);
+  assert.equal(first.store.current("prompt", "method")?.status, "active");
+  assert.notEqual(first.store.current("prompt", "method")?.scope, "library");
+  const second = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "run-two"), storeDir });
+  assert.equal(second.store.current("prompt", "method"), undefined);
 });
 
 test("scored degradation restores the inherited exact parent", async () => {
@@ -190,6 +264,7 @@ test("scored degradation restores the inherited exact parent", async () => {
   const setup = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "seed"), storeDir, trialWindow: 1 });
   const trusted = await setup.publish({ kind: "prompt", name: "method", body: "trusted method", scope: "run" });
   setup.close(1);
+  setup.store.promoteToLibrary(trusted.kind, trusted.name, trusted.version, trusted.hash, new core.LayeredComponents(join(storeDir, "components")));
   const secondAdapter: core.DomainAdapter = { ...adapter,
     closeUnit: raw => ({ unitId: Number(raw), valid: true, done: true, failures: 0,
       score: Number(raw) === 1 ? 1 : 0, provenance: "evaluator", summary: "settled" }) };
@@ -216,9 +291,13 @@ for (const hasParent of [true, false]) test(`rejected inherited probation cannot
   const root = mkdtempSync(join(tmpdir(), "toy-inherited-rejection-")), storeDir = join(root, "library");
   const seed = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "seed"), storeDir, trialWindow: 1 });
   const parent = hasParent ? await seed.publish({ kind: "prompt", name: "method", body: "trusted parent", scope: "run" }) : undefined;
-  if (parent) seed.close(1);
+  if (parent) {
+    seed.close(1);
+    seed.store.promoteToLibrary(parent.kind, parent.name, parent.version, parent.hash, new core.LayeredComponents(join(storeDir, "components")));
+  }
   const candidate = await seed.publish({ kind: "prompt", name: "method", body: "transfer-sensitive method", scope: "run" });
   seed.close(2);
+  seed.store.promoteToLibrary(candidate.kind, candidate.name, candidate.version, candidate.hash, new core.LayeredComponents(join(storeDir, "components")));
   const rejecting: core.DomainAdapter = { ...adapter, closeUnit: raw => ({ unitId: Number(raw), valid: false, done: true,
     failures: 1, score: 0, provenance: "evaluator", summary: "invalid after transfer" }) };
   const second = core.createSelfEvolutionSystem({ adapter: rejecting, runDir: join(root, "second"), storeDir, trialWindow: 2 });

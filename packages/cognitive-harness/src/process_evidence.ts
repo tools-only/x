@@ -11,7 +11,13 @@ export function processResourceBreakdown(events: readonly ResourceEvent[], since
     const own = events.filter(event => event.actor === actor && event.seq > sinceSeq);
     const usage = own.filter(event => event.kind === "usage").map(event => {
       const value = event.payload.usage;
-      return { data: value && typeof value === "object" ? value as Record<string, unknown> : {}, incomplete: event.payload.incomplete };
+      const data = value && typeof value === "object" ? value as Record<string, unknown> : {};
+      const details = data.prompt_tokens_details as Record<string, unknown> | undefined;
+      const input = data.input ?? data.prompt_tokens ?? data.input_tokens;
+      const output = data.output ?? data.completion_tokens ?? data.output_tokens;
+      return { data: { input, output, cacheRead: data.cacheRead ?? details?.cached_tokens ?? data.cache_read_input_tokens,
+        totalTokens: data.totalTokens ?? data.total_tokens ?? (typeof input === "number" && Number.isFinite(input)
+          && typeof output === "number" && Number.isFinite(output) ? input + output : undefined) }, incomplete: event.payload.incomplete };
     });
     return [actor, {
       usage_events: usage.length,

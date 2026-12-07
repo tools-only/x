@@ -5,6 +5,65 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 
+test("batch tools retain executable workspace roles across revisions and restores", async () => {
+  const root = join(mkdtempSync(join(tmpdir(), "gate-roles-")), "components");
+  const store = new core.LayeredComponents(root);
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
+  for (const role of ["preflight", "checker", "digest"]) {
+    const body = `def ${role}(args):\n    return {"ok": True}`;
+    await gate.applyChanges([{ op: "add", kind: "tool", name: role, body, role }]);
+    const first = new core.LayeredComponents(root).current("tool", role)!;
+    assert.equal(first._host?.auto_scope?.workspace, true);
+    assert.equal(first._host?.auto_scope?.role, role);
+    assert.equal(first._host?.binding_state, "bound");
+    assert.ok(first._host?.binding_note);
+    await gate.applyChanges([{ op: "revise", kind: "tool", name: role, body: body + "\n", role }]);
+    assert.notEqual(store.current("tool", role)?._host?.binding_note, first._host?.binding_note);
+    await gate.applyChanges([{ op: "restore", kind: "tool", name: role, version: 1 }]);
+    assert.deepEqual(store.current("tool", role)?._host, first._host);
+  }
+  await assert.rejects(gate.applyChanges([{ op: "add", kind: "tool", name: "bad_role", body: "def bad_role(args):\n    return args", role: "unknown" }]), /invalid tool role/);
+  assert.equal(store.current("tool", "bad_role"), undefined);
+});
+
+test("legacy orchestration controls reject the entire batch with executable policy guidance", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-controls-")), "components"));
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2", "L5"], allowedCarriers: ["memory", "orchestration"] });
+  await gate.applyChanges([{ op: "add", kind: "orchestration", name: "current", body: JSON.stringify({ mode: "VERIFY", adapt_every: 2 }) }]);
+  await assert.rejects(gate.applyChanges([
+    { op: "add", kind: "memory", name: "discarded", body: "must roll back" },
+    { op: "revise", kind: "orchestration", name: "current", body: JSON.stringify({ controls: { precheckTools: ["check"] } }) },
+  ]), /controls.*loop-policy-ts-v1/);
+  assert.equal(store.current("memory", "discarded"), undefined);
+  assert.equal(store.current("orchestration", "current")?.version, 1);
+});
+
+test("batch role edits preserve omitted roles and support clearing and restore overrides", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-role-edit-")), "components"));
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L2"], allowedCarriers: ["tool", "memory"] });
+  const body = "def guard(args):\n    return args";
+  await gate.applyChanges([{ op: "add", kind: "tool", name: "guard", body, role: "checker" }]);
+  await gate.applyChanges([{ op: "revise", kind: "tool", name: "guard", body: body + "\n" }]);
+  assert.equal(store.current("tool", "guard")?._host?.auto_scope?.role, "checker");
+  await gate.applyChanges([{ op: "revise", kind: "tool", name: "guard", body, role: "" }]);
+  assert.equal(store.current("tool", "guard")?._host?.auto_scope?.role, undefined);
+  await gate.applyChanges([{ op: "restore", kind: "tool", name: "guard", version: 1, role: "preflight" }]);
+  assert.equal(store.current("tool", "guard")?._host?.auto_scope?.role, "preflight");
+  await gate.applyChanges([{ op: "revise", kind: "tool", name: "guard", body, role: null }]);
+  assert.equal(store.current("tool", "guard")?._host?.auto_scope?.role, undefined);
+  await assert.rejects(gate.applyChanges([{ op: "add", kind: "memory", name: "bad", body: "text", role: "checker" }]), /invalid tool role/);
+  assert.equal(store.current("memory", "bad"), undefined);
+});
+
+test("legacy JSON rejects all executable policy fields without publishing", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-fields-")), "components"));
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
+  for (const key of ["controls", "guards", "use", "flow", "evolution"]) {
+    await assert.rejects(gate.applyChanges([{ op: "add", kind: "orchestration", name: "policy", body: JSON.stringify({ [key]: {} }) }]), /loop-policy-ts-v1/);
+    assert.equal(store.current("orchestration", "policy"), undefined);
+  }
+});
+
 test("evolution gate preserves the component head when validation rejects a candidate", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-validation-")), "components"));
   const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });

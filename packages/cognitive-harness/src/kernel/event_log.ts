@@ -47,15 +47,18 @@ export class EventLog {
       if (event.kind === "component_exposure") exposures.push({ requestId: event.requestId,
         components: payload.component ? [payload.component as ProcessExposure["components"][number]] : payload.components as ProcessExposure["components"] });
       if (event.kind === "receipt" || event.kind === "unit_outcome") {
-        const previous = outcomesByRequest.get(event.requestId) ?? { requestId: event.requestId };
+        const targetRequestId = typeof payload.proposalRequestId === "string" && payload.proposalRequestId
+          ? payload.proposalRequestId : event.requestId;
+        const previous = outcomesByRequest.get(targetRequestId) ?? { requestId: targetRequestId };
         if (event.provenance === "evaluator")
-          outcomesByRequest.set(event.requestId, { ...previous, ...payload, requestId: event.requestId,
+          outcomesByRequest.set(targetRequestId, { ...previous, ...payload, requestId: targetRequestId,
             checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] } as ProcessOutcome);
         else if (event.provenance === "agent_precheck")
-          outcomesByRequest.set(event.requestId, { ...previous,
+          outcomesByRequest.set(targetRequestId, { ...previous,
             checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] });
       }
-      if (event.kind === "bound_use") calls.push({ requestId: event.requestId,
+      if (event.kind === "bound_use") calls.push({
+        requestId: typeof payload.proposalRequestId === "string" && payload.proposalRequestId ? payload.proposalRequestId : event.requestId,
         component: payload.component as ProcessExposure["components"][number], ok: payload.ok === true });
     }
     return associateComponentOutcomes(exposures, [...outcomesByRequest.values()], calls);

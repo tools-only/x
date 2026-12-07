@@ -31,6 +31,35 @@ test("public synchronization and workspace publication feed the shared kernel ev
   }
 });
 
+test("Pi records exact prompt injection without counting skill indexes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-injection-"));
+  const previous = process.env.CLBENCH_RUN_ROOT;
+  process.env.CLBENCH_RUN_ROOT = root;
+  const hooks = new Map<string, any>();
+  try {
+    const tools = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (name: string, fn: any) => hooks.set(name, fn),
+      registerCommand() {} } as any);
+    for (const [kind, name, body] of [["prompt", "guidance", "Check exact values"], ["skill", "method", "Never inline this skill body"]]) {
+      const result = await tools.get("reflect_component").execute("publish", { op: "define", kind, name, body, summary: "On-demand method", scope: "run" });
+      assert.equal(result.isError, false, JSON.stringify(result));
+    }
+    const context = await hooks.get("before_agent_start")({ systemPrompt: "Task" }, {});
+    assert.match(context.systemPrompt, /Check exact values/);
+    assert.doesNotMatch(context.systemPrompt, /Never inline this skill body/);
+    const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const injected = events.filter(event => event.kind === "receipt" && event.payload.injected === true);
+    assert.equal(injected.length, 1);
+    const exact = new LayeredComponents(join(root, "components")).current("prompt", "guidance")!;
+    assert.equal(injected[0].payload.component.hash, exact.hash);
+    assert.equal(injected[0].payload.intervention, true);
+    assert.equal(injected[0].actor, "task");
+  } finally {
+    hooks.get("session_shutdown")?.();
+    if (previous === undefined) delete process.env.CLBENCH_RUN_ROOT; else process.env.CLBENCH_RUN_ROOT = previous;
+  }
+});
+
 test("author orchestration controls review cadence, revisions, restoration and budgets", async () => {
   const root = mkdtempSync(join(tmpdir(), "clbench-schedule-"));
   const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P3", "CLBENCH_PRIME_P1"];
@@ -391,6 +420,12 @@ test("tool revision and restore retain the authored automatic role", async () =>
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "input", task: { prompt: "second query" } }) + "\n");
     await commands.get("_cognitive_sync").handler("2");
     assert.deepEqual(JSON.parse(readFileSync(join(root, "role-checks.jsonl"), "utf8").trim().split("\n")[1]).output, { version: 1 });
+    const reflect = tools.get("reflect_component").execute;
+    assert.equal((await reflect("", { op: "redefine", kind: "tool", name: "outline", body: revised, role: "" })).isError, false);
+    assert.equal(new LayeredComponents(join(root, "components")).current("tool", "outline")?._host?.auto_scope?.role, undefined);
+    assert.equal((await reflect("", { op: "restore", kind: "tool", name: "outline", version: 1, role: "preflight" })).isError, false);
+    assert.equal(new LayeredComponents(join(root, "components")).current("tool", "outline")?._host?.auto_scope?.role, "preflight");
+    assert.equal((await reflect("", { op: "define", kind: "memory", name: "invalid_role", body: "text", role: "digest" })).isError, true);
   } finally {
     if (priorRoot === undefined) delete process.env.CLBENCH_RUN_ROOT; else process.env.CLBENCH_RUN_ROOT = priorRoot;
     if (priorP1 === undefined) delete process.env.CLBENCH_PRIME_P1; else process.env.CLBENCH_PRIME_P1 = priorP1;
@@ -1006,5 +1041,46 @@ test("reflect_component accepts orthogonal layer and domain-neutral scopes and t
   } finally {
     if (previous === undefined) delete process.env.CLBENCH_RUN_ROOT;
     else process.env.CLBENCH_RUN_ROOT = previous;
+  }
+});
+
+test("ADAPT handoff and automatic role annotations surface in the next TASK system prompt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-handoff-"));
+  const previous = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1"].map(key => [key, process.env[key]]));
+  process.env.CLBENCH_RUN_ROOT = root;
+  process.env.CLBENCH_EVOLUTION = "1";
+  process.env.CLBENCH_PRIME_P1 = "1";
+  try {
+    const tools = new Map<string, any>();
+    const hooks = new Map<string, any>();
+    const commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (name: string, handler: any) => hooks.set(name, handler),
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "ep1" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const action = await tools.get("submit_response").execute("act-1", { action: { answer: "a" } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: action.details.action_id, status: "executed", episode_complete: true, run_complete: false,
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+
+    let round = 0;
+    await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+      streamSimple: () => ({ result: async () => ++round === 1 ? { stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "pub", name: "python_inspect", arguments: { code: "@tool(role='digest')\ndef parse_receipt(args):\n    return {'seen': args['sequence']}" } },
+      ] } : { stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "evolved", note: "Added digest for episode receipts" } },
+      ] } }),
+    } });
+
+    const baseTaskPrompt = readFileSync(join("integrations", "continual_learning_bench", "qwen_cognitive", "system_prompt.md"), "utf8");
+    const prompt = (await hooks.get("before_agent_start")({ systemPrompt: baseTaskPrompt }, {})).systemPrompt;
+    assert.match(prompt, /work together with the self-evolution review \(ADAPT\)/);
+    assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=Added digest for episode receipts; tool\/parse_receipt@v1\[role=digest\]/);
+    assert.match(prompt, /tool\/parse_receipt@v1 \[auto-runs on input\/receipt\]/);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
   }
 });

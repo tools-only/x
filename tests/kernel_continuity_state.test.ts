@@ -72,6 +72,19 @@ test("budgeted fact rendering includes more than four facts without corrupting e
   assert.ok(facts.render({ maxChars: 100 }).length <= 100);
 });
 
+test("one failed unit records one fact across receipt and settlement", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-failure-dedup-"));
+  const facts = new core.FactLedger(join(root, "facts.json"));
+  const store = new core.ContinuityStateStore(join(root, "state.json"), { facts, episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  for (const kind of ["receipt", "unit_outcome"] as const)
+    store.fold(log.append({ unitId: 1, actor: "system", kind, provenance: "evaluator", payload: { valid: false, summary: "unique failure" } }));
+  assert.equal(facts.list().filter(fact => fact.kind === "failure").length, 1);
+  assert.equal(store.snapshot().operational.latestFailure?.summary, "unique failure");
+  const rendered = store.render(10000);
+  assert.equal(rendered.includes('"latestFailure"'), false);
+});
+
 test("continuity clears obsolete failure only on authoritative success and ignores duplicate folds", () => {
   assert.equal(typeof core.ContinuityStateStore, "function");
   const root = mkdtempSync(join(tmpdir(), "kernel-receipt-"));

@@ -43,6 +43,31 @@ test("diagnostics expose five mechanical friction groups without inventing seman
   assert.equal(result.resourceAndEvolution.resourcesSinceLastReview.task_child.usage_complete, false);
 });
 
+test("diagnostics normalize object actions and provider usage without losing receipt previews", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-diag-provider-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  for (const action of [{ op: "python_eval", code: "print(1)", args: { x: 1 } }, { code: "print(1)", args: { x: 1 }, op: "python_eval" }])
+    log.append({ unitId: 1, actor: "task", kind: "action", payload: { action, receipt: { error: "bad input", text: "output", published: ["tool/helper@v1"] } } });
+  log.append({ unitId: 1, actor: "task", kind: "usage", payload: { usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17, prompt_tokens_details: { cached_tokens: 3 } } } });
+  log.append({ unitId: 1, actor: "task_child", kind: "usage", payload: { usage: { input_tokens: 7, output_tokens: 2, cache_read_input_tokens: 1 } } });
+  const result = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
+  assert.equal(result.repetition.repeatedActionFingerprints[0]?.count, 2);
+  assert.equal(result.repetition.recentActions[0].action, "python_eval");
+  assert.equal(result.repetition.recentActions[0].errorPreview, "bad input");
+  assert.equal(result.repetition.recentActions[0].outputPreview, "output");
+  assert.deepEqual(result.repetition.recentActions[0].published, ["tool/helper@v1"]);
+  const resources = result.resourceAndEvolution.resourcesSinceLastReview;
+  assert.equal(resources.task.input_tokens, 12);
+  assert.equal(resources.task.output_tokens, 5);
+  assert.equal(resources.task.cached_input_tokens, 3);
+  assert.equal(resources.task.total_tokens, 17);
+  assert.equal(resources.task.usage_complete, true);
+  assert.equal(resources.task_child.total_tokens, 9);
+  assert.equal(resources.task_child.cached_input_tokens, 1);
+});
+
 test("successful outcomes reset streaks and prechecks do not become external failures", () => {
   assert.equal(typeof core.diagnosticSnapshot, "function");
   const root = mkdtempSync(join(tmpdir(), "kernel-diag-clean-"));

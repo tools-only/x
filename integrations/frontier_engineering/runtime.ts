@@ -3,6 +3,11 @@ import type { DomainAdapter, UnitOutcome } from "../../packages/cognitive-harnes
 import { frontierEvidence } from "./env_adapter.ts";
 import { readScratchSubmission } from "./scratch_submission.ts";
 
+function normalizeFailureSignature(diagnostic: unknown): string | undefined {
+  const line = String(diagnostic ?? "").split(/\r?\n/).map(part => part.trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.replace(/[0-9a-fA-F]{12,}/g, "<hex>").replace(/\b\d+\b/g, "<n>").slice(0, 120);
+}
 type FrontierRequest = ServeRequest & { edit_mode?: "patch" | "rewrite"; candidate_ids?: string[]; failed_candidate_code?: string | null };
 class FrontierAdapter implements DomainAdapter {
   readonly domainId = "frontier_engineering";
@@ -20,7 +25,10 @@ class FrontierAdapter implements DomainAdapter {
       score: typeof feedback.relative_score === "number" ? feedback.relative_score : typeof feedback.score === "number" ? feedback.score : null,
       failures: Number(raw.pass_result?.failures ?? (feedback.valid === false ? 1 : 0)), noProgress: raw.pass_result?.no_progress === true,
       provenance: feedback.evaluation_source === "agent_precheck" ? "agent_precheck" : typeof feedback.valid === "boolean" ? "evaluator" : "host", summary: String(feedback.validation_diagnostic ?? raw.pass_result?.facts?.join("; ") ?? ""),
-      artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : undefined };
+      artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : undefined,
+      checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
+      failureSignature: feedback.valid === false ? normalizeFailureSignature(feedback.validation_diagnostic) : undefined,
+      domainFacts: { proposalRequestId: feedback.process_request_id, precheckRequestId: feedback.precheck_request_id } };
   }
   workspaceContext() { return { candidate_code: this.request.code ?? "", public_metrics: this.request.feedback?.metrics ?? {}, evaluated_history: this.request.history,
     failed_candidate_code: this.request.failed_candidate_code ?? null, latest_failure: this.request.feedback?.latest_failure ?? {} }; }
@@ -28,11 +36,11 @@ class FrontierAdapter implements DomainAdapter {
 
 await serveHost<FrontierRequest>({
   adapter: request => new FrontierAdapter(request),
-  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), and allowConsult. Checkers require both tools.componentAllow and controls.precheckTools; consult requires an offered role and controls.allowConsult within host budgets.",
+  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), and allowConsult. Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult requires an offered role and controls.allowConsult within host budgets.",
   latestFailure: request => request.feedback?.latest_failure,
   additionalEvidence: request => {
     const failure = request.feedback?.latest_failure;
-    if (request.op !== "propose" || !failure || typeof failure !== "object" || typeof request.failed_candidate_code !== "string") return {};
+    if (!["propose", "evolve"].includes(request.op) || !failure || typeof failure !== "object" || typeof request.failed_candidate_code !== "string") return {};
     return { failed_candidate: Object.entries({ ...failure, code: request.failed_candidate_code }).flatMap<Record<string, unknown>>(([field, value]) => {
       if (typeof value !== "string") return [{ field, value }];
       return Array.from({ length: Math.ceil(value.length / 3000) }, (_, index) => ({
@@ -89,6 +97,6 @@ await serveHost<FrontierRequest>({
     if (request.edit_mode === "patch" && output.submit_scratch === undefined && !Array.isArray(output.edits)) throw Error("patch mode requires edits");
     if (typeof output.code !== "string" || !output.code.trim()) throw Error("candidate code missing");
   },
-  workspaceInstructions: 'Persistent Python: {"action":{"op":"python_eval","code":"..."}} analyzes candidate_code, public_metrics and evaluated_history. Variables survive turns. last_failed_cell holds {code,error} for the latest failed Python cell (null after kernel restart); inspect or locally repair that code without regenerating it. Define @tool(scope="local"|"run", layer="L1".."L5", role="digest"|"checker"|"preflight") on a one-argument JSON function to publish and mount it. Imports must be in the same cell; scratch globals cannot be tool dependencies. /scratch is the only persistent writable workspace. candidate_code, public_metrics and evaluated_history are refreshed public copies. failed_candidate_code is the exact latest failed submission (null when absent); latest_failure carries its public diagnostic. The failed source may differ from candidate_code, the current edit base. Evaluator scripts and host baseline paths are not mounted. Published tools survive kernel restart; scratch variables do not. Tools are callable in Python or run_tool. A role="checker" tool receives {code} and returns {ok:boolean,error?:string}; it runs automatically before submissions unless an executable policy owns precheckTools. Retire it or remove the role to stop automatic checks.\n',
+  workspaceInstructions: 'Persistent Python: {"action":{"op":"python_eval","code":"..."}} analyzes candidate_code, public_metrics and evaluated_history. Variables survive turns. last_failed_cell holds {code,error} for the latest failed Python cell (null after kernel restart); inspect or locally repair that code without regenerating it. Define @tool(scope="local"|"run", layer="L1".."L5", role="digest"|"checker"|"preflight") on a one-argument JSON function to publish and mount it. Imports must be in the same cell; scratch globals cannot be tool dependencies. /scratch is the only persistent writable workspace. candidate_code, public_metrics and evaluated_history are refreshed public copies. failed_candidate_code is the exact latest failed submission (null when absent); latest_failure carries its public diagnostic. The failed source may differ from candidate_code, the current edit base. Evaluator scripts and host baseline paths are not mounted. Published tools survive kernel restart; scratch variables do not. Tools are callable in Python or run_tool. A role="checker" or role="preflight" tool receives {code} and returns {ok:boolean,error?:string}; it runs automatically before submissions unless a policy explicitly overrides precheckTools or deselects the tool. A role="digest" tool receives {raw,sequence,receipt?} on inputs and receipts and returns a JSON object automatically injected into the settled state digest. Retire a tool or remove its role to stop automatic hooks.\n',
   wslDistro: process.env.FRONTIER_CHECK_WSL_DISTRO,
 });

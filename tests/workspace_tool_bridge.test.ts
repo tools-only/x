@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,44 @@ import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered
 import { PythonKernel } from "../packages/cognitive-harness/src/pi_task_python_kernel.ts";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
 import { EvolutionGate } from "../packages/cognitive-harness/src/kernel/evolution_gate.ts";
+import { createWorkspaceKernel } from "../packages/cognitive-harness/src/kernel/python_workspace.ts";
+
+test("native Windows workspace keeps Python state across calls", { skip: process.platform !== "win32" || !process.env.HARNESS_WINDOWS_SANDBOX }, async () => {
+  const { kernel } = createWorkspaceKernel(mkdtempSync(join(tmpdir(), "native-workspace-")));
+  try {
+    const evaluate = async (code: string) => (await kernel.run({ code }, async () => ({}))).result;
+    assert.equal((await evaluate("value = 41\nvalue")).text, "41");
+    assert.equal((await evaluate("value + 1")).text, "42");
+  } finally { kernel.kill(); }
+});
+test("native Windows workspace denies configured files in parent and child processes", { skip: process.platform !== "win32" || !process.env.HARNESS_WINDOWS_SANDBOX }, async () => {
+  const root = mkdtempSync(join(import.meta.dirname, "workspace-denied-"));
+  const privateDir = join(root, "private");
+  mkdirSync(privateDir);
+  const denied = join(privateDir, "private.txt");
+  writeFileSync(denied, "controlled-private-value");
+  assert.equal(readFileSync(denied, "utf8"), "controlled-private-value");
+  const previous = process.env.HARNESS_WORKSPACE_DENY_PATHS;
+  process.env.HARNESS_WORKSPACE_DENY_PATHS = JSON.stringify([privateDir]);
+  let kernel: ReturnType<typeof createWorkspaceKernel>["kernel"] | undefined;
+  try {
+    kernel = createWorkspaceKernel(join(root, "scratch")).kernel;
+    const evaluate = async (code: string) => (await kernel!.run({ code }, async () => ({}))).result;
+    const blocked = await evaluate(`from pathlib import Path\nPath(${JSON.stringify(denied)}).read_text()`);
+    assert.match(blocked.error ?? "", /PermissionError/, JSON.stringify(blocked));
+    const child = await evaluate(`import subprocess, sys\nr = subprocess.run([sys.executable, '-I', '-c', ${JSON.stringify(`from pathlib import Path; print(Path(${JSON.stringify(denied)}).read_text())`)}], capture_output=True, text=True)\n(r.returncode != 0, 'PermissionError' in r.stderr)`);
+    assert.equal(child.text, "(True, True)");
+    assert.equal((await evaluate("from pathlib import Path\nPath('public.txt').write_text('allowed')\nPath('public.txt').read_text()")).text, "'allowed'");
+  } finally {
+    kernel?.kill();
+    if (previous === undefined) delete process.env.HARNESS_WORKSPACE_DENY_PATHS;
+    else process.env.HARNESS_WORKSPACE_DENY_PATHS = previous;
+    try { rmSync(root, { recursive: true, force: true }); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    }
+  }
+});
+
 import { workspacePythonSource, publishWorkspaceTool, workspaceToolBindings } from "../packages/cognitive-harness/src/workspace_tool_bridge.ts";
 
 test("a persistent workspace publishes cross-layer tools, rejects scratch dependencies and restores published heads", async () => {

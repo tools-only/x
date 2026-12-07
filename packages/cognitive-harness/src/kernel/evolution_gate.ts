@@ -33,6 +33,8 @@ export class EvolutionGate {
         if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
         const { kind, layer } = resolved;
         if (typeof change.name !== "string") throw Error("component name is required");
+        if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(change.role as string | null)))
+          throw Error("invalid tool role");
         if (change.op === "retire") {
           results.push({ item: staged.reflect("retire", kind, change.name), unchanged: false });
           continue;
@@ -43,9 +45,15 @@ export class EvolutionGate {
         if (typeof body !== "string") throw Error("component body is required");
         const verify = restored?.verify ?? (change.verify === undefined ? undefined : Object.fromEntries(
           Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
+        const previousHost = restored?._host ?? staged.current(kind, change.name)?._host;
+        const role = Object.hasOwn(change, "role") ? change.role || undefined : previousHost?.auto_scope?.role;
+        const host = kind === "tool" ? (restored?._host
+          ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role } }
+          : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role }).host) : restored?._host;
         results.push(await gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
           scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
-          summary: restored?.summary ?? String(change.summary ?? ""), verify, host: restored?._host,
+          summary: restored?.summary ?? String(change.summary ?? ""), verify,
+          host,
           legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) }));
       }
       return results;
@@ -59,7 +67,11 @@ export class EvolutionGate {
     if (!candidate.body.trim()) throw new Error("component body is required");
     if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
     const format = candidate.kind === "orchestration" && !candidate.legacyOrchestration ? POLICY_FORMAT : undefined;
-    if (candidate.kind === "orchestration" && candidate.legacyOrchestration) { reviewPolicy(candidate.body); parseLoopSpec(candidate.body); }
+    if (candidate.kind === "orchestration" && candidate.legacyOrchestration) {
+      if (candidate.body.trimStart().startsWith("{") && ["controls", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(JSON.parse(candidate.body), key)))
+        throw new Error("legacy orchestration controls/guards/use/flow/evolution are unsupported; use // loop-policy-ts-v1 executable policy");
+      reviewPolicy(candidate.body); parseLoopSpec(candidate.body);
+    }
     if (format) {
       if (!candidate.body.trimStart().startsWith(`// ${format}`)) throw new Error("invalid orchestration format");
       await compilePolicy(candidate.body);
