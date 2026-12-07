@@ -1,4 +1,4 @@
-# X 内容 IP 每日 workflow（当前版本 v13）
+# X 内容 IP 每日 workflow（当前版本 v14）
 
 本文件是自进化 agent（X-bot）每日执行并持续维护的 workflow 定义。它本身是演化对象：每次修改都按文末「演化协议」走版本、记录到 `workflow-lineage.jsonl`，由发布后指标决定保留或回滚。
 
@@ -58,13 +58,13 @@
 - 门禁通过后、发布前，agent 切换为独立审核方，按 `critic.md` 对全链路（来源、选题、成稿、事实、发布核验、指标）逐条挑战，challenge 与回应写入当日 `runs/<date>/selection.md`。
 - 任一未解决的 critical challenge（红线、事实错误、核验造假）阻止发布。审核方按 critic.md 的演化协议独立演化，拓展维度、提高标准。
 
-### S5 发布（Chrome GUI，已获自主发布授权）
+### S5 发布（Orca 浏览器 GUI，已获自主发布授权）
 
-- 所有者已授权 agent 自主选稿发布，无需逐条确认，并明确选定 Chrome GUI（所有者已登录的浏览器会话，经 AutoGLM 扩展或等效 GUI 工具）为发布通道，不走 X API。每日目标 16 条（08:00-23:59，每小时或不定时 1 条；23:00 后停发，睡眠时间不发布）。每次发布前从 reviewed 草稿池取最新通过门禁的一条，核对原始来源、正文与账号定位，再运行 `python scripts/check_drafts.py --id <id>`。
+- 所有者已授权 agent 自主选稿发布，无需逐条确认，并明确选定 Orca 浏览器 GUI（所有者已登录的浏览器会话，使用 orca tab、goto、fill、click）为发布通道；禁止打开本地 Chrome，不走 X API。每日目标 16 条（08:00-23:59，每小时或不定时 1 条；23:00 后停发，睡眠时间不发布）。每次发布前从 reviewed 草稿池取最新通过门禁的一条，核对原始来源、正文与账号定位，再运行 `python scripts/check_drafts.py --id <id>`。
 - 发布前核对目标账号；发布后打开帖子页面，取得真实 `https://x.com/<handle>/status/<id>` URL，且 `python scripts/verify_published.py` 对该 URL 公网 oEmbed 核验通过，才算成功（v13）；核验证据不得只来自发布会话自述。不得读取或导出 Cookie。
 - 仅发布 reviewed 且正文哈希匹配审核事件的草稿。成功后写 `published` 事件（含 URL 与时间）并更新草稿状态。结果未知时先回 X 页面核对，不重复发送同一草稿。GUI 不可用（登录态丢失、扩展故障等）时保留 reviewed 草稿并如实报告阻碍。
 
-### S6 反馈采集（GUI 回读）
+### S6 反馈采集（Orca 浏览器回读）
 
 - 已发布内容的指标（likes、replies、reposts、impressions）进入 `ledger/metrics.jsonl`，每条含 tweet id、采集时间。发布后 24h 与 7d 各采一次。
 - 通过 GUI 打开帖子页面读取可见的互动数据与评论，缺失字段记 null；评论分析需核对语境，不根据点赞数单独推断内容质量。
