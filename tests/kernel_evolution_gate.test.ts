@@ -128,3 +128,26 @@ test("evolution gate rejects a previously rolled back body and publishes a valid
     parent_version: null, level: 1, step: 0, body_hash: first.item.hash, hypothesis_tag: "tool/run", verdict: "rolled_back" });
   await assert.rejects(() => gate.publish({ kind: "tool", name: "run", body, layer: "L1", scope: "run" }), /rejected/);
 });
+
+test("orchestration rejects max_iterations<=0 and unverified completion claims unless objective completion is verified", async () => {
+  let completed = false;
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-completion-")), "components"));
+  const gate = new core.EvolutionGate(store, {
+    allowedLayers: ["L5"], allowedCarriers: ["orchestration"],
+    objectiveCompleted: () => completed,
+  });
+  await assert.rejects(
+    gate.applyChanges([{ op: "add", kind: "orchestration", name: "current", body: JSON.stringify({ max_iterations: 0, goal: "stop" }) }]),
+    /max_iterations <= 0/,
+  );
+  await assert.rejects(
+    gate.applyChanges([{ op: "add", kind: "orchestration", name: "current", body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed." }) }]),
+    /local optimum hypothesis/,
+  );
+  assert.equal(store.current("orchestration", "current"), undefined);
+  await gate.applyChanges([{ op: "add", kind: "orchestration", name: "current", body: JSON.stringify({ goal: "local optimum hypothesis at 0.6; switch exploration strategy", mode: "REFRAME" }) }]);
+  assert.equal(store.current("orchestration", "current")?.version, 1);
+  completed = true;
+  await gate.applyChanges([{ op: "revise", kind: "orchestration", name: "current", body: JSON.stringify({ goal: "TASK COMPLETE" }) }]);
+  assert.equal(store.current("orchestration", "current")?.version, 2);
+});

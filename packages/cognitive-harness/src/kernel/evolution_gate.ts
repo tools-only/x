@@ -11,7 +11,53 @@ import { parseLoopSpec } from "../layered_loop.ts";
 
 export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean };
 export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
+  objectiveCompleted?: () => boolean;
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
+
+function detectSimulatedStopMaxIterations(body: string): boolean {
+  const trimmed = body.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed.max_iterations !== undefined) {
+        const value = Number(parsed.max_iterations);
+        if (Number.isFinite(value) && value <= 0) return true;
+      }
+    } catch { /* validated below */ }
+  }
+  const match = /^\s*max_iterations\s*[:=]\s*(-?\d+)\b/mi.exec(trimmed);
+  if (match && Number(match[1]) <= 0) return true;
+  return false;
+}
+
+const UNVERIFIED_COMPLETION_PATTERNS: RegExp[] = [
+  /\btask\s+complete(?:d)?\b/i,
+  /\b(?:no\s+new\s+candidates?\s+needed|no\s+further\s+(?:candidates?|exploration|search|edits?|changes?)\s+needed|stop\s+proposing|nothing\s+(?:left|more)\s+to\s+(?:improve|optimize|do)|search\s+(?:is\s+)?complete(?:d)?)\b/i,
+  /\b(?:score\s+[\d.]+\s+is\s+(?:the\s+)?(?:maximum|max|optimal|ceiling)|reached\s+(?:the\s+)?(?:maximum|theoretical\s+maximum|global\s+optimum|ceiling)|already\s+(?:at\s+)?(?:the\s+)?(?:global\s+)?(?:maximum|optimal))\b/i,
+];
+
+function detectUnverifiedCompletionClaim(body: string, summary?: string): string | null {
+  const texts: string[] = [];
+  if (summary) texts.push(summary);
+  const trimmed = body.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      for (const key of ["goal", "note", "handoff", "completion_check"]) {
+        if (typeof parsed[key] === "string") texts.push(parsed[key] as string);
+      }
+    } catch { texts.push(trimmed); }
+  } else {
+    texts.push(trimmed);
+  }
+  for (const text of texts) {
+    for (const pattern of UNVERIFIED_COMPLETION_PATTERNS) {
+      const match = pattern.exec(text);
+      if (match) return match[0];
+    }
+  }
+  return null;
+}
 
 export class EvolutionGate {
   constructor(private readonly store: LayeredComponents, private readonly options: EvolutionGateOptions) {}
@@ -67,6 +113,16 @@ export class EvolutionGate {
     if (!candidate.body.trim()) throw new Error("component body is required");
     if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
     const format = candidate.kind === "orchestration" && !candidate.legacyOrchestration ? POLICY_FORMAT : undefined;
+    if (candidate.kind === "orchestration") {
+      const completed = this.options.objectiveCompleted?.() ?? false;
+      if (!completed) {
+        if (detectSimulatedStopMaxIterations(candidate.body))
+          throw new Error("orchestration cannot set max_iterations <= 0 to simulate stopping without objective completion evidence (completed=true, completion_check passed, or target_score met)");
+        const claim = detectUnverifiedCompletionClaim(candidate.body, candidate.summary);
+        if (claim)
+          throw new Error(`orchestration rejected: free-text completion or score-ceiling claim ("${claim}") requires objective completion evidence (completed=true, completion_check passed, or target_score met); frame plateaus as a "local optimum hypothesis" in memory instead of declaring completion in orchestration`);
+      }
+    }
     if (candidate.kind === "orchestration" && candidate.legacyOrchestration) {
       if (candidate.body.trimStart().startsWith("{") && ["controls", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(JSON.parse(candidate.body), key)))
         throw new Error("legacy orchestration controls/guards/use/flow/evolution are unsupported; use // loop-policy-ts-v1 executable policy");

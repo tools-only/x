@@ -23,6 +23,7 @@ export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
   allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
   trialWindow?: number; trialBaselineScore?: number;
+  objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
   toolAllowed?: (item: Component) => boolean;
 }) {
@@ -38,6 +39,8 @@ export function createSelfEvolutionSystem(options: {
   if (fresh && library && library.root !== store.root) library.exportLibraryTo(store);
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
+    objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
+      || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
     validate: candidate => options.adapter.validateCandidate?.(candidate, log) ?? { ok: true } });
   const trials = new TrialController({ store, window: options.trialWindow });
   const trialPath = join(options.runDir, "trial-state.json");

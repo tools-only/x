@@ -57,6 +57,7 @@ export type ServeRequest = {
   pass_result?: PassResult;
   allow_consult?: boolean;
   allow_agent_stop?: boolean;
+  target_score?: number | null;
   precheck_tools?: string[];
   python_workspace?: boolean;
   default_evolution?: EvolutionControl;
@@ -107,8 +108,23 @@ const allowedCarriers: Kind[] = CARRIER_KINDS.filter(
 );
 const carrierEnabled = (kind: Kind) => allowedCarriers.includes(kind);
 const adapter = options.adapter(request);
+const targetScore = typeof request.target_score === "number" && Number.isFinite(request.target_score) ? request.target_score : undefined;
+const latestFeedbackScore = typeof request.feedback?.score === "number" && Number.isFinite(request.feedback.score)
+  ? request.feedback.score
+  : typeof (request.feedback?.metrics as Record<string, unknown> | undefined)?.combined_score === "number"
+    ? Number((request.feedback?.metrics as Record<string, unknown>).combined_score) : undefined;
+const objectiveCompletion = (() => {
+  if (request.pass_result?.completed === true || (request.feedback?.metrics as Record<string, unknown> | undefined)?.completed === true)
+    return { verified: true, reason: "evaluator completed=true" };
+  if (request.pass_result?.completion_done === true)
+    return { verified: true, reason: "completion_check passed" };
+  if (targetScore !== undefined && request.feedback?.valid === true && latestFeedbackScore !== undefined && latestFeedbackScore >= targetScore)
+    return { verified: true, reason: `target_score reached (${latestFeedbackScore}>=${targetScore})` };
+  return { verified: false, reason: targetScore !== undefined ? `evaluator completed=false; target_score=${targetScore} not met` : "evaluator completed=false; no target_score met" };
+})();
 const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedCarriers, trialWindow: 2,
   trialBaselineScore: options.baselineScore?.(request),
+  objectiveCompleted: () => objectiveCompletion.verified,
   allowedLayers: (request.allowed_evolution_layers ?? [...CAPABILITY_LAYERS]).filter(isCapabilityLayer) };
 const evolutionSystem = createSelfEvolutionSystem({ ...systemOptions, components, runTool: runAutomaticTool,
   toolAllowed: item => {
@@ -413,7 +429,11 @@ if (request.op === "settle" || request.op === "refresh_policy") {
         source: activeOrchestration, view,
         bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
           maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 },
-        validate: effective => options.validateControls(effective.controls ?? {}, effective, request),
+        validate: effective => {
+          if (request.allow_agent_stop === false && !objectiveCompletion.verified && effective.flow.onSettle === "stop")
+            throw Error("orchestration cannot set onSettle='stop' when early stop is disabled and objective completion is unverified");
+          options.validateControls(effective.controls ?? {}, effective, request);
+        },
       });
       const effective = evaluated.effective;
       if (activeOrchestration && !evaluated.fallback) {
@@ -471,9 +491,8 @@ const carrierGuide = ([
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
-  { kind: "orchestration", layer: "L5", use: "A JSON LoopSpec describes the plan. For executable scheduling and search controls, publish a // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy}. Policy requires use and flow:{onSettle:'inherit'}; onSettle:'stop' ends the search after settlement. Read view.components and select component names for the current phase with use.memory/prompt/skill, use.tools.componentAllow, and use.subagent.offer. Omitted selections inherit eligible components; explicit [] disables that selection. Automatic roles and guards run selected tools before a submission; subagents must be offered and obey host budgets. Memory/prompt enter context, skill/tool/role selection makes them available for explicit use; selection is not invocation. Keep dependent tools selected with their skills. Use public feedback/state to revise the working set and review cadence; no new component is required. evolution sets mode/everyNUnits/onEvents/maxRounds. view.budget.callsLeft and view.domainFacts provide public facts.",
-    name: "current", body: JSON.stringify({ goal: "Identify a bottleneck, verify it with a focused comparison, then refine the strongest candidate. Reframe when the evidence points elsewhere.",
-      phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Plan exploration, verification, and refinement" },
+  { kind: "orchestration", layer: "L5", use: "Use executable // loop-policy-ts-v1 source with initialState() and reduce(event, state, view) returning {state, policy} for scheduling and search controls (working-set selection, domain controls, evolution cadence). Do not route hypotheses, diagnoses, or completion claims through legacy JSON LoopSpec fields (store hypotheses in memory instead). Policy requires use and flow:{onSettle:'inherit'}; onSettle:'stop' requires early stop enabled or objective completion evidence. Read view.components and select component names for the current phase with use.memory/prompt/skill, use.tools.componentAllow, and use.subagent.offer. Omitted selections inherit eligible components; explicit [] disables that selection. Automatic roles and guards run selected tools before a submission; subagents must be offered and obey host budgets. Memory/prompt enter context, skill/tool/role selection makes them available for explicit use; selection is not invocation. Keep dependent tools selected with their skills. Use public feedback/state to revise the working set and review cadence; no new component is required. evolution sets mode/everyNUnits/onEvents/maxRounds. view.budget.callsLeft and view.domainFacts provide public facts.",
+    name: "current", body: JSON.stringify({ phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Track exploration, verification, and refinement phases" },
 ] as const).flatMap(({ kind, use, name, body, summary }) => {
   if (!carrierEnabled(kind)) return [];
   const exampleLayer = defaultLayerForCarrier(kind, allowedLayers);
@@ -514,14 +533,15 @@ const decisionFacts = [
   `no_progress_streak=${state.noProgress ?? 0}`,
   `remaining_model_calls=${request.remaining_model_calls === null ? "unmetered" : request.remaining_model_calls ?? 1}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
+  `completion_verified=${objectiveCompletion.verified} (${objectiveCompletion.reason})`,
 ].join("; ");
 const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
-  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Prefer leveraging active harness capabilities (auto-running checkers/digests, callable workspace tools, verified memories, indexed skills, and active policy) instead of rewriting repeated checks or parsing from scratch. When repeating validation, extraction, or analysis across attempts, encapsulating it into a reusable component (@tool or reflect_component) is available when reuse justifies the effort; creating nothing remains valid when unnecessary."
+  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Prefer leveraging active harness capabilities (auto-running checkers/digests, callable workspace tools, verified memories, indexed skills, and active policy) instead of rewriting repeated checks or parsing from scratch. Treat unverified memory entries as tentative hypotheses to check against objective code and evaluator receipts, not established facts. When repeating validation, extraction, or analysis across attempts, encapsulating it into a reusable component (@tool or reflect_component) is available when reuse justifies the effort; creating nothing remains valid when unnecessary."
   : "";
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Never declare the task complete, claim a score ceiling, or instruct the solver to stop proposing new candidates while evaluation reports completed=false and iteration budget remains.
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Strictly distinguish evidence-backed claims (corroborated by evaluator receipts, check:tool proofs, or executed code) from unverified hypotheses: store hypotheses in memory rather than converting intent or hypotheses into LoopSpec orchestration. Completion is determined solely by objective evidence (completed=true, completion_check passed, or target_score met); never declare "TASK COMPLETE", claim a score ceiling, or simulate stopping in orchestration - frame a score plateau as a "local optimum hypothesis" and explore alternative search strategies instead.
 
 Review inputs:
 - Task describes the objective and candidate interface.
@@ -577,7 +597,14 @@ const mountTag = (item: Component) => {
   if (item.kind === "orchestration") return "active loop policy";
   return "";
 };
-const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${item.kind === "memory" ? `; verification=${memoryEvidence(item).verification}` : ""}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const memoryVerificationTag = (item: Component) => {
+  if (item.kind !== "memory") return "";
+  const v = memoryEvidence(item).verification;
+  if (v === "unverified") return "; verification=unverified; hypothesis only - check against objective evidence";
+  if (v === "supported") return "; verification=supported; evidence-backed";
+  return `; verification=${v}`;
+};
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
 const handoffItems = request.op === "propose" && state.lastEvolutionHandoff?.changes.length
   ? state.lastEvolutionHandoff.changes.filter(change => change.retired
     || selected.some(item => item.kind === change.kind && item.name === change.name && item.version === change.version))
@@ -591,9 +618,10 @@ const settledContext = [evolutionSystem.continuity.render(), request.op === "evo
   .filter(Boolean).join("\n");
 const reviewFeedback = request.feedback ? Object.fromEntries(Object.entries(request.feedback)
   .filter(([key]) => key !== "action_receipts")) : undefined;
+const loopSpecView = orchestration && !isExecutablePolicy(orchestration.body) ? loop : { mode: graph.phase };
 let user = request.op === "propose"
   ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
-  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loop)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loopSpecView)}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
 
 if (request.op === "propose" && request.feedback)
   user += `\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}`;

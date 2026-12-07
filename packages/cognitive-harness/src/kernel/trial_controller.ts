@@ -28,7 +28,7 @@ export class TrialController {
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
     const verdict = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
-        && (trial.baselineScore === undefined || (trial.kind === "prompt" ? improved : scores.length > 0))
+        && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
     this.active = verdict ? { ...trial, status: verdict } : trial;
     if (verdict && this.options.store) {

@@ -407,10 +407,11 @@ export function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{on
   assert.equal(disabled.error, "");
 });
 
-test("Default events review exponentially backs off on stalled no_progress and purges probation freezing orchestration", async () => {
+test("Default events review exponentially backs off on stalled no_progress, rejects unverified TASK COMPLETE, and purges probation orchestration", async () => {
   const root = mkdtempSync(join(tmpdir(), "serve-roi-backoff-"));
   const prompts: string[] = [];
   let reviewCalls = 0;
+  let rejectedAttempt = false;
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -422,8 +423,8 @@ test("Default events review exponentially backs off on stalled no_progress and p
       ? JSON.stringify({ code: "candidate" })
       : reviewCalls === 1
         ? JSON.stringify({ changes: [{ op: "add", kind: "orchestration", name: "current", layer: "L5",
-            body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed.", max_iterations: 1, max_actions_per_pass: 2 }),
-            summary: "Freeze search" }] })
+            body: JSON.stringify({ goal: "local optimum hypothesis at 0.6 — switch exploration strategy", max_iterations: 1, max_actions_per_pass: 2 }),
+            summary: "Reframe plateau hypothesis" }] })
         : JSON.stringify({ changes: [] });
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
@@ -442,7 +443,7 @@ test("Default events review exponentially backs off on stalled no_progress and p
     const line = await lines.next();
     assert.equal(line.done, false, stderr);
     const output = JSON.parse(line.value!);
-    assert.equal(output.runtime_error, undefined);
+    if (!payload.expectError) assert.equal(output.runtime_error, undefined);
     return output;
   };
   try {
@@ -462,9 +463,37 @@ test("Default events review exponentially backs off on stalled no_progress and p
     // Exponential backoff on stalled no_progress: fires at 3 (+2 from 0), 7 (+4), 15 (+8) => 3 reviews instead of 7+.
     assert.deepEqual(scheduledPasses, [3, 7, 15]);
     assert.equal(reviewCalls, 3);
-    // After 2-pass inconclusive trial (passes 4 & 5), the freezing legacy orchestration is demoted to probation and purged from propose prompts.
-    assert.match(prompts[3], /TASK COMPLETE/);
-    assert.doesNotMatch(prompts.at(-1)!, /TASK COMPLETE/);
+    // After 2-pass inconclusive trial (passes 4 & 5), the plateau legacy orchestration is demoted to probation and purged from propose prompts.
+    assert.match(prompts[3], /local optimum hypothesis at 0\.6/);
+    assert.doesNotMatch(prompts.at(-1)!, /local optimum hypothesis at 0\.6/);
+    // Verify objective completion gate via EvolutionGate when target_score is not met vs met.
+    const gateStore = new LayeredComponents(join(root, "harness", "components"));
+    const rejectServer = createServer(async (_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        changes: [{ op: "add", kind: "orchestration", name: "fake_done", layer: "L5",
+          body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed." }) }],
+      }) } }] }));
+    });
+    await new Promise<void>(done => rejectServer.listen(0, "127.0.0.1", done));
+    try {
+      const rejected = await invoke({
+        op: "evolve", expectError: true,
+        api_base: `http://127.0.0.1:${(rejectServer.address() as { port: number }).port}`,
+        feedback: { valid: true, score: 0.6, best_score: 0.6 }, target_score: 1.0,
+        pass_result: { pass: 16, max_iterations: 20, executed: 1, new_states: 0, failures: 0, surprises: 0, completed: false, no_progress: true, facts: [] },
+      });
+      rejectedAttempt = Boolean(rejected.runtime_error && /local optimum hypothesis/.test(rejected.runtime_error));
+      assert.equal(rejectedAttempt, true, JSON.stringify(rejected));
+      assert.equal(gateStore.current("orchestration", "fake_done"), undefined);
+      const allowed = await invoke({
+        op: "evolve",
+        api_base: `http://127.0.0.1:${(rejectServer.address() as { port: number }).port}`,
+        feedback: { valid: true, score: 1.0, best_score: 1.0 }, target_score: 1.0,
+        pass_result: { pass: 17, max_iterations: 20, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+      });
+      assert.equal(allowed.applied[0]?.name, "fake_done");
+    } finally { rejectServer.close(); }
   } finally {
     child.stdin.end();
     await closed;

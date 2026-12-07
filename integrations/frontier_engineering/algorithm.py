@@ -157,6 +157,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
         prime = {f"prime_p{number}": bool(self.cfg.algorithm.get(f"prime_p{number}", True)) for number in range(1, 5)}
         max_turns = max(1, int(self.cfg.algorithm.get("max_turns", 6)))
         allow_agent_stop = bool(self.cfg.algorithm.get("allow_agent_stop", False))
+        raw_target_score = self.cfg.algorithm.get("target_score")
+        target_score = None if raw_target_score is None else float(raw_target_score)
         evolution_arms = {
             "fixed": [], "l1_l3": ["L1", "L2", "L3"],
             "l1_l4": ["L1", "L2", "L3", "L4"],
@@ -269,6 +271,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "max_wall_ms": remaining_wall_ms(),
                     "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                     "allow_agent_stop": allow_agent_stop,
+                    **({"target_score": target_score} if target_score is not None else {}),
                     **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
                     **prime,
                     "remaining_model_calls": None if budget is None else budget - model_calls,
@@ -438,6 +441,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "max_wall_ms": remaining_wall_ms(),
                                "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                                "allow_agent_stop": allow_agent_stop,
+                               **({"target_score": target_score} if target_score is not None else {}),
                                "max_consults_per_evolution": int(self.cfg.algorithm.get("max_consults_per_evolution", 1)),
                                "allow_consult": controls.get("allowConsult", True),
                                "allowed_evolution_layers": allowed_evolution_layers,

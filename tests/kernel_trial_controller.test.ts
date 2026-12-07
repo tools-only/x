@@ -146,4 +146,10 @@ test("passive prompt trial without score gain over baseline remains inconclusive
   controller.record({ unitId: 4, valid: true, failures: 0, score: 0.6, interventions: 1 });
   assert.equal(controller.record({ unitId: 5, valid: true, failures: 0, score: 0.6, interventions: 1 }).verdict, "promoted");
   assert.equal(store.current("tool", "guard")?.status, "active");
+
+  const orchItem = store.reflect("add", "orchestration", "policy", "// loop-policy-ts-v1", "policy");
+  controller.activate(orchItem, 5, { baselineScore: 0.6 });
+  controller.record({ unitId: 6, valid: true, failures: 0, score: 0.6, interventions: 1 });
+  assert.equal(controller.record({ unitId: 7, valid: true, failures: 0, score: 0.6, interventions: 1 }).verdict, "inconclusive");
+  assert.equal(store.current("orchestration", "policy")?.status, "probation");
 });
