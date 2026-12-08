@@ -9,6 +9,7 @@ from .contracts import (
     RequestMeasurement,
     StageProfileSummary,
 )
+from .protocol import OPENRSI_PROTOCOL_VERSION, REPETITIONS, REPETITION_SEEDS
 
 __version__ = "0.1.0"
 
@@ -21,4 +22,7 @@ __all__ = [
     "QualityReport",
     "RequestMeasurement",
     "StageProfileSummary",
+    "OPENRSI_PROTOCOL_VERSION",
+    "REPETITIONS",
+    "REPETITION_SEEDS",
 ]

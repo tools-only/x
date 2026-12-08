@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import struct
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Protocol
 
 
@@ -34,21 +37,68 @@ def encode_wav_pcm16(pcm_bytes: bytes, sample_rate: int = 24000, channels: int =
     return header + pcm_bytes
 
 
+def inspect_wav_metadata(raw: bytes, default_sample_rate: int = 24000) -> dict[str, int]:
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError("invalid_wav_header")
+    riff_size = struct.unpack_from("<I", raw, 4)[0]
+    if riff_size + 8 > len(raw):
+        raise ValueError("truncated_riff")
+    pos = 12
+    metadata: dict[str, int] = {"sample_rate": default_sample_rate, "channels": 1, "bits_per_sample": 16, "audio_format": 1}
+    found_data = False
+    while pos + 8 <= riff_size + 8:
+        chunk_id = raw[pos:pos + 4]
+        size = struct.unpack_from("<I", raw, pos + 4)[0]
+        start = pos + 8
+        end = start + size
+        if end > len(raw) or end > riff_size + 8:
+            raise ValueError("truncated_wav_chunk")
+        if chunk_id == b"fmt ":
+            if size < 16:
+                raise ValueError("invalid_wav_fmt")
+            audio_format, channels, rate, _byte_rate, _align, bits = struct.unpack_from("<HHIIHH", raw, start)
+            metadata.update(audio_format=audio_format, channels=channels, sample_rate=rate, bits_per_sample=bits)
+        elif chunk_id == b"data":
+            found_data = True
+            metadata["data_size"] = size
+        pos = end + (size & 1)
+    if not found_data or metadata["audio_format"] != 1 or metadata["bits_per_sample"] != 16 or metadata["channels"] < 1 or metadata["sample_rate"] < 1:
+        raise ValueError("unsupported_wav_format")
+    return metadata
+
+
 def decode_audio_to_pcm16(raw: bytes, default_sample_rate: int = 24000) -> tuple[bytes, int]:
-    """Extract PCM16LE payload and sample rate from WAV bytes or raw PCM bytes."""
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+    """Extract PCM16LE payload from validated WAV or aligned raw PCM bytes."""
+    if raw[:4] == b"RIFF" or raw[8:12] == b"WAVE":
+        metadata = inspect_wav_metadata(raw, default_sample_rate)
         pos = 12
-        sample_rate = default_sample_rate
         while pos + 8 <= len(raw):
-            chunk_id = raw[pos : pos + 4]
-            chunk_size = struct.unpack_from("<I", raw, pos + 4)[0]
-            pos += 8
-            if chunk_id == b"fmt " and chunk_size >= 16 and pos + 16 <= len(raw):
-                sample_rate = struct.unpack_from("<I", raw, pos + 4)[0]
-            elif chunk_id == b"data":
-                return raw[pos : pos + chunk_size], sample_rate
-            pos += chunk_size + (chunk_size & 1)
+            chunk_id = raw[pos:pos + 4]
+            size = struct.unpack_from("<I", raw, pos + 4)[0]
+            if chunk_id == b"data":
+                pcm = raw[pos + 8:pos + 8 + size]
+                if len(pcm) % 2:
+                    raise ValueError("unaligned_pcm16_bytes")
+                return pcm, metadata["sample_rate"]
+            pos += 8 + size + (size & 1)
+        raise ValueError("missing_wav_data")
+    if len(raw) % 2:
+        raise ValueError("unaligned_pcm16_bytes")
     return raw, default_sample_rate
+
+
+def compute_max_playback_underrun_s(chunk_durations_sec: list[float], chunk_intervals_sec: list[float]) -> float:
+    return max((max(0.0, interval - duration) for duration, interval in zip(chunk_durations_sec, chunk_intervals_sec)), default=0.0)
+
+
+def compute_c50(pcm_bytes: bytes, sample_rate: int, chunk_durations_sec: list[float]) -> float:
+    samples = pcm16_to_floats(pcm_bytes)
+    if not samples or sample_rate <= 0 or not chunk_durations_sec:
+        return 0.0
+    early_len = min(len(samples), max(1, int(sum(chunk_durations_sec[:1]) * sample_rate)))
+    early = sum(value * value for value in samples[:early_len])
+    late = sum(value * value for value in samples[early_len:])
+    return 10.0 * math.log10(max(early, 1e-20) / max(late, 1e-20))
 
 
 def pcm16_to_floats(pcm_bytes: bytes) -> list[float]:
@@ -263,13 +313,54 @@ def _tokenize_words(text: str) -> list[str]:
     return tokens
 
 
+def compute_wer_counts(ref: str, hyp: str) -> dict[str, int]:
+    refs, hyps = _tokenize_words(ref), _tokenize_words(hyp)
+    cost = [[0] * (len(hyps) + 1) for _ in range(len(refs) + 1)]
+    op = [[""] * (len(hyps) + 1) for _ in range(len(refs) + 1)]
+    for i in range(1, len(refs) + 1):
+        cost[i][0], op[i][0] = i, "D"
+    for j in range(1, len(hyps) + 1):
+        cost[0][j], op[0][j] = j, "I"
+    for i, ref_token in enumerate(refs, 1):
+        for j, hyp_token in enumerate(hyps, 1):
+            if ref_token == hyp_token:
+                cost[i][j], op[i][j] = cost[i - 1][j - 1], "H"
+            else:
+                candidates = [(cost[i - 1][j - 1] + 1, "S"), (cost[i][j - 1] + 1, "I"), (cost[i - 1][j] + 1, "D")]
+                cost[i][j], op[i][j] = min(candidates)
+    counts = {"hits": 0, "substitutions": 0, "insertions": 0, "deletions": 0, "reference_words": len(refs)}
+    i, j = len(refs), len(hyps)
+    while i or j:
+        action = op[i][j]
+        if action == "H":
+            counts["hits"] += 1
+            i, j = i - 1, j - 1
+        elif action == "S":
+            counts["substitutions"] += 1
+            i, j = i - 1, j - 1
+        elif action == "I":
+            counts["insertions"] += 1
+            j -= 1
+        else:
+            counts["deletions"] += 1
+            i -= 1
+    return counts
+
+
+def compute_corpus_wer(pairs: list[tuple[str, str]]) -> dict[str, float | int]:
+    totals = {key: 0 for key in ("hits", "substitutions", "insertions", "deletions", "reference_words")}
+    for ref, hyp in pairs:
+        counts = compute_wer_counts(ref, hyp)
+        for key in totals:
+            totals[key] += counts[key]
+    errors = totals["substitutions"] + totals["insertions"] + totals["deletions"]
+    return {**totals, "wer": errors / totals["reference_words"] if totals["reference_words"] else (0.0 if not errors else 1.0)}
 def compute_wer(ref: str, hyp: str) -> float:
     """Compute Word Error Rate supporting both English words and CJK characters."""
-    ref_tokens = _tokenize_words(ref)
-    hyp_tokens = _tokenize_words(hyp)
-    if not ref_tokens:
-        return 0.0 if not hyp_tokens else 1.0
-    return _levenshtein(ref_tokens, hyp_tokens) / float(len(ref_tokens))
+    counts = compute_wer_counts(ref, hyp)
+    if not counts["reference_words"]:
+        return 0.0 if not (counts["insertions"] or counts["substitutions"] or counts["deletions"]) else 1.0
+    return (counts["substitutions"] + counts["insertions"] + counts["deletions"]) / counts["reference_words"]
 
 
 def compute_cer(ref: str, hyp: str) -> float:
@@ -289,6 +380,62 @@ class ASRJudge(Protocol):
     def transcribe(self, pcm_bytes: bytes, sample_rate: int, language: str) -> str | None:
         ...
 
+
+class OpenAIASRHttpJudge:
+    """HTTP adapter for OpenAI-compatible audio transcription endpoints."""
+
+    name = "openai_http"
+
+    def __init__(self, endpoint: str, api_key: str | None = None, model: str = "whisper-1", timeout: float = 30.0):
+        self.endpoint = endpoint
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+
+    def transcribe(self, pcm_bytes: bytes, sample_rate: int, language: str) -> str:
+        boundary = "----openrsi-audio-boundary"
+        wav = encode_wav_pcm16(pcm_bytes, sample_rate)
+        fields = [
+            ("model", self.model.encode()),
+            ("language", language.encode()),
+            ("file", f'Content-Disposition: form-data; name="file"; filename="audio.wav"\\r\\nContent-Type: audio/wav\\r\\n\\r\\n'.encode() + wav),
+        ]
+        body = bytearray()
+        for name, value in fields:
+            body.extend(f"--{boundary}\\r\\n".encode())
+            if name == "file":
+                body.extend(value + b"\\r\\n")
+            else:
+                body.extend(f'Content-Disposition: form-data; name="{name}"\\r\\n\\r\\n'.encode() + value + b"\\r\\n")
+        body.extend(f"--{boundary}--\\r\\n".encode())
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(self.endpoint, data=bytes(body), headers=headers, method="POST")
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            payload = json.loads(response.read())
+        transcript = payload.get("text")
+        if not isinstance(transcript, str):
+            raise ValueError("asr_response_missing_text")
+        return transcript
+
+
+def redact_asr_hypotheses(hypotheses: list[str], text: str) -> str:
+    spans = []
+    for hypothesis in hypotheses:
+        if hypothesis:
+            spans.extend((match.start(), match.end()) for match in re.finditer(re.escape(hypothesis), text, flags=re.IGNORECASE))
+    if not spans:
+        return text
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    for start, end in reversed(merged):
+        text = text[:start] + "[REDACTED]" + text[end:]
+    return text
 
 class NullASRJudge:
     """No-op ASR judge when offline/fast mode skips ASR back-transcription."""

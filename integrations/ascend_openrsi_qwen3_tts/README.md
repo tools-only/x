@@ -89,3 +89,7 @@ python -m integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator evaluate \
 ## 5. 对接下一阶段自进化内核契约
 
 `eval_result.json` 内的 `unit_outcome_compat` 字段直接映射统一内核 `DomainAdapter.closeUnit()` 所需的 `UnitOutcome` 结构（`valid`、`score`、`failures`、`failureSignature`、`summary`、`domainFacts`），`profile_summary` 输出三阶段耗时占比（`stage0_frontend_pct` / `stage1_talker_pct` / `stage2_vocoder_pct` / `host_dispatch_gap_pct` / `top_ops` / `peak_hbm_mb`），待 910B3 上 $B_0$ 标定完成后即可直接接入 `integrate_arc_frontier_features` Agent。
+
+## Implementation status (2026-12-08)
+
+Official SeedTTS runs can load English Parquet with `--dataset /sealed_data/seedtts_en.parquet --dataset-format parquet`; the loader checks the configured SHA256 and expected 1,088 rows. `DEV_PROMPTS`, `SEALED_DEFAULT_PROMPTS`, and the mock backend are diagnostic smoke material, not official sealed data or hardware performance evidence. `pyarrow` loads only when Parquet is read. Offline tests establish local behavior and Mock reachability; 910B3 calibration, native streaming, live NPU process parsing, and acceleration remain unverified.

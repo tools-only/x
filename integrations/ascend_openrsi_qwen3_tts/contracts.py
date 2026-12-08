@@ -41,6 +41,7 @@ class PromptSample:
     language: str
     ref_audio_path: str | None = None
     ref_text: str | None = None
+    reference_audio_base64: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -51,8 +52,9 @@ class PromptSample:
             id=str(data["id"]),
             text=str(data["text"]),
             language=str(data.get("language", "en")),
-            ref_audio_path=data.get("ref_audio_path"),
-            ref_text=data.get("ref_text"),
+            ref_audio_path=data.get("ref_audio_path", data.get("reference_audio_path")),
+            ref_text=data.get("ref_text", data.get("reference_transcript")),
+            reference_audio_base64=data.get("reference_audio_base64"),
         )
 
 
@@ -62,18 +64,18 @@ class RequestMeasurement:
 
     sample_id: str
     mode: str
-    ok: bool
-    http_status: int
-    error: str | None
-    ttfa_ms: float
-    total_ms: float
-    chunk_intervals_ms: list[float]
-    audio_bytes: int
-    duration_sec: float
-    underruns: int
-    leading_silence_ms: float
-    pcm_sha256: str
-    acoustic_fingerprint: list[float]
+    ok: bool = False
+    http_status: int = 0
+    error: str | None = None
+    ttfa_ms: float = 0.0
+    total_ms: float = 0.0
+    chunk_intervals_ms: list[float] = field(default_factory=list)
+    audio_bytes: int = 0
+    duration_sec: float = 0.0
+    underruns: int = 0
+    leading_silence_ms: float = 0.0
+    pcm_sha256: str = ""
+    acoustic_fingerprint: list[float] = field(default_factory=list)
     transcript: str | None = None
     wer: float | None = None
     cer: float | None = None
@@ -174,6 +176,7 @@ class EvalResult:
     unit_outcome_compat: dict[str, Any]
     rps_ladder: list[dict[str, Any]] | None = None
     max_sustainable_rps: float | None = None
+    status: str = "completed"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,6 +194,7 @@ class EvalResult:
             "unit_outcome_compat": self.unit_outcome_compat,
             "rps_ladder": self.rps_ladder,
             "max_sustainable_rps": self.max_sustainable_rps,
+            "status": self.status,
         }
 
     @classmethod
@@ -212,6 +216,7 @@ class EvalResult:
             unit_outcome_compat=dict(data.get("unit_outcome_compat", {})),
             rps_ladder=data.get("rps_ladder"),
             max_sustainable_rps=data.get("max_sustainable_rps"),
+            status=str(data.get("status", "completed")),
         )
 
 
@@ -284,6 +289,9 @@ class ContinuationLedger:
     rejected_diff_hashes: list[str] = field(default_factory=list)
     last_status: str = "initialized"
     halted_reason: str | None = None
+    best_sealed_reward: float = 1.0
+    last_sealed_status: str | None = None
+    last_sealed_reward: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

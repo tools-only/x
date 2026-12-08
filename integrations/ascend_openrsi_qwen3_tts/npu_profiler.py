@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import subprocess
 import threading
+import os
+import sys
 from collections import Counter
 from typing import Any
 
@@ -35,9 +37,19 @@ def assert_isolated_devices(
     visible_devices: str | None,
     protected: tuple[int, ...] = PROTECTED_DEFAULT_DEVICES,
     allow_protected: bool = False,
+    *,
+    containerized: bool = False,
+    host_device_id: int | None = None,
+    exposed_device_nodes: int | None = None,
 ) -> list[int]:
     """Ensure Ascend execution targets explicit non-protected NPU devices."""
     devices = parse_visible_devices(visible_devices)
+    if containerized:
+        if host_device_id is None or exposed_device_nodes != 1 or host_device_id in protected:
+            raise PermissionError("container must expose exactly one explicit non-protected host NPU device")
+        if devices != [0]:
+            raise PermissionError("single-device container must address its device as logical NPU 0")
+        return devices
     if not devices:
         raise PermissionError(
             "ASCEND_RT_VISIBLE_DEVICES must explicitly list isolated NPU card(s) (e.g. '7' or '4,5,6,7')."
@@ -49,6 +61,47 @@ def assert_isolated_devices(
                 f"Refusing to touch protected NPU device(s) {overlap}; isolated evaluation only allows non-protected cards."
             )
     return devices
+
+
+def select_non_smt_physical_cores(*, cpu_root: str | os.PathLike[str] = "/sys/devices/system/cpu", override: str | None = None) -> list[int]:
+    """Choose one logical CPU per core, excluding sibling SMT threads when possible."""
+    if override:
+        values = [int(x.strip()) for x in override.split(",") if x.strip()]
+        if not values or any(value < 0 for value in values):
+            raise ValueError("CPU override must contain non-negative integer IDs")
+        return sorted(set(values))
+    if not sys.platform.startswith("linux"):
+        return []
+    root = os.fspath(cpu_root)
+    groups: dict[str, list[int]] = {}
+    for name in os.listdir(root):
+        if not re.fullmatch(r"cpu\d+", name):
+            continue
+        cpu = int(name[3:])
+        topology = os.path.join(root, name, "topology")
+        try:
+            with open(os.path.join(topology, "core_id"), encoding="ascii") as handle:
+                core = handle.read().strip()
+            with open(os.path.join(topology, "physical_package_id"), encoding="ascii") as handle:
+                package = handle.read().strip()
+        except OSError:
+            core, package = str(cpu), "0"
+        groups.setdefault(f"{package}:{core}", []).append(cpu)
+    return sorted(min(values) for values in groups.values())
+
+
+def parse_npu_smi_processes(npu_smi_output: str, device_id: int | None = None) -> list[dict[str, int]]:
+    """Parse process rows from npu-smi output without depending on driver formatting."""
+    processes: list[dict[str, int]] = []
+    current_device: int | None = None
+    for line in npu_smi_output.splitlines():
+        device = re.search(r"(?:NPU|Device)\s*[:|]?\s*(\d+)", line, re.I)
+        if device:
+            current_device = int(device.group(1))
+        match = re.search(r"\b(\d{2,})\b.*?\b(\d+)\s*(?:MB|MiB)\b", line, re.I)
+        if match and current_device is not None and (device_id is None or current_device == device_id):
+            processes.append({"device_id": current_device, "pid": int(match.group(1)), "memory_mb": int(match.group(2))})
+    return processes
 
 
 def parse_npu_smi_memory(npu_smi_output: str, device_id: int) -> dict[str, int] | None:

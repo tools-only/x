@@ -48,3 +48,10 @@
 - 决定与依据：保留当前离线适配底座与长周期对齐实现，进入 910B3 服务器 Stage A 实机冒烟与 `B0` 标定。
 - 剩余验证与下一可证伪检查：在 910B3 隔离卡（如 `ASCEND_RT_VISIBLE_DEVICES=7`）运行 `baseline_b0.server --backend ascend` 与 `sealed_evaluator calibrate-b0 --runs 3 --rps-ladder 1,2,4,8`，核对 `0-3` 卡零干扰、实机 QPS 方差及三阶段 `torch_npu.profiler` 热点输出。
 - 关联 backlog：暂未接线 `DomainAdapter`，待 910B3 实机 `B0` 标定通过后接入 `integrate_arc_frontier_features`。
+
+## 2026-12-08 OpenRSI sealed protocol completion follow-up
+
+- Implemented offline in this follow-up: SeedTTS Parquet/JSONL loading boundary and deterministic dev subset, candidate inventory/scope/manifest helpers, additional isolation utilities, evaluator baseline comparison API, atomic result output and public exports.
+- Verification is limited to offline tests and local CLI checks. These demonstrate local functional behavior and mock reachability only.
+- Still unverified: official dataset SHA256 (protocol constant remains empty pending the authoritative artifact), real 910B3 calibration and native streaming, live `npu-smi` process format, device-container mapping, and real acceleration or net benefit.
+- The legacy evaluator retains behavior outside completed focused surfaces. Do not treat this record as a claim that every OpenRSI gate or repeated sealed-run lifecycle is complete until separately reviewed.

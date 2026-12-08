@@ -18,10 +18,17 @@ SEALED_DATASET="${SEALED_DATASET:-/data/sealed/qwen3_tts_prompts.jsonl}"
 B0_BASELINE="${B0_BASELINE:-$(pwd)/runs/ascend_tts_b0/B0_baseline.json}"
 DIFF_PATH="${DIFF_PATH:-$(pwd)/runs/ascend_tts_run/research/source.diff}"
 OUT_DIR="${OUT_DIR:-$(pwd)/runs/ascend_tts_sealed}"
+ASR_DIR="${ASR_DIR:-}"
+
+DOCKER_EXTRA_ARGS=()
+if [[ -n "${ASR_DIR}" ]]; then
+  DOCKER_EXTRA_ARGS+=( -v "${ASR_DIR}:/models/asr:ro" )
+fi
 
 mkdir -p "${OUT_DIR}"
 
 docker run --rm \
+  --cpus="${SEALED_CPUS:-8}" \
   --device="/dev/davinci${NPU_ID}" \
   --device=/dev/davinci_manager \
   --device=/dev/devmm_svm \
@@ -32,6 +39,7 @@ docker run --rm \
   -v "${B0_BASELINE}:/sealed_data/B0_baseline.json:ro" \
   -v "${DIFF_PATH}:/sealed_data/source.diff:ro" \
   -v "${OUT_DIR}:/sealed_out" \
+  "${DOCKER_EXTRA_ARGS[@]}" \
   "${IMAGE}" bash -lc '
     set -euo pipefail
     cp -r /opt/rsi-source /tmp/sealed_repo

@@ -1,0 +1,13 @@
+"""Frozen constants for the OpenRSI Qwen3-TTS sealed protocol."""
+
+OPENRSI_PROTOCOL_VERSION = "openrsi-qwen3-tts-v1"
+REPETITIONS = 3
+REPETITION_SEEDS = (17, 29, 43)
+WARMUP_REQUESTS = 5
+CONCURRENCY = 1
+DATASET_ROW_COUNT = 1088
+DATASET_SHA256 = ""
+DATASET_SHA256_VERIFIED = False
+SCORE_WEIGHTS = {"non_streaming": 1.0 / 3.0, "streaming": 2.0 / 3.0}
+MIN_C50_DB = 0.0
+MAX_UNDERRUN_SECONDS = 0.0

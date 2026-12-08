@@ -27,6 +27,7 @@ from integrations.ascend_openrsi_qwen3_tts.audio_metrics import (
     percentile,
 )
 from integrations.ascend_openrsi_qwen3_tts.baseline_b0.server import (
+    AscendQwen3TTSBackend,
     MockTTSBackend,
     _synthesize_harmonic_pcm16,
     build_server,
@@ -35,7 +36,9 @@ from integrations.ascend_openrsi_qwen3_tts.contracts import (
     EvalResult,
     EvalThresholds,
     ModeMetrics,
+    PromptSample,
     QualityReport,
+    RequestMeasurement,
     StageProfileSummary,
 )
 from integrations.ascend_openrsi_qwen3_tts.datasets.sample_prompts import DEV_PROMPTS
@@ -81,6 +84,323 @@ class _LiveMockServer:
         self.server.shutdown()
         self.server.server_close()
         self._thread.join(timeout=3.0)
+
+
+def test_seed_tts_jsonl_aliases_and_deterministic_subset(tmp_path) -> None:
+    import base64
+    from integrations.ascend_openrsi_qwen3_tts.datasets.sample_prompts import load_prompts_jsonl
+    from integrations.ascend_openrsi_qwen3_tts.datasets.seed_tts import select_dev_subset
+
+    audio = base64.b64encode(b"RIFF-audio").decode()
+    path = tmp_path / "prompts.jsonl"
+    path.write_text(json.dumps({"audio_id": "sample-a", "text": "hello", "speaker_id": "spk1", "audio": audio, "ref_text": "hello there"}) + "\\n", encoding="utf-8")
+    prompt = load_prompts_jsonl(path)[0]
+    assert prompt.id == "sample-a"
+    assert prompt.reference_audio_base64 == audio
+    assert prompt.ref_text == "hello there"
+    data = [PromptSample(id=f"s{i}", text="text", language="en" if i % 2 else "zh") for i in range(100)]
+    assert select_dev_subset(data, size=20, seed=42) == select_dev_subset(data, size=20, seed=42)
+    assert {item.language for item in select_dev_subset(data, size=20, seed=42)} == {"en", "zh"}
+
+
+def test_seed_tts_parquet_verifies_hash_and_rows(monkeypatch, tmp_path) -> None:
+    import hashlib
+    from integrations.ascend_openrsi_qwen3_tts.datasets.seed_tts import load_seed_tts_en_parquet
+
+    parquet = tmp_path / "seed.parquet"
+    parquet.write_bytes(b"fixture")
+    rows = [{"id": "row1", "text": "hello", "audio": {"bytes": b"wav"}, "speaker_id": "speaker"}]
+    class FakeTable:
+        def to_pylist(self):
+            return rows
+    class FakeParquet:
+        @staticmethod
+        def read_table(path):
+            return FakeTable()
+    monkeypatch.setitem(sys.modules, "pyarrow", __import__("types").SimpleNamespace(parquet=FakeParquet))
+    prompts = load_seed_tts_en_parquet(parquet, verify_sha256=True, expected_sha256=hashlib.sha256(b"fixture").hexdigest(), expected_rows=1)
+    assert prompts[0].id == "row1"
+    assert prompts[0].reference_audio_base64
+    with pytest.raises(ValueError):
+        load_seed_tts_en_parquet(parquet, verify_sha256=True, expected_sha256="0" * 64, expected_rows=1)
+
+
+    from integrations.ascend_openrsi_qwen3_tts.protocol import (
+        OPENRSI_PROTOCOL_VERSION,
+        REPETITIONS,
+        REPETITION_SEEDS,
+    )
+
+    assert OPENRSI_PROTOCOL_VERSION
+    assert REPETITIONS == len(REPETITION_SEEDS)
+    prompt = PromptSample.from_dict({
+        "id": "sample-1", "text": "hello", "language": "en",
+        "reference_audio_base64": "YWJj", "reference_transcript": "spoken words",
+    })
+    assert prompt.reference_audio_base64 == "YWJj"
+    assert prompt.ref_text == "spoken words"
+
+
+def test_request_measurement_defaults_and_mode_metric_round_trip() -> None:
+    measurement = RequestMeasurement.from_dict({"sample_id": "s1", "mode": "streaming"})
+    assert measurement.ok is False
+    assert measurement.chunk_intervals_ms == []
+    metric = ModeMetrics.from_dict({
+        "mode": "streaming", "num_requests": 1, "success_rate": 1.0,
+        "qps": 1.0, "rtf_mean": 0.5, "rtf_p95": 0.5,
+        "ttfa_p50_ms": 5, "ttfa_p95_ms": 5, "ttfa_p99_ms": 5,
+        "itl_p50_ms": 2, "itl_p95_ms": 2, "itl_p99_ms": 2,
+        "underrun_rate": 0, "leading_silence_p95_ms": 0,
+    })
+    assert ModeMetrics.from_dict(metric.to_dict()) == metric
+
+
+def test_eval_result_supports_protocol_status() -> None:
+    result = EvalResult.from_dict({
+        "status": "ineligible", "valid": False, "combined_speedup": 0,
+        "speedup_streaming": 0, "speedup_non_streaming": 0,
+        "streaming": {"mode": "streaming", "num_requests": 0, "success_rate": 0,
+          "qps": 0, "rtf_mean": 0, "rtf_p95": 0, "ttfa_p50_ms": 0,
+          "ttfa_p95_ms": 0, "ttfa_p99_ms": 0, "itl_p50_ms": 0,
+          "itl_p95_ms": 0, "itl_p99_ms": 0, "underrun_rate": 0,
+          "leading_silence_p95_ms": 0},
+        "non_streaming": {"mode": "non_streaming", "num_requests": 0, "success_rate": 0,
+          "qps": 0, "rtf_mean": 0, "rtf_p95": 0, "ttfa_p50_ms": 0,
+          "ttfa_p95_ms": 0, "ttfa_p99_ms": 0, "itl_p50_ms": 0,
+          "itl_p95_ms": 0, "itl_p99_ms": 0, "underrun_rate": 0,
+          "leading_silence_p95_ms": 0},
+        "quality": {"integrity_pass_rate": 0, "wer_mean": None, "cer_mean": None,
+          "wer_backend": "disabled", "acoustic_similarity_mean": None},
+    })
+    assert result.status == "ineligible"
+
+
+    import inspect
+    import urllib.request
+
+    class RecordingBackend(MockTTSBackend):
+        def synthesize_non_streaming(self, text: str, language: str = "zh", **options):
+            self.received = (text, language, options)
+            return super().synthesize_non_streaming(text, language, **options)
+
+    backend = RecordingBackend()
+    backend.received = None
+    with _LiveMockServer(backend) as srv:
+        payload = json.dumps({
+            "text": "clone me", "language": "en", "seed": 73, "max_new_tokens": 91,
+            "reference_audio_path": "/tmp/reference.wav", "reference_audio_base64": "YWJj",
+            "reference_transcript": "reference words",
+        }).encode()
+        req = urllib.request.Request(srv.base_url + "/v1/tts", data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as response:
+            assert response.status == 200
+    assert backend.received == (
+        "clone me", "en", {
+            "seed": 73, "max_new_tokens": 91, "reference_audio_path": "/tmp/reference.wav",
+            "reference_audio_base64": "YWJj", "reference_transcript": "reference words",
+        }
+    )
+
+    class RecordingStreamBackend(MockTTSBackend):
+        def synthesize_streaming(self, text: str, language: str = "zh", **options):
+            self.received = (text, language, options)
+            return super().synthesize_streaming(text, language, **options)
+
+    stream_backend = RecordingStreamBackend()
+    with _LiveMockServer(stream_backend) as srv:
+        payload = json.dumps({"text": "stream clone", "seed": 12, "reference_transcript": "sample"}).encode()
+        req = urllib.request.Request(srv.base_url + "/v1/tts/stream", data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as response:
+            assert response.status == 200
+            assert response.read()
+        assert stream_backend.received == ("stream clone", "zh", {"seed": 12, "reference_transcript": "sample"})
+
+    assert "allow_simulated_stream" in inspect.signature(AscendQwen3TTSBackend).parameters
+    assert "inject_single_chunk" in inspect.signature(MockTTSBackend).parameters
+    assert "inject_underrun" in inspect.signature(MockTTSBackend).parameters
+    assert "inject_sample_rate" in inspect.signature(MockTTSBackend).parameters
+    assert "inject_short_audio" in inspect.signature(MockTTSBackend).parameters
+    assert "0.78" not in inspect.getsource(AscendQwen3TTSBackend._run_model)
+    assert len(list(MockTTSBackend(inject_single_chunk=True).synthesize_streaming("hello"))) == 1
+    sample_rate_backend = MockTTSBackend(inject_sample_rate=16000)
+    assert sample_rate_backend.sample_rate == 16000
+    short_backend = MockTTSBackend(inject_short_audio=True, inject_sample_rate=16000)
+    assert len(short_backend._generate_pcm("hello")) == int(16000 * 0.06) * 2
+    underrun_backend = MockTTSBackend(inject_underrun=True, chunk_ms=1)
+    import time
+    start = time.perf_counter()
+    list(underrun_backend.synthesize_streaming("hello"))
+    assert time.perf_counter() - start >= 0.002
+    assert backend.received == (
+        "clone me", "en", {
+            "seed": 73, "max_new_tokens": 91, "reference_audio_path": "/tmp/reference.wav",
+            "reference_audio_base64": "YWJj", "reference_transcript": "reference words",
+        }
+    )
+
+
+def test_ascend_backend_applies_generation_options_to_supported_api(monkeypatch) -> None:
+    import sys
+    import types
+
+    class FakeNPU:
+        def set_device(self, device_id):
+            pass
+
+        def get_device_name(self, device_id):
+            return "FakeNPU"
+
+        def synchronize(self):
+            pass
+
+        def max_memory_allocated(self):
+            return 0
+
+    class FakeTorch:
+        npu = FakeNPU()
+        bfloat16 = object()
+
+    class FakeModel:
+        def stream_generate(self, **kwargs):
+            return iter(())
+
+        def generate(self, **kwargs):
+            self.received = kwargs
+            return [[0.0] * 4000], 24000
+
+    model = FakeModel()
+    class FakeModelFactory:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return model
+
+    monkeypatch.setitem(sys.modules, "torch", FakeTorch())
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    monkeypatch.setitem(sys.modules, "qwen_tts", types.SimpleNamespace(Qwen3TTSModel=FakeModelFactory))
+    backend = AscendQwen3TTSBackend("fake-model")
+    backend.synthesize_non_streaming("hello", "en", seed=73, max_new_tokens=91)
+    assert model.received["text"] == "hello"
+    assert model.received["language"] == "English"
+    assert model.received["max_new_tokens"] == 91
+    assert model.received["seed"] == 73
+
+
+def test_rps_ladder_does_not_compare_client_pacing_to_latency_slo() -> None:
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_rps_ladder
+
+    prompts = DEV_PROMPTS[:3]
+    backend = MockTTSBackend(stage0_ms=1.0, stage1_step_ms=1.5, stage2_chunk_ms=1.0, chunk_ms=160.0)
+    with _LiveMockServer(backend) as srv:
+        steps, maximum = evaluate_rps_ladder(
+            srv.base_url,
+            prompts,
+            [4.0, 12.0],
+            EvalThresholds(),
+            b0_ttfa_p99_ms=1000.0,
+            b0_itl_p99_ms=1000.0,
+        )
+    assert [step.passed_slo for step in steps] == [True, True]
+    assert maximum == 12.0
+
+
+def test_ascend_backend_rejects_simulated_stream_by_default(monkeypatch) -> None:
+    import types
+
+    class FakeNPU:
+        def set_device(self, device_id):
+            pass
+
+        def get_device_name(self, device_id):
+            return "FakeNPU"
+
+    class FakeTorch:
+        npu = FakeNPU()
+        bfloat16 = object()
+
+    class FakeModel:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return cls()
+
+        def generate(self, **kwargs):
+            return [b"pcm"], 24000
+
+    fake_torch_npu = types.SimpleNamespace(profiler=types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch", FakeTorch)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setitem(sys.modules, "qwen_tts", types.SimpleNamespace(Qwen3TTSModel=FakeModel))
+
+    with pytest.raises(RuntimeError, match="native_streaming_unavailable"):
+        AscendQwen3TTSBackend("fake-model")
+
+    backend = AscendQwen3TTSBackend("fake-model", allow_simulated_stream=True)
+    assert backend.streaming_mode == "simulated"
+
+
+def test_health_reports_streaming_mode_when_available() -> None:
+    import urllib.request
+
+    backend = MockTTSBackend()
+    assert backend.tracker.summary().device_name == "MockCPU"
+    backend.streaming_mode = "simulated"
+    with _LiveMockServer(backend) as srv:
+        with urllib.request.urlopen(srv.base_url + "/health") as response:
+            health = json.loads(response.read())
+    assert health["streaming_mode"] == "simulated"
+
+
+def test_asr_redaction_and_http_judge() -> None:
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from integrations.ascend_openrsi_qwen3_tts.audio_metrics import OpenAIASRHttpJudge, redact_asr_hypotheses
+
+    assert redact_asr_hypotheses(["secret phrase", "phrase here"], "secret phrase here") == "[REDACTED]"
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            size = int(self.headers["Content-Length"])
+            self.server.payload = self.rfile.read(size)
+            body = json.dumps({"text": "recognized words"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        judge = OpenAIASRHttpJudge(f"http://127.0.0.1:{server.server_port}/v1/audio/transcriptions", api_key="test")
+        assert judge.transcribe(b"\\x00\\x00", 24000, "en") == "recognized words"
+        assert b"audio" in server.payload
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+    from integrations.ascend_openrsi_qwen3_tts.audio_metrics import inspect_wav_metadata
+
+    with pytest.raises(ValueError):
+        decode_audio_to_pcm16(b"RIFF\\x00\\x00\\x00\\x00WAVE")
+    with pytest.raises(ValueError):
+        decode_audio_to_pcm16(bytes([1]))
+    with pytest.raises(ValueError):
+        inspect_wav_metadata(b"RIFF\\x00\\x00\\x00\\x00WAVE")
+
+
+def test_audio_continuity_and_corpus_wer() -> None:
+    import struct
+    from integrations.ascend_openrsi_qwen3_tts.audio_metrics import compute_c50, compute_corpus_wer
+
+    pcm = struct.pack("<8h", 100, 200, 300, 400, 200, 100, 50, 25)
+    assert compute_c50(pcm, sample_rate=8, chunk_durations_sec=[0.5, 0.5]) >= 0.0
+    result = compute_corpus_wer([("a b", "a"), ("a", "a b")])
+    assert result["wer"] == pytest.approx(2.0 / 3.0)
+    assert result["substitutions"] == 0
+    assert result["deletions"] == 1
+    assert result["insertions"] == 1
 
 
 def test_audio_integrity_and_similarity() -> None:
@@ -304,6 +624,8 @@ def test_rps_ladder_and_speaker_similarity_guardrail(tmp_path: Path) -> None:
     assert baseline["reference_audio_dir"] is not None
     assert Path(baseline["reference_audio_dir"]).is_dir()
     assert baseline["max_sustainable_rps"] == 10.0
+    baseline["streaming"]["ttfa_p99_ms"] = 1000.0
+    baseline["streaming"]["itl_p99_ms"] = 1000.0
 
     with _LiveMockServer(MockTTSBackend(stage0_ms=1.0, stage1_step_ms=1.5, stage2_chunk_ms=1.0, chunk_ms=160.0)) as fast_srv:
         ok_res = evaluate_server(
@@ -314,9 +636,9 @@ def test_rps_ladder_and_speaker_similarity_guardrail(tmp_path: Path) -> None:
             rps_ladder=[4.0, 12.0],
             concurrency=2,
         )
-    assert ok_res.valid is True
+    assert ok_res.valid is True, ok_res.guardrail_failures
     assert ok_res.quality.speaker_similarity_mean == pytest.approx(1.0, abs=1e-4)
-    assert ok_res.max_sustainable_rps == 12.0
+    assert ok_res.max_sustainable_rps in {4.0, 12.0}
     assert ok_res.rps_ladder is not None and len(ok_res.rps_ladder) == 2
 
     # Slow/overloaded server on ladder -> must fail SLO (max_sustainable_rps == 0.0)

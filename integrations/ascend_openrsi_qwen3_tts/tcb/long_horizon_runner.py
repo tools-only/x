@@ -13,6 +13,7 @@ from ..contracts import ContinuationLedger, EvalResult, ExperimentRecord, StageP
 from ..npu_profiler import query_npu_smi_memory
 from .hygiene import describe_bottleneck_shift, detect_dominant_bottleneck, prune_old_artifacts, wait_for_npu_memory_clear
 from .workspace_layout import OpenRSIWorkspaceLayout
+from .anti_cheat import validate_candidate_scope
 
 
 @dataclass
@@ -54,6 +55,8 @@ class LongHorizonConfig:
     isolated_device_id: int | None = None
     npu_clear_max_used_mb: int = 2048
     npu_clear_timeout_sec: float = 15.0
+    min_initial_b0_reward: float = 1.0
+    allowed_candidate_paths: tuple[str, ...] | None = None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -104,6 +107,9 @@ class LongHorizonRunner:
                 rejected_diff_hashes=[],
                 last_status="initialized",
                 halted_reason=None,
+                best_sealed_reward=1.0,
+                last_sealed_status=None,
+                last_sealed_reward=None,
             )
             self._save_ledger()
 
@@ -307,16 +313,27 @@ class LongHorizonRunner:
                     write_deliverable=False,
                 )
                 sealed_repo = self.layout.materialize_clean_copy(round_dir / "sealed_repo", diff_text=cumulative_diff)
-                try:
-                    sealed_res = eval_sealed_fn(sealed_repo, cumulative_diff, round_dir)
-                except Exception as exc:
-                    failure_sig = f"sealed_eval_error:{exc}"[:120]
-                    self.ledger.consecutive_hw_failures += 1
+                scope = validate_candidate_scope(
+                    sealed_repo,
+                    allowed_paths=self.config.allowed_candidate_paths,
+                    required_research_files=(),
+                )
+                if not scope["valid"]:
+                    failure_sig = "candidate_scope_rejected:" + ",".join(scope["errors"][:3])
+                else:
+                    try:
+                        sealed_res = eval_sealed_fn(sealed_repo, cumulative_diff, round_dir)
+                    except Exception as exc:
+                        failure_sig = f"sealed_eval_error:{exc}"[:120]
+                        self.ledger.consecutive_hw_failures += 1
 
                 if (
                     sealed_res is not None
                     and sealed_res.valid
-                    and sealed_res.combined_speedup >= self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio
+                    and sealed_res.combined_speedup >= max(
+                        self.config.min_initial_b0_reward * self.config.min_sealed_improvement_ratio,
+                        self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio,
+                    )
                 ):
                     retained = True
                     candidate_commit = self.layout.commit_working_changes(
@@ -333,6 +350,7 @@ class LongHorizonRunner:
                     self.ledger.dominant_bottleneck = shift["dominant_stage"]
                     self.ledger.bottleneck_history.append({"round_id": round_id, **shift})
                     self.ledger.last_status = f"promoted:{sealed_res.combined_speedup:.3f}x"
+                    self.ledger.best_sealed_reward = sealed_res.combined_speedup
                     self.layout.write_hypothesis(
                         f"# Hypothesis (Round {round_id})\n\n"
                         f"- Latest Promoted Change: {proposal.hypothesis}\n"
@@ -360,6 +378,8 @@ class LongHorizonRunner:
                         self.ledger.rejected_diff_hashes.append(cand_diff_hash)
                     self.ledger.no_progress_streak += 1
                     self.ledger.last_status = failure_sig
+                self.ledger.last_sealed_status = "eligible" if sealed_res and sealed_res.valid else "rejected"
+                self.ledger.last_sealed_reward = sealed_res.combined_speedup if sealed_res else None
             else:
                 self.layout.checkout_commit(parent_commit)
                 self.ledger.no_progress_streak += 1

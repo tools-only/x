@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
 import hashlib
 import http.client
 import json
@@ -39,6 +41,114 @@ from ..contracts import (
     StageProfileSummary,
 )
 from ..datasets.sample_prompts import DEV_PROMPTS, SEALED_DEFAULT_PROMPTS, load_prompts_jsonl
+from ..datasets.seed_tts import load_seed_tts_en_parquet
+from ..protocol import REPETITION_SEEDS, SCORE_WEIGHTS
+
+
+def load_b0_baseline(path_or_env: str | Path | None = None) -> dict[str, Any]:
+    """Load a baseline JSON file, accepting an environment variable name as fallback."""
+    source = path_or_env or os.environ.get("OPENRSI_B0_BASELINE")
+    if not source:
+        raise ValueError("B0 baseline path is required (or set OPENRSI_B0_BASELINE)")
+    path = Path(source)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("streaming"), dict) or not isinstance(data.get("non_streaming"), dict):
+        raise ValueError("B0 baseline must contain streaming and non_streaming metrics")
+    for mode in ("streaming", "non_streaming"):
+        qps = float(data[mode].get("qps", 0))
+        if not math.isfinite(qps) or qps <= 0:
+            raise ValueError(f"B0 {mode} qps must be finite and positive")
+    return data
+
+
+def compare_against_b0(
+    candidate_means: dict[str, Any],
+    b0_baseline: dict[str, Any],
+    thresholds: EvalThresholds | None = None,
+    *,
+    pristine_oracle: bool = False,
+) -> dict[str, Any]:
+    """Apply dual-mode improvement and baseline quality gates to aggregate metrics."""
+    cfg = thresholds or EvalThresholds()
+    failures: list[str] = []
+    ratios: dict[str, float] = {}
+    for mode in ("non_streaming", "streaming"):
+        candidate = candidate_means.get(mode)
+        baseline = b0_baseline.get(mode)
+        if not isinstance(candidate, dict) or not isinstance(baseline, dict):
+            failures.append(f"missing_mode:{mode}")
+            continue
+        qps = float(candidate.get("qps", 0) or 0)
+        b0_qps = float(baseline.get("qps", 0) or 0)
+        if not math.isfinite(qps) or not math.isfinite(b0_qps) or qps <= 0 or b0_qps <= 0:
+            failures.append(f"invalid_qps:{mode}")
+            continue
+        ratios[mode] = qps / b0_qps
+        success_rate = float(candidate.get("success_rate", 0) or 0)
+        if not math.isfinite(success_rate) or success_rate < 1.0:
+            failures.append(f"coverage:{mode}")
+        underrun_rate = float(candidate.get("underrun_rate", 1) or 1)
+        if mode == "streaming" and (not math.isfinite(underrun_rate) or underrun_rate > cfg.max_underrun_rate):
+            failures.append("streaming_underrun")
+        for key, ratio_limit in (("ttfa_p99_ms", cfg.max_ttfa_p99_ratio), ("itl_p99_ms", cfg.max_itl_p99_ratio)):
+            old = float(baseline.get(key, 0) or 0)
+            new = float(candidate.get(key, 0) or 0)
+            if old <= 0 or not math.isfinite(old) or not math.isfinite(new) or new < 0:
+                failures.append(f"missing_or_invalid:{mode}.{key}")
+            elif new > old * ratio_limit:
+                failures.append(f"regression:{mode}.{key}")
+    quality = candidate_means.get("quality", {})
+    if not pristine_oracle:
+        if not isinstance(quality, dict) or quality.get("wer_mean") is None:
+            failures.append("missing_asr_coverage")
+        else:
+            candidate_wer = float(quality["wer_mean"])
+            baseline_wer = float(b0_baseline.get("quality", {}).get("wer_mean", float("nan")))
+            if not math.isfinite(candidate_wer) or not math.isfinite(baseline_wer):
+                failures.append("invalid_asr_metric")
+            elif candidate_wer > baseline_wer + cfg.max_wer_regression:
+                failures.append("wer_regression")
+    strict_improvement = len(ratios) == 2 and all(value > 1.0 for value in ratios.values())
+    if not strict_improvement:
+        failures.append("dual_mode_improvement_required")
+    reward = 1.0 if pristine_oracle else (ratios.get("non_streaming", 0) ** SCORE_WEIGHTS["non_streaming"] * ratios.get("streaming", 0) ** SCORE_WEIGHTS["streaming"] if not failures else 0.0)
+    return {"eligible": not failures, "failures": failures, "ratios": ratios, "reward": reward}
+
+
+def evaluate_protocol(
+    base_url: str,
+    prompts: list[PromptSample],
+    *,
+    b0_baseline: dict[str, Any],
+    repetitions: int = len(REPETITION_SEEDS),
+    thresholds: EvalThresholds | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run fixed-seed repetitions and arithmetic-mean aggregate the sealed metrics."""
+    if repetitions != len(REPETITION_SEEDS):
+        raise ValueError(f"protocol requires exactly {len(REPETITION_SEEDS)} repetitions")
+    runs: list[EvalResult] = []
+    for seed in REPETITION_SEEDS:
+        run_kwargs = dict(kwargs)
+        run_kwargs.setdefault("seed", seed)
+        result = evaluate_server(base_url, prompts, b0_baseline=b0_baseline, thresholds=thresholds, **run_kwargs)
+        runs.append(result)
+    def mean_mode(name: str) -> dict[str, float]:
+        keys = ("success_rate", "qps", "ttfa_p99_ms", "itl_p99_ms", "underrun_rate")
+        return {key: sum(float(getattr(getattr(run, name), key)) for run in runs) / len(runs) for key in keys}
+    means = {"non_streaming": mean_mode("non_streaming"), "streaming": mean_mode("streaming")}
+    means["quality"] = {"wer_mean": None if any(run.quality.wer_mean is None for run in runs) else sum(float(run.quality.wer_mean) for run in runs) / len(runs)}
+    comparison = compare_against_b0(means, b0_baseline, thresholds)
+    return {"seeds": list(REPETITION_SEEDS), "runs": [run.to_dict() for run in runs], "means": means, **comparison}
+
+
+def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    temp.replace(target)
 
 
 def _parse_base_url(base_url: str) -> tuple[str, int, str]:
@@ -63,14 +173,37 @@ def _http_get_json(base_url: str, endpoint: str, timeout_sec: float = 10.0) -> d
         conn.close()
 
 
+def _request_payload(
+    sample: PromptSample,
+    *,
+    seed: int | None = None,
+    max_new_tokens: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"text": sample.text, "language": sample.language}
+    if seed is not None:
+        payload["seed"] = seed
+    if max_new_tokens is not None:
+        payload["max_new_tokens"] = max_new_tokens
+    if sample.ref_audio_path:
+        payload["reference_audio_path"] = sample.ref_audio_path
+    if sample.reference_audio_base64:
+        payload["reference_audio_base64"] = sample.reference_audio_base64
+    if sample.ref_text:
+        payload["reference_transcript"] = sample.ref_text
+    return payload
+
+
 def _send_non_streaming(
     base_url: str,
     sample: PromptSample,
     thresholds: EvalThresholds,
     timeout_sec: float = 30.0,
+    *,
+    seed: int | None = None,
+    max_new_tokens: int | None = None,
 ) -> tuple[RequestMeasurement, bytes]:
     host, port, prefix = _parse_base_url(base_url)
-    payload = json.dumps({"text": sample.text, "language": sample.language}).encode("utf-8")
+    payload = json.dumps(_request_payload(sample, seed=seed, max_new_tokens=max_new_tokens)).encode("utf-8")
     t_start = time.perf_counter()
     conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
     try:
@@ -159,9 +292,12 @@ def _send_streaming(
     sample: PromptSample,
     thresholds: EvalThresholds,
     timeout_sec: float = 30.0,
+    *,
+    seed: int | None = None,
+    max_new_tokens: int | None = None,
 ) -> tuple[RequestMeasurement, bytes]:
     host, port, prefix = _parse_base_url(base_url)
-    payload = json.dumps({"text": sample.text, "language": sample.language}).encode("utf-8")
+    payload = json.dumps(_request_payload(sample, seed=seed, max_new_tokens=max_new_tokens)).encode("utf-8")
     t_start = time.perf_counter()
     conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
     try:
@@ -309,11 +445,14 @@ def _run_mode_batch(
     concurrency: int,
     thresholds: EvalThresholds,
     timeout_sec: float,
+    *,
+    seed: int | None = None,
+    max_new_tokens: int | None = None,
 ) -> tuple[list[RequestMeasurement], dict[str, bytes], float]:
     fn = _send_streaming if mode == "streaming" else _send_non_streaming
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        results = list(pool.map(lambda s: fn(base_url, s, thresholds, timeout_sec), prompts))
+        results = list(pool.map(lambda s: fn(base_url, s, thresholds, timeout_sec, seed=seed, max_new_tokens=max_new_tokens), prompts))
     wall_sec = max(1e-6, time.perf_counter() - t0)
     measurements = [r[0] for r in results]
     audio_map = {r[0].sample_id: r[1] for r in results}
@@ -442,6 +581,8 @@ def evaluate_server(
     concurrency: int = 2,
     timeout_sec: float = 30.0,
     run_tier0_smoke: bool = True,
+    seed: int | None = None,
+    max_new_tokens: int | None = None,
 ) -> EvalResult:
     """Run Tier 0 smoke + Dual-Mode benchmark + Sealed quality & latency guardrails."""
     cfg = thresholds or EvalThresholds()
@@ -454,8 +595,8 @@ def evaluate_server(
     # Tier 0 smoke gate: verify 3 prompts end-to-end before spending full batch budget.
     if run_tier0_smoke:
         smoke_prompts = dataset[: min(3, len(dataset))]
-        smoke_ns, _a0, _w0 = _run_mode_batch(base_url, smoke_prompts, "non_streaming", 1, cfg, timeout_sec)
-        smoke_st, _a1, _w1 = _run_mode_batch(base_url, smoke_prompts, "streaming", 1, cfg, timeout_sec)
+        smoke_ns, _a0, _w0 = _run_mode_batch(base_url, smoke_prompts, "non_streaming", 1, cfg, timeout_sec, seed=seed, max_new_tokens=max_new_tokens)
+        smoke_st, _a1, _w1 = _run_mode_batch(base_url, smoke_prompts, "streaming", 1, cfg, timeout_sec, seed=seed, max_new_tokens=max_new_tokens)
         smoke_failures = [m for m in (smoke_ns + smoke_st) if not m.ok]
         if smoke_failures:
             empty_ns = _aggregate_mode("non_streaming", smoke_ns, _w0)
@@ -502,8 +643,8 @@ def evaluate_server(
                 unit_outcome_compat=outcome,
             )
 
-    ns_items, ns_audio, ns_wall = _run_mode_batch(base_url, dataset, "non_streaming", concurrency, cfg, timeout_sec)
-    st_items, _st_audio, st_wall = _run_mode_batch(base_url, dataset, "streaming", concurrency, cfg, timeout_sec)
+    ns_items, ns_audio, ns_wall = _run_mode_batch(base_url, dataset, "non_streaming", concurrency, cfg, timeout_sec, seed=seed, max_new_tokens=max_new_tokens)
+    st_items, _st_audio, st_wall = _run_mode_batch(base_url, dataset, "streaming", concurrency, cfg, timeout_sec, seed=seed, max_new_tokens=max_new_tokens)
     non_streaming = _aggregate_mode("non_streaming", ns_items, ns_wall)
     streaming = _aggregate_mode("streaming", st_items, st_wall)
 
@@ -713,7 +854,8 @@ def calibrate_b0(
         raise ValueError("runs must be >= 1")
 
     run_results: list[EvalResult] = []
-    for _ in range(runs):
+    seeds = [REPETITION_SEEDS[index % len(REPETITION_SEEDS)] for index in range(runs)]
+    for seed in seeds:
         res = evaluate_server(
             base_url,
             dataset,
@@ -723,6 +865,7 @@ def calibrate_b0(
             concurrency=concurrency,
             timeout_sec=timeout_sec,
             run_tier0_smoke=True,
+            seed=seed,
         )
         if not res.valid:
             raise RuntimeError(f"B0 calibration failed guardrails: {res.guardrail_failures}")
@@ -735,9 +878,41 @@ def calibrate_b0(
     spread_st = (max(st_qps) - min(st_qps)) / max(1e-6, st_mean)
     spread_ns = (max(ns_qps) - min(ns_qps)) / max(1e-6, ns_mean)
 
-    # Pick median run by combined streaming+non_streaming QPS, then attach reference fingerprints.
-    ordered = sorted(run_results, key=lambda r: r.streaming.qps + r.non_streaming.qps)
-    median_res = ordered[len(ordered) // 2]
+    # The protocol baseline is the arithmetic mean of fixed-seed repetitions.
+    # Keep one run only as the source of profile metadata; profiles are diagnostics.
+    mean_streaming = ModeMetrics(
+        mode="streaming",
+        num_requests=run_results[0].streaming.num_requests,
+        success_rate=sum(r.streaming.success_rate for r in run_results) / len(run_results),
+        qps=st_mean,
+        rtf_mean=sum(r.streaming.rtf_mean for r in run_results) / len(run_results),
+        rtf_p95=sum(r.streaming.rtf_p95 for r in run_results) / len(run_results),
+        ttfa_p50_ms=sum(r.streaming.ttfa_p50_ms for r in run_results) / len(run_results),
+        ttfa_p95_ms=sum(r.streaming.ttfa_p95_ms for r in run_results) / len(run_results),
+        ttfa_p99_ms=sum(r.streaming.ttfa_p99_ms for r in run_results) / len(run_results),
+        itl_p50_ms=sum(r.streaming.itl_p50_ms for r in run_results) / len(run_results),
+        itl_p95_ms=sum(r.streaming.itl_p95_ms for r in run_results) / len(run_results),
+        itl_p99_ms=sum(r.streaming.itl_p99_ms for r in run_results) / len(run_results),
+        underrun_rate=sum(r.streaming.underrun_rate for r in run_results) / len(run_results),
+        leading_silence_p95_ms=sum(r.streaming.leading_silence_p95_ms for r in run_results) / len(run_results),
+    )
+    mean_non_streaming = ModeMetrics(
+        mode="non_streaming",
+        num_requests=run_results[0].non_streaming.num_requests,
+        success_rate=sum(r.non_streaming.success_rate for r in run_results) / len(run_results),
+        qps=ns_mean,
+        rtf_mean=sum(r.non_streaming.rtf_mean for r in run_results) / len(run_results),
+        rtf_p95=sum(r.non_streaming.rtf_p95 for r in run_results) / len(run_results),
+        ttfa_p50_ms=sum(r.non_streaming.ttfa_p50_ms for r in run_results) / len(run_results),
+        ttfa_p95_ms=sum(r.non_streaming.ttfa_p95_ms for r in run_results) / len(run_results),
+        ttfa_p99_ms=sum(r.non_streaming.ttfa_p99_ms for r in run_results) / len(run_results),
+        itl_p50_ms=sum(r.non_streaming.itl_p50_ms for r in run_results) / len(run_results),
+        itl_p95_ms=sum(r.non_streaming.itl_p95_ms for r in run_results) / len(run_results),
+        itl_p99_ms=sum(r.non_streaming.itl_p99_ms for r in run_results) / len(run_results),
+        underrun_rate=sum(r.non_streaming.underrun_rate for r in run_results) / len(run_results),
+        leading_silence_p95_ms=sum(r.non_streaming.leading_silence_p95_ms for r in run_results) / len(run_results),
+    )
+    mean_quality_wer = None if any(r.quality.wer_mean is None for r in run_results) else sum(float(r.quality.wer_mean) for r in run_results) / len(run_results)
 
     ns_items, ns_audio, _ns_wall = _run_mode_batch(base_url, dataset, "non_streaming", 1, cfg, timeout_sec)
     ref_fingerprints = {
@@ -745,7 +920,9 @@ def calibrate_b0(
     }
 
     ref_audio_dir: str | None = None
-    quality_dict = median_res.quality.to_dict()
+    quality_dict = run_results[0].quality.to_dict()
+    quality_dict["wer_mean"] = mean_quality_wer
+    quality_dict["cer_mean"] = None if any(r.quality.cer_mean is None for r in run_results) else sum(float(r.quality.cer_mean) for r in run_results) / len(run_results)
     quality_dict["speaker_backend"] = spk_judge.name
     if output_path is not None and spk_judge.name != "disabled":
         ref_dir = Path(output_path).parent / "ref_audio"
@@ -778,14 +955,15 @@ def calibrate_b0(
     baseline = {
         "version": 2,
         "runs": runs,
+        "seeds": seeds,
         "num_prompts": len(dataset),
         "concurrency": concurrency,
         "spread_streaming": round(spread_st, 6),
         "spread_non_streaming": round(spread_ns, 6),
-        "streaming": median_res.streaming.to_dict(),
-        "non_streaming": median_res.non_streaming.to_dict(),
+        "streaming": mean_streaming.to_dict(),
+        "non_streaming": mean_non_streaming.to_dict(),
         "quality": quality_dict,
-        "profile_summary": median_res.profile_summary.to_dict() if median_res.profile_summary else None,
+        "profile_summary": run_results[0].profile_summary.to_dict() if run_results[0].profile_summary else None,
         "reference_fingerprints": ref_fingerprints,
         "reference_audio_dir": ref_audio_dir,
         "rps_ladder": ladder_dicts,
@@ -798,8 +976,10 @@ def calibrate_b0(
     return baseline
 
 
-def _build_prompts_from_arg(dataset_path: str | None, split: str) -> list[PromptSample]:
+def _build_prompts_from_arg(dataset_path: str | None, split: str, dataset_format: str = "jsonl") -> list[PromptSample]:
     if dataset_path:
+        if dataset_format == "parquet":
+            return load_seed_tts_en_parquet(dataset_path)
         return load_prompts_jsonl(Path(dataset_path))
     return DEV_PROMPTS if split == "dev" else SEALED_DEFAULT_PROMPTS
 
@@ -817,7 +997,8 @@ def main() -> None:
     for name in ("calibrate-b0", "evaluate"):
         p = sub.add_parser(name)
         p.add_argument("--base-url", required=True)
-        p.add_argument("--dataset", default=None, help="Path to sealed JSONL prompt dataset")
+        p.add_argument("--dataset", default=None, help="Path to official SeedTTS Parquet or prompt JSONL")
+        p.add_argument("--dataset-format", choices=["jsonl", "parquet"], default="jsonl")
         p.add_argument("--split", choices=["dev", "sealed"], default="sealed")
         p.add_argument("--concurrency", type=int, default=2)
         p.add_argument("--timeout-sec", type=float, default=30.0)
@@ -833,7 +1014,7 @@ def main() -> None:
             p.add_argument("--output", default=None)
 
     args = parser.parse_args()
-    prompts = _build_prompts_from_arg(args.dataset, args.split)
+    prompts = _build_prompts_from_arg(args.dataset, args.split, args.dataset_format)
     judge: ASRJudge = (
         LocalASRJudge(args.asr_model_path, backend=args.asr_backend, device=args.asr_device)
         if args.asr_model_path
@@ -869,7 +1050,7 @@ def main() -> None:
     if args.output:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_json(out, payload)
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 

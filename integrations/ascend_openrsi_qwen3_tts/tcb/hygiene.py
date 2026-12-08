@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..contracts import StageProfileSummary
-from ..npu_profiler import query_npu_smi_memory
+from ..npu_profiler import parse_npu_smi_processes, query_npu_smi_memory
 
 
 def wait_for_npu_memory_clear(
@@ -18,6 +18,7 @@ def wait_for_npu_memory_clear(
     timeout_sec: float = 15.0,
     poll_sec: float = 0.5,
     query_fn: Callable[[int], dict[str, int] | None] = query_npu_smi_memory,
+    process_fn: Callable[[int], list[dict[str, int]]] | None = None,
 ) -> tuple[bool, dict[str, int] | None]:
     """Poll single isolated NPU card HBM until used_mb <= max_used_mb or timeout."""
     deadline = time.monotonic() + max(0.0, timeout_sec)
@@ -25,7 +26,8 @@ def wait_for_npu_memory_clear(
     while True:
         info = query_fn(device_id)
         last_info = info
-        if info is not None and int(info.get("used_mb", 0)) <= max_used_mb:
+        processes = process_fn(device_id) if process_fn is not None else []
+        if info is not None and int(info.get("used_mb", 0)) <= max_used_mb and not processes:
             return True, info
         if time.monotonic() >= deadline:
             return False, last_info
