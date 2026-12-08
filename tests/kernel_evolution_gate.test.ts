@@ -272,3 +272,46 @@ test("unverified memory revisions are capped at v3 unless verified or contradict
   await gate.applyChanges([{ op: "revise", kind: "memory", name: "refuted", body: "c4 repaired", layer: "L2" }]);
   assert.equal(store.current("memory", "refuted")?.version, 4);
 });
+
+test("loop-policy-json-v1 lowers declarative JSON policies into executable loop-policy-ts-v1 while untagged JSON stays rejected", async () => {
+  const storeRoot = join(mkdtempSync(join(tmpdir(), "gate-json-policy-")), "components");
+  const store = new core.LayeredComponents(storeRoot);
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
+  const declarative = [
+    "// loop-policy-json-v1",
+    JSON.stringify({
+      controls: { phase: "VERIFY", verifyBeforeSubmit: true, diagnosticFocus: ["capabilityFriction"] },
+      evolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], maxRounds: 1 },
+    }),
+  ].join("\n");
+  const applied = await gate.applyChanges([
+    { op: "add", kind: "orchestration", name: "verify_policy", body: declarative, layer: "L5", summary: "Verify before submit" },
+  ]);
+  assert.equal(applied.length, 1);
+  const saved = store.current("orchestration", "verify_policy");
+  assert.ok(saved);
+  assert.match(saved.body, /^\/\/ loop-policy-ts-v1/);
+  assert.equal(saved.format, "loop-policy-ts-v1");
+
+  const effective = await core.evaluateDomainPolicy({
+    body: saved.body,
+    source: { kind: "orchestration", name: saved.name, version: saved.version, hash: saved.hash },
+    eventId: 1,
+    statePath: join(storeRoot, "policy-eval.json"),
+    eligible: [],
+    bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: [], maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 },
+    view: { level: 0, pass: 1, lastPass: { failures: 1, no_progress: false, new_states: 0, completed: false }, budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 }, components: [], outputs: {} },
+  });
+  assert.equal(effective.controls?.phase, "VERIFY");
+  assert.equal(effective.controls?.verifyBeforeSubmit, true);
+  assert.deepEqual(effective.controls?.diagnosticFocus, ["capabilityFriction"]);
+
+  await assert.rejects(
+    gate.applyChanges([{ op: "add", kind: "orchestration", name: "bad_json_policy", body: '{"unknownField":123}', format: "loop-policy-json-v1", layer: "L5" }]),
+    /unsupported loop-policy-json-v1 field/,
+  );
+  await assert.rejects(
+    gate.applyChanges([{ op: "add", kind: "orchestration", name: "legacy_untagged", body: JSON.stringify({ controls: { phase: "VERIFY" } }), layer: "L5" }]),
+    /use \/\/ loop-policy-ts-v1/,
+  );
+});

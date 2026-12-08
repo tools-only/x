@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as core from "../packages/cognitive-harness/src/index.ts";
+
+function seedHistory(log: core.EventLog) {
+  log.append({ unitId: 1, actor: "system", kind: "input", payload: { artifact: "good_impl(); // bounds ok" } });
+  log.append({
+    unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 1, valid: true, done: false, failures: 0, artifactHash: "h1", summary: "ok" },
+  });
+  log.append({ unitId: 2, actor: "system", kind: "input", payload: { artifact: "bad_impl(); // UNSAFE_BUG" } });
+  log.append({
+    unitId: 2, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 2, valid: false, done: false, failures: 1, artifactHash: "h2", summary: "crash on negative index" },
+  });
+}
+
+test("dryRunToolCandidate returns counterexample on false positive and missed failure, passes when discriminating", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-tool-"));
+  const log = new core.EventLog(join(dir, "events.jsonl"));
+
+  // Cold start (no history) passes cleanly.
+  const cold = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "guard", body: "def guard(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "preflight" } } },
+    log,
+    runTool: async () => ({ ok: false }),
+  });
+  assert.equal(cold.ok, true);
+  assert.equal(cold.samplesTested, 0);
+
+  seedHistory(log);
+
+  // Overly strict checker triggers false_positive counterexample pointing to unit #1.
+  const strict = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "strict", body: "def strict(a): return {'ok': False}", scope: "run", host: { auto_scope: { role: "preflight" } } },
+    log,
+    runTool: async () => ({ ok: false, error: "too strict" }),
+  });
+  assert.equal(strict.ok, false);
+  assert.equal(strict.counterexample?.kind, "false_positive");
+  assert.equal(strict.counterexample?.unitId, 1);
+  assert.match(strict.reason ?? "", /false positive on historical valid unit #1/);
+
+  // No-op checker misses historical failure unit #2.
+  const noop = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "noop", body: "def noop(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "checker" } } },
+    log,
+    runTool: async () => ({ ok: true }),
+  });
+  assert.equal(noop.ok, false);
+  assert.equal(noop.counterexample?.kind, "missed_failure");
+  assert.equal(noop.counterexample?.unitId, 2);
+  assert.match(noop.reason ?? "", /missed all 1 historical failure/);
+
+  // Discriminating checker passes both historical valid and invalid units.
+  const good = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "check_bug", body: "def check_bug(a): return {'ok': 'UNSAFE_BUG' not in a.get('code', '')}", scope: "run", host: { auto_scope: { role: "preflight" } } },
+    log,
+    runTool: async (_item, args) => ({ ok: !String((args as { code?: string }).code ?? "").includes("UNSAFE_BUG") }),
+  });
+  assert.equal(good.ok, true);
+  assert.equal(good.samplesTested, 2);
+});
+
+test("dryRunPolicyCandidate validates executable policies against historical snapshots without polluting live state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-policy-"));
+  const log = new core.EventLog(join(dir, "events.jsonl"));
+  seedHistory(log);
+
+  const badPolicy = `// loop-policy-ts-v1
+import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";
+export function initialState() { return null; }
+export function reduce(_e: LoopEvent, state: null, view: LoopView): PolicyResult {
+  if (view.unitIndex === 2) throw new Error("boom in replay");
+  return { state, policy: { use: {}, flow: { onSettle: "inherit" } } };
+}`;
+  const failed = await core.dryRunPolicyCandidate({
+    candidate: { kind: "orchestration", name: "bad", body: badPolicy, scope: "run" },
+    log,
+    eligible: [],
+    bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: [], maxActionsPerPass: 10, maxActionsPerCall: 10, remainingPassActions: 10 },
+    tempDir: dir,
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.counterexample?.kind, "policy_error");
+  assert.equal(failed.counterexample?.unitId, 2);
+  assert.match(failed.reason ?? "", /boom in replay/);
+
+  const goodPolicy = `// loop-policy-ts-v1
+import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";
+export function initialState() { return null; }
+export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
+  return { state, policy: { use: {}, flow: { onSettle: "inherit" }, controls: { phase: "VERIFY", verifyBeforeSubmit: true } } };
+}`;
+  const passed = await core.dryRunPolicyCandidate({
+    candidate: { kind: "orchestration", name: "good", body: goodPolicy, scope: "run" },
+    log,
+    eligible: [],
+    bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: [], maxActionsPerPass: 10, maxActionsPerCall: 10, remainingPassActions: 10 },
+    tempDir: dir,
+  });
+  assert.equal(passed.ok, true);
+  assert.equal(passed.samplesTested, 2);
+});
+
+test("extractHistoricalSamples uses evaluatedArtifact instead of mismatched parent edit base", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-eval-art-"));
+  const log = new core.EventLog(join(dir, "events.jsonl"));
+  const parentValid = "int fast_valid() { return 1; }";
+  const submittedInvalid = "int broken_kat() { return 0; }";
+  const parentHash = createHash("sha256").update(parentValid).digest("hex");
+  const invalidHash = createHash("sha256").update(submittedInvalid).digest("hex");
+
+  log.append({ unitId: 1, actor: "system", kind: "input", payload: { artifact: parentValid } });
+  log.append({
+    unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 1, valid: true, done: false, failures: 0, artifactHash: parentHash, summary: "ok" },
+  });
+  // Unit 2 proposes from parentValid, but submits submittedInvalid which fails evaluation.
+  log.append({ unitId: 2, actor: "system", kind: "input", payload: { artifact: parentValid } });
+  log.append({
+    unitId: 2, actor: "system", kind: "receipt", provenance: "evaluator",
+    payload: { valid: false, evaluatedArtifact: submittedInvalid },
+  });
+  log.append({
+    unitId: 2, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 2, valid: false, done: false, failures: 1, artifactHash: invalidHash, summary: "KAT fail" },
+  });
+  // Unit 3 also has mismatched input without evaluatedArtifact -> should be skipped rather than mislabeled.
+  log.append({ unitId: 3, actor: "system", kind: "input", payload: { artifact: parentValid } });
+  log.append({
+    unitId: 3, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 3, valid: false, done: false, failures: 1, artifactHash: invalidHash, summary: "mismatched" },
+  });
+
+  const { positives, negatives } = core.extractHistoricalSamples(log, 2);
+  assert.equal(positives.length, 1);
+  assert.equal(negatives.length, 1);
+  assert.equal(negatives[0]?.unitId, 2);
+  assert.equal(negatives[0]?.input, submittedInvalid);
+
+  const report = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "kat_checker", body: "def kat_checker(a): return {'ok': 'broken_kat' not in a['code']}", scope: "run", host: { auto_scope: { role: "checker" } } },
+    log,
+    runTool: async (_item, args) => ({ ok: !String((args as { code?: string }).code ?? "").includes("broken_kat") }),
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.samplesTested, 2);
+});

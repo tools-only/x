@@ -104,9 +104,15 @@ class FrontierAdapter implements DomainAdapter {
     defaultEvolution: this.request.default_evolution ?? { everyNUnits: 1, maxRounds: 10000 } }; }
   onInput(raw: any) { return [{ unitId: Number(raw.unitId ?? raw.pass_result?.pass ?? 0), actor: "system" as const, kind: "input" as const,
     payload: { goalSummary: String(raw.task), artifact: raw.code, evidence: raw.candidate_evidence } }]; }
-  onReceipt(raw: any) { return [{ unitId: Number(raw.pass_result?.pass ?? 0), actor: "system" as const, kind: "receipt" as const,
-    provenance: raw.feedback?.evaluation_source === "agent_precheck" ? "agent_precheck" as const : "evaluator" as const,
-    payload: { ...raw.feedback, summary: String(raw.feedback?.validation_diagnostic ?? "") } }]; }
+  onReceipt(raw: any) {
+    const evaluatedArtifact = typeof raw.code === "string"
+      ? raw.code
+      : (raw.feedback?.valid === false && typeof raw.failed_candidate_code === "string" ? raw.failed_candidate_code : undefined);
+    return [{ unitId: Number(raw.pass_result?.pass ?? 0), actor: "system" as const, kind: "receipt" as const,
+      provenance: raw.feedback?.evaluation_source === "agent_precheck" ? "agent_precheck" as const : "evaluator" as const,
+      payload: { ...raw.feedback, summary: String(raw.feedback?.validation_diagnostic ?? ""),
+        ...(evaluatedArtifact !== undefined ? { evaluatedArtifact } : {}) } }];
+  }
   closeUnit(raw: any): UnitOutcome {
     const feedback = raw.feedback ?? {};
     return { unitId: Number(raw.pass_result?.pass ?? 0), valid: feedback.valid === true, done: Boolean(raw.pass_result?.completed),
@@ -125,7 +131,7 @@ class FrontierAdapter implements DomainAdapter {
 
 await serveHost<FrontierRequest>({
   adapter: request => new FrontierAdapter(request),
-  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), and allowConsult. Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult requires an offered role and controls.allowConsult within host budgets.",
+  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), allowConsult, plus universal scientific controls: phase (EXPLORE/VERIFY/EXPLOIT/REFRAME), verifyBeforeSubmit (boolean), effort (low/high), compactThresholdRatio (0.5..0.95), diagnosticFocus (array of telemetry lenses: repetition, stagnation, epistemicGaps, capabilityFriction, cognitiveProfile, resourceAndEvolution). Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult requires an offered role and controls.allowConsult within host budgets.",
   latestFailure: request => request.feedback?.latest_failure,
   additionalEvidence: request => {
     const failure = request.feedback?.latest_failure;
@@ -144,11 +150,17 @@ await serveHost<FrontierRequest>({
   domainFacts: (request, noProgressStreak) => ({ valid: request.feedback?.valid === true, pairedRatioDelta:
     request.feedback?.paired_evaluation === true && typeof request.feedback.relative_score === "number" ? request.feedback.relative_score - 1 : null, noProgressStreak }),
   validateControls(controls, effective, request) {
-    if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult"].includes(key))
+    const allowedDiagnosticLenses = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
+    if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "effort", "compactThresholdRatio", "diagnosticFocus"].includes(key))
       || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string" || !["best", "diverse", "root", ...(request.candidate_ids ?? [])].includes(controls.parentSelection))
       || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
       || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
-      || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools) || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name))))
+      || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools) || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name)))
+      || controls.phase !== undefined && !["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"].includes(String(controls.phase))
+      || controls.verifyBeforeSubmit !== undefined && typeof controls.verifyBeforeSubmit !== "boolean"
+      || controls.effort !== undefined && !["low", "high"].includes(String(controls.effort))
+      || controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number" || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95)
+      || controls.diagnosticFocus !== undefined && (!Array.isArray(controls.diagnosticFocus) || controls.diagnosticFocus.some(lens => typeof lens !== "string" || !allowedDiagnosticLenses.includes(lens))))
       throw Error("invalid Frontier policy controls");
   },
   candidateFormat: request => (request.python_workspace

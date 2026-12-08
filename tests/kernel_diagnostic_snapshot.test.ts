@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../packages/cognitive-harness/src/index.ts";
+import { profileRunDir } from "../tools/trace_profile.mjs";
+import { extractProbesFromRunDir, runBehavioralProbe } from "../tools/behavioral_probe.mjs";
 
 test("diagnostics expose five mechanical friction groups without inventing semantics", () => {
   assert.equal(typeof core.diagnosticSnapshot, "function");
@@ -88,4 +90,129 @@ test("successful outcomes reset streaks and prechecks do not become external fai
   assert.equal(result.capabilityFriction.unprecheckedExternalFailures, 1);
   assert.deepEqual(result.capabilityFriction.precheckStats, [{ ref: "tool/guard@v1:xyz", attempts: 1, accepted: 0, elapsedMs: 7 }]);
   assert.ok(core.renderDiagnosticSummary(result).length > 0);
+});
+
+test("diagnostics expose cognitiveProfile layer balance, hardening counts, and churning unverified memories", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-diag-profile-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")),
+  });
+  state.setCapabilities([
+    { kind: "tool", name: "checker", version: 1, hash: "h1", layer: "L1", status: "active" },
+    { kind: "memory", name: "fact", version: 1, hash: "h2", layer: "L2", status: "active", verification: "supported" },
+    { kind: "memory", name: "diary", version: 3, hash: "h3", layer: "L2", status: "active", verification: "unverified" },
+    { kind: "skill", name: "plan_skill", version: 1, hash: "h4", layer: "L3", status: "active" },
+    { kind: "subagent", name: "verifier", version: 1, hash: "h5", layer: "L4", status: "active" },
+    { kind: "orchestration", name: "policy", version: 1, hash: "h6", layer: "L5", status: "active" },
+  ]);
+  const result = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
+  assert.deepEqual(result.cognitiveProfile.activeByLayer, { L1: 1, L2: 2, L3: 1, L4: 1, L5: 1 });
+  assert.equal(result.cognitiveProfile.hardenedCount, 3);
+  assert.equal(result.cognitiveProfile.proseOnlyCount, 3);
+  assert.deepEqual(result.cognitiveProfile.churningUnverifiedMemories, ["memory/diary@v3:h3"]);
+  assert.match(core.renderDiagnosticSummary(result), /churning_unverified_memories=1/);
+});
+
+test("tools/trace_profile.mjs summarizes L1-L5 layer distribution and trace telemetry", () => {
+  const root = mkdtempSync(join(tmpdir(), "trace-profile-test-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")),
+  });
+  state.setCapabilities([
+    { kind: "tool", name: "checker", version: 1, hash: "h1", layer: "L1", status: "active" },
+    { kind: "memory", name: "diary", version: 2, hash: "h2", layer: "L2", status: "active", verification: "unverified" },
+    { kind: "orchestration", name: "policy", version: 1, hash: "h3", layer: "L5", status: "active" },
+  ]);
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { action: { op: "python_eval" }, receipt: { value: 49 } } });
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { action: { op: "submit" }, receipt: { error: "blocked by verifyBeforeSubmit control" } } });
+  log.append({ unitId: 1, actor: "task", kind: "bound_use", payload: { component: { kind: "tool", name: "checker", version: 1, hash: "h1" }, ok: true } });
+  log.append({ unitId: 1, actor: "system", kind: "unit_outcome", payload: { valid: true } });
+  writeFileSync(join(root, "model-trace.jsonl"), JSON.stringify({ kind: "response", status: 400, elapsed_ms: 120 }) + "\n"
+    + JSON.stringify({ kind: "response", status: 200, elapsed_ms: 80 }) + "\n");
+  writeFileSync(join(root, "runtime-state.json"), JSON.stringify({ policyEvaluation: { result: { controls: { phase: "VERIFY", verifyBeforeSubmit: true } } } }));
+
+  const profile = profileRunDir(root);
+  assert.deepEqual(profile.cognitiveProfile.activeByLayer, { L1: 1, L2: 1, L3: 0, L4: 0, L5: 1 });
+  assert.equal(profile.cognitiveProfile.hardenedCount, 2);
+  assert.equal(profile.cognitiveProfile.proseOnlyCount, 1);
+  assert.deepEqual(profile.cognitiveProfile.churningUnverifiedMemories, ["memory/diary@v2:h2"]);
+  assert.equal(profile.telemetry.actions.total, 2);
+  assert.equal(profile.telemetry.actions.blocked, 1);
+  assert.equal(profile.telemetry.actions.verifyBeforeSubmitBlocks, 1);
+  assert.equal(profile.telemetry.boundUses.ok, 1);
+  assert.equal(profile.telemetry.modelCalls.http400, 1);
+  assert.equal(profile.telemetry.modelCalls.totalElapsedMs, 200);
+  assert.equal(profile.telemetry.activeControls?.phase, "VERIFY");
+});
+
+test("renderFocusedDiagnostics appends requested telemetry lenses without hiding base summary", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-focused-diag-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")),
+  });
+  state.setCapabilities([
+    { kind: "memory", name: "diary", version: 2, hash: "h2", layer: "L2", status: "active", verification: "unverified" },
+    { kind: "tool", name: "probe", version: 1, hash: "h1", layer: "L1", status: "active" },
+  ]);
+  log.append({ unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { valid: false, noProgress: true } });
+  const snap = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
+  const rendered = core.renderFocusedDiagnostics(snap, ["cognitiveProfile", "invalid_lens", "stagnation"]);
+  assert.match(rendered, /Diagnostics:.*no_progress=1/);
+  assert.match(rendered, /Focused diagnostics \(cognitiveProfile,stagnation\):/);
+  assert.match(rendered, /"hardenedCount":1/);
+  assert.doesNotMatch(rendered, /invalid_lens/);
+});
+
+test("tools/behavioral_probe.mjs extracts real run decision fixtures and scores mock behavioral replay", async () => {
+  const runDir = mkdtempSync(join(tmpdir(), "behavioral-probe-src-"));
+  mkdirSync(join(runDir, "candidates"), { recursive: true });
+  mkdirSync(join(runDir, "harness"), { recursive: true });
+  writeFileSync(join(runDir, "candidates", "candidate_000.cpp"), "int base() { return 0; }");
+  writeFileSync(join(runDir, "candidates", "candidate_001.cpp"), "int bad() {");
+  writeFileSync(join(runDir, "candidates", "candidate_002.cpp"), "int plateau1() { return 1; }");
+  writeFileSync(join(runDir, "candidates", "candidate_003.cpp"), "int plateau2() { return 1; }");
+  const rows = [
+    { iteration: 0, candidate: join(runDir, "candidates", "candidate_000.cpp"), valid: true, score: 10, best_score: 10, improved: true },
+    { iteration: 1, candidate: join(runDir, "candidates", "candidate_001.cpp"), valid: false, score: 0, best_score: 10, improved: false, validation_diagnostic: "compile error" },
+    { iteration: 2, candidate: join(runDir, "candidates", "candidate_002.cpp"), valid: true, score: 10, best_score: 10, improved: false },
+    { iteration: 3, candidate: join(runDir, "candidates", "candidate_003.cpp"), valid: true, score: 10, best_score: 10, improved: false },
+  ];
+  writeFileSync(join(runDir, "history.jsonl"), rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+  writeFileSync(join(runDir, "harness", "model-trace.jsonl"), JSON.stringify({
+    kind: "request",
+    scope: "propose",
+    messages: [{ role: "user", content: "Task:\nSpeed up hash kernel.\n\nCurrent edit base {}" }],
+  }) + "\n");
+
+  const fixtures = extractProbesFromRunDir(runDir);
+  assert.deepEqual(fixtures.map(f => f.name), ["evolve_after_invalid", "evolve_after_plateau", "propose_with_components", "evolve_latest"]);
+  assert.equal(fixtures[0].task, "Speed up hash kernel.");
+
+  const mockEvolution = JSON.stringify({
+    diagnosis: "Invalid syntax slipped past submission; add preflight guard.",
+    diagnostic_focus: ["capabilityFriction"],
+    changes: [
+      {
+        op: "add",
+        kind: "tool",
+        name: "syntax_check",
+        layer: "L1",
+        role: "preflight",
+        body: "def syntax_check(args):\n    return {'ok': '{' in args.get('code', '')}",
+        summary: "Guard syntax before submit",
+        rationale: "Catch syntax errors locally",
+        use_when: "Auto-runs before submission",
+      },
+    ],
+  });
+  const result = await runBehavioralProbe(fixtures[0], { mockResponses: [mockEvolution] });
+  assert.equal(result.protocol.ok, true);
+  assert.equal(result.adoption.changesCount, 1);
+  assert.equal(result.adoption.appliedByLayer.L1, 1);
+  assert.equal(result.adoption.intentCaptured, true);
+  assert.deepEqual(result.adoption.diagnosticFocus, ["capabilityFriction"]);
+  assert.equal(result.hardening.executableCount, 1);
 });

@@ -188,3 +188,54 @@ export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult
     assert.deepEqual(checks.map(item => item.status), ["counterexample", "supported"]);
   } finally { for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value; }
 });
+
+test("CL L5 verifyBeforeSubmit gate surfaces controls in systemPrompt and requires python verification before submission", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-l5-verify-gate-"));
+  const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2", "CLBENCH_PRIME_P3"].map(k => [k, process.env[k]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "0", CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P2: "1", CLBENCH_PRIME_P3: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    const verifyPolicy = `// loop-policy-ts-v1
+import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult{
+  return {state:null,policy:{use:{},flow:{onSettle:"inherit"},controls:{phase:"VERIFY",verifyBeforeSubmit:true,effort:"high"}}};
+}`;
+    const defined = await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body: verifyPolicy });
+    assert.equal(defined.isError, false, defined.content[0].text);
+
+    // Trigger unit boundary settlement so activePolicy controls sync into ControlPlane.
+    const initial = await tools.get("submit_response").execute("init", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: 1,
+      type: "receipt",
+      receipt: { action_id: initial.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+
+    const promptHook = hooks.get("before_agent_start");
+    const rendered = await promptHook?.({ systemPrompt: "BASE_SYSTEM" }, {});
+    assert.match(rendered?.systemPrompt ?? "", /Current loop phase: VERIFY/);
+    assert.match(rendered?.systemPrompt ?? "", /verifyBeforeSubmit=true/);
+
+    const blocked = await tools.get("submit_response").execute("unverified", { action: { answer: 2 } });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, /verifyBeforeSubmit/);
+    assert.equal(blocked.details?.clbench_action, undefined);
+
+    const verifiedPython = await tools.get("python").execute("local-check", { code: "verified_value = 2 + 2\nverified_value" });
+    assert.equal(verifiedPython.isError, false, verifiedPython.content[0].text);
+
+    const submitted = await tools.get("submit_response").execute("verified", { action: { answer: 2 } });
+    assert.notEqual(submitted.isError, true);
+    assert.deepEqual(submitted.details?.clbench_action, { answer: 2 });
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});

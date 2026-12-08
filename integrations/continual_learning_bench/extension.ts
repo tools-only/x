@@ -32,7 +32,12 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     projectionEnabled: process.env.CLBENCH_REASONING_PROJECTION === "1", settlementEnabled: process.env.CLBENCH_ACTION_CYCLE_SETTLEMENT === "1",
     evolutionEnabled: process.env.CLBENCH_EVOLUTION === "1", submission: { name: "submit_response", detailsKey: "clbench_action" }, queryMarker: "## Current task query",
     validateControls(controls) {
-      if (Object.keys(controls).some(key => key !== "mode") || controls.mode !== undefined && !["EXPLORE", "EXPLOIT", "REFRAME"].includes(String(controls.mode)))
+      if (Object.keys(controls).some(key => !["mode", "phase", "verifyBeforeSubmit", "effort", "compactThresholdRatio"].includes(key))
+        || controls.mode !== undefined && !["EXPLORE", "EXPLOIT", "REFRAME"].includes(String(controls.mode))
+        || controls.phase !== undefined && !["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"].includes(String(controls.phase))
+        || controls.verifyBeforeSubmit !== undefined && typeof controls.verifyBeforeSubmit !== "boolean"
+        || controls.effort !== undefined && !["low", "high"].includes(String(controls.effort))
+        || controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number" || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95))
         throw Error("invalid CL-Bench policy controls");
     } });
 }

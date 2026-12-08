@@ -33,3 +33,5 @@ export * from "./kernel/event_log.ts";
 export * from "./kernel/continuity_state.ts";
 export * from "./kernel/diagnostic_snapshot.ts";
 export * from "./kernel/model_profiles.ts";
+export * from "./kernel/dry_run_verifier.ts";
+export * from "./kernel/control_plane.ts";

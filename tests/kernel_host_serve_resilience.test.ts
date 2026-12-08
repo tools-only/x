@@ -649,3 +649,319 @@ test("evaluated_artifact_hashes blocks duplicate even when max_turns is 1 via fi
     server.close();
   }
 });
+
+test("L5 verifyBeforeSubmit + effort controls flow through settle -> propose and repeat guard blocks identical tool loops", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-l5-control-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  const l5Policy = `// loop-policy-ts-v1
+import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";
+export function initialState() { return null; }
+export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
+  return {
+    state,
+    policy: {
+      use: {},
+      flow: { onSettle: "inherit" },
+      controls: { phase: "VERIFY", verifyBeforeSubmit: true, effort: "high" },
+    },
+  };
+}`;
+  components.reflect("add", "orchestration", "verify_first", l5Policy, "Verify before submit", undefined, undefined, {
+    format: "loop-policy-ts-v1",
+    layer: "L5",
+    status: "active",
+  });
+
+  // Settle pass 1 so L5 policy controls are evaluated and stored in runtime-state.json.
+  const settled = await invokeRuntime({
+    root,
+    op: "settle",
+    task: "optimize",
+    history: "",
+    model: "scripted",
+    max_tokens: 512,
+    api_base: "http://127.0.0.1:1",
+    feedback: { valid: true, score: 1 },
+    pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+  });
+  assert.equal(settled.domain_policy?.controls?.verifyBeforeSubmit, true);
+  assert.equal(settled.domain_policy?.controls?.effort, "high");
+
+  const seenEfforts: Array<string | undefined> = [];
+  const prompts: string[] = [];
+  let callCount = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callCount++;
+      const payload = JSON.parse(body);
+      seenEfforts.push(payload.reasoning_effort);
+      prompts.push(JSON.stringify(payload.messages));
+      let content: string;
+      if (callCount === 1) {
+        content = JSON.stringify({ code: "unverified_submit", decision: "skip check" });
+      } else if (callCount >= 2 && callCount <= 5) {
+        // Calls 2..5 invoke identical read_process_evidence; call 5 (4th identical) should be circuit-broken.
+        // Wait: python_eval would satisfy verifyBeforeSubmit; let's run 3 identical reads then read_process_evidence 4th, then run_tool/python_eval? Wait: we don't need python_workspace! Adding a trivial tool satisfies run_tool!
+        content = JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 1 } });
+      } else if (callCount === 6) {
+        content = JSON.stringify({ action: { op: "reflect_component", changes: [{ op: "add", kind: "tool", name: "quick_check", body: "def quick_check(a): return {'ok': True}", layer: "L1" }] } });
+      } else {
+        content = JSON.stringify({ code: "verified_submit", decision: "checked" });
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  // Actually let's keep it focused and fast: call 1 unverified submit -> blocked; calls 2..5 identical read_process_evidence -> 4th blocked; call 6 python_eval? Notice call 2..5 uses max_turns=7 cleanly.
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "propose",
+      task: "optimize",
+      code: "base",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 7,
+      remaining_model_calls: 8,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    // Wait: reflect_component is not isLocalVerification; check that repeated read_process_evidence hit circuit breaker!
+    assert.equal(seenEfforts[0], "high");
+    assert.match(prompts[1] ?? "", /verifyBeforeSubmit/);
+    assert.equal(out.receipts?.[3]?.receipt?.error, "repeated tool call blocked by circuit breaker; change arguments or proceed to submission");
+  } finally {
+    server.close();
+  }
+});
+
+test("L4 consult with python_workspace supports bounded empirical verification and surfaces L5 phase/controls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-l4-consult-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect(
+    "add",
+    "subagent",
+    "verifier",
+    "Verify mathematical claims empirically before answering.",
+    "Empirical verifier subagent",
+    undefined,
+    undefined,
+    { layer: "L4", status: "active" },
+  );
+  const l5Policy = `// loop-policy-ts-v1
+import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";
+export function initialState() { return null; }
+export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
+  return {
+    state,
+    policy: {
+      use: {},
+      flow: { onSettle: "inherit" },
+      controls: { phase: "VERIFY", verifyBeforeSubmit: true, effort: "low" },
+    },
+  };
+}`;
+  components.reflect("add", "orchestration", "verify_phase", l5Policy, "Enter VERIFY phase", undefined, undefined, {
+    format: "loop-policy-ts-v1",
+    layer: "L5",
+    status: "active",
+  });
+
+  await invokeRuntime({
+    root,
+    op: "settle",
+    task: "optimize",
+    history: "",
+    model: "scripted",
+    max_tokens: 512,
+    api_base: "http://127.0.0.1:1",
+    feedback: { valid: true, score: 1 },
+    pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+  });
+
+  let callCount = 0;
+  const seenPrompts: string[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callCount++;
+      const payload = JSON.parse(body);
+      seenPrompts.push(JSON.stringify(payload.messages));
+      let content: string;
+      if (callCount === 1) {
+        content = JSON.stringify({ action: { op: "consult", name: "verifier", question: "Compute 7 * 7 in Python" } });
+      } else if (callCount === 2) {
+        content = JSON.stringify({ python_eval: "print(7 * 7)" });
+      } else if (callCount === 3) {
+        content = "Verified empirically: 7 * 7 prints 49.";
+      } else {
+        content = JSON.stringify({ code: "def solve(): return 49", decision: "submitted after L4 verification" });
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "propose",
+      python_workspace: true,
+      python_wasi: true,
+      task: "optimize",
+      code: "def solve(): return 0",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 4,
+      remaining_model_calls: 8,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(callCount, 4);
+    assert.match(seenPrompts[0] ?? "", /Current phase: VERIFY \(verifyBeforeSubmit=true, effort=low\)/);
+    assert.match(seenPrompts[2] ?? "", /Read-only python_eval verification receipt/);
+    assert.match(seenPrompts[2] ?? "", /49/);
+    assert.match(seenPrompts[3] ?? "", /Verified empirically: 7 \* 7 prints 49/);
+    assert.match(JSON.stringify(out.receipts?.[0]?.receipt?.verification_receipt ?? {}), /49/);
+    assert.equal(out.code, "def solve(): return 49");
+  } finally {
+    server.close();
+  }
+});
+
+test("Evolution-to-Task intent bridge, diagnosticFocus, declarative L5 policy, and loop-bound handoff retirement work end-to-end", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-intent-bridge-"));
+  let callIndex = 0;
+  const seenPrompts: string[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callIndex++;
+      seenPrompts.push(JSON.stringify(JSON.parse(body).messages));
+      let content: string;
+      if (callIndex === 1) {
+        content = JSON.stringify({
+          diagnosis: "Candidate repeated syntax failures; publish checksum helper and focus capabilityFriction.",
+          diagnostic_focus: ["stagnation"],
+          changes: [
+            {
+              op: "add",
+              kind: "tool",
+              name: "quick_len",
+              layer: "L1",
+              body: "def quick_len(args):\n    return len(args.get('s', ''))",
+              summary: "Measure sample string length",
+              rationale: "Avoid hand-counting string bounds",
+              use_when: "Before proposing offset edits",
+            },
+            {
+              op: "add",
+              kind: "orchestration",
+              name: "json_l5",
+              layer: "L5",
+              body: "// loop-policy-json-v1\n" + JSON.stringify({
+                controls: { phase: "VERIFY", diagnosticFocus: ["capabilityFriction"] },
+                evolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 1 },
+              }),
+              summary: "Enter VERIFY with capabilityFriction lens",
+            },
+          ],
+        });
+      } else if (callIndex === 2) {
+        content = JSON.stringify({ action: { op: "run_tool", name: "quick_len", args: { s: "abcd" } } });
+      } else {
+        content = JSON.stringify({ code: "def solve(): return 4", decision: "verified with quick_len" });
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const evolved = await invokeRuntime({
+      root,
+      op: "evolve",
+      task: "optimize",
+      code: "def solve(): return 0",
+      history: "",
+      feedback: { iteration: 1, valid: false, score: 0, validation_diagnostic: "bounds error" },
+      pass_result: { pass: 1, max_iterations: 6, executed: 1, new_states: 0, failures: 1, surprises: 0, completed: false, no_progress: true, facts: [] },
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 2,
+      remaining_model_calls: 4,
+      api_base: apiBase,
+    });
+    assert.equal(evolved.applied.length, 2);
+
+    const settled = await invokeRuntime({
+      root,
+      op: "settle",
+      task: "optimize",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      api_base: "http://127.0.0.1:1",
+      feedback: { valid: false, score: 0 },
+      pass_result: { pass: 1, max_iterations: 6, executed: 1, new_states: 0, failures: 1, surprises: 0, completed: false, no_progress: true, facts: [] },
+    });
+    assert.equal(settled.domain_policy?.controls?.phase, "VERIFY");
+    assert.deepEqual(settled.domain_policy?.controls?.diagnosticFocus, ["capabilityFriction"]);
+
+    const proposed1 = await invokeRuntime({
+      root,
+      op: "propose",
+      task: "optimize",
+      code: "def solve(): return 0",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 3,
+      remaining_model_calls: 4,
+      api_base: apiBase,
+    });
+    assert.equal(proposed1.code, "def solve(): return 4");
+    const firstProposePrompt = seenPrompts[1] ?? "";
+    assert.match(firstProposePrompt, /Latest evolution handoff \(unit 1; strategic intent from self-evolution\):/);
+    assert.match(firstProposePrompt, /Strategy\/Diagnosis: Candidate repeated syntax failures; publish checksum helper and focus capabilityFriction\./);
+    assert.match(firstProposePrompt, /\[uses=0 \(not yet exercised\)\]/);
+    assert.match(firstProposePrompt, /why: Avoid hand-counting string bounds/);
+    assert.match(firstProposePrompt, /use_when: Before proposing offset edits/);
+    assert.match(firstProposePrompt, /Focused diagnostics \(capabilityFriction,stagnation\):/);
+
+    // Advance 3 more settled units; since quick_len was exercised (uses >= 1) and handoffAge > 2, handoff retires cleanly.
+    await invokeRuntime({
+      root,
+      op: "settle",
+      task: "optimize",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      api_base: "http://127.0.0.1:1",
+      feedback: { valid: true, score: 4 },
+      pass_result: { pass: 4, max_iterations: 6, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    const proposed4 = await invokeRuntime({
+      root,
+      op: "propose",
+      task: "optimize",
+      code: "def solve(): return 4",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 2,
+      remaining_model_calls: 4,
+      api_base: apiBase,
+    });
+    assert.equal(proposed4.code, "def solve(): return 4");
+    assert.doesNotMatch(seenPrompts[seenPrompts.length - 1] ?? "", /Latest evolution handoff \(unit 1;/);
+  } finally {
+    server.close();
+  }
+});

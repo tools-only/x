@@ -1,6 +1,18 @@
 import { createHash } from "node:crypto";
+import type { CapabilityLayer } from "../capability_model.ts";
 import type { ContinuityState } from "./continuity_state.ts";
 import type { EventLogView } from "./event_log.ts";
+
+export const DIAGNOSTIC_LENSES = [
+  "repetition",
+  "stagnation",
+  "epistemicGaps",
+  "capabilityFriction",
+  "cognitiveProfile",
+  "resourceAndEvolution",
+] as const;
+
+export type DiagnosticLens = (typeof DIAGNOSTIC_LENSES)[number];
 
 const componentRef = (ref: { kind: string; name: string; version: number; hash: string }) => `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
 
@@ -20,6 +32,12 @@ export interface DiagnosticSnapshot {
   resourceAndEvolution: {
     resourcesSinceLastReview: ReturnType<EventLogView["resourceBreakdown"]>;
     reviewsCompleted: number; consecutiveNoChangeReviews: number; rejectedLineageHashes: number;
+  };
+  cognitiveProfile: {
+    activeByLayer: Record<CapabilityLayer, number>;
+    hardenedCount: number;
+    proseOnlyCount: number;
+    churningUnverifiedMemories: string[];
   };
 }
 
@@ -68,6 +86,30 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
   for (let i = reviews.length - 1; i >= 0 && reviews[i].payload.changes === 0; i--) noChangeReviews++;
   const associations = options.log.associateComponents();
   const active = options.continuity.capability.activeRefs;
+  const defaultLayerByKind: Record<string, CapabilityLayer> = {
+    tool: "L1",
+    memory: "L2",
+    prompt: "L3",
+    skill: "L3",
+    subagent: "L4",
+    orchestration: "L5",
+  };
+  const activeByLayer: Record<CapabilityLayer, number> = { L1: 0, L2: 0, L3: 0, L4: 0, L5: 0 };
+  let hardenedCount = 0;
+  let proseOnlyCount = 0;
+  const churningUnverifiedMemories: string[] = [];
+  for (const ref of active) {
+    const layer = (ref.layer && ref.layer in activeByLayer ? ref.layer : defaultLayerByKind[ref.kind] ?? "L2") as CapabilityLayer;
+    activeByLayer[layer]++;
+    const hardened = ref.kind === "tool"
+      || ref.kind === "orchestration"
+      || (ref.kind === "memory" && ref.verification === "supported");
+    if (hardened) hardenedCount++;
+    else proseOnlyCount++;
+    if (ref.kind === "memory" && ref.verification !== "supported" && Number(ref.version ?? 1) >= 2) {
+      churningUnverifiedMemories.push(componentRef(ref));
+    }
+  }
   return {
     unitId: events.at(-1)?.unitId ?? options.continuity.unitId,
     repetition: {
@@ -105,6 +147,12 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
     resourceAndEvolution: { resourcesSinceLastReview: options.log.resourceBreakdown(reviews.at(-1)?.seq ?? 0),
       reviewsCompleted: reviews.length, consecutiveNoChangeReviews: noChangeReviews,
       rejectedLineageHashes: new Set(options.rejectedLineageHashes ?? []).size },
+    cognitiveProfile: {
+      activeByLayer,
+      hardenedCount,
+      proseOnlyCount,
+      churningUnverifiedMemories,
+    },
   };
 }
 
@@ -113,8 +161,20 @@ export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
     ["repeated_actions", snapshot.repetition.repeatedActionFingerprints.length],
     ["no_progress", snapshot.stagnation.noProgressStreak], ["invalid_units", snapshot.stagnation.consecutiveInvalidUnits],
     ["unverified_memories", snapshot.epistemicGaps.unverifiedMemories.length], ["contradicted", snapshot.epistemicGaps.contradictedComponents.length],
+    ["churning_unverified_memories", snapshot.cognitiveProfile.churningUnverifiedMemories.length],
     ["open_questions", snapshot.epistemicGaps.openQuestionCount], ["unprechecked_failures", snapshot.capabilityFriction.unprecheckedExternalFailures],
     ["unused_shown", snapshot.capabilityFriction.unusedShownComponents.length], ["failing_tools", snapshot.capabilityFriction.failingTools.length],
   ].filter(([, count]) => Number(count) > 0);
   return signals.length ? `Diagnostics: ${signals.map(([name, count]) => `${name}=${count}`).join(" ")}` : "";
+}
+
+export function renderFocusedDiagnostics(snapshot: DiagnosticSnapshot, focus?: readonly string[]): string {
+  const summary = renderDiagnosticSummary(snapshot);
+  const validFocus = Array.isArray(focus)
+    ? [...new Set(focus.filter((lens): lens is DiagnosticLens => (DIAGNOSTIC_LENSES as readonly string[]).includes(String(lens))))]
+    : [];
+  if (!validFocus.length) return summary;
+  const picked = Object.fromEntries(validFocus.map(lens => [lens, snapshot[lens]]));
+  const focused = `Focused diagnostics (${validFocus.join(",")}): ${JSON.stringify(picked).slice(0, 1400)}`;
+  return [summary, focused].filter(Boolean).join("\n");
 }

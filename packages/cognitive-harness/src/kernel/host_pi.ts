@@ -406,9 +406,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             async () => ({ error: "bound tools cannot call the host" }), signal);
           if (output.result.error) throw new Error(output.result.error);
           components.recordInvocation("tool", name, cycle, cycle, { ok: true });
+          system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
           return result(output.result.value);
         } catch (error) {
           components.recordInvocation("tool", name, cycle, cycle, { ok: false, witness: String(error).slice(0, 300) });
+          system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: false, error: String(error) });
           return result(String(error), true);
         }
       },
@@ -443,6 +445,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
         }, signal);
         recordBoundUses(output.result);
+        system.control.afterToolCall(
+          { name: "python", op: "python", isLocalVerification: true },
+          { ok: !output.result.error, error: output.result.error ? String(output.result.error) : undefined },
+        );
         system.activate();
         if (output.fresh) kernelGeneration++;
         return result({ ...output.result, kernel_generation: kernelGeneration,
@@ -588,6 +594,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "receipt" && (event.receipt ?? event).episode_complete) {
         const settledReceipt = event.receipt ?? event;
         system.close(event);
+        system.control.onUnitSettle({
+          unitId: system.continuity.snapshot().unitId,
+          valid: !["rejected", "environment_error"].includes(String(settledReceipt.status ?? "")),
+        });
         const episodeIndex = reviewBoundary + 1;
         episodes.append({ sequence: episodeIndex, inputSequence: lastTaskSequence, receiptSequence: sequence,
           input: JSON.stringify(lastTask).slice(0, 180), receipt: JSON.stringify(settledReceipt).slice(0, 240),
@@ -634,7 +644,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
             activePolicy = evaluated.effective;
             scheduledRounds = evaluated.reviewRounds;
-            const mode = activePolicy.controls?.mode;
+            system.control.setControls(activePolicy.controls);
+            const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
             options.validateControls?.(activePolicy.controls ?? {});
             const evolution = activePolicy.evolution;
             if (evolution) {
@@ -642,15 +653,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               policy.adapt_rounds = evolution.maxRounds ?? scheduledRounds ?? policy.adapt_rounds;
               policy.adapt_on_failure = evolution.onEvents?.includes("invalid") ?? policy.adapt_on_failure;
             }
-            if (mode === "EXPLORE" || mode === "EXPLOIT" || mode === "REFRAME") {
+            if (mode === "EXPLORE" || mode === "VERIFY" || mode === "EXPLOIT" || mode === "REFRAME") {
               if (loop?.phases.includes(mode)) loop = { ...loop, phase: mode };
               recordProcess({ type: "domain_mode", mode, component: orchestration.name });
             }
           } catch (error) {
             activePolicy = undefined;
+            system.control.setControls(undefined);
             recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
           }
-        } else activePolicy = undefined;
+        } else {
+          activePolicy = undefined;
+          system.control.setControls(undefined);
+        }
         const due = !receipt.run_complete && options.evolutionEnabled &&
           (scheduledRounds !== undefined ? scheduledRounds > 0
             : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed);
@@ -830,7 +845,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
       recordProcess({ type: "component_injection", kind: item.kind, name: item.name, version: item.version, injected: true, intervention: true });
     }
-    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    const controls = system.control.getControls();
+    const controlHints = [
+      controls.phase ? `phase=${controls.phase}` : "",
+      controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
+      controls.effort ? `effort=${controls.effort}` : "",
+    ].filter(Boolean);
+    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the
@@ -924,6 +945,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     parameters: Type.Object({ action: Type.Record(Type.String(), Type.Any()) }, { additionalProperties: false }),
     execute: async (toolCallId: string, args: any) => {
       if (pendingAction) throw new Error("previous action is awaiting a benchmark receipt");
+      const submissionGate = system.control.beforeToolCall({
+        name: options.submission.name,
+        op: "submit",
+        isSubmission: true,
+      });
+      if (submissionGate.action === "block") {
+        return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification via python before submission", true);
+      }
       const guards = [...components.list("tool").filter(item => roleOf(item) === "preflight" && eligible(item) && item.status !== "probation" && toolSelected(item)),
         ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version))];
       if (guards.length && !prime[0]) return result("preflight requires P1", true);

@@ -174,3 +174,38 @@ test("revising an unused component preserves its lineage unused count across ver
   secondController.resetUnused("tool", "helper");
   assert.deepEqual(secondController.exportUnused(), {});
 });
+
+test("multi-track trial controller runs tool, orchestration, and prompt trials concurrently without superseding across tracks", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-multitrack-")), "components"));
+  const toolV1 = store.reflect("add", "tool", "guard", "def guard(a): return {'ok': True}", "guard", undefined, undefined, { status: "probation" });
+  const orchV1 = store.reflect("add", "orchestration", "policy", "// loop-policy-ts-v1", "policy", undefined, undefined, { status: "probation" });
+  const promptV1 = store.reflect("add", "prompt", "focus", "Verify bounds", "focus", undefined, undefined, { status: "probation" });
+
+  const controller = new core.TrialController({ store, window: 2 });
+  const actTool = controller.activate(toolV1, 1, { baselineScore: 10 });
+  const actOrch = controller.activate(orchV1, 1, { baselineScore: 10 });
+  const actPrompt = controller.activate(promptV1, 1, { baselineScore: 10 });
+
+  assert.equal(actTool.status, "trial");
+  assert.equal(actOrch.status, "trial");
+  assert.equal(actPrompt.status, "trial");
+  assert.equal(controller.all().length, 3);
+
+  // Re-activating another tool supersedes only the tool track, leaving orchestration and prompt intact.
+  const toolV2 = store.reflect("revise", "tool", "guard", "def guard(a): return {'ok': len(a.get('code',''))>0}", "guard v2", undefined, undefined, { status: "probation" });
+  const supersededTool = controller.activate(toolV2, 1, { baselineScore: 10 });
+  assert.equal(supersededTool.status, "superseded");
+  assert.equal(supersededTool.kind, "tool");
+  assert.equal(controller.current("orchestration")?.status, "trial");
+  assert.equal(controller.current("prompt")?.status, "trial");
+
+  // Persisted export/hydrate preserves all tracks independently.
+  const restored = new core.TrialController({ store, window: 2 });
+  restored.hydrate(controller.exportTrials());
+  assert.equal(restored.all().length, 3);
+
+  restored.recordAll(() => ({ unitId: 2, valid: true, failures: 0, score: 11, interventions: 1 }));
+  const settled = restored.recordAll(() => ({ unitId: 3, valid: true, failures: 0, score: 12, interventions: 1 }));
+  assert.equal(settled.length, 3);
+  assert.ok(settled.every(entry => entry.verdict === "promoted"));
+});

@@ -1,36 +1,82 @@
 import type { Component, LayeredComponents } from "../arc_layered_components.ts";
 
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
+export type TrialTrack = "tool" | "orchestration" | "prompt" | "other";
 export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number };
 export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[] };
+
+export function trialTrackOf(kind: Component["kind"]): TrialTrack {
+  if (kind === "tool") return "tool";
+  if (kind === "orchestration") return "orchestration";
+  if (kind === "prompt") return "prompt";
+  return "other";
+}
+
 export class TrialController {
-  private active?: TrialState;
+  private readonly slots = new Map<TrialTrack, TrialState>();
+  private lastTrack?: TrialTrack;
   private readonly unused = new Map<string, number>();
   constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents } = {}) {}
   activate(ref: Ref, _unitId: number, options: { baselineScore?: number } = {}): TrialState {
-    const superseded = this.active && this.active.status === "trial" ? { ...this.active, status: "superseded" as const } : undefined;
+    const track = trialTrackOf(ref.kind);
+    const existing = this.slots.get(track);
+    const superseded = existing && existing.status === "trial" ? { ...existing, status: "superseded" as const } : undefined;
     if (superseded) this.options.store?.updateLineageVerdict(superseded.kind, superseded.name, superseded.version, "superseded");
     const next = { ...ref, status: "trial" as const, remaining: this.options.window ?? 3, invalidStreak: 0, baselineScore: options.baselineScore, deltas: [] };
-    this.active = next;
+    this.slots.set(track, next);
+    this.lastTrack = track;
     this.options.store?.updateLineageVerdict(next.kind, next.name, next.version, "trial");
     return superseded ?? next;
   }
-  current() { return this.active ? { ...this.active, deltas: [...this.active.deltas] } : undefined; }
-  hydrate(state?: TrialState) { this.active = state ? structuredClone(state) : undefined; }
-  record(outcome: TrialOutcome): { trial: TrialState; verdict?: TrialState["status"] } {
-    if (!this.active || this.active.status !== "trial") throw new Error("no active trial");
-    const invalidStreak = outcome.authoritative === false ? this.active.invalidStreak : outcome.valid ? 0 : this.active.invalidStreak + 1;
-    const trial = { ...this.active, remaining: this.active.remaining - 1, invalidStreak, deltas: [...this.active.deltas, outcome] };
+  current(track?: TrialTrack): TrialState | undefined {
+    if (track) {
+      const slot = this.slots.get(track);
+      return slot ? { ...slot, deltas: [...slot.deltas] } : undefined;
+    }
+    const last = this.lastTrack ? this.slots.get(this.lastTrack) : undefined;
+    if (last && last.status === "trial") return { ...last, deltas: [...last.deltas] };
+    const active = [...this.slots.values()].filter(slot => slot.status === "trial").at(-1);
+    const selected = active ?? last ?? [...this.slots.values()].at(-1);
+    return selected ? { ...selected, deltas: [...selected.deltas] } : undefined;
+  }
+  all(): TrialState[] {
+    return [...this.slots.values()].map(slot => ({ ...slot, deltas: [...slot.deltas] }));
+  }
+  exportTrials(): TrialState[] {
+    return this.all();
+  }
+  hydrate(state?: TrialState | TrialState[]) {
+    this.slots.clear();
+    this.lastTrack = undefined;
+    const list = Array.isArray(state) ? state : state ? [state] : [];
+    for (const item of list) {
+      const track = trialTrackOf(item.kind);
+      this.slots.set(track, structuredClone(item));
+      this.lastTrack = track;
+    }
+  }
+  private resolveActiveTrack(track?: TrialTrack): TrialTrack | undefined {
+    if (track) return track;
+    if (this.lastTrack && this.slots.get(this.lastTrack)?.status === "trial") return this.lastTrack;
+    return [...this.slots.entries()].find(([, slot]) => slot.status === "trial")?.[0];
+  }
+  record(outcome: TrialOutcome, track?: TrialTrack): { trial: TrialState; verdict?: TrialState["status"] } {
+    const targetTrack = this.resolveActiveTrack(track);
+    const active = targetTrack ? this.slots.get(targetTrack) : undefined;
+    if (!targetTrack || !active || active.status !== "trial") throw new Error("no active trial");
+    const invalidStreak = outcome.authoritative === false ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
+    const trial = { ...active, remaining: active.remaining - 1, invalidStreak, deltas: [...active.deltas, outcome] };
     const valid = trial.deltas.filter(delta => delta.authoritative !== false && delta.valid);
     const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
     const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
-    const verdict = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
+    const verdict: TrialState["status"] | undefined = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
         && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
-    this.active = verdict ? { ...trial, status: verdict } : trial;
+    const updated: TrialState = verdict ? { ...trial, status: verdict } : trial;
+    this.slots.set(targetTrack, updated);
     if (verdict && this.options.store) {
       this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, verdict);
       const parent = this.options.store.lineageFor(trial.kind, trial.name).find(entry => entry.version === trial.version)?.parent_version;
@@ -44,7 +90,15 @@ export class TrialController {
         this.options.store.markStatus(trial.kind, trial.name, "active");
       }
     }
-    return { trial: this.active, ...(verdict ? { verdict } : {}) };
+    return { trial: { ...updated, deltas: [...updated.deltas] }, ...(verdict ? { verdict } : {}) };
+  }
+  recordAll(outcomeFor: (trial: TrialState) => TrialOutcome): Array<{ trial: TrialState; verdict?: TrialState["status"] }> {
+    const results: Array<{ trial: TrialState; verdict?: TrialState["status"] }> = [];
+    for (const [track, slot] of [...this.slots.entries()]) {
+      if (slot.status !== "trial") continue;
+      results.push(this.record(outcomeFor({ ...slot, deltas: [...slot.deltas] }), track));
+    }
+    return results;
   }
   observeOnDemand(ref: Ref, observation: { shown: boolean; used: boolean }): { status: "active" | "dormant" } {
     const head = this.options.store?.current(ref.kind, ref.name);

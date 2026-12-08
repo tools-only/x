@@ -17,6 +17,8 @@ import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_
 import type { TaskPythonRuntime } from "../pi_task_python.ts";
 import type { DomainAdapter } from "./domain_adapter.ts";
 import type { HostPort } from "./host_port.ts";
+import { dryRunPolicyCandidate, dryRunToolCandidate, type DryRunSample } from "./dry_run_verifier.ts";
+import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 
 export function createSelfEvolutionSystem(options: {
@@ -27,6 +29,8 @@ export function createSelfEvolutionSystem(options: {
   objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
   toolAllowed?: (item: Component) => boolean;
+  dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
+  controlBudgets?: ControlBudgets;
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -64,22 +68,48 @@ export function createSelfEvolutionSystem(options: {
     }
     return { uses, shown, currentUses, currentShown };
   };
+  const control = new ControlPlane({ budgets: options.controlBudgets, log });
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
     componentUsage,
     enforceUsageForRevise: options.enforceUsageForRevise ?? "after_exposure",
     objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
       || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
-    validate: candidate => options.adapter.validateCandidate?.(candidate, log) ?? { ok: true } });
+    validate: async candidate => {
+      const adapterCheck = await options.adapter.validateCandidate?.(candidate, log);
+      if (adapterCheck && !adapterCheck.ok) return adapterCheck;
+      if (options.dryRun?.enabled) {
+        if (candidate.kind === "tool" && options.runTool) {
+          const report = await dryRunToolCandidate({
+            candidate,
+            log,
+            runTool: options.runTool,
+            buildArgs: options.dryRun.buildToolArgs,
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+        } else if (candidate.kind === "orchestration" && isExecutablePolicy(candidate.body)) {
+          const report = await dryRunPolicyCandidate({
+            candidate,
+            log,
+            eligible: live(),
+            bounds: bounds(),
+            tempDir: options.runDir,
+            validateEffective: options.dryRun.validatePolicy,
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+        }
+      }
+      return { ok: true };
+    } });
   const trials = new TrialController({ store, window: options.trialWindow });
   const trialPath = join(options.runDir, "trial-state.json");
-  const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; pending: Component[]; unused?: Record<string, number> } : undefined;
-  trials.hydrate(saved?.trial);
+  const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
+  trials.hydrate(saved?.trials ?? saved?.trial);
   trials.hydrateUnused(saved?.unused);
   const automaticComponent = (item: Component) => item.kind === "prompt" || item.kind === "orchestration" || Boolean(item._host?.auto_scope?.role);
   let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
   const persistTrial = () => {
-    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), pending, unused: trials.exportUnused() }));
+    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), trials: trials.exportTrials(), pending, unused: trials.exportUnused() }));
     renameSync(`${trialPath}.tmp`, trialPath);
   };
   const syncLibraryCounterexample = (item: Component) => {
@@ -134,7 +164,8 @@ export function createSelfEvolutionSystem(options: {
         view: policyContext?.view ?? view, statePath: join(options.runDir, "policy-state.json"), eligible: live(), bounds: policyContext?.bounds ?? bounds(), onPolicy: value => { policy = value; } });
     } else effective = resolvePolicy(inherit(policy), live(), bounds());
     policyContext?.validate?.(effective);
-    return { ...policy, evolution: policy.evolution ?? description.defaultEvolution };
+    const evolution = policy.evolution ?? description.defaultEvolution;
+    return evolution === undefined ? policy : { ...policy, evolution };
   }, log.list().filter(event => event.kind === "review" && (event.payload.event as PolicyEvent | undefined)?.kind === "unit_closed").length);
   const recordPublication = (result: { item: Component; unchanged: boolean }) => {
     if (result.unchanged) return result.item;
@@ -208,7 +239,7 @@ export function createSelfEvolutionSystem(options: {
     return events;
   };
   const system = {
-    adapter: options.adapter, log, continuity, store, trials, policies, gate,
+    adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
     append, activate, live, componentUsage,
     async invokeTool(kind: "tool", name: string, args: unknown) {
       const item = live().find(candidate => candidate.kind === kind && candidate.name === name);
@@ -274,12 +305,15 @@ export function createSelfEvolutionSystem(options: {
       }
       outcome.domainFacts = { ...outcome.domainFacts, components: [...components.values()] };
       append([{ unitId: outcome.unitId, actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
-      if (trials.current()?.status === "trial") {
-        const activeTrial = trials.current()!;
+      const settledTrials = trials.recordAll(activeTrial => {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
-        const trial = trials.record({ unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
-          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions });
+        return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
+          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions };
+      });
+      for (const trial of settledTrials) {
+        const trialFacts = components.get(`${trial.trial.kind}/${trial.trial.name}@v${trial.trial.version}:${trial.trial.hash}`);
+        const interventions = trialFacts?.interventions ?? 0;
         append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, interventions, ...trial.trial } }]);
         if (trial.verdict === "rolled_back" && library && library.root !== store.root) {
           const { kind, name, version, hash } = trial.trial;
@@ -296,6 +330,7 @@ export function createSelfEvolutionSystem(options: {
             store.lineageFor(kind, name).find(entry => entry.version === version));
         }
       }
+      control.onUnitSettle({ unitId: outcome.unitId, valid: outcome.valid, score: outcome.score });
       const events = log.list().filter(event => event.unitId === outcome.unitId);
       for (const item of live().filter(item => !["prompt", "orchestration", "memory"].includes(item.kind) && !item._host?.auto_scope?.role)) {
         const matches = (event: KernelEvent) => { const ref = event.payload.component as Component | undefined; return ref?.kind === item.kind && ref.name === item.name && ref.version === item.version && ref.hash === item.hash; };

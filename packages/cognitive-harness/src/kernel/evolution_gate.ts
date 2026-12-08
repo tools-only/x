@@ -19,6 +19,38 @@ export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; 
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
 
 const VALIDATE_ROLLBACK = Symbol("validate_rollback");
+export const POLICY_JSON_FORMAT = "loop-policy-json-v1";
+const ALLOWED_DECLARATIVE_POLICY_KEYS = new Set(["use", "flow", "guards", "controls", "evolution"]);
+
+export function compileDeclarativePolicyJson(rawBody: string): string {
+  const jsonSource = rawBody.trimStart().replace(/^\/\/\s*loop-policy-json-v1\b[^\r\n]*(?:\r?\n)?/, "").trim();
+  if (!jsonSource) throw new Error("loop-policy-json-v1 body requires a JSON policy object");
+  const parsed: unknown = JSON.parse(jsonSource);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("loop-policy-json-v1 must be a plain JSON object");
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_DECLARATIVE_POLICY_KEYS.has(key)) {
+      throw new Error(`unsupported loop-policy-json-v1 field "${key}"`);
+    }
+  }
+  const normalized: Record<string, unknown> = {
+    use: obj.use ?? {},
+    flow: obj.flow ?? { onSettle: "inherit" },
+    ...(obj.guards !== undefined ? { guards: obj.guards } : {}),
+    ...(obj.controls !== undefined ? { controls: obj.controls } : {}),
+    ...(obj.evolution !== undefined ? { evolution: obj.evolution } : {}),
+  };
+  return [
+    `// ${POLICY_FORMAT}`,
+    'import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";',
+    "export function initialState() { return null; }",
+    "export function reduce(_event: LoopEvent, state: null, _view: LoopView): PolicyResult {",
+    `  return { state, policy: ${JSON.stringify(normalized)} };`,
+    "}",
+  ].join("\n");
+}
 
 function describeRawChange(raw: unknown): { op?: string; kind?: string; name?: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -97,8 +129,12 @@ export class EvolutionGate {
     }
     if (!["add", "revise", "restore"].includes(String(change.op))) throw Error("invalid component operation");
     const restored = change.op === "restore" ? staged.read(kind, change.name, Number(change.version)) : undefined;
-    const body = restored?.body ?? change.body;
-    if (typeof body !== "string") throw Error("component body is required");
+    const rawBody = restored?.body ?? change.body;
+    if (typeof rawBody !== "string") throw Error("component body is required");
+    const body = kind === "orchestration" && !restored
+      && (change.format === POLICY_JSON_FORMAT || rawBody.trimStart().startsWith(`// ${POLICY_JSON_FORMAT}`))
+      ? compileDeclarativePolicyJson(rawBody)
+      : rawBody;
     const verify = restored?.verify ?? (change.verify === undefined ? undefined : Object.fromEntries(
       Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
     const previousHost = restored?._host ?? staged.current(kind, change.name)?._host;
