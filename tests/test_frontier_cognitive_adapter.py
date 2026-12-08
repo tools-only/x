@@ -3879,6 +3879,174 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertIsInstance(meta["git_head"], str)
             self.assertEqual(len(meta["git_head"]), 40)
 
+    def test_evolve_effort_not_forced_medium_and_result_reports_unique_candidates(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0", encoding="utf-8")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(
+                run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(iterations=3, max_model_calls=10, evolution_arm="full", python_workspace=True),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100),
+            )
+            seen_payloads: list[dict] = []
+            replies: list[bytes] = []
+            propose_replies = iter(["1", "1", "2"])
+
+            def fake_runtime(payload: dict, _env: dict) -> dict:
+                seen_payloads.append(dict(payload))
+                if payload["op"] in {"settle", "refresh_policy"}:
+                    return {"review_schedule": {"scheduled": payload.get("feedback", {}).get("iteration") == 1}}
+                if payload["op"] == "precheck":
+                    return {"error": "", "checks": []}
+                attempt = root / "run/harness/runtime-attempt.json"
+                attempt.parent.mkdir(parents=True, exist_ok=True)
+                attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
+                if payload["op"] == "evolve":
+                    return {"applied": [], "continue_evolution": True}
+                return {"code": next(propose_replies)}
+
+            class FakeStdin:
+                def write(self, data: bytes) -> None:
+                    payload = json.loads(data.decode("utf-8"))
+                    replies.append((json.dumps(fake_runtime(payload, {})) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            class FakeStdout:
+                async def readline(self) -> bytes:
+                    return replies.pop(0) if replies else b""
+
+            class FakeProcess:
+                def __init__(self) -> None:
+                    self.stdin = FakeStdin()
+                    self.stdout = FakeStdout()
+                    self.returncode = 0
+
+                async def wait(self) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            async def fake_exec(*_args: object, **_kwargs: object) -> FakeProcess:
+                return FakeProcess()
+
+            task = types.SimpleNamespace(
+                NAME="scripted",
+                initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": float(path.read_text())},
+            )
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+                asyncio.run(runner.run(task))
+
+            propose_calls = [p for p in seen_payloads if p["op"] == "propose"]
+            evolve_calls = [p for p in seen_payloads if p["op"] == "evolve"]
+            self.assertEqual(len(propose_calls), 3)
+            self.assertTrue(len(evolve_calls) >= 1)
+            self.assertIsNone(evolve_calls[0]["reasoning_effort"])
+            self.assertIn("evaluated_artifact_hashes", propose_calls[0])
+            self.assertEqual(len(propose_calls[1]["evaluated_artifact_hashes"]), 2)
+            result = json.loads((root / "run" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["evaluated_candidates"], 3)
+            self.assertEqual(result["unique_evaluated_candidates"], 2)
+            self.assertEqual(result["duplicate_evaluated_candidates"], 1)
+
+    def test_duplicate_plateau_circuit_breaker_stops_after_consecutive_duplicates(self) -> None:
+        import importlib
+        from unittest.mock import patch
+
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("0", encoding="utf-8")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(
+                run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(iterations=10, max_model_calls=20, evolution_arm="fixed", python_workspace=True),
+                llm=AttrDict(api_key="scripted", model="scripted", api_base="http://unused", max_tokens=100),
+            )
+            replies: list[bytes] = []
+
+            def fake_runtime(payload: dict, _env: dict) -> dict:
+                if payload["op"] in {"settle", "refresh_policy"}:
+                    return {"review_schedule": {"scheduled": False}}
+                if payload["op"] == "precheck":
+                    return {"error": "", "checks": []}
+                attempt = root / "run/harness/runtime-attempt.json"
+                attempt.parent.mkdir(parents=True, exist_ok=True)
+                attempt.write_text(json.dumps({"model_calls": 1, "usage": []}))
+                return {"code": "0"}
+
+            class FakeStdin:
+                def write(self, data: bytes) -> None:
+                    payload = json.loads(data.decode("utf-8"))
+                    replies.append((json.dumps(fake_runtime(payload, {})) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            class FakeStdout:
+                async def readline(self) -> bytes:
+                    return replies.pop(0) if replies else b""
+
+            class FakeProcess:
+                def __init__(self) -> None:
+                    self.stdin = FakeStdin()
+                    self.stdout = FakeStdout()
+                    self.returncode = 0
+
+                async def wait(self) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            async def fake_exec(*_args: object, **_kwargs: object) -> FakeProcess:
+                return FakeProcess()
+
+            task = types.SimpleNamespace(
+                NAME="scripted",
+                initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": float(path.read_text())},
+            )
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_exec):
+                asyncio.run(runner.run(task))
+
+            result = json.loads((root / "run" / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["stop_reason"], "duplicate_plateau_circuit_breaker")
+            self.assertEqual(result["evaluated_candidates"], 3)
+            self.assertEqual(result["duplicate_evaluated_candidates"], 3)
+            self.assertEqual(result["unique_evaluated_candidates"], 0)
+            self.assertEqual(result["stop_detail"]["consecutive_duplicates"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

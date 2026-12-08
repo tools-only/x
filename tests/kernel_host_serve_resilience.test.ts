@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { isHollowSubcallAnswer, LayeredComponents } from "../packages/cognitive-harness/src/index.ts";
+import { createHash } from "node:crypto";
+import {
+  isHollowSubcallAnswer,
+  LayeredComponents,
+  resolveModelReasoningProfile,
+  resolveReasoningEffort,
+} from "../packages/cognitive-harness/src/index.ts";
 
 function invokeRuntime(payload: Record<string, unknown>) {
   return new Promise<any>((done, fail) => {
@@ -372,6 +378,273 @@ test("propose can invoke subagent consult when offered and respects allow_consul
     const denied = await invokeRuntime({ ...base, allow_consult: false });
     assert.equal(denied.code, "checked_candidate");
     assert.equal(denied.receipts[0]?.receipt?.error, "unsupported action");
+  } finally {
+    server.close();
+  }
+});
+
+test("model reasoning profiles adapt effort per architecture family", () => {
+  assert.equal(resolveModelReasoningProfile("glm-5.3-flash").family, "glm-thinking");
+  assert.equal(resolveReasoningEffort({ model: "glm-5.3-flash", scope: "propose" }), "low");
+  assert.equal(resolveReasoningEffort({ model: "glm-5.3-flash", scope: "evolve" }), "low");
+  assert.equal(resolveReasoningEffort({ model: "glm-5.3-flash", scope: "evolve", requested: "medium" }), "low");
+  assert.equal(resolveReasoningEffort({ model: "glm-5.3-flash", scope: "propose", requested: "high" }), "high");
+
+  assert.equal(resolveModelReasoningProfile("qwen3.8-27B").family, "qwen3");
+  assert.equal(resolveReasoningEffort({ model: "qwen3.8-27B", scope: "propose" }), undefined);
+  assert.equal(resolveReasoningEffort({ model: "qwen3.8-27B", scope: "evolve", requested: "medium" }), undefined);
+  assert.equal(resolveReasoningEffort({ model: "qwen3.8-27B", scope: "propose", recovery: true }), undefined);
+
+  assert.equal(resolveModelReasoningProfile("deepseek-r1").family, "deepseek-reasoner");
+  assert.equal(resolveReasoningEffort({ model: "deepseek-r1", scope: "evolve", recovery: true }), undefined);
+
+  assert.equal(resolveModelReasoningProfile("o3").family, "openai-reasoning");
+  assert.equal(resolveReasoningEffort({ model: "o3", scope: "evolve" }), "medium");
+  assert.equal(resolveReasoningEffort({ model: "o3", scope: "propose", recovery: true }), "low");
+
+  assert.equal(resolveModelReasoningProfile("scripted").family, "generic");
+  assert.equal(resolveReasoningEffort({ model: "scripted", scope: "evolve" }), undefined);
+  assert.equal(resolveReasoningEffort({ model: "scripted", scope: "evolve", requested: "medium" }), "medium");
+  assert.equal(resolveReasoningEffort({ model: "scripted", scope: "propose", recovery: true }), "low");
+});
+
+test("runtime self-heals HTTP 400 unsupported reasoning_effort and persists model override", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-effort-400-"));
+  const seenEfforts: Array<string | undefined> = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      const payload = JSON.parse(body);
+      seenEfforts.push(payload.reasoning_effort);
+      res.setHeader("Content-Type", "application/json");
+      if (payload.reasoning_effort === "medium") {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: "Model does not support disabling thinking. Please use low, high, or max.", code: "400005" } }));
+        return;
+      }
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"changes":[]}' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "evolve",
+      task: "optimize",
+      history: "",
+      model: "custom-thinker-v1",
+      reasoning_effort: "medium",
+      max_tokens: 512,
+      remaining_model_calls: 4,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      feedback: { valid: true, score: 1 },
+      pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.deepEqual(out.applied, []);
+    assert.deepEqual(seenEfforts, ["medium", "low"]);
+    const savedState = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
+    assert.deepEqual(savedState.modelReasoningOverrides?.["custom-thinker-v1"], { supported: ["low", "high", "max"] });
+    const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(trace.filter(row => row.kind === "request").map(row => row.reasoning_effort), ["medium", "low"]);
+    const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(proc.some(row => row.type === "reasoning_effort_adapted" && row.rejected === "medium"), true);
+  } finally {
+    server.close();
+  }
+});
+
+test("reasoning_budget_cap on turn 0 extends maxTurns instead of consuming action turns", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-rcap-turn-"));
+  let callCount = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callCount++;
+      if (callCount === 1) {
+        res.setHeader("Content-Type", "text/event-stream");
+        let emitted = 0;
+        const timer = setInterval(() => {
+          if (res.destroyed || res.writableEnded) { clearInterval(timer); return; }
+          emitted++;
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "analyze ".repeat(6) } }] })}\n\n`);
+          if (emitted >= 20) {
+            clearInterval(timer);
+            res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '{"code":"late"}' }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+          }
+        }, 5);
+        res.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      const content = callCount === 2
+        ? JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 1 } })
+        : JSON.stringify({ code: "done_after_full_turns", decision: "used remaining turn" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "propose",
+      task: "optimize",
+      code: "base",
+      history: "",
+      model: "scripted",
+      max_tokens: 1024,
+      max_turns: 2,
+      max_reasoning_chars: 100,
+      reasoning_effort: "high",
+      remaining_model_calls: 5,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(callCount, 3);
+    assert.equal(out.code, "done_after_full_turns");
+  } finally {
+    server.close();
+  }
+});
+
+test("pre-submission evaluated_artifact_hashes blocks exact duplicate in-turn and accepts revised submission", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-dup-guard-"));
+  const dupHash = createHash("sha256").update("dup_code", "utf8").digest("hex");
+  const prompts: string[] = [];
+  let callCount = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callCount++;
+      const payload = JSON.parse(body);
+      prompts.push(JSON.stringify(payload.messages));
+      const content = callCount === 1
+        ? JSON.stringify({ code: "dup_code", decision: "accidental duplicate" })
+        : JSON.stringify({ code: "improved_code", decision: "distinct candidate" });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root,
+      op: "propose",
+      task: "optimize",
+      code: "base",
+      history: "",
+      model: "scripted",
+      max_tokens: 512,
+      max_turns: 3,
+      remaining_model_calls: 4,
+      evaluated_artifact_hashes: { [dupHash]: "candidate_000.cpp" },
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(callCount, 2);
+    assert.equal(out.code, "improved_code");
+    assert.match(prompts[1] ?? "", /duplicate submission blocked/);
+    const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(proc.some(row => row.type === "duplicate_submission_blocked" && row.duplicate_of === "candidate_000.cpp"), true);
+  } finally {
+    server.close();
+  }
+});
+
+test("propose unwraps submit/code/edits/edit action aliases without unsupported action errors", async () => {
+  const cases = [
+    { payload: { action: { op: "submit", code: "int main(){return 1;}", decision: "via submit" } }, expected: "int main(){return 1;}" },
+    { payload: { action: { op: "code", code: "int main(){return 2;}" } }, expected: "int main(){return 2;}" },
+    { payload: { action: { op: "edits", edits: [{ find: "return 0;", replace: "return 3;" }] } }, expected: "int main(){return 3;}" },
+    { payload: { action: { op: "edit", find: "return 0;", replace: "return 4;" } }, expected: "int main(){return 4;}" },
+  ];
+  for (const [idx, item] of cases.entries()) {
+    const root = mkdtempSync(join(tmpdir(), `resilience-alias-${idx}-`));
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(item.payload) } }] }));
+      });
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeRuntime({
+        root, op: "propose", task: "optimize", code: "int main(){return 0;}", history: "",
+        model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 2,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      });
+      assert.equal(out.runtime_error, undefined);
+      assert.equal(out.code, item.expected);
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test("unknown action op returns structured allowed_ops and top-level submission hint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-unknown-action-"));
+  let callCount = 0;
+  const seenMessages: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callCount++;
+      seenMessages.push(JSON.parse(body).messages);
+      const content = callCount === 1
+        ? JSON.stringify({ action: { op: "bogus_op" } })
+        : JSON.stringify({ code: "fixed_code", decision: "followed hint" });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.code, "fixed_code");
+    const receipt = out.receipts?.[0]?.receipt;
+    assert.equal(receipt?.error, "unsupported action");
+    assert.equal(receipt?.unsupported_op, "bogus_op");
+    assert.equal(Array.isArray(receipt?.allowed_ops), true);
+    assert.match(String(receipt?.hint ?? ""), /top-level JSON object without "action"/);
+  } finally {
+    server.close();
+  }
+});
+
+test("evaluated_artifact_hashes blocks duplicate even when max_turns is 1 via finalization retry", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-dup-last-turn-"));
+  const dupHash = createHash("sha256").update("dup_code", "utf8").digest("hex");
+  let callCount = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      callCount++;
+      const content = callCount === 1
+        ? JSON.stringify({ code: "dup_code", decision: "repeat" })
+        : JSON.stringify({ code: "fresh_code", decision: "updated" });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 1, remaining_model_calls: 3,
+      evaluated_artifact_hashes: { [dupHash]: "candidate_000.cpp" },
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(callCount, 2);
+    assert.equal(out.code, "fresh_code");
   } finally {
     server.close();
   }

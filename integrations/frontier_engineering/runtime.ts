@@ -154,13 +154,38 @@ await serveHost<FrontierRequest>({
   candidateFormat: request => (request.python_workspace
     ? 'Candidate JSON: {"submit_scratch":{"path":"relative_filename","sha256":"64 lowercase hex characters"}} submits a UTF-8 file from /scratch. When candidate bytes already exist there, submit that file reference instead of regenerating the source. Compute hashlib.sha256(Path("/scratch/relative_filename").read_bytes()).hexdigest() in the writing or validation cell. Do not print the full file merely to transfer it. Maximum size 1 MiB. The hash proves byte identity, not correctness. Otherwise, '
     : 'Candidate JSON: ') + (request.edit_mode === "patch" ? '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits.'
-      : '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} or {"code":"complete replacement program"}.') + ' An optional decision string carries the hypothesis.',
+      : '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} or {"code":"complete replacement program"}.') + ' An optional decision string carries the hypothesis. Return the submission as a top-level JSON object without "action".',
   normalizeCandidate(request, output) {
     if (request.op !== "propose") return;
-    if ((output.action as any)?.op === "submit_scratch") {
-      if (output.submit_scratch !== undefined) throw Error("duplicate submit_scratch declaration");
-      const action = output.action as Record<string, unknown>;
-      output.submit_scratch = { path: action.path, sha256: action.sha256 }; delete output.action;
+    const action = output.action as Record<string, unknown> | undefined;
+    const actionOp = String(action?.op ?? "").toLowerCase();
+    if (action && ["submit", "submit_scratch", "submit_code", "submit_edits", "code", "edits", "edit", "patch"].includes(actionOp)) {
+      let promoted = false;
+      if (action.submit_scratch !== undefined) {
+        if (output.submit_scratch !== undefined) throw Error("duplicate submit_scratch declaration");
+        output.submit_scratch = action.submit_scratch;
+        promoted = true;
+      } else if (typeof action.path === "string" || typeof action.sha256 === "string") {
+        if (output.submit_scratch !== undefined) throw Error("duplicate submit_scratch declaration");
+        output.submit_scratch = { path: action.path, sha256: action.sha256 };
+        promoted = true;
+      } else if (Array.isArray(action.edits)) {
+        if (output.edits !== undefined) throw Error("duplicate edits declaration");
+        output.edits = action.edits;
+        promoted = true;
+      } else if (typeof action.find === "string" && typeof action.replace === "string") {
+        if (output.edits !== undefined) throw Error("duplicate edits declaration");
+        output.edits = [{ find: action.find, replace: action.replace }];
+        promoted = true;
+      } else if (typeof action.code === "string") {
+        if (output.code !== undefined) throw Error("duplicate code declaration");
+        output.code = action.code;
+        promoted = true;
+      }
+      if (promoted) {
+        if (output.decision === undefined && typeof action.decision === "string") output.decision = action.decision;
+        delete output.action;
+      }
     }
     if (output.action || output.stop === true) return;
     if (output.submit_scratch !== undefined) {

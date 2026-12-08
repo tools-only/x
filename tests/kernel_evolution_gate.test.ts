@@ -239,3 +239,36 @@ test("validateChanges collects all per-item errors non-destructively without mut
   assert.equal(store.current("memory", "base_fact")?.hash, beforeHash);
   assert.equal(store.current("memory", "valid_after_errors"), undefined);
 });
+
+test("unverified memory revisions are capped at v3 unless verified or contradicted", async () => {
+  const root = join(mkdtempSync(join(tmpdir(), "gate-mem-cap-")), "components");
+  const store = new core.LayeredComponents(root);
+  const gate = new core.EvolutionGate(store, {
+    allowedLayers: ["L1", "L2"],
+    allowedCarriers: ["tool", "memory"],
+    enforceUsageForRevise: "always",
+  });
+  await gate.applyChanges([{ op: "add", kind: "memory", name: "diary", body: "v1", layer: "L2" }]);
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "diary", body: "v2", layer: "L2" }]);
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "diary", body: "v3", layer: "L2" }]);
+  assert.equal(store.current("memory", "diary")?.version, 3);
+
+  await assert.rejects(
+    gate.applyChanges([{ op: "revise", kind: "memory", name: "diary", body: "v4", layer: "L2" }]),
+    /cannot revise unverified memory\/diary beyond v3/,
+  );
+
+  // Attaching a verify rule or contradicting the memory unlocks further revision.
+  await gate.applyChanges([
+    { op: "add", kind: "tool", name: "check_diary", body: "def check_diary(args):\n    return {'status': 'supported', 'witness': 'ok'}", layer: "L1" },
+    { op: "revise", kind: "memory", name: "diary", body: "v4 verified", layer: "L2", verify: { rule: "check:tool:check_diary" } },
+  ]);
+  assert.equal(store.current("memory", "diary")?.version, 4);
+
+  await gate.applyChanges([{ op: "add", kind: "memory", name: "refuted", body: "c1", layer: "L2" }]);
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "refuted", body: "c2", layer: "L2" }]);
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "refuted", body: "c3", layer: "L2" }]);
+  store.markStatus("memory", "refuted", "contradicted");
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "refuted", body: "c4 repaired", layer: "L2" }]);
+  assert.equal(store.current("memory", "refuted")?.version, 4);
+});

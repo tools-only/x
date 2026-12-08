@@ -32,3 +32,4 @@ export * from "./kernel/reasoning_projection.ts";
 export * from "./kernel/event_log.ts";
 export * from "./kernel/continuity_state.ts";
 export * from "./kernel/diagnostic_snapshot.ts";
+export * from "./kernel/model_profiles.ts";

@@ -176,10 +176,12 @@ class CognitiveHarnessAlgorithm(Algorithm):
         total_usage: dict[str, int] = {}
         failed_model_calls = 0
         evaluated_candidates = 0
+        duplicate_evaluated_candidates = 0
         attempted_iterations = 0
         stop_reason = "iterations_exhausted"
         stop_detail = None
         candidate_hashes = {}
+        block_duplicate_submissions = bool(self.cfg.algorithm.get("block_duplicate_submissions", self.cfg.algorithm.get("python_workspace", True)))
         artifact_scores: dict[str, list[float]] = {}
         started_at = time.monotonic()
         configured_wall_seconds = self.cfg.algorithm.get("max_wall_seconds")
@@ -269,7 +271,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
             return result, metrics, comparison
 
         max_consecutive_failures = max(1, int(self.cfg.algorithm.get("max_consecutive_failures", 3)))
+        raw_max_duplicates = self.cfg.algorithm.get("max_consecutive_duplicates", 3 if block_duplicate_submissions else None)
+        max_consecutive_duplicates = None if raw_max_duplicates is None else max(1, int(raw_max_duplicates))
         consecutive_failures = 0
+        consecutive_duplicates = 0
+        last_duplicate_of: str | None = None
         index = -1
         while evaluated_candidates < iterations or index < 0:
             if index >= 0 and max_candidate_attempts is not None and attempted_iterations >= max_candidate_attempts:
@@ -277,6 +283,14 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 break
             if consecutive_failures >= max_consecutive_failures:
                 stop_reason = "consecutive_failures_exhausted"
+                break
+            if max_consecutive_duplicates is not None and consecutive_duplicates >= max_consecutive_duplicates:
+                stop_reason = "duplicate_plateau_circuit_breaker"
+                stop_detail = {
+                    "consecutive_duplicates": consecutive_duplicates,
+                    "duplicate_of": last_duplicate_of,
+                    "best_score": best_score,
+                }
                 break
             index += 1
             if time.monotonic() - started_at >= max_wall_seconds:
@@ -316,6 +330,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                     "allow_consult": controls.get("allowConsult", True),
                     "allow_agent_stop": allow_agent_stop,
+                    **({"evaluated_artifact_hashes": dict(candidate_hashes)} if block_duplicate_submissions and candidate_hashes else {}),
                     **({"target_score": target_score} if target_score is not None else {}),
                     **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
                     **prime,
@@ -396,6 +411,14 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 candidate_hashes.setdefault(candidate_hash, candidate.name)
             if index:
                 evaluated_candidates += 1
+                if not precheck_rejection:
+                    if duplicate_of is not None:
+                        duplicate_evaluated_candidates += 1
+                        consecutive_duplicates += 1
+                        last_duplicate_of = duplicate_of
+                    else:
+                        consecutive_duplicates = 0
+                        last_duplicate_of = None
             diagnostic = ""
             artifacts = getattr(result, "artifacts", None)
             if isinstance(artifacts, dict) and float(metrics.get("valid", 0)) <= 0:
@@ -482,7 +505,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "max_tokens": self.cfg.llm.max_tokens,
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
                                "temperature": float(self.cfg.llm.get("temperature", 0.7)),
-                               "reasoning_effort": self.cfg.llm.get("evolve_reasoning_effort", self.cfg.llm.get("reasoning_effort") or "medium"),
+                               "reasoning_effort": self.cfg.llm.get("evolve_reasoning_effort", self.cfg.llm.get("reasoning_effort")),
                                "max_reasoning_chars": self.cfg.algorithm.get("evolve_max_reasoning_chars", 20000),
                                "json_response": bool(self.cfg.llm.get("json_response", False)),
                                "timeout_ms": None if evolution_timeout is None else int(float(evolution_timeout) * 1000),
@@ -609,6 +632,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "planned_iterations": iterations, "attempted_iterations": attempted_iterations,
             "max_candidate_attempts": max_candidate_attempts,
             "evaluated_candidates": evaluated_candidates,
+            "unique_evaluated_candidates": max(0, evaluated_candidates - duplicate_evaluated_candidates),
+            "duplicate_evaluated_candidates": duplicate_evaluated_candidates,
             "completed": evaluated_candidates == iterations,
             "stop_reason": stop_reason, **({"stop_detail": stop_detail} if stop_detail else {}),
             "usage": total_usage, "failed_model_calls": failed_model_calls,

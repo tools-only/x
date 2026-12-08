@@ -15,6 +15,7 @@ export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; 
   objectiveCompleted?: () => boolean;
   componentUsage?: (kind: Kind, name: string) => { uses: number; shown: number };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
+  maxUnverifiedMemoryRevisions?: number;
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
 
 const VALIDATE_ROLLBACK = Symbol("validate_rollback");
@@ -186,17 +187,30 @@ export class EvolutionGate {
       && toCanonicalScope(current.scope) === toCanonicalScope(candidate.scope)
       && JSON.stringify(current._host) === JSON.stringify(candidate.host)) return { item: current, unchanged: true };
     const reviseMode = this.options.enforceUsageForRevise ?? "off";
-    if (current && !current.retired && !candidate.restoring && this.options.componentUsage && reviseMode !== "off") {
-      const prevRole = current._host?.auto_scope?.role;
-      const nextRole = candidate.host?.auto_scope?.role;
-      const isManualOnDemand = candidate.kind === "skill"
-        || candidate.kind === "subagent"
-        || (candidate.kind === "tool" && !prevRole && !nextRole);
-      if (isManualOnDemand) {
-        const usage = this.options.componentUsage(candidate.kind, candidate.name);
-        if (usage.uses === 0 && (reviseMode === "always" || usage.shown > 0)) {
+    if (current && !current.retired && !candidate.restoring && reviseMode !== "off") {
+      if (this.options.componentUsage) {
+        const prevRole = current._host?.auto_scope?.role;
+        const nextRole = candidate.host?.auto_scope?.role;
+        const isManualOnDemand = candidate.kind === "skill"
+          || candidate.kind === "subagent"
+          || (candidate.kind === "tool" && !prevRole && !nextRole);
+        if (isManualOnDemand) {
+          const usage = this.options.componentUsage(candidate.kind, candidate.name);
+          if (usage.uses === 0 && (reviseMode === "always" || usage.shown > 0)) {
+            throw new Error(
+              `cannot revise unexercised ${candidate.kind}/${candidate.name} (uses=0, shown=${usage.shown}) without execution feedback; leave it to be exercised, ${candidate.kind === "tool" ? 'attach an automatic role ("preflight"|"checker"|"digest"), ' : ""}retire it, or add a new component for a new issue`,
+            );
+          }
+        }
+      }
+      if (candidate.kind === "memory") {
+        const maxRev = this.options.maxUnverifiedMemoryRevisions ?? 3;
+        const isVerified = current.status === "contradicted"
+          || current._host?.proof?.outcome === "supported"
+          || Boolean(candidate.verify && Object.keys(candidate.verify).length > 0);
+        if (maxRev > 0 && !isVerified && current.version >= maxRev) {
           throw new Error(
-            `cannot revise unexercised ${candidate.kind}/${candidate.name} (uses=0, shown=${usage.shown}) without execution feedback; leave it to be exercised, ${candidate.kind === "tool" ? 'attach an automatic role ("preflight"|"checker"|"digest"), ' : ""}retire it, or add a new component for a new issue`,
+            `cannot revise unverified memory/${candidate.name} beyond v${maxRev} (current v${current.version}) without verification; attach a verify rule (check:tool:<name>), retire it, keep {"changes":[]}, or publish an executable role="preflight"|"checker"|"digest" tool instead of rewriting prose`,
           );
         }
       }

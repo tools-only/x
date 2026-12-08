@@ -23,6 +23,7 @@ import { pageProcessEvidence, associateComponentOutcomes } from "../process_evid
 import { FactLedger } from "../fact_ledger.ts";
 import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
+import { parseUnsupportedReasoningEffortError, resolveReasoningEffort, type RuntimeReasoningOverride } from "./model_profiles.ts";
 
 export type ServeRequest = {
   op: "propose" | "evolve" | "settle" | "refresh_policy" | "precheck";
@@ -63,6 +64,7 @@ export type ServeRequest = {
   python_workspace?: boolean;
   default_evolution?: EvolutionControl;
   review_available?: boolean;
+  evaluated_artifact_hashes?: Record<string, string>;
 };
 export type ReviewSchedule = { scheduled: boolean; due: boolean; source: string; matched_events: string[]; maxRounds: number };
 export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
@@ -258,7 +260,8 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number; noProgressReviewStreak?: number;
   activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[]; ownsPrecheck?: boolean };
   lastEvolutionHandoff?: { unitId: number; changes: Array<{ kind: string; name: string; version: number; role?: string; summary: string; retired?: boolean }> };
-  contextTokensPerByte?: number } : {};
+  contextTokensPerByte?: number;
+  modelReasoningOverrides?: Record<string, RuntimeReasoningOverride>; } : {};
 const requestId = randomUUID();
 if (request.op === "propose") await evolutionSystem.input({ ...request, unitId: evolutionSystem.continuity.snapshot().unitId + 1 });
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
@@ -514,7 +517,7 @@ const carrierGuide = ([
     name: "score_fields", body: "The evaluator reports validity and score separately.", summary: "Record score fields" },
   { kind: "skill", layer: "L3", use: "Package a procedure or a local strategy for a focused part of the task. The index is shown in context; read the body by name when needed, then apply it to a concrete decision.",
     name: "compare_trials", body: "Compare valid trials under comparable conditions. When the results reflect several changes at once, propose a follow-up that varies one factor.", summary: "Compare trials and choose a follow-up" },
-  { kind: "tool", layer: "L1", use: "Run a deterministic operation from a candidate turn via run_tool. The body is a Python function from a JSON object to a JSON value.",
+  { kind: "tool", layer: "L1", use: 'Executable Python function from a JSON object to a JSON value. Set optional "role":"preflight" (or "checker") so it auto-runs before submission with {"code":...}->{"ok":bool,"error"?:str}, or "role":"digest" to auto-summarize inputs/receipts; manual tools run via run_tool or python_eval.',
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: "Delegate part of the strategy when a focused question benefits from a separate context, such as independent hypothesis review. The body describes the role and analysis approach. During review, consult passes the task, question, and evaluation history to a separate call to the same model.",
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
@@ -529,8 +532,17 @@ const carrierGuide = ([
   return [`${kind}: ${use}${example}`];
 }).join("\n\n");
 const readableKinds = (["memory", "skill", "tool", "prompt", "subagent", "orchestration"] as const).filter(carrierEnabled);
+const allowedActionOps = [
+  "reflect_component",
+  ...(evidenceEnabled ? ["read_process_evidence"] : []),
+  ...(readableKinds.length ? ["read_component"] : []),
+  ...(request.op === "propose" && carrierEnabled("tool") ? ["run_tool"] : []),
+  ...(pythonWorkspace && carrierEnabled("tool") ? ["python_eval"] : []),
+  ...(request.op === "propose" && carrierEnabled("skill") ? ["run_skill"] : []),
+  ...(carrierEnabled("subagent") && request.allow_consult !== false ? ["consult"] : []),
+];
 const actionExamples = [
-  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5"}]}}. Same permissions and atomic version storage as review changes; restore requires version. Definitions are immediately readable; automatic context and policy selections refresh next request.',
+  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5","role":"preflight|checker|digest"}]}}. Same permissions and atomic version storage as review changes; "role" is optional for tools and restore requires version. Definitions are immediately readable; automatic context and policy selections refresh next request.',
   ...(evidenceEnabled ? ['Read public run evidence: {"action":{"op":"read_process_evidence","source":"process","offset":0,"limit":5}}. Sources: process (actions, receipts, exposures, publications, requests), public (evaluations and failures), feedback (complete latest receipt including action_receipts), candidate (source and parent diff chunks; failed_candidate when present), components (exact version/result associations, not causal effects). Offsets are record indices; next_offset continues the page. No arbitrary file access.'] : []),
   ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
     action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
@@ -542,7 +554,9 @@ const actionExamples = [
   ...(carrierEnabled("subagent") && request.allow_consult !== false
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
 ].join("\n");
-const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
+const actionGuide = actionExamples
+  ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
+  : "";
 const policyExample = `Minimal executable L5 source (optional, applies at subsequent settle boundaries):
 // loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
@@ -568,7 +582,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Keep passive prose lean: do not copy a skill's procedure or a tool's calculated output into memory or prompt text (doing so shadows the active component and keeps it unexercised). Do not revise the body of an unexercised (uses=0) skill, subagent, or manual tool without execution feedback; instead attach an automatic hook (role="preflight"|"checker"|"digest" for a tool), retire it, leave it to be exercised, or add a new component. Strictly distinguish evidence-backed claims (corroborated by evaluator receipts, check:tool proofs, or executed code) from unverified hypotheses: store hypotheses in memory rather than converting intent or hypotheses into LoopSpec orchestration. Completion is determined solely by objective evidence (completed=true, completion_check passed, or target_score met); never declare "TASK COMPLETE", claim a score ceiling, or simulate stopping in orchestration - frame a score plateau as a "local optimum hypothesis" and explore alternative search strategies instead.
+Review your own harness after a scored attempt. Improvements can help later attempts produce more reliable candidates, choose more informative experiments, or spend less effort on repeated work. Your published or revised capabilities are handed off to the next task-solving attempt in Latest evolution handoff and Active harness, so write concrete, actionable summaries stating when and how the solver should use them. Prefer executable hooks (role="checker"/"preflight", role="digest", check:tool:<name>, executable loop-policy-ts-v1) and callable @tool functions that enter the task loop automatically or in one call, reducing reliance on passive prose. Keep passive prose lean: do not copy a skill's procedure or a tool's calculated output into memory or prompt text (doing so shadows the active component and keeps it unexercised). Do not use a memory component as a per-iteration diary (evaluated history is already provided); unverified memory revisions are capped, so prefer {"changes":[]} or an executable role="preflight"|"digest" tool over repeatedly rewriting memory prose. Do not revise the body of an unexercised (uses=0) skill, subagent, or manual tool without execution feedback; instead attach an automatic hook (role="preflight"|"checker"|"digest" for a tool), retire it, leave it to be exercised, or add a new component. Strictly distinguish evidence-backed claims (corroborated by evaluator receipts, check:tool proofs, or executed code) from unverified hypotheses: store hypotheses in memory rather than converting intent or hypotheses into LoopSpec orchestration. Completion is determined solely by objective evidence (completed=true, completion_check passed, or target_score met); never declare "TASK COMPLETE", claim a score ceiling, or simulate stopping in orchestration - frame a score plateau as a "local optimum hypothesis" and explore alternative search strategies instead.
 
 Review inputs:
 - Task describes the objective and candidate interface.
@@ -627,7 +641,10 @@ const mountTag = (item: Component) => {
 const memoryVerificationTag = (item: Component) => {
   if (item.kind !== "memory") return "";
   const v = memoryEvidence(item).verification;
-  if (v === "unverified") return "; verification=unverified; hypothesis only - check against objective evidence";
+  const churnHint = request.op === "evolve" && v === "unverified" && item.version >= 2
+    ? `; revisions=${item.version} (unverified - verify via check:tool or leave unchanged)`
+    : "";
+  if (v === "unverified") return `; verification=unverified; hypothesis only - check against objective evidence${churnHint}`;
   if (v === "supported") return "; verification=supported; evidence-backed";
   return `; verification=${v}`;
 };
@@ -769,7 +786,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       const canSummarize = modelCalls + 2 <= modelCallLimit
         && Math.ceil(Buffer.byteLength(JSON.stringify(summaryInput)) * tokensPerByte) + 2048 + reserve <= contextLimit;
       const compacted = await compactSemanticHistory({ messages: prefix, keepRecentBudget: 0, evidence, episodes,
-        canSummarize, continuity: evolutionSystem.continuity, timeoutMs: Math.min(15000, request.timeout_ms ?? 15000),
+        canSummarize, continuity: evolutionSystem.continuity, timeoutMs: Math.min(60000, request.timeout_ms ?? 60000),
         summarize: async (_prompt, _history, signal) => (await callModel(summaryInput, "compaction", signal)).content ?? "" });
       const continuity = { role: "user", content: compacted.summary };
       appendFileSync(tracePath, JSON.stringify({ kind: "compaction", owner, mode: compacted.mode,
@@ -804,25 +821,33 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     ? rawMaxReasoningChars : 0;
   let contextRetried = false;
   let emptyRetried = false;
+  let effortRetried = false;
   for (let attempt = 0; ; attempt++) {
     if (modelCalls >= modelCallLimit) throw Error("model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
     if (wallLeft <= 0) throw Error("wall time budget exhausted");
     modelCalls++;
+    const reasoningEffort = resolveReasoningEffort({
+      model: request.model,
+      scope: scope as "propose" | "evolve" | "consult" | "compaction",
+      requested: request.reasoning_effort,
+      recovery: recoverySubmission && scope === owner,
+      runtimeOverride: state.modelReasoningOverrides?.[request.model],
+    });
     appendFileSync(tracePath, JSON.stringify({ kind: "request", request_id: requestId, call: modelCalls,
       scope, op: request.op, cycle: cycleId, time: new Date().toISOString(), model: request.model,
+      reasoning_effort: reasoningEffort,
       messages: providerInput, max_tokens: outputLimit, estimated_input_tokens: inputEstimate,
       omitted_exchanges: omittedExchanges, compacted_sources: compactedSources,
       projection: projection.metrics }) + "\n");
     writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
     recordProcess({ type: "model_request", call: modelCalls, scope, estimated_input_tokens: inputEstimate });
     const started = Date.now();
-    const reasoningEffort = recoverySubmission && scope === owner ? "low" : request.reasoning_effort;
     try {
       const url = new URL(`${apiBase}/chat/completions`);
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
-      const timeoutMs = Math.min(scope === "compaction" ? 15000 : request.timeout_ms === null ? Infinity : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
+      const timeoutMs = Math.min(scope === "compaction" ? 60000 : request.timeout_ms === null ? Infinity : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
       const body = JSON.stringify({ model: request.model, messages: providerInput, stream: true,
           ...(request.max_tokens !== null || scope === "compaction" || contextRetried ? { max_tokens: outputLimit } : {}),
           temperature: request.temperature ?? 0.7,
@@ -961,6 +986,20 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           continue;
         }
       }
+      if (response.status === 400 && reasoningEffort && !effortRetried && modelCalls < modelCallLimit
+          && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+        const parsed = parseUnsupportedReasoningEffortError(response.status, response.text);
+        if (parsed.matched) {
+          state.modelReasoningOverrides = {
+            ...(state.modelReasoningOverrides ?? {}),
+            [request.model]: parsed.allowed ? { supported: parsed.allowed } : { disabled: true },
+          };
+          writeFileSync(statePath, JSON.stringify(state));
+          recordProcess({ type: "reasoning_effort_adapted", model: request.model, rejected: reasoningEffort, allowed: parsed.allowed ?? null });
+          effortRetried = true;
+          continue;
+        }
+      }
       if (response.status >= 200 && response.status < 300 && !emptyRetried && input === messages && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
         let first: { choices?: Array<{ finish_reason?: string; message?: { content?: string } }>; usage?: unknown } | undefined;
@@ -1051,6 +1090,7 @@ async function applyComponentChanges(changes: unknown[]) {
 }
 let output: Record<string, unknown> = {};
 let truncationRecovered = false;
+let duplicateGuardWarned = false;
 let maxTurns = Math.max(1, Math.min(8, request.max_turns ?? 1, modelCallLimit));
 let finalizationGranted = false;
 for (let turn = 0; turn < maxTurns; turn++) {
@@ -1061,7 +1101,7 @@ for (let turn = 0; turn < maxTurns; turn++) {
   checkpointHistory();
   const reasoningCapped = reply.finish_reason === "reasoning_budget";
   if ((reply.finish_reason === "length" || reasoningCapped) && !content && !truncationRecovered && modelCalls < modelCallLimit) {
-    if (reasoningCapped && turn + 1 >= maxTurns && maxTurns < 8) maxTurns++;
+    if (reasoningCapped && maxTurns < 8) maxTurns++;
     if (turn + 1 < maxTurns) {
       const thoughtText = String(reasoning_content ?? reasoning ?? thinking ?? "");
       if (reasoningCapped) {
@@ -1105,6 +1145,18 @@ for (let turn = 0; turn < maxTurns; turn++) {
     options.normalizeCandidate(request, output);
     const stopping = parseAgentStop(output);
     if (stopping && !allowAgentStop) throw Error("early search stop is disabled for this run");
+    if (request.op === "propose" && !output.action && output.stop !== true
+        && typeof output.code === "string" && request.evaluated_artifact_hashes) {
+      const artifactSha = createHash("sha256").update(output.code, "utf8").digest("hex");
+      const duplicateOf = request.evaluated_artifact_hashes[artifactSha];
+      const canRetryDuplicate = turn + 1 < maxTurns
+        || (!finalizationGranted && maxTurns < 8 && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted));
+      if (duplicateOf && !duplicateGuardWarned && canRetryDuplicate && modelCalls < modelCallLimit) {
+        duplicateGuardWarned = true;
+        recordProcess({ type: "duplicate_submission_blocked", sha256: artifactSha, duplicate_of: duplicateOf, turn });
+        throw Error(`duplicate submission blocked: identical bytes (sha256=${artifactSha.slice(0, 12)}) were already evaluated as ${duplicateOf}; modify the artifact or finish fixing your scratch implementation before submitting`);
+      }
+    }
     if (output.submission) recordProcess({ type: "scratch_submission", ...output.submission as object });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
@@ -1347,7 +1399,14 @@ for (let turn = 0; turn < maxTurns; turn++) {
         if (!evaluated.result.error) used.push("tool/workspace_python");
       } catch (error) { receipt = { error: String(error) }; }
     }
-  } else receipt = { error: "unsupported action" };
+  } else receipt = {
+    error: "unsupported action",
+    unsupported_op: typeof action.op === "string" ? action.op : null,
+    allowed_ops: allowedActionOps,
+    hint: request.op === "propose"
+      ? 'To submit a candidate, return a top-level JSON object without "action" (submit_scratch, edits, or code).'
+      : 'To finish review, return a top-level JSON object with a "changes" array without "action".',
+  };
   evolutionSystem.activate();
   recordProcess({ type: "action", action, receipt: action.op === "read_process_evidence" ? { error: receipt.error, next_offset: receipt.next_offset } : receipt,
     elapsed_ms: Date.now() - actionStarted, used: used.slice(usedBeforeAction) });
