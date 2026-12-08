@@ -712,7 +712,6 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   };
   const fitsWindow = (view: typeof input) => contextLimit == null ||
     Math.ceil(Buffer.byteLength(JSON.stringify(view), "utf8") * tokensPerByte) + 8 * view.length + desiredOutput + reserve <= contextLimit;
-  if (input === messages && !fitsWindow(input)) compactCurrent(Math.max(512, Math.floor((contextLimit ?? 8192) / tokensPerByte / 8)));
   let omittedExchanges = 0;
   let compactedSources = 0;
   if (contextLimit != null && input === messages) {
@@ -770,13 +769,18 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     }
     if ((compactedSources || omittedExchanges) && providerInput === input) providerInput = [input[0], ...older, ...current];
   }
-  if (input === messages && !fitsWindow(providerInput)) compactCurrent(Math.max(256, Math.floor((contextLimit ?? 8192) / tokensPerByte / 12)));
   let inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
   let inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
   let outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit,
     Math.max(0, contextLimit - inputEstimate - reserve));
   if (scope === "compaction") outputLimit = Math.min(outputLimit, 1024);
   const minOutput = Math.min(256, outputTokenLimit);
+  if (outputLimit < minOutput && input === messages && contextLimit != null) {
+    compactCurrent(Math.max(256, Math.floor((contextLimit - reserve - minOutput) / tokensPerByte / 4)));
+    inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+    inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
+    outputLimit = Math.min(outputTokenLimit, Math.max(0, contextLimit - inputEstimate - reserve));
+  }
   if (outputLimit < minOutput)
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
   let contextRetried = false;
@@ -876,15 +880,6 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       recordProcess({ type: "model_response", call: modelCalls, scope, status: response.status, elapsed_ms: Date.now() - started,
         trace_ref: `model-trace.jsonl:${requestId}:${modelCalls}` });
       if (response.status === 400 && /context.{0,30}(length|window)/i.test(response.text)) {
-        if (!contextRetried && input === messages && modelCalls < modelCallLimit && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
-          compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
-          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
-          inputEstimate = Math.ceil(inputBytes * Math.max(tokensPerByte, state.contextTokensPerByte ?? 0)) + 8 * providerInput.length;
-          outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit, Math.max(minOutput, contextLimit - inputEstimate - reserve));
-          contextRetried = true;
-          recoverySubmission = true;
-          continue;
-        }
         const maxCtxMatch = response.text.match(/maximum\s+context\s+(?:length|window)\s+(?:is\s+)?(\d{3,})/i);
         const reportedContext = maxCtxMatch ? Number(maxCtxMatch[1]) : NaN;
         const effectiveContextLimit = Number.isFinite(reportedContext) && reportedContext > 0
@@ -906,24 +901,40 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
               continue;
             }
             if (nextLimit < minOutput && input === messages) {
-              compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
+              compactCurrent(Math.max(256, Math.min(Math.floor(inputBytes / 12),
+                Math.floor(Math.max(1024, effectiveContextLimit - effectiveReserve - minOutput) / (state.contextTokensPerByte ?? tokensPerByte) / 4))));
               inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
               inputEstimate = Math.ceil(inputBytes * (state.contextTokensPerByte ?? tokensPerByte)) + 8 * providerInput.length;
               const trimmedLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - inputEstimate - effectiveReserve));
               if (trimmedLimit >= minOutput) {
                 outputLimit = trimmedLimit;
                 contextRetried = true;
+                recoverySubmission = true;
                 continue;
               }
             }
           }
+        } else if (!contextRetried && input === messages && modelCalls < modelCallLimit
+            && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+          compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
+          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+          inputEstimate = Math.ceil(inputBytes * Math.max(tokensPerByte, state.contextTokensPerByte ?? 0)) + 8 * providerInput.length;
+          outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit, Math.max(minOutput, contextLimit - inputEstimate - reserve));
+          contextRetried = true;
+          recoverySubmission = true;
+          continue;
         }
       }
       if (response.status >= 200 && response.status < 300 && !emptyRetried && input === messages && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
-        let first: { choices?: Array<{ message?: { content?: string } }> } | undefined;
+        let first: { choices?: Array<{ finish_reason?: string; message?: { content?: string } }>; usage?: unknown } | undefined;
         try { first = JSON.parse(response.text); } catch { /* handled by the normal response decoder */ }
-        if (first?.choices?.[0]?.message?.content === "" || first?.choices?.[0]?.message?.content == null && first?.choices?.length) {
+        const firstChoice = first?.choices?.[0];
+        if (firstChoice && firstChoice.finish_reason !== "length" && (firstChoice.message?.content === "" || firstChoice.message?.content == null)) {
+          if (first?.usage !== undefined) {
+            usage.push(first.usage);
+            recordProcess({ type: "usage", call: modelCalls, scope, usage: first.usage });
+          }
           compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
           inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
           inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;

@@ -2827,6 +2827,44 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_evolution_infers_tool_layer_when_full_arm_allows_it(self) -> None:
+        replies = iter([{"changes": [{"op": "add", "kind": "tool", "name": "sample_count",
+            "body": "def sample_count(args):\n    return len(args['samples'])", "summary": "Count samples"}]}])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"choices": [{"message": {"content": json.dumps(next(replies))}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                runtime = Path(__file__).resolve().parents[1] / "integrations" / "frontier_engineering" / "runtime.ts"
+                result = subprocess.run(["node", "--experimental-transform-types", str(runtime)],
+                    input=json.dumps({"op": "evolve", "root": temporary, "task": "test", "history": "",
+                        "model": "scripted", "api_base": f"http://127.0.0.1:{server.server_port}",
+                        "max_tokens": 100, "remaining_model_calls": 1,
+                        "allowed_evolution_layers": ["L1", "L2", "L3", "L4", "L5"],
+                        "feedback": {"valid": True, "score": 1}}),
+                    text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["applied"],
+                    [{"kind": "tool", "name": "sample_count", "version": 1}])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_evolution_arm_blocks_disallowed_layer_before_publication(self) -> None:
         replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
             "body": "try another path", "summary": "strategy", "layer": "L4"}]}])

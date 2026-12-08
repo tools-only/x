@@ -9,6 +9,11 @@ type S={count:number};
 export function initialState():S{return {count:0};}
 export function reduce(e:LoopEvent,s:S,v:LoopView):PolicyResult<S>{return {state:{count:s.count+1},policy:{use:{},flow:{onSettle:"inherit"}}};}`;
 const input = (compiled: Awaited<ReturnType<typeof compilePolicy>>) => ({ compiled, event: { id: 1, kind: "activated" as const }, state: null, initialize: true, view });
+test("valid policies compile when TypeScript initialization exceeds two seconds", async () => {
+  const compiled = await compilePolicy(source);
+  assert.equal(compiled.sourceHash.length, 64);
+});
+
 test("typed code compiles and each evaluation starts with fresh globals", async () => {
   const compiled = await compilePolicy(source);
   assert.deepEqual((await evaluatePolicy(input(compiled))).result.state, { count: 1 });
