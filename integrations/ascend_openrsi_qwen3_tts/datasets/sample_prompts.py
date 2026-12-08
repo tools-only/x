@@ -48,7 +48,9 @@ def load_prompts_jsonl(path: Path) -> list[PromptSample]:
         if not stripped:
             continue
         row = json.loads(stripped)
-        if "id" not in row:
+        if "id" not in row and "sample_id" not in row:
             row["id"] = f"sample_{idx:04d}"
+        if "text" not in row and "target_text" in row:
+            row["text"] = row["target_text"]
         prompts.append(PromptSample.from_dict(row))
     return prompts

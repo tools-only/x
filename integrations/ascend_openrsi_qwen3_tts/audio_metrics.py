@@ -478,3 +478,119 @@ def percentile(values: list[float], p: float) -> float:
         return float(ordered[low])
     frac = rank - low
     return float(ordered[low] * (1.0 - frac) + ordered[high] * frac)
+
+
+def inspect_wav_metadata(raw: bytes, default_sample_rate: int = 24000) -> tuple[bytes, int, int, str, float]:
+    """Return PCM payload bytes and decoded format; reject malformed WAV boundaries."""
+    if not raw.startswith(b"RIFF"):
+        if len(raw) % 2:
+            raise ValueError("unaligned_pcm16_bytes")
+        return raw, default_sample_rate, 1, "PCM_16", len(raw) / (default_sample_rate * 2)
+    if len(raw) < 12 or raw[8:12] != b"WAVE":
+        raise ValueError("invalid_wave_header")
+    pos, fmt, payload = 12, None, None
+    while pos + 8 <= len(raw):
+        kind, size = struct.unpack_from("<4sI", raw, pos)
+        pos += 8
+        if pos + size > len(raw):
+            raise ValueError("truncated_wave_chunk")
+        if kind == b"fmt ":
+            if size < 16:
+                raise ValueError("invalid_wave_fmt")
+            tag, channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HHIIHH", raw, pos)
+            subtype = f"PCM_{bits}" if tag == 1 else ("FLOAT_32" if tag == 3 and bits == 32 else f"WAVE_{tag}_{bits}")
+            if not rate or not channels or alignment != channels * bits // 8 or byte_rate != rate * alignment:
+                raise ValueError("invalid_wave_format")
+            fmt = (rate, channels, subtype, alignment)
+        elif kind == b"data":
+            payload = raw[pos:pos + size]
+        pos += size + (size & 1)
+    if fmt is None or payload is None or len(payload) % fmt[3]:
+        raise ValueError("missing_or_unaligned_wave_data")
+    rate, channels, subtype, alignment = fmt
+    return payload, rate, channels, subtype, len(payload) / (rate * alignment)
+
+
+def compute_max_playback_underrun_s(chunk_durations_s: list[float], inter_chunk_s: list[float]) -> float | None:
+    if len(chunk_durations_s) <= 1:
+        return None
+    if len(inter_chunk_s) != len(chunk_durations_s) - 1:
+        raise ValueError("chunk_interval_count_mismatch")
+    buffer_s, maximum = chunk_durations_s[0], 0.0
+    for gap, duration in zip(inter_chunk_s, chunk_durations_s[1:]):
+        if gap > buffer_s:
+            maximum = max(maximum, gap - buffer_s)
+            buffer_s = duration
+        else:
+            buffer_s = buffer_s - gap + duration
+    return maximum
+
+
+def compute_c50(underruns_s: list[float | None], threshold_ms: float = 50.0) -> tuple[float | None, int, int]:
+    values = [u for u in underruns_s if u is not None]
+    return (sum(u <= threshold_ms / 1000 for u in values) / len(values) if values else None, len(values), len(underruns_s) - len(values))
+
+
+def compute_wer_counts(ref: str, hyp: str) -> dict[str, int]:
+    a, b = _tokenize_words(ref), _tokenize_words(hyp)
+    dp = [list(range(len(b) + 1))]
+    for i, token in enumerate(a, 1):
+        row = [i]
+        for j, other in enumerate(b, 1):
+            row.append(min(dp[i-1][j] + 1, row[j-1] + 1, dp[i-1][j-1] + (token != other)))
+        dp.append(row)
+    counts = dict(substitutions=0, deletions=0, insertions=0, hits=0)
+    i, j = len(a), len(b)
+    while i or j:
+        if i and j and dp[i][j] == dp[i-1][j-1] + (a[i-1] != b[j-1]):
+            counts["hits" if a[i-1] == b[j-1] else "substitutions"] += 1
+            i, j = i-1, j-1
+        elif i and dp[i][j] == dp[i-1][j] + 1:
+            counts["deletions"] += 1
+            i -= 1
+        else:
+            counts["insertions"] += 1
+            j -= 1
+    return counts
+
+
+def compute_corpus_wer(counts_list: list[dict[str, int]]) -> float:
+    errors = sum(c["substitutions"] + c["deletions"] + c["insertions"] for c in counts_list)
+    words = sum(c["substitutions"] + c["deletions"] + c["hits"] for c in counts_list)
+    return errors / words if words else (float("inf") if errors else 0.0)
+
+
+def redact_asr_hypotheses(log_text: str, hypotheses: list[str]) -> str:
+    for hypothesis in sorted(set(hypotheses), key=len, reverse=True):
+        if hypothesis:
+            log_text = log_text.replace(hypothesis, "[withheld ASR hypothesis]")
+    return log_text
+
+
+class OpenAIASRHttpJudge:
+    """Independent frozen ASR server, loaded without ML client dependencies."""
+
+    name = "http:Qwen/Qwen3-ASR-1.7B"
+
+    def __init__(self, base_url: str, model: str = "Qwen/Qwen3-ASR-1.7B", concurrency: int = 32, warmup: int = 64):
+        self.base_url = base_url.rstrip("/")
+        self.model, self.concurrency, self.warmup = model, concurrency, warmup
+
+    def transcribe(self, pcm_bytes: bytes, sample_rate: int, language: str) -> str:
+        import json
+        from urllib.request import Request, urlopen
+        request = Request(self.base_url + "/v1/audio/transcriptions", data=encode_wav_pcm16(pcm_bytes, sample_rate), headers={"Content-Type": "audio/wav", "X-Language": language, "X-Model": self.model})
+        with urlopen(request, timeout=180) as response:
+            return str(json.load(response)["text"])
+
+    def asr_warmup(self, pcm_bytes: bytes, sample_rate: int, language: str) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            list(pool.map(lambda _: self.transcribe(pcm_bytes, sample_rate, language), range(self.warmup)))
+
+    def transcribe_batch(self, audio: list[tuple[bytes, int, str]]) -> list[str]:
+        from concurrent.futures import ThreadPoolExecutor
+        if audio:
+            self.asr_warmup(*audio[0])
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            return list(pool.map(lambda item: self.transcribe(*item), audio))

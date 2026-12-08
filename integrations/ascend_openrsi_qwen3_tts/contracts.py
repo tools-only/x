@@ -5,19 +5,25 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from . import protocol
+
 
 @dataclass
 class EvalThresholds:
     """Hard guardrail and improvement thresholds aligned with OpenRSI-AI-Infra-Bench."""
 
+    enable_extra_acoustic_guards: bool = False
+    require_asr_judge: bool = True
+    require_strict_dual_improvement: bool = True
+    require_exact_audio_format: bool = True
     sample_rate: int = 24000
     max_wer_regression: float = 0.01
     max_similarity_drop: float = 0.02
-    max_ttfa_p99_ratio: float = 1.10
-    max_itl_p99_ratio: float = 1.10
+    max_ttfa_p99_ratio: float = 1.03
+    max_itl_p99_ratio: float = 1.03
     max_underrun_rate: float = 0.0
     min_integrity_pass_rate: float = 1.0
-    min_speedup_for_improvement: float = 1.03
+    min_speedup_for_improvement: float = 1.0
     min_audio_duration_sec: float = 0.15
     min_rms: float = 1e-4
     max_speaker_similarity_drop: float = 0.02
@@ -41,6 +47,7 @@ class PromptSample:
     language: str
     ref_audio_path: str | None = None
     ref_text: str | None = None
+    ref_audio_b64: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -48,11 +55,12 @@ class PromptSample:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PromptSample:
         return cls(
-            id=str(data["id"]),
-            text=str(data["text"]),
+            id=str(data.get("id", data.get("sample_id", ""))),
+            text=str(data.get("text", data.get("target_text", ""))),
             language=str(data.get("language", "en")),
             ref_audio_path=data.get("ref_audio_path"),
             ref_text=data.get("ref_text"),
+            ref_audio_b64=data.get("ref_audio_b64"),
         )
 
 
@@ -74,6 +82,17 @@ class RequestMeasurement:
     leading_silence_ms: float
     pcm_sha256: str
     acoustic_fingerprint: list[float]
+    audio_chunk_count: int = 1
+    chunk_audio_durations_s: list[float] = field(default_factory=list)
+    first_audio_payload_bytes: int = 0
+    max_playback_underrun_s: float | None = None
+    sample_rate: int = 24000
+    channels: int = 1
+    audio_subtype: str = "PCM_16"
+    wer_substitutions: int | None = None
+    wer_deletions: int | None = None
+    wer_insertions: int | None = None
+    wer_hits: int | None = None
     transcript: str | None = None
     wer: float | None = None
     cer: float | None = None
@@ -104,12 +123,36 @@ class ModeMetrics:
     itl_p99_ms: float
     underrun_rate: float
     leading_silence_p95_ms: float
+    audio_throughput_s_per_s: float = 0.0
+    latency_mean_s: float = 0.0
+    latency_median_s: float = 0.0
+    latency_p95_s: float = 0.0
+    latency_p99_s: float = 0.0
+    rtf_median: float = 0.0
+    rtf_p99: float = 0.0
+    wer_corpus: float | None = None
+    audio_ttfp_mean_s: float = 0.0
+    audio_ttfp_median_s: float = 0.0
+    audio_ttfp_p95_s: float = 0.0
+    audio_ttfp_p99_s: float = 0.0
+    c50: float | None = None
+    multichunk_ratio: float = 0.0
+    playback_continuity_requests: int = 0
+    playback_continuity_na_requests: int = 0
+    observed_sample_rates: list[int] = field(default_factory=list)
+    observed_audio_formats: list[list[Any]] = field(default_factory=list)
+
+    @property
+    def throughput_qps(self) -> float:
+        return self.qps
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "throughput_qps": self.qps}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModeMetrics:
+        data = dict(data)
+        data["qps"] = data.pop("throughput_qps", data.get("qps", 0.0))
         return cls(**data)
 
 
@@ -172,30 +215,34 @@ class EvalResult:
     profile_summary: StageProfileSummary | None
     b0_reference: dict[str, Any] | None
     unit_outcome_compat: dict[str, Any]
+    status: str = "eligible"
+    reward: float = 0.0
+    pristine_oracle: bool = False
+    repetitions: list[Any] = field(default_factory=list)
+    comparisons: list[Any] = field(default_factory=list)
+    guards: dict[str, Any] = field(default_factory=dict)
+    contention: Any = None
     rps_ladder: list[dict[str, Any]] | None = None
     max_sustainable_rps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "valid": self.valid,
-            "combined_speedup": self.combined_speedup,
-            "speedup_streaming": self.speedup_streaming,
-            "speedup_non_streaming": self.speedup_non_streaming,
-            "streaming": self.streaming.to_dict(),
-            "non_streaming": self.non_streaming.to_dict(),
-            "quality": self.quality.to_dict(),
-            "guardrail_failures": list(self.guardrail_failures),
-            "failure_signature": self.failure_signature,
-            "profile_summary": self.profile_summary.to_dict() if self.profile_summary else None,
-            "b0_reference": self.b0_reference,
-            "unit_outcome_compat": self.unit_outcome_compat,
-            "rps_ladder": self.rps_ladder,
-            "max_sustainable_rps": self.max_sustainable_rps,
-        }
+        data = asdict(self)
+        data["streaming"] = self.streaming.to_dict()
+        data["non_streaming"] = self.non_streaming.to_dict()
+        for record in data["repetitions"]:
+            record["metrics"]["throughput_qps"] = record["metrics"]["qps"]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EvalResult:
         return cls(
+            status=data.get("status", "eligible" if data["valid"] else "candidate_invalid"),
+            reward=data.get("reward", 0.0),
+            pristine_oracle=data.get("pristine_oracle", False),
+            repetitions=[RepetitionRecord(**{**r, "metrics": ModeMetrics.from_dict(r["metrics"]), "contention": ContentionSummary(**r["contention"])}) for r in data.get("repetitions", [])],
+            comparisons=[GateComparison(**c) for c in data.get("comparisons", [])],
+            guards=data.get("guards", {}),
+            contention=ContentionSummary(**data["contention"]) if data.get("contention") else None,
             valid=bool(data["valid"]),
             combined_speedup=float(data["combined_speedup"]),
             speedup_streaming=float(data["speedup_streaming"]),
@@ -282,6 +329,12 @@ class ContinuationLedger:
     dominant_bottleneck: str
     bottleneck_history: list[dict[str, Any]] = field(default_factory=list)
     rejected_diff_hashes: list[str] = field(default_factory=list)
+    category_stats: dict[str, dict] = field(default_factory=dict)
+    semantic_rejected_hashes: list[str] = field(default_factory=list)
+    recent_failure_summaries: list[dict] = field(default_factory=list)
+    active_sealed_device: int = 5
+    quarantined_devices: list[int] = field(default_factory=list)
+    latest_profile: dict[str, Any] | None = None
     last_status: str = "initialized"
     halted_reason: str | None = None
 
@@ -292,3 +345,39 @@ class ContinuationLedger:
     def from_dict(cls, data: dict[str, Any]) -> ContinuationLedger:
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
+
+
+@dataclass
+class ContentionSummary:
+    windows: int = 0
+    errors: int = 0
+    peak_foreign_cores: float = 0.0
+    mean_foreign_cores: float = 0.0
+    supported: bool = False
+
+
+@dataclass
+class GateComparison:
+    mode: str
+    metric: str
+    baseline: float | None
+    candidate: float | None
+    delta: float | None
+    relative_delta: float | None
+    direction: str
+    role: str
+    threshold: float | None
+    comparator: str
+    passed: bool
+    strict_pass: bool
+
+
+@dataclass
+class RepetitionRecord:
+    repetition: int
+    seed: int
+    mode: str
+    metrics: ModeMetrics
+    coverage: float
+    contention: ContentionSummary
+    elapsed_sec: float

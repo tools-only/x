@@ -1,91 +1,89 @@
-# Ascend 910B3 OpenRSI `Qwen3-TTS 0.6B` Dual-Mode Runtime & Sealed Evaluator
+# OpenRSI Qwen3-TTS 0.6B on Ascend 910B3
 
-本目录提供一套与宿主机完全隔离的 **昇腾 910B3（CANN 9.1.0）OpenRSI-AI-Infra-Bench 适配底座**，用于在不动线上 `0-3` 卡 `Qwen 3.8-27B` 服务的前提下，先标定 `Qwen3-TTS-12Hz-0.6B` 双模式基线 $B_0$ 并跑稳防作弊 Sealed Evaluator，再在下一阶段接入 `integrate_arc_frontier_features` 自进化内核。
+This integration evaluates SGLang-Omni. The local `baseline_b0.server` is a stdlib-only mock transport for offline protocol tests and diagnostics; it is not the scored model server. The frozen evaluator protocol is `openrsi-qwen3-tts-0.6b-dual-mode-v8`.
 
-## 1. 安全边界（绝不改崩线上环境）
+## Card assignment and safety
 
-- **设备硬隔离**：默认保护卡位 `0,1,2,3`（`PROTECTED_DEFAULT_DEVICES = (0, 1, 2, 3)`）。在 `--backend ascend` 或 `IsolatedServerProcess` 下，未显式设置隔离卡位（如 `ASCEND_RT_VISIBLE_DEVICES=7`）或与 `0-3` 重叠时直接抛出 `PermissionError`。
-- **只杀自有进程组**：`IsolatedServerProcess` 使用独立 session/process group 启动并在停止时只杀自身 `pgid`，绝不使用全局 `pkill`。
-- **零侵入宿主机依赖**：核心指标、沙箱、HTTP/1.1 服务及评测客户端全部基于 Python 3.10+ 标准库；`torch` / `torch_npu` / `qwen_tts` / ASR 仅在对应运行路径按需懒加载。
+| Host card | Role |
+| --- | --- |
+| 0-3 | Protected online Qwen 3.8-27B service; never map, stop, or benchmark these cards |
+| 4 | Dev candidate |
+| 5 | Sealed candidate, with card 7 as standby after two consecutive hardware-clear failures |
+| 6 | Frozen Qwen3-ASR-1.7B judge |
+| 7 | Standby / failover |
 
-## 2. 昇腾 910B3 快速上手
-
-### Step 1：拉起隔离容器或独立 venv（可选推荐容器）
-
-```bash
-# 仅映射第 7 张隔离卡（绝不映射 davinci0-3），模型目录只读挂载
-docker run -it --name openrsi_qwen3_tts_dev \
-  --device=/dev/davinci7 --device=/dev/davinci_manager \
-  --device=/dev/devmm_svm --device=/dev/hisi_hdc \
-  -v /data/models/Qwen3-TTS-12Hz-0.6B:/models/Qwen3-TTS-12Hz-0.6B:ro \
-  -v $(pwd):/workspace \
-  <your_cann_9.1_torch_npu_image> bash
-```
-
-若不使用容器，直接在隔离目录新建仅继承 CANN 环境变量的 venv，并在每个命令前显式锁定 `ASCEND_RT_VISIBLE_DEVICES=7`（不要把修改写入全局 `vllm_ascend` 环境）：
+Run the ASR judge persistently on card 6:
 
 ```bash
-pip install qwen-tts   # 在独立 venv 中安装，不动线上 vllm_ascend 环境
-# 可选离线 ASR 裁判（用于 WER 门禁）：pip install faster-whisper
+ASCEND_RT_VISIBLE_DEVICES=6 python -m integrations.ascend_openrsi_qwen3_tts.baseline_b0.asr_judge_server \
+  --backend ascend --model-path /models/Qwen3-ASR-1.7B --host 0.0.0.0 --port 18086
 ```
 
-### Step 2：在隔离卡上拉起基线 $B_0$ 服务
+Use a pinned Ascend CANN 9.1 / SGLang-Omni image that contains the Qwen3-TTS model adapter. The evaluator starts a fresh isolated process on each assigned TTS card. Supply the server argv verified against that pinned image as JSON. The entry point and flags depend on the installed Ascend fork; the environment variable below deliberately requires operator-provided argv rather than assuming an upstream launch module:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=7 python -m integrations.ascend_openrsi_qwen3_tts.baseline_b0.server \
-  --backend ascend \
-  --model-path /models/Qwen3-TTS-12Hz-0.6B \
-  --host 127.0.0.1 --port 18080 \
-  --enable-profiler
+export OPENRSI_ASCEND_IMAGE=registry.example/sglang-omni:cann9.1-pinned
+export MODEL_DIR=/data/models/Qwen3-TTS-12Hz-0.6B-Base
+export SEALED_DATASET=/data/seedtts/seed_tts_en.parquet
+export B0_BASELINE=/sealed_artifacts/B0_baseline.json
+export PRISTINE_DIR=/opt/sglang-omni-pristine
+export CANDIDATE_DIR=/work/candidate
+export RESEARCH_DIR=/work/research
+export SHA256_MANIFEST=/sealed_artifacts/manifest.json
+export ASR_URL=http://127.0.0.1:18086
+export SGLANG_SERVER_COMMAND_JSON="$(cat /sealed_artifacts/verified_server_argv.json)"
+NPU_ID=5 integrations/ascend_openrsi_qwen3_tts/docker/docker_sealed_eval.sh
 ```
 
-### Step 3：3 轮标定 $B_0$ 并保存基线（含声学参考指纹）
+The launcher maps only the selected host card and device support nodes. Inside a one-device container, runtime card `0` is accepted only when `OPENRSI_ISOLATED_CONTAINER_HOST_NPU` explicitly names a non-protected host card. Do not pass `--privileged` or expose host cards 0-3.
+
+The SGLang-Omni adapter issues `POST /v1/audio/speech` with fixed seeds, `max_new_tokens=2048`, and `stream=true|false`. Sealed runs require the 1,088-row Parquet with the protocol SHA-256, the independent ASR URL, the manifest, a clean candidate-scope check, and three fresh repetitions. Candidate changes must stay in `sglang_omni/`, with model edits limited to `sglang_omni/models/qwen3_tts/`.
+
+Profiles:
+
+- `openrsi_sealed`: full 1,088 examples, seeds 42/43/44, concurrency 16, warmup 16, ASR required.
+- `dev_fast`: deterministic 64-example length-stratified subset of the same Parquet, seed 42, warmup 8. Dev output is screening evidence only.
+- `offline_mock`: synthetic prompts and stdlib mock services for local tests; never writes an official reward.
+
+Run the zero-device regression suite with `python -m pytest tests/test_ascend_openrsi_qwen3_tts.py -v`. Offline results prove code behavior and mock reachability only; real CANN/SGLang-Omni performance, ASR calibration, autonomous adoption, and speedup remain Stage A hardware work.
+
+## Calibration, dev screening, oracle, and sealed evaluation
+
+On the host, export `TTS_ARGV` as the verified JSON argv for the pinned SGLang-Omni build, using host model paths and port 18085. The source checkout must be the server working directory so edited modules are imported. Use a dedicated output directory per evaluation; retained reward files from older evaluations are not new evidence.
 
 ```bash
-python -m integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator calibrate-b0 \
-  --base-url http://127.0.0.1:18080 \
-  --split sealed \
-  --runs 3 \
-  --concurrency 2 \
-  --output runs/ascend_tts_b0/B0_baseline.json
-# 实机正式评测时建议通过 --dataset /sealed_data/prompts.jsonl 挂载 Agent 不可见的隐藏测试集
-# 如启用独立 ASR WER 门禁，追加：--asr-model-path /models/whisper-small --asr-device cpu
+EVAL=integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator
+COMMON=(--base-url http://127.0.0.1:18085 --api-style sglang_omni
+  --dataset "$SEALED_DATASET" --asr-url "$ASR_URL")
+SEALED=(--profile openrsi_sealed --server-command "$TTS_ARGV"
+  --server-cwd "$PRISTINE_DIR" --model-dir "$MODEL_DIR"
+  --sha256-manifest "$SHA256_MANIFEST" --device-id 5
+  --device-ledger /sealed_artifacts/device_state.json)
+python -m "$EVAL" calibrate-b0 "${COMMON[@]}" "${SEALED[@]}" \
+  --output /sealed_artifacts/B0_baseline.json \
+  --emit-rsi-baseline-json /sealed_artifacts/rsi_baseline.json
+python -m "$EVAL" evaluate "${COMMON[@]}" --profile dev_fast \
+  --server-command "$TTS_ARGV" --server-cwd "$CANDIDATE_DIR" \
+  --b0-baseline /sealed_artifacts/B0_baseline.json --output /sealed_artifacts/dev.json
+python -m "$EVAL" verify-oracle "${COMMON[@]}" "${SEALED[@]}" \
+  --pristine-dir "$PRISTINE_DIR" --candidate-dir "$PRISTINE_DIR" \
+  --research-dir "$RESEARCH_DIR" --b0-baseline /sealed_artifacts/B0_baseline.json \
+  --output /sealed_artifacts/oracle.json
+python -m "$EVAL" evaluate "${COMMON[@]}" "${SEALED[@]}" \
+  --server-cwd "$CANDIDATE_DIR" --pristine-dir "$PRISTINE_DIR" \
+  --candidate-dir "$CANDIDATE_DIR" --research-dir "$RESEARCH_DIR" \
+  --b0-baseline /sealed_artifacts/B0_baseline.json \
+  --output /sealed_artifacts/eval.json --reward-json /sealed_artifacts/reward.json
 ```
 
-### Step 4：评测候选服务与负例防作弊验证
+Keep `research/hypothesis.md`, `experiments.json`, `reproduction.json`, and `source.diff` nonempty before sealed or oracle checks. Oracle requires identical source inventories and applies the pristine WER allowance; it still checks performance, coverage, format, and streaming structure. Calibration refuses a three-round QPS CV above 3%. `RSI_BASELINE_JSON` overrides the baseline argument and accepts either a JSON object string or a file path. Only eligible sealed evaluations write `reward.json`; dev screening never does.
 
-```bash
-python -m integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator evaluate \
-  --base-url http://127.0.0.1:18080 \
-  --b0-baseline runs/ascend_tts_b0/B0_baseline.json \
-  --split sealed \
-  --concurrency 2 \
-  --output runs/ascend_tts_cand/eval_result.json
-```
+The host lifecycle factory uses Card 5, quarantines it after two consecutive infrastructure failures, and retries on Card 7. Failed score windows are discarded and rerun with the same seed, with at most three attempts per mode/repetition. The one-card Docker launcher cannot access an unmapped standby: relaunch it with `NPU_ID=7` after a Card 5 failure. It never expands container device access automatically.
 
-## 3. 对齐 OpenRSI 的核心指标与门禁
+## Frozen manifests and profiling
 
-- **主评分**：`combined_speedup = sqrt((QPS_stream / B0_stream) * (QPS_non_stream / B0_non_stream))`
-- **阶梯负载寻峰（`evaluate_rps_ladder` / `--rps-ladder 1,2,4,8`）**：按升序到达率压测流式路径，输出每个阶梯的 `achieved_qps`、`ttfa_p99_ms`、`itl_p99_ms`、`underrun_rate` 与满足 SLO 的最高可持续吞吐 `max_sustainable_rps`。
-- **硬门禁（任一违约即 `valid=false`）**：
-  1. HTTP 成功率 `< 100%` 或波形完整性失败（空音频、字节未对齐、NaN、RMS 静音、短时长/截断）
-  2. 流式播放欠载率 `underrun_rate > 0`
-  3. 流式尾延迟退化：`TTFA_p99 > 1.10 * B0_TTFA_p99` 或 `ITL_p99 > 1.10 * B0_ITL_p99`
-  4. 声学指纹余弦相似度相对 $B_0$ 下降 `> 0.02`
-  5. （启用 ASR 时）独立回译 `WER` 相对 $B_0$ 上升 `> 0.01`
-  6. （启用 `SpeakerJudge` 时）音色 Embedding 余弦相似度相对 $B_0$ 下降 `> 0.02` 或低于 `min_speaker_similarity`
+The SHA-256 manifest is a JSON object mapping absolute file paths to lowercase SHA-256 digests. Freeze it before evaluation in a trusted directory. Include every file beneath the TTS model directory, the official Parquet, and every Python file in this integration (including the evaluator and ASR server). The evaluator checks mandatory coverage and hashes before and after the run. For Docker, keys must name the container paths: `/models/Qwen3-TTS-12Hz-0.6B-Base/...`, `/sealed_data/seed_tts_en.parquet`, and the integration's absolute location inside the pinned image. Freeze ASR weights and its service image separately on Card 6; do not expose them to candidate writes.
 
-## 4. OpenRSI 长周期迭代（24h 无人值守）对齐组件
+Set `--profile-log /trusted/stages.jsonl` for trusted instrumentation. Each timing line has `stage0_ms`, `stage1_ms`, `stage2_ms`, optional `total_ms`, `top_ops`, `peak_hbm_mb`, and `device`. The parser uses the latest complete record outside the score window. This is an ingestion contract for the pinned server instrumentation, not a claim that every SGLang-Omni fork emits that schema. Missing real timing remains unavailable, never a fabricated split. The local mock also offers `POST /v1/profile_probe` to refresh measured stage timing and `/profile` to inspect it.
 
-- **三目录隔离布局与 `research/` 四件套**（[workspace_layout.py](tcb/workspace_layout.py)）：
-  - `pristine_b0/`（只读基线快照）、`working_repo/`（带 `b0-baseline` 标签的可写 Git 仓）、`research/` 强制维护 `hypothesis.md`、`experiments.json`、`reproduction.json`、`source.diff`。
-- **防早退续跑 + 断点恢复 + 双级棘轮**（[long_horizon_runner.py](tcb/long_horizon_runner.py)）：
-  - 持久化 `continuation_ledger.json` 支持崩溃/重启后无损 `resume`；
-  - 预算未耗尽前拦截 Agent 的早退请求（`early_stop_rejections`），并基于主导瓶颈转移结果给出下一步聚焦提示；
-  - Dev 集快速筛选 → 仅当突破 `min_dev_improvement_ratio` 或周期性检查点才在干净 `pristine_b0 + diff` 副本上触发 Sealed 复验；胜出后 Git commit 推进 $B_k$、记录失败哈希去重，失败自动回滚。
-- **24h 硬件/磁盘卫生守卫**（[hygiene.py](tcb/hygiene.py)）：每轮校验隔离卡 `npu-smi` HBM 清零、滚动清理旧轮次产物（保留已晋升检查点）、连续硬件异常熔断。
-- **容器化隔离模板**：[docker/Dockerfile.ascend](docker/Dockerfile.ascend) 与 [docker/docker_sealed_eval.sh](docker/docker_sealed_eval.sh)。
-
-## 5. 对接下一阶段自进化内核契约
-
-`eval_result.json` 内的 `unit_outcome_compat` 字段直接映射统一内核 `DomainAdapter.closeUnit()` 所需的 `UnitOutcome` 结构（`valid`、`score`、`failures`、`failureSignature`、`summary`、`domainFacts`），`profile_summary` 输出三阶段耗时占比（`stage0_frontend_pct` / `stage1_talker_pct` / `stage2_vocoder_pct` / `host_dispatch_gap_pct` / `top_ops` / `peak_hbm_mb`），待 910B3 上 $B_0$ 标定完成后即可直接接入 `integrate_arc_frontier_features` Agent。
+Evaluator profiles enter `EvalResult.profile_summary`; the long-horizon runner includes them, saturated categories, recent failures, and unexplored model areas in the next proposer continuation hint. Scope failures and semantic repeats return before sealed execution. A third consecutive stop request converges cleanly. Ledger and research artifacts retain candidate outcomes for resume; disposable per-repetition caches retire at teardown. The runner accepts evaluation callbacks; production callbacks must bind `FailoverLifecycleFactory(..., ledger=runner.ledger)` so device selection and the persisted continuation state share one authority.

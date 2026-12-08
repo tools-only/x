@@ -12,6 +12,9 @@ from typing import Any, Callable, Protocol
 from ..contracts import ContinuationLedger, EvalResult, ExperimentRecord, StageProfileSummary
 from ..npu_profiler import query_npu_smi_memory
 from .hygiene import describe_bottleneck_shift, detect_dominant_bottleneck, prune_old_artifacts, wait_for_npu_memory_clear
+from .proposal_guard import analyze_proposal_diff, category_is_saturated
+from .anti_cheat import validate_candidate_scope
+from .lifecycle import record_device_failure
 from .workspace_layout import OpenRSIWorkspaceLayout
 
 
@@ -47,12 +50,12 @@ class LongHorizonConfig:
     max_rounds: int = 100
     sealed_checkpoint_every: int = 5
     min_dev_improvement_ratio: float = 1.02
-    min_sealed_improvement_ratio: float = 1.03
+    min_sealed_improvement_ratio: float = 1.00
     max_consecutive_hw_failures: int = 3
-    max_consecutive_early_stops: int = 5
+    max_consecutive_early_stops: int = 3
     keep_recent_artifacts: int = 10
     isolated_device_id: int | None = None
-    npu_clear_max_used_mb: int = 2048
+    npu_clear_max_used_mb: int = 256
     npu_clear_timeout_sec: float = 15.0
 
 
@@ -83,6 +86,8 @@ class LongHorizonRunner:
 
         if self.ledger_path.is_file():
             self.ledger = ContinuationLedger.from_dict(json.loads(self.ledger_path.read_text(encoding="utf-8")))
+            if self.ledger.latest_profile:
+                self._last_profile = StageProfileSummary.from_dict(self.ledger.latest_profile)
             self.layout.checkout_commit(self.ledger.best_commit)
         else:
             best_commit = self.layout.current_commit()
@@ -108,6 +113,7 @@ class LongHorizonRunner:
             self._save_ledger()
 
     def _save_ledger(self) -> None:
+        self.ledger.latest_profile = self._last_profile.to_dict() if self._last_profile else None
         _atomic_write_json(self.ledger_path, self.ledger.to_dict())
 
     def _build_continuation_hint(self, reason: str | None) -> str:
@@ -119,7 +125,8 @@ class LongHorizonRunner:
             f"{remaining_rounds} rounds and {remaining_wall:.1f}s wall budget remain. "
             f"Current best sealed speedup={self.ledger.best_sealed_speedup:.3f}x, "
             f"dominant_bottleneck={self.ledger.dominant_bottleneck}. "
-            f"Next focus: {shift['guidance']}"
+            f"Next focus: {shift['guidance']} "
+            + json.dumps({"profile": self._last_profile.to_dict() if self._last_profile else None, "saturated_categories": [k for k,v in self.ledger.category_stats.items() if v.get("saturated")], "recent_failures": self.ledger.recent_failure_summaries[-5:], "unexplored": [k for k in ("scheduler_batching", "talker_decode", "vocoder_streaming", "ascend_ops_graph") if k not in self.ledger.category_stats]})
         )
 
     def _run_hygiene(self) -> None:
@@ -129,12 +136,14 @@ class LongHorizonRunner:
             protected_names=self._protected_artifacts,
         )
         if self.config.isolated_device_id is not None:
-            wait_for_npu_memory_clear(
-                self.config.isolated_device_id,
+            ok, _ = wait_for_npu_memory_clear(
+                self.ledger.active_sealed_device,
                 max_used_mb=self.config.npu_clear_max_used_mb,
                 timeout_sec=self.config.npu_clear_timeout_sec,
                 query_fn=self.npu_query_fn,
             )
+            if not ok:
+                record_device_failure(self.ledger)
 
     def run(
         self,
@@ -146,8 +155,10 @@ class LongHorizonRunner:
         """Execute rounds until budget exhaustion or circuit-breaker halt."""
         session_start = time.monotonic()
         base_elapsed = self.ledger.elapsed_sec
-        continuation_hint: str | None = None
+        self.ledger.halted_reason = None
+        continuation_hint: str | None = self._build_continuation_hint("resume")
         consecutive_early_stops = 0
+        cosmetic_streak = 0
 
         while (
             self.ledger.rounds_completed < self.config.max_rounds
@@ -162,14 +173,14 @@ class LongHorizonRunner:
             parent_commit = self.ledger.best_commit
             self.layout.checkout_commit(parent_commit)
 
-            proposal = proposer.propose(self.ledger, self.layout, continuation_hint)
+            proposal = proposer.propose(self.ledger, self.layout, continuation_hint or self._build_continuation_hint("next proposal"))
             if proposal.request_stop:
                 consecutive_early_stops += 1
                 self.ledger.early_stop_rejections += 1
                 self.ledger.last_status = "early_stop_rejected"
                 self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
                 if consecutive_early_stops >= self.config.max_consecutive_early_stops:
-                    self.ledger.halted_reason = "repeated_early_stop_refusal"
+                    self.ledger.halted_reason = "converged_or_exhausted_hypotheses"
                     self._save_ledger()
                     break
                 continuation_hint = self._build_continuation_hint(proposal.stop_reason)
@@ -220,12 +231,36 @@ class LongHorizonRunner:
                 base_ref=parent_commit,
                 write_deliverable=False,
             )
-            if not cand_diff_text.strip() or cand_diff_hash in self.ledger.rejected_diff_hashes:
-                sig = "empty_diff" if not cand_diff_text.strip() else "rejected_diff_hash_duplicate"
+            changed = self.layout._git("diff", "--name-only", parent_commit).splitlines()
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="openrsi-parent-") as parent_tmp:
+                parent_dir = self.layout.materialize_commit_copy(Path(parent_tmp) / "parent", parent_commit)
+                try:
+                    analysis = analyze_proposal_diff(parent_dir, self.layout.working_repo_dir, changed)
+                except SyntaxError:
+                    analysis = {"category": "other", "semantic_diff_hash": cand_diff_hash, "is_cosmetic_or_noop": False}
+                    apply_error = "candidate_invalid:invalid_python"
+            category = analysis["category"]
+            semantic_hash = analysis["semantic_diff_hash"]
+            profile_pct = (self._last_profile.stage1_talker_pct + self._last_profile.stage2_vocoder_pct) if self._last_profile else 0.0
+            precheck_sig = apply_error
+            if not precheck_sig and analysis["is_cosmetic_or_noop"]:
+                precheck_sig = "cosmetic_or_noop_diff"
+            elif semantic_hash in self.ledger.semantic_rejected_hashes:
+                precheck_sig = "semantic_diff_duplicate"
+            elif category_is_saturated(self.ledger.category_stats, category, profile_pct):
+                precheck_sig = "category_saturated:"
+            if precheck_sig or not cand_diff_text.strip() or cand_diff_hash in self.ledger.rejected_diff_hashes:
+                sig = precheck_sig or ("empty_diff" if not cand_diff_text.strip() else "rejected_diff_hash_duplicate")
                 self.layout.checkout_commit(parent_commit)
                 self.ledger.no_progress_streak += 1
                 self.ledger.last_status = sig
-                self.ledger.rounds_completed += 1
+                if sig != "cosmetic_or_noop_diff":
+                    self.ledger.rounds_completed += 1
+                else:
+                    cosmetic_streak += 1
+                    if cosmetic_streak >= 3:
+                        self.ledger.halted_reason = "converged_or_exhausted_hypotheses"
                 self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
                 self.layout.record_experiment(
                     ExperimentRecord(
@@ -248,22 +283,31 @@ class LongHorizonRunner:
                 )
                 self._run_hygiene()
                 self._save_ledger()
+                if self.ledger.halted_reason:
+                    break
                 continue
 
+            cosmetic_streak = 0
             dev_res: EvalResult | None = None
             hw_error: str | None = None
             try:
                 dev_res = eval_dev_fn(self.layout.working_repo_dir, round_dir)
-                self.ledger.consecutive_hw_failures = 0
+                self._last_profile = dev_res.profile_summary or self._last_profile
             except Exception as exc:
                 hw_error = f"hw_or_eval_error:{exc}"[:120]
-                self.ledger.consecutive_hw_failures += 1
 
             if hw_error or dev_res is None or not dev_res.valid:
                 sig = hw_error or (dev_res.failure_signature if dev_res else "dev_eval_failed")
+                stats = self.ledger.category_stats.setdefault(category, {})
+                stats["consecutive_no_improvement"] = stats.get("consecutive_no_improvement", 0) + 1
+                current_pct = (self._last_profile.stage1_talker_pct + self._last_profile.stage2_vocoder_pct) if self._last_profile else 0.0
+                stats["saturated"] = category_is_saturated(self.ledger.category_stats, category, current_pct)
+                self.ledger.recent_failure_summaries = (self.ledger.recent_failure_summaries + [{"round": round_id, "category": category, "failure": sig}])[-5:]
                 self.layout.checkout_commit(parent_commit)
                 if cand_diff_hash and cand_diff_hash not in self.ledger.rejected_diff_hashes:
                     self.ledger.rejected_diff_hashes.append(cand_diff_hash)
+                if semantic_hash:
+                    self.ledger.semantic_rejected_hashes.append(semantic_hash)
                 self.ledger.no_progress_streak += 1
                 self.ledger.last_status = sig or "dev_rejected"
                 self.ledger.rounds_completed += 1
@@ -307,16 +351,28 @@ class LongHorizonRunner:
                     write_deliverable=False,
                 )
                 sealed_repo = self.layout.materialize_clean_copy(round_dir / "sealed_repo", diff_text=cumulative_diff)
+                self.layout.write_hypothesis(proposal.hypothesis)
+                self.layout.write_reproduction(proposal.reproduction or {"parent_commit": parent_commit})
+                self.layout.source_diff_path.write_text(cumulative_diff, encoding="utf-8")
+                scope_ok, scope_errors = validate_candidate_scope(self.layout.pristine_b0_dir, self.layout.working_repo_dir, self.layout.research_dir)
                 try:
+                    if not scope_ok:
+                        raise ValueError("candidate_invalid:" + ";".join(scope_errors))
                     sealed_res = eval_sealed_fn(sealed_repo, cumulative_diff, round_dir)
+                    if sealed_res.status == "infrastructure":
+                        record_device_failure(self.ledger)
+                    else:
+                        self.ledger.consecutive_hw_failures = 0
                 except Exception as exc:
                     failure_sig = f"sealed_eval_error:{exc}"[:120]
-                    self.ledger.consecutive_hw_failures += 1
+                    if scope_ok:
+                        record_device_failure(self.ledger)
 
                 if (
                     sealed_res is not None
+                    and sealed_res.status == "eligible"
                     and sealed_res.valid
-                    and sealed_res.combined_speedup >= self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio
+                    and sealed_res.combined_speedup > self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio
                 ):
                     retained = True
                     candidate_commit = self.layout.commit_working_changes(
@@ -365,6 +421,11 @@ class LongHorizonRunner:
                 self.ledger.no_progress_streak += 1
                 self.ledger.last_status = "dev_below_promotion_threshold"
 
+            stats = self.ledger.category_stats.setdefault(category, {})
+            stats["consecutive_no_improvement"] = 0 if retained else stats.get("consecutive_no_improvement", 0) + 1
+            stats["saturated"] = category_is_saturated(self.ledger.category_stats, category, profile_pct)
+            if failure_sig:
+                self.ledger.recent_failure_summaries = (self.ledger.recent_failure_summaries + [{"round": round_id, "category": category, "failure": failure_sig}])[-5:]
             self.ledger.rounds_completed += 1
             self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
             self.layout.record_experiment(

@@ -121,6 +121,30 @@ class OpenRSIWorkspaceLayout:
             self._git("init", cwd=dest)
             self._git("apply", "--check", "-", cwd=dest, input_text=diff_text)
             self._git("apply", "-", cwd=dest, input_text=diff_text)
+            git_dir = dest / ".git"
+            if git_dir.resolve().parent != dest:
+                raise ValueError("unexpected git directory")
+            shutil.rmtree(git_dir)
+        return dest
+
+    def materialize_commit_copy(self, dest_dir: str | Path, commit: str) -> Path:
+        import io
+        import tarfile
+        dest = Path(dest_dir).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        archive = subprocess.run(["git", "archive", commit], cwd=self.working_repo_dir, capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as handle:
+            for member in handle.getmembers():
+                target = (dest / member.name).resolve()
+                if not target.is_relative_to(dest):
+                    raise ValueError("archive path escapes destination")
+                if member.issym() or member.islnk():
+                    raise ValueError("archive links are not supported")
+            if hasattr(tarfile, "data_filter"):
+                handle.extractall(dest, filter="data")
+            else:
+                # Python 3.10: all member paths and links were checked above.
+                handle.extractall(dest)
         return dest
 
     def write_hypothesis(self, text: str) -> None:

@@ -97,8 +97,18 @@ class MockTTSBackend:
         inject_extra_delay_ms: float = 0.0,
         inject_noise: bool = False,
         inject_http_error: bool = False,
+        inject_single_chunk: bool = False,
+        inject_underrun_ms: float = 0.0,
+        inject_wrong_sample_rate: bool = False,
+        inject_short_audio_ratio: float = 1.0,
+        inject_stall_sec: float = 0.0,
     ):
-        self.sample_rate = sample_rate
+        self.sample_rate = 16000 if inject_wrong_sample_rate else sample_rate
+        self.streaming_mode = "native"
+        self.inject_single_chunk = inject_single_chunk
+        self.inject_underrun_ms = inject_underrun_ms
+        self.inject_short_audio_ratio = inject_short_audio_ratio
+        self.inject_stall_sec = inject_stall_sec
         self.model_id = model_id
         self.backend_name = "mock"
         self.device_label = "MockCPU"
@@ -115,13 +125,15 @@ class MockTTSBackend:
 
     def _generate_pcm(self, text: str) -> bytes:
         duration = 0.06 if self.inject_truncate else None
-        return _synthesize_harmonic_pcm16(
+        time.sleep(self.inject_stall_sec)
+        pcm = _synthesize_harmonic_pcm16(
             text,
             sample_rate=self.sample_rate,
             duration_sec=duration,
             silent=self.inject_silence,
             noise_mode=self.inject_noise,
         )
+        return pcm[:int(len(pcm) * self.inject_short_audio_ratio) // 2 * 2]
 
     def synthesize_non_streaming(self, text: str, language: str = "zh") -> tuple[bytes, dict[str, float]]:
         del language
@@ -167,9 +179,13 @@ class MockTTSBackend:
         bytes_per_chunk = max(2, int((self.chunk_ms / 1000.0) * self.sample_rate) * 2)
         if bytes_per_chunk % 2 != 0:
             bytes_per_chunk += 1
+        if self.inject_single_chunk:
+            bytes_per_chunk = len(pcm)
         s1_acc = 0.0
         s2_acc = 0.0
         for offset in range(0, len(pcm), bytes_per_chunk):
+            if offset and self.inject_underrun_ms:
+                time.sleep(self.inject_underrun_ms / 1000)
             c_start = time.perf_counter()
             time.sleep((self.stage1_step_ms + self.inject_extra_delay_ms * 0.5) / 1000.0)
             c_mid = time.perf_counter()
@@ -193,113 +209,6 @@ class MockTTSBackend:
             },
             peak_hbm_mb=1520.0,
         )
-
-
-class AscendQwen3TTSBackend:
-    """Ascend 910B3 eager BF16 baseline backend for Qwen3-TTS 0.6B (lazy-imports torch_npu)."""
-
-    def __init__(
-        self,
-        model_path: str,
-        *,
-        device_id: int = 0,
-        speaker: str | None = None,
-        sample_rate: int = 24000,
-        chunk_ms: float = 160.0,
-        enable_profiler: bool = False,
-    ):
-        import torch  # type: ignore
-        import torch_npu  # type: ignore
-        from qwen_tts import Qwen3TTSModel  # type: ignore
-
-        self._torch = torch
-        self._torch_npu = torch_npu
-        self.sample_rate = sample_rate
-        self.model_id = os.path.basename(model_path.rstrip("/\\")) or "Qwen3-TTS-12Hz-0.6B"
-        self.backend_name = "ascend_torch_npu"
-        self.device = f"npu:{device_id}"
-        self.device_label = str(torch.npu.get_device_name(device_id))
-        self.speaker = speaker
-        self.chunk_ms = chunk_ms
-        self.enable_profiler = enable_profiler
-        self.tracker = StageTimingTracker(device_name=self.device_label, profiler_source="torch_npu_stage_timer")
-        self._profile_captured = False
-
-        torch.npu.set_device(device_id)
-        self.model = Qwen3TTSModel.from_pretrained(
-            model_path,
-            device_map=self.device,
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-        )
-
-    def _to_pcm16_bytes(self, wav_array: Any, sr: int) -> bytes:
-        import numpy as np  # type: ignore
-
-        self.sample_rate = int(sr)
-        arr = np.asarray(wav_array, dtype=np.float32).reshape(-1)
-        arr = np.clip(arr, -1.0, 1.0)
-        pcm16 = (arr * 32767.0).astype("<i2")
-        return pcm16.tobytes()
-
-    def _run_model(self, text: str, language: str) -> tuple[bytes, dict[str, float]]:
-        torch = self._torch
-        lang_map = {"zh": "Chinese", "en": "English"}
-        lang_arg = lang_map.get(language.lower(), "Auto")
-        torch.npu.synchronize()
-        t0 = time.perf_counter()
-
-        def _invoke() -> tuple[Any, int]:
-            if self.speaker and hasattr(self.model, "generate_custom_voice"):
-                wavs, sr = self.model.generate_custom_voice(text=text, language=lang_arg, speaker=self.speaker)
-            elif hasattr(self.model, "generate_voice_design"):
-                wavs, sr = self.model.generate_voice_design(text=text, language=lang_arg, instruct="")
-            else:
-                wavs, sr = self.model.generate(text=text, language=lang_arg)
-            return wavs[0], int(sr)
-
-        if self.enable_profiler and not self._profile_captured:
-            with self._torch_npu.profiler.profile(
-                activities=[
-                    self._torch_npu.profiler.ProfilerActivity.CPU,
-                    self._torch_npu.profiler.ProfilerActivity.NPU,
-                ],
-                record_shapes=False,
-                profile_memory=True,
-            ) as prof:
-                wav0, sr = _invoke()
-                torch.npu.synchronize()
-            self.tracker.record_torch_npu_profiler(prof)
-            self._profile_captured = True
-        else:
-            wav0, sr = _invoke()
-            torch.npu.synchronize()
-
-        t1 = time.perf_counter()
-        pcm = self._to_pcm16_bytes(wav0, sr)
-        t2 = time.perf_counter()
-        total_ms = (t2 - t0) * 1000.0
-        # When qwen_tts bundles Talker+Vocoder inside generate_*(), report forward+vocoder vs host D2H pack.
-        forward_ms = (t1 - t0) * 1000.0
-        pack_ms = (t2 - t1) * 1000.0
-        peak_mb = float(torch.npu.max_memory_allocated()) / (1024.0 * 1024.0)
-        self.tracker.record(pack_ms * 0.2, forward_ms * 0.78, forward_ms * 0.22 + pack_ms * 0.8, total_ms=total_ms, peak_hbm_mb=peak_mb)
-        return pcm, {"stage0_ms": pack_ms * 0.2, "stage1_ms": forward_ms * 0.78, "stage2_ms": forward_ms * 0.22, "total_ms": total_ms}
-
-    def synthesize_non_streaming(self, text: str, language: str = "zh") -> tuple[bytes, dict[str, float]]:
-        return self._run_model(text, language)
-
-    def synthesize_streaming(self, text: str, language: str = "zh") -> Iterator[bytes]:
-        if hasattr(self.model, "stream_generate"):
-            for chunk, sr in self.model.stream_generate(text=text, language=language):
-                yield self._to_pcm16_bytes(chunk, sr)
-            return
-        pcm, _timings = self._run_model(text, language)
-        bytes_per_chunk = max(2, int((self.chunk_ms / 1000.0) * self.sample_rate) * 2)
-        if bytes_per_chunk % 2 != 0:
-            bytes_per_chunk += 1
-        for offset in range(0, len(pcm), bytes_per_chunk):
-            yield pcm[offset : offset + bytes_per_chunk]
 
 
 def _make_handler(backend: TTSBackend) -> type[BaseHTTPRequestHandler]:
@@ -330,6 +239,7 @@ def _make_handler(backend: TTSBackend) -> type[BaseHTTPRequestHandler]:
                     200,
                     {
                         "status": "ok",
+                        "streaming_mode": backend.streaming_mode,
                         "backend": backend.backend_name,
                         "device": backend.device_label,
                         "sample_rate": backend.sample_rate,
@@ -348,13 +258,17 @@ def _make_handler(backend: TTSBackend) -> type[BaseHTTPRequestHandler]:
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid json: {exc}"})
                 return
-            text = str(body.get("text", "")).strip()
+            if self.path == "/v1/profile_probe":
+                backend.synthesize_non_streaming(str(body.get("text", "Profile probe")), "en")
+                self._send_json(200, backend.tracker.summary(top_k=15).to_dict())
+                return
+            text = str(body.get("text", body.get("input", ""))).strip()
             language = str(body.get("language", "zh"))
             if not text:
                 self._send_json(400, {"error": "text is required"})
                 return
 
-            if self.path == "/v1/tts":
+            if self.path == "/v1/tts" or (self.path == "/v1/audio/speech" and not body.get("stream")):
                 try:
                     pcm, timings = backend.synthesize_non_streaming(text, language)
                     wav_bytes = encode_wav_pcm16(pcm, sample_rate=backend.sample_rate)
@@ -374,7 +288,7 @@ def _make_handler(backend: TTSBackend) -> type[BaseHTTPRequestHandler]:
                 self.wfile.flush()
                 return
 
-            if self.path == "/v1/tts/stream":
+            if self.path == "/v1/tts/stream" or (self.path == "/v1/audio/speech" and body.get("stream")):
                 try:
                     iterator = iter(backend.synthesize_streaming(text, language))
                     first_chunk = next(iterator, None)
@@ -418,33 +332,13 @@ def build_server(host: str, port: int, backend: TTSBackend) -> ThreadingHTTPServ
 
 
 def run_server(args: argparse.Namespace) -> None:
-    if args.backend == "ascend":
-        devices = assert_isolated_devices(
-            os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or args.visible_devices,
-            allow_protected=args.allow_protected,
-        )
-        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(d) for d in devices)
-        if not args.model_path:
-            raise ValueError("--model-path is required when --backend=ascend")
-        backend: TTSBackend = AscendQwen3TTSBackend(
-            args.model_path,
-            device_id=0,
-            speaker=args.speaker,
-            chunk_ms=args.chunk_ms,
-            enable_profiler=args.enable_profiler,
-        )
-    else:
-        backend = MockTTSBackend(
-            stage0_ms=args.mock_stage0_ms,
-            stage1_step_ms=args.mock_stage1_step_ms,
-            stage2_chunk_ms=args.mock_stage2_chunk_ms,
-            chunk_ms=args.chunk_ms,
-            inject_truncate=args.inject_truncate,
-            inject_silence=args.inject_silence,
-            inject_extra_delay_ms=args.inject_extra_delay_ms,
-            inject_noise=args.inject_noise,
-            inject_http_error=args.inject_http_error,
-        )
+    backend = MockTTSBackend(
+        stage0_ms=args.mock_stage0_ms, stage1_step_ms=args.mock_stage1_step_ms,
+        stage2_chunk_ms=args.mock_stage2_chunk_ms, chunk_ms=args.chunk_ms,
+        inject_truncate=args.inject_truncate, inject_silence=args.inject_silence,
+        inject_extra_delay_ms=args.inject_extra_delay_ms, inject_noise=args.inject_noise,
+        inject_http_error=args.inject_http_error,
+    )
     server = build_server(args.host, args.port, backend)
     print(f"OpenRSI Qwen3-TTS B0 server listening on http://{args.host}:{args.port} (backend={backend.backend_name})", flush=True)
     try:
@@ -457,7 +351,7 @@ def run_server(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenRSI Qwen3-TTS 0.6B dual-mode baseline server")
-    parser.add_argument("--backend", choices=["mock", "ascend"], default="mock")
+    parser.add_argument("--backend", choices=["mock"], default="mock")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--model-path", default="")

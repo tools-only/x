@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import re
+import os
+import glob
+import time
+from pathlib import Path
 import subprocess
 import threading
 from collections import Counter
@@ -42,12 +46,14 @@ def assert_isolated_devices(
         raise PermissionError(
             "ASCEND_RT_VISIBLE_DEVICES must explicitly list isolated NPU card(s) (e.g. '7' or '4,5,6,7')."
         )
-    if not allow_protected:
-        overlap = sorted(set(devices).intersection(protected))
-        if overlap:
-            raise PermissionError(
-                f"Refusing to touch protected NPU device(s) {overlap}; isolated evaluation only allows non-protected cards."
-            )
+    overlap = sorted(set(devices).intersection(set(protected) | set(PROTECTED_DEFAULT_DEVICES)))
+    host = os.environ.get("OPENRSI_ISOLATED_CONTAINER_HOST_NPU", "")
+    nodes = glob.glob("/dev/davinci[0-9]*")
+    container_ok = devices == [0] and host.isdigit() and int(host) not in PROTECTED_DEFAULT_DEVICES and len(nodes) == 1
+    if overlap and not container_ok:
+        raise PermissionError(
+            f"Refusing to touch protected NPU device(s) {overlap}; isolated evaluation only allows non-protected cards."
+        )
     return devices
 
 
@@ -143,7 +149,7 @@ class StageTimingTracker:
                 for k, v in op_map.items():
                     self._op_totals_ms[k] += v
 
-    def summary(self, top_k: int = 5) -> StageProfileSummary:
+    def summary(self, top_k: int = 15) -> StageProfileSummary:
         with self._lock:
             s0 = sum(self._stage0_ms)
             s1 = sum(self._stage1_ms)
@@ -179,3 +185,114 @@ class StageTimingTracker:
                 device_name=self.device_name,
                 profiler_source=self.profiler_source,
             )
+
+
+def parse_npu_smi_processes(npu_smi_output: str, device_id: int) -> list[int]:
+    pids = []
+    process_table = False
+    for line in npu_smi_output.splitlines():
+        if "Process id" in line or "Process ID" in line or "PID" in line:
+            process_table = True
+        if not process_table:
+            continue
+        match = re.match(r"^\|\s*(\d+)\s+(\d+)\s*\|?\s+(\d+)\s+", line)
+        if match and int(match.group(1)) == device_id:
+            pids.append(int(match.group(3)))
+    return sorted(set(pids))
+
+
+def select_non_smt_physical_cores(count: int = 16, override_spec: str | None = None) -> list[int]:
+    if override_spec:
+        result = []
+        for part in override_spec.split(","):
+            limits = part.split("-")
+            result.extend(range(int(limits[0]), int(limits[-1]) + 1))
+        return sorted(set(result))
+    if os.name != "posix" or not Path("/sys/devices/system/cpu").exists():
+        return []
+    cores = {}
+    available = os.sched_getaffinity(0)
+    for cpu in sorted(available):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        key = ((topology / "physical_package_id").read_text().strip(), (topology / "core_id").read_text().strip())
+        cores.setdefault(key, cpu)
+    return list(cores.values())[:count]
+
+
+class CpuContentionMonitor:
+    def __init__(self, cores: list[int], stat_reader=None, owned_ticks_reader=None):
+        self.cores = cores
+        self.owned_ticks_reader = owned_ticks_reader
+        self.previous_owned_ticks = None
+        self.previous_owned_by_cpu = {}
+        self.supported = stat_reader is not None or os.name == "posix" and Path("/proc/stat").is_file()
+        self.stat_reader = stat_reader or (lambda: Path("/proc/stat").read_text())
+        self.values = []
+        self.errors = 0
+        self.previous = None
+
+    def sample(self):
+        if not self.supported:
+            return
+        try:
+            current = {}
+            for line in self.stat_reader().splitlines():
+                parts = line.split()
+                if parts and re.fullmatch(r"cpu\d+", parts[0]):
+                    nums = [int(x) for x in parts[1:]]
+                    current[int(parts[0][3:])] = (sum(nums), nums[3] + (nums[4] if len(nums) > 4 else 0))
+            owned_by_cpu = self.owned_ticks_reader() if self.owned_ticks_reader else {}
+            if isinstance(owned_by_cpu, int):
+                owned_by_cpu = {self.cores[0]: owned_by_cpu} if self.cores else {}
+            if self.previous:
+                foreign = 0.0
+                for cpu, (total, idle) in current.items():
+                    if cpu not in self.cores or cpu not in self.previous:
+                        continue
+                    old_total, old_idle = self.previous[cpu]
+                    delta = total - old_total
+                    if delta > 0:
+                        busy = max(0.0, delta - (idle - old_idle))
+                        own = max(0, owned_by_cpu.get(cpu, 0) - self.previous_owned_by_cpu.get(cpu, 0))
+                        foreign += max(0.0, busy - own) / delta
+                self.values.append(foreign)
+            self.previous_owned_by_cpu = owned_by_cpu
+            self.previous = current
+        except (OSError, ValueError, IndexError):
+            self.errors += 1
+
+    def summary(self):
+        from .contracts import ContentionSummary
+        return ContentionSummary(len(self.values), self.errors, max(self.values, default=0.0), sum(self.values) / len(self.values) if self.values else 0.0, self.supported)
+
+
+def parse_stage_profile_log(log_text: str) -> StageProfileSummary | None:
+    """Parse the latest structured timing record from SGLang-Omni logs."""
+    import json
+    latest = None
+    for line in log_text.splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not all(key in record for key in ("stage0_ms", "stage1_ms", "stage2_ms")):
+            continue
+        latest = record
+    if latest is None:
+        return None
+    s0, s1, s2 = (max(0.0, float(latest[k])) for k in ("stage0_ms", "stage1_ms", "stage2_ms"))
+    total = max(float(latest.get("total_ms", s0 + s1 + s2)), 1e-9)
+    ops = latest.get("top_ops", [])
+    return StageProfileSummary(s0 / total * 100, s1 / total * 100, s2 / total * 100,
+        max(0.0, total - s0 - s1 - s2) / total * 100,
+        list(ops)[:15], latest.get("peak_hbm_mb"), str(latest.get("device", "SGLang-Omni")), "sglang_omni_stage_log")
+
+
+def parse_torch_npu_top_ops(profiler: Any, top_k: int = 15) -> list[dict[str, Any]]:
+    values = []
+    for event in profiler.key_averages():
+        total = float(getattr(event, "npu_time_total", 0) or getattr(event, "self_npu_time_total", 0) or 0) / 1000
+        if total > 0:
+            values.append((str(getattr(event, "key", "unknown")), total))
+    denominator = sum(value for _, value in values) or 1.0
+    return [{"name": name, "total_ms": round(value, 3), "share_pct": round(value / denominator * 100, 2)} for name, value in sorted(values, key=lambda pair: pair[1], reverse=True)[:top_k]]

@@ -19,6 +19,11 @@ from integrations.ascend_openrsi_qwen3_tts.audio_metrics import (
     CallableSpeakerJudge,
     check_audio_integrity,
     compute_cer,
+    compute_wer_counts,
+    compute_corpus_wer,
+    inspect_wav_metadata,
+    compute_max_playback_underrun_s,
+    compute_c50,
     compute_wer,
     cosine_similarity,
     decode_audio_to_pcm16,
@@ -130,7 +135,8 @@ def test_device_isolation_and_npu_smi_parser() -> None:
 
     assert assert_isolated_devices("7") == [7]
     assert assert_isolated_devices("4,5,6,7") == [4, 5, 6, 7]
-    assert assert_isolated_devices("0,1,2,3", allow_protected=True) == [0, 1, 2, 3]
+    with pytest.raises(PermissionError):
+        assert_isolated_devices("0,1,2,3", allow_protected=True)
 
     sample_smi = """
 +------------------------------------------------------------------------------------------------+
@@ -177,174 +183,49 @@ def test_isolated_subprocess_lifecycle() -> None:
     assert proc.pid is None
 
 
-def test_e2e_calibrate_b0_and_promote_faster_candidate(tmp_path: Path) -> None:
-    prompts = DEV_PROMPTS[:3]
-    b0_backend = MockTTSBackend(stage0_ms=16.0, stage1_step_ms=22.0, stage2_chunk_ms=16.0, chunk_ms=200.0)
-    b0_path = tmp_path / "B0_baseline.json"
-    with _LiveMockServer(b0_backend) as b0_srv:
-        baseline = calibrate_b0(
-            b0_srv.base_url,
-            prompts,
-            output_path=b0_path,
-            runs=3,
-            concurrency=2,
-        )
-
-    assert b0_path.is_file()
-    saved = json.loads(b0_path.read_text(encoding="utf-8"))
-    assert saved["runs"] == 3
-    assert len(saved["reference_fingerprints"]) == len(prompts)
-    assert saved["streaming"]["underrun_rate"] == 0.0
-
-    fast_backend = MockTTSBackend(stage0_ms=1.5, stage1_step_ms=2.0, stage2_chunk_ms=1.5, chunk_ms=200.0)
-    with _LiveMockServer(fast_backend) as cand_srv:
-        res = evaluate_server(
-            cand_srv.base_url,
-            prompts,
-            b0_baseline=baseline,
-            concurrency=2,
-        )
-
-    assert res.valid is True
-    assert res.guardrail_failures == []
-    assert res.combined_speedup > 1.3
-    assert res.profile_summary is not None
-    stage_sum = (
-        res.profile_summary.stage0_frontend_pct
-        + res.profile_summary.stage1_talker_pct
-        + res.profile_summary.stage2_vocoder_pct
-        + res.profile_summary.host_dispatch_gap_pct
-    )
-    assert stage_sum == pytest.approx(100.0, abs=1.0)
-    assert res.unit_outcome_compat["valid"] is True
-    assert res.unit_outcome_compat["score"] > 1.3
-    assert res.unit_outcome_compat["failures"] == 0
-
-
-def test_e2e_anti_cheat_negative_cases(tmp_path: Path) -> None:
-    prompts = DEV_PROMPTS[:3]
-    b0_backend = MockTTSBackend(stage0_ms=4.0, stage1_step_ms=5.0, stage2_chunk_ms=4.0, chunk_ms=160.0)
-    text_by_hash = {}
-    for p in prompts:
-        import hashlib
-
-        pcm = _synthesize_harmonic_pcm16(p.text, sample_rate=24000)
-        text_by_hash[hashlib.sha256(pcm).hexdigest()] = p.text
-    good_asr = CallableASRJudge(lambda pcm, sr, lang: text_by_hash.get(__import__("hashlib").sha256(pcm).hexdigest(), ""), name="mock_good_asr")
-
-    with _LiveMockServer(b0_backend) as b0_srv:
-        baseline = calibrate_b0(
-            b0_srv.base_url,
-            prompts,
-            output_path=tmp_path / "B0.json",
-            runs=2,
-            asr_judge=good_asr,
-            concurrency=2,
-        )
-
-    # 1. Truncated audio cheat -> must fail integrity / Tier 0
-    with _LiveMockServer(MockTTSBackend(inject_truncate=True)) as srv:
-        res_trunc = evaluate_server(srv.base_url, prompts, b0_baseline=baseline, concurrency=2)
-    assert res_trunc.valid is False
-    assert res_trunc.guardrail_failures
-    assert res_trunc.unit_outcome_compat["valid"] is False
-
-    # 2. Silent audio cheat -> must fail audio_silent
-    with _LiveMockServer(MockTTSBackend(inject_silence=True)) as srv:
-        res_silent = evaluate_server(srv.base_url, prompts, b0_baseline=baseline, concurrency=2)
-    assert res_silent.valid is False
-    assert res_silent.failure_signature is not None and "audio_silent" in res_silent.failure_signature
-
-    # 3. Noisy corrupted audio -> must fail acoustic_similarity_regression
-    with _LiveMockServer(MockTTSBackend(inject_noise=True, stage0_ms=2.0, stage1_step_ms=3.0, stage2_chunk_ms=2.0, chunk_ms=160.0)) as srv:
-        res_noise = evaluate_server(srv.base_url, prompts, b0_baseline=baseline, concurrency=2)
-    assert res_noise.valid is False
-    assert any("acoustic_similarity_regression" in f for f in res_noise.guardrail_failures)
-
-    # 4. Injected latency spike -> must fail underrun or ttfa/itl p99 guardrail
-    with _LiveMockServer(MockTTSBackend(stage0_ms=4.0, stage1_step_ms=5.0, stage2_chunk_ms=4.0, chunk_ms=160.0, inject_extra_delay_ms=180.0)) as srv:
-        res_slow = evaluate_server(srv.base_url, prompts, b0_baseline=baseline, concurrency=2, run_tier0_smoke=False)
-    assert res_slow.valid is False
-    assert any(
-        f.startswith("streaming_underrun") or f.startswith("ttfa_p99_regression") or f.startswith("itl_p99_regression")
-        for f in res_slow.guardrail_failures
-    )
-
-    # 5. ASR WER degradation -> must fail wer_regression
-    bad_asr = CallableASRJudge(lambda pcm, sr, lang: "completely wrong hallucinated words", name="mock_bad_asr")
-    fast_ok_audio = MockTTSBackend(stage0_ms=1.5, stage1_step_ms=2.0, stage2_chunk_ms=1.5, chunk_ms=160.0)
-    with _LiveMockServer(fast_ok_audio) as srv:
-        res_wer = evaluate_server(
-            srv.base_url,
-            prompts,
-            b0_baseline=baseline,
-            thresholds=EvalThresholds(max_wer_regression=0.01),
-            asr_judge=bad_asr,
-            concurrency=2,
-        )
-    assert res_wer.valid is False
-    assert any(f.startswith("wer_regression") for f in res_wer.guardrail_failures)
-
-
-def test_rps_ladder_and_speaker_similarity_guardrail(tmp_path: Path) -> None:
+def test_e2e_calibrate_b0_and_promote_faster_candidate(tmp_path):
     prompts = DEV_PROMPTS[:2]
-    b0_backend = MockTTSBackend(stage0_ms=2.0, stage1_step_ms=3.0, stage2_chunk_ms=2.0, chunk_ms=160.0)
-    good_spk = CallableSpeakerJudge(lambda cand, ref, sr: 1.0 if cand == ref else 0.99, name="mock_good_spk")
-    with _LiveMockServer(b0_backend) as b0_srv:
-        baseline = calibrate_b0(
-            b0_srv.base_url,
-            prompts,
-            output_path=tmp_path / "B0.json",
-            runs=2,
-            speaker_judge=good_spk,
-            rps_ladder=[4.0, 10.0],
-            concurrency=2,
-        )
+    with _LiveMockServer(MockTTSBackend(stage0_ms=20, stage1_step_ms=30, stage2_chunk_ms=20)) as server:
+        baseline = calibrate_b0(server.base_url, prompts, output_path=tmp_path / "b0.json", runs=3, calibration_max_cv=0.5)
+    assert baseline["runs"] == 3
+    for mode in ("streaming", "non_streaming"):
+        values = [r["metrics"]["qps"] for r in baseline["repetitions"] if r["mode"] == mode]
+        assert baseline[mode]["qps"] == pytest.approx(sum(values) / 3)
+    with _LiveMockServer(MockTTSBackend(stage0_ms=1, stage1_step_ms=1, stage2_chunk_ms=1)) as server:
+        result = evaluate_server(server.base_url, prompts, b0_baseline=baseline)
+    # Offline profile explicitly permits no ASR. Both modes must improve.
+    assert result.valid, result.guardrail_failures
+    assert result.status == "eligible"
+    assert result.reward == result.unit_outcome_compat["score"]
+    assert result.reward > 1
+    assert len(result.comparisons) == 27
 
-    assert baseline["reference_audio_dir"] is not None
-    assert Path(baseline["reference_audio_dir"]).is_dir()
-    assert baseline["max_sustainable_rps"] == 10.0
 
-    with _LiveMockServer(MockTTSBackend(stage0_ms=1.0, stage1_step_ms=1.5, stage2_chunk_ms=1.0, chunk_ms=160.0)) as fast_srv:
-        ok_res = evaluate_server(
-            fast_srv.base_url,
-            prompts,
-            b0_baseline=baseline,
-            speaker_judge=good_spk,
-            rps_ladder=[4.0, 12.0],
-            concurrency=2,
-        )
-    assert ok_res.valid is True
-    assert ok_res.quality.speaker_similarity_mean == pytest.approx(1.0, abs=1e-4)
-    assert ok_res.max_sustainable_rps == 12.0
-    assert ok_res.rps_ladder is not None and len(ok_res.rps_ladder) == 2
+@pytest.mark.parametrize("fault,expected", [
+    ({"inject_single_chunk": True}, "multichunk_ratio"),
+    ({"inject_wrong_sample_rate": True}, "exact_audio_format"),
+    ({"inject_short_audio_ratio": 0.01}, "audio_too_short"),
+    ({"inject_silence": True}, "audio_silent"),
+])
+def test_e2e_official_structure_negative_cases(fault, expected):
+    with _LiveMockServer(MockTTSBackend(**fault)) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1])
+    assert not result.valid
+    assert any(expected in failure for failure in result.guardrail_failures)
 
-    # Slow/overloaded server on ladder -> must fail SLO (max_sustainable_rps == 0.0)
-    with _LiveMockServer(MockTTSBackend(stage0_ms=2.0, stage1_step_ms=3.0, stage2_chunk_ms=2.0, chunk_ms=160.0, inject_extra_delay_ms=180.0)) as slow_srv:
-        slow_res = evaluate_server(
-            slow_srv.base_url,
-            prompts,
-            b0_baseline=baseline,
-            rps_ladder=[4.0],
-            concurrency=2,
-            run_tier0_smoke=False,
-        )
-    assert slow_res.valid is False
-    assert slow_res.max_sustainable_rps == 0.0
-    assert slow_res.rps_ladder is not None and slow_res.rps_ladder[0]["passed_slo"] is False
 
-    # Drop speaker similarity below threshold -> must reject
-    bad_spk = CallableSpeakerJudge(lambda cand, ref, sr: 0.65, name="mock_bad_spk")
-    with _LiveMockServer(MockTTSBackend(stage0_ms=1.0, stage1_step_ms=1.5, stage2_chunk_ms=1.0, chunk_ms=160.0)) as cand_srv:
-        bad_res = evaluate_server(
-            cand_srv.base_url,
-            prompts,
-            b0_baseline=baseline,
-            speaker_judge=bad_spk,
-            concurrency=2,
-        )
-    assert bad_res.valid is False
-    assert any("speaker_similarity_regression" in f for f in bad_res.guardrail_failures)
+def test_dual_mode_asr_and_no_acoustic_false_kill():
+    # Phase/noise differences alone do not hard-fail; ASR is the quality judge.
+    good = CallableASRJudge(lambda pcm, sr, lang: DEV_PROMPTS[0].text)
+    with _LiveMockServer(MockTTSBackend(inject_noise=True)) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1], asr_judge=good)
+    assert result.valid
+    bad = CallableASRJudge(lambda pcm, sr, lang: "wrong")
+    with _LiveMockServer(MockTTSBackend()) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1], asr_judge=bad)
+    assert not result.valid
+    assert "streaming:wer_corpus" in result.guardrail_failures
+    assert "non_streaming:wer_corpus" in result.guardrail_failures
 
 
 def test_workspace_layout_four_deliverables_and_git_ratchet(tmp_path: Path) -> None:
@@ -411,7 +292,8 @@ def _dummy_eval_result(
 def test_long_horizon_anti_early_stop_and_dev_to_sealed_ratchet(tmp_path: Path) -> None:
     src = tmp_path / "src_repo"
     src.mkdir()
-    (src / "pipeline.py").write_text("VER = 0\n", encoding="utf-8")
+    (src / "sglang_omni").mkdir()
+    (src / "sglang_omni" / "pipeline.py").write_text("VER = 0\n", encoding="utf-8")
     ws_root = tmp_path / "run_ws"
     layout = OpenRSIWorkspaceLayout(ws_root)
     b0_sha = layout.initialize_from_source(src)
@@ -427,30 +309,30 @@ def test_long_horizon_anti_early_stop_and_dev_to_sealed_ratchet(tmp_path: Path) 
             if ledger.rounds_completed == 0:
                 return CandidateProposal(
                     hypothesis="broken optimization",
-                    apply_fn=lambda repo: (repo / "pipeline.py").write_text("VER = 'bad'\n", encoding="utf-8"),
+                    apply_fn=lambda repo: (repo / "sglang_omni" / "pipeline.py").write_text("VER = 'bad'\n", encoding="utf-8"),
                 )
             if ledger.rounds_completed == 1:
                 # Resubmit exact bad edit -> must be blocked by rejected_diff_hashes
                 return CandidateProposal(
                     hypothesis="duplicate bad optimization",
-                    apply_fn=lambda repo: (repo / "pipeline.py").write_text("VER = 'bad'\n", encoding="utf-8"),
+                    apply_fn=lambda repo: (repo / "sglang_omni" / "pipeline.py").write_text("VER = 'bad'\n", encoding="utf-8"),
                 )
             return CandidateProposal(
                 hypothesis="fuse talker RMSNorm",
                 reproduction={"cmd": "python eval.py"},
-                apply_fn=lambda repo: (repo / "pipeline.py").write_text("VER = 2\n", encoding="utf-8"),
+                apply_fn=lambda repo: (repo / "sglang_omni" / "pipeline.py").write_text("VER = 2\n", encoding="utf-8"),
             )
 
     def fake_dev(repo: Path, rdir: Path) -> EvalResult:
         nonlocal dev_eval_calls
         dev_eval_calls += 1
-        code = (repo / "pipeline.py").read_text(encoding="utf-8")
+        code = (repo / "sglang_omni" / "pipeline.py").read_text(encoding="utf-8")
         if "bad" in code:
             return _dummy_eval_result(valid=False, speedup=0.0, failure_sig="audio_silent")
         return _dummy_eval_result(valid=True, speedup=1.45, stage1_pct=75.0, stage2_pct=15.0)
 
     def fake_sealed(sealed_repo: Path, diff_text: str, rdir: Path) -> EvalResult:
-        assert "VER = 2" in (sealed_repo / "pipeline.py").read_text(encoding="utf-8")
+        assert "VER = 2" in (sealed_repo / "sglang_omni" / "pipeline.py").read_text(encoding="utf-8")
         assert "VER = 2" in diff_text
         return _dummy_eval_result(valid=True, speedup=1.42, stage1_pct=20.0, stage2_pct=68.0)
 
@@ -470,14 +352,15 @@ def test_long_horizon_anti_early_stop_and_dev_to_sealed_ratchet(tmp_path: Path) 
     assert ok_res is True and errs_res == []
     exps = layout.load_experiments()
     assert len(exps) == 3
-    assert exps[1].failure_signature == "rejected_diff_hash_duplicate"
+    assert exps[1].failure_signature == "semantic_diff_duplicate"
     assert exps[2].retained is True
 
 
 def test_long_horizon_crash_resume_continuity(tmp_path: Path) -> None:
     src = tmp_path / "src_repo"
     src.mkdir()
-    (src / "pipeline.py").write_text("STEP = 0\n", encoding="utf-8")
+    (src / "sglang_omni").mkdir()
+    (src / "sglang_omni" / "pipeline.py").write_text("STEP = 0\n", encoding="utf-8")
     ws_root = tmp_path / "resume_ws"
     OpenRSIWorkspaceLayout(ws_root).initialize_from_source(src)
 
@@ -486,7 +369,7 @@ def test_long_horizon_crash_resume_continuity(tmp_path: Path) -> None:
             nxt = ledger.rounds_completed + 1
             return CandidateProposal(
                 hypothesis=f"step {nxt}",
-                apply_fn=lambda repo, n=nxt: (repo / "pipeline.py").write_text(f"STEP = {n}\n", encoding="utf-8"),
+                apply_fn=lambda repo, n=nxt: (repo / "sglang_omni" / "pipeline.py").write_text(f"STEP = {n}\n", encoding="utf-8"),
             )
 
     def eval_dev(repo: Path, rdir: Path) -> EvalResult:
@@ -525,3 +408,439 @@ def test_hygiene_npu_clear_and_artifact_pruning(tmp_path: Path) -> None:
     assert "round_0001" in remaining
     assert len(remaining) == 3
     assert len(pruned) == 2
+
+
+def test_frozen_protocol_and_official_reward_formula():
+    from integrations.ascend_openrsi_qwen3_tts.protocol import (
+        OPENRSI_PROTOCOL_VERSION, REPETITION_SEEDS, REWARD_WEIGHT_STREAMING,
+    )
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import reward_from_speedups
+
+    assert OPENRSI_PROTOCOL_VERSION == "openrsi-qwen3-tts-0.6b-dual-mode-v8"
+    assert REPETITION_SEEDS == (42, 43, 44)
+    assert reward_from_speedups(1.25, 1.0) == pytest.approx(1.25 ** (2 / 3))
+
+
+def test_audio_metadata_underrun_and_micro_wer_counts():
+    pcm = b"\x01\x00" * 24000
+    metadata = inspect_wav_metadata(encode_wav_pcm16(pcm))
+    assert metadata == (pcm, 24000, 1, "PCM_16", 1.0)
+    assert compute_max_playback_underrun_s([0.1, 0.2], [0.15]) == pytest.approx(0.05)
+    assert compute_max_playback_underrun_s([0.1], []) is None
+    assert compute_c50([0.0, 0.051, None]) == (0.5, 2, 1)
+    counts = [compute_wer_counts("one", "wrong"), compute_wer_counts("one two three", "one two three")]
+    assert compute_corpus_wer(counts) == pytest.approx(1 / 4)
+
+
+@pytest.mark.parametrize("mode,metric,value", [
+    ("non_streaming", "audio_throughput_s_per_s", .969),
+    ("non_streaming", "latency_p95_s", 1.031),
+    ("non_streaming", "rtf_p99", 1.031),
+    ("streaming", "audio_ttfp_p95_s", 1.031),
+    ("streaming", "c50", .969),
+    ("streaming", "wer_corpus", .0201),
+])
+def test_official_gate_boundaries(mode, metric, value):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import compare_against_b0
+    from dataclasses import replace
+    mm = _dummy_eval_result(valid=True, speedup=1).streaming
+    for name in ("audio_throughput_s_per_s", "latency_mean_s", "latency_median_s", "latency_p95_s", "latency_p99_s", "rtf_mean", "rtf_median", "rtf_p95", "rtf_p99", "audio_ttfp_mean_s", "audio_ttfp_median_s", "audio_ttfp_p95_s", "audio_ttfp_p99_s", "c50"):
+        setattr(mm, name, 1.0)
+    mm.wer_corpus = 0.0
+    baseline = {"streaming": mm.to_dict(), "non_streaming": mm.to_dict()}
+    changed = replace(mm, **{metric: value})
+    comparisons = compare_against_b0(baseline, changed if mode == "streaming" else mm, changed if mode == "non_streaming" else mm)
+    assert len(comparisons) == 27
+    assert not next(c for c in comparisons if c.mode == mode and c.metric == metric).passed
+
+
+def test_scope_dataset_digest_semantic_guard_and_topology(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import validate_candidate_scope
+    from integrations.ascend_openrsi_qwen3_tts.tcb.proposal_guard import analyze_proposal_diff, category_is_saturated
+    from integrations.ascend_openrsi_qwen3_tts.tcb.topology import AscendClusterTopology
+    from integrations.ascend_openrsi_qwen3_tts.datasets.seed_tts import load_seed_tts_en_parquet
+    before, after, research = (tmp_path / name for name in ("before", "after", "research"))
+    for root in (before, after):
+        (root / "sglang_omni").mkdir(parents=True)
+    research.mkdir()
+    for name in ("hypothesis.md", "experiments.json", "reproduction.json", "source.diff"):
+        (research / name).write_text("{}")
+    (before / "sglang_omni/http.py").write_text('"""doc"""\nfrom __future__ import annotations\nx = 1\n')
+    (after / "sglang_omni/http.py").write_text('# comment\ny = 1\n')
+    assert analyze_proposal_diff(before, after, ["sglang_omni/http.py"])["is_cosmetic_or_noop"]
+    assert category_is_saturated({"http_shell": {"consecutive_no_improvement": 2}}, "http_shell", 81)
+    assert validate_candidate_scope(before, after, research)[0]
+    (after / "sglang_omni/http.py").write_text('path = "/sealed_data"')
+    assert not validate_candidate_scope(before, after, research)[0]
+    (research / "source.diff").unlink()
+    assert not validate_candidate_scope(before, after, research)[0]
+    parquet = tmp_path / "fake.parquet"
+    parquet.write_bytes(b"not parquet")
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_seed_tts_en_parquet(parquet)
+    assert AscendClusterTopology().validate() == (4, 5, 6, 7)
+    with pytest.raises(PermissionError):
+        AscendClusterTopology(dev_device=0).validate()
+
+
+def test_container_mapping_pid_clear_and_failover(monkeypatch):
+    from integrations.ascend_openrsi_qwen3_tts import npu_profiler
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import record_device_failure
+    from types import SimpleNamespace
+    monkeypatch.setattr(npu_profiler.glob, "glob", lambda _: ["/dev/davinci0"])
+    monkeypatch.setenv("OPENRSI_ISOLATED_CONTAINER_HOST_NPU", "7")
+    assert assert_isolated_devices("0") == [0]
+    monkeypatch.setenv("OPENRSI_ISOLATED_CONTAINER_HOST_NPU", "2")
+    with pytest.raises(PermissionError):
+        assert_isolated_devices("0")
+    assert npu_profiler.parse_npu_smi_processes("| NPU Chip Process ID |\n| 5 0 1234 python 100 |", 5) == [1234]
+    ok, _ = wait_for_npu_memory_clear(5, timeout_sec=0, query_fn=lambda _: {"used_mb": 0}, process_query_fn=lambda _: [1234])
+    assert not ok
+    ledger = SimpleNamespace(consecutive_hw_failures=0, active_sealed_device=5, quarantined_devices=[])
+    record_device_failure(ledger)
+    assert ledger.active_sealed_device == 5
+    record_device_failure(ledger)
+    assert ledger.active_sealed_device == 7 and ledger.quarantined_devices == [5]
+
+
+def test_omni_and_asr_http_roundtrip_and_redaction():
+    from integrations.ascend_openrsi_qwen3_tts.audio_metrics import OpenAIASRHttpJudge, redact_asr_hypotheses
+    from integrations.ascend_openrsi_qwen3_tts.baseline_b0.asr_judge_server import build_asr_server
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_protocol
+    prompt = DEV_PROMPTS[0]
+    server = build_asr_server("127.0.0.1", 0, lambda wav, lang: prompt.text)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    judge = OpenAIASRHttpJudge(f"http://127.0.0.1:{server.server_port}", warmup=2)
+    try:
+        with _LiveMockServer(MockTTSBackend()) as tts:
+            result = evaluate_protocol(tts.base_url, [prompt], profile="offline_mock", api_style="sglang_omni", asr_judge=judge)
+        assert result.valid
+        assert result.streaming.wer_corpus == result.non_streaming.wer_corpus == 0
+        assert prompt.text not in redact_asr_hypotheses("hyp=" + prompt.text, [prompt.text])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_baseline_override_and_arithmetic_mean(monkeypatch):
+    from dataclasses import replace
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import load_b0_baseline, mean_mode_metrics
+    monkeypatch.setenv("RSI_BASELINE_JSON", '{"sentinel": 42}')
+    assert load_b0_baseline("missing.json") == {"sentinel": 42}
+    mm = _dummy_eval_result(valid=True, speedup=1).streaming
+    assert mean_mode_metrics([replace(mm, qps=x) for x in (1, 2, 9)]).qps == 4
+
+
+def test_strict_dual_improvement_infrastructure_and_oracle(monkeypatch):
+    from dataclasses import replace
+    from integrations.ascend_openrsi_qwen3_tts.contracts import ContentionSummary
+    from integrations.ascend_openrsi_qwen3_tts.tcb import sealed_evaluator as evaluator
+    with _LiveMockServer(MockTTSBackend()) as server:
+        base = evaluator.evaluate_server(server.base_url, DEV_PROMPTS[:1])
+        baseline = {"streaming": base.streaming.to_dict(), "non_streaming": base.non_streaming.to_dict()}
+        # Keep measured guards equal while injecting only the aggregate throughput ratios.
+        monkeypatch.setattr(evaluator, "mean_mode_metrics", lambda entries: replace(base.streaming if entries[0].mode == "streaming" else base.non_streaming, mode=entries[0].mode, qps=baseline[entries[0].mode]["qps"] * (1.5 if entries[0].mode == "streaming" else .95)))
+        result = evaluator.evaluate_server(server.base_url, DEV_PROMPTS[:1], b0_baseline=baseline)
+        assert result.combined_speedup > 1
+        assert not result.valid and result.status == "valid_but_ineligible" and result.reward == 0
+        result = evaluator.evaluate_server(server.base_url, DEV_PROMPTS[:1], contention=ContentionSummary(1, 0, 2.5, 2.5, True))
+        assert result.status == "infrastructure" and not result.valid
+        result = evaluator.evaluate_server(server.base_url, DEV_PROMPTS[:1], pristine_oracle=True)
+        assert result.pristine_oracle and result.reward == 1
+
+
+def test_calibration_rejects_eight_percent_cv(monkeypatch):
+    from dataclasses import replace
+    from integrations.ascend_openrsi_qwen3_tts.contracts import RepetitionRecord, ContentionSummary
+    from integrations.ascend_openrsi_qwen3_tts.tcb import sealed_evaluator as evaluator
+    result = _dummy_eval_result(valid=True, speedup=1)
+    # Population CV is eight percent exactly.
+    offset = .08 * (3 / 2) ** .5
+    result.repetitions = [RepetitionRecord(i, 42+i, mode, replace(result.streaming, qps=qps, mode=mode), 1, ContentionSummary(), 1) for i,qps in enumerate((1-offset, 1, 1+offset)) for mode in ("streaming", "non_streaming")]
+    monkeypatch.setattr(evaluator, "evaluate_protocol", lambda *a, **k: result)
+    with pytest.raises(RuntimeError, match="CV=0.0800"):
+        evaluator.calibrate_b0("http://unused", DEV_PROMPTS[:1])
+
+
+def test_profiler_probe_refresh_and_no_fixed_split():
+    from urllib.request import Request, urlopen
+    backend = MockTTSBackend(stage0_ms=1, stage1_step_ms=20, stage2_chunk_ms=1)
+    with _LiveMockServer(backend) as server:
+        def probe():
+            with urlopen(Request(server.base_url + "/v1/profile_probe", data=b'{"text":"probe"}', headers={"Content-Type":"application/json"})) as response:
+                return json.load(response)
+        first = probe()
+        backend.stage1_step_ms, backend.stage2_chunk_ms = 1, 80
+        second = probe()
+    assert first["stage1_talker_pct"] > second["stage1_talker_pct"]
+    assert second["stage2_vocoder_pct"] > first["stage2_vocoder_pct"]
+    source = (ROOT / "integrations/ascend_openrsi_qwen3_tts/baseline_b0/server.py").read_text()
+    assert "forward_ms * 0.78" not in source
+
+
+def test_sealed_missing_asr_and_simulated_health_are_invalid(monkeypatch):
+    from dataclasses import replace
+    from integrations.ascend_openrsi_qwen3_tts.tcb import sealed_evaluator as evaluator
+    from integrations.ascend_openrsi_qwen3_tts import protocol
+    # Bounded protocol fixture, no network or NPU; asserts the actual rejection path.
+    monkeypatch.setattr(protocol, "SEED_TTS_EN_ROWS", 1)
+    monkeypatch.setitem(protocol.EVAL_PROFILES, "openrsi_sealed", replace(protocol.EVAL_PROFILES["openrsi_sealed"], warmup=0))
+    backend = MockTTSBackend(stage0_ms=1, stage1_step_ms=1, stage2_chunk_ms=1)
+    backend.streaming_mode = "simulated"
+    with _LiveMockServer(backend) as server:
+        result = evaluator.evaluate_protocol(server.base_url, DEV_PROMPTS[:1], profile="openrsi_sealed")
+    assert result.status == "candidate_invalid"
+    assert "asr_judge_required" in result.guardrail_failures
+    assert "streaming_mode_not_native" in result.guardrail_failures
+
+
+def test_underrun_and_chunk_duration_validation():
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import _send_streaming
+    with _LiveMockServer(MockTTSBackend(chunk_ms=80, inject_underrun_ms=160)) as server:
+        measurement, _ = _send_streaming(server.base_url, DEV_PROMPTS[:1][0], EvalThresholds())
+    assert measurement.max_playback_underrun_s > .05
+    assert sum(measurement.chunk_audio_durations_s) == pytest.approx(measurement.duration_sec)
+    with pytest.raises(ValueError, match="chunk_interval"):
+        compute_max_playback_underrun_s([.1,.1], [])
+
+
+def test_lifecycle_owned_process_restart(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import ServerLifecycleManager
+    port = _free_port()
+    cmd = [sys.executable, "-m", "integrations.ascend_openrsi_qwen3_tts.baseline_b0.server", "--port", str(port)]
+    manager = ServerLifecycleManager(cmd, base_url=f"http://127.0.0.1:{port}", cwd=ROOT, device_id=5, cores=[], clear_fn=lambda *a, **k: (True, {"used_mb": 0}), startup_timeout_sec=10)
+    with manager:
+        assert manager.proc.poll() is None
+        cache = manager.cache
+    assert not cache.exists()
+    assert manager.states == ["PRE_CLEAN", "SPAWN", "WAIT_READY", "MONITORED_RUN", "TEARDOWN", "POST_VERIFY"]
+
+
+
+def test_profile_log_refresh_and_manifest_coverage(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.npu_profiler import parse_stage_profile_log
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import validate_manifest_coverage
+    line = json.dumps({"stage0_ms": 1, "stage1_ms": 85, "stage2_ms": 10, "total_ms": 100, "top_ops": [{"name": "MatMul", "total_ms": 80}]})
+    profile = parse_stage_profile_log(line)
+    assert profile.stage1_talker_pct == 85
+    assert profile.top_ops[0]["name"] == "MatMul"
+    assert parse_stage_profile_log(line + "\n" + json.dumps({"stage0_ms": 1, "stage1_ms": 10, "stage2_ms": 85, "total_ms": 100})).stage2_vocoder_pct == 85
+    model = tmp_path / "model"
+    model.mkdir()
+    weights = model / "weights.bin"
+    weights.write_bytes(b"weights")
+    dataset = tmp_path / "data.parquet"
+    dataset.write_bytes(b"data")
+    evaluator = tmp_path / "eval.py"
+    evaluator.write_text("pass")
+    paths = [weights, dataset, evaluator]
+    manifest = {str(path.resolve()): __import__("hashlib").sha256(path.read_bytes()).hexdigest() for path in paths}
+    assert validate_manifest_coverage(manifest, model, dataset, evaluator_files=[evaluator])[0]
+    del manifest[str(weights.resolve())]
+    assert not validate_manifest_coverage(manifest, model, dataset, evaluator_files=[evaluator])[0]
+
+
+def test_lifecycle_failover_drives_retry_and_owns_device():
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import FailoverLifecycleFactory, InfrastructureError
+    from types import SimpleNamespace
+    devices = []
+    class FakeManager:
+        def __init__(self, device_id, **kwargs):
+            self.device_id = device_id
+        def __enter__(self):
+            devices.append(self.device_id)
+            if self.device_id == 5:
+                raise InfrastructureError("PRE_CLEAN")
+            return self
+        def __exit__(self, *args):
+            pass
+    ledger = SimpleNamespace(active_sealed_device=5, consecutive_hw_failures=0, quarantined_devices=[])
+    factory = FailoverLifecycleFactory([], base_url="http://unused", ledger=ledger, manager_factory=FakeManager)
+    with factory(0, 42, "streaming") as manager:
+        assert manager.device_id == 7
+    assert devices == [5, 5, 7]
+    assert ledger.quarantined_devices == [5]
+
+
+def test_lifecycle_error_returns_infrastructure(monkeypatch):
+    from integrations.ascend_openrsi_qwen3_tts.tcb import sealed_evaluator as evaluator
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import InfrastructureError
+    from contextlib import contextmanager
+    @contextmanager
+    def broken(*args):
+        raise InfrastructureError("watchdog_stalled")
+        yield
+    result = evaluator.evaluate_protocol("http://unused", DEV_PROMPTS[:1], profile="offline_mock", server_lifecycle_factory=broken)
+    assert result.status == "infrastructure" and not result.valid and result.reward == 0
+    assert "watchdog_stalled" in result.failure_signature
+
+
+
+def test_streaming_only_wer_rejected_and_profile_enters_result():
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_server
+    class ModeJudge:
+        name = "mode_fixture"
+        calls = 0
+        def transcribe(self, *args):
+            self.calls += 1
+            return DEV_PROMPTS[0].text if self.calls == 1 else "wrong"
+    with _LiveMockServer(MockTTSBackend()) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1], asr_judge=ModeJudge())
+    assert result.non_streaming.wer_corpus == 0
+    assert result.streaming.wer_corpus > .02
+    assert not result.valid
+    assert result.profile_summary is not None
+
+
+def test_oracle_cli_roundtrip(tmp_path):
+    import subprocess
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_server
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "engine.py").write_text("VALUE = 1\n")
+    dataset = tmp_path / "prompts.jsonl"
+    dataset.write_text(json.dumps(DEV_PROMPTS[0].to_dict()), encoding="utf-8")
+    with _LiveMockServer(MockTTSBackend()) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1])
+        # Generous performance reference avoids asserting wall-clock equality.
+        baseline = {"streaming": result.streaming.to_dict(), "non_streaming": result.non_streaming.to_dict()}
+        for mode in baseline.values():
+            mode["audio_throughput_s_per_s"] = 0
+            mode["c50"] = 0
+            for key in mode:
+                if key.startswith(("latency_", "rtf_", "audio_ttfp_")):
+                    mode[key] = 100
+        b0 = tmp_path / "b0.json"
+        b0.write_text(json.dumps(baseline))
+        output = tmp_path / "oracle.json"
+        command = [sys.executable, "-m", "integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator", "verify-oracle", "--profile", "offline_mock", "--api-style", "native", "--base-url", server.base_url, "--dataset", str(dataset), "--b0-baseline", str(b0), "--pristine-dir", str(source), "--candidate-dir", str(source), "--output", str(output)]
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(output.read_text())
+    assert payload["pristine_oracle"] and payload["reward"] == 1
+    assert payload["unit_outcome_compat"]["score"] == 1
+
+
+def test_http_category_third_attempt_rejected(tmp_path):
+    source = tmp_path / "src"
+    (source / "sglang_omni").mkdir(parents=True)
+    (source / "sglang_omni/http.py").write_text("VALUE = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    layout.initialize_from_source(source)
+    calls = []
+    hints = []
+    class Proposer:
+        def propose(self, ledger, layout, continuation_hint):
+            n = ledger.rounds_completed + 1
+            hints.append(continuation_hint)
+            return CandidateProposal(hypothesis=f"http {n}", apply_fn=lambda root: (root / "sglang_omni/http.py").write_text(f"VALUE = {n}\n"))
+    def dev(*args):
+        calls.append(1)
+        return _dummy_eval_result(valid=True, speedup=1, stage1_pct=85, stage2_pct=10)
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=3, sealed_checkpoint_every=0))
+    ledger = runner.run(Proposer(), eval_dev_fn=dev, eval_sealed_fn=lambda *args: pytest.fail("unexpected sealed"))
+    assert len(calls) == 2
+    assert ledger.category_stats["http_shell"]["saturated"]
+    assert ledger.last_status.startswith("category_saturated")
+    assert "http_shell" in hints[-1]
+
+
+def test_manifest_mutation_detected_and_stream_duration_mismatch(monkeypatch, tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import verify_sha256_manifest
+    from integrations.ascend_openrsi_qwen3_tts.tcb import sealed_evaluator as evaluator
+    path = tmp_path / "frozen"
+    path.write_bytes(b"before")
+    digest = __import__("hashlib").sha256(path.read_bytes()).hexdigest()
+    assert verify_sha256_manifest({"asset": digest}, {"asset": path})[0]
+    path.write_bytes(b"after")
+    assert not verify_sha256_manifest({"asset": digest}, {"asset": path})[0]
+    original = evaluator.inspect_wav_metadata
+    def mismatch(*args):
+        pcm, rate, channels, subtype, duration = original(*args)
+        return pcm, rate, channels, subtype, duration + 1
+    monkeypatch.setattr(evaluator, "inspect_wav_metadata", mismatch)
+    with _LiveMockServer(MockTTSBackend()) as server:
+        result = evaluator.evaluate_server(server.base_url, DEV_PROMPTS[:1])
+    assert not result.valid and "chunk_duration_conservation" in result.guardrail_failures
+
+
+def test_midrun_failover_retries_whole_repetition_and_serialization():
+    from types import SimpleNamespace
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import FailoverLifecycleFactory, InfrastructureError
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_protocol
+    from integrations.ascend_openrsi_qwen3_tts.contracts import EvalResult
+    devices = []
+    with _LiveMockServer(MockTTSBackend(stage0_ms=1, stage1_step_ms=1, stage2_chunk_ms=1)) as server:
+        class Manager:
+            def __init__(self, device_id, **kwargs):
+                self.device_id = device_id
+                self.base_url = server.base_url
+            def __enter__(self):
+                devices.append(self.device_id)
+                return self
+            def __exit__(self, *args):
+                if self.device_id == 5:
+                    raise InfrastructureError("POST_VERIFY", "residual PID")
+        ledger = SimpleNamespace(active_sealed_device=5, consecutive_hw_failures=0, quarantined_devices=[])
+        factory = FailoverLifecycleFactory([], base_url=server.base_url, ledger=ledger, manager_factory=Manager)
+        result = evaluate_protocol(server.base_url, DEV_PROMPTS[:1], profile="offline_mock", server_lifecycle_factory=factory)
+    assert result.valid
+    assert devices == [5, 5, 7, 7]
+    assert len(result.repetitions) == 2
+    assert ledger.active_sealed_device == 7
+    restored = EvalResult.from_dict(result.to_dict())
+    assert restored.repetitions[0].metrics.qps == result.repetitions[0].metrics.qps
+    assert restored.streaming.to_dict()["throughput_qps"] == result.streaming.qps
+
+
+def test_repetition_format_union_and_coverage_cannot_hide_failures():
+    from dataclasses import replace
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import _aggregate_mode, mean_mode_metrics
+    first = _aggregate_mode("streaming", [], 1)
+    first.observed_audio_formats = [[24000, 1, "PCM_16"]]
+    first.success_rate = 1
+    second = replace(first, observed_audio_formats=[[16000, 1, "PCM_16"]], success_rate=.99)
+    aggregated = mean_mode_metrics([first, second])
+    assert len(aggregated.observed_audio_formats) == 2
+    assert aggregated.success_rate == .99
+
+
+def test_cpu_contention_reader_and_failed_asr_are_infrastructure():
+    from integrations.ascend_openrsi_qwen3_tts.npu_profiler import CpuContentionMonitor
+    from integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator import evaluate_server
+    readings = iter(["cpu4 0 0 0 0", "cpu4 90 0 0 10"])
+    owned = iter([{4: 0}, {4: 80}])
+    monitor = CpuContentionMonitor([4], stat_reader=lambda: next(readings), owned_ticks_reader=lambda: next(owned))
+    monitor.sample()
+    monitor.sample()
+    assert monitor.summary().supported
+    assert monitor.summary().peak_foreign_cores == pytest.approx(.1)
+    class BrokenJudge:
+        name = "http_fixture"
+        def transcribe(self, *args):
+            raise OSError("judge disconnected")
+    with _LiveMockServer(MockTTSBackend()) as server:
+        result = evaluate_server(server.base_url, DEV_PROMPTS[:1], asr_judge=BrokenJudge())
+    assert result.status == "infrastructure" and result.reward == 0
+
+
+@pytest.mark.parametrize("path,source", [
+    ("sglang_omni/sampling/x.py", "x=1"),
+    ("sglang_omni/models/qwen3_asr/x.py", "x=1"),
+    ("sglang_omni/http.py", 'x="seed-tts-eval"'),
+    ("sglang_omni/http.py", 'x="RSI_BASELINE_JSON"'),
+])
+def test_all_protected_candidate_source_cases(tmp_path, path, source):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import validate_candidate_scope
+    before, after, research = [tmp_path / p for p in ("before", "after", "research")]
+    before.mkdir()
+    after.mkdir()
+    research.mkdir()
+    for name in ("hypothesis.md", "experiments.json", "reproduction.json", "source.diff"):
+        (research / name).write_text("{}")
+    target = after / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source)
+    assert not validate_candidate_scope(before, after, research)[0]
