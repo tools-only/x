@@ -677,7 +677,7 @@ projectedChars = projection.metrics.removedChars;
 if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warning}\n`);
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
 const allowAgentStop = request.allow_agent_stop !== false;
-const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${promptComponents.map(item => item.body).join("\n")}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
+const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
 const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
 const messages: ServeMessage[] = [systemMessage, ...priorMessages, { role: "user", content: user }];
 let historyStart = messages.length - 1;
@@ -700,6 +700,19 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   const tokensPerByte = Math.max(1 / 3, state.contextTokensPerByte ?? 0);
   const desiredOutput = request.max_tokens === null ? 2048 : Math.min(outputTokenLimit, Math.max(2048, Math.floor(outputTokenLimit * 0.75)));
   let providerInput = input;
+  const compactCurrent = (ratio: number) => {
+    const keep = (text: string, label: string) => text.length <= ratio ? text
+      : `${text.slice(0, Math.max(0, Math.floor(ratio * 0.65)))}\n[${label} indexed; consult the available evidence tools for complete source]\n${text.slice(-Math.max(0, Math.floor(ratio * 0.2)))}`;
+    const core = `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback ?? {})}\n\nLatest failed evaluation:\n${JSON.stringify(latestFailure ?? {})}\n\nOpen questions:\n${JSON.stringify(evolutionSystem.continuity.snapshot().epistemic.openQuestions.filter(q => q.status === "open"))}`;
+    const details = request.op === "propose"
+      ? `\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})}:\n${keep(request.code ?? "", "candidate source")}\n\nHistory:\n${keep(request.history, "history")}`
+      : `\n\nPass settlement:\n${JSON.stringify((settlement as any)?.result ?? {})}\n\nHistory:\n${keep(request.history, "history")}`;
+    const context = `\n\nActive harness:\n${keep(componentText, "component details")}\n\nSettled evidence:\n${keep(settledContext, "settled evidence")}`;
+    providerInput = [input[0], { role: "user", content: core + details + context }];
+  };
+  const fitsWindow = (view: typeof input) => contextLimit == null ||
+    Math.ceil(Buffer.byteLength(JSON.stringify(view), "utf8") * tokensPerByte) + 8 * view.length + desiredOutput + reserve <= contextLimit;
+  if (input === messages && !fitsWindow(input)) compactCurrent(Math.max(512, Math.floor((contextLimit ?? 8192) / tokensPerByte / 8)));
   let omittedExchanges = 0;
   let compactedSources = 0;
   if (contextLimit != null && input === messages) {
@@ -755,10 +768,11 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       historyStart += 1 - cut;
       writeFileSync(statePath, JSON.stringify(state));
     }
-    if (compactedSources || omittedExchanges) providerInput = [input[0], ...older, ...current];
+    if ((compactedSources || omittedExchanges) && providerInput === input) providerInput = [input[0], ...older, ...current];
   }
-  const inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
-  const inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
+  if (input === messages && !fitsWindow(providerInput)) compactCurrent(Math.max(256, Math.floor((contextLimit ?? 8192) / tokensPerByte / 12)));
+  let inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+  let inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
   let outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit,
     Math.max(0, contextLimit - inputEstimate - reserve));
   if (scope === "compaction") outputLimit = Math.min(outputLimit, 1024);
@@ -766,6 +780,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   if (outputLimit < minOutput)
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
   let contextRetried = false;
+  let emptyRetried = false;
   for (let attempt = 0; ; attempt++) {
     if (modelCalls >= modelCallLimit) throw Error("model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
@@ -861,6 +876,15 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       recordProcess({ type: "model_response", call: modelCalls, scope, status: response.status, elapsed_ms: Date.now() - started,
         trace_ref: `model-trace.jsonl:${requestId}:${modelCalls}` });
       if (response.status === 400 && /context.{0,30}(length|window)/i.test(response.text)) {
+        if (!contextRetried && input === messages && modelCalls < modelCallLimit && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+          compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
+          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+          inputEstimate = Math.ceil(inputBytes * Math.max(tokensPerByte, state.contextTokensPerByte ?? 0)) + 8 * providerInput.length;
+          outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit, Math.max(minOutput, contextLimit - inputEstimate - reserve));
+          contextRetried = true;
+          recoverySubmission = true;
+          continue;
+        }
         const maxCtxMatch = response.text.match(/maximum\s+context\s+(?:length|window)\s+(?:is\s+)?(\d{3,})/i);
         const reportedContext = maxCtxMatch ? Number(maxCtxMatch[1]) : NaN;
         const effectiveContextLimit = Number.isFinite(reportedContext) && reportedContext > 0
@@ -881,11 +905,11 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
               contextRetried = true;
               continue;
             }
-            if (nextLimit < minOutput && providerInput.length > 2) {
-              providerInput = [providerInput[0], providerInput[providerInput.length - 1]];
-              const trimmedBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
-              const trimmedEstimate = Math.ceil(trimmedBytes * state.contextTokensPerByte) + 8 * providerInput.length;
-              const trimmedLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - trimmedEstimate - effectiveReserve));
+            if (nextLimit < minOutput && input === messages) {
+              compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
+              inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+              inputEstimate = Math.ceil(inputBytes * (state.contextTokensPerByte ?? tokensPerByte)) + 8 * providerInput.length;
+              const trimmedLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - inputEstimate - effectiveReserve));
               if (trimmedLimit >= minOutput) {
                 outputLimit = trimmedLimit;
                 contextRetried = true;
@@ -893,6 +917,20 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
               }
             }
           }
+        }
+      }
+      if (response.status >= 200 && response.status < 300 && !emptyRetried && input === messages && modelCalls < modelCallLimit
+          && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+        let first: { choices?: Array<{ message?: { content?: string } }> } | undefined;
+        try { first = JSON.parse(response.text); } catch { /* handled by the normal response decoder */ }
+        if (first?.choices?.[0]?.message?.content === "" || first?.choices?.[0]?.message?.content == null && first?.choices?.length) {
+          compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
+          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+          inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
+          emptyRetried = true;
+          contextRetried = true;
+          recoverySubmission = true;
+          continue;
         }
       }
       if ((response.status === 429 || response.status >= 500) && attempt < retryCount

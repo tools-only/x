@@ -99,11 +99,29 @@ export class ContinuityStateStore {
     return state;
   }
   anchors(): string {
-    return JSON.stringify({ continuity: this.renderedState(),
-      facts: this.sources.facts.list().sort((a, b) => {
-        const priority = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
-        return priority[a.kind] - priority[b.kind] || b.step - a.step;
-      }), episodes: this.sources.episodes.list() });
+    const state = this.renderedState();
+    const facts = this.sources.facts.list().sort((a, b) => {
+      const priority = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
+      return priority[a.kind] - priority[b.kind] || b.step - a.step;
+    });
+    const latest = facts.reduce<typeof facts[number] | undefined>((found, fact) => !found || fact.step > found.step ? fact : found, undefined);
+    const selected = [...new Set([facts[0], latest, ...facts].filter((fact): fact is typeof facts[number] => fact !== undefined))];
+    const bounded = (text: string, ref: string) => text.length <= 500 ? text
+      : `${text.slice(0, 300)} ... ${text.slice(-100)} [full evidence: ${ref}]`;
+    const core = { ...state, operational: { ...state.operational,
+      digests: state.operational.digests.slice(-2).map(digest => ({ ...digest, output: bounded(digest.output, digest.componentRef) })) },
+      capability: { ...state.capability, activeRefs: state.capability.activeRefs.slice(-5) } };
+    const episodes = this.sources.episodes.list().slice(-2).map(episode => ({ ...episode,
+      input: bounded(episode.input, state.episodic.episodesRef), receipt: bounded(episode.receipt, state.episodic.episodesRef),
+      outcome: bounded(episode.outcome, state.episodic.episodesRef) }));
+    const base = { continuity: core, facts: [] as typeof facts, episodes, factsRef: state.epistemic.factsRef,
+      episodesRef: state.episodic.episodesRef };
+    for (const fact of selected) {
+      const next = { ...fact, text: bounded(fact.text, fact.sourceRef ?? state.epistemic.factsRef) };
+      if (JSON.stringify({ ...base, facts: [...base.facts, next] }).length > 6000) break;
+      base.facts.push(next);
+    }
+    return JSON.stringify(base);
   }
   render(maxChars = 2400): string {
     const text = this.anchors();

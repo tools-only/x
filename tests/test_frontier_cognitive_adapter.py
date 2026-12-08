@@ -32,6 +32,47 @@ def legacy_algorithm(**kwargs: object) -> AttrDict:
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_precheck_infrastructure_failure_is_recorded_but_official_evaluation_runs(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        evaluations = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("baseline")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(python_workspace=False, evolution_schedule="periodic", iterations=2, max_model_calls=10, max_wall_seconds=30),
+                llm=AttrDict(api_key="scripted", model="scripted", max_tokens=256, timeout=5,
+                    api_base="http://127.0.0.1:1"))
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: (evaluations.append(path.read_text()) or {"valid": 1, "combined_score": 2}))
+            replies = iter([{"code": "candidate"}, {"stop": True, "reason": "done"}])
+            def fake_runtime(payload, _env):
+                if payload["op"] in {"propose", "evolve"}:
+                    return {**next(replies), "process_request_id": "request"}
+                if payload["op"] == "precheck":
+                    raise RuntimeError("WASI worker failed to start")
+                if payload["op"] in {"settle", "refresh_policy"}:
+                    return {"applied": [], "domain_policy": {"controls": {"precheckTools": ["guard"]}}}
+                return {}
+            with patch.object(runner, "_runtime", side_effect=fake_runtime), patch.object(algorithm, "RUNTIME", Path("runtime.ts")):
+                asyncio.run(runner.run(task))
+            result = json.loads((root / "run/result.json").read_text())
+            self.assertEqual(evaluations, ["baseline", "candidate"])
+            self.assertEqual(result["evaluated_candidates"], 1)
+            rows = [json.loads(line) for line in (root / "run/history.jsonl").read_text().splitlines()]
+            candidate = next(row for row in rows if row.get("iteration") == 1)
+            self.assertEqual(candidate["evaluation_source"], "infra_fault")
+            self.assertIn("WASI worker failed to start", candidate["validation_diagnostic"])
+
     def test_null_limits_reach_provider_without_output_cap_or_watchdog(self):
         import importlib
         from unittest.mock import patch

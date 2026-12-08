@@ -3,12 +3,19 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PythonKernel } from "../pi_task_python_kernel.ts";
-import { TASK_PYTHON_FORMAT, taskPythonLimits, type TaskPythonRuntime } from "../pi_task_python.ts";
+import { WasiPythonKernel } from "./wasi_python_kernel.ts";
+import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity, type TaskPythonRuntime } from "../pi_task_python.ts";
 import { workspacePythonSource } from "../workspace_tool_bridge.ts";
 
 /** Only trusted kernel files and this run's scratch directory enter the guest mount namespace. */
-export function createWorkspaceKernel(scratch: string, distro?: string) {
+export function createWorkspaceKernel(scratch: string, distro?: string, wasi = false) {
   mkdirSync(scratch, { recursive: true });
+  const limits = taskPythonLimits({ timeout_ms: 5000 });
+  if (wasi) {
+    const runtime = taskPythonRuntimeIdentity();
+    const kernel = new WasiPythonKernel({ format: TASK_PYTHON_FORMAT, source: workspacePythonSource(), limits, effective_limits: limits, runtime }, resolve(scratch));
+    return { kernel, runtime };
+  }
   const core = fileURLToPath(new URL("../", import.meta.url));
   let command = "";
   let base: string[] = [];
@@ -58,7 +65,6 @@ export function createWorkspaceKernel(scratch: string, distro?: string) {
     return response.runtime as TaskPythonRuntime;
   };
   const runtime = probe();
-  const limits = taskPythonLimits({ timeout_ms: 5000 });
   const kernel = new PythonKernel({ format: TASK_PYTHON_FORMAT, source: workspacePythonSource(), limits, effective_limits: limits, runtime },
     { command, args: [...base, guestFile("pi_task_python_kernel.py")], check() {
       if (JSON.stringify(probe()) !== JSON.stringify(runtime)) throw Error("workspace Python runtime changed");

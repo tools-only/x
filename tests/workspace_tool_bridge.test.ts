@@ -10,6 +10,22 @@ import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from 
 import { EvolutionGate } from "../packages/cognitive-harness/src/kernel/evolution_gate.ts";
 import { createWorkspaceKernel } from "../packages/cognitive-harness/src/kernel/python_workspace.ts";
 
+test("WASI workspace persists Python state and cannot read a host sibling file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wasi-workspace-"));
+  const secret = join(root, "outside.txt");
+  writeFileSync(secret, "host secret");
+  const { kernel } = createWorkspaceKernel(join(root, "scratch"), undefined, true);
+  try {
+    const evaluate = async (code: string) => (await kernel.run({ code }, async () => ({}))).result;
+    assert.equal((await evaluate("value = 41\nvalue")).text, "41");
+    assert.equal((await evaluate("value + 1")).text, "42");
+    assert.match((await evaluate(`open(${JSON.stringify(secret)}).read()`)).error ?? "", /FileNotFoundError|PermissionError/);
+    assert.equal((await evaluate("open('/scratch/test.txt', 'w').write('ok')")).text, "2");
+    assert.equal((await evaluate("open('/scratch/test.txt').read()")).text, "'ok'");
+  } finally { kernel.close(); }
+});
+
+
 test("native Windows workspace keeps Python state across calls", { skip: process.platform !== "win32" || !process.env.HARNESS_WINDOWS_SANDBOX }, async () => {
   const { kernel } = createWorkspaceKernel(mkdtempSync(join(tmpdir(), "native-workspace-")));
   try {

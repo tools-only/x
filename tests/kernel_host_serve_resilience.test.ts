@@ -31,6 +31,67 @@ test("isHollowSubcallAnswer distinguishes status-only shells from concise substa
   assert.equal(isHollowSubcallAnswer('{"recommendation":"replace istreambuf_iterator with 64KB fread"}'), false);
 });
 
+test("oversized proposal retains task and latest failure through a context retry", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-context-"));
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const efforts: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    seen.push(payload.messages);
+    efforts.push(payload.reasoning_effort);
+    res.setHeader("Content-Type", "application/json");
+    if (seen.length === 1) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: "maximum context length is 8192 tokens; 30000 tokens in prompt" } }));
+    } else res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ code: "print(2)", decision: "change" }) } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "KEEP TASK GOAL", code: "print(1)\n" + "x = 1\n".repeat(25000),
+      history: "old results ".repeat(1000), feedback: { valid: false, summary: "KEEP LATEST FAILURE" },
+      model: "scripted", max_tokens: 256, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(efforts, [undefined, "low"]);
+    assert.match(JSON.stringify(seen[1]), /KEEP TASK GOAL/);
+    assert.match(JSON.stringify(seen[1]), /KEEP LATEST FAILURE/);
+    assert.ok(JSON.stringify(seen[1]).length < JSON.stringify(seen[0]).length);
+  } finally { server.close(); }
+});
+
+
+test("empty content on a large evolution review retries with core context", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-empty-evolve-"));
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const efforts: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    seen.push(payload.messages);
+    efforts.push(payload.reasoning_effort);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: seen.length === 1 ? "" : '{"changes":[]}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "evolve", task: "KEEP EVOLUTION GOAL", history: "old experiment ".repeat(20000),
+      feedback: { valid: false, summary: "KEEP RECENT FAILURE" },
+      model: "scripted", max_tokens: 256, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.deepEqual(out.applied, []);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(efforts, [undefined, "low"]);
+    assert.ok(JSON.stringify(seen[1]).length < JSON.stringify(seen[0]).length);
+    assert.match(JSON.stringify(seen[1]), /KEEP EVOLUTION GOAL/);
+    assert.match(JSON.stringify(seen[1]), /KEEP RECENT FAILURE/);
+  } finally { server.close(); }
+});
+
+
 test("P1: callModel uses Connection: close and retries transient ECONNRESET", async () => {
   const root = mkdtempSync(join(tmpdir(), "resilience-econnreset-"));
   let attempts = 0;

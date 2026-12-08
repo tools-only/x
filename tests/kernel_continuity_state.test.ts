@@ -45,6 +45,23 @@ test("continuity retains evaluator provenance, open experiments and exact anchor
   assert.equal(restored.snapshot().epistemic.openQuestions[0].status, "closed");
 });
 
+test("compaction anchors remain bounded while retaining latest failure and open question", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-bounded-anchors-"));
+  const facts = new core.FactLedger(join(root, "facts.json"), 200);
+  for (let i = 0; i < 120; i++) facts.record({ scope: "run", kind: "failure", key: `failure_${i}`,
+    text: `old failure ${i} ${"details ".repeat(100)}`, step: i, sourceRef: `events.jsonl#${i}` });
+  const store = new core.ContinuityStateStore(join(root, "state.json"), { facts, episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  store.fold(new core.EventLog(join(root, "events.jsonl")).append({ unitId: 121, actor: "system", kind: "unit_outcome",
+    provenance: "evaluator", payload: { valid: false, summary: "latest authoritative failure" } }));
+  store.updateQuestion({ id: "next_trial", statement: "Check boundary case", nextCheck: "run isolated probe" });
+  const anchors = store.anchors();
+  assert.ok(anchors.length <= 6000, `anchors expanded to ${anchors.length} characters`);
+  assert.match(anchors, /latest authoritative failure/);
+  assert.match(anchors, /Check boundary case/);
+  assert.match(anchors, /events.jsonl#119/);
+});
+
+
 test("long-running continuity keeps priority evidence and recovery references within budget", () => {
   const root = mkdtempSync(join(tmpdir(), "kernel-long-state-"));
   const facts = new core.FactLedger(join(root, "facts.json"), 200);

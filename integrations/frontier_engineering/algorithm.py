@@ -355,6 +355,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
             candidate_hash = hashlib.sha256(candidate_bytes).hexdigest()
             duplicate_of = candidate_hashes.get(candidate_hash)
             precheck_error = ""
+            precheck_fault = ""
+            precheck_rejection = ""
             precheck_checks = []
             precheck_request_id = None
             if index and (self.cfg.algorithm.get("python_workspace", True) or controls.get("precheckTools") or guards.get("preflightTools")):
@@ -367,12 +369,14 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     precheck_error = str(checked.get("error", ""))
                     precheck_checks = checked.get("checks", [])
                     precheck_request_id = checked.get("precheck_request_id")
+                    if precheck_error:
+                        precheck_rejection = precheck_error[-500:]
                 except RuntimeError as error:
-                    precheck_error = str(error)[-500:]
+                    precheck_fault = str(error)[-500:]
 
             if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
                 raise RuntimeError("initial program changed during the experiment")
-            if precheck_error:
+            if precheck_rejection:
                 result, metrics, comparison = None, {"valid": 0}, {}
             else:
                 result, metrics, comparison = await paired_score(candidate)
@@ -398,7 +402,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 best_score, best_path = relative_score, candidate
                 best_metrics = metrics
             same_artifact_scores = None
-            if not precheck_error and math.isfinite(score):
+            if not precheck_rejection and math.isfinite(score):
                 observations = artifact_scores.setdefault(candidate_hash, [])
                 observations.append(score)
                 same_artifact_scores = {"observations": len(observations), "min": min(observations), "max": max(observations)}
@@ -431,10 +435,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     fromfile=parent.name, tofile=candidate.name))
             event = {"submission": proposal.get("submission"), "process_request_id": proposal.get("process_request_id"), "sha256": candidate_hash, **({"duplicate_of": duplicate_of} if duplicate_of else {}), "metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
-                     "evaluation_source": "agent_precheck" if precheck_error else "evaluator",
-                     "validation_diagnostic": precheck_error or diagnostic, "precheck_checks": precheck_checks, "precheck_request_id": precheck_request_id, "paired": comparison,
+                     "evaluation_source": "precheck_rejection" if precheck_rejection else "infra_fault" if precheck_fault else "evaluator",
+                     "validation_diagnostic": precheck_rejection or precheck_fault or diagnostic, "precheck_checks": precheck_checks, "precheck_request_id": precheck_request_id, "paired": comparison,
                      "parent": str(parent) if index else None,
-                     "score": None if precheck_error else score if math.isfinite(score) else None,
+                     "score": None if precheck_rejection else score if math.isfinite(score) else None,
                      "best_score": best_score, "improved": improved,
                      "score_record_improved": score_record_improved, "same_artifact_scores": same_artifact_scores, "model_calls": model_calls,
                      "proposal_usage": proposal.get("usage") if index else None,
