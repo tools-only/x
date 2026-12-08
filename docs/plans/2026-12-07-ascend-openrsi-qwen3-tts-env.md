@@ -49,32 +49,9 @@
 - 剩余验证与下一可证伪检查：在 910B3 隔离卡（如 `ASCEND_RT_VISIBLE_DEVICES=7`）运行 `baseline_b0.server --backend ascend` 与 `sealed_evaluator calibrate-b0 --runs 3 --rps-ladder 1,2,4,8`，核对 `0-3` 卡零干扰、实机 QPS 方差及三阶段 `torch_npu.profiler` 热点输出。
 - 关联 backlog：暂未接线 `DomainAdapter`，待 910B3 实机 `B0` 标定通过后接入 `integrate_arc_frontier_features`。
 
+## 2026-12-08 OpenRSI sealed protocol completion follow-up
 
-## 2026-12-08 SGLang-Omni v8 alignment update
-
-- **Observed problem:** the prior evaluator scored a geometric mean, selected a median calibration round, permitted disabled ASR, and the legacy Ascend mock/server split model time by a fixed 78/22 ratio. Those behaviors did not implement the frozen dual-mode SeedTTS protocol.
-- **Claim:** the stdlib-only evaluator and its offline HTTP doubles enforce the v8 constants, three arithmetic-mean repetitions, dual-mode micro-WER, audio structure/format, protected-device scope, and candidate AST/source constraints before an eligible reward is written.
-- **Burden removed:** operators can run deterministic offline protocol checks and use the SGLang-Omni `/v1/audio/speech` adapter with an independent Card 6 ASR service, without using the old shell as a scored inference engine.
-- **Evaluation:** 46 targeted pytest cases, including negative cases for simulated streaming, ASR absence, source-scope violations, one-chunk output, wrong sample rate, WER, CV, protected cards, and lifecycle restart. Final repository boundary and diff checks are recorded below.
-- **Limits:** offline Python mocks establish function and mock-chain reachability only. No 910B3, CANN 9.1, real SGLang-Omni server, SeedTTS parquet artifact, real ASR model, or performance run was available. Stage A hardware calibration and speedup are pending.
-
-| Evidence layer | Status | Environment / artifact | Boundary |
-| --- | --- | --- | --- |
-| Functional correctness | Verified offline | Windows Python 3.12; `tests/test_ascend_openrsi_qwen3_tts.py` | Component and negative-case behavior only |
-| Full-chain reachability | Verified with local mocks | stdlib HTTP TTS and ASR servers; lifecycle process test | Not a provider/model integration |
-| Autonomous adoption | Unverified | No live optimization agent/provider run | No claim of spontaneous candidate discovery or use |
-| Net benefit | Unverified | No Stage A run on 910B3 | No real acceleration claim; real-provider evaluation remains next |
-
-**Decision:** keep the offline protocol implementation and mark all Ascend deployment/performance behavior pending Stage A. Run the evaluator in the pinned CANN 9.1 SGLang-Omni image against the official hashed Parquet with Card 6 ASR before treating any score as benchmark evidence.
-
-
-### 2026-12-08 completion audit
-
-- Added actual profile ingestion into evaluation results and persisted continuation profiles; next proposals receive measured stages/operators, category saturation, recent failure summaries, and unexplored areas without an extra operator prompt.
-- Score records now enter the result only after successful teardown/POST_VERIFY. Whole failed repetitions retry with the same seed; the shared lifecycle ledger drives Card 5 -> Card 7 failover. Partial results and independent ASR failures cannot yield a reward.
-- Closed empty-manifest and missing model/data/evaluator coverage gaps, checked frozen inputs before and after evaluation, and prevented legacy protected-device override flags from exposing host cards 0-3.
-- Added offline tests for startup and midrun failover, CLI oracle source equality, streaming-only WER failure, profile flow, third HTTP-category rejection, manifest mutation, duration conservation, CPU contention ownership, and structured result roundtrips.
-- README now includes Card 6 deployment, host calibration/dev/oracle/sealed commands, manifest paths, image-specific startup argv, and the one-card container limitation. Container standby requires a new launcher invocation on Card 7; no extra devices are silently mapped.
-- Output lifecycle: evaluator metrics/profile -> runner continuation hint -> next proposal -> dev/sealed comparison -> retained commit or rollback. Research/ledger survive resume; per-repetition cache retires at teardown. No live agent use or benefit was observed in this offline audit.
-- Final acceptance commands: `python -m pytest tests/test_ascend_openrsi_qwen3_tts.py -v`, `node tools/check_core_boundaries.mjs`, `git diff --check`. The terminal results for this execution are the evidence; the earlier 11-test prototype record above is historical and does not describe the current engine.
-- Stage A remains mandatory: verify pinned Ascend fork startup, actual streamed payload framing, ASR model loading and WER, Linux hardware/CPU isolation and teardown, three-round CV <= 3%, and real weighted dual-mode speedup. No such hardware or provider claims are made here.
+- Implemented offline in this follow-up: SeedTTS Parquet/JSONL loading boundary and deterministic dev subset, candidate inventory/scope/manifest helpers, additional isolation utilities, evaluator baseline comparison API, atomic result output and public exports.
+- Verification is limited to offline tests and local CLI checks. These demonstrate local functional behavior and mock reachability only.
+- Still unverified: official dataset SHA256 (protocol constant remains empty pending the authoritative artifact), real 910B3 calibration and native streaming, live `npu-smi` process format, device-container mapping, and real acceleration or net benefit.
+- The legacy evaluator retains behavior outside completed focused surfaces. Do not treat this record as a claim that every OpenRSI gate or repeated sealed-run lifecycle is complete until separately reviewed.

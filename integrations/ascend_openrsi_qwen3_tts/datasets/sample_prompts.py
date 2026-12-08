@@ -41,16 +41,29 @@ SEALED_DEFAULT_PROMPTS: list[PromptSample] = [
 
 
 def load_prompts_jsonl(path: Path) -> list[PromptSample]:
-    """Load prompts from a JSONL file where each line has {id, text, language}."""
+    """Load prompts from official or local JSONL prompt records.
+
+    SeedTTS exports use ``audio_id`` and ``audio`` while the evaluator uses
+    ``id`` and ``reference_audio_base64``.  Normalize those aliases at this
+    boundary so the rest of the evaluator only handles ``PromptSample``.
+    """
     prompts: list[PromptSample] = []
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    raw_text = path.read_text(encoding="utf-8")
+    # Accept escaped newlines as emitted by a few JSONL export wrappers.
+    if "\\n" in raw_text and "\n" not in raw_text:
+        raw_text = raw_text.replace("\\n", "\n")
+    for idx, line in enumerate(raw_text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
         row = json.loads(stripped)
-        if "id" not in row and "sample_id" not in row:
-            row["id"] = f"sample_{idx:04d}"
-        if "text" not in row and "target_text" in row:
-            row["text"] = row["target_text"]
+        if not isinstance(row, dict):
+            raise ValueError(f"JSONL line {idx} must be an object")
+        if "id" not in row:
+            row["id"] = row.get("audio_id", f"sample_{idx:04d}")
+        if "reference_audio_base64" not in row and isinstance(row.get("audio"), str):
+            row["reference_audio_base64"] = row["audio"]
+        if "ref_text" not in row and "reference_transcript" in row:
+            row["ref_text"] = row["reference_transcript"]
         prompts.append(PromptSample.from_dict(row))
     return prompts

@@ -1,45 +1,65 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Host card mapping is explicit. No privileged mode and no protected card mounts.
-NPU_ID="${NPU_ID:-5}"
-case "$NPU_ID" in 4|5|7) ;; *) echo "Only isolated TTS cards 4, 5, 7 are permitted" >&2; exit 1;; esac
-: "${OPENRSI_ASCEND_IMAGE:?Set a pinned Ascend SGLang-Omni image}"
-: "${MODEL_DIR:?Set read-only Qwen3-TTS model directory}"
-: "${SEALED_DATASET:?Set official SeedTTS EN Parquet path}"
-: "${B0_BASELINE:?Set calibrated B0 JSON path}"
-: "${PRISTINE_DIR:?Set pristine SGLang-Omni source directory}"
-: "${CANDIDATE_DIR:?Set candidate SGLang-Omni source directory}"
-: "${RESEARCH_DIR:?Set research four-file directory}"
-: "${SHA256_MANIFEST:?Set frozen absolute-path SHA-256 manifest}"
-: "${SGLANG_SERVER_COMMAND_JSON:?Set image-specific SGLang-Omni server argv as JSON}"
-ASR_URL="${ASR_URL:-http://127.0.0.1:18086}"
+
+# Clean single-card Sealed Evaluator launcher for Ascend 910B3.
+# Never maps protected NPU devices 0-3.
+
+NPU_ID="${NPU_ID:-7}"
+case "${NPU_ID}" in
+  0|1|2|3)
+    echo "Refusing protected NPU device ${NPU_ID}; use an isolated card (4-7)." >&2
+    exit 1
+    ;;
+esac
+
+IMAGE="${OPENRSI_ASCEND_IMAGE:-openrsi-ascend-qwen3-tts:latest}"
+MODEL_DIR="${MODEL_DIR:-/data/models/Qwen3-TTS-12Hz-0.6B}"
+SEALED_DATASET="${SEALED_DATASET:-/data/sealed/qwen3_tts_prompts.jsonl}"
+B0_BASELINE="${B0_BASELINE:-$(pwd)/runs/ascend_tts_b0/B0_baseline.json}"
+DIFF_PATH="${DIFF_PATH:-$(pwd)/runs/ascend_tts_run/research/source.diff}"
 OUT_DIR="${OUT_DIR:-$(pwd)/runs/ascend_tts_sealed}"
-mkdir -p "$OUT_DIR"
-docker run --rm --network host \
+ASR_DIR="${ASR_DIR:-}"
+
+DOCKER_EXTRA_ARGS=()
+if [[ -n "${ASR_DIR}" ]]; then
+  DOCKER_EXTRA_ARGS+=( -v "${ASR_DIR}:/models/asr:ro" )
+fi
+
+mkdir -p "${OUT_DIR}"
+
+docker run --rm \
+  --cpus="${SEALED_CPUS:-8}" \
   --device="/dev/davinci${NPU_ID}" \
-  --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
+  --device=/dev/davinci_manager \
+  --device=/dev/devmm_svm \
+  --device=/dev/hisi_hdc \
   -e ASCEND_RT_VISIBLE_DEVICES=0 \
-  -e OPENRSI_ISOLATED_CONTAINER_HOST_NPU="${NPU_ID}" \
-  -e ASR_URL="$ASR_URL" -e SERVER_COMMAND="$SGLANG_SERVER_COMMAND_JSON" \
-  -v "${MODEL_DIR}:/models/Qwen3-TTS-12Hz-0.6B-Base:ro" \
-  -v "${SEALED_DATASET}:/sealed_data/seed_tts_en.parquet:ro" \
+  -v "${MODEL_DIR}:/models/Qwen3-TTS-12Hz-0.6B:ro" \
+  -v "${SEALED_DATASET}:/sealed_data/prompts.jsonl:ro" \
   -v "${B0_BASELINE}:/sealed_data/B0_baseline.json:ro" \
-  -v "${PRISTINE_DIR}:/pristine:ro" \
-  -v "${CANDIDATE_DIR}:/candidate:ro" \
-  -v "${RESEARCH_DIR}:/research:ro" \
-  -v "${SHA256_MANIFEST}:/sealed_data/manifest.json:ro" \
+  -v "${DIFF_PATH}:/sealed_data/source.diff:ro" \
   -v "${OUT_DIR}:/sealed_out" \
-  "$OPENRSI_ASCEND_IMAGE" bash -lc '
+  "${DOCKER_EXTRA_ARGS[@]}" \
+  "${IMAGE}" bash -lc '
     set -euo pipefail
-    cp -a /candidate /tmp/candidate
-    python3 -m integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator evaluate \
-      --base-url http://127.0.0.1:18085 \
-      --profile openrsi_sealed --api-style sglang_omni \
-      --server-command "$SERVER_COMMAND" --server-cwd /tmp/candidate --device-id 0 \
-      --asr-url "$ASR_URL" --dataset /sealed_data/seed_tts_en.parquet \
-      --pristine-dir /pristine --candidate-dir /candidate --research-dir /research \
-      --sha256-manifest /sealed_data/manifest.json \
-      --model-dir /models/Qwen3-TTS-12Hz-0.6B-Base \
+    cp -r /opt/rsi-source /tmp/sealed_repo
+    cd /tmp/sealed_repo
+    if [ -s /sealed_data/source.diff ]; then
+      git init -q && git add -A && git -c user.name=openrsi -c user.email=openrsi@local commit -q -m "b0"
+      git apply /sealed_data/source.diff
+    fi
+    PYTHONPATH=/tmp/sealed_repo python3 -m integrations.ascend_openrsi_qwen3_tts.baseline_b0.server \
+      --backend ascend --model-path /models/Qwen3-TTS-12Hz-0.6B --host 127.0.0.1 --port 18080 --enable-profiler &
+    SRV_PID=$!
+    trap "kill -9 ${SRV_PID} 2>/dev/null || true" EXIT
+    for i in $(seq 1 60); do
+      if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then break; fi
+      sleep 1
+    done
+    PYTHONPATH=/tmp/sealed_repo python3 -m integrations.ascend_openrsi_qwen3_tts.tcb.sealed_evaluator evaluate \
+      --base-url http://127.0.0.1:18080 \
       --b0-baseline /sealed_data/B0_baseline.json \
-      --output /sealed_out/eval_result.json --reward-json /sealed_out/reward.json
+      --dataset /sealed_data/prompts.jsonl \
+      --rps-ladder 1,2,4,8 \
+      --output /sealed_out/eval_result.json
   '

@@ -48,6 +48,7 @@ class PromptSample:
     ref_audio_path: str | None = None
     ref_text: str | None = None
     ref_audio_b64: str | None = None
+    reference_audio_base64: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -61,6 +62,7 @@ class PromptSample:
             ref_audio_path=data.get("ref_audio_path"),
             ref_text=data.get("ref_text"),
             ref_audio_b64=data.get("ref_audio_b64"),
+            reference_audio_base64=data.get("reference_audio_base64", data.get("audio")),
         )
 
 
@@ -337,6 +339,9 @@ class ContinuationLedger:
     latest_profile: dict[str, Any] | None = None
     last_status: str = "initialized"
     halted_reason: str | None = None
+    best_sealed_reward: float = 1.0
+    last_sealed_status: str | None = None
+    last_sealed_reward: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
