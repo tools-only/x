@@ -3787,10 +3787,13 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertTrue(propose_payload["python_workspace"])
             self.assertTrue(propose_payload["reasoning_projection"])
             self.assertEqual(propose_payload["max_turns"], 6)
+            self.assertEqual(propose_payload["max_reasoning_chars"], 32000)
+            self.assertTrue(propose_payload["allow_consult"])
             self.assertFalse(propose_payload["allow_agent_stop"])
             settle_payload = next(p for p in seen if p["op"] == "settle")
             self.assertEqual(settle_payload["default_evolution"]["mode"], "on_events")
             self.assertEqual(settle_payload["default_evolution"]["maxRounds"], 1)
+            self.assertEqual(settle_payload["max_reasoning_chars"], 20000)
             # paired_evaluation defaults to False: 1 eval for baseline + 1 eval for candidate = 2 total (not 4).
             self.assertEqual(eval_calls, 2)
 

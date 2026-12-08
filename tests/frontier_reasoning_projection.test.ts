@@ -100,3 +100,23 @@ test("observation and invalid receipts do not advance the anchor; warnings count
   history.push({ role: "cycleResult", content: "invalid", cycle_id: "invalid", valid: false, executed: 1 });
   assert.deepEqual(projectFrontierHistory(history, state).state, before.state);
 });
+
+test("large failed-cycle retired submissions strip older reasoning while keeping last two scored attempts", () => {
+  const history: FrontierMessage[] = [];
+  for (let index = 0; index < 5; index++) {
+    history.push({ role: "assistant", content: "", cycle_id: "retry-1", reasoning_content: "pre-" + "x".repeat(3000) });
+    history.push({ role: "user", content: "retry", cycle_id: "retry-1" });
+    history.push({ role: "assistant", content: `source ${index}`, settled_content: `attempt ${index}`,
+      cycle_id: "retry-1", reasoning_content: "tail-" + "y".repeat(3000) });
+    history.push({ role: "cycleResult", content: `invalid ${index}`, cycle_id: "retry-1", valid: false, executed: 0 });
+  }
+  const projected = projectFrontierHistory(history, {}, true);
+  assert.equal(projected.messages[0].reasoning_content, undefined);
+  assert.equal(projected.messages[2].reasoning_content, undefined);
+  assert.equal(projected.messages[2].content, "attempt 0");
+  // Last two scored submissions (indices 12..19 -> 14 and 18 in history) keep their reasoning intact.
+  const assistantMessages = projected.messages.filter(msg => msg.role === "assistant");
+  assert.ok(assistantMessages.at(-1)?.reasoning_content);
+  assert.ok(assistantMessages.at(-3)?.reasoning_content);
+  assert.ok(projected.metrics.removedChars >= 18000);
+});

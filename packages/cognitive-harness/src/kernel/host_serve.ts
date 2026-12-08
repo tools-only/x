@@ -38,6 +38,7 @@ export type ServeRequest = {
   max_tokens: number | null;
   context_window_tokens?: number | null;
   reasoning_effort?: string;
+  max_reasoning_chars?: number | null;
   json_response?: boolean;
   temperature?: number;
   timeout_ms?: number | null;
@@ -538,7 +539,7 @@ const actionExamples = [
     ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
   ...(request.op === "propose" && carrierEnabled("skill")
     ? ['Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}}.'] : []),
-  ...(request.op === "evolve" && carrierEnabled("subagent")
+  ...(carrierEnabled("subagent") && request.allow_consult !== false
     ? ['Consult an active subagent for an independent assessment: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?"}}.'] : []),
 ].join("\n");
 const actionGuide = actionExamples ? `\n\nComponent actions (one JSON object per reply):\n${actionExamples}` : "";
@@ -548,7 +549,7 @@ import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
 export function initialState(){return null;}
 export function reduce(_event:LoopEvent,state:null,view:LoopView):PolicyResult {
   return {state,policy:{use:{},flow:{onSettle:"inherit"},
-    evolution:{everyNUnits:1,maxRounds:1}}};
+    evolution:{mode:"on_events",onEvents:["invalid","no_progress"],maxRounds:1}}};
 }
 ${options.policyInstructions ?? ""}`;
 const candidateFormat = options.candidateFormat(request);
@@ -650,7 +651,9 @@ const settledContext = [evolutionSystem.continuity.render(), request.op === "evo
   factLedger.render({ scope: "run", maxChars: 600 }), episodeStore.render(900, "history.jsonl")]
   .filter(Boolean).join("\n");
 const reviewFeedback = request.feedback ? Object.fromEntries(Object.entries(request.feedback)
-  .filter(([key]) => key !== "action_receipts")) : undefined;
+  .filter(([key]) => key !== "action_receipts" && key !== "receipts" && !(request.op === "propose" && key === "latest_failure"))
+  .map(([key, value]) => typeof value === "string" && value.length > 1500
+    ? [key, `${value.slice(0, 1500)} ... [truncated; query read_process_evidence source=feedback]`] : [key, value])) : undefined;
 const loopSpecView = orchestration && !isExecutablePolicy(orchestration.body) ? loop : { mode: graph.phase };
 let user = request.op === "propose"
   ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${graph.phase}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
@@ -659,10 +662,14 @@ let user = request.op === "propose"
 if (request.op === "propose" && request.feedback)
   user += `\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}`;
 if (latestFailure) {
-  user += `\n\nLatest failed evaluation (may differ from the current edit base):\n${JSON.stringify(latestFailure)}${evidenceSources.failed_candidate ? "\nQuery source failed_candidate for the exact submitted source." : ""}`;
+  const duplicateEvolveFailure = request.op === "evolve" && request.feedback?.valid === false
+    && Number((latestFailure as Record<string, unknown>).iteration ?? -1) === Number(request.feedback.iteration ?? -2);
+  if (!duplicateEvolveFailure) {
+    user += `\n\nLatest failed evaluation (may differ from the current edit base):\n${JSON.stringify(latestFailure)}${evidenceSources.failed_candidate ? "\nQuery source failed_candidate for the exact submitted source." : ""}`;
+  }
   const failedSource = evidenceSources.failed_candidate?.filter(row => row.field === "code")
     .sort((a, b) => Number(a.char_offset) - Number(b.char_offset)).map(row => row.text).join("");
-  if (failedSource) user += `\n\nFailed candidate source:\n${failedSource.length <= 8000 ? failedSource : failedSource.slice(0, 4000) + "\n[Source truncated; read source failed_candidate for the complete submitted bytes.]"}`;
+  if (failedSource) user += `\n\nFailed candidate source:\n${failedSource.length <= 4000 ? failedSource : failedSource.slice(0, 2500) + "\n[Source truncated; read source failed_candidate for the complete submitted bytes.]"}`;
 }
 if (evidenceEnabled) user += `\n\nprocess_evidence:\n${JSON.stringify(evidenceIndex)}`;
 recordProcess({ type: "exposure", components: selected.map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash })),
@@ -677,7 +684,10 @@ projectedChars = projection.metrics.removedChars;
 if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warning}\n`);
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
 const allowAgentStop = request.allow_agent_stop !== false;
-const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${method?.body ?? ""}\nUse internal thinking for exploratory work. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.` };
+const thinkingGuidance = request.op === "evolve"
+  ? 'Keep internal thinking concise and focused on harness, tool, or policy changes rather than solving the coding task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought - leave code experiments to the solver workspace or publish a checker/preflight tool. Decide quickly what concrete component change (or {"changes":[]}) the evidence supports.'
+  : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
+const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${method?.body ?? ""}\n${thinkingGuidance}` };
 const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
 const messages: ServeMessage[] = [systemMessage, ...priorMessages, { role: "user", content: user }];
 let historyStart = messages.length - 1;
@@ -710,8 +720,13 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     const context = `\n\nActive harness:\n${keep(componentText, "component details")}\n\nSettled evidence:\n${keep(settledContext, "settled evidence")}`;
     providerInput = [input[0], { role: "user", content: core + details + context }];
   };
+  const estimateInputBytes = (view: typeof input) => Buffer.byteLength(JSON.stringify(view.map((msg, idx) => {
+    if (idx === view.length - 1 || msg.signature || msg.encrypted_content || msg.redacted) return msg;
+    const { reasoning_content: _rc, reasoning: _r, thinking: _t, ...rest } = msg;
+    return rest;
+  })), "utf8");
   const fitsWindow = (view: typeof input) => contextLimit == null ||
-    Math.ceil(Buffer.byteLength(JSON.stringify(view), "utf8") * tokensPerByte) + 8 * view.length + desiredOutput + reserve <= contextLimit;
+    Math.ceil(estimateInputBytes(view) * tokensPerByte) + 8 * view.length + desiredOutput + reserve <= contextLimit;
   let omittedExchanges = 0;
   let compactedSources = 0;
   if (contextLimit != null && input === messages) {
@@ -719,7 +734,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     const current = input.slice(historyStart);
     const fits = () => {
       const view = [input[0], ...older, ...current];
-      return Math.ceil(Buffer.byteLength(JSON.stringify(view), "utf8") * tokensPerByte)
+      return Math.ceil(estimateInputBytes(view) * tokensPerByte)
         + 8 * view.length + desiredOutput + reserve <= contextLimit;
     };
     if (!fits()) for (let index = 0; index < older.length; index++) {
@@ -733,7 +748,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     }
     if (older.length && !fits()) {
       const tailBudget = Math.max(0, Math.floor((contextLimit - reserve - desiredOutput) / tokensPerByte)
-        - Buffer.byteLength(JSON.stringify([input[0], ...current])) - 7000);
+        - estimateInputBytes([input[0], ...current]) - 7000);
       const grouped = older.map((message, index) => ({ ...message, cycle_id: transcript[index]?.cycle_id }));
       const cut = selectCompactionCut(grouped, tailBudget);
       const prefix = older.slice(0, cut);
@@ -769,7 +784,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     }
     if ((compactedSources || omittedExchanges) && providerInput === input) providerInput = [input[0], ...older, ...current];
   }
-  let inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+  let inputBytes = estimateInputBytes(providerInput);
   let inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
   let outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit,
     Math.max(0, contextLimit - inputEstimate - reserve));
@@ -777,12 +792,16 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   const minOutput = Math.min(256, outputTokenLimit);
   if (outputLimit < minOutput && input === messages && contextLimit != null) {
     compactCurrent(Math.max(256, Math.floor((contextLimit - reserve - minOutput) / tokensPerByte / 4)));
-    inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+    inputBytes = estimateInputBytes(providerInput);
     inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
     outputLimit = Math.min(outputTokenLimit, Math.max(0, contextLimit - inputEstimate - reserve));
   }
   if (outputLimit < minOutput)
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
+  const rawMaxReasoningChars = request.max_reasoning_chars === undefined
+    ? (request.op === "evolve" ? 20000 : 32000) : request.max_reasoning_chars;
+  const maxReasoningChars = scope === owner && !recoverySubmission && typeof rawMaxReasoningChars === "number" && rawMaxReasoningChars > 0
+    ? rawMaxReasoningChars : 0;
   let contextRetried = false;
   let emptyRetried = false;
   for (let attempt = 0; ; attempt++) {
@@ -810,6 +829,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           ...(request.json_response && scope === owner ? { response_format: { type: "json_object" } } : {}) });
       response = await new Promise((resolve, reject) => {
+        let settled = false;
         const req = transport.request(url, { method: "POST", agent: false, signal, headers: {
           "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
           "Content-Length": Buffer.byteLength(body),
@@ -822,7 +842,16 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           tracePhase("response_headers");
           const message: Record<string, string> = {};
           let pending = "", finishReason: string | undefined, streamUsage: unknown, done = false, received = false;
+          const finish = (value: { status: number; text: string }) => {
+            if (settled) return;
+            settled = true;
+            done = true;
+            clearTimeout(timer);
+            resolve(value);
+          };
           function fail(error: Error) {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
             reject(error);
             req.destroy();
@@ -840,9 +869,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
                 if (!line.startsWith("data:")) continue;
                 const data = line.slice(5).trim();
                 if (data === "[DONE]") {
-                  done = true;
-                  clearTimeout(timer);
-                  resolve({ status, text: JSON.stringify({ choices: [{ message, finish_reason: finishReason }], usage: streamUsage }) });
+                  finish({ status, text: JSON.stringify({ choices: [{ message, finish_reason: finishReason }], usage: streamUsage }) });
                   res.destroy();
                   return;
                 }
@@ -855,13 +882,22 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
                   if (["content", "reasoning_content", "reasoning", "thinking", "signature", "encrypted_content", "redacted"].includes(key)
                     && typeof value === "string") message[key] = (message[key] ?? "") + value;
                 }
+                if (maxReasoningChars > 0 && !(message.content && message.content.length > 0)) {
+                  const reasoningLen = (message.reasoning_content?.length ?? 0) + (message.reasoning?.length ?? 0) + (message.thinking?.length ?? 0);
+                  if (reasoningLen >= maxReasoningChars) {
+                    finish({ status, text: JSON.stringify({ choices: [{ message, finish_reason: "reasoning_budget" }], usage: streamUsage }) });
+                    res.destroy();
+                    req.destroy();
+                    return;
+                  }
+                }
               }
             } catch (error) { fail(error as Error); }
           });
           res.on("end", () => {
             clearTimeout(timer);
             if (streaming && !done) { fail(Error("model stream ended before [DONE]")); return; }
-            if (!streaming) resolve({ status, text: pending });
+            if (!streaming) finish({ status, text: pending });
           });
         });
         const timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
@@ -871,7 +907,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         }, timeoutMs) : undefined;
         req.on("error", error => {
           clearTimeout(timer);
-          reject(error);
+          if (!settled) { settled = true; reject(error); }
         });
         req.end(body);
       });
@@ -903,7 +939,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
             if (nextLimit < minOutput && input === messages) {
               compactCurrent(Math.max(256, Math.min(Math.floor(inputBytes / 12),
                 Math.floor(Math.max(1024, effectiveContextLimit - effectiveReserve - minOutput) / (state.contextTokensPerByte ?? tokensPerByte) / 4))));
-              inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+              inputBytes = estimateInputBytes(providerInput);
               inputEstimate = Math.ceil(inputBytes * (state.contextTokensPerByte ?? tokensPerByte)) + 8 * providerInput.length;
               const trimmedLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - inputEstimate - effectiveReserve));
               if (trimmedLimit >= minOutput) {
@@ -917,7 +953,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         } else if (!contextRetried && input === messages && modelCalls < modelCallLimit
             && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
           compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
-          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+          inputBytes = estimateInputBytes(providerInput);
           inputEstimate = Math.ceil(inputBytes * Math.max(tokensPerByte, state.contextTokensPerByte ?? 0)) + 8 * providerInput.length;
           outputLimit = contextLimit == null ? outputTokenLimit : Math.min(outputTokenLimit, Math.max(minOutput, contextLimit - inputEstimate - reserve));
           contextRetried = true;
@@ -930,13 +966,14 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         let first: { choices?: Array<{ finish_reason?: string; message?: { content?: string } }>; usage?: unknown } | undefined;
         try { first = JSON.parse(response.text); } catch { /* handled by the normal response decoder */ }
         const firstChoice = first?.choices?.[0];
-        if (firstChoice && firstChoice.finish_reason !== "length" && (firstChoice.message?.content === "" || firstChoice.message?.content == null)) {
+        if (firstChoice && firstChoice.finish_reason !== "length" && firstChoice.finish_reason !== "reasoning_budget"
+            && (firstChoice.message?.content === "" || firstChoice.message?.content == null)) {
           if (first?.usage !== undefined) {
             usage.push(first.usage);
             recordProcess({ type: "usage", call: modelCalls, scope, usage: first.usage });
           }
           compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
-          inputBytes = Buffer.byteLength(JSON.stringify(providerInput), "utf8");
+          inputBytes = estimateInputBytes(providerInput);
           inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
           emptyRetried = true;
           contextRetried = true;
@@ -982,7 +1019,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   if (typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens > 0 && inputBytes > 0)
     state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
   writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
-  if (!reply.choices?.[0]?.message?.content && (reply.choices?.[0]?.finish_reason !== "length" || input !== messages)) {
+  if (!reply.choices?.[0]?.message?.content && (!["length", "reasoning_budget"].includes(String(reply.choices?.[0]?.finish_reason ?? "")) || input !== messages)) {
     const choice = reply.choices?.[0];
     throw Error(`model ${request.op} returned no content (finish_reason=${choice?.finish_reason ?? "unknown"}, reasoning_chars=${choice?.message?.reasoning_content?.length ?? 0}, input_chars=${JSON.stringify(input).length}, elapsed_ms=${Date.now() - started})`);
   }
@@ -1022,14 +1059,30 @@ for (let turn = 0; turn < maxTurns; turn++) {
   const { reasoning_content, reasoning, thinking, signature, encrypted_content, redacted } = reply;
   messages.push({ role: "assistant", content, reasoning_content, reasoning, thinking, signature, encrypted_content, redacted });
   checkpointHistory();
-  if (reply.finish_reason === "length" && !content && !truncationRecovered && turn + 1 < maxTurns
-      && modelCalls < modelCallLimit) {
-    truncationRecovered = true;
-    recoverySubmission = true;
-    messages.push({ role: "user", content: request.op === "propose"
-      ? `The previous response reached its output token budget before completing the submission. ${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts."} Keep the decision brief; do not request another action.\n${candidateFormat}`
-      : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; {"changes":[]} keeps the current harness.' });
-    continue;
+  const reasoningCapped = reply.finish_reason === "reasoning_budget";
+  if ((reply.finish_reason === "length" || reasoningCapped) && !content && !truncationRecovered && modelCalls < modelCallLimit) {
+    if (reasoningCapped && turn + 1 >= maxTurns && maxTurns < 8) maxTurns++;
+    if (turn + 1 < maxTurns) {
+      const thoughtText = String(reasoning_content ?? reasoning ?? thinking ?? "");
+      if (reasoningCapped) {
+        appendFileSync(tracePath, JSON.stringify({ kind: "reasoning_budget_cap", request_id: requestId, call: modelCalls,
+          scope: owner, reasoning_chars: thoughtText.length, max_reasoning_chars: request.max_reasoning_chars ?? (request.op === "evolve" ? 20000 : 32000) }) + "\n");
+      }
+      truncationRecovered = true;
+      recoverySubmission = true;
+      const tailExcerpt = thoughtText ? `\nRecent reasoning tail:\n${thoughtText.slice(-1000)}` : "";
+      const promptMsg = reasoningCapped
+        ? request.op === "propose"
+          ? (turn + 2 < maxTurns
+              ? `Your internal thinking reached its exploration budget before producing an action or submission.${tailExcerpt}\nStop simulating in thought: immediately return EITHER one concise verification action (python_eval/run_tool/read_component/consult) OR a direct candidate submission.${candidateFormat ? `\n${candidateFormat}` : ""}`
+              : `Your internal thinking reached its exploration budget before completing the submission.${tailExcerpt}\n${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits."} Keep the decision brief; do not request another action.\n${candidateFormat}`)
+          : `Your internal thinking reached its review budget without returning changes.${tailExcerpt}\nStop analyzing candidate code and immediately output a concise JSON object with a changes array; {"changes":[]} keeps the current harness.`
+        : request.op === "propose"
+          ? `The previous response reached its output token budget before completing the submission. ${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts."} Keep the decision brief; do not request another action.\n${candidateFormat}`
+          : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; {"changes":[]} keeps the current harness.';
+      messages.push({ role: "user", content: promptMsg });
+      continue;
+    }
   }
   if (!content) {
     const truncated = reply.finish_reason === "length";
@@ -1169,14 +1222,16 @@ for (let turn = 0; turn < maxTurns; turn++) {
           status: item.status ?? "active", ...memoryEvidence(item) };
       }
     }
-  } else if (action.op === "consult" && request.op === "evolve" && carrierEnabled("subagent") && request.allow_consult !== false) {
+  } else if (action.op === "consult" && (request.op === "evolve" || request.op === "propose") && carrierEnabled("subagent") && request.allow_consult !== false) {
     const item = components.current("subagent", String(action.name));
     if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "subagent unavailable" };
     else if (activeUse && !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) receipt = { error: "subagent is not offered by the active policy" };
     else if (consults >= (request.max_consults_per_evolution ?? 1)) receipt = { error: "subagent consult limit reached for this evolution review" };
     else if (modelCalls + 2 > modelCallLimit) receipt = { error: "model call budget exhausted" };
     else {
-      const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
+      const codeSnippet = request.op === "propose" && typeof request.code === "string" && request.code.trim()
+        ? `\nCandidate code:\n${request.code.length <= 6000 ? request.code : request.code.slice(0, 6000) + "\n[truncated]"}` : "";
+      const answer = await callModel([{ role: "system", content: item.body }, { role: "user", content: `${request.task}${codeSnippet}\n${String(action.question).slice(0, 500)}\n${request.history}` }], "consult");
       consults++;
       if (isHollowSubcallAnswer(answer.content)) {
         components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });

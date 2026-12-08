@@ -53,15 +53,26 @@ def _repo_revision_meta(repo_root: Path) -> dict[str, Any]:
 
 def _history_context(path: Path) -> str:
     # Full records remain queryable through the public process-evidence source.
+    omit_keys = {"action_receipts", "receipts", "proposal_usage", "usage", "projected_reasoning_chars", "components_shown"}
     projected = []
     for line in path.read_text(encoding="utf-8").splitlines():
         row = json.loads(line)
-        projected.append(json.dumps({key: value for key, value in row.items()
-            if key not in {"action_receipts", "receipts"}}, ensure_ascii=False, default=str))
+        compact: dict[str, Any] = {}
+        for key, value in row.items():
+            if key in omit_keys:
+                continue
+            if key == "validation_diagnostic" and isinstance(value, str) and len(value) > 600:
+                compact[key] = value[:600] + " ... [truncated; query read_process_evidence source=public]"
+            elif key == "metrics" and isinstance(value, dict):
+                raw_metrics = json.dumps(value, ensure_ascii=False, default=str)
+                compact[key] = value if len(raw_metrics) <= 800 else {"combined_score": value.get("combined_score"), "valid": value.get("valid"), "truncated": True}
+            else:
+                compact[key] = value
+        projected.append(json.dumps(compact, ensure_ascii=False, default=str))
     recent = []
     chars = 0
     for line in reversed(projected):
-        if recent and chars + len(line) + 1 > 8000:
+        if recent and chars + len(line) + 1 > 5000:
             break
         recent.append(line)
         chars += len(line) + 1
@@ -295,13 +306,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "max_tokens": self.cfg.llm.max_tokens,
                     "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
                     "temperature": float(self.cfg.llm.get("temperature", 0.7)),
-                    "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
+                    "reasoning_effort": self.cfg.llm.get("propose_reasoning_effort", self.cfg.llm.get("reasoning_effort")),
+                    "max_reasoning_chars": self.cfg.algorithm.get("propose_max_reasoning_chars", 32000),
                     "json_response": bool(self.cfg.llm.get("json_response", False)),
                     "timeout_ms": None if self.cfg.llm.get("timeout", 60) is None else int(float(self.cfg.llm.get("timeout", 60)) * 1000),
                     "retries": int(self.cfg.llm.get("retries", 3)),
                     "retry_delay_ms": int(float(self.cfg.llm.get("retry_delay", 5)) * 1000),
                     "max_wall_ms": remaining_wall_ms(),
                     "reasoning_projection": reasoning_projection, "max_turns": max_turns,
+                    "allow_consult": controls.get("allowConsult", True),
                     "allow_agent_stop": allow_agent_stop,
                     **({"target_score": target_score} if target_score is not None else {}),
                     **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
@@ -469,7 +482,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "max_tokens": self.cfg.llm.max_tokens,
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
                                "temperature": float(self.cfg.llm.get("temperature", 0.7)),
-                               "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
+                               "reasoning_effort": self.cfg.llm.get("evolve_reasoning_effort", self.cfg.llm.get("reasoning_effort") or "medium"),
+                               "max_reasoning_chars": self.cfg.algorithm.get("evolve_max_reasoning_chars", 20000),
                                "json_response": bool(self.cfg.llm.get("json_response", False)),
                                "timeout_ms": None if evolution_timeout is None else int(float(evolution_timeout) * 1000),
                                "retries": int(self.cfg.llm.get("retries", 3)),

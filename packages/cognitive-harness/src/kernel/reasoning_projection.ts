@@ -59,6 +59,23 @@ export function projectServeHistory(history: ServeMessage[], previous: ServeProj
   const submissions = history.flatMap((message, index) => message.role === "assistant" && message.settled_content !== undefined
     && message.cycle_id && (lastScoredByCycle.get(message.cycle_id) ?? -1) > index ? [index] : []);
   const compactedSubmissions = new Set(submissions.slice(0, -DEFAULT_REASONING_POLICY.keepRecentCompletedExchanges));
+  const cutoffIndex = submissions.length > DEFAULT_REASONING_POLICY.keepRecentCompletedExchanges
+    ? submissions[submissions.length - DEFAULT_REASONING_POLICY.keepRecentCompletedExchanges]! : -1;
+  let retiredReasoningChars = 0;
+  if (enabled && cutoffIndex > 0) {
+    for (let index = 0; index < cutoffIndex; index++) {
+      const message = history[index];
+      if (!message || (message.cycle_id && (removed.has(message.cycle_id) || protectedCycles.has(message.cycle_id)))) continue;
+      for (const field of ["reasoning_content", "reasoning", "thinking"] as const) {
+        const body = message[field];
+        if (typeof body !== "string") continue;
+        const part = { type: field, thinking: body, thinkingSignature: field,
+          signature: message.signature, encrypted_content: message.encrypted_content, redacted: message.redacted };
+        if (plaintextReasoningAdapter.canStrip(part, DEFAULT_REASONING_POLICY)) retiredReasoningChars += body.length;
+      }
+    }
+  }
+  const stripRetiredReasoning = enabled && retiredReasoningChars >= threshold;
   let removedChars = 0;
   const messages = history.map((message, index) => {
     if (message.role === "cycleResult") return { role: "user", content: `Settlement receipt: ${message.content}` };
@@ -67,7 +84,11 @@ export function projectServeHistory(history: ServeMessage[], previous: ServeProj
         && !DEFAULT_REASONING_POLICY.protectedFields.some(field => message[field as keyof ServeMessage])) {
       view.content = settled_content;
     }
-    if (enabled && cycle_id && removed.has(cycle_id)) {
+    const shouldStrip = enabled && (
+      (cycle_id && removed.has(cycle_id))
+      || (stripRetiredReasoning && index < cutoffIndex && !(cycle_id && protectedCycles.has(cycle_id)))
+    );
+    if (shouldStrip) {
       for (const field of ["reasoning_content", "reasoning", "thinking"] as const) {
         const body = message[field];
         if (typeof body !== "string") continue;

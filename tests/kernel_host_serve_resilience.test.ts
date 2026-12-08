@@ -273,3 +273,106 @@ test("P3: evolve repairs malformed batch changes in-turn via Evolution format fe
     server.close();
   }
 });
+
+test("streaming max_reasoning_chars aborts runaway pure thinking early and forces low-effort convergence for evolve and propose", async () => {
+  for (const op of ["evolve", "propose"] as const) {
+    const root = mkdtempSync(join(tmpdir(), `resilience-rcap-${op}-`));
+    const seenEfforts: Array<string | undefined> = [];
+    let callCount = 0;
+    let abortedFirstStream = false;
+    const server = createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8").on("data", chunk => body += chunk);
+      req.on("end", () => {
+        callCount++;
+        const payload = JSON.parse(body);
+        seenEfforts.push(payload.reasoning_effort);
+        if (callCount === 1) {
+          res.setHeader("Content-Type", "text/event-stream");
+          let emitted = 0;
+          const timer = setInterval(() => {
+            if (res.destroyed || res.writableEnded) {
+              clearInterval(timer);
+              abortedFirstStream = true;
+              return;
+            }
+            emitted++;
+            res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "analyze step ".repeat(5) } }] })}\n\n`);
+            if (emitted >= 20) {
+              clearInterval(timer);
+              res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: op === "evolve" ? '{"changes":[]}' : '{"code":"late"}' }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+            }
+          }, 5);
+          res.on("close", () => { clearInterval(timer); abortedFirstStream = true; });
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        const content = op === "evolve" ? '{"changes":[]}' : JSON.stringify({ code: "converged", decision: "done" });
+        res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      });
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeRuntime({
+        root, op, task: "optimize", code: "base", history: "",
+        model: "scripted", max_tokens: 4096, max_turns: 1, max_reasoning_chars: 120,
+        reasoning_effort: "high", remaining_model_calls: 4,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        feedback: { valid: true, score: 1 },
+        pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+      });
+      assert.equal(out.runtime_error, undefined);
+      assert.equal(callCount, 2);
+      assert.equal(abortedFirstStream, true);
+      assert.deepEqual(seenEfforts, ["high", "low"]);
+      if (op === "evolve") assert.deepEqual(out.applied, []);
+      else assert.equal(out.code, "converged");
+      const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(trace.some(row => row.kind === "reasoning_budget_cap" && row.scope === op), true);
+    } finally {
+      server.close();
+    }
+  }
+});
+
+test("propose can invoke subagent consult when offered and respects allow_consult=false or empty offer", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-propose-consult-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect("add", "subagent", "auditor", "Check edge cases in the candidate.", "Audit candidate", undefined, undefined, { layer: "L4" });
+  let step = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      step++;
+      const payload = JSON.parse(body);
+      const isConsult = payload.messages?.[0]?.content?.includes("Check edge cases");
+      const content = isConsult
+        ? "Add bounds check on empty input."
+        : step === 1
+          ? JSON.stringify({ action: { op: "consult", name: "auditor", question: "Any edge case bugs?" } })
+          : JSON.stringify({ code: "checked_candidate", decision: "Audited first" });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = {
+      root, op: "propose", task: "optimize", code: "int f(){return 0;}", history: "",
+      model: "scripted", max_tokens: 256, max_turns: 4, remaining_model_calls: 6,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    };
+    const allowed = await invokeRuntime({ ...base, allow_consult: true });
+    assert.equal(allowed.code, "checked_candidate");
+    assert.deepEqual(allowed.used, ["subagent/auditor@v1"]);
+    assert.equal(allowed.receipts[0]?.receipt?.answer, "Add bounds check on empty input.");
+
+    step = 0;
+    const denied = await invokeRuntime({ ...base, allow_consult: false });
+    assert.equal(denied.code, "checked_candidate");
+    assert.equal(denied.receipts[0]?.receipt?.error, "unsupported action");
+  } finally {
+    server.close();
+  }
+});
