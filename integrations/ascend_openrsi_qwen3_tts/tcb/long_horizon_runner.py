@@ -213,7 +213,20 @@ class LongHorizonRunner:
             self.layout.checkout_commit(parent_commit)
 
             agent_started = time.monotonic()
-            proposal = proposer.propose(self.ledger, self.layout, continuation_hint or self._build_continuation_hint("next proposal"))
+            try:
+                proposal = proposer.propose(self.ledger, self.layout, continuation_hint or self._build_continuation_hint("next proposal"))
+            except Exception:
+                self.ledger.cost_accounting["agent_sec"] += time.monotonic() - agent_started
+                failure_usage = getattr(proposer, "failed_usage", {})
+                for key in ("model_calls", "input_tokens", "output_tokens"):
+                    self.ledger.cost_accounting[key] += failure_usage.get(key, 0)
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.last_status = "agent_proposal_failed"
+                self.ledger.halted_reason = "agent_proposal_failed"
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self._publish_feedback(round_dir, failure="agent_proposal_failed")
+                self._save_ledger()
+                raise
             self.ledger.cost_accounting["agent_sec"] += time.monotonic() - agent_started
             if self.config.max_model_calls is not None and "model_calls" not in proposal.usage:
                 raise ValueError("model call budget requires agent usage reporting")

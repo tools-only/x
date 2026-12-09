@@ -1082,3 +1082,108 @@ def test_model_budget_overrun_rolls_back_before_evaluation(tmp_path):
     assert ledger.halted_reason == "model_call_budget_exhausted"
     assert ledger.cost_accounting["model_calls"] == 2
     assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 0\n"
+
+
+def test_cognitive_proposer_real_node_two_rounds_with_scripted_provider(tmp_path):
+    import shutil
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from integrations.ascend_openrsi_qwen3_tts.tcb.cognitive_proposer import OpenRSICognitiveProposer
+
+    if not shutil.which("node"):
+        pytest.skip("Node required for cognitive runtime")
+    source = tmp_path / "source" / "sglang"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("value = 0\n", encoding="utf-8")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": source})
+    replies = iter([
+        {"action": {"op": "repo_write", "path": "sglang/__init__.py", "content": "value = 1\n"}},
+        {"decision": "speed up scheduler", "code": "workspace-edits"},
+        {"action": {"op": "repo_write", "path": "sglang_omni/models/qwen3_asr/model.py", "content": "bad\n"}},
+        {"action": {"op": "repo_write", "path": "sglang/__init__.py", "content": "value = 2\n"}},
+        {"decision": "second candidate", "code": "workspace-edits"},
+    ])
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(body)
+            content = json.dumps(next(replies)).encode()
+            events = [
+                {"choices": [{"index": 0, "delta": {"content": content.decode()}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 7, "completion_tokens": 3}},
+            ]
+            payload = ("".join("data: " + json.dumps(event) + "\n\n" for event in events) + "data: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(
+            max_rounds=2, scope_profile="full_stack", min_sealed_improvement_ratio=1.0))
+        with OpenRSICognitiveProposer(model="scripted", api_base=f"http://127.0.0.1:{server.server_port}",
+                scope_profile="full_stack", target_python=sys.executable, max_calls_per_round=8, timeout_sec=30) as proposer:
+            ledger = runner.run(proposer,
+                eval_dev_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.3),
+                eval_sealed_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.2))
+        assert ledger.rounds_completed == 2
+        assert ledger.best_commit != initial
+        experiments = layout.load_experiments()
+        assert [record.retained for record in experiments] == [True, False]
+        assert experiments[0].candidate_commit == ledger.best_commit
+        assert experiments[1].candidate_commit is None
+        assert experiments[1].failure_signature != "scope_invalid"
+        assert json.loads((layout.artifacts_dir / "round_0001" / "public_feedback.json").read_text())["retained"] is True
+        assert json.loads((layout.artifacts_dir / "round_0002" / "public_feedback.json").read_text())["retained"] is False
+        assert ledger.cost_accounting["model_calls"] >= 4
+        assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 1\n"
+        assert any("path outside candidate scope" in str(item) for item in json.loads(
+            (layout.artifacts_dir / "round_0002" / "cognitive_response.json").read_text())["receipts"])
+        assert "sglang/__init__.py" in layout.source_diff_path.read_text()
+        assert len(seen) >= 4
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def test_cognitive_proposer_failure_accounts_attempt_and_rolls_back(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.cognitive_proposer import OpenRSICognitiveProposer
+
+    source = tmp_path / "source" / "sglang"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("value = 0\n", encoding="utf-8")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": source})
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
+    proposer = OpenRSICognitiveProposer(model="scripted", api_base="http://127.0.0.1:1",
+        scope_profile="full_stack", target_python=sys.executable)
+
+    def failed_exchange(_request):
+        (layout.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n", encoding="utf-8")
+        attempt = layout.root_dir / "harness" / "runtime-attempt.json"
+        attempt.parent.mkdir(parents=True, exist_ok=True)
+        attempt.write_text(json.dumps({"model_calls": 2, "usage": [
+            {"prompt_tokens": 7, "completion_tokens": 3}]}), encoding="utf-8")
+        raise TimeoutError("provider timed out")
+
+    proposer._exchange = failed_exchange
+    with pytest.raises(TimeoutError, match="provider timed out"):
+        runner.run(proposer, eval_dev_fn=lambda *_: pytest.fail("Dev must not run"),
+            eval_sealed_fn=lambda *_: pytest.fail("Sealed must not run"))
+    saved = json.loads(runner.ledger_path.read_text(encoding="utf-8"))
+    assert saved["cost_accounting"]["model_calls"] == 2
+    assert saved["cost_accounting"]["input_tokens"] == 7
+    assert saved["halted_reason"] == "agent_proposal_failed"
+    assert layout.current_commit() == initial
+    assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 0\n"

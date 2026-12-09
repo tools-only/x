@@ -10,6 +10,8 @@ export const isExecutablePolicy = (body: string) => body.trimStart().startsWith(
 export async function evaluateDomainPolicy(input: {
   body: string; source: ExactRef; eventId: number; view: LoopView;
   statePath: string; eligible: ExactRef[]; bounds: HostBounds;
+  eventKind?: "activated" | "tools_completed" | "unit_closed" | "scope_changed";
+  onPolicy?: (policy: import("./layered_orchestration_contract.ts").Policy) => void;
 }): Promise<EffectivePolicy> {
   const previous = existsSync(input.statePath) ? JSON.parse(readFileSync(input.statePath, "utf8")) as {
     source: ExactRef; eventId: number; state: Json;
@@ -18,11 +20,12 @@ export async function evaluateDomainPolicy(input: {
     throw Error("domain policy event already evaluated");
   const compiled = await compilePolicy(input.body);
   const initialize = previous?.source.hash !== input.source.hash;
-  const evaluation = { compiled, event: { id: input.eventId, kind: initialize ? "activated" as const : "pass_closed" as const },
+  const evaluation = { compiled, event: { id: input.eventId, kind: initialize ? "activated" as const : input.eventKind ?? "pass_closed" as const },
     state: initialize ? null : previous!.state, initialize, view: input.view };
   // Domain runtimes start a fresh worker at each boundary; allow its startup overhead.
   const evaluated = { result: validateResult(await policyWorker({ op: "evaluate", input: evaluation }, 2000)) };
   const policy = evaluated.result.policy;
+  input.onPolicy?.(policy);
   // Omission inherits the domain working set; explicit [] still deselects it.
   // Keep ARC's shared resolver and its pinned dependency semantics unchanged.
   const names = (kind: ExactRef["kind"]) => input.eligible.filter(ref => ref.kind === kind).map(ref => ref.name);

@@ -19,6 +19,7 @@ from .long_horizon_runner import CandidateProposal, LongHorizonConfig, LongHoriz
 from .sealed_evaluator import evaluate_protocol, load_b0_baseline
 from .workspace_layout import OpenRSIWorkspaceLayout, discover_package_sources, discover_package_versions
 from .public_feedback import failure_family
+from .cognitive_proposer import OpenRSICognitiveProposer
 
 
 class SubprocessAgentProposer:
@@ -81,7 +82,13 @@ def main() -> None:
     run.add_argument("--model-dir", required=True, help="Frozen model directory covered by the SHA-256 manifest")
     run.add_argument("--base-url", default="http://127.0.0.1:18085")
     run.add_argument("--server-command", required=True)
-    run.add_argument("--agent-command", required=True)
+    run.add_argument("--proposer", choices=("subprocess", "cognitive"), default="subprocess")
+    run.add_argument("--agent-command", help="JSON argv for the subprocess proposer")
+    run.add_argument("--model", help="Model identifier for the cognitive proposer")
+    run.add_argument("--api-base", help="OpenAI-compatible model endpoint for the cognitive proposer")
+    run.add_argument("--agent-max-tokens", type=int, default=4096)
+    run.add_argument("--agent-calls-per-round", type=int, default=12)
+    run.add_argument("--agent-timeout-sec", type=int, default=300)
     run.add_argument("--target-python", default=sys.executable)
     run.add_argument("--server-cwd", help="Server launch directory (defaults to the candidate overlay)")
     run.add_argument("--max-rounds", type=int, default=100)
@@ -122,7 +129,11 @@ def main() -> None:
             parser.error(";".join(missing))
         prompts = load_seed_tts_en_parquet(args.dataset)
         baseline = load_b0_baseline(args.b0_baseline)
-        server_command, agent_command = json.loads(args.server_command), json.loads(args.agent_command)
+        server_command = json.loads(args.server_command)
+        if args.proposer == "subprocess" and not args.agent_command:
+            parser.error("--agent-command is required for the subprocess proposer")
+        if args.proposer == "cognitive" and (not args.model or not args.api_base):
+            parser.error("--model and --api-base are required for the cognitive proposer")
         packages = list(stack["editable_packages"])
         if not packages:
             parser.error("no editable packages in stack manifest")
@@ -150,9 +161,20 @@ def main() -> None:
             max_rounds=args.max_rounds, max_wall_sec=args.max_wall_sec, scope_profile=args.scope_profile,
             max_npu_sec=args.max_npu_sec, max_model_calls=args.max_model_calls,
             b0_calibration_cv=baseline.get("cv")))
-        ledger = runner.run(SubprocessAgentProposer(agent_command, args.target_python),
-            eval_dev_fn=lambda candidate, round_dir: evaluate(candidate, sealed=False),
-            eval_sealed_fn=lambda candidate, diff, round_dir: evaluate(candidate, sealed=True, ledger=runner.ledger))
+        if args.proposer == "cognitive":
+            proposer = OpenRSICognitiveProposer(model=args.model, api_base=args.api_base,
+                scope_profile=args.scope_profile, target_python=args.target_python,
+                max_tokens=args.agent_max_tokens, max_calls_per_round=args.agent_calls_per_round,
+                timeout_sec=args.agent_timeout_sec, max_model_calls=args.max_model_calls)
+        else:
+            proposer = SubprocessAgentProposer(json.loads(args.agent_command), args.target_python)
+        try:
+            ledger = runner.run(proposer,
+                eval_dev_fn=lambda candidate, round_dir: evaluate(candidate, sealed=False),
+                eval_sealed_fn=lambda candidate, diff, round_dir: evaluate(candidate, sealed=True, ledger=runner.ledger))
+        finally:
+            if isinstance(proposer, OpenRSICognitiveProposer):
+                proposer.close()
         print(json.dumps(ledger.to_dict(), indent=2))
 
 

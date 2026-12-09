@@ -70,3 +70,33 @@
 - Implementation: the runner persists summarized Dev/Sealed metrics, stage profile, failure family, B0 coefficient of variation and measured call/elapsed costs. The prompt passes the last public summaries, and the model-call budget requires reported usage. In `full_stack`, small or noisy gains require exactly the frozen three seeds for both modes, full request coverage, per-repetition WER under the absolute limit, and both mean and median throughput above B0. The evaluator's aggregate `valid` remains authoritative for its other gates. Individual repetition records do not contain a complete waveform/latency guard verdict, so this extra check must not be described as per-repetition proof of every hard gate.
 - Bounded verification: Windows Python 3.12, 61 OpenRSI offline tests passed, including budget, public-feedback redaction and small-gain negative cases. `node tools/check_core_boundaries.mjs` and `git diff --check` passed. This proves local function and scripted loop wiring only.
 - Autonomous adoption and net benefit: unverified. No real provider, 910B3 device, official SeedTTS calibration or measured NPU improvement was run. Next check: compare matched-budget real agent loops with and without the microkernel after isolated B0 calibration, recording prompt consumption, actual edits, gate outcomes and total agent plus NPU cost. Deferred B/C/D continuity and communication questions remain open.
+
+## 2026-12-09 Cognitive microkernel adapter and last-mile verification
+
+- Opportunity and falsifiable claim: the multi-package overlay and bounded ratchet still needed a domain adapter so the shared cognitive microkernel could inspect and edit the OpenRSI workspace through the same scope and import controls. A real Node JSONL bridge should make `settle -> optional evolve -> propose` reachable, while an actual Git status check should reject a `workspace-edits` submission that produced no candidate diff. The claim is refuted if the bridge edits a protected path, silently runs an installed package, promotes the rejected round, or accepts an empty candidate.
+- Implementation: copied the domain-neutral kernel from `integrate_arc_frontier_features` at source SHA `e70a70ae8734f3f4a37ef08ff0ca44fc75a1c2a6`; added `cognitive_runtime.ts` with OpenRSI path policy and native `repo_search`, `repo_read`, `repo_patch`, `repo_write`, and syntax-check actions; added `OpenRSICognitiveProposer` and `run-loop --proposer cognitive`. The proposer passes prior public feedback and profile data, settles the previous round once, bounds cumulative model calls, and records response receipts and usage. Submission now checks actual `git status`, not merely whether an edit action was attempted.
+- Bounded verification: Windows Python 3.12, scripted OpenAI-compatible SSE provider, real Node `--serve`, and Python `LongHorizonRunner` completed two rounds. The first `sglang` edit was retained. In the second round, the protected `qwen3_asr` write action was refused; a subsequent allowed edit was submitted but did not improve the incumbent and was rolled back. A failing proposer attempt preserves the model call and token count, records the stop, and restores the incumbent. The full OpenRSI suite passed with 63 tests; 13 focused Node tests passed. Type checking with ES2023 and `allowImportingTsExtensions`, `node tools/check_core_boundaries.mjs`, and `git diff --check` passed. The separate `arc_thin_kernel` test group currently fails on `NativeRuntime.registryComponents` accessing undefined `host.self`, including with the pre-port shared file; no claim of complete Node regression coverage is made.
+- Evidence boundary: functional correctness and local full-chain reachability are verified with a scripted provider. Autonomous adoption, official SeedTTS evaluation, 910B3 behavior, and net performance benefit remain unverified. The next authorized experiment is an isolated 910B3 B0 calibration followed by matched-budget runs with and without the cognitive proposer, recording actual edits, gate outcomes, model cost, NPU time, and retained speedup.
+
+### Cognitive proposer startup
+
+After `init-workspace` and `verify-overlay`, run the cognitive loop with an OpenAI-compatible endpoint:
+
+```bash
+python -m integrations.ascend_openrsi_qwen3_tts.tcb.cli run-loop \
+  --workspace-root /data/rsi_runs/qwen3_tts_06b_r1 \
+  --b0-baseline /data/rsi_runs/qwen3_tts_06b_r1/B0_baseline.json \
+  --scope-profile full_stack \
+  --dataset /sealed_data/seedtts_en.parquet \
+  --asr-url http://127.0.0.1:18086 \
+  --sha256-manifest /sealed_data/sha256_manifest.json \
+  --model-dir /sealed_models/qwen3_tts_06b \
+  --server-command '["<your_sglang_omni_launch_argv>..."]' \
+  --proposer cognitive \
+  --model <model-id> \
+  --api-base http://127.0.0.1:<provider-port> \
+  --target-python $(which python) \
+  --max-rounds 100 --max-wall-sec 86400 --max-model-calls 240
+```
+
+The endpoint must be configured through the normal provider credential mechanism. The server and target Python must use the isolated environment; the runtime injects `PYTHONDONTWRITEBYTECODE=1` and prepends the clean candidate overlay for each evaluation.

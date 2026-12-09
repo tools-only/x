@@ -1,13 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type FactKind = "confirmed" | "failure" | "constraint" | "refuted";
+export type FactKind = "confirmed" | "failure" | "constraint" | "refuted" | "hypothesis";
 export type FactRecord = {
   scope: string;
   kind: FactKind;
   key: string;
   text: string;
   step: number;
+  sourceRef?: string;
+  refutes?: string[];
+  evidenceRefs?: string[];
   metadata?: Record<string, unknown>;
 };
 
@@ -36,13 +39,18 @@ export class FactLedger {
       && (options.kinds === undefined || options.kinds.includes(item.kind))).map(item => ({ ...item }));
   }
   render(options: { scope?: string; kinds?: FactKind[]; maxChars?: number } = {}): string {
-    const selected = this.list(options).slice(-4);
+    const priority: Record<FactKind, number> = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
+    const selected = this.list(options).sort((a, b) => priority[a.kind] - priority[b.kind] || b.step - a.step);
     if (!selected.length) return "";
     const maxChars = Math.max(0, options.maxChars ?? 1200);
     const heading = "FACT INDEX (see source receipts for full evidence):\n";
     const perEntry = Math.max(0, Math.floor((maxChars - heading.length - selected.length) / selected.length));
-    const lines = selected.map(item =>
-      `[${item.kind} ${item.scope}/${item.key} @${item.step}] ${item.text}`.slice(0, perEntry));
+    const lines = selected.map(item => {
+      const refs = [item.sourceRef, ...(item.evidenceRefs ?? []), ...(item.refutes ?? []).map(ref => `refutes=${ref}`)].filter(Boolean).join(" ");
+      const prefix = `[${item.kind} ${item.scope}/${item.key} @${item.step}] `;
+      const suffix = refs ? ` (${refs})` : "";
+      return (prefix + item.text.slice(0, Math.max(0, perEntry - prefix.length - suffix.length)) + suffix).slice(0, perEntry);
+    });
     return (heading + lines.join("\n")).slice(0, maxChars);
   }
 }

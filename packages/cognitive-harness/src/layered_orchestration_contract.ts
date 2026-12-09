@@ -2,6 +2,14 @@ export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, Act
 import type { Json, ExactRef, ActionGuards, EvolutionControl, Policy, PolicyResult } from "./layered_orchestration_abi.js";
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
+export const WORKFLOW_FORMAT = "workflow-ts-v1";
+export const TOOL_ROLES = ["digest", "checker", "preflight", "sensor", "invariant", "probe"] as const;
+export type ToolRole = (typeof TOOL_ROLES)[number];
+export function isWorkflowSource(body: string): boolean { return body.trimStart().startsWith(`// ${WORKFLOW_FORMAT}`); }
+export function isSensorRole(role: unknown): boolean { return role === "sensor" || role === "digest"; }
+export function isInvariantRole(role: unknown): boolean { return role === "invariant" || role === "preflight" || role === "checker"; }
+export function isProbeRole(role: unknown): boolean { return !role || role === "probe"; }
+export function isAutoRole(role: unknown): boolean { return isSensorRole(role) || isInvariantRole(role); }
 export const SOURCE_BYTES = 12 * 1024;
 export const STATE_BYTES = 8 * 1024;
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
@@ -51,7 +59,7 @@ export function validateResult(raw: unknown): PolicyResult {
   const policy = fields(result.policy, "policy", ["use", "flow", "guards", "evolution", "controls"]);
   const use = fields(policy.use, "use", ["prompt", "skill", "memory", "tools", "subagent"]);
   const flow = fields(policy.flow, "flow", ["onSettle", "maxActionsPerPass"]);
-  if (flow.onSettle !== "inherit" && flow.onSettle !== "continue" && flow.onSettle !== "settle") return invalid("onSettle");
+  if (!["inherit", "continue", "settle", "stop"].includes(String(flow.onSettle))) return invalid("onSettle");
   const cap = flow.maxActionsPerPass;
   if (cap !== undefined && (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1)) return invalid("maxActionsPerPass");
   for (const key of ["prompt", "skill", "memory"]) names(use[key], key);
@@ -78,12 +86,13 @@ export function validateResult(raw: unknown): PolicyResult {
     names(guards.preflightTools, "guards.preflightTools");
   }
   if (policy.evolution !== undefined) {
-    const evolution = fields(policy.evolution, "evolution", ["everyNUnits", "onEvents", "maxRounds"]);
+    const evolution = fields(policy.evolution, "evolution", ["mode", "everyNUnits", "onEvents", "maxRounds"]);
+    if (evolution.mode !== undefined && !["in_task", "on_events", "periodic"].includes(String(evolution.mode))) return invalid("evolution.mode");
     for (const key of ["everyNUnits", "maxRounds"] as const) {
       const value = evolution[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 10000)) return invalid(`evolution.${key}`);
     }
-    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low)$/);
+    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low|improved|model_failure)$/);
   }
   if (policy.controls !== undefined) fields(policy.controls, "controls", Object.keys(policy.controls as object));
   return { state: result.state, policy: policy as unknown as Policy };
