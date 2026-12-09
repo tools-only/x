@@ -94,6 +94,7 @@ class LongHorizonRunner:
         self._round_sealed: EvalResult | None = None
         self._round_dev_sec = 0.0
         self._round_sealed_sec = 0.0
+        self._round_parent_profile: dict[str, Any] | None = None
 
         if self.ledger_path.is_file():
             self.ledger = ContinuationLedger.from_dict(json.loads(self.ledger_path.read_text(encoding="utf-8")))
@@ -135,6 +136,16 @@ class LongHorizonRunner:
                     "diff_hash": diff_hash,
                     "b0_calibration_cv": self.ledger.public_feedback.get("b0_calibration_cv"),
                     "cost": {"dev_sec": self._round_dev_sec, "sealed_sec": self._round_sealed_sec}}
+        if self._round_sealed is None and self._round_dev is None:
+            feedback["unit_outcome_compat"] = {"valid": False, "score": 0.0, "failures": 1,
+                "failureSignature": failure_family(failure)}
+        current = (self._round_sealed or self._round_dev)
+        if current and current.profile_summary and self._round_parent_profile:
+            profile = current.profile_summary.to_dict()
+            feedback["stage_delta_pct_points"] = {
+                key: round(profile[key] - self._round_parent_profile[key], 3)
+                for key in ("stage0_frontend_pct", "stage1_talker_pct", "stage2_vocoder_pct", "host_dispatch_gap_pct")
+            }
         _atomic_write_json(round_dir / "public_feedback.json", feedback)
         self.ledger.public_feedback = feedback
         if not retained:
@@ -209,6 +220,7 @@ class LongHorizonRunner:
             round_dir.mkdir(parents=True, exist_ok=True)
             self._round_dev = self._round_sealed = None
             self._round_dev_sec = self._round_sealed_sec = 0.0
+            self._round_parent_profile = self._last_profile.to_dict() if self._last_profile else None
             parent_commit = self.ledger.best_commit
             self.layout.checkout_commit(parent_commit)
 

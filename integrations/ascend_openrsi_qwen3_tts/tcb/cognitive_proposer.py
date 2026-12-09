@@ -135,18 +135,20 @@ class OpenRSICognitiveProposer:
             if last is None:
                 raise RuntimeError("missing experiment for unsettled round")
             retained = feedback.get("retained") is True
+            measured = (feedback.get("sealed") or feedback.get("dev") or feedback).get("unit_outcome_compat", {})
             result = exchange("settle", feedback={
                 "iteration": ledger.rounds_completed - 1, "round_idx": ledger.rounds_completed,
-                "candidate": last.diff_hash, "valid": retained,
+                "candidate": last.diff_hash, "valid": measured.get("valid", False),
                 "improved": retained, "score_record_improved": retained,
-                "score": last.sealed_speedup if retained else 0.0,
+                "score": measured.get("score", 0.0),
                 "relative_score": last.sealed_speedup if retained else 0.0,
+                "unit_outcome_compat": measured,
                 "metrics": {"dev": feedback.get("dev"), "sealed": feedback.get("sealed"),
                             "profile_summary": ledger.latest_profile},
-                "validation_diagnostic": feedback.get("failure_signature") or ledger.last_status,
-                "failure_signature": feedback.get("failure_signature"),
+                "validation_diagnostic": feedback.get("failure_signature") or ("promoted" if retained else "no_speedup"),
+                "failure_signature": measured.get("failureSignature") or feedback.get("failure_signature"),
             }, pass_result={"pass": ledger.rounds_completed, "max_iterations": ledger.max_rounds,
-                "executed": 1, "new_states": int(retained), "failures": int(not retained),
+                "executed": 1, "new_states": int(retained), "failures": int(not measured.get("valid", False)),
                 "surprises": 0, "completed": False, "no_progress": not retained,
                 "facts": [f"retained={retained}", f"failure={failure_family(last.failure_signature)}"]})
             if result.get("review_schedule", {}).get("scheduled") and remaining > 1:

@@ -41,9 +41,12 @@ function adapter(request: OpenRSIRequest): DomainAdapter {
     closeUnit: raw => {
       const r = raw as OpenRSIRequest;
       const f = r.feedback ?? {};
-      return { unitId: Number(r.pass_result?.pass ?? 0), valid: f.valid === true, score: typeof f.score === "number" ? f.score : null,
-        done: false, failures: f.valid === true ? 0 : 1, provenance: "evaluator", summary: String(f.validation_diagnostic ?? ""),
-        failureSignature: String(f.failure_signature ?? ""), domainFacts: { retained: f.score_record_improved === true } } satisfies UnitOutcome;
+      const outcome = f.unit_outcome_compat as Record<string, unknown> | undefined;
+      return { unitId: Number(r.pass_result?.pass ?? 0), valid: outcome?.valid === true, score: typeof outcome?.score === "number" ? outcome.score : null,
+        done: false, failures: typeof outcome?.failures === "number" ? outcome.failures : 1,
+        noProgress: f.score_record_improved !== true, provenance: "evaluator",
+        summary: String(f.validation_diagnostic ?? ""), failureSignature: String(outcome?.failureSignature ?? f.failure_signature ?? ""),
+        domainFacts: { ...(outcome?.domainFacts as Record<string, unknown> | undefined), retained: f.score_record_improved === true } } satisfies UnitOutcome;
     },
     workspaceContext: () => ({ working_repo_dir: request.working_repo_dir, scope_profile: request.scope_profile }),
   };

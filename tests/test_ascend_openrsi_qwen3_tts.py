@@ -1010,6 +1010,7 @@ def test_full_stack_small_gain_requires_sealed_repetitions_and_accounts_agent_co
     assert feedback["b0_calibration_cv"]["streaming"] == 0.01
     assert feedback["dev"]["combined_speedup"] == 1.1
     assert feedback["sealed"]["combined_speedup"] == 1.02
+    assert feedback["sealed"]["unit_outcome_compat"]["valid"] is True
 
 
 def test_full_stack_small_gain_promotes_with_three_sealed_seeds(tmp_path):
@@ -1060,6 +1061,21 @@ def test_agent_prompt_uses_only_public_failure_family(tmp_path):
     assert "hello-secret" not in prompt
     assert "gate_wer" in prompt
     assert failure_family("wer: hidden sample hello-secret") == "gate_wer"
+
+
+def test_public_unit_outcome_redacts_hidden_failure_details():
+    from integrations.ascend_openrsi_qwen3_tts.tcb.public_feedback import summarize_result
+
+    result = _dummy_eval_result(valid=False, speedup=1.01, failure_sig="wer: hidden sample hello-secret")
+    result.unit_outcome_compat = {
+        "valid": False, "score": 0.0, "failures": 1,
+        "failureSignature": "wer: hidden sample hello-secret",
+        "domainFacts": {"combined_speedup": 1.01, "hidden_prompt": "hello-secret"},
+    }
+    public = summarize_result(result)
+    assert public["unit_outcome_compat"]["failureSignature"] == "gate_wer"
+    assert public["unit_outcome_compat"]["domainFacts"] == {"combined_speedup": 1.01}
+    assert "hello-secret" not in json.dumps(public)
 
 
 def test_model_budget_overrun_rolls_back_before_evaluation(tmp_path):
@@ -1145,6 +1161,11 @@ def test_cognitive_proposer_real_node_two_rounds_with_scripted_provider(tmp_path
         assert experiments[1].failure_signature != "scope_invalid"
         assert json.loads((layout.artifacts_dir / "round_0001" / "public_feedback.json").read_text())["retained"] is True
         assert json.loads((layout.artifacts_dir / "round_0002" / "public_feedback.json").read_text())["retained"] is False
+        first_feedback = json.loads((layout.artifacts_dir / "round_0001" / "public_feedback.json").read_text())
+        second_feedback = json.loads((layout.artifacts_dir / "round_0002" / "public_feedback.json").read_text())
+        assert first_feedback["sealed"]["unit_outcome_compat"]["score"] == 1.2
+        assert second_feedback["dev"]["unit_outcome_compat"]["valid"] is True
+        assert second_feedback["stage_delta_pct_points"]["stage1_talker_pct"] == 0.0
         assert ledger.cost_accounting["model_calls"] >= 4
         assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 1\n"
         assert any("path outside candidate scope" in str(item) for item in json.loads(
