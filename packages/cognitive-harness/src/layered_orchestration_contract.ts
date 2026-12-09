@@ -2,6 +2,14 @@ export type { Json, ComponentKind, ExactRef, LoopEvent, PassFacts, LoopView, Act
 import type { Json, ExactRef, ActionGuards, EvolutionControl, Policy, PolicyResult } from "./layered_orchestration_abi.js";
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
+export const WORKFLOW_FORMAT = "workflow-ts-v1";
+export const TOOL_ROLES = ["digest", "checker", "preflight", "sensor", "invariant", "probe"] as const;
+export type ToolRole = (typeof TOOL_ROLES)[number];
+export function isWorkflowSource(body: string): boolean { return body.trimStart().startsWith(`// ${WORKFLOW_FORMAT}`); }
+export function isSensorRole(role: unknown): boolean { return role === "sensor" || role === "digest"; }
+export function isInvariantRole(role: unknown): boolean { return role === "invariant" || role === "preflight" || role === "checker"; }
+export function isProbeRole(role: unknown): boolean { return !role || role === "probe"; }
+export function isAutoRole(role: unknown): boolean { return isSensorRole(role) || isInvariantRole(role); }
 export const SOURCE_BYTES = 12 * 1024;
 export const STATE_BYTES = 8 * 1024;
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;

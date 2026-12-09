@@ -547,7 +547,7 @@ test("Evolve surfaces usage counts, blocks blind revision of unexercised skills,
     await invoke({ op: "settle", feedback: { valid: true, score: 0.5 }, pass_result: { pass: 1, max_iterations: 5, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] } });
 
     mode = "bad_revise";
-    const blockedRevise = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
+    const blockedRevise = await invoke({ op: "evolve", enforce_usage_for_revise: "always", feedback: { valid: true, score: 0.5 } });
     assert.match(seenPrompts[0], /skill\/playbook v1; active; uses=0 \(unexercised; shown=1\)/);
     assert.match(String(blockedRevise.runtime_error), /cannot revise unexercised skill\/playbook/);
     assert.equal(new LayeredComponents(components.root).current("skill", "playbook")?.hash, skill.hash);

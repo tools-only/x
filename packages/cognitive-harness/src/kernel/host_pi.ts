@@ -16,7 +16,8 @@ import { reviewPolicy, type ReviewPolicy } from "./legacy_review_policy.ts";
 import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
-import { POLICY_FORMAT, type EffectivePolicy, type ExactRef, type LoopView } from "../layered_orchestration_contract.ts";
+import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView } from "../layered_orchestration_contract.ts";
+import { renderWorldState } from "./world_state.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 
 const WORK_LIMIT = 128 * 1024;
@@ -121,15 +122,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const pythonBindings = () => prime[0] ? components.list("tool").filter(item => eligible(item) && item.status !== "probation" && toolSelected(item))
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
-  const runRole = async (role: "digest" | "checker", args: Record<string, unknown>, sequence: number) => {
+  const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
     latestRole = undefined;
-    for (const item of components.list("tool").filter(tool => eligible(tool) && roleOf(tool) === role
+    const wantSensor = isSensorRole(role);
+    for (const item of components.list("tool").filter(tool => eligible(tool)
+      && (wantSensor ? isSensorRole(roleOf(tool)) : (roleOf(tool) === "checker" || roleOf(tool) === "invariant"))
       && (!activePolicy || activePolicy.use.tools.componentAllow.some(ref => ref.name === tool.name && ref.version === tool.version)))) {
       const checked = await python.run({ invoke: { name: item.name, source: item.body, args } },
         async () => ({ error: "host access is disabled during automatic tool checks" }));
       const output = checked.result.value;
-      const valid = !checked.result.error && (role === "digest" ? output && typeof output === "object" && !Array.isArray(output)
+      const valid = !checked.result.error && (wantSensor ? output && typeof output === "object" && !Array.isArray(output)
         : output && typeof output === "object" && typeof output.done === "boolean"
           && (output.progress === undefined || typeof output.progress === "number" && Number.isFinite(output.progress))
           && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
@@ -137,7 +140,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), witness: error });
       if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
       else if (item.status === "probation") components.markStatus("tool", item.name, "confirmed");
-      if (valid && role === "digest") system.continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(output), system.log.list().at(-1)?.seq ?? 0);
+      if (valid && wantSensor) {
+        const lastSeq = system.log.list().at(-1)?.seq ?? 0;
+        system.continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(output), lastSeq);
+        system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "observation", payload: { component: item, output } }]);
+      }
       latestRole = { sequence, role, tool: item.name, version: item.version, status: valid ? "ok" : "error",
         ...(valid ? { output } : { error }) };
       writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(latestRole) + "\n", { flag: "a" });
@@ -248,7 +255,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 const previous = components.current("tool", name);
                 if (previous) throw new Error("revise existing tools with reflect_component in ADAPT");
                 const role = request.role == null ? undefined : String(request.role);
-                if (role && !["digest", "checker", "preflight"].includes(role)) throw new Error("invalid tool role");
+                if (role && !(TOOL_ROLES as readonly string[]).includes(role)) throw new Error("invalid tool role");
                 const item = await system.publishWorkspace(request);
                 components.recordChange("tool", name, cycle, cycle);
                 recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: "define" });
@@ -311,15 +318,37 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!eligible(item) || item?.status === "probation") throw new Error(`${kind}/${name} is not active`);
     return item;
   };
-  const consult = async (name: string, question: string, signal?: AbortSignal, ctx: any = consultContext) => {
+  const consult = async (
+    name: string,
+    question: string,
+    signal?: AbortSignal,
+    ctx: any = consultContext,
+    slices?: { memories?: string[]; skills?: string[]; tools?: string[] },
+  ) => {
     if (!prime[3]) throw new Error("consult requires P4");
     if (activePolicy && !activePolicy.use.subagent.offer.some(ref => ref.name === name)) throw new Error("subagent is not offered by the active policy");
     const role = active("subagent", name);
     if (!ctx?.model) throw new Error("no selected model for consult");
+    const sliceTexts: string[] = [];
+    for (const mName of slices?.memories ?? []) {
+      const m = components.current("memory", mName);
+      if (eligible(m) && m) {
+        components.recordRead("memory", m.name, cycle, cycle);
+        sliceTexts.push(`[SLICED L2 memory/${m.name}@v${m.version}]\n${m.body}`);
+      }
+    }
+    for (const sName of slices?.skills ?? []) {
+      const s = components.current("skill", sName);
+      if (eligible(s) && s) {
+        components.recordRead("skill", s.name, cycle, cycle);
+        sliceTexts.push(`[SLICED L3 skill/${s.name}@v${s.version}]\n${s.body}`);
+      }
+    }
+    const slicedPrompt = sliceTexts.length ? `${role.body}\n\n${sliceTexts.join("\n\n")}` : role.body;
     let usageRecorded = false;
     try {
       const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
-        systemPrompt: role.body, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
+        systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
       } as any, { signal } as any).result();
       const answer = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
       const ok = Boolean(answer) && !["error", "aborted"].includes(reply.stopReason);
@@ -383,7 +412,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (request.op === "consult") {
         if (!prime[3]) throw new Error("consult requires P4");
         const data = request.data == null ? "" : `\nAdditional data: ${JSON.stringify(request.data).slice(0, 1000)}`;
-        return { result: await consult(name, `${String(request.question ?? "").slice(0, 500)}${data}`) };
+        return { result: await consult(name, `${String(request.question ?? "").slice(0, 500)}${data}`, undefined, consultContext, {
+          memories: Array.isArray(request.memories) ? request.memories.map(String) : undefined,
+          skills: Array.isArray(request.skills) ? request.skills.map(String) : undefined,
+          tools: Array.isArray(request.tools) ? request.tools.map(String) : undefined,
+        }) };
       }
       throw new Error(`unknown harness op: ${request.op}`);
     } catch (error) { return { error: String(error) }; }
@@ -619,10 +652,46 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const settledTrial = system.trials.current();
         if (settledTrial && settledTrial.status !== "trial") recordProcess({ type: "orchestration_trial", verdict: settledTrial.status,
           kind: settledTrial.kind, name: settledTrial.name, version: settledTrial.version });
-        const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) ? orchestration.body : "");
+        const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
         let scheduledRounds: number | undefined;
         reviewBoundary++;
-        if (orchestration && isExecutablePolicy(orchestration.body)) {
+        if (orchestration && isWorkflowSource(orchestration.body)) {
+          try {
+            let wfEvolve = false;
+            await system.runWorkflow("afterSettle", {
+              outcome: {
+                unitId: system.continuity.snapshot().unitId,
+                valid: !failed && !contradicted,
+                score: typeof receipt.score === "number" ? receipt.score : null,
+                summary: String(receipt.status ?? ""),
+              },
+              handlers: {
+                runTool: async ({ name, args }) => {
+                  const tool = components.current("tool", name);
+                  if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
+                  const checked = await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                    async () => ({ error: "host access disabled during workflow check" }));
+                  return checked.result.error ? { ok: false, error: checked.result.error } : { ok: true, value: checked.result.value };
+                },
+                runAgent: async opts => {
+                  if (!prime[3]) return { ok: false, error: "consult requires P4" };
+                  try {
+                    const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                      memories: opts.memories, skills: opts.skills, tools: opts.tools,
+                    });
+                    return { ok: true, value: { answer: ans } };
+                  } catch (err) {
+                    return { ok: false, error: String(err) };
+                  }
+                },
+                evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
+              },
+            });
+            scheduledRounds = wfEvolve ? 1 : 0;
+          } catch (error) {
+            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+          }
+        } else if (orchestration && isExecutablePolicy(orchestration.body)) {
           try {
             const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
               kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
@@ -637,7 +706,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
                 openUncheckedFindings: 0, noProgressStreak: 0 },
               domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
-                digestActive: components.list("tool").some(item => eligible(item) && roleOf(item) === "digest") } };
+                digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))) } };
             const evaluated = await system.evaluatePolicy({ kind: "unit_closed", id: sequence,
               signals: [...(failed ? ["invalid" as const] : []), ...(contradicted ? ["contradiction" as const] : [])] },
               { source: orchestration, view, bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
@@ -703,16 +772,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object. Orchestration may be a declarative policy (goal, phases, adapt_every, adapt_on_failure, adapt_rounds) or // loop-policy-ts-v1 TypeScript with initialState() and reduce(event,state,view) returning {state,policy}. Policy requires use and flow:{onSettle:'inherit'}. Read view.components to select memory/prompt/skill names, tools.componentAllow and subagent.offer for the phase. Omitted selections inherit eligible components; explicit [] deselects them. Memory/prompt enter context; skill/tool availability still needs invocation. L1 digest/checker automation requires its declared role. L4 TASK consult requires an offered role and host permission; ADAPT cannot consult. evolution sets everyNUnits/onEvents/maxRounds and controls.mode selects EXPLORE, EXPLOIT or REFRAME. Changes govern subsequent public boundaries.",
+    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object (optional role='invariant'|'sensor'|'probe'|'preflight'|'checker'|'digest', readonly=true). Skills/prompts may specify when='invalid_streak>=1'|'no_progress>=2'|'always' for auto-mounting. Orchestration may be // workflow-ts-v1 TypeScript (solveStep/afterSettle), // loop-policy-ts-v1, or declarative policy.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
-      role: Type.Optional(Type.Union([Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"), Type.Literal(""), Type.Null()])),
+      role: Type.Optional(Type.Union([
+        Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"),
+        Type.Literal("sensor"), Type.Literal("invariant"), Type.Literal("probe"),
+        Type.Literal(""), Type.Null(),
+      ])),
+      readonly: Type.Optional(Type.Boolean()),
+      when: Type.Optional(Type.String()),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     async execute(_id, args) {
       try {
-        if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(args.role)))
+        if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
           throw new Error("invalid tool role");
         if (args.op === "retire" && args.kind !== "orchestration") throw new Error("retire is only available for orchestration");
         if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
@@ -722,33 +797,43 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (!prime[2]) throw new Error("orchestration requires P3");
           if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
           const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
-          if (isExecutablePolicy(body)) await compilePolicy(body);
-          else reviewPolicy(body);
-          if (args.op !== "restore" && args.op !== "retire" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, isExecutablePolicy(body) ? POLICY_FORMAT : undefined))
+          if (isWorkflowSource(body)) {
+            await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
+          } else if (isExecutablePolicy(body)) {
+            await compilePolicy(body);
+          } else {
+            reviewPolicy(body);
+          }
+          const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
+          if (args.op !== "restore" && args.op !== "retire" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
             throw new Error("orchestration candidate previously rolled back");
         }
         if (args.kind === "tool") {
           const body = args.op === "restore" ? components.read("tool", args.name, args.version!).body : args.body ?? "";
         }
-        const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore" && !isExecutablePolicy(args.body ?? "")
+        const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore" && !isExecutablePolicy(args.body ?? "") && !isWorkflowSource(args.body ?? "")
           ? compileLoopGraph(parseLoopSpec(args.body ?? ""), loop) : undefined;
         const previousOrchestration = args.kind === "orchestration" ? components.current("orchestration", args.name) : undefined;
         const previousTool = args.kind === "tool" ? components.current("tool", args.name) : undefined;
         const restoredTool = args.kind === "tool" && args.op === "restore"
           ? components.read("tool", args.name, args.version!) : undefined;
         const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
+        const rawOrchBody = restored?.body ?? args.body ?? "";
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
-          : await system.publish({ kind: args.kind as Kind, name: args.name, body: restored?.body ?? args.body ?? "",
+          : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: restored?.summary ?? args.summary ?? "", layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
-            scope: restored?.scope ?? args.scope ?? "run", host: restored?._host,
-            legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(restored?.body ?? args.body ?? "") });
+            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: restored?._host,
+            legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
         system.activate();
         if (item.kind === "tool") {
           const previousHost = (restoredTool ?? previousTool)?._host;
           const role = Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {});
+          const readonlyFlag = Object.hasOwn(args, "readonly")
+            ? (args.readonly === true ? true : undefined)
+            : previousHost?.auto_scope?.readonly;
           components.refreshHostMeta("tool", item.name, { ...previousHost, binding_state: "bound",
             binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
-            auto_scope: { ...previousHost?.auto_scope, role } });
+            auto_scope: { ...previousHost?.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } });
         }
         components.recordChange(item.kind, item.name, cycle, cycle);
         recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
@@ -756,7 +841,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (item.kind === "orchestration" && (!item.retired || loopComponentName === item.name)) {
           latestCompletion = undefined;
           latestMethod = undefined;
-          loop = item.retired ? undefined : isExecutablePolicy(item.body) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
+          loop = item.retired ? undefined : (isExecutablePolicy(item.body) || isWorkflowSource(item.body)) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
           loopComponentName = item.retired ? undefined : item.name;
           if (item.retired) activePolicy = undefined;
         }
@@ -796,33 +881,54 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   pi.registerTool(readTool);
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
-    description: "Ask the selected model for a single, non-acting clean-context perspective using a saved subagent role.",
-    parameters: Type.Object({ name: Type.String(), question: Type.String() }),
+    description: "Ask the selected model for a single, non-acting clean-context perspective using a saved subagent role and optional Harness slices.",
+    parameters: Type.Object({
+      name: Type.String(),
+      question: Type.String(),
+      memories: Type.Optional(Type.Array(Type.String())),
+      skills: Type.Optional(Type.Array(Type.String())),
+      tools: Type.Optional(Type.Array(Type.String())),
+    }),
     async execute(_id, args, signal, _update, ctx) {
-      try { return result(await consult(args.name, args.question, signal, ctx)); }
-      catch (error) { return result(String(error), true); }
+      try {
+        return result(await consult(args.name, args.question, signal, ctx, {
+          memories: args.memories, skills: args.skills, tools: args.tools,
+        }));
+      } catch (error) { return result(String(error), true); }
     },
   });
   pi.on("before_agent_start", async (event, ctx) => {
     consultContext = ctx;
     const active = components.list();
     const scheduleComponent = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-    const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) && !isExecutablePolicy(scheduleComponent!.body) ? scheduleComponent!.body : ""))}`;
-    const injected = active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
+    const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) && !isExecutablePolicy(scheduleComponent!.body) && !isWorkflowSource(scheduleComponent!.body) ? scheduleComponent!.body : ""))}`;
+    const ws = system.worldState();
+    const matchedSkills = system.matchedComponents("skill", ws);
+    const matchedPrompts = system.matchedComponents("prompt", ws);
+    const matchedIds = new Set([...matchedSkills, ...matchedPrompts].map(item => `${item.kind}/${item.name}`));
+    const baseInjected = active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
       && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
+    const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
+    const injected = [...injectedMap.values()];
     const inline = scheduleContext + "\n" + injected
-      .map(item => `${item.kind.toUpperCase()} ${item.name} v${item.version}: ${item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body}`).join("\n");
+      .map(item => {
+        const tag = matchedIds.has(`${item.kind}/${item.name}`) && item.when ? ` [auto-mounted when=${item.when}]` : "";
+        const body = item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body;
+        return `${item.kind.toUpperCase()} ${item.name} v${item.version}${tag}: ${body}`;
+      }).join("\n");
     const candidates = prime[1] ? active.filter(item => item.kind === "memory" && item.status === "probation")
       .map(item => `MEMORY ${item.name} v${item.version} (candidate, verify against current public evidence before use): ${item.body.slice(0, 1800)}${item.body.length > 1800 ? "\n[Truncated; read_component for full body]" : ""}`).join("\n") : "";
     const index = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item))
       .map(item => {
         const role = roleOf(item);
         const mode = item.kind === "tool"
-          ? (role === "digest" ? " [auto-runs on input/receipt]"
-            : role === "checker" || role === "preflight" ? " [auto-runs before submission]"
+          ? (isSensorRole(role) ? " [auto-runs on input/receipt]"
+            : isInvariantRole(role) ? " [auto-runs before submission]"
             : " [callable in python]")
-          : item.kind === "skill" ? " [read_component or harness.run_skill on demand]" : "";
+          : item.kind === "skill"
+            ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [read_component or harness.run_skill on demand]")
+            : "";
         return `${item.kind}/${item.name}@v${item.version}${mode}: ${item.summary}`;
       }).join("\n");
     const latestAdaptPath = resolve(root, "evolution-latest.json");
@@ -851,7 +957,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
       controls.effort ? `effort=${controls.effort}` : "",
     ].filter(Boolean);
-    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    const activeWf = system.activeWorkflow();
+    const wfLine = `\nActive workflow: ${activeWf.name}@v${activeWf.version}${activeWf.isDefault ? " (default)" : ""}`;
+    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the
@@ -953,7 +1061,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (submissionGate.action === "block") {
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification via python before submission", true);
       }
-      const guards = [...components.list("tool").filter(item => roleOf(item) === "preflight" && eligible(item) && item.status !== "probation" && toolSelected(item)),
+      const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
         ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version))];
       if (guards.length && !prime[0]) return result("preflight requires P1", true);
       for (const guard of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {

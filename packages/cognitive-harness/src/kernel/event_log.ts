@@ -4,7 +4,7 @@ import { associateComponentOutcomes, pageProcessEvidence, processResourceBreakdo
 import type { ProcessExposure, ProcessOutcome } from "../process_evidence.ts";
 
 export type Provenance = "evaluator" | "agent_precheck" | "host";
-export type KernelEventKind = "input" | "action" | "receipt" | "unit_outcome" | "bound_use"
+export type KernelEventKind = "input" | "action" | "receipt" | "observation" | "unit_outcome" | "bound_use"
   | "component_exposure" | "component_read" | "publication" | "activation" | "trial" | "review"
   | "compaction" | "usage" | "budget" | "scope_changed";
 export interface KernelEvent {

@@ -5,11 +5,13 @@ import { toCanonicalScope } from "../capability_model.ts";
 import { LayeredComponents, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, normalizeVerifyExpr } from "../arc_layered_components.ts";
 import { componentBodyHash } from "../arc_layered_components.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
-import { POLICY_FORMAT } from "../layered_orchestration_contract.ts";
+import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isWorkflowSource } from "../layered_orchestration_contract.ts";
 import { reviewPolicy } from "./legacy_review_policy.ts";
 import { parseLoopSpec } from "../layered_loop.ts";
+import { compileWorkflow } from "./workflow_runtime.ts";
+import { validateWhenExpr } from "./world_state.ts";
 
-export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
+export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; when?: string; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
 export type ChangeValidationIssue = { index: number; op?: string; kind?: string; name?: string; error: string };
 export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
   objectiveCompleted?: () => boolean;
@@ -122,7 +124,7 @@ export class EvolutionGate {
     if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
     const { kind, layer } = resolved;
     if (typeof change.name !== "string") throw Error("component name is required");
-    if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", "digest", "checker", "preflight"].includes(change.role as string | null)))
+    if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(change.role as string | null)))
       throw Error("invalid tool role");
     if (change.op === "retire") {
       return { item: staged.reflect("retire", kind, change.name), unchanged: false };
@@ -139,15 +141,19 @@ export class EvolutionGate {
       Object.entries(change.verify as Record<string, VerifyRuleInput>).map(([key, value]) => [key, normalizeVerifyExpr(value)])));
     const previousHost = restored?._host ?? staged.current(kind, change.name)?._host;
     const role = Object.hasOwn(change, "role") ? change.role || undefined : previousHost?.auto_scope?.role;
+    const readonlyFlag = Object.hasOwn(change, "readonly")
+      ? (change.readonly === true ? true : undefined)
+      : (previousHost?.auto_scope?.readonly === true ? true : undefined);
     const host = kind === "tool" ? (restored?._host
-      ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role } }
-      : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role }).host) : restored?._host;
+      ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } }
+      : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role, readonly: readonlyFlag }).host) : restored?._host;
+    const when = typeof change.when === "string" ? change.when : restored?.when;
     return gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
       scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
-      summary: restored?.summary ?? String(change.summary ?? ""), verify,
+      summary: restored?.summary ?? String(change.summary ?? ""), verify, when,
       host,
       restoring: change.op === "restore",
-      legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) });
+      legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) && !isWorkflowSource(body) });
   }
 
   async validateChanges(changes: unknown[]): Promise<ChangeValidationIssue[]> {
@@ -192,7 +198,13 @@ export class EvolutionGate {
     if (!resolved.ok) throw new Error("error" in resolved ? resolved.error : "invalid evolution candidate");
     if (!candidate.body.trim()) throw new Error("component body is required");
     if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
-    const format = candidate.kind === "orchestration" && !candidate.legacyOrchestration ? POLICY_FORMAT : undefined;
+    if (candidate.when !== undefined) {
+      const checkedWhen = validateWhenExpr(candidate.when);
+      if (!checkedWhen.ok) throw new Error(`invalid when condition: ${checkedWhen.reason}`);
+    }
+    const format = candidate.kind === "orchestration"
+      ? (isWorkflowSource(candidate.body) ? WORKFLOW_FORMAT : !candidate.legacyOrchestration ? POLICY_FORMAT : undefined)
+      : undefined;
     if (candidate.kind === "orchestration") {
       const completed = this.options.objectiveCompleted?.() ?? false;
       if (!completed) {
@@ -205,10 +217,12 @@ export class EvolutionGate {
     }
     if (candidate.kind === "orchestration" && candidate.legacyOrchestration) {
       if (candidate.body.trimStart().startsWith("{") && ["controls", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(JSON.parse(candidate.body), key)))
-        throw new Error("legacy orchestration controls/guards/use/flow/evolution are unsupported; use // loop-policy-ts-v1 executable policy");
+        throw new Error("legacy orchestration controls/guards/use/flow/evolution are unsupported; use // loop-policy-ts-v1 or // workflow-ts-v1 executable orchestration");
       reviewPolicy(candidate.body); parseLoopSpec(candidate.body);
     }
-    if (format) {
+    if (format === WORKFLOW_FORMAT) {
+      await compileWorkflow(candidate.body);
+    } else if (format === POLICY_FORMAT) {
       if (!candidate.body.trimStart().startsWith(`// ${format}`)) throw new Error("invalid orchestration format");
       await compilePolicy(candidate.body);
     }
@@ -221,6 +235,7 @@ export class EvolutionGate {
     const bodyHash = componentBodyHash(candidate.body, candidate.verify, format);
     if (current && !current.retired && current.layer === resolved.layer && current.hash === bodyHash
       && toCanonicalScope(current.scope) === toCanonicalScope(candidate.scope)
+      && (current.when ?? undefined) === (candidate.when?.trim() || undefined)
       && JSON.stringify(current._host) === JSON.stringify(candidate.host)) return { item: current, unchanged: true };
     const reviseMode = this.options.enforceUsageForRevise ?? "off";
     if (current && !current.retired && !candidate.restoring && reviseMode !== "off") {
@@ -253,7 +268,7 @@ export class EvolutionGate {
     }
     const item = this.store.reflect(current ? "revise" : "add", candidate.kind, candidate.name, candidate.body,
       candidate.summary ?? "Agent-authored component", undefined, candidate.verify,
-      { format, layer: resolved.layer, scope: candidate.scope, status: "active", _host: candidate.host });
+      { format, layer: resolved.layer, scope: candidate.scope, status: "active", ...(candidate.when ? { when: candidate.when } : {}), _host: candidate.host });
     this.store.recordLineage({ id: `${candidate.kind}/${candidate.name}@v${item.version}`, kind: candidate.kind,
       name: candidate.name, version: item.version, parent_version: current?.version ?? null, level, step: 0,
       body_hash: item.hash, hypothesis_tag: `${candidate.kind}/${candidate.name}`, verdict: "trial" });

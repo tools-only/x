@@ -20,6 +20,7 @@ export interface ControlBudgets {
   maxConsecutiveProviderErrors?: number;
   maxIdenticalToolRepeats?: number;
   maxConsecutiveDuplicates?: number;
+  maxWorkflowOpsPerStep?: number;
 }
 
 export type ControlDecision = {
@@ -243,6 +244,10 @@ export class ControlPlane {
       };
     }
     return { action: "allow" };
+  }
+
+  getMaxWorkflowOpsPerStep(): number {
+    return this.budgets.maxWorkflowOpsPerStep ?? 16;
   }
 
   getEventCount(): number {

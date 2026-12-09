@@ -1,0 +1,244 @@
+import type { LayeredComponents } from "../arc_layered_components.ts";
+import type { ContinuityState } from "./continuity_state.ts";
+import type { EventLogView, KernelEvent } from "./event_log.ts";
+
+export type WorldStateFact = {
+  key: string;
+  text: string;
+  sourceRef?: string;
+  seq?: number;
+};
+
+export type WorldStateBelief = {
+  name: string;
+  version: number;
+  summary: string;
+  status: "supported" | "hypothesis" | "refuted";
+  revisions: number;
+  witness?: string;
+  verify?: Record<string, string>;
+};
+
+export type WorldStateSnapshot = {
+  unitId: number;
+  phase: string;
+  invalidStreak: number;
+  noProgressStreak: number;
+  contradictions: number;
+  facts: WorldStateFact[];
+  supportedLaws: WorldStateBelief[];
+  hypotheses: WorldStateBelief[];
+  refuted: WorldStateBelief[];
+  refutedIds: string[];
+  hypothesisIds: string[];
+};
+
+const INACTIVE_STATUSES = new Set(["dormant", "quarantined", "variant_broken"]);
+
+function trailingStreak(events: KernelEvent[], predicate: (event: KernelEvent) => boolean | null): number {
+  let count = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const res = predicate(events[i]);
+    if (res === null) continue;
+    if (!res) break;
+    count++;
+  }
+  return count;
+}
+
+export function projectWorldState(input: {
+  log: EventLogView;
+  continuity: ContinuityState;
+  store: LayeredComponents;
+  phase?: string;
+  noProgressStreak?: number;
+}): WorldStateSnapshot {
+  const events = input.log.list();
+  const evaluatorOutcomes = events.filter(event => event.kind === "unit_outcome" && event.provenance === "evaluator");
+  const invalidStreak = trailingStreak(evaluatorOutcomes, event => event.payload.valid === false);
+  const computedNoProgress = trailingStreak(
+    evaluatorOutcomes,
+    event => event.payload.noProgress === true || event.payload.improved === false,
+  );
+  const noProgressStreak = typeof input.noProgressStreak === "number" && Number.isFinite(input.noProgressStreak)
+    ? Math.max(0, Math.floor(input.noProgressStreak))
+    : computedNoProgress;
+
+  const facts: WorldStateFact[] = [];
+  for (const digest of input.continuity.operational.digests.slice(-4)) {
+    facts.push({
+      key: `sensor:${digest.componentRef}`,
+      text: digest.output.slice(0, 320),
+      sourceRef: `events.jsonl#${digest.updatedSeq}`,
+      seq: digest.updatedSeq,
+    });
+  }
+  for (const event of events.filter(entry => entry.kind === "observation").slice(-4)) {
+    const comp = event.payload.component as { name?: string } | undefined;
+    const output = event.payload.output;
+    facts.push({
+      key: `observation:${comp?.name ?? "sensor"}`,
+      text: (typeof output === "string" ? output : JSON.stringify(output ?? null)).slice(0, 320),
+      sourceRef: `events.jsonl#${event.seq}`,
+      seq: event.seq,
+    });
+  }
+  for (const event of evaluatorOutcomes.slice(-3)) {
+    const summary = typeof event.payload.summary === "string" && event.payload.summary.trim()
+      ? event.payload.summary.trim()
+      : `unit=${event.unitId} valid=${String(event.payload.valid)} score=${String(event.payload.score ?? "null")}`;
+    facts.push({
+      key: `outcome:${event.unitId}`,
+      text: summary.slice(0, 260),
+      sourceRef: `events.jsonl#${event.seq}`,
+      seq: event.seq,
+    });
+  }
+
+  const supportedLaws: WorldStateBelief[] = [];
+  const hypotheses: WorldStateBelief[] = [];
+  const refuted: WorldStateBelief[] = [];
+  for (const item of input.store.list("memory")) {
+    if (item.retired || INACTIVE_STATUSES.has(item.status ?? "")) continue;
+    const proof = item._host?.proof;
+    if (item.status === "contradicted" || proof?.counterexample) {
+      const witness = proof?.counterexample?.witness ?? proof?.witness;
+      refuted.push({
+        name: item.name,
+        version: item.version,
+        summary: item.summary || item.body.slice(0, 120),
+        status: "refuted",
+        revisions: item.version,
+        ...(witness ? { witness: String(witness).slice(0, 200) } : {}),
+        ...(item.verify ? { verify: item.verify } : {}),
+      });
+    } else if (proof?.outcome === "supported") {
+      supportedLaws.push({
+        name: item.name,
+        version: item.version,
+        summary: item.summary || item.body.slice(0, 120),
+        status: "supported",
+        revisions: item.version,
+        ...(proof.witness ? { witness: String(proof.witness).slice(0, 200) } : {}),
+        ...(item.verify ? { verify: item.verify } : {}),
+      });
+    } else {
+      hypotheses.push({
+        name: item.name,
+        version: item.version,
+        summary: item.summary || item.body.slice(0, 120),
+        status: "hypothesis",
+        revisions: item.version,
+        ...(item.verify ? { verify: item.verify } : {}),
+      });
+    }
+  }
+
+  return {
+    unitId: input.continuity.unitId,
+    phase: (input.phase ?? "EXPLORE").toUpperCase(),
+    invalidStreak,
+    noProgressStreak,
+    contradictions: refuted.length,
+    facts,
+    supportedLaws,
+    hypotheses,
+    refuted,
+    refutedIds: refuted.map(item => item.name),
+    hypothesisIds: hypotheses.map(item => item.name),
+  };
+}
+
+const METRICS = new Set(["invalid_streak", "no_progress", "contradictions", "unit", "hypotheses", "supported_laws"]);
+const NUMERIC_CLAUSE = /^(invalid_streak|no_progress|contradictions|unit|hypotheses|supported_laws)\s*(>=|<=|!=|==|=|>|<)\s*(\d+)$/i;
+const PHASE_CLAUSE = /^phase\s*(!=|==|=)\s*([A-Za-z0-9_-]{1,32})$/i;
+
+function evaluateClause(clause: string, state?: WorldStateSnapshot): { valid: boolean; matched: boolean; error?: string } {
+  const trimmed = clause.trim();
+  if (!trimmed) return { valid: false, matched: false, error: "empty when clause" };
+  const lower = trimmed.toLowerCase();
+  if (lower === "always") return { valid: true, matched: true };
+  if (lower === "never") return { valid: true, matched: false };
+
+  const phaseMatch = PHASE_CLAUSE.exec(trimmed);
+  if (phaseMatch) {
+    if (!state) return { valid: true, matched: false };
+    const op = phaseMatch[1];
+    const target = phaseMatch[2].toUpperCase();
+    const cur = state.phase.toUpperCase();
+    return { valid: true, matched: op === "!=" ? cur !== target : cur === target };
+  }
+
+  const numMatch = NUMERIC_CLAUSE.exec(trimmed);
+  if (numMatch) {
+    const metric = numMatch[1].toLowerCase();
+    if (!METRICS.has(metric)) return { valid: false, matched: false, error: `unsupported metric "${metric}"` };
+    if (!state) return { valid: true, matched: false };
+    const op = numMatch[2];
+    const rhs = Number(numMatch[3]);
+    const lhs = metric === "invalid_streak" ? state.invalidStreak
+      : metric === "no_progress" ? state.noProgressStreak
+      : metric === "contradictions" ? state.contradictions
+      : metric === "unit" ? state.unitId
+      : metric === "hypotheses" ? state.hypotheses.length
+      : state.supportedLaws.length;
+    const matched = op === ">=" ? lhs >= rhs
+      : op === "<=" ? lhs <= rhs
+      : op === "!=" ? lhs !== rhs
+      : op === ">" ? lhs > rhs
+      : op === "<" ? lhs < rhs
+      : lhs === rhs;
+    return { valid: true, matched };
+  }
+
+  return { valid: false, matched: false, error: `unsupported when clause "${trimmed}"` };
+}
+
+export function validateWhenExpr(expr: string): { ok: boolean; reason?: string } {
+  const trimmed = expr.trim();
+  if (!trimmed || trimmed.length > 120) {
+    return { ok: false, reason: "when expression must be 1-120 characters" };
+  }
+  const orGroups = trimmed.split("||");
+  let clauseCount = 0;
+  for (const group of orGroups) {
+    const andClauses = group.split("&&");
+    for (const clause of andClauses) {
+      clauseCount++;
+      if (clauseCount > 8) return { ok: false, reason: "when expression cannot exceed 8 clauses" };
+      const checked = evaluateClause(clause);
+      if (!checked.valid) return { ok: false, reason: checked.error };
+    }
+  }
+  return { ok: true };
+}
+
+export function matchesWhen(whenExpr: string | undefined, state: WorldStateSnapshot): boolean {
+  if (!whenExpr || !whenExpr.trim()) return false;
+  if (!validateWhenExpr(whenExpr).ok) return false;
+  for (const orGroup of whenExpr.split("||")) {
+    const allTrue = orGroup.split("&&").every(clause => evaluateClause(clause, state).matched);
+    if (allTrue) return true;
+  }
+  return false;
+}
+
+export function renderWorldState(state: WorldStateSnapshot, maxChars = 1600): string {
+  const lines: string[] = [
+    `WorldState(unit=${state.unitId}, phase=${state.phase}, invalid_streak=${state.invalidStreak}, no_progress=${state.noProgressStreak}, contradictions=${state.contradictions})`,
+  ];
+  if (state.facts.length) {
+    lines.push(`Facts (${state.facts.length}): ${state.facts.slice(-4).map(f => `[${f.key}] ${f.text}`).join(" | ")}`);
+  }
+  if (state.supportedLaws.length) {
+    lines.push(`SupportedLaws (${state.supportedLaws.length}): ${state.supportedLaws.map(m => `${m.name}@v${m.version} (${m.summary})`).join("; ")}`);
+  }
+  if (state.hypotheses.length) {
+    lines.push(`Hypotheses (${state.hypotheses.length}): ${state.hypotheses.map(m => `${m.name}@v${m.version} [unverified, rev=${m.revisions}]`).join("; ")}`);
+  }
+  if (state.refuted.length) {
+    lines.push(`Refuted (${state.refuted.length}): ${state.refuted.map(m => `${m.name}@v${m.version}${m.witness ? ` witness=${m.witness}` : ""}`).join("; ")}`);
+  }
+  const joined = lines.join("\n");
+  return joined.length <= maxChars ? joined : `${joined.slice(0, Math.max(0, maxChars - 16))}\n...[truncated]`;
+}

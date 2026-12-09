@@ -1,0 +1,366 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import * as core from "../packages/cognitive-harness/src/index.ts";
+
+function makeMinimalAdapter(): core.DomainAdapter {
+  return {
+    describe: () => ({
+      domain: "synthetic_test",
+      nativeTools: ["submit"],
+      budgets: { maxActionsPerPass: 10, maxActionsPerCall: 5 },
+      taskPrompt: "solve the unit",
+      defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], maxRounds: 1 },
+    }),
+    onInput: raw => [{ unitId: 1, actor: "system", kind: "input", payload: { raw } }],
+    onReceipt: raw => [{ unitId: 1, actor: "system", kind: "receipt", provenance: "evaluator", payload: { raw } }],
+    closeUnit: raw => {
+      const r = raw as { unitId?: number; valid?: boolean; score?: number | null; noProgress?: boolean };
+      return {
+        unitId: r.unitId ?? 1,
+        valid: r.valid ?? true,
+        failures: r.valid === false ? 1 : 0,
+        score: r.score ?? null,
+        provenance: "evaluator",
+        done: false,
+      };
+    },
+  };
+}
+
+function invokeServeRuntime(payload: Record<string, unknown>) {
+  return new Promise<any>((done, fail) => {
+    const child = spawn(process.execPath, ["--experimental-transform-types", resolve("integrations/frontier_engineering/runtime.ts")]);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.on("error", fail);
+    child.on("close", code => (code === 0 ? done(JSON.parse(stdout)) : fail(Error(stderr || stdout))));
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+test("WorldState separates facts (sensors), supported laws, unverified hypotheses, and refuted beliefs; matchesWhen evaluates predicates", () => {
+  const dir = mkdtempSync(join(tmpdir(), "world-state-"));
+  const system = core.createSelfEvolutionSystem({
+    adapter: makeMinimalAdapter(),
+    runDir: dir,
+  });
+
+  // L1 sensor digest + observation
+  system.continuity.recordDigest("tool/telemetry@v1:h0", '{"latency_ms":42}', 1);
+  system.append([{ unitId: 1, actor: "system", kind: "observation", payload: { component: { name: "telemetry" }, output: { peak: 9 } } }]);
+  system.append([{ unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { unitId: 1, valid: false, noProgress: true, summary: "unit1 failed" } }]);
+
+  // L2 beliefs: 1 supported, 1 unverified hypothesis, 1 refuted counterexample
+  system.store.reflect("add", "memory", "verified_law", "always bound allocations", "Verified bound", undefined, { rule: "check:tool:guard" });
+  system.store.recordProof("verified_law", { outcome: "supported", evidenceRefs: ["events.jsonl#1"], witness: "checked ok" });
+  system.store.reflect("add", "memory", "open_guess", "try cache tiling", "Open guess");
+  system.store.reflect("add", "memory", "bad_claim", "no bounds check needed", "Bad claim", undefined, { rule: "check:tool:guard" });
+  system.store.recordProof("bad_claim", {
+    outcome: "counterexample",
+    evidenceRefs: ["events.jsonl#2"],
+    witness: "oom at size 1024",
+    counterexample: { outcome: "counterexample", evidenceRefs: ["events.jsonl#2"], witness: "oom at size 1024" },
+  });
+
+  const ws = system.worldState();
+  assert.equal(ws.invalidStreak, 1);
+  assert.equal(ws.noProgressStreak, 1);
+  assert.equal(ws.contradictions, 1);
+  assert.deepEqual(ws.supportedLaws.map(m => m.name), ["verified_law"]);
+  assert.deepEqual(ws.hypothesisIds, ["open_guess"]);
+  assert.deepEqual(ws.refutedIds, ["bad_claim"]);
+  assert.ok(ws.facts.some(f => f.key.startsWith("sensor:") && f.text.includes("latency_ms")));
+  assert.ok(ws.facts.some(f => f.key === "observation:telemetry"));
+
+  assert.equal(core.validateWhenExpr("invalid_streak>=1 && contradictions>0").ok, true);
+  assert.equal(core.validateWhenExpr("unknown_var>=1").ok, false);
+  assert.equal(core.matchesWhen("invalid_streak>=1 && contradictions>0", ws), true);
+  assert.equal(core.matchesWhen("no_progress>=2 || phase=REFRAME", ws), false);
+  assert.equal(core.matchesWhen("always", ws), true);
+
+  const summary = core.renderWorldState(ws);
+  assert.match(summary, /SupportedLaws \(1\)/);
+  assert.match(summary, /Hypotheses \(1\): open_guess@v1 \[unverified, rev=1\]/);
+  assert.match(summary, /Refuted \(1\): bad_claim@v1 witness=oom at size 1024/);
+});
+
+test("workflow-ts-v1 rejects sandbox violations and terminates infinite CPU or RPC loops", async () => {
+  const compiledV0 = await core.compileWorkflow(core.DEFAULT_WORKFLOW_V0);
+  assert.equal(compiledV0.entrypoints.solveStep, true);
+  assert.equal(compiledV0.entrypoints.afterSettle, true);
+
+  await assert.rejects(
+    core.compileWorkflow(`// workflow-ts-v1\nconst fs = require("node:fs");\nexport async function solveStep() { return null; }`),
+    /forbidden/,
+  );
+
+  // CPU infinite loop interrupted within worker CPU budget
+  const infLoopWf = `// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(_ctx: WorkflowCtx) {
+  while (true) {}
+}`;
+  const compiledInf = await core.compileWorkflow(infLoopWf);
+  const emptySnapshot: core.WorkflowSnapshot = {
+    state: { unitId: 1, phase: "EXPLORE", invalidStreak: 0, noProgressStreak: 0, contradictions: 0, facts: [], supportedLaws: [], hypotheses: [], refuted: [], refutedIds: [], hypothesisIds: [] },
+    components: [],
+    matched: { skill: [], prompt: [] },
+  };
+  await assert.rejects(
+    core.executeWorkflow({ compiled: compiledInf, entrypoint: "solveStep", snapshot: emptySnapshot, handlers: {}, timeoutMs: 3000 }),
+    /interrupted|failed/,
+  );
+
+  // Excessive RPC loop stopped by maxOps guardrail
+  const rpcLoopWf = `// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(ctx: WorkflowCtx) {
+  for (let i = 0; i < 10; i++) {
+    const r = await ctx.step({});
+    if (!r.ok) return r;
+  }
+  return await ctx.submit({ done: true });
+}`;
+  const compiledRpcLoop = await core.compileWorkflow(rpcLoopWf);
+  const rpcOut = await core.executeWorkflow({
+    compiled: compiledRpcLoop,
+    entrypoint: "solveStep",
+    snapshot: emptySnapshot,
+    handlers: { step: () => ({ ok: true, value: { code: "x" } }) },
+    maxOps: 3,
+    timeoutMs: 3000,
+  });
+  assert.equal(rpcOut.ops.length, 3);
+  assert.equal((rpcOut.value as { ok?: boolean; error?: string }).ok, false);
+  assert.match((rpcOut.value as { error?: string }).error ?? "", /op budget exceeded/);
+});
+
+test("DEFAULT_WORKFLOW_V0 drives L3 auto-mount, L1 invariant repair, null-safe tool fault tolerance, and L4 sliced afterSettle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-v0-run-"));
+  const system = core.createSelfEvolutionSystem({
+    adapter: makeMinimalAdapter(),
+    runDir: dir,
+  });
+  system.append([{ unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { unitId: 1, valid: false, noProgress: false, summary: "bad syntax" } }]);
+  await system.publish({ kind: "skill", name: "repair_playbook", body: "Check boundaries before submit.", summary: "Boundary repair", scope: "run", when: "invalid_streak>=1" });
+  await system.publish({
+    kind: "tool", name: "shape_invariant", body: "def shape_invariant(a):\n    return {'ok': True}", scope: "run",
+    host: { binding_state: "bound", auto_scope: { workspace: true, role: "invariant", readonly: true } },
+  });
+  await system.publish({
+    kind: "tool", name: "flaky_invariant", body: "def flaky_invariant(a):\n    return {'ok': True}", scope: "run",
+    host: { binding_state: "bound", auto_scope: { workspace: true, role: "invariant" } },
+  });
+  await system.publish({ kind: "subagent", name: "diag", body: "Diagnose root cause.", scope: "run" });
+  await system.publish({ kind: "memory", name: "h_one", body: "hypothesis 1", scope: "run" });
+  system.activate();
+
+  const seenSteps: Array<{ skills?: string[]; feedback?: unknown }> = [];
+  let submitted: unknown;
+  const solveRes = await system.runWorkflow("solveStep", {
+    handlers: {
+      step: opts => {
+        seenSteps.push({ skills: opts.skills, feedback: opts.feedback });
+        return { ok: true, value: { code: opts.feedback ? "fixed_code()" : "draft_code()" } };
+      },
+      runTool: ({ name }) => {
+        if (name === "flaky_invariant") throw new Error("transient sandbox crash");
+        if (name === "shape_invariant") return { ok: true, value: { ok: seenSteps.length > 1, reason: "shape mismatch" } };
+        return { ok: true, value: { ok: true } };
+      },
+      submit: payload => { submitted = payload; return { ok: true, value: payload }; },
+    },
+  });
+
+  // 1) Matched L3 skill passed into step, 2) invariant failure + throwing tool did not crash and triggered 1 repair step
+  assert.equal(seenSteps.length, 2);
+  assert.deepEqual(seenSteps[0].skills, ["repair_playbook"]);
+  assert.ok(seenSteps[1].feedback);
+  assert.deepEqual(submitted, { code: "fixed_code()" });
+  assert.ok(solveRes.ops.some(op => op.op === "runTool" && !op.ok));
+
+  // afterSettle dispatches L4 subagent with L2 hypothesis + readonly tool slice and triggers evolve
+  let capturedAgent: Record<string, unknown> | undefined;
+  let capturedEvolve: Record<string, unknown> | undefined;
+  await system.runWorkflow("afterSettle", {
+    outcome: { unitId: 1, valid: false, summary: "invalid" },
+    handlers: {
+      runAgent: input => { capturedAgent = input as unknown as Record<string, unknown>; return { ok: true, value: { verdict: "need check" } }; },
+      evolve: opts => { capturedEvolve = opts as unknown as Record<string, unknown>; return { ok: true, value: { scheduled: true } }; },
+    },
+  });
+  assert.equal(capturedAgent?.name, "diag");
+  assert.deepEqual(capturedAgent?.memories, ["h_one"]);
+  assert.deepEqual(capturedAgent?.tools, ["shape_invariant"]);
+  assert.equal(capturedAgent?.readonlyVerify, true);
+  assert.equal(capturedEvolve?.trigger, "invalid");
+  assert.deepEqual(capturedEvolve?.inquiry, { verdict: "need check" });
+});
+
+test("Agent workflow v0 -> v1 publication runs zero-LLM dryRun and TrialController rolls back regressed v1", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-trial-rollback-"));
+  const system = core.createSelfEvolutionSystem({
+    adapter: makeMinimalAdapter(),
+    runDir: dir,
+    trialWindow: 2,
+    trialBaselineScore: 10,
+    dryRun: { enabled: true },
+  });
+
+  // Workflow that forgets to call ctx.step or ctx.submit fails zero-LLM dryRun
+  await assert.rejects(
+    system.applyChanges([{
+      op: "add", kind: "orchestration", name: "main_wf", layer: "L5", summary: "bad noop wf",
+      body: `// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(_ctx: WorkflowCtx) { return { noop: true }; }`,
+    }]),
+    /solveStep must issue at least one ctx\.step or ctx\.submit/,
+  );
+
+  // Valid custom workflow v1 passes compile + dryRun, activates, and takes over activeWorkflow()
+  const v1Body = `// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(ctx: WorkflowCtx) {
+  const d = await ctx.step({ instruction: "custom v1" });
+  return await ctx.submit({ custom: true, draft: d.value });
+}`;
+  await system.applyChanges([{ op: "add", kind: "orchestration", name: "main_wf", layer: "L5", summary: "custom v1", body: v1Body }]);
+  system.activate();
+  assert.equal(system.activeWorkflow().isDefault, false);
+  assert.equal(system.activeWorkflow().name, "main_wf");
+
+  // Regressing units trigger TrialController rollback to default workflow
+  system.close({ unitId: 1, valid: true, score: 5 });
+  system.close({ unitId: 2, valid: true, score: 4 });
+  assert.equal(system.trials.current("orchestration")?.status, "rolled_back");
+  assert.equal(system.activeWorkflow().isDefault, true);
+});
+
+test("De-ruleification default allows revising unexercised skill & unverified memory beyond v3", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "derule-default-"));
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir });
+
+  await system.applyChanges([{ op: "add", kind: "skill", name: "draft_skill", body: "v1", summary: "s1" }]);
+  // No error when revising unexercised skill under default enforceUsageForRevise="off"
+  const [revisedSkill] = await system.applyChanges([{ op: "revise", kind: "skill", name: "draft_skill", body: "v2", summary: "s2" }]);
+  assert.equal(revisedSkill.version, 2);
+
+  await system.applyChanges([{ op: "add", kind: "memory", name: "notes", body: "m1", summary: "m1" }]);
+  await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m2", summary: "m2" }]);
+  await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m3", summary: "m3" }]);
+  const [m4] = await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m4", summary: "m4" }]);
+  assert.equal(m4.version, 4);
+  assert.equal(system.worldState().hypotheses[0]?.revisions, 4);
+});
+
+test("host_serve integrates workflow solveStep with invariant repair, L4 Harness-sliced consult, and transparent evolve prompt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-serve-wf-"));
+  const components = new core.LayeredComponents(join(root, "harness", "components"));
+  await components.reflect("add", "memory", "known_bound", "Always validate array bounds.", "Bounds memory");
+  await components.reflect("add", "skill", "bounds_skill", "Inspect bounds first.", "Bounds skill", undefined, undefined, { when: "always" });
+  await components.reflect("add", "subagent", "critic_agent", "Verify hypotheses rigorously.", "Critic");
+  await components.reflect("add", "tool", "require_nonzero", "def require_nonzero(args):\n    code = args.get('code', '')\n    return {'ok': 'VALID_FLAG' in code, 'error': 'missing VALID_FLAG'}", "Nonzero invariant", undefined, undefined, {
+    layer: "L1", scope: "run", _host: { binding_state: "bound", auto_scope: { workspace: true, role: "invariant" } },
+  });
+
+  let callIndex = 0;
+  const seenPayloads: Array<{ scope: string; messages: Array<{ role: string; content: string }> }> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const msgs = payload.messages as Array<{ role: string; content: string }>;
+    callIndex++;
+    seenPayloads.push({ scope: msgs[0]?.content.includes("Verify hypotheses rigorously") ? "consult" : "main", messages: msgs });
+    res.setHeader("Content-Type", "application/json");
+    let content = "";
+    if (callIndex === 1) {
+      // First call inside solveStep asks for L4 Harness-sliced consult
+      content = JSON.stringify({
+        action: {
+          op: "consult",
+          name: "critic_agent",
+          question: "Should VALID_FLAG be included?",
+          memories: ["known_bound"],
+          skills: ["bounds_skill"],
+        },
+      });
+    } else if (callIndex === 2) {
+      // Subagent consult response
+      content = "Yes, check known_bound and add VALID_FLAG.";
+    } else if (callIndex === 3) {
+      // Draft missing VALID_FLAG -> triggers L1 invariant failure in DEFAULT_WORKFLOW_V0
+      content = JSON.stringify({ code: "int x = 0;", decision: "initial draft" });
+    } else if (callIndex === 4) {
+      // Repair step inside DEFAULT_WORKFLOW_V0 fixes draft
+      content = JSON.stringify({ code: "int x = 1; // VALID_FLAG", decision: "repaired invariant" });
+    } else {
+      // Evolve turn
+      content = JSON.stringify({ changes: [] });
+    }
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const out = await invokeServeRuntime({
+      root,
+      op: "propose",
+      use_workflow: true,
+      python_workspace: true,
+      python_wasi: true,
+      task: "Fix sample kernel",
+      code: "int x = 0;",
+      history: "",
+      model: "scripted",
+      max_tokens: 256,
+      max_turns: 3,
+      remaining_model_calls: 6,
+      api_base: apiBase,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(out.code, "int x = 1; // VALID_FLAG");
+    assert.ok(Array.isArray(out.workflow_ops) && out.workflow_ops.some((op: any) => op.op === "runTool"));
+    assert.ok(Array.isArray(out.workflow_ops) && out.workflow_ops.some((op: any) => op.op === "submit"));
+
+    // Verify L4 consult received sliced L2 memory & L3 skill
+    const consultPayload = seenPayloads.find(p => p.scope === "consult");
+    assert.ok(consultPayload);
+    const consultUser = consultPayload.messages.map(m => m.content).join("\n");
+    assert.match(consultUser, /SLICED L2 memory\/known_bound@v1/);
+    assert.match(consultUser, /SLICED L3 skill\/bounds_skill@v1/);
+
+    // Verify main propose received auto-mounted L3 skill body and epistemic_status from consult
+    const firstMainUser = seenPayloads[0].messages.map(m => m.content).join("\n");
+    assert.match(firstMainUser, /auto-mounted \[when=always\]\] Inspect bounds first\./);
+    assert.match(seenPayloads[2].messages.map(m => m.content).join("\n"), /"epistemic_status":"unverified_opinion"/);
+
+    // Verify evolve surfaces WorldState + transparent DEFAULT_WORKFLOW_V0
+    const evolveOut = await invokeServeRuntime({
+      root,
+      op: "evolve",
+      task: "Fix sample kernel",
+      history: "iter 1",
+      feedback: { valid: false, score: 0 },
+      model: "scripted",
+      max_tokens: 256,
+      remaining_model_calls: 2,
+      api_base: apiBase,
+    });
+    assert.equal(evolveOut.runtime_error, undefined);
+    const evolveUser = seenPayloads.at(-1)!.messages.map(m => m.content).join("\n");
+    assert.match(evolveUser, /WorldState\(/);
+    assert.match(evolveUser, /Active workflow \(L5 default@v0 \[default\]; editable via \/\/ workflow-ts-v1\)/);
+    assert.match(evolveUser, /export async function solveStep/);
+  } finally {
+    server.close();
+  }
+});

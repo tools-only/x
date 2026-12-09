@@ -3,9 +3,10 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Component } from "../arc_layered_components.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
-import type { EffectivePolicy, ExactRef, HostBounds, LoopView } from "../layered_orchestration_contract.ts";
+import { isInvariantRole, type EffectivePolicy, type ExactRef, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
 import type { EventLogView, KernelEvent } from "./event_log.ts";
 import type { PublishCandidate } from "./evolution_gate.ts";
+export { dryRunWorkflowCandidate } from "./workflow_runtime.ts";
 
 export type DryRunSample = {
   unitId: number;
@@ -102,7 +103,7 @@ export async function dryRunToolCandidate(options: {
   maxPerClass?: number;
 }): Promise<DryRunReport> {
   const role = String(options.candidate.host?.auto_scope?.role ?? "");
-  if (options.candidate.kind !== "tool" || !["preflight", "checker"].includes(role)) {
+  if (options.candidate.kind !== "tool" || !isInvariantRole(role)) {
     return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0 };
   }
   const { positives, negatives } = extractHistoricalSamples(options.log, options.maxPerClass ?? 2);

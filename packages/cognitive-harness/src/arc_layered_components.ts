@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { POLICY_FORMAT, SOURCE_BYTES } from "./layered_orchestration_contract.ts";
+import { POLICY_FORMAT, SOURCE_BYTES, WORKFLOW_FORMAT } from "./layered_orchestration_contract.ts";
 import { isValidScopeInput, normalizeScope, type CapabilityLayer, type ScopeInput } from "./capability_model.ts";
 
-type SourceFormat = typeof POLICY_FORMAT;
-const validFormat = (kind: Kind, format: unknown) => format === undefined || kind === "orchestration" && format === POLICY_FORMAT;
+type SourceFormat = typeof POLICY_FORMAT | typeof WORKFLOW_FORMAT;
+const validFormat = (kind: Kind, format: unknown) => format === undefined || kind === "orchestration" && (format === POLICY_FORMAT || format === WORKFLOW_FORMAT);
 
 export type Kind = "memory" | "skill" | "prompt" | "subagent" | "tool" | "orchestration";
 export type VerifyRuleInput = string | { when: string; assert: string } | { kind: "tool_check"; tool: string };
@@ -564,7 +564,7 @@ export class LayeredComponents {
     }
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
-          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: ScopeInput; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; _host?: HostBindingMeta }): Component {
+          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: ScopeInput; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; when?: string; _host?: HostBindingMeta }): Component {
     if (!NAME.test(name)) throw Error("component name must be lowercase letters, digits or underscore");
     if (metadata?.scope !== undefined && !isValidScopeInput(metadata.scope)) throw Error("invalid component scope");
     if (metadata?.layer && !/^L[1-5]$/.test(metadata.layer)) throw Error("invalid component layer");
@@ -596,9 +596,9 @@ export class LayeredComponents {
       summary = prior.summary;
       verify = prior.verify;
       retired = Boolean(prior.retired);
-      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, _host: prior._host };
+      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, when: prior.when, _host: prior._host };
     }
-    if (format === POLICY_FORMAT) {
+    if (format === POLICY_FORMAT || format === WORKFLOW_FORMAT) {
       if (!body?.trim() || Buffer.byteLength(body, "utf8") > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);
     } else {
       const limit = this.limits[kind];
@@ -614,14 +614,14 @@ export class LayeredComponents {
       return match ? [Number(match[1])] : [];
     }) : [];
     const next = Math.max(current?.version ?? 0, ...versions) + 1;
-    const { scope: requestedScope, ...restMeta } = metadata ?? {};
+    const { scope: requestedScope, when: requestedWhen, ...restMeta } = metadata ?? {};
     const normalizedScope = requestedScope !== undefined ? normalizeScope(requestedScope) : undefined;
     const component: Component = { layer: metadata?.layer ?? current?.layer ?? (kind === "orchestration" ? "L5" : undefined), scope: current?.scope ?? (kind === "tool" || kind === "skill" || kind === "orchestration" ? "game" : "level"), status: op === "revise" || op === "merge" ? "active" : current?.status ?? "active", last_promoted_level: current?.last_promoted_level, ...restMeta, ...(normalizedScope !== undefined ? { scope: normalizedScope } : {}), ...(op === "promote" ? { scope: "game" as const, status: "provisional" as const } : op === "demote" ? { scope: "level" as const, status: "dormant" as const } : {}), id: this.key(kind, name), kind, name, version: next, body,
       ...(retired ? { retired: true } : {}),
       ...(format ? { format } : {}),
       summary: summary.slice(0, 120), ...(clean ? { verify: clean } : {}), hash: digest(body, clean, format) };
     {
-      component.when = /^\s*#?\s*when:[ \t]*(.+)$/mi.exec(body)?.[1].trim().slice(0, 120);
+      component.when = (requestedWhen?.trim() || /^\s*#?\s*when:[ \t]*(.+)$/mi.exec(body)?.[1].trim())?.slice(0, 120);
       component.out_branch = /^\s*#?\s*out\/branch:[ \t]*(.+)$/mi.exec(body)?.[1].trim().slice(0, 120);
     }
     const path = this.path(kind, name, next);

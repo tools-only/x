@@ -10,15 +10,18 @@ import { TrialController, type TrialState } from "./trial_controller.ts";
 import { PolicyEngine, type PolicyEvent } from "./policy_engine.ts";
 import { defaultPolicy } from "./default_policy.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
-import { resolvePolicy, type Policy, type EffectivePolicy, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
+import { resolvePolicy, isAutoRole, isInvariantRole, isSensorRole, isWorkflowSource, type Policy, type EffectivePolicy, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
 import { diagnosticSnapshot, renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
 import { CAPABILITY_LAYERS, CARRIER_KINDS, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import type { TaskPythonRuntime } from "../pi_task_python.ts";
 import type { DomainAdapter } from "./domain_adapter.ts";
 import type { HostPort } from "./host_port.ts";
-import { dryRunPolicyCandidate, dryRunToolCandidate, type DryRunSample } from "./dry_run_verifier.ts";
+import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
+import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
+import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
+import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 
 export function createSelfEvolutionSystem(options: {
@@ -72,7 +75,7 @@ export function createSelfEvolutionSystem(options: {
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
     componentUsage,
-    enforceUsageForRevise: options.enforceUsageForRevise ?? "after_exposure",
+    enforceUsageForRevise: options.enforceUsageForRevise ?? "off",
     objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
       || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
     validate: async candidate => {
@@ -85,6 +88,12 @@ export function createSelfEvolutionSystem(options: {
             log,
             runTool: options.runTool,
             buildArgs: options.dryRun.buildToolArgs,
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+        } else if (candidate.kind === "orchestration" && isWorkflowSource(candidate.body)) {
+          const report = await dryRunWorkflowCandidate({
+            candidate,
+            snapshot: buildWorkflowSnapshot(),
           });
           if (!report.ok) return { ok: false, reason: report.reason };
         } else if (candidate.kind === "orchestration" && isExecutablePolicy(candidate.body)) {
@@ -106,7 +115,10 @@ export function createSelfEvolutionSystem(options: {
   const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
   trials.hydrate(saved?.trials ?? saved?.trial);
   trials.hydrateUnused(saved?.unused);
-  const automaticComponent = (item: Component) => item.kind === "prompt" || item.kind === "orchestration" || Boolean(item._host?.auto_scope?.role);
+  const automaticComponent = (item: Component) => item.kind === "prompt"
+    || item.kind === "orchestration"
+    || Boolean(item._host?.auto_scope?.role && isAutoRole(item._host.auto_scope.role))
+    || (item.kind === "skill" && Boolean(item.when));
   let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
   const persistTrial = () => {
     writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), trials: trials.exportTrials(), pending, unused: trials.exportUnused() }));
@@ -127,6 +139,35 @@ export function createSelfEvolutionSystem(options: {
   const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
     layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
     verification: item.kind === "memory" ? item._host?.proof?.counterexample ? "counterexample" : item._host?.proof?.outcome ?? "unverified" : undefined })));
+  const buildWorkflowSnapshot = (noProgressStreak?: number): WorkflowSnapshot => {
+    const ws = projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak });
+    const items = live();
+    const refs: WorkflowComponentRef[] = items.map(item => {
+      const rawRole = item._host?.auto_scope?.role;
+      const role = item.kind === "tool"
+        ? (isInvariantRole(rawRole) ? "invariant" : isSensorRole(rawRole) ? "sensor" : "probe")
+        : (typeof rawRole === "string" ? rawRole : undefined);
+      return {
+        kind: item.kind,
+        name: item.name,
+        version: item.version,
+        hash: item.hash,
+        ...(item.layer ? { layer: item.layer } : {}),
+        ...(role ? { role } : {}),
+        ...(item._host?.auto_scope?.readonly === true ? { readonly: true } : {}),
+        ...(item.when ? { when: item.when } : {}),
+        ...(item.summary ? { summary: item.summary } : {}),
+      };
+    });
+    return {
+      state: ws,
+      components: refs,
+      matched: {
+        skill: items.filter(item => item.kind === "skill" && matchesWhen(item.when, ws)).map(item => item.name),
+        prompt: items.filter(item => item.kind === "prompt" && matchesWhen(item.when, ws)).map(item => item.name),
+      },
+    };
+  };
   const activate = () => {
     for (const item of pending) {
       const head = store.current(item.kind, item.name);
@@ -201,11 +242,14 @@ export function createSelfEvolutionSystem(options: {
     if (!options.runTool) return events;
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
       ...(verify ? { receipt: events.at(-1)?.payload ?? raw } : {}) };
-    for (const item of live().filter(item => item.kind === "tool" && item._host?.auto_scope?.role === "digest" && toolAllowed(item))) {
+    for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
       const result = await invoke(item, args);
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
-        append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } }]);
+        append([
+          { unitId: continuity.snapshot().unitId, actor: "system", kind: "observation", payload: { component: item, output: result.output } },
+          { unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } },
+        ]);
       }
     }
     if (verify && (!options.allowedCarriers || options.allowedCarriers.includes("memory"))) {
@@ -241,6 +285,40 @@ export function createSelfEvolutionSystem(options: {
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
     append, activate, live, componentUsage,
+    worldState(extra?: { noProgressStreak?: number }): WorldStateSnapshot {
+      return projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak: extra?.noProgressStreak });
+    },
+    matchedComponents(kind: "skill" | "prompt", state?: WorldStateSnapshot): Component[] {
+      const ws = state ?? projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase });
+      return live().filter(item => item.kind === kind && matchesWhen(item.when, ws));
+    },
+    activeWorkflow(): { component?: Component; name: string; version: number; body: string; isDefault: boolean } {
+      const wf = live().filter(item => item.kind === "orchestration" && isWorkflowSource(item.body)).at(-1);
+      if (wf) return { component: wf, name: wf.name, version: wf.version, body: wf.body, isDefault: false };
+      return { name: "default", version: 0, body: DEFAULT_WORKFLOW_V0, isDefault: true };
+    },
+    async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
+      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number; signal?: AbortSignal;
+    }) {
+      const active = system.activeWorkflow();
+      const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
+      const res = await executeWorkflow({
+        source: active.body,
+        entrypoint,
+        snapshot,
+        outcome: opts.outcome,
+        handlers: opts.handlers,
+        maxOps: control.getMaxWorkflowOpsPerStep(),
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      });
+      if (active.component) {
+        append([{ unitId: snapshot.state.unitId, actor: "system", kind: "receipt",
+          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
+        store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
+      }
+      return res;
+    },
     async invokeTool(kind: "tool", name: string, args: unknown) {
       const item = live().find(candidate => candidate.kind === kind && candidate.name === name);
       if (!item) throw Error(`tool/${name} is unavailable`);
@@ -353,13 +431,22 @@ export function createSelfEvolutionSystem(options: {
     ]);
     options.host.onContext(request => {
       const selected = [...effective.use.prompt, ...effective.use.memory];
-      const injected = selected.flatMap(ref => { const item = store.current(ref.kind, ref.name); return item?.hash === ref.hash ? [item] : []; });
+      const byId = new Map<string, Component>();
+      for (const ref of selected) {
+        const item = store.current(ref.kind, ref.name);
+        if (item?.hash === ref.hash) byId.set(`${item.kind}/${item.name}`, item);
+      }
+      const ws = system.worldState();
+      for (const item of [...system.matchedComponents("skill", ws), ...system.matchedComponents("prompt", ws)]) {
+        byId.set(`${item.kind}/${item.name}`, item);
+      }
+      const injected = [...byId.values()];
       for (const item of live()) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "component_exposure", payload: { component: item } }]);
       for (const item of injected) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "receipt", payload: { component: item, injected: true, intervention: true } }]);
       return { ...request, systemPrompt: [request.systemPrompt, description.taskPrompt, continuity.render(), renderDiagnosticSummary(system.diagnostics()), ...injected.map(item => item.body)].filter(Boolean).join("\n\n") };
     });
     options.host.onBeforeTool(async call => {
-      const guards = [...live().filter(item => item.kind === "tool" && item._host?.auto_scope?.role === "preflight" && toolAllowed(item)),
+      const guards = [...live().filter(item => item.kind === "tool" && isInvariantRole(item._host?.auto_scope?.role) && toolAllowed(item)),
         ...(effective.guards?.preflightTools ?? []).map(ref => store.read(ref.kind, ref.name, ref.version))];
       for (const item of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {
         const invoked = await invoke(item, call.args);
