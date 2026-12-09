@@ -407,7 +407,6 @@ class LongHorizonRunner:
                 dev_started = time.monotonic()
                 self.ledger.cost_accounting["dev_calls"] += 1
                 dev_res = eval_dev_fn(self.layout.working_repo_dir, round_dir)
-                self._last_profile = dev_res.profile_summary or self._last_profile
             except Exception as exc:
                 hw_error = f"hw_or_eval_error:{exc}"[:120]
             finally:
@@ -419,7 +418,7 @@ class LongHorizonRunner:
                 sig = hw_error or (dev_res.failure_signature if dev_res else "dev_eval_failed")
                 stats = self.ledger.category_stats.setdefault(category, {})
                 stats["consecutive_no_improvement"] = stats.get("consecutive_no_improvement", 0) + 1
-                current_pct = (self._last_profile.stage1_talker_pct + self._last_profile.stage2_vocoder_pct) if self._last_profile else 0.0
+                current_pct = (dev_res.profile_summary.stage1_talker_pct + dev_res.profile_summary.stage2_vocoder_pct) if dev_res and dev_res.profile_summary else profile_pct
                 stats["saturated"] = category_is_saturated(self.ledger.category_stats, category, current_pct)
                 self.ledger.recent_failure_summaries = (self.ledger.recent_failure_summaries + [{"round": round_id, "category": category, "failure": sig}])[-5:]
                 self.layout.checkout_commit(parent_commit)
@@ -594,7 +593,8 @@ class LongHorizonRunner:
 
             stats = self.ledger.category_stats.setdefault(category, {})
             stats["consecutive_no_improvement"] = 0 if retained else stats.get("consecutive_no_improvement", 0) + 1
-            stats["saturated"] = category_is_saturated(self.ledger.category_stats, category, profile_pct)
+            current_pct = (dev_res.profile_summary.stage1_talker_pct + dev_res.profile_summary.stage2_vocoder_pct) if dev_res.profile_summary else profile_pct
+            stats["saturated"] = category_is_saturated(self.ledger.category_stats, category, current_pct)
             if failure_sig:
                 self.ledger.recent_failure_summaries = (self.ledger.recent_failure_summaries + [{"round": round_id, "category": category, "failure": failure_sig}])[-5:]
             self.ledger.rounds_completed += 1

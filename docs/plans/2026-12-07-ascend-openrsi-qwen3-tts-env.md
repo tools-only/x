@@ -84,6 +84,8 @@ Settlement follow-up: the public feedback now carries a bounded, redacted copy o
 
 Incumbent ratchet follow-up: the small/noisy-gain three-seed check now requires both mean and median throughput to exceed the currently promoted candidate for each mode. The ledger saves the promoted per-mode QPS for resume; a legacy ledger with a promoted incumbent but no per-mode measurement cannot pass this special check until the measurement is recovered. Distinct internal rejection reasons separate missing repetitions, missing incumbent measurement, and per-mode regression; only the public failure family reaches the Agent. This is an offline correctness check, not evidence of statistically significant hardware improvement. The original B0 comparative quality and latency gates remain authoritative.
 
+Profile state follow-up: `latest_profile` now tracks the promoted incumbent only. A rejected Dev or Sealed candidate's profile stays in that round's public feedback, including its delta against the incumbent when available; it no longer overwrites the ledger profile used to guide the next proposal. HTTP-category saturation still uses the current Dev candidate's measured NPU share when recording a failed attempt.
+
 After `init-workspace` and `verify-overlay`, run the cognitive loop with an OpenAI-compatible endpoint:
 
 ```bash

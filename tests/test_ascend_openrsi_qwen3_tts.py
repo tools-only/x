@@ -1200,6 +1200,7 @@ def test_cognitive_proposer_real_node_two_rounds_with_scripted_provider(tmp_path
         assert first_feedback["sealed"]["unit_outcome_compat"]["score"] == 1.2
         assert second_feedback["dev"]["unit_outcome_compat"]["valid"] is True
         assert second_feedback["stage_delta_pct_points"]["stage1_talker_pct"] == 0.0
+        assert ledger.latest_profile == first_feedback["sealed"]["profile_summary"]
         assert ledger.cost_accounting["model_calls"] >= 4
         assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 1\n"
         assert any("path outside candidate scope" in str(item) for item in json.loads(
