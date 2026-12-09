@@ -27,6 +27,7 @@ test("local edits validate tool source and workflow activation rejects a new sta
   assert.match(store.current("tool", "check")!.body, /'ok': False/);
   await gate.applyChanges([{ op: "add", kind: "orchestration", name: "workflow", body: core.DEFAULT_WORKFLOW_V0 }]);
   await assert.rejects(gate.applyChanges([{ op: "add", kind: "orchestration", name: "legacy", body: '{"mode":"EXPLORE"}' }]), /static JSON LoopSpec/);
+  await assert.rejects(gate.publish({ kind: "orchestration", name: "legacy_direct", body: '{"mode":"EXPLORE"}', scope: "run" }), /static JSON LoopSpec/);
   assert.equal(store.current("orchestration", "legacy"), undefined);
 });
 

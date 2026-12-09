@@ -295,7 +295,9 @@ function invokeFrontierRuntime(payload, childEnv) {
 }
 
 export async function runBehavioralProbe(fixture, options = {}) {
-  const probeRoot = mkdtempSync(join(tmpdir(), "behavioral-probe-"));
+  const probeRoot = options.artifactDir
+    ? (mkdirSync(options.artifactDir, { recursive: true }), mkdtempSync(join(options.artifactDir, "probe-")))
+    : mkdtempSync(join(tmpdir(), "behavioral-probe-"));
   let server;
   const started = Date.now();
   try {
@@ -303,7 +305,7 @@ export async function runBehavioralProbe(fixture, options = {}) {
 
     let apiBase = options.apiBase;
     const childEnv = { ...process.env };
-    if (options.apiKey) childEnv.OPENAI_API_KEY = options.apiKey;
+    if (options.apiKey) childEnv.COGNITIVE_MODEL_API_KEY = options.apiKey;
 
     if (Array.isArray(options.mockResponses)) {
       let idx = 0;
@@ -337,6 +339,8 @@ export async function runBehavioralProbe(fixture, options = {}) {
       max_turns: options.maxTurns ?? 4,
       remaining_model_calls: options.maxModelCalls ?? 8,
       max_wall_ms: options.maxWallMs ?? 120_000,
+      timeout_ms: options.maxWallMs ?? 120_000,
+      retries: 0,
       allow_consult: true,
       allow_agent_stop: true,
       reasoning_projection: true,
@@ -384,6 +388,7 @@ export async function runBehavioralProbe(fixture, options = {}) {
 
     return {
       name: fixture.name ?? "inline_probe",
+      artifactDir: options.artifactDir ? probeRoot : undefined,
       op: fixture.op ?? "evolve",
       protocol: {
         ok: true,
@@ -417,6 +422,7 @@ export async function runBehavioralProbe(fixture, options = {}) {
   } catch (error) {
     return {
       name: fixture.name ?? "inline_probe",
+      artifactDir: options.artifactDir ? probeRoot : undefined,
       op: fixture.op ?? "evolve",
       protocol: {
         ok: false,
@@ -428,7 +434,7 @@ export async function runBehavioralProbe(fixture, options = {}) {
     };
   } finally {
     server?.close();
-    rmSync(probeRoot, { recursive: true, force: true });
+    if (!options.artifactDir) rmSync(probeRoot, { recursive: true, force: true });
   }
 }
 
@@ -476,6 +482,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           model: flags.model ?? "glm-5.3-flash",
           apiBase,
           apiKey,
+          artifactDir: flags["artifact-dir"],
+          maxWallMs: flags["max-wall-ms"] ? Number(flags["max-wall-ms"]) : undefined,
+          maxModelCalls: flags["max-model-calls"] ? Number(flags["max-model-calls"]) : undefined,
+          maxTokens: flags["max-tokens"] ? Number(flags["max-tokens"]) : undefined,
         }));
       }
     }

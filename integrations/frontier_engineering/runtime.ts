@@ -75,7 +75,7 @@ print(json.dumps({"ok": True}))
 function validateFrontierCheckerCandidate(candidate: PublishCandidate): { ok: boolean; reason?: string } {
   if (candidate.kind !== "tool") return { ok: true };
   const role = String(candidate.host?.auto_scope?.role ?? "");
-  if (!["checker", "preflight"].includes(role)) return { ok: true };
+  if (!["checker", "preflight", "invariant"].includes(role)) return { ok: true };
   for (const bin of ["python", "python3"]) {
     const run = spawnSync(bin, ["-I", "-c", CHECKER_CONTRACT_AST_SCRIPT, candidate.name],
       { input: candidate.body, encoding: "utf8", timeout: 5000, windowsHide: true });

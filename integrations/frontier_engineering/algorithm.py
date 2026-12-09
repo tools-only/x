@@ -215,7 +215,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         archive: list[dict[str, Any]] = []
         controls: dict[str, Any] = {}
         guards: dict[str, Any] = {}
-        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "no_progress"], "maxRounds": 1} if evolution_schedule == "events" else {
+        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "no_progress", "improved", "model_failure"], "maxRounds": 2} if evolution_schedule == "events" else {
             "mode": "in_task", "everyNUnits": 0, "maxRounds": 0} if evolution_schedule == "in_task" else {
             "mode": "periodic", "everyNUnits": 1, "maxRounds": 10000}
         latest_failure = None
@@ -250,6 +250,40 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         if isinstance(value, int):
                             total_usage[name] = total_usage.get(name, 0) + value
             return calls, record.get("usage", [])
+
+        async def recover_proposal_failure(payload: dict[str, Any], error: str) -> None:
+            # One review on the first failure in a streak; subsequent failures remain logged.
+            if evolution_schedule != "events" or consecutive_failures != 1 or not allowed_evolution_layers:
+                return
+            if (budget is not None and model_calls >= budget) or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                return
+            recovery = {**payload, "op": "settle", "model_failure": {"operation": "propose", "error": error[:400]},
+                "feedback": {"valid": False, "validation_diagnostic": error[:400]},
+                "pass_result": {"pass": evaluated_candidates + 1, "max_iterations": iterations, "executed": 0,
+                    "new_states": 0, "failures": 1, "surprises": 0, "completed": False,
+                    "no_progress": False, "facts": ["propose model failure"]},
+                "default_evolution": default_evolution, "review_available": True,
+                "history": _history_context(history), "remaining_model_calls": None if budget is None else budget - model_calls,
+                "max_wall_ms": remaining_wall_ms()}
+            settled_failure = await invoke(recovery, model_env)
+            if not (settled_failure.get("review_schedule") or {}).get("scheduled"):
+                return
+            recovery.update(op="evolve", review_available=True,
+                remaining_model_calls=None if budget is None else budget - model_calls, max_wall_ms=remaining_wall_ms())
+            if (budget is not None and model_calls >= budget) or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                return
+            try:
+                result = await invoke(recovery, model_env)
+            except RuntimeError as review_error:
+                account_attempt()
+                with history.open("a", encoding="utf-8") as sink:
+                    sink.write(json.dumps({"kind": "model_failure", "iteration": index, "operation": "evolve",
+                        "error": str(review_error)[-2000:], "model_calls": model_calls}) + "\n")
+                return
+            account_attempt()
+            with history.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps({"kind": "friction_recovery", "after_iteration": index,
+                    "applied": result.get("applied", []), "error": result.get("error"), "model_calls": model_calls}) + "\n")
 
         async def paired_score(candidate: Path) -> tuple[Any, dict[str, Any], dict[str, Any]]:
             if not paired_evaluation:
@@ -316,6 +350,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "candidate_evidence": {"candidate": parent.name, "sha256": hashlib.sha256(parent.read_bytes()).hexdigest()},
                     "code": parent.read_text(encoding="utf-8"), "history": _history_context(history),
                     "edit_mode": controls.get("editMode"),
+                    "use_workflow": bool(self.cfg.algorithm.get("use_workflow", True)),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                     "max_tokens": self.cfg.llm.max_tokens,
                     "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
@@ -350,6 +385,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         sink.write(json.dumps({"kind": "model_failure", "iteration": index,
                             "operation": "propose", "error": str(error)[-2000:], "model_calls": model_calls,
                             "attempt_calls": calls, "usage": recorded_usage}) + "\n")
+                    await recover_proposal_failure(payload, str(error))
                     continue
                 calls, recorded_usage = account_attempt()
                 if proposal.get("error"):
@@ -360,6 +396,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "operation": "propose", "error": proposal["error"],
                             "receipts": proposal.get("receipts", []), "model_calls": model_calls,
                             "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
+                    await recover_proposal_failure(payload, str(proposal["error"]))
                     continue
                 if allow_agent_stop and proposal.get("stop") is True:
                     stop_reason = "agent_stopped"
@@ -432,9 +469,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
             if not math.isfinite(score):
                 score = float("-inf")
             relative_score = comparison.get("relative_score") if paired_evaluation else score if math.isfinite(score) else None
-            score_record_improved = valid and relative_score is not None and math.isfinite(relative_score) and (best_score is None or relative_score > best_score)
+            record_high = valid and relative_score is not None and math.isfinite(relative_score) and (best_score is None or relative_score > best_score)
+            score_record_improved = index > 0 and record_high
             improved = score_record_improved and duplicate_of is None
-            if score_record_improved:
+            if record_high:
                 best_score, best_path = relative_score, candidate
                 best_metrics = metrics
             same_artifact_scores = None
@@ -501,6 +539,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                                "default_evolution": default_evolution, "review_available": review_available,
                                "feedback": feedback, "code": candidate.read_text(encoding="utf-8"), "candidate_evidence": candidate_evidence, "history": _history_context(history),
                                "failed_candidate_code": failed_candidate_code,
+                               "use_workflow": bool(self.cfg.algorithm.get("use_workflow", True)),
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
                                "max_tokens": self.cfg.llm.max_tokens,
                                "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),

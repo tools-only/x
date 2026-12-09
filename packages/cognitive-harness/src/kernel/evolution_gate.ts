@@ -148,9 +148,6 @@ export class EvolutionGate {
         editedBody = editedBody.slice(0, first) + edit.replace + editedBody.slice(first + edit.find.length);
       }
     }
-    if (kind === "orchestration" && change.op === "add" && staged.list("orchestration").some(item => !item.retired && isWorkflowSource(item.body))
-        && typeof change.body === "string" && change.body.trimStart().startsWith("{"))
-      throw Error("static JSON LoopSpec cannot be added while a workflow is active");
     const rawBody = restored?.body ?? editedBody ?? (kind === "orchestration" && change.workflow_patch !== undefined
       ? (() => {
         if (!change.workflow_patch || typeof change.workflow_patch !== "object" || Array.isArray(change.workflow_patch)
@@ -228,6 +225,10 @@ export class EvolutionGate {
     const resolved = resolveEvolutionLayer({ kind: candidate.kind, requestedLayer: candidate.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
     if (!resolved.ok) throw new Error("error" in resolved ? resolved.error : "invalid evolution candidate");
+    if (candidate.kind === "orchestration" && !this.store.current(candidate.kind, candidate.name)
+        && candidate.body.trimStart().startsWith("{")
+        && this.store.list("orchestration").some(item => !item.retired && isWorkflowSource(item.body)))
+      throw new Error("static JSON LoopSpec cannot be added while a workflow is active");
     if (!candidate.body.trim()) throw new Error("component body is required");
     if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
     if (candidate.when !== undefined) {

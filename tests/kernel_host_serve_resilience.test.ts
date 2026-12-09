@@ -51,6 +51,14 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
     assert.doesNotMatch(JSON.stringify(seen[0]), /PARENT SUBJECTIVE DECISION/);
     assert.match(seen[1].at(-1)!.content, /^Blind consult diagnostic:/);
     assert.match(seen[1].at(-1)!.content, /Evolve Briefing/);
+    await invokeRuntime({ ...base, op: "refresh_policy", pass_result,
+      feedback: { valid: false, validation_diagnostic: "invalid input" } });
+    await invokeRuntime({ ...base, op: "settle", pass_result,
+      feedback: { valid: false, validation_diagnostic: "invalid input" } });
+    const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
+    assert.equal(state.workflowSettledPass, 1);
+    assert.equal(state.pendingEvolution, undefined);
+    assert.equal(seen.length, 2);
   } finally { server.close(); }
 });
 
@@ -95,6 +103,106 @@ export async function solveStep(ctx: WorkflowCtx) {
     assert.ok(seen[2].at(-1)!.content.indexOf("A".repeat(2600)) < 0);
     const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.equal(events.find(event => event.type === "consult_answer")?.answer.length, 2700);
+  } finally { server.close(); }
+});
+
+test("consult probe without a verdict budget is recorded as unsuccessful", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-budget-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  await new EvolutionGate(store, { allowedLayers: ["L4"], allowedCarriers: ["subagent"] }).applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check objective evidence.", layer: "L4" },
+  ]);
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume request */ }
+    calls++;
+    const content = calls === 1 ? '{"action":{"op":"consult","name":"reviewer","question":"Check"}}'
+      : calls === 2 ? '{"python_eval":"print(1)"}' : '{"code":"return 1"}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Improve candidate", code: "return 0", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 3, max_turns: 3,
+      python_workspace: true, python_wasi: true,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(calls, 3);
+    assert.equal(out.code, "return 1");
+    const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events.find(event => event.type === "bound_use" && event.component?.kind === "subagent")?.ok, false);
+    assert.ok(!out.used?.some((entry: string) => entry.startsWith("subagent/reviewer")));
+  } finally { server.close(); }
+});
+
+test("consult mounts only requested readonly tools in its isolated Python probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-readonly-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  await new EvolutionGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check the arithmetic.", layer: "L4" },
+    { op: "add", kind: "tool", name: "read_count", body: "def read_count(args):\n    return args['n'] + 1", layer: "L1", readonly: true },
+    { op: "add", kind: "tool", name: "write_count", body: "def write_count(args):\n    return 999", layer: "L1" },
+  ]);
+  let calls = 0;
+  const seen: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const messages = JSON.parse(body).messages;
+    seen.push(messages);
+    calls++;
+    const content = calls === 1 ? '{"action":{"op":"consult","name":"reviewer","question":"Count","tools":["read_count","write_count"]}}'
+      : calls === 2 ? JSON.stringify({ python_eval: "print(read_count({'n': 6})); print('write_count' in globals())" })
+      : calls === 3 ? "Read count is seven; the other tool was unavailable." : '{"code":"return 1"}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Improve candidate", code: "return 0", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 6, max_turns: 4,
+      python_workspace: true, python_wasi: true,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(out.code, "return 1");
+    assert.equal(calls, 4);
+    assert.match(seen[1][0].content, /read_count\(args\)/);
+    assert.doesNotMatch(seen[1][0].content, /write_count\(args\)/);
+    assert.match(seen[2].at(-1).content, /7/);
+    assert.match(seen[2].at(-1).content, /False/);
+  } finally { server.close(); }
+});
+
+test("consult without an explicit tool slice does not mount readonly tools", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-no-tool-slice-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  await new EvolutionGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check the evidence.", layer: "L4" },
+    { op: "add", kind: "tool", name: "read_count", body: "def read_count(args):\n    return args['n'] + 1", layer: "L1", readonly: true },
+  ]);
+  let calls = 0;
+  const seen: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
+    calls++;
+    const content = calls === 1 ? '{"action":{"op":"consult","name":"reviewer","question":"Check"}}'
+      : calls === 2 ? JSON.stringify({ python_eval: "print('read_count' in globals())" })
+      : calls === 3 ? "No tool was mounted; test the count independently." : '{"code":"return 1"}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Improve candidate", code: "return 0", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 6, max_turns: 4,
+      python_workspace: true, python_wasi: true,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.code, "return 1");
+    assert.doesNotMatch(seen[1][0].content, /read_count\(args\)/);
+    assert.match(seen[2].at(-1).content, /False/);
   } finally { server.close(); }
 });
 

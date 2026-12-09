@@ -267,7 +267,7 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   lastWorkingTrace?: EpisodeWorkingTrace;
   pendingWorkflowEvolve?: { unitId: number; trigger?: string; focus?: string[]; inquiry?: unknown };
   pendingEvolution?: { unitId: number; trigger?: string; focus?: string[]; deferredInquiry?: { name: string; question: string; memories?: string[]; skills?: string[]; tools?: string[]; readonlyVerify?: boolean } };
-  cycle?: number; evolutionCycle?: number; evaluatedPass?: number;
+  cycle?: number; evolutionCycle?: number; evaluatedPass?: number; workflowSettledPass?: number;
   policyEvaluation?: { pass: number; hash: string; result?: Record<string, unknown> };
   reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number; noProgressReviewStreak?: number;
   activeUse?: { source: ExactRef; refs: ExactRef[]; preflightTools?: ExactRef[]; ownsPrecheck?: boolean };
@@ -533,7 +533,8 @@ if (request.op === "settle" || request.op === "refresh_policy") {
     }
   }
   const activeWf = evolutionSystem.activeWorkflow();
-  if (!activeOrchestration && carrierEnabled("orchestration") && request.pass_result
+  if (request.op === "settle" && state.workflowSettledPass !== request.pass_result?.pass
+      && !activeOrchestration && carrierEnabled("orchestration") && request.pass_result
       && (!activeWf.isDefault || request.use_workflow === true)) {
     const pass = request.pass_result.pass;
     const noProgress = evolutionSystem.diagnostics().stagnation.noProgressStreak;
@@ -564,6 +565,7 @@ if (request.op === "settle" || request.op === "refresh_policy") {
           },
         },
       } as any);
+      state.workflowSettledPass = pass;
       // A solveStep review was requested during the preceding proposal. Keep
       // that request (including its inquiry) ahead of an afterSettle trigger.
       if (wfEvolutionTrigger && request.op === "settle"
@@ -1341,9 +1343,9 @@ async function runConsultSlice(opts: {
   const codeSnippet = request.op === "propose" && typeof request.code === "string" && request.code.trim()
     ? `\nCandidate code:\n${request.code.length <= 6000 ? request.code : request.code.slice(0, 6000) + "\n[truncated]"}` : "";
   const allowEmpiricalProbe = pythonWorkspace && carrierEnabled("tool");
-  const requestedToolSet = Array.isArray(opts.tools) ? new Set(opts.tools.map(String)) : undefined;
+  const requestedToolSet = new Set((opts.tools ?? []).map(String));
   const readonlyTools = components.list("tool").filter(t => admitted(t)
-    && t._host?.auto_scope?.readonly === true && (!requestedToolSet || requestedToolSet.has(t.name))
+    && t._host?.auto_scope?.readonly === true && requestedToolSet.has(t.name)
     && (selected.some(ref => ref.kind === "tool" && ref.id === t.id)
       || requestPublishedTools.get(t.name)?.hash === t.hash));
   const consultSystem = allowEmpiricalProbe

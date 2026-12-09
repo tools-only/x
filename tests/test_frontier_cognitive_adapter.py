@@ -32,6 +32,41 @@ def legacy_algorithm(**kwargs: object) -> AttrDict:
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_use_workflow_reaches_propose_and_evolve_runtime_payloads(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("baseline")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(use_workflow=True, iterations=2, max_model_calls=10, max_wall_seconds=30),
+                llm=AttrDict(api_key="scripted", model="scripted", max_tokens=256, timeout=5,
+                    api_base="http://127.0.0.1:1"))
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": 1})
+            payloads = []
+            def fake_runtime(payload, _env):
+                if payload["op"] in {"propose", "evolve"}:
+                    payloads.append(payload)
+                    return {"code": "candidate"} if payload["op"] == "propose" else {"changes": [], "review_schedule": {"scheduled": False}}
+                if payload["op"] == "settle":
+                    return {"applied": [], "review_schedule": {"scheduled": True}}
+                return {}
+            with patch.object(runner, "_runtime", side_effect=fake_runtime), patch.object(algorithm, "RUNTIME", Path("runtime.ts")):
+                asyncio.run(runner.run(task))
+            self.assertTrue(any(payload["op"] == "propose" for payload in payloads))
+            self.assertTrue(any(payload["op"] == "evolve" for payload in payloads))
+            self.assertTrue(all(payload["use_workflow"] is True for payload in payloads))
+
     def test_precheck_infrastructure_failure_is_recorded_but_official_evaluation_runs(self):
         import importlib
         from unittest.mock import patch
@@ -238,7 +273,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 server.shutdown(); thread.join()
             self.assertEqual(len(requests), 4)
             for received in requests[1:]:
-                current = next(message["content"] for message in received["messages"] if message["content"].startswith("Task:"))
+                current = next(message["content"] for message in received["messages"]
+                    if message["content"].startswith(("Task:", "Evolve Briefing")))
                 self.assertIn("Public check failed", current)
                 self.assertIn("second example differs", current)
                 self.assertIn("candidate_001.py", current)
@@ -2008,7 +2044,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertIn("17.25", view)
                 invoke("evolve", feedback=feedback, pass_result=pass_result)
                 self.assertIn("syntax error at line 7", requests[-1]["messages"][-1]["content"])
-                self.assertIn("history.jsonl retained", requests[-1]["messages"][-1]["content"])
+                self.assertIn("WorldStateSnapshot:", requests[-1]["messages"][-1]["content"])
         finally:
             server.shutdown()
             server.server_close()
@@ -2773,7 +2809,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 "body": "Test one change and preserve the public interface", "summary": "candidate strategy", "layer": "L4"}]},
             {"code": "candidate one"},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
-                "body": '{"goal":"test a different bottleneck","mode":"REFRAME","max_actions_per_pass":2}',
+                "body": '// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return ctx.submit((await ctx.step()).value); } // test a different bottleneck',
                 "summary": "reframe the next pass", "layer": "L5"}]},
             {"code": "candidate two"},
         ])
@@ -2812,16 +2848,17 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 feedback = {"valid": True, "score": 1, "improved": True}
                 first = invoke("evolve", feedback=feedback)
                 self.assertEqual(first["applied"], [{"kind": "memory", "name": "strategy", "version": 1}])
-                self.assertIn("Latest authoritative evaluator feedback", prompts[0])
-                self.assertIn("Current LoopSpec", prompts[0])
+                self.assertIn("Authoritative evaluator:", prompts[0])
+                self.assertIn("Active workflow", prompts[0])
                 invoke("propose", code="base")
                 self.assertIn("Test one change", prompts[1])
                 second = invoke("evolve", feedback={**feedback, "iteration": 1, "improved": False})
                 self.assertEqual(second["applied"], [{"kind": "orchestration", "name": "current", "version": 1}])
                 proposal = invoke("propose", code="candidate one")
                 self.assertEqual(proposal["code"], "candidate two")
-                self.assertIn("test a different bottleneck", prompts[-1])
-                self.assertIn("Current phase: REFRAME", prompts[-1])
+                self.assertIn("orchestration/current v1", prompts[-1])
+                self.assertIn("reframe the next pass", prompts[-1])
+                self.assertIn("Active harness:", prompts[-1])
         finally:
             server.shutdown()
             server.server_close()
@@ -2968,9 +3005,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                     if "orchestration" in expected_carriers:
                         orchestration = next(item for item in examples if item["kind"] == "orchestration")
                         self.assertEqual(orchestration["name"], "current")
-                        loop_spec = json.loads(orchestration["body"])
-                        self.assertEqual(loop_spec["mode"], "EXPLORE")
-                        self.assertEqual(loop_spec["phases"], ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"])
+                        self.assertTrue(orchestration["body"].startswith("// workflow-ts-v1"))
+                        self.assertIn("solveStep(ctx: WorkflowCtx)", orchestration["body"])
         finally:
             server.shutdown()
             server.server_close()
@@ -3792,7 +3828,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertFalse(propose_payload["allow_agent_stop"])
             settle_payload = next(p for p in seen if p["op"] == "settle")
             self.assertEqual(settle_payload["default_evolution"]["mode"], "on_events")
-            self.assertEqual(settle_payload["default_evolution"]["maxRounds"], 1)
+            self.assertEqual(settle_payload["default_evolution"]["maxRounds"], 2)
             self.assertEqual(settle_payload["max_reasoning_chars"], 20000)
             # paired_evaluation defaults to False: 1 eval for baseline + 1 eval for candidate = 2 total (not 4).
             self.assertEqual(eval_calls, 2)
