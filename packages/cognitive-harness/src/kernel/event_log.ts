@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from "node:fs";
 import { dirname } from "node:path";
 import { associateComponentOutcomes, pageProcessEvidence, processResourceBreakdown } from "../process_evidence.ts";
 import type { ProcessExposure, ProcessOutcome } from "../process_evidence.ts";
@@ -17,7 +17,18 @@ export type EventLogView = Pick<EventLog, "list" | "page" | "associateComponents
 export class EventLog {
   private events: KernelEvent[];
   constructor(readonly filePath: string) {
-    this.events = existsSync(filePath) ? readFileSync(filePath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+    const contents = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+    const lines = contents.split("\n");
+    if (lines.at(-1) === "" && contents.endsWith("\n")) lines.pop();
+    const trailingLine = lines.at(-1);
+    try {
+      this.events = lines.filter(Boolean).map(line => JSON.parse(line));
+    } catch (error) {
+      if (trailingLine === undefined || lines.indexOf(trailingLine) !== lines.length - 1 || lines.length === 1 && contents.endsWith("\n")) throw error;
+      const validLines = lines.slice(0, -1).filter(Boolean);
+      this.events = validLines.map(line => JSON.parse(line));
+      truncateSync(filePath, Buffer.byteLength(validLines.join("\n") + (validLines.length ? "\n" : ""), "utf8"));
+    }
     for (const [index, event] of this.events.entries()) {
       if (event.seq !== index + 1) throw new Error("non-contiguous event sequence");
     }

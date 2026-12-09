@@ -20,7 +20,7 @@ export type LoopView = {
   domainFacts?: Record<string, Json>;
   components: ExactRef[]; outputs: Record<string, Json>;
 };
-export type EvolutionControl = { mode?: "in_task" | "on_events" | "periodic"; everyNUnits?: number; onEvents?: ("invalid" | "contradiction" | "no_progress" | "stage_shift" | "budget_low")[]; maxRounds?: number };
+export type EvolutionControl = { mode?: "in_task" | "on_events" | "periodic"; everyNUnits?: number; onEvents?: ("invalid" | "contradiction" | "no_progress" | "stage_shift" | "budget_low" | "improved" | "model_failure")[]; maxRounds?: number };
 export type ActionGuards = {
   resetPolicy?: "normal" | "confirm_only" | "avoid_unless_dead";
   minUntriedBeforeReset?: number;

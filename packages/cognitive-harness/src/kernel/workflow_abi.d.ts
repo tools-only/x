@@ -64,6 +64,8 @@ export type SettleOutcome = {
   valid: boolean;
   score?: number | null;
   noProgress?: boolean;
+  improved?: boolean;
+  modelFailure?: string;
   summary?: string;
 };
 

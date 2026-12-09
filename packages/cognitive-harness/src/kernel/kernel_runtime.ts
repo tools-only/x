@@ -17,7 +17,7 @@ import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_
 import type { TaskPythonRuntime } from "../pi_task_python.ts";
 import type { DomainAdapter } from "./domain_adapter.ts";
 import type { HostPort } from "./host_port.ts";
-import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, type DryRunSample } from "./dry_run_verifier.ts";
+import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
 import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
@@ -90,6 +90,11 @@ export function createSelfEvolutionSystem(options: {
             buildArgs: options.dryRun.buildToolArgs,
           });
           if (!report.ok) return { ok: false, reason: report.reason };
+          const historical = extractHistoricalSamples(log);
+          if (report.samplesTested > 0 && historical.positives.length > 0 && historical.negatives.length > 0)
+            return { ok: true, dryRunProof: { outcome: "supported" as const,
+              evidenceRefs: [...historical.positives, ...historical.negatives].map(sample => sample.sourceRef!),
+              witness: `initial dry-run discriminated ${report.samplesTested} historical samples` } };
         } else if (candidate.kind === "orchestration" && isWorkflowSource(candidate.body)) {
           const report = await dryRunWorkflowCandidate({
             candidate,
@@ -261,10 +266,11 @@ export function createSelfEvolutionSystem(options: {
           let status: ProofResult["outcome"] = "unknown";
           if (tool) {
             const result = await invoke(tool, args);
-            const value = result.output as { status?: string; witness?: unknown } | undefined;
+            const value = result.output as { status?: string; witness?: unknown; ok?: boolean; error?: string; reason?: string } | undefined;
             evidenceRefs.push(`events.jsonl#${result.event.seq}`);
             if (!result.error && value && ["supported", "counterexample", "unknown"].includes(String(value.status))) status = value.status as ProofResult["outcome"];
-            witnesses.push(String(result.error ?? value?.witness ?? "check returned no witness"));
+            else if (!result.error && typeof value?.ok === "boolean") status = value.ok ? "supported" : "counterexample";
+            witnesses.push(String(result.error ?? value?.witness ?? value?.error ?? value?.reason ?? (typeof value?.ok === "boolean" ? `invariant ${tool?.name} ${value.ok ? "passed" : "failed"}` : "check returned no witness")));
           } else witnesses.push(`${check} unavailable`);
           if (status === "counterexample" || status === "unknown" && outcome === "supported") outcome = status;
         }

@@ -5,6 +5,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 
+test("unique local edits revise a component atomically and reject ambiguous replacements", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-edits-")), "components"));
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
+  await gate.applyChanges([{ op: "add", kind: "memory", name: "rule", body: "alpha beta alpha" }]);
+  assert.match(JSON.stringify(await gate.validateChanges([{ op: "revise", kind: "memory", name: "rule", edits: [{ find: "alpha", replace: "x" }] }])), /exactly once/);
+  await assert.rejects(gate.applyChanges([{ op: "revise", kind: "memory", name: "rule", edits: [{ find: "alpha", replace: "x" }] }]), /exactly once/);
+  assert.equal(store.current("memory", "rule")?.body, "alpha beta alpha");
+  await gate.applyChanges([{ op: "revise", kind: "memory", name: "rule", edits: [{ find: "beta", replace: "gamma" }] }]);
+  assert.equal(store.current("memory", "rule")?.body, "alpha gamma alpha");
+  await assert.rejects(gate.applyChanges([{ op: "revise", kind: "memory", name: "rule", body: "x", edits: [{ find: "alpha", replace: "x" }] }]), /mutually exclusive/);
+});
+
+test("local edits validate tool source and workflow activation rejects a new static LoopSpec", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-workflow-edits-")), "components"));
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L5"], allowedCarriers: ["tool", "orchestration"] });
+  await gate.applyChanges([{ op: "add", kind: "tool", name: "check", body: "def check(args):\n    return {'ok': True}", role: "invariant" }]);
+  await assert.rejects(gate.applyChanges([{ op: "revise", kind: "tool", name: "check", edits: [{ find: "return {'ok': True}", replace: "return (" }] }]), /SyntaxError|invalid syntax/);
+  assert.match(store.current("tool", "check")!.body, /'ok': True/);
+  await gate.applyChanges([{ op: "revise", kind: "tool", name: "check", edits: [{ find: "True", replace: "False" }] }]);
+  assert.match(store.current("tool", "check")!.body, /'ok': False/);
+  await gate.applyChanges([{ op: "add", kind: "orchestration", name: "workflow", body: core.DEFAULT_WORKFLOW_V0 }]);
+  await assert.rejects(gate.applyChanges([{ op: "add", kind: "orchestration", name: "legacy", body: '{"mode":"EXPLORE"}' }]), /static JSON LoopSpec/);
+  assert.equal(store.current("orchestration", "legacy"), undefined);
+});
+
 test("batch tools retain executable workspace roles across revisions and restores", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-roles-")), "components");
   const store = new core.LayeredComponents(root);

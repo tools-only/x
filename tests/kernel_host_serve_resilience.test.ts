@@ -10,9 +10,93 @@ import { createHash } from "node:crypto";
 import {
   isHollowSubcallAnswer,
   LayeredComponents,
+  EvolutionGate,
+  DEFAULT_WORKFLOW_V0,
   resolveModelReasoningProfile,
   resolveReasoningEffort,
 } from "../packages/cognitive-harness/src/index.ts";
+
+test("settle defers a blind consult and puts its diagnostic before the evolve briefing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deferred-consult-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const gate = new EvolutionGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
+  await gate.applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Review objective evidence.", layer: "L4" },
+    { op: "add", kind: "orchestration", name: "workflow", body: DEFAULT_WORKFLOW_V0, layer: "L5" },
+  ]);
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    seen.push(payload.messages);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: seen.length === 1
+      ? "Two explanations: input error or stale assumption. Test one input independently."
+      : '{"changes":[]}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "Find a better candidate", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 4, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    const pass_result = { pass: 1, max_iterations: 2, executed: 1, new_states: 0, failures: 1,
+      surprises: 0, completed: false, no_progress: true, facts: ["invalid input"] };
+    const settled = await invokeRuntime({ ...base, op: "settle", pass_result,
+      feedback: { valid: false, validation_diagnostic: "invalid input" } });
+    assert.equal(settled.review_schedule?.scheduled, true);
+    const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result,
+      feedback: { valid: false, validation_diagnostic: "invalid input" }, history: "PARENT SUBJECTIVE DECISION: ignore failures" });
+    assert.equal(evolved.runtime_error, undefined);
+    assert.equal(seen.length, 2);
+    assert.doesNotMatch(JSON.stringify(seen[0]), /PARENT SUBJECTIVE DECISION/);
+    assert.match(seen[1].at(-1)!.content, /^Blind consult diagnostic:/);
+    assert.match(seen[1].at(-1)!.content, /Evolve Briefing/);
+  } finally { server.close(); }
+});
+
+test("solveStep evolve request survives settle and consult answer is archived at 2500 characters", async () => {
+  const root = mkdtempSync(join(tmpdir(), "solve-evolve-consult-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const gate = new EvolutionGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
+  await gate.applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Analyze objective feedback.", layer: "L4" },
+    { op: "add", kind: "orchestration", name: "workflow", layer: "L5", body: `// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(ctx: WorkflowCtx) {
+  await ctx.evolve({ trigger: "contradiction", focus: ["subagent/reviewer"], inquiry: { name: "reviewer", question: "What changed?" } });
+  return ctx.submit((await ctx.step()).value);
+}` },
+  ]);
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
+    const content = seen.length === 1 ? '{"code":"return 1"}' : seen.length === 2 ? "A".repeat(2700) : '{"changes":[]}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "Improve candidate", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 4, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    const proposed = await invokeRuntime({ ...base, op: "propose", use_workflow: true, code: "return 0", history: "" });
+    assert.equal(proposed.code, "return 1");
+    const pass_result = { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0,
+      surprises: 0, completed: false, no_progress: false, facts: ["observed"] };
+    const settled = await invokeRuntime({ ...base, op: "settle", pass_result, feedback: { valid: true, score: 1 } });
+    assert.equal(settled.review_schedule?.source, "workflow:solveStep");
+    const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result, feedback: { valid: true, score: 1 }, history: "PARENT DECISION: ignore" });
+    assert.equal(evolved.runtime_error, undefined);
+    assert.equal(seen.length, 3);
+    assert.doesNotMatch(JSON.stringify(seen[1]), /PARENT DECISION/);
+    assert.match(seen[2].at(-1)!.content, /"trigger":"contradiction"/);
+    assert.match(seen[2].at(-1)!.content, /"trace_ref":"process:/);
+    assert.ok(seen[2].at(-1)!.content.indexOf("A".repeat(2600)) < 0);
+    const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events.find(event => event.type === "consult_answer")?.answer.length, 2700);
+  } finally { server.close(); }
+});
 
 function invokeRuntime(payload: Record<string, unknown>) {
   return new Promise<any>((done, fail) => {
@@ -94,6 +178,62 @@ test("empty content on a large evolution review retries with core context", asyn
     assert.ok(JSON.stringify(seen[1]).length < JSON.stringify(seen[0]).length);
     assert.match(JSON.stringify(seen[1]), /KEEP EVOLUTION GOAL/);
     assert.match(JSON.stringify(seen[1]), /KEEP RECENT FAILURE/);
+  } finally { server.close(); }
+});
+
+test("length-truncated evolve retries once with a compact hot trace and uses its response", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-length-evolve-"));
+  const seen: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    seen.push(payload);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: seen.length === 1 ? "length" : "stop",
+      message: { content: seen.length === 1 ? "" : '{"changes":[],"diagnosis":"recovered"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "inspect failure", model: "scripted", max_tokens: 4096,
+      remaining_model_calls: 3, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    const settled = await invokeRuntime({ ...base, op: "settle", model_failure: { operation: "propose", error: "finish_reason=length" },
+      pass_result: { pass: 1, max_iterations: 2, executed: 0, new_states: 0, failures: 0,
+        surprises: 0, completed: false, no_progress: false, facts: [] }, use_workflow: true });
+    assert.equal(settled.review_schedule?.matched_events?.includes("model_failure"), true);
+    const out = await invokeRuntime({ ...base, op: "evolve", history: "prior ".repeat(3000),
+      feedback: { valid: false, summary: "failed proposal" } });
+    assert.equal(out.runtime_error, undefined);
+    assert.deepEqual(out.applied, []);
+    assert.equal(seen.length, 2);
+    assert.ok(JSON.stringify(seen[1].messages).length < JSON.stringify(seen[0].messages).length);
+    assert.match(JSON.stringify(seen[1].messages), /finish_reason=length/);
+    assert.equal(seen[1].reasoning_effort, "low");
+    const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8");
+    assert.match(trace, /compact_evolve_retry/);
+  } finally { server.close(); }
+});
+
+test("failed proposal persists a mechanical trace for the next recovery review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-propose-trace-"));
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume request */ }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "length", message: { content: "" } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "retain evidence", model: "scripted", max_tokens: 4096,
+      remaining_model_calls: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    await assert.rejects(invokeRuntime({ ...base, op: "propose", code: "base", history: "" }), /finish_reason=length/);
+    const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
+    assert.equal(state.lastWorkingTrace.failure.kind, "model_failure");
+    assert.match(state.lastWorkingTrace.failure.detail, /finish_reason=length/);
+    const settled = await invokeRuntime({ ...base, op: "settle", use_workflow: true,
+      model_failure: { operation: "propose", error: "finish_reason=length" },
+      pass_result: { pass: 1, max_iterations: 2, executed: 0, new_states: 0, failures: 0,
+        surprises: 0, completed: false, no_progress: false, facts: [] } });
+    assert.equal(settled.review_schedule?.matched_events?.includes("model_failure"), true);
   } finally { server.close(); }
 });
 

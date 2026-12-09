@@ -92,7 +92,7 @@ export function validateResult(raw: unknown): PolicyResult {
       const value = evolution[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 10000)) return invalid(`evolution.${key}`);
     }
-    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low)$/);
+    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low|improved|model_failure)$/);
   }
   if (policy.controls !== undefined) fields(policy.controls, "controls", Object.keys(policy.controls as object));
   return { state: result.state, policy: policy as unknown as Policy };

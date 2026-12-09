@@ -4,17 +4,19 @@ import type { DomainAdapter } from "./domain_adapter.ts";
 import type { EvidenceRecord } from "../layered_cognitive_core.ts";
 import type { EffectivePolicy, Json, EvolutionControl } from "../layered_orchestration_contract.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { LayeredComponents, admitSkill, type Component, type Kind, type VerifyRuleInput, type ProofResult } from "../arc_layered_components.ts";
 import { compactSemanticHistory, selectCompactionCut, SEMANTIC_COMPACTION_PROMPT } from "../semantic_compaction.ts";
 import { CAPABILITY_LAYERS, CARRIER_KINDS, defaultLayerForCarrier, isCapabilityLayer, renderCapabilityLayerGuide, resolveEvolutionLayer } from "../capability_model.ts";
 import { actionContextStrip, settleEvidence } from "../layered_cognitive_core.ts";
 import { projectServeHistory, type ServeMessage, type ServeProjectionState } from "./reasoning_projection.ts";
+import { compactPriorMessages, extractWorkingTrace, type EpisodeWorkingTrace } from "./context_compiler.ts";
 import { parseAgentStop, compileLoopGraph, effectiveLoopSpec, parseLoopSpec, type CompiledLoopGraph, type PassResult } from "../layered_loop.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, isInvariantRole, isSensorRole, isWorkflowSource, type ExactRef, type LoopView } from "../layered_orchestration_contract.ts";
@@ -69,6 +71,7 @@ export type ServeRequest = {
   evaluated_artifact_hashes?: Record<string, string>;
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
   use_workflow?: boolean;
+  model_failure?: { operation: string; error: string };
 };
 export type ReviewSchedule = { scheduled: boolean; due: boolean; source: string; matched_events: string[]; maxRounds: number };
 export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
@@ -261,6 +264,9 @@ const factLedger = new FactLedger(join(request.root, "harness", "fact-ledger.jso
 const attemptPath = join(request.root, "harness", "runtime-attempt.json");
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { graph?: CompiledLoopGraph; pass?: number; noProgress?: number; transcript?: any[]; settled?: any[]; settlement?: Record<string, unknown>; recovery?: string;
   histories?: { propose: ServeMessage[]; evolve: ServeMessage[] }; projections?: { propose?: ServeProjectionState; evolve?: ServeProjectionState };
+  lastWorkingTrace?: EpisodeWorkingTrace;
+  pendingWorkflowEvolve?: { unitId: number; trigger?: string; focus?: string[]; inquiry?: unknown };
+  pendingEvolution?: { unitId: number; trigger?: string; focus?: string[]; deferredInquiry?: { name: string; question: string; memories?: string[]; skills?: string[]; tools?: string[]; readonlyVerify?: boolean } };
   cycle?: number; evolutionCycle?: number; evaluatedPass?: number;
   policyEvaluation?: { pass: number; hash: string; result?: Record<string, unknown> };
   reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number; lastReviewUnit?: number; noProgressReviewStreak?: number;
@@ -283,6 +289,13 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   contextTokensPerByte?: number;
   modelReasoningOverrides?: Record<string, RuntimeReasoningOverride>; } : {};
 const requestId = randomUUID();
+if (request.op === "settle" && request.model_failure) {
+  const previous = state.lastWorkingTrace;
+  state.lastWorkingTrace = extractWorkingTrace(request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId,
+    previous?.decision, previous?.keyProbes.map(probe => ({ action: { op: probe.op }, receipt: { value: probe.summary,
+      ...(probe.ok ? {} : { error: probe.summary }) } })) ?? [], previous?.usedComponents ?? [],
+    { kind: "model_failure", detail: request.model_failure.error });
+}
 if (request.op === "propose") await evolutionSystem.input({ ...request, unitId: evolutionSystem.continuity.snapshot().unitId + 1 });
 const tracePath = join(request.root, "harness", "model-trace.jsonl");
 const processPath = join(request.root, "harness", "process-evidence.jsonl");
@@ -462,6 +475,8 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const diagnostics = evolutionSystem.diagnostics();
       const noProgress = diagnostics.stagnation.noProgressStreak;
       const signals = [...(request.feedback?.valid === false ? ["invalid" as const] : []),
+        ...(request.feedback?.score_record_improved === true ? ["improved" as const] : []),
+        ...(request.model_failure ? ["model_failure" as const] : []),
         ...(noProgress >= 2 ? ["no_progress" as const] : []), ...((request.remaining_model_calls ?? Infinity) <= 2 ? ["budget_low" as const] : [])];
       const refs = evolutionSystem.live().filter(item => carrierEnabled(item.kind));
       const view: LoopView = { level: 0, pass, unitIndex: pass,
@@ -506,7 +521,7 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const noProgressCooldown = 2 << Math.min(3, state.noProgressReviewStreak ?? 0);
       const matched = signals.filter(signal => cadence?.onEvents?.includes(signal)
         && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= noProgressCooldown));
-      const due = evaluated.due && (!defaultEvents || evolutionSystem.log.list().some(event => event.kind === "input") && matched.length > 0);
+      const due = evaluated.due && (!defaultEvents || (request.model_failure || evolutionSystem.log.list().some(event => event.kind === "input")) && matched.length > 0);
       const scheduled = due && evaluated.reviewRounds > 0 && request.review_available !== false
         && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
       if (request.op === "settle") {
@@ -522,7 +537,7 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       && (!activeWf.isDefault || request.use_workflow === true)) {
     const pass = request.pass_result.pass;
     const noProgress = evolutionSystem.diagnostics().stagnation.noProgressStreak;
-    let wfEvolutionTrigger: { trigger?: string; inquiry?: unknown } | undefined;
+    let wfEvolutionTrigger: { trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
     try {
       await evolutionSystem.runWorkflow("afterSettle", {
         outcome: {
@@ -530,6 +545,8 @@ if (request.op === "settle" || request.op === "refresh_policy") {
           valid: request.feedback?.valid !== false,
           score: latestFeedbackScore ?? null,
           noProgress: noProgress > 0 || request.pass_result.no_progress,
+          improved: request.feedback?.score_record_improved === true,
+          modelFailure: request.model_failure?.error,
           summary: String(request.feedback?.validation_diagnostic ?? ""),
         },
         noProgressStreak: noProgress,
@@ -540,14 +557,23 @@ if (request.op === "settle" || request.op === "refresh_policy") {
             try { return { ok: true, value: await runAutomaticTool(item, args) }; }
             catch (err) { return { ok: false, error: String(err) }; }
           },
-          runAgent: async opts => ({ ok: true, value: { deferred_to_evolve: true, question: opts.question, memories: opts.memories ?? [] } }),
+          runAgent: async opts => ({ ok: true, value: { deferred_to_evolve: true, ...opts } }),
           evolve: async opts => {
-            wfEvolutionTrigger = { trigger: opts.trigger, inquiry: opts.inquiry };
+            wfEvolutionTrigger = { trigger: opts.trigger, focus: opts.focus, inquiry: opts.inquiry };
             return { ok: true, value: { scheduled: true, trigger: opts.trigger } };
           },
         },
       } as any);
-      if (wfEvolutionTrigger && request.op === "settle") {
+      // A solveStep review was requested during the preceding proposal. Keep
+      // that request (including its inquiry) ahead of an afterSettle trigger.
+      if (wfEvolutionTrigger && request.op === "settle"
+          && state.pendingWorkflowEvolve?.unitId !== pass) {
+        const inquiry = wfEvolutionTrigger.inquiry;
+        const deferredInquiry = inquiry && typeof inquiry === "object" && !Array.isArray(inquiry)
+          && typeof (inquiry as { question?: unknown }).question === "string" && typeof (inquiry as { name?: unknown }).name === "string"
+          ? inquiry as NonNullable<typeof state.pendingEvolution>["deferredInquiry"] : undefined;
+        state.pendingEvolution = { unitId: pass, trigger: wfEvolutionTrigger.trigger,
+          focus: wfEvolutionTrigger.focus, deferredInquiry };
         const canRunReview = request.review_available !== false && modelCallLimit > 0
           && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
         const rounds = adapter.describe().defaultEvolution?.maxRounds ?? 1;
@@ -562,6 +588,23 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       }
     } catch (err) {
       appendFileSync(tracePath, JSON.stringify({ kind: "workflow_settle_error", error: String(err) }) + "\n");
+    }
+  }
+  if (request.op === "settle" && state.pendingWorkflowEvolve && state.pendingWorkflowEvolve.unitId <= Number(request.pass_result?.pass ?? -1)) {
+    const pending = state.pendingWorkflowEvolve;
+    delete state.pendingWorkflowEvolve;
+    if (pending.unitId === request.pass_result?.pass && state.pendingEvolution?.unitId !== pending.unitId) {
+      const inquiry = pending.inquiry;
+      const deferredInquiry = inquiry && typeof inquiry === "object" && !Array.isArray(inquiry)
+        && typeof (inquiry as { question?: unknown }).question === "string" && typeof (inquiry as { name?: unknown }).name === "string"
+        ? inquiry as NonNullable<typeof state.pendingEvolution>["deferredInquiry"] : undefined;
+      state.pendingEvolution = { unitId: pending.unitId, trigger: pending.trigger, focus: pending.focus, deferredInquiry };
+      const canRunReview = request.review_available !== false && modelCallLimit > 0
+        && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
+      const rounds = adapter.describe().defaultEvolution?.maxRounds ?? 1;
+      state.reviewSchedule = { scheduled: canRunReview && rounds > 0, due: true, source: "workflow:solveStep",
+        matched_events: pending.trigger ? [pending.trigger] : [], maxRounds: canRunReview ? rounds : 0 };
+      state.reviewRoundsRemaining = state.reviewSchedule.maxRounds;
     }
   }
   writeFileSync(statePath, JSON.stringify(state));
@@ -612,7 +655,7 @@ const carrierGuide = ([
   { kind: "subagent", layer: "L4", use: 'Delegate a focused epistemic question to an isolated subagent in a separate context. Body describes analysis approach. consult accepts optional Harness slices {"memories":[],"skills":[],"tools":[],"readonly_verify":true} and may issue one bounded read-only {"python_eval":"..."} empirical check.',
     name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
   { kind: "orchestration", layer: "L5", use: "Self-modifying TypeScript workflow (// workflow-ts-v1 defining solveStep(ctx) and/or afterSettle(outcome, ctx) using 5 primitives: ctx.state(), ctx.components(), ctx.matched(), ctx.step(), ctx.runTool(), ctx.runAgent(), ctx.evolve(), ctx.submit()) OR executable // loop-policy-ts-v1 policy (initialState/reduce). Never declare completion without objective evidence.",
-    name: "current", body: JSON.stringify({ phases: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], mode: "EXPLORE" }), summary: "Track exploration, verification, and refinement phases" },
+    name: "current", body: `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return ctx.submit((await ctx.step({ skills: ctx.matched("skill") })).value); }`, summary: "Run a solving step and submit its draft" },
 ] as const).flatMap(({ kind, use, name, body, summary }) => {
   if (!carrierEnabled(kind)) return [];
   const exampleLayer = defaultLayerForCarrier(kind, allowedLayers);
@@ -632,7 +675,7 @@ const allowedActionOps = [
   ...(carrierEnabled("subagent") && request.allow_consult !== false ? ["consult"] : []),
 ];
 const actionExamples = [
-  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5","role":"invariant|sensor|probe|preflight|checker|digest","when":"invalid_streak>=1","readonly":true}]}}. "role"/"readonly" are optional for tools, "when" is optional for skills/prompts, and restore requires version.',
+  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5","role":"invariant|sensor|probe|preflight|checker|digest","when":"invalid_streak>=1","readonly":true}]}}. For revise, "edits":[{"find":"unique old text","replace":"new text"}] replaces body/workflow_patch. "role"/"readonly" are optional for tools, "when" is optional for skills/prompts, and restore requires version.',
   ...(evidenceEnabled ? ['Read public run evidence: {"action":{"op":"read_process_evidence","source":"process","offset":0,"limit":5}}. Sources: process (actions, receipts, exposures, publications, requests), public (evaluations and failures), feedback (complete latest receipt including action_receipts), candidate (source and parent diff chunks; failed_candidate when present), components (exact version/result associations, not causal effects). Offsets are record indices; next_offset continues the page. No arbitrary file access.'] : []),
   ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
     action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
@@ -647,16 +690,13 @@ const actionExamples = [
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
   : "";
-const policyExample = `Minimal L5 source (patch the active // workflow-ts-v1 shown below, OR use // loop-policy-ts-v1 / // loop-policy-json-v1):
+const policyExample = `Minimal L5 source (patch the active // workflow-ts-v1 shown below, OR use // loop-policy-ts-v1):
 // workflow-ts-v1
 import type { WorkflowCtx } from "@harness/workflow";
 export async function solveStep(ctx: WorkflowCtx) {
   const draft = await ctx.step({ skills: ctx.matched("skill") });
   return await ctx.submit(draft.value);
 }
-// OR policy:
-// loop-policy-json-v1
-{"controls":{"phase":"VERIFY","effort":"high","diagnosticFocus":["capabilityFriction"]},"evolution":{"mode":"on_events","onEvents":["invalid","no_progress"],"maxRounds":1}}
 ${options.policyInstructions ?? ""}`;
 const candidateFormat = options.candidateFormat(request);
 const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
@@ -677,7 +717,10 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Refine your L1-L5 harness after a scored attempt based on WorldState and evaluator feedback. Capabilities are handed off in Latest evolution handoff and Active harness. Prefer executable L1 hooks (role="invariant"|"sensor", readonly probes), L2 verified claims (verify: {"rule":"check:tool:<name>"}), L3 condition-mounted skills (when="invalid_streak>=1"|"no_progress>=2"|"always"), L4 subagents with Harness slices, or patching the transparent L5 workflow (// workflow-ts-v1) shown below. Keep prose concise; leave empty {"changes":[]} when the current workflow suffices. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat plateaus as hypotheses rather than claiming completion.
+Refine your L1-L5 harness after a scored attempt based on WorldState and evaluator feedback. Capabilities are handed off in Latest evolution handoff and Active harness. Keep prose concise; leave empty {"changes":[]} when the current workflow suffices. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat plateaus as hypotheses rather than claiming completion.
+
+Focus on the trigger and evidence in the user briefing. Inspect the failed protocol receipt, counterexample, milestone, or plateau as applicable.
+When evidence permits, submit one batch: [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
 
 Review inputs:
 - Task, Latest evaluator feedback, Pass settlement, Decision facts, WorldState (separating objective Facts, SupportedLaws, unverified Hypotheses, and Refuted counterexamples), Active harness, and Active workflow (L5).
@@ -757,7 +800,17 @@ const usageTag = (item: Component) => {
     ? `; uses=0 (unexercised; shown=${stats.shown})`
     : `; uses=${stats.uses} (v${item.version}=${stats.currentUses}; shown=${stats.shown})`;
 };
-const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${usageTag(item)}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "skill" && !matchedSkillSet.has(`${item.kind}/${item.name}`) ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${usageTag(item)}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "orchestration" || request.op === "evolve" && item.kind === "tool" ? `${item.summary ?? ""} [read_component for source]` : item.kind === "skill" && !matchedSkillSet.has(`${item.kind}/${item.name}`) ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const pendingEvolution = request.op === "evolve" && state.pendingEvolution?.unitId === Number(state.pass)
+  ? state.pendingEvolution : undefined;
+const trialStates = evolutionSystem.trials.all();
+const componentIndex = live.filter(item => carrierEnabled(item.kind)).map(item => {
+  const usage = evolutionSystem.componentUsage(item.kind, item.name);
+  const trial = trialStates.find(t => t.kind === item.kind && t.name === item.name && t.version === item.version && t.hash === item.hash);
+  const expanded = item.kind !== "orchestration" && (item.status === "contradicted"
+    || Boolean(pendingEvolution?.focus?.some(focus => `${item.kind}/${item.name}`.includes(focus))));
+  return `[${item.layer ?? item.kind} ${item.kind}/${item.name}@v${item.version}; role=${item._host?.auto_scope?.role ?? "-"}; when=${item.when ?? "-"}; uses=${usage.uses}; shown=${usage.shown}; trial_status=${trial?.status ?? "none"}; status=${item.status ?? "active"}] ${item.summary ?? ""}${expanded ? `\n${item.body}` : " [read_component for source]"}`;
+}).join("\n");
 const currentUnit = Number(state.pass ?? evolutionSystem.continuity.snapshot().unitId ?? 0);
 const handoffAge = state.lastEvolutionHandoff ? Math.max(0, currentUnit - state.lastEvolutionHandoff.unitId) : 0;
 const handoffItems = request.op === "propose" && state.lastEvolutionHandoff
@@ -782,11 +835,11 @@ const handoffBlock = retainHandoff
   ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; strategic intent from self-evolution):\n${state.lastEvolutionHandoff!.diagnosis ? `Strategy/Diagnosis: ${state.lastEvolutionHandoff!.diagnosis}\n` : ""}${handoffRenderedItems.map(({ change, statusTag }) => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"} [${statusTag}]${change.rationale ? ` | why: ${change.rationale}` : ""}${change.useWhen ? ` | use_when: ${change.useWhen}` : ""}`).join("\n")}\n\n`
   : "";
 const settledContext = [
-  evolutionSystem.continuity.render(),
-  renderWorldState(worldStateSnapshot),
-  request.op === "evolve" ? JSON.stringify(currentDiagnostics) : renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus),
-  factLedger.render({ scope: "run", maxChars: 600 }),
-  episodeStore.render(900, "history.jsonl"),
+  `latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`,
+  renderWorldState(worldStateSnapshot).slice(0, request.op === "evolve" ? 2000 : 1600),
+  renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus).slice(0, request.op === "evolve" ? 1200 : 800),
+  factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500),
+  episodeStore.render(300, "history.jsonl").slice(0, 300),
 ].filter(Boolean).join("\n");
 const reviewFeedback = request.feedback ? Object.fromEntries(Object.entries(request.feedback)
   .filter(([key]) => key !== "action_receipts" && key !== "receipts" && !(request.op === "propose" && key === "latest_failure"))
@@ -803,16 +856,19 @@ const attentionBlock = request.op === "evolve" && attentionSignals.length
   : "";
 const activeWorkflow = evolutionSystem.activeWorkflow();
 const workflowBlock = request.op === "evolve"
-  ? `\n\nActive workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}):\n${activeWorkflow.body}`
+  ? `\n\nActive workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}):\n${activeWorkflow.body.slice(0, 4000)}${activeWorkflow.body.length > 4000 ? "\n[read_component for full source]" : ""}`
   : "";
+const workingTraceBlock = request.op === "evolve" && state.lastWorkingTrace
+  ? `\n\nLatest solving trace (hot context from propose):\n${JSON.stringify(state.lastWorkingTrace)}` : "";
 let user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
-  : `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}\n\nPass settlement:\n${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, phase: (settlement as any)?.phase })}\n\nDecision facts: ${decisionFacts}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}History:\n${request.history}\n\nActive harness:\n${componentText}\n\nCurrent LoopSpec:\n${JSON.stringify(loopSpecView)}${workflowBlock}${attentionBlock}${state.recovery ? `\n\nPrevious review outcome: ${state.recovery}` : ""}`;
+  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
+  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
+if (request.op === "propose" && method) user += `\n\nBound method skill/${method.name}@v${method.version}:\n${method.body}`;
 
 if (request.op === "propose" && request.feedback)
   user += `\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback)}`;
-if (latestFailure) {
-  const duplicateEvolveFailure = request.op === "evolve" && request.feedback?.valid === false
+if (latestFailure && request.op === "propose") {
+    const duplicateEvolveFailure = request.feedback?.valid === false
     && Number((latestFailure as Record<string, unknown>).iteration ?? -1) === Number(request.feedback.iteration ?? -2);
   if (!duplicateEvolveFailure) {
     user += `\n\nLatest failed evaluation (may differ from the current edit base):\n${JSON.stringify(latestFailure)}${evidenceSources.failed_candidate ? "\nQuery source failed_candidate for the exact submitted source." : ""}`;
@@ -837,8 +893,9 @@ const allowAgentStop = request.allow_agent_stop !== false;
 const thinkingGuidance = request.op === "evolve"
   ? 'Keep internal thinking concise and focused on harness, tool, or policy changes rather than solving the coding task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought - leave code experiments to the solver workspace or publish a checker/preflight tool. Decide quickly what concrete component change (or {"changes":[]}) the evidence supports.'
   : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
-const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${method?.body ?? ""}\n${thinkingGuidance}` };
-const priorMessages = projection.messages.map(({ action_id, ...message }) => message);
+const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
+const priorMessages = compactPriorMessages(projection.messages.map(({ action_id, ...message }) => message),
+  request.op === "evolve" ? 6000 : 12000);
 const messages: ServeMessage[] = [systemMessage, ...priorMessages, { role: "user", content: user }];
 let historyStart = messages.length - 1;
 let savedMessages = historyStart + 1;
@@ -848,6 +905,7 @@ function checkpointHistory() {
   writeFileSync(statePath, JSON.stringify(state));
 }
 let recoverySubmission = false;
+let workflowStepEffort: "low" | "high" | undefined;
 async function callModel(input: typeof messages, scope: string = owner, signal?: AbortSignal) {
   checkpointHistory();
   let response: { status: number; text: string };
@@ -856,7 +914,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   // The byte estimate is a starting point. Successful usage and context errors
   // calibrate it for this provider across the cold-started operations.
   const contextLimit = request.context_window_tokens;
-  const reserve = contextLimit == null ? 0 : Math.max(1024, Math.ceil(contextLimit / 100));
+  const reserve = contextLimit == null ? 0 : Math.min(Math.max(8192, Math.ceil(contextLimit / 10)), Math.floor(contextLimit / 4));
   const tokensPerByte = Math.max(1 / 3, state.contextTokensPerByte ?? 0);
   const desiredOutput = request.max_tokens === null ? 2048 : Math.min(outputTokenLimit, Math.max(2048, Math.floor(outputTokenLimit * 0.75)));
   let providerInput = input;
@@ -866,8 +924,11 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     const core = `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback ?? {})}\n\nLatest failed evaluation:\n${JSON.stringify(latestFailure ?? {})}\n\nOpen questions:\n${JSON.stringify(evolutionSystem.continuity.snapshot().epistemic.openQuestions.filter(q => q.status === "open"))}`;
     const details = request.op === "propose"
       ? `\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})}:\n${keep(request.code ?? "", "candidate source")}\n\nHistory:\n${keep(request.history, "history")}`
-      : `\n\nPass settlement:\n${JSON.stringify((settlement as any)?.result ?? {})}\n\nHistory:\n${keep(request.history, "history")}`;
-    const context = `\n\nActive harness:\n${keep(componentText, "component details")}\n\nSettled evidence:\n${keep(settledContext, "settled evidence")}`;
+      : `\n\nPass settlement:\n${JSON.stringify((settlement as any)?.result ?? {})}\n\nWorking trace:\n${JSON.stringify(state.lastWorkingTrace ?? null)}`;
+    const continuityExcerpt = input.slice(1, -1).filter(message => message.role === "user")
+      .map(message => message.content).slice(-2).join("\n").slice(-1000);
+    const context = request.op === "evolve" ? `\n\nRecent continuity:\n${continuityExcerpt.slice(0, 300)}`
+      : `\n\nActive harness:\n${keep(componentText, "component details")}\n\nSettled evidence:\n${keep(settledContext, "settled evidence")}\n\nRecent continuity:\n${continuityExcerpt}`;
     providerInput = [input[0], { role: "user", content: core + details + context }];
   };
   const estimateInputBytes = (view: typeof input) => Buffer.byteLength(JSON.stringify(view.map((msg, idx) => {
@@ -917,7 +978,9 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         }
         return message.role === "user" && message.content.includes("Evidence and counterexamples (source logs remain authoritative):") ? [message.content] : [];
       }).join("\n");
-      const evidence = [factLedger.render({ scope: "run", maxChars: 2000 }), decisions].filter(Boolean).join("\n");
+      const latestSettlement = [...prefix].reverse().find(message => message.content.startsWith("Settlement receipt:"));
+      const evidence = [factLedger.render({ scope: "run", maxChars: 2000 }), decisions,
+        latestSettlement?.content.slice(0, 220)].filter(Boolean).join("\n");
       const episodes = episodeStore.render(1200, "history.jsonl");
       const summaryInput = [{ role: "system", content: SEMANTIC_COMPACTION_PROMPT },
         { role: "user", content: JSON.stringify(prefix.map(({ role, content }) => ({ role, content }))) }];
@@ -929,6 +992,8 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       const continuity = { role: "user", content: compacted.summary };
       appendFileSync(tracePath, JSON.stringify({ kind: "compaction", owner, mode: compacted.mode,
         failure: compacted.failure, cut: compacted.cut, summary: continuity.content }) + "\n");
+      if (latestSettlement && !continuity.content.includes("Settlement receipt:"))
+        continuity.content += `\n${latestSettlement.content.slice(0, 220)}`;
       older.splice(0, cut, continuity);
       omittedExchanges = cut;
       transcript.splice(0, cut, continuity);
@@ -968,7 +1033,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     const reasoningEffort = evolutionSystem.control.beforeModelCall({
       model: request.model,
       scope: scope as ReasoningScope,
-      requestedEffort: request.reasoning_effort,
+      requestedEffort: workflowStepEffort ?? request.reasoning_effort,
       recovery: recoverySubmission && scope === owner,
       runtimeOverride: state.modelReasoningOverrides?.[request.model],
     }).reasoningEffort;
@@ -1090,7 +1155,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
         if (effectiveContextLimit != null && Number.isFinite(promptTokens) && promptTokens > 0) {
           state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.02);
           writeFileSync(statePath, JSON.stringify(state));
-          const effectiveReserve = Math.max(1024, Math.ceil(effectiveContextLimit / 100));
+          const effectiveReserve = Math.min(Math.max(8192, Math.ceil(effectiveContextLimit / 10)), Math.floor(effectiveContextLimit / 4));
           const nextLimit = Math.min(outputTokenLimit, Math.max(0, effectiveContextLimit - promptTokens - effectiveReserve));
           if (!contextRetried && modelCalls < modelCallLimit
               && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
@@ -1276,13 +1341,18 @@ async function runConsultSlice(opts: {
   const codeSnippet = request.op === "propose" && typeof request.code === "string" && request.code.trim()
     ? `\nCandidate code:\n${request.code.length <= 6000 ? request.code : request.code.slice(0, 6000) + "\n[truncated]"}` : "";
   const allowEmpiricalProbe = pythonWorkspace && carrierEnabled("tool");
+  const requestedToolSet = Array.isArray(opts.tools) ? new Set(opts.tools.map(String)) : undefined;
+  const readonlyTools = components.list("tool").filter(t => admitted(t)
+    && t._host?.auto_scope?.readonly === true && (!requestedToolSet || requestedToolSet.has(t.name))
+    && (selected.some(ref => ref.kind === "tool" && ref.id === t.id)
+      || requestPublishedTools.get(t.name)?.hash === t.hash));
   const consultSystem = allowEmpiricalProbe
-    ? `${item.body}\n\nIf an empirical check would resolve ambiguity, you may run ONE bounded read-only Python check by replying with ONLY {"python_eval":"<python_code>"} before giving your final verdict (tool publication is disabled during consult; otherwise answer directly).`
+    ? `${item.body}\n\nIf an empirical check would resolve ambiguity, you may run ONE bounded read-only Python check by replying with ONLY {"python_eval":"<python_code>"} before giving your final verdict (tool publication is disabled during consult; otherwise answer directly). Available read-only tools: ${readonlyTools.map(t => `${t.name}(args): ${t.summary ?? "JSON object -> JSON value"}`).join("; ") || "none"}.`
     : item.body;
   const sliceBlock = slicedContext.length ? `\n\nProvided Harness slices:\n${slicedContext.join("\n\n")}` : "";
   const consultMessages: Array<{ role: string; content: string }> = [
     { role: "system", content: consultSystem },
-    { role: "user", content: `${request.task}${codeSnippet}${sliceBlock}\n${String(opts.question).slice(0, 500)}\n${request.history}` },
+    { role: "user", content: `${request.task}${codeSnippet}${sliceBlock}\nObjective evaluator history: ${JSON.stringify(publicHistory.slice(-8).map(({ valid, score, metrics, validation_diagnostic, error, kind }) => ({ valid, score, metrics, validation_diagnostic, error, kind })))}\nLatest objective feedback: ${JSON.stringify({ valid: request.feedback?.valid, score: request.feedback?.score, metrics: request.feedback?.metrics, validation_diagnostic: request.feedback?.validation_diagnostic, model_failure: request.model_failure })}\nQuestion: ${String(opts.question).slice(0, 500)}\nOutput: (1) one or two competing explanations; (2) a minimal single-factor distinguishing test; (3) predicted observations.` },
   ];
   let answer = await callModel(consultMessages, "consult");
   consults++;
@@ -1306,21 +1376,25 @@ async function runConsultSlice(opts: {
         verificationReceipt = { skipped: true, reason: "model call budget reserved for parent submission" };
       } else {
         try {
-          const { kernel } = getWorkspace();
-          const requestedToolSet = Array.isArray(opts.tools) ? new Set(opts.tools.map(String)) : undefined;
-          const candidateTools = components.list("tool").filter(t =>
-            (selected.some(ref => ref.kind === "tool" && ref.id === t.id)
-              || (requestPublishedTools.get(t.name)?.hash === t.hash
-                && requestPublishedTools.get(t.name)?.version === t.version))
-            && (!requestedToolSet || requestedToolSet.has(t.name)));
-          const readonlyFiltered = opts.readonlyVerify && !requestedToolSet && candidateTools.some(t => t._host?.auto_scope?.readonly === true)
-            ? candidateTools.filter(t => t._host?.auto_scope?.readonly === true)
-            : candidateTools;
-          const bindings = workspaceToolBindings(readonlyFiltered);
-          const evaluated = await kernel.run(
-            { code: probeCode, bindings, context: adapter.workspaceContext?.() ?? {} },
-            async () => ({ error: "consult cannot publish or mutate tools" }),
-          );
+          // Keep the child probe away from the parent's persistent scratch and Python namespace.
+          const scratch = mkdtempSync(join(tmpdir(), "harness-consult-"));
+          let evaluated;
+          try {
+            const { kernel } = createWorkspaceKernel(scratch, options.wslDistro, request.python_wasi === true);
+            const bindings = workspaceToolBindings(readonlyTools);
+            const workspaceContext = adapter.workspaceContext?.() ?? {};
+            const { evaluated_history: _history, ...objectiveContext } = workspaceContext as Record<string, unknown>;
+            try {
+              evaluated = await kernel.run(
+                { code: probeCode, bindings, context: objectiveContext },
+                async () => ({ error: "consult cannot publish or mutate tools" }),
+              );
+            } finally {
+              kernel.close();
+            }
+          } finally {
+            rmSync(scratch, { recursive: true, force: true });
+          }
           verificationReceipt = { ...evaluated.result, metrics: evaluated.metrics };
           evolutionSystem.control.afterToolCall(
             { name: `consult:${item.name}:python_eval`, op: "python_eval", isLocalVerification: true },
@@ -1340,6 +1414,12 @@ async function runConsultSlice(opts: {
   const epistemicStatus = verificationReceipt && !verificationReceipt.error && !verificationReceipt.skipped
     ? "empirically_verified"
     : "unverified_opinion";
+  if (verificationReceipt?.skipped) {
+    components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });
+    recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "consult_probe_budget_exhausted" });
+    return { error: "subagent requested a probe without enough calls for a final verdict", epistemic_status: epistemicStatus,
+      verification_receipt: verificationReceipt };
+  }
   if (isHollowSubcallAnswer(answer.content)) {
     components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });
     recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "hollow_subcall_reply" });
@@ -1353,15 +1433,33 @@ async function runConsultSlice(opts: {
   components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
   recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
   used.push(`subagent/${item.name}@v${item.version}`);
+  const fullAnswer = String(answer.content);
+  const traceRef = fullAnswer.length > 2500 ? `process:${requestId}:consult:${consults}` : undefined;
+  if (traceRef) recordProcess({ type: "consult_answer", trace_ref: traceRef, answer: fullAnswer });
   return {
-    answer: answer.content,
+    answer: fullAnswer.slice(0, 2500),
+    ...(traceRef ? { trace_ref: traceRef } : {}),
     epistemic_status: epistemicStatus,
     ...(verificationReceipt ? { verification_receipt: verificationReceipt } : {}),
   };
 }
 
+if (request.op === "evolve" && state.pendingEvolution && state.pendingEvolution.unitId < Number(state.pass)) {
+  delete state.pendingEvolution;
+  writeFileSync(statePath, JSON.stringify(state));
+}
+if (pendingEvolution) {
+  if (pendingEvolution.deferredInquiry && request.allow_consult !== false && modelCalls + 2 <= modelCallLimit) {
+    const inquiry = pendingEvolution.deferredInquiry;
+    const consulted = await runConsultSlice(inquiry);
+    messages[messages.length - 1]!.content = `Blind consult diagnostic: ${JSON.stringify(consulted)}\n\n${messages[messages.length - 1]!.content}`;
+  }
+  delete state.pendingEvolution;
+  writeFileSync(statePath, JSON.stringify(state));
+}
 let output: Record<string, unknown> = {};
 let truncationRecovered = false;
+let compactEvolveRetried = false;
 let duplicateGuardWarned = false;
 let phaseGateWarned = false;
 let finalizationGranted = false;
@@ -1370,12 +1468,24 @@ async function executeModelTurnLoop(): Promise<void> {
   let maxTurns = modelCalls >= modelCallLimit ? 0 : Math.max(1, Math.min(8, request.max_turns ?? 1, modelCallLimit - modelCalls));
   if (maxTurns === 0) throw Error("model call budget exhausted");
   for (let turn = 0; turn < maxTurns; turn++) {
-  const reply = await callModel(messages);
-  const content = reply.content ?? "";
+  let reply = await callModel(messages);
+  let content = reply.content ?? "";
   const { reasoning_content, reasoning, thinking, signature, encrypted_content, redacted } = reply;
   messages.push({ role: "assistant", content, reasoning_content, reasoning, thinking, signature, encrypted_content, redacted });
   checkpointHistory();
   const reasoningCapped = reply.finish_reason === "reasoning_budget";
+  if (request.op === "evolve" && reply.finish_reason === "length"
+      && !reply.content && !compactEvolveRetried && modelCalls < modelCallLimit) {
+    compactEvolveRetried = true;
+    appendFileSync(tracePath, JSON.stringify({ kind: "compact_evolve_retry", request_id: requestId, call: modelCalls }) + "\n");
+    recoverySubmission = true;
+    workflowStepEffort = "low";
+    const indexOnly = selected.map(item => `${item.kind}/${item.name}@v${item.version}: ${item.summary}`).join("\n").slice(0, 1000);
+    const retryMessages: ServeMessage[] = [systemMessage, { role: "user", content:
+      `Task:\n${request.task.slice(0, 500)}\nLatest evaluator feedback:\n${JSON.stringify(reviewFeedback).slice(0, 600)}\nLatest solving trace:\n${JSON.stringify(state.lastWorkingTrace ?? {}).slice(0, 600)}\nActive harness index:\n${indexOnly.slice(0, 300)}\nReturn concise JSON changes; {"changes":[]} is valid.` }];
+    reply = await callModel(retryMessages, owner);
+    content = reply.content ?? "";
+  }
   if ((reply.finish_reason === "length" || reasoningCapped) && !content && !truncationRecovered && modelCalls < modelCallLimit) {
     if (reasoningCapped && maxTurns < 8) maxTurns++;
     if (turn + 1 < maxTurns) {
@@ -1731,6 +1841,7 @@ if (useProposeWorkflow) {
     noProgressStreak: state.noProgress ?? 0,
     handlers: {
       step: async stepOpts => {
+        workflowStepEffort = stepOpts.effort;
         const extraBlocks: string[] = [];
         for (const sName of stepOpts.skills ?? []) {
           const item = components.current("skill", sName);
@@ -1788,7 +1899,12 @@ if (useProposeWorkflow) {
         const res = await runConsultSlice(opts);
         return res.error ? { ok: false, error: String(res.error), value: res } : { ok: true, value: res };
       },
-      evolve: async opts => ({ ok: true, value: { noted: true, ...opts } }),
+      evolve: async opts => {
+        state.pendingWorkflowEvolve = { unitId: Number(state.pass ?? 0) + 1,
+          trigger: opts.trigger, focus: opts.focus, inquiry: opts.inquiry };
+        writeFileSync(statePath, JSON.stringify(state));
+        return { ok: true, value: { scheduled: true, ...opts } };
+      },
       submit: async payload => {
         if (payload && typeof payload === "object" && !Array.isArray(payload)) {
           output = payload as Record<string, unknown>;
@@ -1800,13 +1916,34 @@ if (useProposeWorkflow) {
     },
   });
   workflowOps = wfRes.ops;
+  if (wfRes.value && typeof wfRes.value === "object" && (wfRes.value as { ok?: boolean }).ok === false) {
+    const failure = String((wfRes.value as { error?: unknown }).error ?? "workflow rejected submission");
+    state.lastWorkingTrace = extractWorkingTrace(evolutionSystem.continuity.snapshot().unitId, output.decision,
+      receipts, used, { kind: "invalid", detail: failure });
+    checkpointHistory();
+    process.stdout.write(JSON.stringify({ code: null, error: failure, shown: selected.map(item => item.id),
+      used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, workflow_ops: workflowOps }));
+    return;
+  }
   if (!output.action && output.code === undefined && !output.submission && !output.stop && wfRes.value && typeof wfRes.value === "object") {
     output = wfRes.value as Record<string, unknown>;
   }
 } else {
-  await executeModelTurnLoop();
+  try { await executeModelTurnLoop(); }
+  catch (error) {
+    if (request.op === "propose") {
+      state.lastWorkingTrace = extractWorkingTrace(evolutionSystem.continuity.snapshot().unitId,
+        output.decision, receipts, used, { kind: "model_failure", detail: String(error) });
+      checkpointHistory();
+      writeFileSync(statePath, JSON.stringify(state));
+    }
+    throw error;
+  }
 }
 if (output.action) {
+  if (request.op === "propose") state.lastWorkingTrace = extractWorkingTrace(
+    evolutionSystem.continuity.snapshot().unitId, output.decision, receipts, used,
+    { kind: "protocol_failure", detail: "action_exhausted" });
   if (request.op === "evolve") {
     state.reviewRoundsRemaining = 0;
     state.reviewSchedule = { scheduled: false, due: false, source: "action_exhausted", matched_events: [], maxRounds: 0 };
@@ -1821,6 +1958,8 @@ if (output.action) {
   return;
 }
 checkpointHistory();
+if (request.op === "propose") state.lastWorkingTrace = extractWorkingTrace(
+  evolutionSystem.continuity.snapshot().unitId, output.decision, receipts, used);
 
 const stopped = allowAgentStop ? parseAgentStop(output) : null;
 if (stopped) {

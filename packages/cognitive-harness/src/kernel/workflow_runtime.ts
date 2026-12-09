@@ -7,6 +7,30 @@ import type { PublishCandidate } from "./evolution_gate.ts";
 import type { WorldStateSnapshot } from "./world_state.ts";
 import type { AgentOptions, EvolveOptions, SettleOutcome, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
 
+const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
+const WORKFLOW_CONFIG_END = "// __WORKFLOW_CONFIG_END__";
+const WORKFLOW_EVENTS = ["invalid", "contradiction", "no_progress", "improved", "model_failure"];
+
+export function applyWorkflowPatch(baseSource: string, patch: Record<string, unknown>): string {
+  const start = baseSource.indexOf(WORKFLOW_CONFIG_START);
+  const end = baseSource.indexOf(WORKFLOW_CONFIG_END, start);
+  if (start < 0 || end < 0) throw Error("active workflow has no patchable WORKFLOW_CONFIG block; submit full source");
+  const block = baseSource.slice(start, end);
+  const match = /const WORKFLOW_CONFIG: [^=]+ = (\{[^;]+\});/s.exec(block);
+  if (!match) throw Error("invalid WORKFLOW_CONFIG block");
+  const current = JSON.parse(match[1]!) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === "maxRepairSteps" && Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 3
+      || key === "adaptOnNoProgress" && Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 5
+      || ["consultOnInvalid", "consultOnNoProgress", "autoMountSkills"].includes(key) && typeof value === "boolean"
+      || key === "stepEffort" && ["low", "high", null].includes(value as string | null)
+      || key === "evolveOn" && Array.isArray(value) && value.every(event => WORKFLOW_EVENTS.includes(event))) {
+      current[key] = value;
+    } else throw Error(`invalid workflow patch: ${key}`);
+  }
+  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
+}
+
 export type CompiledWorkflow = {
   sourceHash: string;
   artifactHash: string;
@@ -42,41 +66,47 @@ export type WorkflowOpRecord = {
 export const DEFAULT_WORKFLOW_V0 = `// ${WORKFLOW_FORMAT}
 import type { SettleOutcome, WorkflowCtx } from "@harness/workflow";
 
+// __WORKFLOW_CONFIG_START__
+const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true};
+// __WORKFLOW_CONFIG_END__
+
 export async function solveStep(ctx: WorkflowCtx) {
   const st = ctx.state();
-  const skills = ctx.matched("skill");
+  const skills = WORKFLOW_CONFIG.autoMountSkills ? ctx.matched("skill") : [];
   const prompts = ctx.matched("prompt");
 
-  let draft = await ctx.step({ skills, prompts });
+  let draft = await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
   if (!draft.ok) return draft;
 
   const invariants = ctx.components("tool", { role: "invariant" });
-  const failed: Array<{ name: string; error?: string; value?: unknown }> = [];
-  for (const inv of invariants) {
-    const r = await ctx.runTool(inv.name, { draft: draft.value, state: st });
-    const v = r.value as Record<string, unknown> | null | undefined;
-    if (!r.ok || (v && v.ok === false)) {
-      failed.push({ name: inv.name, error: r.error, value: r.value });
+  for (let repair = 0; repair <= WORKFLOW_CONFIG.maxRepairSteps; repair++) {
+    const failed: Array<{ name: string; error?: string; value?: unknown }> = [];
+    for (const inv of invariants) {
+      const r = await ctx.runTool(inv.name, { draft: draft.value, state: st });
+      const v = r.value as Record<string, unknown> | null | undefined;
+      if (r.ok && v && v.ok === false) failed.push({ name: inv.name, error: r.error, value: r.value });
     }
-  }
-
-  if (failed.length > 0) {
+    if (!failed.length) break;
+    if (repair === WORKFLOW_CONFIG.maxRepairSteps) return { ok: false, error: "invariant_failed", failed };
     const fixed = await ctx.step({
       skills,
       prompts,
+      effort: WORKFLOW_CONFIG.stepEffort ?? undefined,
       feedback: { kind: "invariant_failed", failed },
     });
-    if (fixed.ok) draft = fixed;
+    if (!fixed.ok) return fixed;
+    draft = fixed;
   }
   return await ctx.submit(draft.value);
 }
 
 export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {
   const st = ctx.state();
-  const needsAdapt = !outcome.valid || st.contradictions > 0 || st.noProgressStreak >= 2;
+  const needsAdapt = Boolean(outcome.modelFailure) || outcome.improved === true || !outcome.valid || st.contradictions > 0 || st.noProgressStreak >= WORKFLOW_CONFIG.adaptOnNoProgress;
   if (!needsAdapt) return { adapt: false };
 
-  const agents = ctx.components("subagent");
+  const agents = (!outcome.valid && WORKFLOW_CONFIG.consultOnInvalid || st.noProgressStreak >= WORKFLOW_CONFIG.adaptOnNoProgress && WORKFLOW_CONFIG.consultOnNoProgress)
+    ? ctx.components("subagent") : [];
   const inquiry = agents.length > 0
     ? await ctx.runAgent(agents[0].name, {
         question: "Diagnose the latest failure or plateau with empirical evidence.",
@@ -86,7 +116,8 @@ export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {
       })
     : undefined;
 
-  const trigger = !outcome.valid ? "invalid" : st.contradictions > 0 ? "contradiction" : "no_progress";
+  const trigger = outcome.modelFailure ? "model_failure" : outcome.improved ? "improved" : !outcome.valid ? "invalid" : st.contradictions > 0 ? "contradiction" : "no_progress";
+  if (!WORKFLOW_CONFIG.evolveOn.includes(trigger)) return { adapt: false };
   return await ctx.evolve({
     trigger,
     inquiry: inquiry && inquiry.ok ? inquiry.value : undefined,

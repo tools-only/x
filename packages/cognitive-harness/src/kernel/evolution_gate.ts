@@ -2,13 +2,13 @@ import { resolveEvolutionLayer, type CapabilityLayer, type CarrierKind, type Sco
 import { validatePythonTool, workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import { taskPythonRuntimeIdentity, type TaskPythonRuntime } from "../pi_task_python.ts";
 import { toCanonicalScope } from "../capability_model.ts";
-import { LayeredComponents, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, normalizeVerifyExpr } from "../arc_layered_components.ts";
+import { LayeredComponents, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, type ProofResult, normalizeVerifyExpr } from "../arc_layered_components.ts";
 import { componentBodyHash } from "../arc_layered_components.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isWorkflowSource } from "../layered_orchestration_contract.ts";
 import { reviewPolicy } from "./legacy_review_policy.ts";
 import { parseLoopSpec } from "../layered_loop.ts";
-import { compileWorkflow } from "./workflow_runtime.ts";
+import { applyWorkflowPatch, compileWorkflow, DEFAULT_WORKFLOW_V0 } from "./workflow_runtime.ts";
 import { validateWhenExpr } from "./world_state.ts";
 
 export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; when?: string; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
@@ -18,7 +18,7 @@ export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; 
   componentUsage?: (kind: Kind, name: string) => { uses: number; shown: number };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   maxUnverifiedMemoryRevisions?: number;
-  validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }> };
+  validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string; dryRunProof?: ProofResult } | Promise<{ ok: boolean; reason?: string; dryRunProof?: ProofResult }> };
 
 const VALIDATE_ROLLBACK = Symbol("validate_rollback");
 export const POLICY_JSON_FORMAT = "loop-policy-json-v1";
@@ -110,6 +110,7 @@ function detectUnverifiedCompletionClaim(body: string, summary?: string): string
 }
 
 export class EvolutionGate {
+  private readonly batchDryRunProofs = new Map<string, ProofResult>();
   constructor(private readonly store: LayeredComponents, private readonly options: EvolutionGateOptions) {}
 
   publishWorkspace(request: WorkspaceToolRequest, runtime: TaskPythonRuntime = taskPythonRuntimeIdentity()) {
@@ -127,11 +128,36 @@ export class EvolutionGate {
     if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(change.role as string | null)))
       throw Error("invalid tool role");
     if (change.op === "retire") {
+      if (change.edits !== undefined) throw Error("edits require revise");
       return { item: staged.reflect("retire", kind, change.name), unchanged: false };
     }
     if (!["add", "revise", "restore"].includes(String(change.op))) throw Error("invalid component operation");
     const restored = change.op === "restore" ? staged.read(kind, change.name, Number(change.version)) : undefined;
-    const rawBody = restored?.body ?? change.body;
+    if (change.edits !== undefined && (change.op !== "revise" || change.body !== undefined || change.workflow_patch !== undefined))
+      throw Error("edits require revise and are mutually exclusive with body/workflow_patch");
+    const current = staged.current(kind, change.name);
+    let editedBody: string | undefined;
+    if (change.edits !== undefined) {
+      if (!current || current.retired || !Array.isArray(change.edits) || change.edits.length === 0) throw Error("edits require an active component and nonempty edits");
+      editedBody = current.body;
+      for (const edit of change.edits) {
+        if (!edit || typeof edit !== "object" || typeof edit.find !== "string" || !edit.find || typeof edit.replace !== "string")
+          throw Error("invalid edit");
+        const first = editedBody.indexOf(edit.find);
+        if (first < 0 || editedBody.indexOf(edit.find, first + edit.find.length) >= 0) throw Error("edit find must match exactly once");
+        editedBody = editedBody.slice(0, first) + edit.replace + editedBody.slice(first + edit.find.length);
+      }
+    }
+    if (kind === "orchestration" && change.op === "add" && staged.list("orchestration").some(item => !item.retired && isWorkflowSource(item.body))
+        && typeof change.body === "string" && change.body.trimStart().startsWith("{"))
+      throw Error("static JSON LoopSpec cannot be added while a workflow is active");
+    const rawBody = restored?.body ?? editedBody ?? (kind === "orchestration" && change.workflow_patch !== undefined
+      ? (() => {
+        if (!change.workflow_patch || typeof change.workflow_patch !== "object" || Array.isArray(change.workflow_patch)
+            || change.body !== undefined || change.op === "restore") throw Error("invalid workflow_patch change");
+        return applyWorkflowPatch(staged.current(kind, change.name)?.body ?? DEFAULT_WORKFLOW_V0,
+          change.workflow_patch as Record<string, unknown>);
+      })() : change.body);
     if (typeof rawBody !== "string") throw Error("component body is required");
     const body = kind === "orchestration" && !restored
       && (change.format === POLICY_JSON_FORMAT || rawBody.trimStart().startsWith(`// ${POLICY_JSON_FORMAT}`))
@@ -148,12 +174,18 @@ export class EvolutionGate {
       ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } }
       : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role, readonly: readonlyFlag }).host) : restored?._host;
     const when = typeof change.when === "string" ? change.when : restored?.when;
-    return gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
+    const published = await gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
       scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
       summary: restored?.summary ?? String(change.summary ?? ""), verify, when,
       host,
       restoring: change.op === "restore",
       legacyOrchestration: kind === "orchestration" && !body.trimStart().startsWith(`// ${POLICY_FORMAT}`) && !isWorkflowSource(body) });
+    if (kind === "memory" && verify && Object.values(verify).length === 1) {
+      const rule = Object.values(verify)[0]!;
+      const proof = rule.startsWith("check:tool:") ? gate.batchDryRunProofs.get(rule.slice(11)) : undefined;
+      if (proof && !published.unchanged) staged.recordProof(change.name, proof);
+    }
+    return published;
   }
 
   async validateChanges(changes: unknown[]): Promise<ChangeValidationIssue[]> {
@@ -228,6 +260,10 @@ export class EvolutionGate {
     }
     const validation = await this.options.validate?.(candidate);
     if (validation && !validation.ok) throw new Error(validation.reason ?? "candidate validation rejected");
+    if (candidate.kind === "tool") {
+      if (validation?.dryRunProof) this.batchDryRunProofs.set(candidate.name, validation.dryRunProof);
+      else this.batchDryRunProofs.delete(candidate.name);
+    }
     const level = this.options.level ?? 1;
     const rejected = this.store.isCandidateRejected(candidate.kind, candidate.name, candidate.body, level, candidate.verify, format);
     if (rejected) throw new Error("candidate body was previously rejected");

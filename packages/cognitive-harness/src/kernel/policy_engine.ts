@@ -3,7 +3,7 @@ import { validateResult } from "../layered_orchestration_contract.ts";
 import { defaultPolicy } from "./default_policy.ts";
 
 export type PolicyEvent = { kind: "activated" | "tools_completed" | "unit_closed" | "scope_changed"; id: number;
-  signals?: Array<"invalid" | "contradiction" | "no_progress" | "stage_shift" | "budget_low"> };
+  signals?: Array<"invalid" | "contradiction" | "no_progress" | "stage_shift" | "budget_low" | "improved" | "model_failure"> };
 export class PolicyEngine {
   private unitsClosed = 0;
   constructor(private readonly policy: Policy = defaultPolicy, private readonly evaluatePolicy?: (event: PolicyEvent) => Promise<Policy>, unitsClosed = 0) { this.unitsClosed = unitsClosed; }

@@ -357,7 +357,7 @@ test("host_serve integrates workflow solveStep with invariant repair, L4 Harness
     });
     assert.equal(evolveOut.runtime_error, undefined);
     const evolveUser = seenPayloads.at(-1)!.messages.map(m => m.content).join("\n");
-    assert.match(evolveUser, /WorldState\(/);
+    assert.match(evolveUser, /WorldStateSnapshot:/);
     assert.match(evolveUser, /Active workflow \(L5 default@v0 \[default\]; editable via \/\/ workflow-ts-v1\)/);
     assert.match(evolveUser, /export async function solveStep/);
   } finally {

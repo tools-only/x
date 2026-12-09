@@ -24,8 +24,7 @@ export type ServeProjectionState = {
 
 export function projectServeHistory(history: ServeMessage[], previous: ServeProjectionState = {},
   enabled = true, threshold = DEFAULT_REASONING_POLICY.charThreshold) {
-  const completed = history.filter(message => message.role === "cycleResult" && message.valid === true
-    && Number(message.executed) > 0 && message.cycle_id).map(message => message.cycle_id!);
+  const completed = history.filter(message => message.role === "cycleResult" && message.cycle_id).map(message => message.cycle_id!);
   const settled = [...new Set(completed)];
   const anchor = settled.at(-1);
   const protectedCycles = new Set(settled.slice(-DEFAULT_REASONING_POLICY.keepRecentCompletedExchanges));

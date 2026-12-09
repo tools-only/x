@@ -36,4 +36,5 @@ export * from "./kernel/model_profiles.ts";
 export * from "./kernel/dry_run_verifier.ts";
 export * from "./kernel/control_plane.ts";
 export * from "./kernel/world_state.ts";
-export { DEFAULT_WORKFLOW_V0, compileWorkflow, executeWorkflow, type CompiledWorkflow, type WorkflowSnapshot, type WorkflowHandlers, type WorkflowOpRecord, type RpcHandlerResult } from "./kernel/workflow_runtime.ts";
+export { DEFAULT_WORKFLOW_V0, applyWorkflowPatch, compileWorkflow, executeWorkflow, type CompiledWorkflow, type WorkflowSnapshot, type WorkflowHandlers, type WorkflowOpRecord, type RpcHandlerResult } from "./kernel/workflow_runtime.ts";
+export { compactPriorMessages, extractWorkingTrace, type EpisodeWorkingTrace } from "./kernel/context_compiler.ts";

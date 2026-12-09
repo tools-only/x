@@ -205,7 +205,7 @@ export class ControlPlane {
     reserveTokens: number;
     desiredOutputTokens: number;
   }): { shouldCompact: boolean; triggerTokens: number; ratio: number } {
-    const ratio = this.controls.compactThresholdRatio ?? 1;
+    const ratio = this.controls.compactThresholdRatio ?? 0.65;
     const capacity = Math.max(0, input.contextLimit - input.reserveTokens - input.desiredOutputTokens);
     const triggerTokens = Math.floor(capacity * ratio);
     return {

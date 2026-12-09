@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../packages/cognitive-harness/src/index.ts";
+
+test("event log recovers valid prefix after a truncated trailing record", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "kernel-log-recovery-")), "events.jsonl");
+  const log = new core.EventLog(path);
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { step: 1 } });
+  log.append({ unitId: 1, actor: "system", kind: "receipt", payload: { step: 2 } });
+  appendFileSync(path, '{"seq":3,"ts":"');
+  const recovered = new core.EventLog(path);
+  assert.equal(recovered.list().length, 2);
+  assert.equal(recovered.append({ unitId: 1, actor: "system", kind: "observation", payload: { step: 3 } }).seq, 3);
+});
 
 test("event log allocates durable sequences and pages oversized records without loss", () => {
   assert.equal(typeof core.EventLog, "function");
