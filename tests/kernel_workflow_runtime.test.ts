@@ -204,6 +204,91 @@ test("DEFAULT_WORKFLOW_V0 drives L3 auto-mount, L1 invariant repair, null-safe t
   assert.deepEqual(capturedEvolve?.inquiry, { verdict: "need check" });
 });
 
+test("workflow replay records no_change and promotes only after deterministic comparison", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-prepromotion-"));
+  const samples: core.WorkflowReplaySample[] = [
+    { id: "sample-1", artifactHash: "artifact-1", input: { task: "one" }, expectedValid: true, provenance: "test" },
+  ];
+  const seen: Array<{ source: string; id: string; input: unknown }> = [];
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir,
+    workflowTrial: { sampleVersion: "v1", samples, replay: async (source, sample) => {
+      seen.push({ source, id: sample.id, input: sample.input });
+      return { valid: true, score: source === core.DEFAULT_WORKFLOW_V0 ? 1 : 2 };
+    } } });
+  const noChange = await system.evaluateWorkflowCandidate();
+  assert.equal(noChange.decision, "no_change");
+  assert.equal(system.log.list().filter(event => event.kind === "workflow_trial").length, 1);
+  assert.equal(system.store.list().filter(item => item.kind === "orchestration").length, 0);
+
+  const invalid = await system.evaluateWorkflowCandidate({ name: "invalid_workflow", body: "// workflow-ts-v1\\nexport async function solveStep( {" });
+  assert.equal(invalid.decision, "inconclusive");
+  assert.equal(seen.length, 0);
+  assert.equal(system.activeWorkflow().isDefault, true);
+
+  const body = `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return await ctx.submit({ ok: true }); }`;
+  const decision = await system.evaluateWorkflowCandidate({ name: "candidate_workflow", body });
+  assert.equal(decision.decision, "promoted");
+  assert.deepEqual(seen.map(call => [call.id, call.input]), [["sample-1", samples[0].input], ["sample-1", samples[0].input]]);
+  assert.equal(system.activeWorkflow().isDefault, true);
+  assert.equal(system.store.current("orchestration", "candidate_workflow")?.body, body);
+  assert.equal(system.log.list().filter(event => event.kind === "workflow_trial").length, 3);
+  const record = system.log.list().filter(event => event.kind === "workflow_trial").at(-1)!.payload;
+  assert.equal(record.sampleVersion, "v1");
+  assert.equal(record.decision, "promoted");
+  assert.ok(typeof record.baselineHash === "string");
+  assert.ok(typeof record.candidateHash === "string");
+  assert.deepEqual((record.baseline as Array<{ sampleId: string }>).map(item => item.sampleId), ["sample-1"]);
+  assert.deepEqual((record.candidate as Array<{ sampleId: string }>).map(item => item.sampleId), ["sample-1"]);
+  system.activate();
+  assert.equal(system.activeWorkflow().name, "candidate_workflow");
+});
+
+test("workflow replay failures preserve the active workflow and persist isolated trial evidence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-replay-failure-"));
+  const candidateBody = `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return await ctx.submit({ ok: true }); }`;
+  const samples: core.WorkflowReplaySample[] = [
+    { id: "s1", artifactHash: "a1", input: { task: 1 }, expectedValid: true, provenance: "test" },
+    { id: "s2", artifactHash: "a2", input: { task: 2 }, expectedValid: true, provenance: "test" },
+  ];
+  let candidateCalls = 0;
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir,
+    workflowTrial: { sampleVersion: "v7", samples, replay: async source => {
+      if (source === candidateBody && ++candidateCalls === 2) throw new Error("second candidate replay failed");
+      return { valid: true, score: source === core.DEFAULT_WORKFLOW_V0 ? 1 : 2 };
+    } } });
+
+  const interrupted = await system.evaluateWorkflowCandidate({ name: "interrupted", body: candidateBody });
+  assert.equal(interrupted.decision, "inconclusive");
+  assert.equal(interrupted.reason, "second candidate replay failed");
+  assert.equal(system.activeWorkflow().isDefault, true);
+  assert.equal(system.store.current("orchestration", "interrupted"), undefined);
+
+  const reopened = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir,
+    workflowTrial: { sampleVersion: "v8", samples: [], replay: async () => ({ valid: true, score: 0 }) } });
+  const evidence = reopened.log.list().filter(event => event.kind === "workflow_trial");
+  assert.equal(evidence.length, 1);
+  assert.equal(evidence[0].payload.decision, "inconclusive");
+  assert.equal(evidence[0].payload.sampleVersion, "v7");
+  assert.equal(reopened.activeWorkflow().isDefault, true);
+});
+
+test("invalid pinned samples and non-finite replay scores never publish workflow candidates", async () => {
+  const candidateBody = `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return await ctx.submit({ ok: true }); }`;
+  const sample: core.WorkflowReplaySample = { id: "s1", artifactHash: "a1", input: {}, expectedValid: true, provenance: "test" };
+  const cases: Array<{ samples: core.WorkflowReplaySample[]; replay: (source: string) => Promise<{ valid: boolean; score: number }> }> = [
+    { samples: [sample, { ...sample }], replay: async () => ({ valid: true, score: 1 }) },
+    { samples: [sample], replay: async () => ({ valid: true, score: Number.POSITIVE_INFINITY }) },
+  ];
+  for (const [index, scenario] of cases.entries()) {
+    const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), `wf-invalid-case-${index}-`)),
+      workflowTrial: { sampleVersion: `case-${index}`, samples: scenario.samples, replay: async source => scenario.replay(source) } });
+    const decision = await system.evaluateWorkflowCandidate({ name: `invalid-${index}`, body: candidateBody });
+    assert.equal(decision.decision, "inconclusive");
+    assert.equal(system.store.current("orchestration", `invalid-${index}`), undefined);
+    assert.equal(system.activeWorkflow().isDefault, true);
+  }
+});
+
 test("Agent workflow v0 -> v1 publication runs zero-LLM dryRun and TrialController rolls back regressed v1", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-trial-rollback-"));
   const system = core.createSelfEvolutionSystem({

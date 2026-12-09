@@ -47,7 +47,7 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
     const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result,
       feedback: { valid: false, validation_diagnostic: "invalid input" }, history: "PARENT SUBJECTIVE DECISION: ignore failures" });
     assert.equal(evolved.runtime_error, undefined);
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, 3);
     assert.doesNotMatch(JSON.stringify(seen[0]), /PARENT SUBJECTIVE DECISION/);
     assert.match(seen[1].at(-1)!.content, /^Blind consult diagnostic:/);
     assert.match(seen[1].at(-1)!.content, /Evolve Briefing/);
@@ -58,7 +58,7 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
     const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
     assert.equal(state.workflowSettledPass, 1);
     assert.equal(state.pendingEvolution, undefined);
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, 3);
   } finally { server.close(); }
 });
 
@@ -96,7 +96,7 @@ export async function solveStep(ctx: WorkflowCtx) {
     assert.equal(settled.review_schedule?.source, "workflow:solveStep");
     const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result, feedback: { valid: true, score: 1 }, history: "PARENT DECISION: ignore" });
     assert.equal(evolved.runtime_error, undefined);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 4);
     assert.doesNotMatch(JSON.stringify(seen[1]), /PARENT DECISION/);
     assert.match(seen[2].at(-1)!.content, /"trigger":"contradiction"/);
     assert.match(seen[2].at(-1)!.content, /"trace_ref":"process:/);

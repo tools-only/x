@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { EventLog, type KernelEvent } from "./event_log.ts";
 import { ContinuityStateStore } from "./continuity_state.ts";
@@ -22,12 +23,14 @@ import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
 import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
+import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 
 export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
   allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
   trialWindow?: number; trialBaselineScore?: number;
+  workflowTrial?: { sampleVersion: string; samples: WorkflowReplaySample[]; replay: (workflowSource: string, sample: WorkflowReplaySample) => Promise<WorkflowReplayResult> };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
@@ -302,6 +305,32 @@ export function createSelfEvolutionSystem(options: {
       const wf = live().filter(item => item.kind === "orchestration" && isWorkflowSource(item.body)).at(-1);
       if (wf) return { component: wf, name: wf.name, version: wf.version, body: wf.body, isDefault: false };
       return { name: "default", version: 0, body: DEFAULT_WORKFLOW_V0, isDefault: true };
+    },
+    async evaluateWorkflowCandidate(candidate?: { name: string; body: string; summary?: string }): Promise<WorkflowTrialDecision> {
+      if (!options.workflowTrial) throw new Error("workflow replay is not configured");
+      const baseline = system.activeWorkflow();
+      let decision: WorkflowTrialDecision;
+      try {
+        if (candidate) {
+          if (!isWorkflowSource(candidate.body)) throw new Error("candidate must be workflow source orchestration");
+          const issues = await gate.validateChanges([{ op: "add", kind: "orchestration", name: candidate.name,
+            body: candidate.body, summary: candidate.summary, layer: "L5", scope: "run" }]);
+          if (issues.length) throw new Error(issues.map(issue => issue.error).join("; "));
+        }
+        decision = await compareWorkflowCandidate({ baselineSource: baseline.body, candidateSource: candidate?.body,
+          sampleVersion: options.workflowTrial.sampleVersion, samples: options.workflowTrial.samples,
+          replay: options.workflowTrial.replay });
+        if (decision.decision === "promoted" && candidate) {
+          await system.publish({ kind: "orchestration", name: candidate.name, body: candidate.body, summary: candidate.summary,
+            layer: "L5", scope: "run" });
+        }
+      } catch (error) {
+        decision = { decision: "inconclusive", sampleVersion: options.workflowTrial.sampleVersion,
+          baselineHash: createHash("sha256").update(baseline.body).digest("hex"), baseline: [],
+          reason: error instanceof Error ? error.message : String(error) };
+      }
+      append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "workflow_trial", payload: decision as unknown as Record<string, unknown> }]);
+      return decision;
     },
     async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
       handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number; signal?: AbortSignal;

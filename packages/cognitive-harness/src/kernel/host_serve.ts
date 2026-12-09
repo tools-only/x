@@ -719,34 +719,38 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
   : `Goal:
-Refine your L1-L5 harness after a scored attempt based on WorldState and evaluator feedback. Capabilities are handed off in Latest evolution handoff and Active harness. Keep prose concise; leave empty {"changes":[]} when the current workflow suffices. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat plateaus as hypotheses rather than claiming completion.
+Review your own L1-L5 harness and working method after a scored attempt, then apply at least one concrete, executable harness modification grounded in objective evidence. Passing checks or an improved score is NOT a reason to skip evolution: inspect how the attempt was produced—missing perception/measurement tools, unbalanced sub-metrics, confounded multi-factor edits, unverified assumptions, unused workspace/verification capabilities, or workflow gaps—and convert the highest-leverage defect into an active harness improvement for the next attempt. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat gains and plateaus alike as hypotheses.
 
-Focus on the trigger and evidence in the user briefing. Inspect the failed protocol receipt, counterexample, milestone, or plateau as applicable.
-When evidence permits, submit one batch: [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
+Focus on the trigger, process facts, and sub-metric breakdown in the user briefing. Prefer small, low-friction, directly testable changes (such as a focused @tool sensor/checker, a concise WorldState law/hypothesis, a conditional skill, or a targeted workflow/edit revision) over speculative rewrites.
+When evidence supports multiple coupled pieces, submit one atomic batch, e.g. [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
 
 Review inputs:
-- Task, Latest evaluator feedback, Pass settlement, Decision facts, WorldState (separating objective Facts, SupportedLaws, unverified Hypotheses, and Refuted counterexamples), Active harness, and Active workflow (L5).
+- Task, Latest evaluator feedback (including sub-metrics and usage), Pass settlement, Decision facts, WorldState (Facts, SupportedLaws, unverified Hypotheses, Refuted counterexamples), Working trace, Active harness, and Active workflow (L5).
 ${policyExample}
 
 Strategy review:
 ${strategyReview}
 
 Output:
-Evolution reply: JSON object with a changes array ({"changes":[]} keeps the current harness; "continue":true requests another review turn). Optional handoff metadata: top-level "diagnosis", "diagnostic_focus" (subset of ["repetition","stagnation","epistemicGaps","capabilityFriction","cognitiveProfile","resourceAndEvolution"]), per-change "rationale", "use_when".${carrierEnabled("memory") && carrierEnabled("tool") ? '\nMemory can include "verify":{"rule":"check:tool:checker_name"} returning {status:"supported"|"counterexample"|"unknown", witness}.' : ""}${actionGuide}
+Evolution reply: JSON object with a non-empty "changes" array (use "continue":true only if you need another review turn before committing). Include concise handoff metadata:
+- top-level "diagnosis": what capability or methodological gap in the current harness produced the observed limitation or uncertainty;
+- optional "diagnostic_focus" (subset of ["repetition","stagnation","epistemicGaps","capabilityFriction","cognitiveProfile","resourceAndEvolution"]);
+- per-change "rationale", "use_when", and an explicit falsifiable expectation (which next-attempt behavior, sub-metric, validity, or cost metric should improve in the verification window so the host can evaluate keep vs. restore).
+${carrierEnabled("memory") && carrierEnabled("tool") ? '\nMemory can include "verify":{"rule":"check:tool:checker_name"} returning {status:"supported"|"counterexample"|"unknown", witness}.' : ""}${actionGuide}
 
 Optimization targets:
-A layer names the cognitive capability being improved (L1–L5). A carrier (kind) is how that capability is stored or executed. Any enabled carrier may implement any allowed layer.
+A layer names the cognitive capability being improved (L1-L5). A carrier (kind) is how that capability is stored or executed. Any enabled carrier may implement any allowed layer.
 ${evolutionReview}
-Decision facts in the review input show whether such a pattern is currently observed and what budget remains; the same values can support a change or {"changes":[]}.
+Use Decision facts and process telemetry to locate where the solving process lacked measurement, hypothesis discipline, local verification, or control—even when the latest candidate improved.
 
 Component carriers (kind):
 ${carrierGuide}
 
 Evolution path:
-Relate a pattern in the evidence to WorldState and the active workflow; consider what would change in the next attempt.
+Trace a concrete process or deliverable-quality gap to a specific harness layer/carrier, apply the smallest change that enters the next attempt's active loop, and state how subsequent evaluator feedback will confirm or refute it.
 
 Effect review:
-Compare candidate validity, comparable scores (paired relative scores when available), and recorded effort to verify whether the expected action changed.`;
+Compare candidate validity, sub-metric and primary score gains (paired relative scores when available), component adoption (shown -> invoked -> changed action), and total effort to verify whether prior harness changes helped or should be revised/restored.`;
 const worldStateSnapshot = evolutionSystem.worldState({ noProgressStreak: state.noProgress ?? 0 });
 const matchedSkills = evolutionSystem.matchedComponents("skill", worldStateSnapshot);
 const matchedSkillSet = new Set(matchedSkills.map(s => `${s.kind}/${s.name}`));
@@ -893,7 +897,7 @@ if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warni
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
 const allowAgentStop = request.allow_agent_stop !== false;
 const thinkingGuidance = request.op === "evolve"
-  ? 'Keep internal thinking concise and focused on harness, tool, or policy changes rather than solving the coding task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought - leave code experiments to the solver workspace or publish a checker/preflight tool. Decide quickly what concrete component change (or {"changes":[]}) the evidence supports.'
+  ? 'Keep internal thinking concise and focused on harness, measurement, method, or workflow improvements rather than solving the task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought—encode repeatable checks, probes, or single-factor discipline as concrete harness changes. Commit one focused, verifiable change batch promptly instead of rationalizing a no-op review.'
   : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
 const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
 const priorMessages = compactPriorMessages(projection.messages.map(({ action_id, ...message }) => message),
@@ -1463,6 +1467,7 @@ let output: Record<string, unknown> = {};
 let truncationRecovered = false;
 let compactEvolveRetried = false;
 let duplicateGuardWarned = false;
+let emptyChangesInterlocked = false;
 let phaseGateWarned = false;
 let finalizationGranted = false;
 async function executeModelTurnLoop(): Promise<void> {
@@ -1484,7 +1489,7 @@ async function executeModelTurnLoop(): Promise<void> {
     workflowStepEffort = "low";
     const indexOnly = selected.map(item => `${item.kind}/${item.name}@v${item.version}: ${item.summary}`).join("\n").slice(0, 1000);
     const retryMessages: ServeMessage[] = [systemMessage, { role: "user", content:
-      `Task:\n${request.task.slice(0, 500)}\nLatest evaluator feedback:\n${JSON.stringify(reviewFeedback).slice(0, 600)}\nLatest solving trace:\n${JSON.stringify(state.lastWorkingTrace ?? {}).slice(0, 600)}\nActive harness index:\n${indexOnly.slice(0, 300)}\nReturn concise JSON changes; {"changes":[]} is valid.` }];
+      `Task:\n${request.task.slice(0, 500)}\nLatest evaluator feedback:\n${JSON.stringify(reviewFeedback).slice(0, 600)}\nLatest solving trace:\n${JSON.stringify(state.lastWorkingTrace ?? {}).slice(0, 600)}\nActive harness index:\n${indexOnly.slice(0, 300)}\nReturn concise JSON changes; commit at least one concrete harness change.` }];
     reply = await callModel(retryMessages, owner);
     content = reply.content ?? "";
   }
@@ -1504,10 +1509,10 @@ async function executeModelTurnLoop(): Promise<void> {
           ? (turn + 2 < maxTurns
               ? `Your internal thinking reached its exploration budget before producing an action or submission.${tailExcerpt}\nStop simulating in thought: immediately return EITHER one concise verification action (python_eval/run_tool/read_component/consult) OR a direct candidate submission.${candidateFormat ? `\n${candidateFormat}` : ""}`
               : `Your internal thinking reached its exploration budget before completing the submission.${tailExcerpt}\n${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits."} Keep the decision brief; do not request another action.\n${candidateFormat}`)
-          : `Your internal thinking reached its review budget without returning changes.${tailExcerpt}\nStop analyzing candidate code and immediately output a concise JSON object with a changes array; {"changes":[]} keeps the current harness.`
+          : `Your internal thinking reached its review budget without returning changes.${tailExcerpt}\nStop analyzing candidate code and immediately output a concise JSON object with a non-empty changes array committing at least one concrete harness change.`
         : request.op === "propose"
           ? `The previous response reached its output token budget before completing the submission. ${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts."} Keep the decision brief; do not request another action.\n${candidateFormat}`
-          : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; {"changes":[]} keeps the current harness.';
+          : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a non-empty changes array committing at least one concrete harness change.';
       messages.push({ role: "user", content: promptMsg });
       continue;
     }
@@ -1571,6 +1576,26 @@ async function executeModelTurnLoop(): Promise<void> {
           throw Error(`invalid component changes: ${detail}`);
         }
       }
+      if (output.changes.length === 0 && !emptyChangesInterlocked) {
+        const canRepair = (turn + 1 < maxTurns || (maxTurns > 1 && !finalizationGranted && maxTurns < 8))
+          && modelCalls < modelCallLimit
+          && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
+        if (canRepair) {
+          emptyChangesInterlocked = true;
+          recordProcess({ type: "empty_changes_interlocked", turn, model_calls_remaining: Math.max(0, modelCallLimit - modelCalls) });
+          messages.push({ role: "user", content: `Empty changes rejected: an evolution review must commit at least one concrete harness change grounded in the briefing evidence (a focused tool/memory/skill/workflow edit). Return one JSON object with a non-empty "changes" array now; per change include rationale, use_when, and a falsifiable expectation for the verification window.` });
+          continue;
+        }
+        if (!finalizationGranted && maxTurns < 8 && modelCalls < modelCallLimit
+            && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
+          finalizationGranted = true;
+          maxTurns++;
+          emptyChangesInterlocked = true;
+          recordProcess({ type: "empty_changes_interlocked", turn, granted_final: true, model_calls_remaining: Math.max(0, modelCallLimit - modelCalls) });
+          messages.push({ role: "user", content: `Empty changes rejected: commit at least one concrete harness change grounded in the briefing evidence. Return one JSON object with a non-empty "changes" array now.` });
+          continue;
+        }
+      }
     }
   } catch (error) {
     formatError = error instanceof Error ? error.message : "invalid reply format";
@@ -1604,7 +1629,7 @@ async function executeModelTurnLoop(): Promise<void> {
     if (turn + 1 >= maxTurns || modelCalls >= modelCallLimit) throw Error(formatError);
     messages.push({ role: "user", content: request.op === "propose"
       ? `Candidate format feedback: ${formatError}.\n${candidateFormat}`
-      : `Evolution format feedback: ${formatError}. Return one JSON object with a changes array. Each change needs an op, an allowed kind, name, and appropriate body/layer; {"changes":[]} is valid.` });
+      : `Evolution format feedback: ${formatError}. Return one JSON object with a non-empty changes array. Each change needs an op, an allowed kind, name, and appropriate body/layer.` });
     output = {};
     continue;
   }
