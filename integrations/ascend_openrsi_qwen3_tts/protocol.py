@@ -36,6 +36,23 @@ PROTECTED_PREFIXES = ("sglang_omni/sampling/", "sglang_omni/models/qwen3_asr/", 
 
 
 @dataclass(frozen=True)
+class ScopeProfile:
+    name: str
+    editable_prefixes: tuple[str, ...]
+    allowed_model_subdirs: tuple[str, ...]
+    protected_prefixes: tuple[str, ...]
+
+
+SCOPE_PROFILES = {
+    "strict_omni": ScopeProfile("strict_omni", EDITABLE_PREFIXES, ALLOWED_MODEL_SUBDIRS, PROTECTED_PREFIXES),
+    "full_stack": ScopeProfile(
+        "full_stack", ("sglang_omni/", "sglang/", "qwen_tts/", "custom_ops/"),
+        ALLOWED_MODEL_SUBDIRS, ("sglang_omni/models/qwen3_asr/", "benchmarks/", "tests/"),
+    ),
+}
+
+
+@dataclass(frozen=True)
 class EvalProfile:
     name: str
     rows: int | None

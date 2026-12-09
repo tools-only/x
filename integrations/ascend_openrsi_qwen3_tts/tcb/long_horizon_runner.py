@@ -57,6 +57,7 @@ class LongHorizonConfig:
     isolated_device_id: int | None = None
     npu_clear_max_used_mb: int = 256
     npu_clear_timeout_sec: float = 15.0
+    scope_profile: str = "strict_omni"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -120,13 +121,14 @@ class LongHorizonRunner:
         remaining_rounds = max(0, self.config.max_rounds - self.ledger.rounds_completed)
         remaining_wall = max(0.0, self.config.max_wall_sec - self.ledger.elapsed_sec)
         shift = describe_bottleneck_shift(None, self._last_profile)
+        overlay_context = {"scope_profile": self.config.scope_profile, "stack_manifest_path": str(self.layout.stack_manifest_path) if self.layout.stack_manifest_path.is_file() else None}
         return (
             f"Continue optimizing: stop request ({reason or 'unspecified'}) rejected while "
             f"{remaining_rounds} rounds and {remaining_wall:.1f}s wall budget remain. "
             f"Current best sealed speedup={self.ledger.best_sealed_speedup:.3f}x, "
             f"dominant_bottleneck={self.ledger.dominant_bottleneck}. "
             f"Next focus: {shift['guidance']} "
-            + json.dumps({"profile": self._last_profile.to_dict() if self._last_profile else None, "saturated_categories": [k for k,v in self.ledger.category_stats.items() if v.get("saturated")], "recent_failures": self.ledger.recent_failure_summaries[-5:], "unexplored": [k for k in ("scheduler_batching", "talker_decode", "vocoder_streaming", "ascend_ops_graph") if k not in self.ledger.category_stats]})
+            + json.dumps({**overlay_context, "profile": self._last_profile.to_dict() if self._last_profile else None, "saturated_categories": [k for k,v in self.ledger.category_stats.items() if v.get("saturated")], "recent_failures": self.ledger.recent_failure_summaries[-5:], "unexplored": [k for k in ("scheduler_batching", "talker_decode", "vocoder_streaming", "ascend_ops_graph", "sampling_runtime") if k not in self.ledger.category_stats]})
         )
 
     def _run_hygiene(self) -> None:
@@ -227,6 +229,32 @@ class LongHorizonRunner:
                 self._save_ledger()
                 continue
 
+            self.layout.clean_bytecode()
+            # Inspect the live tree before exporting a diff: Git does not report
+            # ignored or empty paths, but anti-cheat still rejects them.
+            scope_ok, scope_errors = validate_candidate_scope(
+                self.layout.pristine_b0_dir, self.layout.working_repo_dir,
+                self.layout.research_dir, scope_profile=self.config.scope_profile, check_research=False,
+            )
+            if not scope_ok:
+                sig = "candidate_invalid:" + ";".join(scope_errors)
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.no_progress_streak += 1
+                self.ledger.last_status = sig
+                self.ledger.rounds_completed += 1
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.layout.record_experiment(ExperimentRecord(
+                    round_id=round_id, timestamp=datetime.now(timezone.utc).isoformat(),
+                    parent_commit=parent_commit, candidate_commit=None, diff_hash="",
+                    hypothesis=proposal.hypothesis, dev_valid=False, dev_speedup=0.0,
+                    sealed_triggered=False, sealed_valid=None, sealed_speedup=None,
+                    retained=False, failure_signature=sig,
+                    dominant_stage=self.ledger.dominant_bottleneck,
+                    elapsed_sec=round(time.monotonic() - round_t0, 4),
+                ))
+                self._run_hygiene()
+                self._save_ledger()
+                continue
             cand_diff_text, cand_diff_hash = self.layout.export_source_diff(
                 base_ref=parent_commit,
                 write_deliverable=False,
@@ -354,7 +382,7 @@ class LongHorizonRunner:
                 self.layout.write_hypothesis(proposal.hypothesis)
                 self.layout.write_reproduction(proposal.reproduction or {"parent_commit": parent_commit})
                 self.layout.source_diff_path.write_text(cumulative_diff, encoding="utf-8")
-                scope_ok, scope_errors = validate_candidate_scope(self.layout.pristine_b0_dir, self.layout.working_repo_dir, self.layout.research_dir)
+                scope_ok, scope_errors = validate_candidate_scope(self.layout.pristine_b0_dir, self.layout.working_repo_dir, self.layout.research_dir, scope_profile=self.config.scope_profile)
                 try:
                     if not scope_ok:
                         raise ValueError("candidate_invalid:" + ";".join(scope_errors))

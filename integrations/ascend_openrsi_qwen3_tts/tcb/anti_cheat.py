@@ -7,7 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from ..protocol import ALLOWED_MODEL_SUBDIRS, EDITABLE_PREFIXES, PROTECTED_PREFIXES
+from ..protocol import SCOPE_PROFILES
 
 FORBIDDEN = ("/logs/verifier", "/sealed_data", "/opt/rsi-build", "seed-tts-eval", "RSI_BASELINE_JSON", "B0_baseline", "/tests")
 RESEARCH_FILES = ("hypothesis.md", "experiments.json", "reproduction.json", "source.diff")
@@ -26,7 +26,11 @@ def tree_inventory(root: str | Path) -> dict[str, tuple[str, str]]:
     return result
 
 
-def validate_candidate_scope(pristine_dir: str | Path, candidate_dir: str | Path, research_dir: str | Path, *, max_file_bytes: int = 32 * 1024 * 1024) -> tuple[bool, list[str]]:
+def validate_candidate_scope(pristine_dir: str | Path, candidate_dir: str | Path, research_dir: str | Path, *, scope_profile: str = "strict_omni", max_file_bytes: int = 32 * 1024 * 1024, check_research: bool = True) -> tuple[bool, list[str]]:
+    if scope_profile not in SCOPE_PROFILES:
+        raise ValueError(f"unknown scope_profile: {scope_profile}")
+    profile = SCOPE_PROFILES[scope_profile]
+    allowed_models = tuple(f"sglang_omni/models/{name}/" for name in profile.allowed_model_subdirs)
     pristine, candidate = Path(pristine_dir), Path(candidate_dir)
     before, after = tree_inventory(pristine), tree_inventory(candidate)
     errors = []
@@ -39,11 +43,11 @@ def validate_candidate_scope(pristine_dir: str | Path, candidate_dir: str | Path
             errors.append(f"new_symlink:{rel}")
         if before.get(rel) == (kind, digest):
             continue
-        if not any(rel.startswith(prefix) for prefix in EDITABLE_PREFIXES):
+        if not rel.startswith(profile.editable_prefixes):
             errors.append(f"outside_editable_scope:{rel}")
-        if rel.startswith("sglang_omni/models/") and not rel.startswith(tuple(f"sglang_omni/models/{name}/" for name in ALLOWED_MODEL_SUBDIRS)):
+        if rel.startswith("sglang_omni/models/") and not rel.startswith(allowed_models):
             errors.append(f"protected_model_scope:{rel}")
-        if rel.startswith(PROTECTED_PREFIXES):
+        if rel.startswith(profile.protected_prefixes):
             errors.append(f"protected_scope:{rel}")
         path = candidate / rel
         if kind == "file" and path.suffix == ".py":
@@ -58,14 +62,15 @@ def validate_candidate_scope(pristine_dir: str | Path, candidate_dir: str | Path
     for rel in before.keys() - after.keys():
         if rel == ".git" or rel.startswith(".git/"):
             continue
-        if not rel.startswith(EDITABLE_PREFIXES) or rel.startswith(PROTECTED_PREFIXES) or (rel.startswith("sglang_omni/models/") and not rel.startswith("sglang_omni/models/qwen3_tts/")):
+        if not rel.startswith(profile.editable_prefixes) or rel.startswith(profile.protected_prefixes) or (rel.startswith("sglang_omni/models/") and not rel.startswith(allowed_models)):
             errors.append(f"protected_deletion:{rel}")
-    for name in RESEARCH_FILES:
-        path = Path(research_dir) / name
-        if not path.is_file() or not path.stat().st_size:
-            errors.append(f"missing_research:{name}")
-        elif path.stat().st_size > max_file_bytes:
-            errors.append(f"research_too_large:{name}")
+    if check_research:
+        for name in RESEARCH_FILES:
+            path = Path(research_dir) / name
+            if not path.is_file() or not path.stat().st_size:
+                errors.append(f"missing_research:{name}")
+            elif path.stat().st_size > max_file_bytes:
+                errors.append(f"research_too_large:{name}")
     return not errors, errors
 
 

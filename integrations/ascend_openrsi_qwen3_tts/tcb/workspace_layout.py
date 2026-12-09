@@ -4,17 +4,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from ..contracts import ExperimentRecord
+from ..protocol import SCOPE_PROFILES
 
 
 def _ignore_copy(_dir: str, names: list[str]) -> set[str]:
-    ignored = {".git", "__pycache__", ".pytest_cache", "runs"}
-    return {n for n in names if n in ignored or n.endswith(".pyc")}
+    ignored = {"__pycache__", "runs"}
+    return {n for n in names if n.startswith(".") or n in ignored or n.endswith((".pyc", ".pyo", ".egg-info"))}
+
+
+def discover_package_sources(package_names: Sequence[str], *, python_executable: str | None = None) -> dict[str, Path]:
+    script = """import importlib.util, json, pathlib, sys
+result = {}
+for name in sys.argv[1:]:
+    spec = importlib.util.find_spec(name)
+    if spec and spec.origin and spec.origin != 'namespace':
+        result[name] = str(pathlib.Path(spec.origin).resolve().parent)
+print(json.dumps(result))
+"""
+    proc = subprocess.run([python_executable or sys.executable, "-B", "-c", script, *package_names],
+                          check=True, capture_output=True, text=True)
+    return {name: Path(path) for name, path in json.loads(proc.stdout).items()}
+
+
+def discover_package_versions(package_names: Sequence[str], *, python_executable: str | None = None) -> dict[str, str | None]:
+    script = """import importlib.metadata as metadata, json, sys
+mapping = metadata.packages_distributions()
+result = {}
+for name in sys.argv[1:]:
+    distributions = mapping.get(name, [])
+    result[name] = metadata.version(distributions[0]) if distributions else None
+print(json.dumps(result))
+"""
+    proc = subprocess.run([python_executable or sys.executable, "-B", "-c", script, *package_names],
+                          check=True, capture_output=True, text=True)
+    return json.loads(proc.stdout)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -37,6 +67,75 @@ class OpenRSIWorkspaceLayout:
         self.experiments_path = self.research_dir / "experiments.json"
         self.reproduction_path = self.research_dir / "reproduction.json"
         self.source_diff_path = self.research_dir / "source.diff"
+        self.stack_manifest_path = self.root_dir / "stack_manifest.json"
+
+    def initialize_from_packages(self, editable_packages: dict[str, str | Path], *, readonly_packages: dict[str, dict[str, Any]] | None = None, scope_profile: str = "full_stack", create_custom_ops: bool = True) -> str:
+        if scope_profile not in SCOPE_PROFILES:
+            raise ValueError(f"unknown scope_profile: {scope_profile}")
+        profile = SCOPE_PROFILES[scope_profile]
+        resolved = {}
+        workspace_root = self.root_dir
+        for name, source in editable_packages.items():
+            if name not in {"sglang_omni", "sglang", "qwen_tts", "custom_ops"} or not f"{name}/" in profile.editable_prefixes:
+                raise ValueError(f"package outside editable scope: {name}")
+            source_root = Path(source).resolve()
+            directory = next((p for p in (source_root, source_root / name, source_root / "python" / name) if (p / "__init__.py").is_file() and p.name == name), None)
+            if directory is None:
+                raise ValueError(f"package directory not found: {name}: {source_root}")
+            if directory.is_symlink() or any(path.is_symlink() for path in directory.rglob("*")):
+                raise ValueError(f"source package contains symlinks: {name}")
+            if directory == workspace_root or directory.is_relative_to(workspace_root) or workspace_root.is_relative_to(directory):
+                raise ValueError(f"workspace and source must be separate: {name}")
+            resolved[name] = directory
+        if not resolved:
+            raise ValueError("at least one editable package is required")
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        for target in (self.pristine_b0_dir, self.working_repo_dir):
+            if target.exists():
+                shutil.rmtree(target)
+            target.mkdir()
+            for name, directory in resolved.items():
+                shutil.copytree(directory, target / name, ignore=_ignore_copy)
+            if create_custom_ops and "custom_ops" not in resolved and "custom_ops/" in profile.editable_prefixes:
+                (target / "custom_ops").mkdir()
+                (target / "custom_ops" / "__init__.py").write_text('"""Overlay custom operators."""\n')
+        self.research_dir.mkdir(exist_ok=True)
+        self.artifacts_dir.mkdir(exist_ok=True)
+        self._git("init")
+        (self.working_repo_dir / ".git" / "info" / "exclude").write_text("__pycache__/\n*.pyc\n*.pyo\n")
+        self._git("add", "-A")
+        self._git("-c", "user.name=openrsi", "-c", "user.email=openrsi@local", "commit", "-m", "Initialize B0 multi-package overlay")
+        self._git("tag", "-f", "b0-baseline")
+        sha = self.current_commit()
+        if not self.hypothesis_path.is_file():
+            self.write_hypothesis("# Initial Hypothesis\n\nBaseline B0 initialized; awaiting profiling.\n")
+        if not self.experiments_path.is_file():
+            _atomic_write_text(self.experiments_path, "[]\n")
+        if not self.reproduction_path.is_file():
+            self.write_reproduction({"baseline_commit": sha, "status": "initialized"})
+        if not self.source_diff_path.is_file():
+            _atomic_write_text(self.source_diff_path, "")
+        hotspots = ("talker", "code_predictor", "vocoder", "code2wav", "sampl", "schedul", "mem_cache", "attention", "npu_graph")
+        manifest = {
+            "scope_profile": scope_profile, "baseline_commit": sha,
+            "working_repo_dir": str(self.working_repo_dir), "pristine_b0_dir": str(self.pristine_b0_dir),
+            "editable_packages": {name: {"working_path": str(self.working_repo_dir / name), "source_origin": str(directory),
+                "detected_hotspots": sorted(str(p.relative_to(self.working_repo_dir)).replace("\\", "/") for p in (self.working_repo_dir / name).rglob("*.py") if any(token in p.name.lower() for token in hotspots))} for name, directory in resolved.items()},
+            "readonly_packages": readonly_packages or {}, "protected_paths": profile.protected_prefixes,
+            "protected_devices": [0, 1, 2, 3],
+        }
+        _atomic_write_text(self.stack_manifest_path, json.dumps(manifest, indent=2) + "\n")
+        return sha
+
+    def clean_bytecode(self) -> None:
+        for path in self.working_repo_dir.rglob("*"):
+            if ".git" in path.relative_to(self.working_repo_dir).parts:
+                continue
+            if path.is_file() and path.suffix in (".pyc", ".pyo"):
+                path.unlink()
+        for path in sorted(self.working_repo_dir.rglob("__pycache__"), key=lambda p: len(p.parts), reverse=True):
+            if path.is_dir() and ".git" not in path.relative_to(self.working_repo_dir).parts:
+                shutil.rmtree(path)
 
     def _git(self, *args: str, cwd: Path | None = None, input_text: str | None = None) -> str:
         proc = subprocess.run(
@@ -110,6 +209,9 @@ class OpenRSIWorkspaceLayout:
     def checkout_commit(self, commit_sha: str) -> None:
         self._git("reset", "--hard", commit_sha)
         self._git("clean", "-fd")
+        # Git intentionally leaves ignored bytecode behind; it must not affect
+        # a subsequent candidate or appear in the sealed source inventory.
+        self.clean_bytecode()
 
     def materialize_clean_copy(self, dest_dir: str | Path, diff_text: str = "") -> Path:
         """Create a clean copy from pristine_b0 and optionally apply a unified diff."""

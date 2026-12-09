@@ -6,6 +6,15 @@ import ast
 import hashlib
 from pathlib import Path
 
+CATEGORY_RULES = (
+    (("sampling/", "sampler"), "sampling_runtime"),
+    (("custom_ops/", "ascend", "npu_graph", "aclgraph", "triton", "attention"), "ascend_ops_graph"),
+    (("sglang/srt/managers", "sglang/srt/mem_cache", "scheduler", "mem_cache", "batch"), "scheduler_batching"),
+    (("vocoder", "code2wav", "streaming"), "vocoder_streaming"),
+    (("qwen_tts", "talker", "code_predictor"), "talker_decode"),
+    (("http", "api_server", "entrypoints"), "http_shell"),
+)
+
 
 def _normalized_python(path: Path) -> str:
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -50,7 +59,7 @@ def analyze_proposal_diff(pristine_or_parent_dir: str | Path, working_dir: str |
             material.append((rel, left, right))
     digest = hashlib.sha256(repr(material).encode()).hexdigest() if material else ""
     joined = " ".join(p for p, _, _ in material).lower()
-    category = next((c for token, c in (("http", "http_shell"), ("scheduler", "scheduler_batching"), ("batch", "scheduler_batching"), ("talker", "talker_decode"), ("vocoder", "vocoder_streaming"), ("ascend", "ascend_ops_graph")) if token in joined), "other")
+    category = next((category for tokens, category in CATEGORY_RULES if any(token in joined for token in tokens)), "other")
     return {"is_cosmetic_or_noop": not material, "semantic_diff_hash": digest, "category": category}
 
 

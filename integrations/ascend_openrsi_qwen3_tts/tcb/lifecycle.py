@@ -3,25 +3,48 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import signal
 import subprocess
 import tempfile
+import sys
 import threading
 import time
 from pathlib import Path
+from typing import Sequence
 from urllib.request import urlopen
 
 from ..npu_profiler import CpuContentionMonitor, assert_isolated_devices, select_non_smt_physical_cores
 from .hygiene import wait_for_npu_memory_clear
 
 
+def verify_overlay_imports(python_executable: str, candidate_dir: str | Path, packages: Sequence[str]) -> tuple[bool, dict[str, str]]:
+    candidate = Path(candidate_dir).resolve()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(candidate), os.environ.get("PYTHONPATH", "")))), PYTHONDONTWRITEBYTECODE="1")
+    script = """import importlib.util, json, sys
+result = {}
+for name in sys.argv[1:]:
+    spec = importlib.util.find_spec(name)
+    result[name] = str(spec.origin) if spec and spec.origin else 'missing'
+print(json.dumps(result))
+"""
+    proc = subprocess.run([python_executable, "-B", "-c", script, *packages], env=env, capture_output=True, text=True, check=True)
+    origins = json.loads(proc.stdout)
+    return all(Path(origin).resolve().is_relative_to(candidate) for origin in origins.values()), origins
+
+
 class ServerLifecycleManager:
-    def __init__(self, cmd, *, base_url, device_id=5, cwd=None, startup_timeout_sec=180.0, clear_fn=wait_for_npu_memory_clear, cores=None):
+    def __init__(self, cmd, *, base_url, device_id=5, cwd=None, startup_timeout_sec=180.0, clear_fn=wait_for_npu_memory_clear, cores=None, pythonpath_prepend: Sequence[str | Path] = (), extra_env: dict[str, str] | None = None, verify_overlay_packages: Sequence[str] = ()):
         assert_isolated_devices(str(device_id))
         self.cmd, self.base_url, self.device_id = list(cmd), base_url, device_id
         self.host_device_id = int(os.environ["OPENRSI_ISOLATED_CONTAINER_HOST_NPU"]) if device_id == 0 else device_id
         self.cwd, self.startup_timeout_sec = cwd, startup_timeout_sec
+        self.pythonpath_prepend = tuple(Path(p).resolve() for p in pythonpath_prepend)
+        self.extra_env = extra_env or {}
+        self.verify_overlay_packages = tuple(verify_overlay_packages)
+        if "ASCEND_RT_VISIBLE_DEVICES" in self.extra_env:
+            raise ValueError("extra_env cannot override ASCEND_RT_VISIBLE_DEVICES")
         self.clear_fn = clear_fn
         self.cores = select_non_smt_physical_cores() if cores is None else cores
         self.states, self.errors = [], []
@@ -78,12 +101,21 @@ class ServerLifecycleManager:
             raise InfrastructureError("PRE_CLEAN", f"card {self.device_id} did not clear: {info}")
 
     def __enter__(self):
+        if self.verify_overlay_packages:
+            if not self.pythonpath_prepend:
+                raise ValueError("overlay verification requires pythonpath_prepend")
+            executable = self.cmd[0] if Path(self.cmd[0]).name.startswith("python") else sys.executable
+            ok, origins = verify_overlay_imports(executable, self.pythonpath_prepend[0], self.verify_overlay_packages)
+            if not ok:
+                raise InfrastructureError("SPAWN", f"overlay import mismatch: {origins}")
         self.states.append("PRE_CLEAN")
         self._clear()
         self.states.append("SPAWN")
         self.cache = Path(tempfile.mkdtemp(prefix="openrsi-cache-"))
         self.log = open(self.cache / "server.log", "wb")
-        env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=str(self.device_id), TORCHINDUCTOR_CACHE_DIR=str(self.cache / "inductor"), TRITON_CACHE_DIR=str(self.cache / "triton"), ASCEND_CACHE_PATH=str(self.cache / "ascend"))
+        env = dict(os.environ, **self.extra_env, ASCEND_RT_VISIBLE_DEVICES=str(self.device_id), PYTHONDONTWRITEBYTECODE="1", TORCHINDUCTOR_CACHE_DIR=str(self.cache / "inductor"), TRITON_CACHE_DIR=str(self.cache / "triton"), ASCEND_CACHE_PATH=str(self.cache / "ascend"))
+        if self.pythonpath_prepend:
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (*map(str, self.pythonpath_prepend), env.get("PYTHONPATH", ""))))
         cmd = self.cmd
         if os.name == "posix" and self.cores:
             cmd = ["taskset", "-c", ",".join(map(str, self.cores)), *cmd]

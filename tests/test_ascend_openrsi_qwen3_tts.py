@@ -844,3 +844,139 @@ def test_all_protected_candidate_source_cases(tmp_path, path, source):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(source)
     assert not validate_candidate_scope(before, after, research)[0]
+
+
+def test_scope_profile_full_stack_allows_core_and_blocks_protected(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import validate_candidate_scope
+    import shutil
+    before, after, research = (tmp_path / p for p in ("before", "after", "research"))
+    before.mkdir()
+    research.mkdir()
+    for name in ("hypothesis.md", "experiments.json", "reproduction.json", "source.diff"):
+        (research / name).write_text("valid\n")
+    allowed = ("sglang_omni/sampling/sampler.py", "sglang/srt/managers/scheduler.py", "qwen_tts/talker.py", "custom_ops/fused_snake.py")
+    for path in allowed:
+        target = before / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 0\n")
+    shutil.copytree(before, after)
+    for path in allowed:
+        (after / path).write_text("x = 1\n")
+    assert validate_candidate_scope(before, after, research, scope_profile="full_stack")[0]
+    assert not validate_candidate_scope(before, after, research)[0]
+    for path in ("sglang_omni/models/qwen3_asr/model.py", "sglang_omni/models/other_model/x.py", "benchmarks/run.py", "tests/t.py", "outside.py"):
+        target = after / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n")
+        assert not validate_candidate_scope(before, after, research, scope_profile="full_stack")[0]
+        target.unlink()
+    with pytest.raises(ValueError, match="unknown scope_profile"):
+        validate_candidate_scope(before, after, research, scope_profile="unknown")
+
+
+def test_initialize_from_packages_handles_repo_root_and_clean_replay(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.anti_cheat import validate_candidate_scope
+    sources = {}
+    for name, subpath in (("sglang_omni", "sglang_omni"), ("sglang", "sglang_repo/python/sglang"), ("qwen_tts", "qwen_tts")):
+        package = tmp_path / "sources" / subpath
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("x = 0\n")
+        (package / ".hidden").write_text("hidden")
+        sources[name] = package.parents[1] if name == "sglang" else package
+    layout = OpenRSIWorkspaceLayout(tmp_path / "ws")
+    layout.initialize_from_packages(sources, readonly_packages={"torch_npu": {"path": "/readonly", "version": "mock"}})
+    assert (layout.working_repo_dir / "sglang/__init__.py").is_file()
+    assert not (layout.working_repo_dir / ".gitignore").exists()
+    stack = json.loads(layout.stack_manifest_path.read_text())
+    assert stack["readonly_packages"]["torch_npu"]["version"] == "mock"
+    assert stack["protected_devices"] == [0, 1, 2, 3]
+    (layout.working_repo_dir / "sglang/__init__.py").write_text("x = 1\n")
+    (layout.working_repo_dir / "custom_ops/npu_graph_wrap.py").write_text("x = 1\n")
+    diff, _ = layout.export_source_diff()
+    sealed = layout.materialize_clean_copy(tmp_path / "sealed", diff)
+    assert (sealed / "sglang/__init__.py").read_text() == "x = 1\n"
+    assert (sealed / "custom_ops/npu_graph_wrap.py").is_file()
+    assert validate_candidate_scope(layout.pristine_b0_dir, sealed, layout.research_dir, scope_profile="full_stack")[0]
+
+
+def test_lifecycle_pythonpath_overlay_and_verify_imports(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.lifecycle import ServerLifecycleManager, verify_overlay_imports
+    candidate = tmp_path / "candidate"
+    for name in ("sglang", "sglang_omni"):
+        package = candidate / name
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("x = 1\n")
+    ok, origins = verify_overlay_imports(sys.executable, candidate, ("sglang", "sglang_omni"))
+    assert ok and all(str(candidate) in origin for origin in origins.values())
+    assert not verify_overlay_imports(sys.executable, candidate, ("missing_package",))[0]
+    port = _free_port()
+    script = tmp_path / "server.py"
+    script.write_text("from http.server import BaseHTTPRequestHandler, HTTPServer\nimport os, sglang\nfrom pathlib import Path\nPath(os.environ['OPENRSI_TEST_PROVENANCE']).write_text(sglang.__file__ + '\\n' + os.environ['PYTHONDONTWRITEBYTECODE'])\nclass Handler(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200); self.end_headers()\nHTTPServer(('127.0.0.1', int(os.environ['OPENRSI_TEST_PORT'])), Handler).serve_forever()\n")
+    output = tmp_path / "origin.txt"
+    manager = ServerLifecycleManager([sys.executable, str(script)], base_url=f"http://127.0.0.1:{port}",
+        device_id=5, cores=[], clear_fn=lambda *a, **k: (True, {}), startup_timeout_sec=10,
+        pythonpath_prepend=(candidate,), extra_env={"OPENRSI_TEST_PORT": str(port), "OPENRSI_TEST_PROVENANCE": str(output)},
+        verify_overlay_packages=("sglang",))
+    with manager:
+        assert output.read_text().splitlines()[1] == "1"
+    assert not list(candidate.rglob("__pycache__"))
+    with pytest.raises(ValueError, match="ASCEND_RT_VISIBLE_DEVICES"):
+        ServerLifecycleManager([], base_url="http://unused", cores=[], extra_env={"ASCEND_RT_VISIBLE_DEVICES": "0"})
+
+
+@pytest.mark.parametrize("path,category", [
+    ("sglang_omni/sampling/sampler.py", "sampling_runtime"),
+    ("sglang/srt/managers/scheduler.py", "scheduler_batching"),
+    ("custom_ops/npu_graph.py", "ascend_ops_graph"),
+    ("qwen_tts/talker.py", "talker_decode"),
+    ("sglang_omni/vocoder.py", "vocoder_streaming"),
+    ("sglang_omni/http.py", "http_shell"),
+])
+def test_proposal_guard_full_stack_categories(tmp_path, path, category):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.proposal_guard import analyze_proposal_diff
+    before, after = tmp_path / "before", tmp_path / "after"
+    for root, value in ((before, 0), (after, 1)):
+        target = root / path
+        target.parent.mkdir(parents=True)
+        target.write_text(f"x = {value}\n")
+    assert analyze_proposal_diff(before, after, [path])["category"] == category
+
+
+def test_long_horizon_runner_full_stack_with_subprocess_proposer(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.cli import SubprocessAgentProposer
+    package = tmp_path / "source" / "sglang"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("x = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "ws")
+    layout.initialize_from_packages({"sglang": package})
+    agent = tmp_path / "agent.py"
+    agent.write_text("import json, os\nfrom pathlib import Path\np = json.loads(Path(os.environ['OPENRSI_AGENT_PROMPT']).read_text())\nr = Path(p['working_repo_dir'])\nif p['round_idx'] == 1:\n (r/'sglang/__init__.py').write_text('x = 1\\n')\nelse:\n q = r/'sglang_omni/models/qwen3_asr/model.py'\n q.parent.mkdir(parents=True, exist_ok=True)\n q.write_text('x = 1\\n')\nPath(os.environ['OPENRSI_AGENT_PROPOSAL']).write_text(json.dumps({'hypothesis':'optimize'}))\n")
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=2, scope_profile="full_stack"))
+    called = []
+    def sealed(repo, diff, artifact):
+        called.append(repo)
+        return _dummy_eval_result(valid=True, speedup=1.2)
+    ledger = runner.run(SubprocessAgentProposer([sys.executable, str(agent)]),
+        eval_dev_fn=lambda *args: _dummy_eval_result(valid=True, speedup=1.3), eval_sealed_fn=sealed)
+    assert len(called) == 1 and ledger.rounds_completed == 2
+    assert "candidate_invalid" in ledger.last_status
+    assert "x = 1" in (layout.working_repo_dir / "sglang/__init__.py").read_text()
+    assert not (layout.working_repo_dir / "sglang_omni/models/qwen3_asr/model.py").exists()
+    assert "sglang/__init__.py" in layout.source_diff_path.read_text()
+    assert (layout.root_dir / "continuation_ledger.json").is_file()
+
+
+def test_cli_init_workspace_and_verify_overlay(tmp_path):
+    import subprocess
+    package = tmp_path / "source" / "sglang"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("x = 1\n")
+    workspace = tmp_path / "workspace"
+    module = "integrations.ascend_openrsi_qwen3_tts.tcb.cli"
+    init = subprocess.run([sys.executable, "-m", module, "init-workspace", "--workspace-root", str(workspace),
+        "--packages", f"sglang={package}", "--readonly-packages"], cwd=ROOT, capture_output=True, text=True)
+    assert init.returncode == 0, init.stderr
+    verified = subprocess.run([sys.executable, "-m", module, "verify-overlay", "--candidate-dir", str(workspace / "working_repo"),
+        "--target-python", sys.executable, "--packages", "sglang"], cwd=ROOT, capture_output=True, text=True)
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout)["valid"]

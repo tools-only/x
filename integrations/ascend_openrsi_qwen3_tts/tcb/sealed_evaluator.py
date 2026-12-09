@@ -607,6 +607,8 @@ def main() -> None:
         p.add_argument("--dataset")
         p.add_argument("--allow-synthetic-prompts", action="store_true")
         p.add_argument("--profile", choices=list(protocol.EVAL_PROFILES), default="openrsi_sealed")
+        p.add_argument("--scope-profile", choices=list(protocol.SCOPE_PROFILES), default="strict_omni")
+        p.add_argument("--pythonpath-prepend", nargs="*", default=[])
         p.add_argument("--api-style", choices=["sglang_omni", "native"], default="sglang_omni")
         p.add_argument("--asr-url")
         p.add_argument("--server-command", help="JSON argv for a fresh isolated server per mode/repetition")
@@ -643,7 +645,7 @@ def main() -> None:
         if args.cmd != "calibrate-b0":
             if not all((args.pristine_dir, args.candidate_dir, args.research_dir)):
                 parser.error("sealed evaluation requires pristine/candidate/research directories")
-            ok, errors = validate_candidate_scope(args.pristine_dir, args.candidate_dir, args.research_dir)
+            ok, errors = validate_candidate_scope(args.pristine_dir, args.candidate_dir, args.research_dir, scope_profile=args.scope_profile)
             if not ok:
                 parser.error("candidate_invalid: " + ";".join(errors))
     manifest = json.loads(Path(args.sha256_manifest).read_text()) if args.sha256_manifest else {}
@@ -662,18 +664,24 @@ def main() -> None:
                 parser.error(";".join(missing))
     device_state = None
     if args.server_command:
-        from .lifecycle import ServerLifecycleManager, FailoverLifecycleFactory
+        from .lifecycle import ServerLifecycleManager, FailoverLifecycleFactory, verify_overlay_imports
         from types import SimpleNamespace
         argv = json.loads(args.server_command)
+        overlays = args.pythonpath_prepend or ([args.candidate_dir] if args.candidate_dir else [])
+        if overlays and args.scope_profile == "full_stack":
+            packages = [name for name in ("sglang_omni", "sglang", "qwen_tts") if (Path(overlays[0]) / name / "__init__.py").is_file()]
+            ok, origins = verify_overlay_imports(argv[0], overlays[0], packages)
+            if not ok:
+                parser.error(f"overlay import mismatch: {origins}")
         if args.profile == "dev_fast" or args.device_id == 0:
             options["server_lifecycle_factory"] = lambda repetition, seed, mode: ServerLifecycleManager(
                 argv, base_url=args.base_url, device_id=4 if args.profile == "dev_fast" else 0,
-                cwd=args.server_cwd, startup_timeout_sec=args.startup_timeout_sec)
+                cwd=args.server_cwd, startup_timeout_sec=args.startup_timeout_sec, pythonpath_prepend=overlays)
         else:
             state = json.loads(Path(args.device_ledger).read_text()) if args.device_ledger and Path(args.device_ledger).exists() else dict(active_sealed_device=args.device_id, consecutive_hw_failures=0, quarantined_devices=[])
             device_state = SimpleNamespace(**state)
             options["server_lifecycle_factory"] = FailoverLifecycleFactory(argv, base_url=args.base_url,
-                ledger=device_state, cwd=args.server_cwd, startup_timeout_sec=args.startup_timeout_sec)
+                ledger=device_state, cwd=args.server_cwd, startup_timeout_sec=args.startup_timeout_sec, pythonpath_prepend=overlays)
     if args.cmd == "verify-oracle" and not all((args.pristine_dir, args.candidate_dir)):
         parser.error("verify-oracle requires --pristine-dir and --candidate-dir")
     if args.cmd == "verify-oracle":
@@ -682,6 +690,7 @@ def main() -> None:
             parser.error("oracle source differs from pristine source")
     if args.cmd == "calibrate-b0":
         payload = calibrate_b0(args.base_url, prompts, **options)
+        payload["scope_profile"] = args.scope_profile
         if manifest:
             ok, errors = verify_sha256_manifest(manifest, {key: key for key in manifest})
             if not ok:
@@ -694,6 +703,7 @@ def main() -> None:
         baseline = load_b0_baseline(args.b0_baseline)
         result = evaluate_protocol(args.base_url, prompts, b0_baseline=baseline, pristine_oracle=args.cmd == "verify-oracle", **options)
         payload = result.to_dict()
+        payload["scope_profile"] = args.scope_profile
         if args.cmd == "verify-oracle" and result.valid:
             payload["pristine_oracle"] = True
             payload["reward"] = 1.0
