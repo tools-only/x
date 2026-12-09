@@ -496,6 +496,7 @@ class LongHorizonRunner:
                         self._round_sealed = sealed_res
 
                 robust = True
+                robust_failure: str | None = None
                 if sealed_res is not None and self.config.scope_profile == "full_stack":
                     gain = sealed_res.combined_speedup / self.ledger.best_sealed_speedup - 1
                     baseline_cv = self.config.b0_calibration_cv or {}
@@ -513,15 +514,26 @@ class LongHorizonRunner:
                                     for r in records if r.mode == mode)
                             for mode in ("streaming", "non_streaming")
                         )
-                        # Aggregated hard gates remain authoritative; require both
-                        # mean and median throughput to improve against B0.
+                        if not robust:
+                            robust_failure = "sealed_repetition_insufficient"
+                        # Aggregated hard gates remain authoritative. A small
+                        # gain must clear the current incumbent in each mode,
+                        # rather than only the original B0 baseline.
                         if robust:
                             import statistics
                             for mode in ("streaming", "non_streaming"):
                                 qps = [r.metrics.qps for r in records if r.mode == mode]
                                 reference = sealed_res.b0_reference[mode]
                                 b0_qps = reference.get("throughput_qps", reference.get("qps"))
-                                robust &= statistics.mean(qps) > b0_qps and statistics.median(qps) > b0_qps
+                                incumbent_qps = self.ledger.best_sealed_mode_qps.get(mode)
+                                if incumbent_qps is None and self.ledger.best_sealed_speedup > 1.0:
+                                    robust = False  # A resumed older ledger lacks the incumbent's per-mode measurement.
+                                    robust_failure = "incumbent_mode_measurement_missing"
+                                    break
+                                floor = incumbent_qps if incumbent_qps is not None else b0_qps
+                                if not (statistics.mean(qps) > floor and statistics.median(qps) > floor):
+                                    robust = False
+                                    robust_failure = "incumbent_mode_qps_not_improved"
                 if (
                     sealed_res is not None
                     and sealed_res.status == "eligible"
@@ -540,6 +552,10 @@ class LongHorizonRunner:
                     self.ledger.best_commit = candidate_commit
                     self.ledger.best_dev_speedup = max(self.ledger.best_dev_speedup, dev_res.combined_speedup)
                     self.ledger.best_sealed_speedup = sealed_res.combined_speedup
+                    self.ledger.best_sealed_mode_qps = {
+                        "streaming": sealed_res.streaming.qps,
+                        "non_streaming": sealed_res.non_streaming.qps,
+                    }
                     self.ledger.no_progress_streak = 0
                     self.ledger.dominant_bottleneck = shift["dominant_stage"]
                     self.ledger.bottleneck_history.append({"round_id": round_id, **shift})
@@ -564,7 +580,7 @@ class LongHorizonRunner:
                     failure_sig = failure_sig or (
                         sealed_res.failure_signature
                         if sealed_res and not sealed_res.valid
-                        else "sealed_repetition_insufficient" if not robust else "sealed_improvement_below_threshold"
+                        else robust_failure if not robust else "sealed_improvement_below_threshold"
                     )
                     self.layout.checkout_commit(parent_commit)
                     if sealed_res is not None and not sealed_res.valid and cand_diff_hash not in self.ledger.rejected_diff_hashes:

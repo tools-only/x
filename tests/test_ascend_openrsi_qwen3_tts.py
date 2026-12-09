@@ -1038,6 +1038,40 @@ def test_full_stack_small_gain_promotes_with_three_sealed_seeds(tmp_path):
                         eval_sealed_fn=lambda *_: sealed)
     assert ledger.best_commit != initial
     assert ledger.public_feedback["retained"] is True
+    assert ledger.best_sealed_mode_qps == {"streaming": sealed.streaming.qps,
+                                           "non_streaming": sealed.non_streaming.qps}
+
+
+def test_full_stack_small_gain_requires_improvement_over_incumbent_per_mode(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts import protocol
+    from integrations.ascend_openrsi_qwen3_tts.contracts import ContentionSummary, RepetitionRecord
+
+    source = tmp_path / "source" / "sglang"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": source})
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
+    runner.ledger.best_sealed_speedup = 1.03
+    runner.ledger.best_sealed_mode_qps = {"streaming": 2.1, "non_streaming": 2.1}
+    sealed = _dummy_eval_result(valid=True, speedup=1.04)
+    sealed.streaming.wer_corpus = 0.0
+    sealed.b0_reference = {mode: {"qps": 1.9} for mode in ("streaming", "non_streaming")}
+    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0)
+                          for idx, seed in enumerate(protocol.REPETITION_SEEDS)
+                          for mode in ("streaming", "non_streaming")]
+
+    class Agent:
+        def propose(self, ledger, workspace, hint):
+            (workspace.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n")
+            return CandidateProposal("test incumbent comparison")
+
+    ledger = runner.run(Agent(), eval_dev_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.1),
+                        eval_sealed_fn=lambda *_: sealed)
+    assert ledger.best_commit == initial
+    assert ledger.public_feedback["retained"] is False
+    assert ledger.last_status == "incumbent_mode_qps_not_improved"
+    assert ledger.public_feedback["failure_signature"] == "no_speedup"
 
 
 def test_agent_prompt_uses_only_public_failure_family(tmp_path):

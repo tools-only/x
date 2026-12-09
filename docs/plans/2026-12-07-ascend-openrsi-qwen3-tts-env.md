@@ -82,6 +82,8 @@
 
 Settlement follow-up: the public feedback now carries a bounded, redacted copy of the evaluator's `unit_outcome_compat` into the Node adapter. A measured but unpromoted candidate remains evaluator-valid while `noProgress` records the ratchet decision; a candidate rejected before measurement receives an explicit invalid outcome. Per-round feedback also records the change in stage percentage points when both the incumbent and candidate have a profile. The server log parser currently recognizes only `stage0_ms`, `stage1_ms`, `stage2_ms`, `total_ms`, optional `top_ops`, and `peak_hbm_mb`; it cannot separately attest Code Predictor or Sampling time without instrumentation in the actual SGLang server. On 910B3, inspect the live log and add those measurements before claiming stage-specific benefits. The offline tests and scripted provider validate this wiring, not autonomous adoption or hardware speedup.
 
+Incumbent ratchet follow-up: the small/noisy-gain three-seed check now requires both mean and median throughput to exceed the currently promoted candidate for each mode. The ledger saves the promoted per-mode QPS for resume; a legacy ledger with a promoted incumbent but no per-mode measurement cannot pass this special check until the measurement is recovered. Distinct internal rejection reasons separate missing repetitions, missing incumbent measurement, and per-mode regression; only the public failure family reaches the Agent. This is an offline correctness check, not evidence of statistically significant hardware improvement. The original B0 comparative quality and latency gates remain authoritative.
+
 After `init-workspace` and `verify-overlay`, run the cognitive loop with an OpenAI-compatible endpoint:
 
 ```bash

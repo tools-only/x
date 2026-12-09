@@ -51,7 +51,7 @@ def failure_family(value: str | None) -> str | None:
     if not value:
         return None
     text = value.lower()
-    if "no_speedup" in text or "below_threshold" in text or "below_promotion" in text:
+    if "no_speedup" in text or "below_threshold" in text or "below_promotion" in text or "qps_not_improved" in text:
         return "no_speedup"
     for word, family in (("overlay", "overlay_import_mismatch"), ("scope", "scope_invalid"),
                          ("candidate_invalid", "scope_invalid"), ("wer", "gate_wer"),
