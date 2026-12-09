@@ -509,7 +509,13 @@ def evaluate_protocol(base_url, prompts=None, *, b0_baseline=None, thresholds=No
                                 if item.sample_id in refs and cosine_similarity(item.acoustic_fingerprint, refs[item.sample_id]) < 1 - cfg.max_similarity_drop:
                                     failures.append("acoustic_similarity_regression")
                         cont = getattr(lifecycle, "contention", None) or contention or ContentionSummary()
-                        record = RepetitionRecord(repetition, seed, mode, metrics, metrics.success_rate, cont, elapsed)
+                        repetition_failures = list(failures[failure_start:])
+                        if b0_baseline and not pristine_oracle:
+                            per_rep = compare_against_b0(b0_baseline, metrics, metrics, thresholds=cfg)
+                            repetition_failures.extend(f"{c.mode}:{c.metric}" for c in per_rep
+                                if c.mode == mode and c.role != "objective" and not c.passed)
+                        record = RepetitionRecord(repetition, seed, mode, metrics, metrics.success_rate, cont, elapsed,
+                            repetition_failures)
                     # Teardown and POST_VERIFY must succeed before accepting a repetition.
                     records.append(record)
                     break

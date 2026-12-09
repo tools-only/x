@@ -792,7 +792,12 @@ def test_midrun_failover_retries_whole_repetition_and_serialization():
     assert ledger.active_sealed_device == 7
     restored = EvalResult.from_dict(result.to_dict())
     assert restored.repetitions[0].metrics.qps == result.repetitions[0].metrics.qps
+    assert restored.repetitions[0].guard_failures == []
     assert restored.streaming.to_dict()["throughput_qps"] == result.streaming.qps
+    legacy = result.to_dict()
+    for record in legacy["repetitions"]:
+        record.pop("guard_failures")
+    assert EvalResult.from_dict(legacy).repetitions[0].guard_failures is None
 
 
 def test_repetition_format_union_and_coverage_cannot_hide_failures():
@@ -1030,7 +1035,7 @@ def test_full_stack_small_gain_promotes_with_three_sealed_seeds(tmp_path):
     sealed = _dummy_eval_result(valid=True, speedup=1.02)
     sealed.streaming.wer_corpus = 0.0
     sealed.b0_reference = {mode: {"qps": 1.9} for mode in ("streaming", "non_streaming")}
-    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0)
+    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0, [])
                           for idx, seed in enumerate(protocol.REPETITION_SEEDS)
                           for mode in ("streaming", "non_streaming")]
     runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
@@ -1057,7 +1062,7 @@ def test_full_stack_small_gain_requires_improvement_over_incumbent_per_mode(tmp_
     sealed = _dummy_eval_result(valid=True, speedup=1.04)
     sealed.streaming.wer_corpus = 0.0
     sealed.b0_reference = {mode: {"qps": 1.9} for mode in ("streaming", "non_streaming")}
-    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0)
+    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0, [])
                           for idx, seed in enumerate(protocol.REPETITION_SEEDS)
                           for mode in ("streaming", "non_streaming")]
 
@@ -1072,6 +1077,39 @@ def test_full_stack_small_gain_requires_improvement_over_incumbent_per_mode(tmp_
     assert ledger.public_feedback["retained"] is False
     assert ledger.last_status == "incumbent_mode_qps_not_improved"
     assert ledger.public_feedback["failure_signature"] == "no_speedup"
+
+
+@pytest.mark.parametrize("guard_failures", [None, ["streaming:latency_p99_s"]])
+def test_full_stack_small_gain_requires_per_repetition_gate_evidence(tmp_path, guard_failures):
+    from integrations.ascend_openrsi_qwen3_tts import protocol
+    from integrations.ascend_openrsi_qwen3_tts.contracts import ContentionSummary, RepetitionRecord
+
+    source = tmp_path / "source" / "sglang"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": source})
+    sealed = _dummy_eval_result(valid=True, speedup=1.02)
+    sealed.streaming.wer_corpus = 0.0
+    sealed.b0_reference = {mode: {"qps": 1.9} for mode in ("streaming", "non_streaming")}
+    sealed.repetitions = [
+        RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0,
+                         guard_failures if idx == 1 and mode == "streaming" else [])
+        for idx, seed in enumerate(protocol.REPETITION_SEEDS)
+        for mode in ("streaming", "non_streaming")
+    ]
+
+    class Agent:
+        def propose(self, ledger, workspace, hint):
+            (workspace.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n")
+            return CandidateProposal("small gain with missing per-seed evidence")
+
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
+    ledger = runner.run(Agent(), eval_dev_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.1),
+                        eval_sealed_fn=lambda *_: sealed)
+    assert ledger.best_commit == initial
+    assert ledger.last_status == "sealed_repetition_insufficient"
+    assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 0\n"
 
 
 def test_agent_prompt_uses_only_public_failure_family(tmp_path):

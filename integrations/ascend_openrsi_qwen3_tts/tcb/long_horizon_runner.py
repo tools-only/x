@@ -508,7 +508,7 @@ class LongHorizonRunner:
                         robust = sealed_res.b0_reference is not None and all(
                             len([r for r in records if r.mode == mode]) == protocol.REPETITIONS
                             and {r.seed for r in records if r.mode == mode} == set(protocol.REPETITION_SEEDS)
-                            and all(r.coverage == 1 and r.metrics.wer_corpus is not None
+                            and all(r.guard_failures == [] and r.coverage == 1 and r.metrics.wer_corpus is not None
                                     and r.metrics.wer_corpus <= protocol.WER_ABSOLUTE_MAX
                                     for r in records if r.mode == mode)
                             for mode in ("streaming", "non_streaming")

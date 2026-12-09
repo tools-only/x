@@ -86,6 +86,8 @@ Incumbent ratchet follow-up: the small/noisy-gain three-seed check now requires 
 
 Profile state follow-up: `latest_profile` now tracks the promoted incumbent only. A rejected Dev or Sealed candidate's profile stays in that round's public feedback, including its delta against the incumbent when available; it no longer overwrites the ledger profile used to guide the next proposal. HTTP-category saturation still uses the current Dev candidate's measured NPU share when recording a failed attempt.
 
+Per-seed promotion follow-up: the evaluator records each repetition's request, waveform, format, multichunk, WER, acoustic, and B0 relative guard failures separately. For small or noisy full-stack gains, promotion requires an explicit empty failure list on each of the frozen seeds; missing per-seed evidence in older serialized results fails this additional check. The aggregate evaluator decision and incumbent comparison remain required. This is offline guard wiring evidence, not a hardware variance or net-benefit claim.
+
 After `init-workspace` and `verify-overlay`, run the cognitive loop with an OpenAI-compatible endpoint:
 
 ```bash

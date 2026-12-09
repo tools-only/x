@@ -389,3 +389,5 @@ class RepetitionRecord:
     coverage: float
     contention: ContentionSummary
     elapsed_sec: float
+    # None denotes an older result with no per-repetition gate evidence.
+    guard_failures: list[str] | None = None
