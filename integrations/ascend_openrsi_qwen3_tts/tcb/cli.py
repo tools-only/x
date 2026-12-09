@@ -18,6 +18,7 @@ from .lifecycle import FailoverLifecycleFactory, ServerLifecycleManager, verify_
 from .long_horizon_runner import CandidateProposal, LongHorizonConfig, LongHorizonRunner
 from .sealed_evaluator import evaluate_protocol, load_b0_baseline
 from .workspace_layout import OpenRSIWorkspaceLayout, discover_package_sources, discover_package_versions
+from .public_feedback import failure_family
 
 
 class SubprocessAgentProposer:
@@ -36,8 +37,11 @@ class SubprocessAgentProposer:
             "round_idx": ledger.rounds_completed + 1, "working_repo_dir": str(layout.working_repo_dir),
             "stack_manifest_path": str(layout.stack_manifest_path) if layout.stack_manifest_path.is_file() else None,
             "research_dir": str(layout.research_dir), "current_best_score": ledger.best_sealed_speedup,
-            "last_dev_result": None, "last_sealed_result": None,
-            "last_experiment": experiments[-1].to_dict() if experiments else None,
+            "last_dev_result": ledger.public_feedback.get("dev"),
+            "last_sealed_result": ledger.public_feedback.get("sealed"),
+            "b0_calibration_cv": ledger.public_feedback.get("b0_calibration_cv"),
+            "last_experiment": ({**experiments[-1].to_dict(),
+                                 "failure_signature": failure_family(experiments[-1].failure_signature)} if experiments else None),
             "profile_summary": ledger.latest_profile, "continuation_hint": continuation_hint,
         }
         prompt_path.write_text(json.dumps(prompt, indent=2) + "\n", encoding="utf-8")
@@ -46,8 +50,12 @@ class SubprocessAgentProposer:
                    OPENRSI_RESEARCH_DIR=str(layout.research_dir), OPENRSI_STACK_MANIFEST=str(layout.stack_manifest_path))
         subprocess.run(self.command, cwd=layout.working_repo_dir, env=env, check=True)
         data = json.loads(output_path.read_text(encoding="utf-8"))
+        usage = data.get("usage", {})
+        if not isinstance(usage, dict) or any(type(usage.get(key, 0)) is not int or usage.get(key, 0) < 0
+               for key in ("model_calls", "input_tokens", "output_tokens")):
+            raise ValueError("invalid agent usage")
         return CandidateProposal(hypothesis=data["hypothesis"], reproduction=data.get("reproduction", {}),
-                                 request_stop=data.get("stop_requested", False), stop_reason=data.get("stop_reason"))
+                                 request_stop=data.get("stop_requested", False), stop_reason=data.get("stop_reason"), usage=usage)
 
 
 def main() -> None:
@@ -78,6 +86,8 @@ def main() -> None:
     run.add_argument("--server-cwd", help="Server launch directory (defaults to the candidate overlay)")
     run.add_argument("--max-rounds", type=int, default=100)
     run.add_argument("--max-wall-sec", type=float, default=86400)
+    run.add_argument("--max-npu-sec", type=float)
+    run.add_argument("--max-model-calls", type=int)
     args = parser.parse_args()
 
     if args.command == "init-workspace":
@@ -137,7 +147,9 @@ def main() -> None:
                 raise RuntimeError("sealed asset changed: " + ";".join(errors))
             return result
         runner = LongHorizonRunner(args.workspace_root, config=LongHorizonConfig(
-            max_rounds=args.max_rounds, max_wall_sec=args.max_wall_sec, scope_profile=args.scope_profile))
+            max_rounds=args.max_rounds, max_wall_sec=args.max_wall_sec, scope_profile=args.scope_profile,
+            max_npu_sec=args.max_npu_sec, max_model_calls=args.max_model_calls,
+            b0_calibration_cv=baseline.get("cv")))
         ledger = runner.run(SubprocessAgentProposer(agent_command, args.target_python),
             eval_dev_fn=lambda candidate, round_dir: evaluate(candidate, sealed=False),
             eval_sealed_fn=lambda candidate, diff, round_dir: evaluate(candidate, sealed=True, ledger=runner.ledger))

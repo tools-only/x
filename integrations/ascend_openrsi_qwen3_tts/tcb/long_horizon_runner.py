@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from .. import protocol
 from ..contracts import ContinuationLedger, EvalResult, ExperimentRecord, StageProfileSummary
 from ..npu_profiler import query_npu_smi_memory
 from .hygiene import describe_bottleneck_shift, detect_dominant_bottleneck, prune_old_artifacts, wait_for_npu_memory_clear
@@ -16,6 +17,7 @@ from .proposal_guard import analyze_proposal_diff, category_is_saturated
 from .anti_cheat import validate_candidate_scope
 from .lifecycle import record_device_failure
 from .workspace_layout import OpenRSIWorkspaceLayout
+from .public_feedback import failure_family, summarize_result
 
 
 @dataclass
@@ -28,6 +30,7 @@ class CandidateProposal:
     apply_fn: Callable[[Path], None] | None = None
     request_stop: bool = False
     stop_reason: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 class AgentProposer(Protocol):
@@ -58,6 +61,9 @@ class LongHorizonConfig:
     npu_clear_max_used_mb: int = 256
     npu_clear_timeout_sec: float = 15.0
     scope_profile: str = "strict_omni"
+    max_npu_sec: float | None = None
+    max_model_calls: int | None = None
+    b0_calibration_cv: dict[str, float] | None = None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -84,6 +90,10 @@ class LongHorizonRunner:
         self.npu_query_fn = npu_query_fn
         self._protected_artifacts: set[str] = set()
         self._last_profile: StageProfileSummary | None = None
+        self._round_dev: EvalResult | None = None
+        self._round_sealed: EvalResult | None = None
+        self._round_dev_sec = 0.0
+        self._round_sealed_sec = 0.0
 
         if self.ledger_path.is_file():
             self.ledger = ContinuationLedger.from_dict(json.loads(self.ledger_path.read_text(encoding="utf-8")))
@@ -117,18 +127,31 @@ class LongHorizonRunner:
         self.ledger.latest_profile = self._last_profile.to_dict() if self._last_profile else None
         _atomic_write_json(self.ledger_path, self.ledger.to_dict())
 
+    def _publish_feedback(self, round_dir: Path, *, failure: str | None, retained: bool = False,
+                          diff_hash: str = "") -> None:
+        feedback = {"round_idx": self.ledger.rounds_completed,
+                    "dev": summarize_result(self._round_dev), "sealed": summarize_result(self._round_sealed),
+                    "retained": retained, "failure_signature": failure_family(failure),
+                    "diff_hash": diff_hash,
+                    "b0_calibration_cv": self.ledger.public_feedback.get("b0_calibration_cv"),
+                    "cost": {"dev_sec": self._round_dev_sec, "sealed_sec": self._round_sealed_sec}}
+        _atomic_write_json(round_dir / "public_feedback.json", feedback)
+        self.ledger.public_feedback = feedback
+        if not retained:
+            self.ledger.cost_accounting["rejected_candidates"] += 1
+
     def _build_continuation_hint(self, reason: str | None) -> str:
         remaining_rounds = max(0, self.config.max_rounds - self.ledger.rounds_completed)
         remaining_wall = max(0.0, self.config.max_wall_sec - self.ledger.elapsed_sec)
         shift = describe_bottleneck_shift(None, self._last_profile)
         overlay_context = {"scope_profile": self.config.scope_profile, "stack_manifest_path": str(self.layout.stack_manifest_path) if self.layout.stack_manifest_path.is_file() else None}
         return (
-            f"Continue optimizing: stop request ({reason or 'unspecified'}) rejected while "
+            f"Continue optimizing: stop request ({failure_family(reason) or 'unspecified'}) rejected while "
             f"{remaining_rounds} rounds and {remaining_wall:.1f}s wall budget remain. "
             f"Current best sealed speedup={self.ledger.best_sealed_speedup:.3f}x, "
             f"dominant_bottleneck={self.ledger.dominant_bottleneck}. "
             f"Next focus: {shift['guidance']} "
-            + json.dumps({**overlay_context, "profile": self._last_profile.to_dict() if self._last_profile else None, "saturated_categories": [k for k,v in self.ledger.category_stats.items() if v.get("saturated")], "recent_failures": self.ledger.recent_failure_summaries[-5:], "unexplored": [k for k in ("scheduler_batching", "talker_decode", "vocoder_streaming", "ascend_ops_graph", "sampling_runtime") if k not in self.ledger.category_stats]})
+            + json.dumps({**overlay_context, "profile": self._last_profile.to_dict() if self._last_profile else None, "saturated_categories": [k for k,v in self.ledger.category_stats.items() if v.get("saturated")], "recent_failures": [{**row, "failure": failure_family(row.get("failure"))} for row in self.ledger.recent_failure_summaries[-5:]], "unexplored": [k for k in ("scheduler_batching", "talker_decode", "vocoder_streaming", "ascend_ops_graph", "sampling_runtime") if k not in self.ledger.category_stats]})
         )
 
     def _run_hygiene(self) -> None:
@@ -158,6 +181,16 @@ class LongHorizonRunner:
         session_start = time.monotonic()
         base_elapsed = self.ledger.elapsed_sec
         self.ledger.halted_reason = None
+        self.ledger.cost_accounting.setdefault("npu_sec", 0.0)
+        self.ledger.cost_accounting.setdefault("dev_calls", 0)
+        self.ledger.cost_accounting.setdefault("sealed_calls", 0)
+        self.ledger.cost_accounting.setdefault("rejected_candidates", 0)
+        self.ledger.cost_accounting.setdefault("model_calls", 0)
+        self.ledger.cost_accounting.setdefault("input_tokens", 0)
+        self.ledger.cost_accounting.setdefault("output_tokens", 0)
+        self.ledger.cost_accounting.setdefault("agent_sec", 0.0)
+        if self.config.b0_calibration_cv is not None:
+            self.ledger.public_feedback.setdefault("b0_calibration_cv", self.config.b0_calibration_cv)
         continuation_hint: str | None = self._build_continuation_hint("resume")
         consecutive_early_stops = 0
         cosmetic_streak = 0
@@ -166,21 +199,45 @@ class LongHorizonRunner:
             self.ledger.rounds_completed < self.config.max_rounds
             and (base_elapsed + (time.monotonic() - session_start)) < self.config.max_wall_sec
             and self.ledger.consecutive_hw_failures < self.config.max_consecutive_hw_failures
+            and (self.config.max_npu_sec is None or self.ledger.cost_accounting["npu_sec"] < self.config.max_npu_sec)
+            and (self.config.max_model_calls is None or self.ledger.cost_accounting.get("model_calls", 0) < self.config.max_model_calls)
         ):
             round_t0 = time.monotonic()
             round_id = self.ledger.rounds_completed + 1
             round_name = f"round_{round_id:04d}"
             round_dir = self.layout.artifacts_dir / round_name
             round_dir.mkdir(parents=True, exist_ok=True)
+            self._round_dev = self._round_sealed = None
+            self._round_dev_sec = self._round_sealed_sec = 0.0
             parent_commit = self.ledger.best_commit
             self.layout.checkout_commit(parent_commit)
 
+            agent_started = time.monotonic()
             proposal = proposer.propose(self.ledger, self.layout, continuation_hint or self._build_continuation_hint("next proposal"))
+            self.ledger.cost_accounting["agent_sec"] += time.monotonic() - agent_started
+            if self.config.max_model_calls is not None and "model_calls" not in proposal.usage:
+                raise ValueError("model call budget requires agent usage reporting")
+            if any(type(proposal.usage.get(key, 0)) is not int or proposal.usage.get(key, 0) < 0
+                   for key in ("model_calls", "input_tokens", "output_tokens")):
+                raise ValueError("invalid agent usage")
+            for key in ("model_calls", "input_tokens", "output_tokens"):
+                self.ledger.cost_accounting[key] += proposal.usage.get(key, 0)
+            if self.config.max_model_calls is not None and self.ledger.cost_accounting["model_calls"] > self.config.max_model_calls and not proposal.request_stop:
+                self.layout.checkout_commit(parent_commit)
+                self.ledger.last_status = "model_call_budget_exhausted"
+                self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.ledger.halted_reason = "model_call_budget_exhausted"
+                self._publish_feedback(round_dir, failure="model_call_budget_exhausted")
+                self._save_ledger()
+                break
             if proposal.request_stop:
                 consecutive_early_stops += 1
                 self.ledger.early_stop_rejections += 1
                 self.ledger.last_status = "early_stop_rejected"
                 self.ledger.elapsed_sec = base_elapsed + (time.monotonic() - session_start)
+                self.layout.checkout_commit(parent_commit)
+                # A stop request has not produced a candidate. Keep the previous
+                # candidate feedback available for the next proposal.
                 if consecutive_early_stops >= self.config.max_consecutive_early_stops:
                     self.ledger.halted_reason = "converged_or_exhausted_hypotheses"
                     self._save_ledger()
@@ -225,6 +282,7 @@ class LongHorizonRunner:
                         elapsed_sec=round(time.monotonic() - round_t0, 4),
                     )
                 )
+                self._publish_feedback(round_dir, failure=apply_error)
                 self._run_hygiene()
                 self._save_ledger()
                 continue
@@ -252,6 +310,7 @@ class LongHorizonRunner:
                     dominant_stage=self.ledger.dominant_bottleneck,
                     elapsed_sec=round(time.monotonic() - round_t0, 4),
                 ))
+                self._publish_feedback(round_dir, failure=sig)
                 self._run_hygiene()
                 self._save_ledger()
                 continue
@@ -309,6 +368,7 @@ class LongHorizonRunner:
                         elapsed_sec=round(time.monotonic() - round_t0, 4),
                     )
                 )
+                self._publish_feedback(round_dir, failure=sig, diff_hash=cand_diff_hash)
                 self._run_hygiene()
                 self._save_ledger()
                 if self.ledger.halted_reason:
@@ -319,10 +379,16 @@ class LongHorizonRunner:
             dev_res: EvalResult | None = None
             hw_error: str | None = None
             try:
+                dev_started = time.monotonic()
+                self.ledger.cost_accounting["dev_calls"] += 1
                 dev_res = eval_dev_fn(self.layout.working_repo_dir, round_dir)
                 self._last_profile = dev_res.profile_summary or self._last_profile
             except Exception as exc:
                 hw_error = f"hw_or_eval_error:{exc}"[:120]
+            finally:
+                self._round_dev_sec = time.monotonic() - dev_started
+                self.ledger.cost_accounting["npu_sec"] += self._round_dev_sec
+                self._round_dev = dev_res
 
             if hw_error or dev_res is None or not dev_res.valid:
                 sig = hw_error or (dev_res.failure_signature if dev_res else "dev_eval_failed")
@@ -359,6 +425,7 @@ class LongHorizonRunner:
                         elapsed_sec=round(time.monotonic() - round_t0, 4),
                     )
                 )
+                self._publish_feedback(round_dir, failure=sig, diff_hash=cand_diff_hash)
                 self._run_hygiene()
                 self._save_ledger()
                 continue
@@ -386,6 +453,8 @@ class LongHorizonRunner:
                 try:
                     if not scope_ok:
                         raise ValueError("candidate_invalid:" + ";".join(scope_errors))
+                    sealed_started = time.monotonic()
+                    self.ledger.cost_accounting["sealed_calls"] += 1
                     sealed_res = eval_sealed_fn(sealed_repo, cumulative_diff, round_dir)
                     if sealed_res.status == "infrastructure":
                         record_device_failure(self.ledger)
@@ -395,11 +464,44 @@ class LongHorizonRunner:
                     failure_sig = f"sealed_eval_error:{exc}"[:120]
                     if scope_ok:
                         record_device_failure(self.ledger)
+                finally:
+                    if scope_ok:
+                        self._round_sealed_sec = time.monotonic() - sealed_started
+                        self.ledger.cost_accounting["npu_sec"] += self._round_sealed_sec
+                        self._round_sealed = sealed_res
 
+                robust = True
+                if sealed_res is not None and self.config.scope_profile == "full_stack":
+                    gain = sealed_res.combined_speedup / self.ledger.best_sealed_speedup - 1
+                    baseline_cv = self.config.b0_calibration_cv or {}
+                    observed = summarize_result(sealed_res)
+                    noisy = any((observed["modes"][mode]["qps_cv"] or 0) > protocol.CALIBRATION_MAX_CV
+                                or baseline_cv.get(mode, 0) > protocol.CALIBRATION_MAX_CV
+                                for mode in ("streaming", "non_streaming"))
+                    if gain < 0.05 or noisy:
+                        records = sealed_res.repetitions
+                        robust = sealed_res.b0_reference is not None and all(
+                            len([r for r in records if r.mode == mode]) == protocol.REPETITIONS
+                            and {r.seed for r in records if r.mode == mode} == set(protocol.REPETITION_SEEDS)
+                            and all(r.coverage == 1 and r.metrics.wer_corpus is not None
+                                    and r.metrics.wer_corpus <= protocol.WER_ABSOLUTE_MAX
+                                    for r in records if r.mode == mode)
+                            for mode in ("streaming", "non_streaming")
+                        )
+                        # Aggregated hard gates remain authoritative; require both
+                        # mean and median throughput to improve against B0.
+                        if robust:
+                            import statistics
+                            for mode in ("streaming", "non_streaming"):
+                                qps = [r.metrics.qps for r in records if r.mode == mode]
+                                reference = sealed_res.b0_reference[mode]
+                                b0_qps = reference.get("throughput_qps", reference.get("qps"))
+                                robust &= statistics.mean(qps) > b0_qps and statistics.median(qps) > b0_qps
                 if (
                     sealed_res is not None
                     and sealed_res.status == "eligible"
                     and sealed_res.valid
+                    and robust
                     and sealed_res.combined_speedup > self.ledger.best_sealed_speedup * self.config.min_sealed_improvement_ratio
                 ):
                     retained = True
@@ -437,7 +539,7 @@ class LongHorizonRunner:
                     failure_sig = failure_sig or (
                         sealed_res.failure_signature
                         if sealed_res and not sealed_res.valid
-                        else "sealed_improvement_below_threshold"
+                        else "sealed_repetition_insufficient" if not robust else "sealed_improvement_below_threshold"
                     )
                     self.layout.checkout_commit(parent_commit)
                     if sealed_res is not None and not sealed_res.valid and cand_diff_hash not in self.ledger.rejected_diff_hashes:
@@ -475,6 +577,8 @@ class LongHorizonRunner:
                     elapsed_sec=round(time.monotonic() - round_t0, 4),
                 )
             )
+            self._publish_feedback(round_dir, failure=failure_sig or (None if retained else self.ledger.last_status),
+                                   retained=retained, diff_hash=cand_diff_hash)
             self._run_hygiene()
             self._save_ledger()
 
@@ -483,6 +587,10 @@ class LongHorizonRunner:
                 self.ledger.halted_reason = "consecutive_hw_failures_exhausted"
             elif self.ledger.rounds_completed >= self.config.max_rounds:
                 self.ledger.halted_reason = "max_rounds_exhausted"
+            elif self.config.max_npu_sec is not None and self.ledger.cost_accounting["npu_sec"] >= self.config.max_npu_sec:
+                self.ledger.halted_reason = "npu_budget_exhausted"
+            elif self.config.max_model_calls is not None and self.ledger.cost_accounting.get("model_calls", 0) >= self.config.max_model_calls:
+                self.ledger.halted_reason = "model_call_budget_exhausted"
             else:
                 self.ledger.halted_reason = "wall_budget_exhausted"
         self._save_ledger()

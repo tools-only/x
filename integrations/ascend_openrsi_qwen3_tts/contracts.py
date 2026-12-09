@@ -342,6 +342,8 @@ class ContinuationLedger:
     best_sealed_reward: float = 1.0
     last_sealed_status: str | None = None
     last_sealed_reward: float | None = None
+    public_feedback: dict[str, Any] = field(default_factory=dict)
+    cost_accounting: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

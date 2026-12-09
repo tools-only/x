@@ -980,3 +980,105 @@ def test_cli_init_workspace_and_verify_overlay(tmp_path):
         "--target-python", sys.executable, "--packages", "sglang"], cwd=ROOT, capture_output=True, text=True)
     assert verified.returncode == 0, verified.stderr
     assert json.loads(verified.stdout)["valid"]
+
+
+def test_full_stack_small_gain_requires_sealed_repetitions_and_accounts_agent_cost(tmp_path):
+    src = tmp_path / "src" / "sglang"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    baseline_commit = layout.initialize_from_packages({"sglang": src})
+
+    class Agent:
+        def propose(self, ledger, workspace, hint):
+            (workspace.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n")
+            return CandidateProposal("small gain", usage={"model_calls": 2, "input_tokens": 40, "output_tokens": 12})
+
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(
+        max_rounds=3, max_model_calls=2, scope_profile="full_stack",
+        b0_calibration_cv={"streaming": 0.01, "non_streaming": 0.01},
+    ))
+    ledger = runner.run(Agent(), eval_dev_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.1),
+                        eval_sealed_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.02))
+    feedback = json.loads((layout.artifacts_dir / "round_0001" / "public_feedback.json").read_text())
+    assert ledger.rounds_completed == 1
+    assert ledger.halted_reason == "model_call_budget_exhausted"
+    assert ledger.best_commit == baseline_commit
+    assert ledger.cost_accounting["model_calls"] == 2
+    assert ledger.cost_accounting["input_tokens"] == 40
+    assert feedback["failure_signature"] == "gate_other"
+    assert feedback["b0_calibration_cv"]["streaming"] == 0.01
+    assert feedback["dev"]["combined_speedup"] == 1.1
+    assert feedback["sealed"]["combined_speedup"] == 1.02
+
+
+def test_full_stack_small_gain_promotes_with_three_sealed_seeds(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts import protocol
+    from integrations.ascend_openrsi_qwen3_tts.contracts import ContentionSummary, RepetitionRecord
+    src = tmp_path / "source" / "sglang"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": src})
+
+    class Agent:
+        def propose(self, ledger, workspace, hint):
+            (workspace.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n")
+            return CandidateProposal("small stable gain")
+
+    sealed = _dummy_eval_result(valid=True, speedup=1.02)
+    sealed.streaming.wer_corpus = 0.0
+    sealed.b0_reference = {mode: {"qps": 1.9} for mode in ("streaming", "non_streaming")}
+    sealed.repetitions = [RepetitionRecord(idx, seed, mode, sealed.streaming, 1.0, ContentionSummary(), 1.0)
+                          for idx, seed in enumerate(protocol.REPETITION_SEEDS)
+                          for mode in ("streaming", "non_streaming")]
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
+    ledger = runner.run(Agent(), eval_dev_fn=lambda *_: _dummy_eval_result(valid=True, speedup=1.1),
+                        eval_sealed_fn=lambda *_: sealed)
+    assert ledger.best_commit != initial
+    assert ledger.public_feedback["retained"] is True
+
+
+def test_agent_prompt_uses_only_public_failure_family(tmp_path):
+    from integrations.ascend_openrsi_qwen3_tts.tcb.cli import SubprocessAgentProposer
+    from integrations.ascend_openrsi_qwen3_tts.tcb.public_feedback import failure_family
+    src = tmp_path / "source" / "sglang"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    layout.initialize_from_packages({"sglang": src})
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=1, scope_profile="full_stack"))
+    runner.ledger.recent_failure_summaries = [{"round": 0, "category": "talker_decode",
+                                                "failure": "wer: hidden sample hello-secret"}]
+    agent = tmp_path / "agent.py"
+    agent.write_text("import json, os\nfrom pathlib import Path\n"
+                     "Path(os.environ['OPENRSI_AGENT_PROPOSAL']).write_text(json.dumps({'hypothesis':'stop', 'stop_requested':True}))\n")
+    runner.run(SubprocessAgentProposer([sys.executable, str(agent)]),
+               eval_dev_fn=lambda *_: pytest.fail("unexpected Dev"),
+               eval_sealed_fn=lambda *_: pytest.fail("unexpected Sealed"))
+    prompt = (layout.artifacts_dir / "round_0001" / "agent_prompt.json").read_text()
+    assert "hello-secret" not in prompt
+    assert "gate_wer" in prompt
+    assert failure_family("wer: hidden sample hello-secret") == "gate_wer"
+
+
+def test_model_budget_overrun_rolls_back_before_evaluation(tmp_path):
+    src = tmp_path / "source" / "sglang"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("value = 0\n")
+    layout = OpenRSIWorkspaceLayout(tmp_path / "workspace")
+    initial = layout.initialize_from_packages({"sglang": src})
+
+    class Agent:
+        def propose(self, ledger, workspace, hint):
+            (workspace.working_repo_dir / "sglang" / "__init__.py").write_text("value = 1\n")
+            return CandidateProposal("over budget", usage={"model_calls": 2})
+
+    runner = LongHorizonRunner(layout.root_dir, config=LongHorizonConfig(max_rounds=2, max_model_calls=1))
+    ledger = runner.run(Agent(), eval_dev_fn=lambda *_: pytest.fail("Dev after budget overrun"),
+                        eval_sealed_fn=lambda *_: pytest.fail("Sealed after budget overrun"))
+    assert ledger.best_commit == initial
+    assert ledger.rounds_completed == 0
+    assert ledger.halted_reason == "model_call_budget_exhausted"
+    assert ledger.cost_accounting["model_calls"] == 2
+    assert (layout.working_repo_dir / "sglang" / "__init__.py").read_text() == "value = 0\n"
