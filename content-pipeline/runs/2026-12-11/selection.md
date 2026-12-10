@@ -70,3 +70,5 @@
 ## Publication gate, 03:02
 
 - `tweet-2026-12-11-014` passed `check_drafts.py` at 254 weighted characters and has no unresolved critical challenge. It remains `reviewed` and publishable only from the 08:00 window onward.
+- `verify_published.py` passed 16/16 live publication records after this run's recheck.
+- Orca's logged-out 026 status page still reported "loading post" after the refreshed status read, so this round's metrics row records all fields as null rather than carrying forward the prior sample. The default and `x-publish` profiles remain behind the X login wall.
