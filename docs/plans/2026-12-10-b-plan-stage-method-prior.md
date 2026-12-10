@@ -34,7 +34,7 @@
 ## 实现与验证
 
 - 改动入口及实际行为：`packages/cognitive-harness/src/kernel/workflow_runtime.ts`（配置键 + 计划阶段条件参数）、`method_skill.ts`（幂等方法先验）、`kernel_runtime.ts`（`seedMethodSkill` 选项与种子发布事件、`publish` 的 workflow 回放闸门）、`host_serve.ts`（`seed_method_skill` 默认开、演化提示的 L5 优先行）。
-- 功能/相关回归检查：`tests/kernel_workflow_runtime.test.ts` 12/12（含 3 个新增：种子幂等与悬挂条件、计划阶段只在空证据/停滞时触发、发布前回放接受/拒绝）；`tests/kernel_host_serve_resilience.test.ts`、`kernel_toy_e2e`、`domain_adapters`、`clbench_domain_policy`、`kernel_context_compiler`、`kernel_evolution_gate` 合计 89/89。
+- 功能/相关回归检查：`tests/kernel_workflow_runtime.test.ts` 13/13（含 4 个新增：种子幂等与悬挂条件、计划阶段只在空证据/停滞时触发、发布前回放接受/拒绝、serve 路径首轮提示必须含内核构造期写入的 method_loop 且 `seed_method_skill:false` 时不含）；`kernel_host_serve_resilience`、`kernel_toy_e2e`、`domain_adapters`、`clbench_domain_policy`、`kernel_context_compiler`、`kernel_evolution_gate` 合计 102/102。该回归测试已用修复前版本验证会失败（AssertionError: a component the kernel writes at construction must reach the first prompt），非事后补写的空测试。
 - 机会漏斗与断点：计划阶段机会 = 每个单元首个 step。真实 provider 探针（`tools/plan_stage_probe.mjs`，产物 `D:/layered-harness/runs/plan-b-probe2`）：6 次 propose（az/deepseek-v4.1-flash，3× seeded / 3× baseline）中计划指令 6/6 进入提示；方法技能 3/3 在 seeded 臂挂载、0/3 在 baseline 臂；`EXPECTING:` 行 6/6 出现在模型回复中。未测：真实多轮运行中该条件命中率、方法技能 after-injection 的被引用率（本轮无 tool 调用，`bound_uses` 为空，属合理不使用——初态无证据可查）。
 - 语义与连续性：计划契约要求模型输出 `EXPECTING:` 行，真实 provider 6/6 输出（例："EXPECTING: submission accepted and feedback reveals the real input/output contract"）；该行尚未被结构化抓取进结算/演化载荷（下一因素）。
 - 成本与任务结果：单请求探针成本不可比但方向一致 —— seeded 臂 token 6837/2410/4732（prompt，含方法正文约 1KB 与一次额外往返）对 baseline 3963/4004/1908；挂钟 9.0–25.8s 对 11.6–22.2s。这是**每单元首个 step** 的成本，且仅当计划条件成立时产生；多轮运行总成本未测。

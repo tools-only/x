@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -534,4 +534,41 @@ test("workflow publication runs the pinned replay before an edited workflow can 
   );
   assert.equal(regressing.store.current("orchestration", "worse_workflow"), undefined);
   assert.equal(regressing.activeWorkflow().isDefault, true);
+});
+
+test("serve path shows the kernel-seeded method prior in the first prompt and hides it when seeding is off", async () => {
+  const capture = async (seed: boolean) => {
+    const root = mkdtempSync(join(tmpdir(), seed ? "serve-seed-on-" : "serve-seed-off-"));
+    const seen: string[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      seen.push((payload.messages as Array<{ content: string }>).map(m => m.content).join("\n"));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ code: "int x = 1;" }) } }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const out = await invokeServeRuntime({
+        root, op: "propose", use_workflow: true, task: "Fix sample kernel", code: "",
+        history: "", model: "scripted", max_tokens: 256, max_turns: 1,
+        remaining_model_calls: 2, api_base: apiBase,
+        ...(seed ? {} : { seed_method_skill: false }),
+      });
+      assert.equal(out.runtime_error, undefined);
+    } finally {
+      server.close();
+    }
+    return { prompt: seen.join("\n"), seeded: existsSync(join(root, "harness", "components", "skill", "method_loop", "v1.json")) };
+  };
+
+  const on = await capture(true);
+  assert.equal(on.seeded, true, "seed is published on a fresh run dir");
+  assert.match(on.prompt, /skill\/method_loop/, "a component the kernel writes at construction must reach the first prompt");
+
+  const off = await capture(false);
+  assert.equal(off.seeded, false, "seed_method_skill:false writes nothing");
+  assert.doesNotMatch(off.prompt, /method_loop/);
 });
