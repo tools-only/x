@@ -135,7 +135,6 @@ const getWorkspace = () => {
   return workspace;
 };
 const admitted = (item: Component) => !item.retired && !["dormant", "quarantined", "contradicted", "semantic_suspect", "variant_broken"].includes(item.status ?? "");
-const live = components.list().filter(admitted);
 const prime = { p1: request.prime_p1 !== false, p2: request.prime_p2 !== false,
   p3: request.prime_p3 !== false, p4: request.prime_p4 !== false };
 const enabled = (kind: Kind) => kind === "tool" ? prime.p1 : kind === "memory" || kind === "skill" ? prime.p2
@@ -176,6 +175,9 @@ const evolutionSystem = createSelfEvolutionSystem({ ...systemOptions, components
     return !head || head.hash !== use.source.hash || head.version !== use.source.version
       || use.refs.some((ref: ExactRef) => ref.kind === "tool" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash);
   } });
+// Snapshot after the kernel seeds its fixed priors: the method prior is written during
+// construction, so a snapshot taken earlier would hide it from the active panel.
+const live = components.list().filter(admitted);
 const orchestration = carrierEnabled("orchestration") ? live.find(item => item.kind === "orchestration" && item.status !== "probation") : undefined;
 const loop = effectiveLoopSpec(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? parseLoopSpec(orchestration.body) : undefined);
 const visible = live.filter(item => carrierEnabled(item.kind) && (item.kind !== "skill" || admitSkill(item).surface === "active_panel")

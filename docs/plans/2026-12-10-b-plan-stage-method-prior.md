@@ -1,6 +1,6 @@
 # Meta-harness 变更记录：计划阶段 + 方法先验 + L5 回放闸门（Plan B）
 
-日期：2026-12-10。状态：实现（离线验证完成，真实 provider 未验证）。
+日期：2026-12-10。状态：实现 + 真实 provider 单请求探针（采用侧初测，收益未验证）。
 按 [开发流程](../development-workflow.md) 使用。本文只记录 Plan B；Plan A（发布元数据门禁、组件普查、演化纪律行）由另一 session 在 d9e28aa 提交。
 
 ## 问题与命题
@@ -35,21 +35,23 @@
 
 - 改动入口及实际行为：`packages/cognitive-harness/src/kernel/workflow_runtime.ts`（配置键 + 计划阶段条件参数）、`method_skill.ts`（幂等方法先验）、`kernel_runtime.ts`（`seedMethodSkill` 选项与种子发布事件、`publish` 的 workflow 回放闸门）、`host_serve.ts`（`seed_method_skill` 默认开、演化提示的 L5 优先行）。
 - 功能/相关回归检查：`tests/kernel_workflow_runtime.test.ts` 12/12（含 3 个新增：种子幂等与悬挂条件、计划阶段只在空证据/停滞时触发、发布前回放接受/拒绝）；`tests/kernel_host_serve_resilience.test.ts`、`kernel_toy_e2e`、`domain_adapters`、`clbench_domain_policy`、`kernel_context_compiler`、`kernel_evolution_gate` 合计 89/89。
-- 机会漏斗与断点：计划阶段机会 = 每个单元首个 step；未测：真实运行中该条件命中率、方法技能被引用的比例。
-- 语义与连续性：计划契约要求模型输出 `EXPECTING:` 行；该行尚未进入结算/演化载荷（下一因素）。
-- 成本与任务结果：无真实运行数据。
+- 机会漏斗与断点：计划阶段机会 = 每个单元首个 step。真实 provider 探针（`tools/plan_stage_probe.mjs`，产物 `D:/layered-harness/runs/plan-b-probe2`）：6 次 propose（az/deepseek-v4.1-flash，3× seeded / 3× baseline）中计划指令 6/6 进入提示；方法技能 3/3 在 seeded 臂挂载、0/3 在 baseline 臂；`EXPECTING:` 行 6/6 出现在模型回复中。未测：真实多轮运行中该条件命中率、方法技能 after-injection 的被引用率（本轮无 tool 调用，`bound_uses` 为空，属合理不使用——初态无证据可查）。
+- 语义与连续性：计划契约要求模型输出 `EXPECTING:` 行，真实 provider 6/6 输出（例："EXPECTING: submission accepted and feedback reveals the real input/output contract"）；该行尚未被结构化抓取进结算/演化载荷（下一因素）。
+- 成本与任务结果：单请求探针成本不可比但方向一致 —— seeded 臂 token 6837/2410/4732（prompt，含方法正文约 1KB 与一次额外往返）对 baseline 3963/4004/1908；挂钟 9.0–25.8s 对 11.6–22.2s。这是**每单元首个 step** 的成本，且仅当计划条件成立时产生；多轮运行总成本未测。
 - 协议偏离：原计划的"额外一次 plan step"因整轮中止约束改为同一次 step 的条件参数；种子幂等判断由 `lineageFor` 改为 `current`（前者只记失败谱系，测试暴露）。
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
 | 功能正确 | 已验证 | 本地 mock / scripted provider | 3 个新测试 + 89 个内核回归通过 |
 | 全链路可达 | 已验证（代码路径） | host_serve → kernel → workflow | `seed_method_skill` 默认开，serve 路径注入路径已接线；真实运行未观测 |
-| 自主采用 | 未验证 | 待真实 provider | 需要 shown→invoked→changed_action 数据 |
+| 自主采用 | 部分（注入已实证，使用未验证） | az / deepseek-v4.1-flash，`D:/layered-harness/runs/plan-b-probe2` | 方法技能在 seeded 臂 3/3 注入提示、baseline 臂 0/3；无 bound_use（该轮无工具调用，属合理不使用）；EXPECTING 6/6 |
 | 净收益 | 未验证 | 待真实 provider | 需要配对比较（全开 vs 关） |
 
 ## 交付决定
 
 - 已支持和未支持的声明：支持"计划阶段与方法先验按世界状态条件挂载、种子幂等、workflow 编辑在配置回放集时先探后发"（功能/接线）；不支持任何采用率或收益声明。
 - 决定与依据：保留为实验状态，合入前先跑一次真实 provider 的短程对照。
-- 剩余验证与下一可证伪检查：真实运行中记录 planned-step 次数与 `EXPECTING:` 行，并把它并入 evolve 载荷；若计划阶段只增加动作数而无子指标改善，则回退 `planWhenHypothesesBelow` 为 null。
+- 剩余验证与下一可证伪检查：多轮真实运行中记录 planned-step 次数、方法技能注入次数与 after-injection 使用率，并把 `EXPECTING:` 行结构化并入 evolve 载荷；若计划阶段只增加动作数/每单元 1–3k prompt token 而无子指标改善，则回退 `planWhenHypothesesBelow` 为 null。
+- 探针复现：`COGNITIVE_MODEL_API_KEY=<key> node --experimental-transform-types tools/plan_stage_probe.mjs <artifact-dir> <api-base> <model> [--no-seed] [--trial=N]`
+- 顺带修复（同一提交）：`host_serve` 的 `live` 快照原先在内核构造前取得，导致内核在构造期写入的方法先验对 `visible`/active panel 不可见 —— 真实探针首轮暴露（种子已发布但提示中没有正文），已把快照移到 `createSelfEvolutionSystem` 之后。
 - 关联 backlog：`docs/deferred-research-todos.md`（打分盲化断言、库条目跨任务重验证、单元身份断言未实现）。
