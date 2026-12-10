@@ -283,6 +283,7 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
       summary: string;
       rationale?: string;
       useWhen?: string;
+      expectation?: string;
       retired?: boolean;
     }>;
   };
@@ -535,10 +536,13 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const matched = signals.filter(signal => cadence?.onEvents?.includes(signal)
         && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= noProgressCooldown));
       const due = evaluated.due && (!defaultEvents || (request.model_failure || evolutionSystem.log.list().some(event => event.kind === "input")) && matched.length > 0);
-      const scheduled = due && evaluated.reviewRounds > 0 && request.review_available !== false
+      const activeTrial = evolutionSystem.trials.all().some(trial => trial.status === "trial");
+      const exceptional = request.model_failure || request.feedback?.valid === false;
+      const reviewDue = due && (!activeTrial || Boolean(exceptional));
+      const scheduled = reviewDue && evaluated.reviewRounds > 0 && request.review_available !== false
         && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
       if (request.op === "settle") {
-        state.reviewSchedule = { scheduled, due, source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
+        state.reviewSchedule = { scheduled, due: reviewDue, source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
           matched_events: matched, maxRounds: evaluated.reviewRounds };
         state.reviewRoundsRemaining = scheduled ? evaluated.reviewRounds : 0;
       }
@@ -730,7 +734,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
   ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and patch L5 workflow when control flow needs adjustment."
   : "";
 const system = request.op === "propose"
-  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}`
+  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\nWhen the Python workspace is available, run a small local experiment against the current candidate and public metrics before submitting: state a falsifiable expectation, compare observed results, and use that evidence to choose the smallest next edit.`
   : `Goal:
 Review your own L1-L5 harness and working method after a scored attempt, then apply at least one concrete, executable harness modification grounded in objective evidence. Passing checks or an improved score is NOT a reason to skip evolution: inspect how the attempt was produced—missing perception/measurement tools, unbalanced sub-metrics, confounded multi-factor edits, unverified assumptions, unused workspace/verification capabilities, or workflow gaps—and convert the highest-leverage defect into an active harness improvement for the next attempt. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat gains and plateaus alike as hypotheses.
 
@@ -851,7 +855,7 @@ const retainHandoff = request.op === "propose" && Boolean(state.lastEvolutionHan
   && (handoffAge <= 2 || hasUnexercisedOnDemand)
   && (handoffRenderedItems.length > 0 || Boolean(state.lastEvolutionHandoff?.diagnosis));
 const handoffBlock = retainHandoff
-  ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; strategic intent from self-evolution):\n${state.lastEvolutionHandoff!.diagnosis ? `Strategy/Diagnosis: ${state.lastEvolutionHandoff!.diagnosis}\n` : ""}${handoffRenderedItems.map(({ change, statusTag }) => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"} [${statusTag}]${change.rationale ? ` | why: ${change.rationale}` : ""}${change.useWhen ? ` | use_when: ${change.useWhen}` : ""}`).join("\n")}\n\n`
+  ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; strategic intent from self-evolution):\n${state.lastEvolutionHandoff!.diagnosis ? `Strategy/Diagnosis: ${state.lastEvolutionHandoff!.diagnosis}\n` : ""}${handoffRenderedItems.map(({ change, statusTag }) => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"} [${statusTag}]${change.rationale ? ` | why: ${change.rationale}` : ""}${change.useWhen ? ` | use_when: ${change.useWhen}` : ""}${change.expectation ? ` | falsifiable expectation: ${change.expectation}` : ""}`).join("\n")}\n\n`
   : "";
 const settledContext = [
   `latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`,
@@ -952,7 +956,7 @@ const workingTraceBlock = request.op === "evolve" && state.lastWorkingTrace
   ? `\n\nLatest solving trace (hot context from propose):\n${JSON.stringify(state.lastWorkingTrace)}` : "";
 let user = request.op === "propose"
   ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${comparisonFactsBlock}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
-  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
+  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, components: (settlement as any)?.components, trials: evolutionSystem.trials.all().map(({ kind, name, version, status, remaining, baselineScore, deltas }) => ({ kind, name, version, status, remaining, baselineScore, deltas })), baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
 if (request.op === "propose" && method) user += `\n\nBound method skill/${method.name}@v${method.version}:\n${method.body}`;
 
 if (request.op === "propose" && request.feedback)
@@ -1369,7 +1373,8 @@ async function applyComponentChanges(changes: unknown[]) {
     if (typeof entry.kind === "string" && typeof entry.name === "string") {
       const rationale = boundedMeta(entry.rationale ?? entry.why, 260);
       const useWhen = boundedMeta(entry.use_when ?? entry.when_to_use, 220);
-      if (rationale || useWhen) changeMeta.set(`${entry.kind}:${entry.name}`, { rationale, useWhen });
+      const expectation = boundedMeta(entry.expectation, 280);
+      if (rationale || useWhen || expectation) changeMeta.set(`${entry.kind}:${entry.name}`, { rationale, useWhen, expectation });
     }
   }
   const published = await evolutionSystem.applyChanges(changes);
@@ -1383,6 +1388,7 @@ async function applyComponentChanges(changes: unknown[]) {
         summary: item.summary ?? "",
         ...(meta?.rationale ? { rationale: meta.rationale } : {}),
         ...(meta?.useWhen ? { useWhen: meta.useWhen } : {}),
+        ...(meta?.expectation ? { expectation: meta.expectation } : {}),
         ...(item.retired ? { retired: true } : {}),
       });
     }
