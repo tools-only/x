@@ -72,3 +72,17 @@
 - `tweet-2026-12-11-014` passed `check_drafts.py` at 254 weighted characters and has no unresolved critical challenge. It remains `reviewed` and publishable only from the 08:00 window onward.
 - `verify_published.py` passed 16/16 live publication records after this run's recheck.
 - Orca's logged-out 026 status page still reported "loading post" after the refreshed status read, so this round's metrics row records all fields as null rather than carrying forward the prior sample. The default and `x-publish` profiles remain behind the X login wall.
+
+## 04:04 quiet-hours run
+
+- S5 remained disabled after the 23:00 cutoff; the five reviewed drafts (027–030, 013–014) were rechecked individually and all passed, but no publish was attempted.
+- `verify_published.py` re-verified all 16 live publication records as PASS, without any transient failure this round.
+- Critic challenge: could this hourly run safely republish 027 to recover the backlog? Response: No. Both the default and `x-publish` Orca profiles reach the X login flow, and the owner has reserved sign-in; publishing remains blocked until the owner signs in during an allowed window.
+- Critic challenge: did the 04:04 metrics read prove a metric change? Response: No. The logged-out public status page still showed "loading post"; the 04:05 metrics row records every metric as null rather than carrying forward the earlier 4-impression sample.
+
+## 05:03 quiet-hours run
+
+- S5 remained disabled after the 23:00 cutoff; no publish attempt was made.
+- `tweet-2026-12-11-013` and `tweet-2026-12-11-014` passed individual `check_drafts.py` gates (274 and 254 weighted characters).
+- `verify_published.py` re-verified all 16 live publication records as PASS, including 026's public oEmbed.
+- The Orca default status tab was reloaded and still kept the conversation region on "loading post" after a 20-second wait, so the 05:06 metrics row records all metrics as null rather than carrying forward the 00:11 sample. No credential was entered and no login page was interacted with.
