@@ -446,6 +446,19 @@ if (request.op !== "propose" && request.op !== "refresh_policy" && request.pass_
   const outcome = evolutionSystem.close(request);
   settlement = { ...settlement, components: outcome.domainFacts?.components ?? [] };
   state.settlement = settlement;
+  const settledComparison = computeComparisonFacts();
+  if (settledComparison) {
+    settlement = { ...settlement, comparison_facts: settledComparison };
+    state.settlement = settlement;
+    appendFileSync(tracePath, JSON.stringify({ kind: "comparison_facts", pass: result.pass, ...settledComparison }) + "\n");
+    for (const delta of (settledComparison.sub_metric_delta as Array<{ metric: string; before: number; after: number; delta: number }> | undefined) ?? []) {
+      if (typeof delta.delta !== "number") continue;
+      factLedger.record({ scope: "run", kind: "constraint",
+        key: `submetric-${delta.metric}`, step: result.pass,
+        text: `${delta.metric}: parent=${delta.before} current=${delta.after} (delta=${delta.delta > 0 ? "+" : ""}${delta.delta})`,
+        sourceRef: `history.jsonl#iteration-${result.pass}` });
+    }
+  }
   recordProcess({ type: "settlement", unitId: outcome.unitId, components: outcome.domainFacts?.components ?? [] });
   for (const trial of evolutionSystem.trials.all()) {
     if (trial.status === "trial") continue;
@@ -847,6 +860,77 @@ const settledContext = [
   factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500),
   episodeStore.render(300, "history.jsonl").slice(0, 300),
 ].filter(Boolean).join("\n");
+// Host-computed comparison facts (zero agent burden): sub-metric deltas/spread vs the
+// last valid parent, and structural coupling of the last edit. Derived only from public
+// evaluator rows; no domain knowledge, no agent-provided analysis.
+function numericSubMetrics(metrics: unknown): Record<string, number> {
+  if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(metrics as Record<string, unknown>)) {
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+function priorValidMetrics(iteration: number): Record<string, number> {
+  const rows = publicHistory.filter(row => typeof row.iteration === "number"
+    && Number.isInteger(Number(row.iteration)) && Number(row.iteration) < Number(iteration)
+    && row.valid === true);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const metrics = numericSubMetrics(rows[i].metrics);
+    if (Object.keys(metrics).length) return metrics;
+  }
+  return {};
+}
+function computeComparisonFacts(): Record<string, unknown> | null {
+  const feedback = request.feedback as Record<string, unknown> | undefined;
+  const metrics = numericSubMetrics(feedback?.metrics);
+  const iteration = Number(feedback?.iteration ?? request.pass_result?.pass ?? -1);
+  const parent = priorValidMetrics(iteration);
+  const deltas = Object.entries(metrics)
+    .filter(([key]) => !(["valid", "improved", "completed", "best_score", "relative_score", "paired", "score"].includes(key)))
+    .flatMap(([key, current]) => {
+      if (!(key in parent)) return [];
+      const before = parent[key];
+      if (before === 0) return [{ metric: key, before, after: current, delta: current - before,
+        ratio: current > 0 ? "undefined (parent=0)" : undefined }];
+      return [{ metric: key, before, after: current, delta: current - before,
+        ratio: Math.abs(current / before), relative_gap: current / before - 1 }];
+    });
+  const spread = deltas.length ? (() => {
+    const gaps = deltas.map(d => Math.abs(Number(d.ratio)) === 0 ? Infinity : Math.abs(Number(d.ratio)))
+      .filter(v => Number.isFinite(v));
+    return gaps.length >= 2 ? { min_ratio: Math.min(...gaps), max_ratio: Math.max(...gaps),
+      imbalance_ratio: Math.max(...gaps) / Math.max(1e-9, Math.min(...gaps)) } : null;
+  })() : null;
+  const weakest = deltas.filter(d => Number(d.ratio) < 1 || (d.before === 0 && Number(d.after) === 0))
+    .sort((a, b) => Number(a.ratio) - Number(b.ratio)).slice(0, 3)
+    .map(d => `${d.metric}: ${d.before} -> ${d.after}`);
+  const candidate = feedback?.candidate ? publicHistory.find(row => row.candidate === feedback.candidate) : undefined;
+  const coupling: Record<string, unknown> = {};
+  const evidence = (request.candidate_evidence ?? {}) as Record<string, unknown>;
+  const diff = typeof evidence.diff === "string" ? evidence.diff : typeof candidate?.diff === "string" ? candidate.diff : "";
+  if (diff) {
+    const hunks = diff.split("\n").filter(line => line.startsWith("@@"));
+    const added = diff.split("\n").filter(line => line.startsWith("+") && !line.startsWith("+++"));
+    const removed = diff.split("\n").filter(line => line.startsWith("-") && !line.startsWith("---"));
+    coupling.hunks = hunks.length;
+    coupling.added_lines = added.length;
+    coupling.removed_lines = removed.length;
+    coupling.multi_region = hunks.length > 1;
+    coupling.changed_regions = hunks.slice(0, 5).map(hunk => hunk.slice(0, 80));
+  }
+  const edits = Array.isArray((request as { edits?: unknown }).edits) ? (request as { edits: unknown[] }).edits.length : undefined;
+  if (edits !== undefined) coupling.declared_edits = edits;
+  if (!deltas.length && !Object.keys(coupling).length) return null;
+  return {
+    ...(deltas.length ? { sub_metric_delta: deltas.slice(0, 12), ...(spread ? { spread } : {}), ...(weakest.length ? { weakest_metrics: weakest } : {}) } : {}),
+    ...(Object.keys(coupling).length ? { change_coupling: { ...coupling, note: coupling.multi_region || (Number(coupling.declared_edits) ?? 0) > 1 ? "multi-factor edit: single-factor comparison with parent is confounded" : "single-region edit" } } : {}),
+  };
+}
+const comparisonFacts = request.op === "propose" || request.op === "evolve" ? computeComparisonFacts() : null;
+const comparisonFactsBlock = comparisonFacts
+  ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}`
+  : "";
 const reviewFeedback = request.feedback ? Object.fromEntries(Object.entries(request.feedback)
   .filter(([key]) => key !== "action_receipts" && key !== "receipts" && !(request.op === "propose" && key === "latest_failure"))
   .map(([key, value]) => typeof value === "string" && value.length > 1500
@@ -867,8 +951,8 @@ const workflowBlock = request.op === "evolve"
 const workingTraceBlock = request.op === "evolve" && state.lastWorkingTrace
   ? `\n\nLatest solving trace (hot context from propose):\n${JSON.stringify(state.lastWorkingTrace)}` : "";
 let user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
-  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
+  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${comparisonFactsBlock}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
+  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
 if (request.op === "propose" && method) user += `\n\nBound method skill/${method.name}@v${method.version}:\n${method.body}`;
 
 if (request.op === "propose" && request.feedback)
@@ -927,7 +1011,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   const compactCurrent = (ratio: number) => {
     const keep = (text: string, label: string) => text.length <= ratio ? text
       : `${text.slice(0, Math.max(0, Math.floor(ratio * 0.65)))}\n[${label} indexed; consult the available evidence tools for complete source]\n${text.slice(-Math.max(0, Math.floor(ratio * 0.2)))}`;
-    const core = `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback ?? {})}\n\nLatest failed evaluation:\n${JSON.stringify(latestFailure ?? {})}\n\nOpen questions:\n${JSON.stringify(evolutionSystem.continuity.snapshot().epistemic.openQuestions.filter(q => q.status === "open"))}`;
+    const core = `Task:\n${request.task}\n\nLatest authoritative evaluator feedback:\n${JSON.stringify(reviewFeedback ?? {})}\n\nLatest failed evaluation:\n${JSON.stringify(latestFailure ?? {})}\n\nComparison facts:\n${JSON.stringify(comparisonFacts ?? {})}\n\nOpen questions:\n${JSON.stringify(evolutionSystem.continuity.snapshot().epistemic.openQuestions.filter(q => q.status === "open"))}`;
     const details = request.op === "propose"
       ? `\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})}:\n${keep(request.code ?? "", "candidate source")}\n\nHistory:\n${keep(request.history, "history")}`
       : `\n\nPass settlement:\n${JSON.stringify((settlement as any)?.result ?? {})}\n\nWorking trace:\n${JSON.stringify(state.lastWorkingTrace ?? null)}`;

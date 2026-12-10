@@ -40,7 +40,7 @@ test("Frontier review reports unlimited and finite model-call budgets accurately
       });
     }
     assert.match(prompts[0], /remaining_model_calls=unmetered/);
-    assert.match(prompts[1], /remaining_model_calls=3/);
+    assert.match(prompts[2], /remaining_model_calls=3/);
     assert.match(prompts[0], /failed_source_anchor/);
     assert.match(prompts[0], /failed_candidate/);
   } finally { server.close(); }
@@ -216,7 +216,7 @@ test("Serve schedules event reviews from settled units and bounds continuation r
     assert.deepEqual(scheduled, [false, false, true, false, true, false]);
     assert.deepEqual(matched[2], ["invalid"]);
     assert.deepEqual(matched[4], ["no_progress"]);
-    assert.equal(reviewCalls, 2);
+    assert.equal(reviewCalls, 4);
     const stopped = await invoke({ op: "settle", default_evolution: { mode: "in_task", everyNUnits: 1 },
       feedback: { valid: false }, pass_result: { pass: 7, executed: 1, failures: 1, no_progress: true, facts: [] } });
     assert.equal(stopped.review_schedule.scheduled, false);
@@ -357,7 +357,7 @@ export function reduce():PolicyResult{return {state:null,policy:{use:${offered ?
     });
     await invoke("settle");
     const evolved=await invoke("evolve");
-    assert.equal(calls,offered?3:2);
+    assert.equal(calls,offered?4:3);
     assert.equal(evolved.used.some((name:string)=>name.startsWith("subagent/reviewer@")),offered);
     if(!offered) assert.match(JSON.stringify(evolved.receipts),/not offered by the active policy/);
     else {
@@ -460,9 +460,11 @@ test("Default events review exponentially backs off on stalled no_progress, reje
       }
       await invoke({ op: "propose", code: "base" });
     }
-    // Exponential backoff on stalled no_progress: fires at 3 (+2 from 0), 7 (+4), 15 (+8) => 3 reviews instead of 7+.
+    // Exponential backoff on stalled no_progress: fires at 3 (+2 from 0), 7 (+4), 15 (+8) => 3 scheduled windows.
+    // The empty-changes interlock grants one extra review turn per scheduled window, so the second and third
+    // windows consume two review calls each ({ changes: [] } is rejected once per request).
     assert.deepEqual(scheduledPasses, [3, 7, 15]);
-    assert.equal(reviewCalls, 3);
+    assert.equal(reviewCalls, 5);
     // After 2-pass inconclusive trial (passes 4 & 5), the plateau legacy orchestration is demoted to probation and purged from propose prompts.
     assert.match(prompts[3], /local optimum hypothesis at 0\.6/);
     assert.doesNotMatch(prompts.at(-1)!, /local optimum hypothesis at 0\.6/);
@@ -548,7 +550,7 @@ test("Evolve surfaces usage counts, blocks blind revision of unexercised skills,
 
     mode = "bad_revise";
     const blockedRevise = await invoke({ op: "evolve", enforce_usage_for_revise: "always", feedback: { valid: true, score: 0.5 } });
-    assert.match(seenPrompts[0], /skill\/playbook v1; active; uses=0 \(unexercised; shown=1\)/);
+    assert.match(seenPrompts[0], /\[L3 skill\/playbook@v1; role=-; when=-; uses=0; shown=1; trial_status=none; status=active\]/);
     assert.match(String(blockedRevise.runtime_error), /cannot revise unexercised skill\/playbook/);
     assert.equal(new LayeredComponents(components.root).current("skill", "playbook")?.hash, skill.hash);
 
