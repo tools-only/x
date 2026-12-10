@@ -281,8 +281,8 @@ test("empty content on a large evolution review retries with core context", asyn
       model: "scripted", max_tokens: 256, remaining_model_calls: 3,
       api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
     assert.deepEqual(out.applied, []);
-    assert.equal(seen.length, 2);
-    assert.deepEqual(efforts, [undefined, "low"]);
+    assert.equal(seen.length, 3);
+    assert.deepEqual(efforts, [undefined, "low", "low"]);
     assert.ok(JSON.stringify(seen[1]).length < JSON.stringify(seen[0]).length);
     assert.match(JSON.stringify(seen[1]), /KEEP EVOLUTION GOAL/);
     assert.match(JSON.stringify(seen[1]), /KEEP RECENT FAILURE/);
@@ -313,7 +313,7 @@ test("length-truncated evolve retries once with a compact hot trace and uses its
       feedback: { valid: false, summary: "failed proposal" } });
     assert.equal(out.runtime_error, undefined);
     assert.deepEqual(out.applied, []);
-    assert.equal(seen.length, 2);
+    assert.equal(seen.length, 3);
     assert.ok(JSON.stringify(seen[1].messages).length < JSON.stringify(seen[0].messages).length);
     assert.match(JSON.stringify(seen[1].messages), /finish_reason=length/);
     assert.equal(seen[1].reasoning_effort, "low");
@@ -380,8 +380,8 @@ test("P1: callModel uses Connection: close and retries transient ECONNRESET", as
       feedback: { valid: true, score: 1 },
       pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
     });
-    assert.equal(attempts, 2);
-    assert.deepEqual(seenConnectionHeaders, ["close", "close"]);
+    assert.equal(attempts, 3);
+    assert.deepEqual(seenConnectionHeaders, ["close", "close", "close"]);
     assert.deepEqual(out.applied, []);
     const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const reqErr = trace.find(entry => entry.kind === "request_error");
@@ -691,11 +691,11 @@ test("runtime self-heals HTTP 400 unsupported reasoning_effort and persists mode
     });
     assert.equal(out.runtime_error, undefined);
     assert.deepEqual(out.applied, []);
-    assert.deepEqual(seenEfforts, ["medium", "low"]);
+    assert.deepEqual(seenEfforts, ["medium", "low", "low"]);
     const savedState = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
     assert.deepEqual(savedState.modelReasoningOverrides?.["custom-thinker-v1"], { supported: ["low", "high", "max"] });
     const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(trace.filter(row => row.kind === "request").map(row => row.reasoning_effort), ["medium", "low"]);
+    assert.deepEqual(trace.filter(row => row.kind === "request").map(row => row.reasoning_effort), ["medium", "low", "low"]);
     const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.equal(proc.some(row => row.type === "reasoning_effort_adapted" && row.rejected === "medium"), true);
   } finally {
