@@ -27,7 +27,7 @@ CONFIG_PATH = PIPELINE_ROOT / "config.json"
 
 def parse_draft(path: Path) -> dict:
     """解析草稿文件：YAML 风格 front matter + 正文。"""
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
     if not match:
         raise ValueError(f"{path.name}: 缺少 front matter")
