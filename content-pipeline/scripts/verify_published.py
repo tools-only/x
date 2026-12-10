@@ -27,7 +27,7 @@ def live_published_events():
 
 
 def tweet_exists(url):
-    os.environ.setdefault("HTTP_PROXY", "http://127.0.0.1:15236")
+    os.environ.setdefault("HTTP_PROXY", os.environ.get("HTTPS_PROXY", "http://127.0.0.1:15236"))
     query = urllib.parse.urlencode({"url": url})
     for attempt in range(3):
         request = urllib.request.Request(
