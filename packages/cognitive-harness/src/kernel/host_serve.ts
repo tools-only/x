@@ -739,6 +739,8 @@ const system = request.op === "propose"
 Review your own L1-L5 harness and working method after a scored attempt, then apply at least one concrete, executable harness modification grounded in objective evidence. Passing checks or an improved score is NOT a reason to skip evolution: inspect how the attempt was produced—missing perception/measurement tools, unbalanced sub-metrics, confounded multi-factor edits, unverified assumptions, unused workspace/verification capabilities, or workflow gaps—and convert the highest-leverage defect into an active harness improvement for the next attempt. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat gains and plateaus alike as hypotheses.
 
 Focus on the trigger, process facts, and sub-metric breakdown in the user briefing. Prefer small, low-friction, directly testable changes (such as a focused @tool sensor/checker, a concise WorldState law/hypothesis, a conditional skill, or a targeted workflow/edit revision) over speculative rewrites.
+A trigger is a solving situation, not a topic: "use_when" must name the moment in the next attempt where this change acts (e.g. "when two consecutive invalid submissions fail the same check"), not the subject it describes.
+A named component usually beats prose: prefer a tool or skill the next attempt can invoke or copy over a paragraph in always-on memory; a paragraph in always-on text is paid for on every run and travels badly.
 When evidence supports multiple coupled pieces, submit one atomic batch, e.g. [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
 
 Review inputs:
@@ -827,13 +829,18 @@ const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.k
 const pendingEvolution = request.op === "evolve" && state.pendingEvolution?.unitId === Number(state.pass)
   ? state.pendingEvolution : undefined;
 const trialStates = evolutionSystem.trials.all();
-const componentIndex = live.filter(item => carrierEnabled(item.kind)).map(item => {
+const indexedComponents = live.filter(item => carrierEnabled(item.kind));
+const alwaysOnChars = indexedComponents.filter(item => ["memory", "prompt", "orchestration"].includes(item.kind))
+  .reduce((total, item) => total + item.body.length, 0);
+const componentCensus = `census: tools=${indexedComponents.filter(item => item.kind === "tool").length}, memories=${indexedComponents.filter(item => item.kind === "memory").length} (always-on ~${alwaysOnChars} chars), skills=${indexedComponents.filter(item => item.kind === "skill").length}, prompts=${indexedComponents.filter(item => item.kind === "prompt").length}, subagents=${indexedComponents.filter(item => item.kind === "subagent").length}, orchestration=${indexedComponents.filter(item => item.kind === "orchestration").length}`;
+const componentIndex = [componentCensus, ...indexedComponents.map(item => {
   const usage = evolutionSystem.componentUsage(item.kind, item.name);
   const trial = trialStates.find(t => t.kind === item.kind && t.name === item.name && t.version === item.version && t.hash === item.hash);
+  const cue = state.lastEvolutionHandoff?.changes.find(change => change.kind === item.kind && change.name === item.name && change.version === item.version)?.useWhen;
   const expanded = item.kind !== "orchestration" && (item.status === "contradicted"
     || Boolean(pendingEvolution?.focus?.some(focus => `${item.kind}/${item.name}`.includes(focus))));
-  return `[${item.layer ?? item.kind} ${item.kind}/${item.name}@v${item.version}; role=${item._host?.auto_scope?.role ?? "-"}; when=${item.when ?? "-"}; uses=${usage.uses}; shown=${usage.shown}; trial_status=${trial?.status ?? "none"}; status=${item.status ?? "active"}] ${item.summary ?? ""}${expanded ? `\n${item.body}` : " [read_component for source]"}`;
-}).join("\n");
+  return `[${item.layer ?? item.kind} ${item.kind}/${item.name}@v${item.version}; role=${item._host?.auto_scope?.role ?? "-"}; when=${item.when ?? "-"}; cue=${cue ?? "-"}; uses=${usage.uses}; shown=${usage.shown}; trial_status=${trial?.status ?? "none"}; status=${item.status ?? "active"}] ${item.summary ?? ""}${expanded ? `\n${item.body}` : " [read_component for source]"}`;
+})].join("\n");
 const currentUnit = Number(state.pass ?? evolutionSystem.continuity.snapshot().unitId ?? 0);
 const handoffAge = state.lastEvolutionHandoff ? Math.max(0, currentUnit - state.lastEvolutionHandoff.unitId) : 0;
 const handoffItems = request.op === "propose" && state.lastEvolutionHandoff

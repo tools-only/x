@@ -16,10 +16,25 @@ import {
   resolveReasoningEffort,
 } from "../packages/cognitive-harness/src/index.ts";
 
+const changeMetadata = {
+  rationale: "Keep this fixture focused on runtime behavior",
+  use_when: "when exercising the corresponding runtime case",
+  expectation: "the runtime behavior should remain correct",
+};
+const withChangeMetadata = (changes: unknown[]) => changes.map(change => ({
+  ...changeMetadata, ...(change as Record<string, unknown>),
+}));
+function createGate(store: LayeredComponents, options: ConstructorParameters<typeof EvolutionGate>[1]) {
+  const gate = new EvolutionGate(store, options);
+  const applyChanges = gate.applyChanges.bind(gate);
+  gate.applyChanges = changes => applyChanges(withChangeMetadata(changes));
+  return gate;
+}
+
 test("settle defers a blind consult and puts its diagnostic before the evolve briefing", async () => {
   const root = mkdtempSync(join(tmpdir(), "deferred-consult-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
-  const gate = new EvolutionGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
   await gate.applyChanges([
     { op: "add", kind: "subagent", name: "reviewer", body: "Review objective evidence.", layer: "L4" },
     { op: "add", kind: "orchestration", name: "workflow", body: DEFAULT_WORKFLOW_V0, layer: "L5" },
@@ -65,7 +80,7 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
 test("solveStep evolve request survives settle and consult answer is archived at 2500 characters", async () => {
   const root = mkdtempSync(join(tmpdir(), "solve-evolve-consult-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
-  const gate = new EvolutionGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] });
   await gate.applyChanges([
     { op: "add", kind: "subagent", name: "reviewer", body: "Analyze objective feedback.", layer: "L4" },
     { op: "add", kind: "orchestration", name: "workflow", layer: "L5", body: `// workflow-ts-v1
@@ -109,7 +124,7 @@ export async function solveStep(ctx: WorkflowCtx) {
 test("consult probe without a verdict budget is recorded as unsuccessful", async () => {
   const root = mkdtempSync(join(tmpdir(), "consult-budget-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
-  await new EvolutionGate(store, { allowedLayers: ["L4"], allowedCarriers: ["subagent"] }).applyChanges([
+  await createGate(store, { allowedLayers: ["L4"], allowedCarriers: ["subagent"] }).applyChanges([
     { op: "add", kind: "subagent", name: "reviewer", body: "Check objective evidence.", layer: "L4" },
   ]);
   let calls = 0;
@@ -139,7 +154,7 @@ test("consult probe without a verdict budget is recorded as unsuccessful", async
 test("consult mounts only requested readonly tools in its isolated Python probe", async () => {
   const root = mkdtempSync(join(tmpdir(), "consult-readonly-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
-  await new EvolutionGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
+  await createGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
     { op: "add", kind: "subagent", name: "reviewer", body: "Check the arithmetic.", layer: "L4" },
     { op: "add", kind: "tool", name: "read_count", body: "def read_count(args):\n    return args['n'] + 1", layer: "L1", readonly: true },
     { op: "add", kind: "tool", name: "write_count", body: "def write_count(args):\n    return 999", layer: "L1" },
@@ -177,7 +192,7 @@ test("consult mounts only requested readonly tools in its isolated Python probe"
 test("consult without an explicit tool slice does not mount readonly tools", async () => {
   const root = mkdtempSync(join(tmpdir(), "consult-no-tool-slice-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
-  await new EvolutionGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
+  await createGate(store, { allowedLayers: ["L1", "L4"], allowedCarriers: ["tool", "subagent"] }).applyChanges([
     { op: "add", kind: "subagent", name: "reviewer", body: "Check the evidence.", layer: "L4" },
     { op: "add", kind: "tool", name: "read_count", body: "def read_count(args):\n    return args['n'] + 1", layer: "L1", readonly: true },
   ]);
@@ -488,14 +503,18 @@ test("P3: evolve repairs malformed batch changes in-turn via Evolution format fe
     const content = call === 1
       ? JSON.stringify({
         changes: [
-          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2" },
-          { op: "revise", kind: "skill", name: null, body: "Missing name should trigger feedback", summary: "Fix me", layer: "L3" },
+          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2",
+            rationale: "Measure I/O before changing the read path", use_when: "when input parsing dominates runtime", expectation: "the next candidate reduces I/O time" },
+          { op: "revise", kind: "skill", name: null, body: "Missing name should trigger feedback", summary: "Fix me", layer: "L3",
+            rationale: "Exercise name validation", use_when: "when validating this malformed fixture", expectation: "the gate reports the missing name" },
         ],
       })
       : JSON.stringify({
         changes: [
-          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2" },
-          { op: "add", kind: "skill", name: "io_probe", body: "Check stdin read speed.", summary: "IO probe", layer: "L3" },
+          { op: "add", kind: "memory", name: "io_finding", body: "Benchmark I/O overhead first.", layer: "L2",
+            rationale: "Measure I/O before changing the read path", use_when: "when input parsing dominates runtime", expectation: "the next candidate reduces I/O time" },
+          { op: "add", kind: "skill", name: "io_probe", body: "Check stdin read speed.", summary: "IO probe", layer: "L3",
+            rationale: "Measure the input bottleneck", use_when: "when input parsing dominates runtime", expectation: "the probe identifies the costly read" },
         ],
       });
     res.setHeader("Content-Type", "application/json");
@@ -1106,6 +1125,7 @@ test("Evolution-to-Task intent bridge, diagnosticFocus, declarative L5 policy, a
               summary: "Measure sample string length",
               rationale: "Avoid hand-counting string bounds",
               use_when: "Before proposing offset edits",
+              expectation: "the next candidate avoids boundary errors",
             },
             {
               op: "add",
@@ -1117,6 +1137,9 @@ test("Evolution-to-Task intent bridge, diagnosticFocus, declarative L5 policy, a
                 evolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 1 },
               }),
               summary: "Enter VERIFY with capabilityFriction lens",
+              rationale: "Review invalid attempts with the relevant diagnostic lens",
+              use_when: "when an evaluator reports an invalid candidate",
+              expectation: "the next review identifies a concrete capability gap",
             },
           ],
         });

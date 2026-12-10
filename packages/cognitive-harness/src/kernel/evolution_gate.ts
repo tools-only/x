@@ -120,6 +120,9 @@ export class EvolutionGate {
   private async applyOneChange(staged: LayeredComponents, gate: EvolutionGate, raw: unknown): Promise<{ item: Component; unchanged: boolean }> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid component change");
     const change = raw as Record<string, unknown>;
+    const missing = (["rationale", "use_when", "expectation"] as const).filter(key =>
+      typeof change[key] !== "string" || !change[key].trim());
+    if (missing.length) throw Error(`missing required change metadata: ${missing.join(", ")}`);
     const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
     if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");

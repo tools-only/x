@@ -5,9 +5,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 
+const changeMetadata = {
+  rationale: "Keep this fixture focused on gate behavior",
+  use_when: "when exercising the corresponding gate case",
+  expectation: "the gate should preserve the asserted behavior",
+};
+const withChangeMetadata = (changes: unknown[]) => changes.map(change => ({
+  ...changeMetadata, ...(change as Record<string, unknown>),
+}));
+function createGate(store: core.LayeredComponents, options: ConstructorParameters<typeof core.EvolutionGate>[1]) {
+  const gate = new core.EvolutionGate(store, options);
+  const applyChanges = gate.applyChanges.bind(gate);
+  const validateChanges = gate.validateChanges.bind(gate);
+  gate.applyChanges = changes => applyChanges(withChangeMetadata(changes));
+  gate.validateChanges = changes => validateChanges(withChangeMetadata(changes));
+  return gate;
+}
+
 test("unique local edits revise a component atomically and reject ambiguous replacements", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-edits-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
+  const gate = createGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
   await gate.applyChanges([{ op: "add", kind: "memory", name: "rule", body: "alpha beta alpha" }]);
   assert.match(JSON.stringify(await gate.validateChanges([{ op: "revise", kind: "memory", name: "rule", edits: [{ find: "alpha", replace: "x" }] }])), /exactly once/);
   await assert.rejects(gate.applyChanges([{ op: "revise", kind: "memory", name: "rule", edits: [{ find: "alpha", replace: "x" }] }]), /exactly once/);
@@ -19,7 +36,7 @@ test("unique local edits revise a component atomically and reject ambiguous repl
 
 test("local edits validate tool source and workflow activation rejects a new static LoopSpec", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-workflow-edits-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L5"], allowedCarriers: ["tool", "orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L1", "L5"], allowedCarriers: ["tool", "orchestration"] });
   await gate.applyChanges([{ op: "add", kind: "tool", name: "check", body: "def check(args):\n    return {'ok': True}", role: "invariant" }]);
   await assert.rejects(gate.applyChanges([{ op: "revise", kind: "tool", name: "check", edits: [{ find: "return {'ok': True}", replace: "return (" }] }]), /SyntaxError|invalid syntax/);
   assert.match(store.current("tool", "check")!.body, /'ok': True/);
@@ -34,7 +51,7 @@ test("local edits validate tool source and workflow activation rejects a new sta
 test("batch tools retain executable workspace roles across revisions and restores", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-roles-")), "components");
   const store = new core.LayeredComponents(root);
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
+  const gate = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
   for (const role of ["preflight", "checker", "digest"]) {
     const body = `def ${role}(args):\n    return {"ok": True}`;
     await gate.applyChanges([{ op: "add", kind: "tool", name: role, body, role }]);
@@ -54,7 +71,7 @@ test("batch tools retain executable workspace roles across revisions and restore
 
 test("legacy orchestration controls reject the entire batch with executable policy guidance", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-controls-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2", "L5"], allowedCarriers: ["memory", "orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L2", "L5"], allowedCarriers: ["memory", "orchestration"] });
   await gate.applyChanges([{ op: "add", kind: "orchestration", name: "current", body: JSON.stringify({ mode: "VERIFY", adapt_every: 2 }) }]);
   await assert.rejects(gate.applyChanges([
     { op: "add", kind: "memory", name: "discarded", body: "must roll back" },
@@ -66,7 +83,7 @@ test("legacy orchestration controls reject the entire batch with executable poli
 
 test("batch role edits preserve omitted roles and support clearing and restore overrides", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-role-edit-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L2"], allowedCarriers: ["tool", "memory"] });
+  const gate = createGate(store, { allowedLayers: ["L1", "L2"], allowedCarriers: ["tool", "memory"] });
   const body = "def guard(args):\n    return args";
   await gate.applyChanges([{ op: "add", kind: "tool", name: "guard", body, role: "checker" }]);
   await gate.applyChanges([{ op: "revise", kind: "tool", name: "guard", body: body + "\n" }]);
@@ -83,7 +100,7 @@ test("batch role edits preserve omitted roles and support clearing and restore o
 
 test("legacy JSON rejects all executable policy fields without publishing", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-fields-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
   for (const key of ["controls", "guards", "use", "flow", "evolution"]) {
     await assert.rejects(gate.applyChanges([{ op: "add", kind: "orchestration", name: "policy", body: JSON.stringify({ [key]: {} }) }]), /loop-policy-ts-v1/);
     assert.equal(store.current("orchestration", "policy"), undefined);
@@ -92,16 +109,16 @@ test("legacy JSON rejects all executable policy fields without publishing", asyn
 
 test("evolution gate preserves the component head when validation rejects a candidate", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-validation-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
+  const gate = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
   const original = await gate.publish({ kind: "tool", name: "run", body: "def run(args):\n    return args", layer: "L1", scope: "run" });
-  const rejecting = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"], validate: () => ({ ok: false, reason: "domain replay failed" }) });
+  const rejecting = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"], validate: () => ({ ok: false, reason: "domain replay failed" }) });
   await assert.rejects(() => rejecting.publish({ kind: "tool", name: "run", body: "def run(args):\n    return None", layer: "L1", scope: "run" }), /domain replay failed/);
   assert.equal(store.current("tool", "run")?.hash, original.item.hash);
 });
 
 test("Python syntax and entry-contract rejection leave the published tool intact", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-python-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
+  const gate = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
   const original = await gate.publish({ kind: "tool", name: "helper", body: "def helper(args):\n    return args", scope: "run" });
   for (const body of ["def helper(args):\n  return (", "def helper(a, b):\n    return a", "async def helper(args):\n    return args"]) {
     await assert.rejects(gate.publish({ kind: "tool", name: "helper", body, scope: "library" }), /Python|function|argument|SyntaxError/);
@@ -112,14 +129,14 @@ test("Python syntax and entry-contract rejection leave the published tool intact
 
 test("evolution gate rejects invalid candidates without changing the component head", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L2", "L3", "L4", "L5"], allowedCarriers: ["tool", "memory", "skill", "prompt", "subagent", "orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L1", "L2", "L3", "L4", "L5"], allowedCarriers: ["tool", "memory", "skill", "prompt", "subagent", "orchestration"] });
   await assert.rejects(() => gate.publish({ kind: "tool", name: "bad_tool", body: "", layer: "L1", scope: "run" }), /body/);
   assert.equal(store.current("tool", "bad_tool"), undefined);
 });
 
 test("evolution gate compiles orchestration before changing the component head", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-policy-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
   await assert.rejects(() => gate.publish({ kind: "orchestration", name: "scheduler",
     body: "// loop-policy-ts-v1\nexport const initialState = null;", layer: "L5", scope: "run" }));
   assert.equal(store.current("orchestration", "scheduler"), undefined);
@@ -128,7 +145,7 @@ test("evolution gate compiles orchestration before changing the component head",
 test("evolution gate applies batches atomically and keeps the live store synchronized", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-batch-")), "components");
   const store = new core.LayeredComponents(root);
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
+  const gate = createGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
   await gate.publish({ kind: "memory", name: "rule", body: "baseline", layer: "L2", scope: "run" });
   await assert.rejects(() => gate.applyChanges([
     { op: "revise", kind: "memory", name: "rule", body: "discarded", layer: "L2" },
@@ -147,7 +164,7 @@ test("evolution gate applies batches atomically and keeps the live store synchro
 
 test("evolution gate rejects a previously rolled back body and publishes a valid candidate", async () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-lineage-")), "components"));
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
+  const gate = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"] });
   const body = "def run(value):\n    return value";
   const first = await gate.publish({ kind: "tool", name: "run", body, layer: "L1", scope: "run" });
   store.recordLineage({ id: `tool/run@v${first.item.version}`, kind: "tool", name: "run", version: first.item.version,
@@ -158,7 +175,7 @@ test("evolution gate rejects a previously rolled back body and publishes a valid
 test("orchestration rejects max_iterations<=0 and unverified completion claims unless objective completion is verified", async () => {
   let completed = false;
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-completion-")), "components"));
-  const gate = new core.EvolutionGate(store, {
+  const gate = createGate(store, {
     allowedLayers: ["L5"], allowedCarriers: ["orchestration"],
     objectiveCompleted: () => completed,
   });
@@ -186,7 +203,7 @@ test("evolution gate blocks revising unexercised on-demand components while allo
     ["memory/note", { uses: 0, shown: 3 }],
   ]);
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-unexercised-")), "components"));
-  const alwaysGate = new core.EvolutionGate(store, {
+  const alwaysGate = createGate(store, {
     allowedLayers: ["L1", "L2", "L3", "L4"],
     allowedCarriers: ["tool", "memory", "skill", "subagent"],
     enforceUsageForRevise: "always",
@@ -223,7 +240,7 @@ test("evolution gate blocks revising unexercised on-demand components while allo
   assert.equal(store.current("skill", "playbook")?.version, 3);
 
   // after_exposure mode permits same-turn revisions when shown=0, but blocks once shown without use.
-  const exposureGate = new core.EvolutionGate(store, {
+  const exposureGate = createGate(store, {
     allowedLayers: ["L1", "L3"],
     allowedCarriers: ["tool", "skill"],
     enforceUsageForRevise: "after_exposure",
@@ -238,7 +255,7 @@ test("evolution gate blocks revising unexercised on-demand components while allo
 test("validateChanges collects all per-item errors non-destructively without mutating the store", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-validate-batch-")), "components");
   const store = new core.LayeredComponents(root);
-  const gate = new core.EvolutionGate(store, {
+  const gate = createGate(store, {
     allowedLayers: ["L1", "L2", "L3"],
     allowedCarriers: ["tool", "memory", "skill"],
   });
@@ -269,7 +286,7 @@ test("validateChanges collects all per-item errors non-destructively without mut
 test("unverified memory revisions are capped at v3 unless verified or contradicted", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-mem-cap-")), "components");
   const store = new core.LayeredComponents(root);
-  const gate = new core.EvolutionGate(store, {
+  const gate = createGate(store, {
     allowedLayers: ["L1", "L2"],
     allowedCarriers: ["tool", "memory"],
     enforceUsageForRevise: "always",
@@ -302,7 +319,7 @@ test("unverified memory revisions are capped at v3 unless verified or contradict
 test("loop-policy-json-v1 lowers declarative JSON policies into executable loop-policy-ts-v1 while untagged JSON stays rejected", async () => {
   const storeRoot = join(mkdtempSync(join(tmpdir(), "gate-json-policy-")), "components");
   const store = new core.LayeredComponents(storeRoot);
-  const gate = new core.EvolutionGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
+  const gate = createGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
   const declarative = [
     "// loop-policy-json-v1",
     JSON.stringify({

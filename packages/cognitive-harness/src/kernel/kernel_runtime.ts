@@ -314,7 +314,10 @@ export function createSelfEvolutionSystem(options: {
         if (candidate) {
           if (!isWorkflowSource(candidate.body)) throw new Error("candidate must be workflow source orchestration");
           const issues = await gate.validateChanges([{ op: "add", kind: "orchestration", name: candidate.name,
-            body: candidate.body, summary: candidate.summary, layer: "L5", scope: "run" }]);
+            body: candidate.body, summary: candidate.summary, layer: "L5", scope: "run",
+            rationale: "Validate a workflow candidate against the pinned replay set",
+            use_when: "when evaluating a workflow candidate for publication",
+            expectation: "replayed validity and score meet or improve the baseline" }]);
           if (issues.length) throw new Error(issues.map(issue => issue.error).join("; "));
         }
         decision = await compareWorkflowCandidate({ baselineSource: baseline.body, candidateSource: candidate?.body,

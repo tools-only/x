@@ -7,6 +7,17 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 
+const changeMetadata = {
+  rationale: "Keep this fixture focused on workflow behavior",
+  use_when: "when exercising the corresponding workflow case",
+  expectation: "the workflow behavior should remain correct",
+};
+const withChangeMetadata = (changes: unknown[]) => changes.map(change => ({
+  ...changeMetadata, ...(change as Record<string, unknown>),
+}));
+const applySystemChanges = (system: ReturnType<typeof core.createSelfEvolutionSystem>, changes: unknown[]) =>
+  system.applyChanges(withChangeMetadata(changes));
+
 function makeMinimalAdapter(): core.DomainAdapter {
   return {
     describe: () => ({
@@ -301,7 +312,7 @@ test("Agent workflow v0 -> v1 publication runs zero-LLM dryRun and TrialControll
 
   // Workflow that forgets to call ctx.step or ctx.submit fails zero-LLM dryRun
   await assert.rejects(
-    system.applyChanges([{
+    applySystemChanges(system,[{
       op: "add", kind: "orchestration", name: "main_wf", layer: "L5", summary: "bad noop wf",
       body: `// workflow-ts-v1
 import type { WorkflowCtx } from "@harness/workflow";
@@ -317,7 +328,7 @@ export async function solveStep(ctx: WorkflowCtx) {
   const d = await ctx.step({ instruction: "custom v1" });
   return await ctx.submit({ custom: true, draft: d.value });
 }`;
-  await system.applyChanges([{ op: "add", kind: "orchestration", name: "main_wf", layer: "L5", summary: "custom v1", body: v1Body }]);
+  await applySystemChanges(system,[{ op: "add", kind: "orchestration", name: "main_wf", layer: "L5", summary: "custom v1", body: v1Body }]);
   system.activate();
   assert.equal(system.activeWorkflow().isDefault, false);
   assert.equal(system.activeWorkflow().name, "main_wf");
@@ -333,15 +344,15 @@ test("De-ruleification default allows revising unexercised skill & unverified me
   const dir = mkdtempSync(join(tmpdir(), "derule-default-"));
   const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir });
 
-  await system.applyChanges([{ op: "add", kind: "skill", name: "draft_skill", body: "v1", summary: "s1" }]);
+  await applySystemChanges(system,[{ op: "add", kind: "skill", name: "draft_skill", body: "v1", summary: "s1" }]);
   // No error when revising unexercised skill under default enforceUsageForRevise="off"
-  const [revisedSkill] = await system.applyChanges([{ op: "revise", kind: "skill", name: "draft_skill", body: "v2", summary: "s2" }]);
+  const [revisedSkill] = await applySystemChanges(system,[{ op: "revise", kind: "skill", name: "draft_skill", body: "v2", summary: "s2" }]);
   assert.equal(revisedSkill.version, 2);
 
-  await system.applyChanges([{ op: "add", kind: "memory", name: "notes", body: "m1", summary: "m1" }]);
-  await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m2", summary: "m2" }]);
-  await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m3", summary: "m3" }]);
-  const [m4] = await system.applyChanges([{ op: "revise", kind: "memory", name: "notes", body: "m4", summary: "m4" }]);
+  await applySystemChanges(system,[{ op: "add", kind: "memory", name: "notes", body: "m1", summary: "m1" }]);
+  await applySystemChanges(system,[{ op: "revise", kind: "memory", name: "notes", body: "m2", summary: "m2" }]);
+  await applySystemChanges(system,[{ op: "revise", kind: "memory", name: "notes", body: "m3", summary: "m3" }]);
+  const [m4] = await applySystemChanges(system,[{ op: "revise", kind: "memory", name: "notes", body: "m4", summary: "m4" }]);
   assert.equal(m4.version, 4);
   assert.equal(system.worldState().hypotheses[0]?.revisions, 4);
 });
