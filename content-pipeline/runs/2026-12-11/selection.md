@@ -86,3 +86,31 @@
 - `tweet-2026-12-11-013` and `tweet-2026-12-11-014` passed individual `check_drafts.py` gates (274 and 254 weighted characters).
 - `verify_published.py` re-verified all 16 live publication records as PASS, including 026's public oEmbed.
 - The Orca default status tab was reloaded and still kept the conversation region on "loading post" after a 20-second wait, so the 05:06 metrics row records all metrics as null rather than carrying forward the 00:11 sample. No credential was entered and no login page was interacted with.
+
+## 06:02 pre-window run
+
+- S5 remained disabled until 08:00; no publish attempt was made.
+- `verify_published.py` re-verified all 16 live publication records as PASS, and the six reviewed backlog drafts (027–030, 013–014) passed individual gates.
+- S1 refreshed the digest to 40 usable entries. `PatchlessBench` was selected as a topical supplement while publication remains blocked; `Cekura` was deferred because its HN landing page requires deeper source verification and voice-AI emotional intelligence is less central to the account's RSI/agent focus.
+
+### tweet-2026-12-11-015 — PatchlessBench
+
+1. **Challenge (critical):** Does “最佳 agent 漏掉 59%” represent all agents or only one model?
+   **Response:** The abstract states that even the best agent misses 59% of the 89 high-severity fixes across eight configurations and three attempts; the draft preserves “最强配置” and does not generalize beyond the benchmark.
+2. **Challenge (critical):** Is “31 个没人发现，其中 22 个看过至少 90% 改动代码” traceable?
+   **Response:** Both figures appear verbatim in the abstract; the draft does not invent causes.
+3. **Challenge (critical):** Does “盲区不在阅读” overstate the finding?
+   **Response:** The paper explicitly says “Reading the code is not what stops them” for the 31 never-raised fixes. The draft keeps the judgment tied to this benchmark evidence.
+4. **Challenge:** Is the editorial takeaway independent?
+   **Response:** Yes: the draft judges that patchless-window discovery needs test-time task framing, not merely more scanning calls.
+5. **Challenge:** Is the source fresh and external?
+   **Response:** arXiv lists the paper online on 2026-12-08, within 72 hours of this run; the source is public and contains no owner-related content.
+6. **Challenge:** Are tags semantically valid?
+   **Response:** `#AIAgents` maps to the benchmark's coding agents; `#LLM` maps to the underlying model configurations being evaluated. No unrelated hot words were appended.
+
+## 07:04 publish-window audit
+
+- Ledger says the 2026-12-11 effective publication count is 0/16 and the 07:00 hour has not been used; the publish window is now open.
+- Before any S5 action, the default and `x-publish` Orca profiles were rechecked. Both remain behind the X login flow; no credential was entered and no login control was clicked.
+- `tweet-2026-12-10-027`, `tweet-2026-12-10-028`, `tweet-2026-12-10-029`, `tweet-2026-12-10-030`, and `tweet-2026-12-11-013..015` remain `reviewed`, individually pass `check_drafts.py`, and have no critical challenge.
+- `verify_published.py` re-verified all 16 live publication records as PASS. Publication remains blocked only by the missing owner sign-in in Orca.
