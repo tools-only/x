@@ -24,6 +24,7 @@ import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world
 import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
+import { seedMethodSkill } from "./method_skill.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 
 export function createSelfEvolutionSystem(options: {
@@ -37,6 +38,8 @@ export function createSelfEvolutionSystem(options: {
   toolAllowed?: (item: Component) => boolean;
   dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
   controlBudgets?: ControlBudgets;
+  /** Seeds the fixed, domain-neutral method prior once per run dir (idempotent through component lineage). */
+  seedMethodSkill?: boolean;
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -48,6 +51,12 @@ export function createSelfEvolutionSystem(options: {
   const library = options.storeDir ? new LayeredComponents(join(options.storeDir, "components")) : undefined;
   const fresh = !existsSync(join(options.runDir, "trial-state.json"));
   if (fresh && library && library.root !== store.root) library.exportLibraryTo(store);
+  // Opt-in fixed prior: the same method contract the default workflow's plan stage asks for, carried as a
+  // component so the agent can revise or retire it. Idempotent through lineage, so verdicts survive restarts.
+  const seededMethod = options.seedMethodSkill
+    && (options.allowedCarriers ?? CARRIER_KINDS).includes("skill")
+    && (options.allowedLayers ?? CAPABILITY_LAYERS).includes("L4")
+    ? seedMethodSkill(store) : undefined;
   const componentUsage = (kind: Kind, name: string) => {
     const head = store.current(kind, name);
     let uses = 0, shown = 0, currentUses = 0, currentShown = 0;
@@ -144,6 +153,7 @@ export function createSelfEvolutionSystem(options: {
   const append = (events: Array<Omit<KernelEvent, "seq" | "ts">>) => events.map(event => { const saved = log.append(event); continuity.fold(saved); return saved; });
   const live = () => store.list().filter(item => !["dormant", "contradicted", "quarantined", "variant_broken"].includes(item.status ?? "")
     && !pending.some(ref => ref.kind === item.kind && ref.name === item.name && ref.hash === item.hash));
+  if (seededMethod) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...seededMethod } }]);
   const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
     layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
     verification: item.kind === "memory" ? item._host?.proof?.counterexample ? "counterexample" : item._host?.proof?.outcome ?? "unverified" : undefined })));
@@ -291,6 +301,7 @@ export function createSelfEvolutionSystem(options: {
     syncCapabilities();
     return events;
   };
+  const publishRaw = async (candidate: PublishCandidate) => recordPublication(await gate.publish(candidate));
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
     append, activate, live, componentUsage,
@@ -324,7 +335,7 @@ export function createSelfEvolutionSystem(options: {
           sampleVersion: options.workflowTrial.sampleVersion, samples: options.workflowTrial.samples,
           replay: options.workflowTrial.replay });
         if (decision.decision === "promoted" && candidate) {
-          await system.publish({ kind: "orchestration", name: candidate.name, body: candidate.body, summary: candidate.summary,
+          await publishRaw({ kind: "orchestration", name: candidate.name, body: candidate.body, summary: candidate.summary,
             layer: "L5", scope: "run" });
         }
       } catch (error) {
@@ -366,7 +377,20 @@ export function createSelfEvolutionSystem(options: {
     },
     diagnostics: () => diagnosticSnapshot({ log, continuity: continuity.snapshot(), rejectedLineageHashes: store.lineageFor().filter(entry => entry.verdict === "rolled_back").map(entry => entry.body_hash) }),
     async publish(candidate: PublishCandidate) {
-      return recordPublication(await gate.publish(candidate));
+      // An edited active workflow is a method change: with a pinned replay set configured, it must be probed
+      // before it can steer the loop. Without a replay set (the serve path today) publication is unchanged.
+      if (options.workflowTrial && candidate.kind === "orchestration" && isWorkflowSource(candidate.body)) {
+        const baseline = system.activeWorkflow();
+        const decision = await compareWorkflowCandidate({ baselineSource: baseline.body, candidateSource: candidate.body,
+          sampleVersion: options.workflowTrial.sampleVersion, samples: options.workflowTrial.samples,
+          replay: options.workflowTrial.replay });
+        if (decision.decision !== "promoted" && decision.decision !== "no_change") {
+          append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "workflow_trial", payload: decision as unknown as Record<string, unknown> }]);
+          throw new Error(`workflow replay rejected publication (${decision.decision}): ${decision.reason ?? "no benefit over the active workflow"}`);
+        }
+        append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "workflow_trial", payload: decision as unknown as Record<string, unknown> }]);
+      }
+      return await publishRaw(candidate);
     },
     validateChanges(changes: unknown[]) {
       return gate.validateChanges(changes);

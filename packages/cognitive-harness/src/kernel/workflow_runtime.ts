@@ -24,11 +24,12 @@ export function applyWorkflowPatch(baseSource: string, patch: Record<string, unk
       || key === "adaptOnNoProgress" && Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 5
       || ["consultOnInvalid", "consultOnNoProgress", "autoMountSkills"].includes(key) && typeof value === "boolean"
       || key === "stepEffort" && ["low", "high", null].includes(value as string | null)
+      || key === "planWhenHypothesesBelow" && (value === null || Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 5)
       || key === "evolveOn" && Array.isArray(value) && value.every(event => WORKFLOW_EVENTS.includes(event))) {
       current[key] = value;
     } else throw Error(`invalid workflow patch: ${key}`);
   }
-  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
+  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
 }
 
 export type CompiledWorkflow = {
@@ -67,7 +68,7 @@ export const DEFAULT_WORKFLOW_V0 = `// ${WORKFLOW_FORMAT}
 import type { SettleOutcome, WorkflowCtx } from "@harness/workflow";
 
 // __WORKFLOW_CONFIG_START__
-const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true};
+const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true,"planWhenHypothesesBelow":1};
 // __WORKFLOW_CONFIG_END__
 
 export async function solveStep(ctx: WorkflowCtx) {
@@ -75,7 +76,15 @@ export async function solveStep(ctx: WorkflowCtx) {
   const skills = WORKFLOW_CONFIG.autoMountSkills ? ctx.matched("skill") : [];
   const prompts = ctx.matched("prompt");
 
-  let draft = await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
+  // Stage P: when the evidence base carries no usable hypothesis, or progress stalled, plan first.
+  // The stage is a workflow decision (L5), not agent discretion; the plan content itself comes from
+  // mounted L4 method components, so this line only states the output contract.
+  const planBelow = WORKFLOW_CONFIG.planWhenHypothesesBelow;
+  const needsPlan = planBelow !== null && (st.hypothesisIds.length < planBelow || st.noProgressStreak >= 1);
+
+  let draft = needsPlan
+    ? await ctx.step({ skills, prompts, effort: "high", instruction: "Plan stage. Late acceptance is not evidence: state the competing explanations the observed evidence still allows, the one observation that separates them now, and the result you expect from this step as a single line starting with EXPECTING:. Then submit what that plan calls for." })
+    : await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
   if (!draft.ok) return draft;
 
   const invariants = ctx.components("tool", { role: "invariant" });

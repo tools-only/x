@@ -460,3 +460,78 @@ test("host_serve integrates workflow solveStep with invariant repair, L4 Harness
     server.close();
   }
 });
+
+test("seeded method prior is idempotent and rides the plan condition only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-method-seed-"));
+  const first = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir, seedMethodSkill: true });
+  const seeded = first.store.current("skill", "method_loop");
+  assert.ok(seeded, "seeded skill must exist");
+  assert.equal(seeded?.layer, "L4");
+  assert.equal(first.store.list("skill").length, 1);
+
+  const reopened = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir, seedMethodSkill: true });
+  assert.equal(reopened.store.list("skill").length, 1, "seeding must not add a second version");
+  assert.equal(reopened.store.current("skill", "method_loop")?.version, seeded?.version);
+
+  const empty = reopened.worldState({ noProgressStreak: 0 });
+  assert.deepEqual(reopened.matchedComponents("skill", empty).map(item => item.name), ["method_loop"]);
+  const withHypothesis = { ...empty, hypotheses: [{ name: "h", version: 1, revisions: 0 }] as typeof empty.hypotheses };
+  assert.deepEqual(reopened.matchedComponents("skill", withHypothesis).map(item => item.name), []);
+  assert.deepEqual(reopened.matchedComponents("skill", { ...withHypothesis, noProgressStreak: 1 }).map(item => item.name), ["method_loop"]);
+
+  const off = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-method-off-")) });
+  assert.equal(off.store.list("skill").length, 0, "seeding is opt-in for direct kernel users");
+});
+
+test("DEFAULT_WORKFLOW_V0 plans only when the evidence base is empty or progress stalled, and the seeded method rides that stage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-plan-stage-"));
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir, seedMethodSkill: true });
+  const planStep = async (noProgressStreak?: number) => {
+    const steps: Array<{ skills?: string[]; instruction?: string; effort?: string }> = [];
+    await system.runWorkflow("solveStep", {
+      noProgressStreak,
+      handlers: {
+        step: opts => { steps.push({ skills: opts.skills, instruction: opts.instruction, effort: opts.effort }); return { ok: true, value: { code: "x" } }; },
+        submit: payload => ({ ok: true, value: payload }),
+      },
+    });
+    return steps[0];
+  };
+
+  const planning = await planStep();
+  assert.match(planning?.instruction ?? "", /EXPECTING:/);
+  assert.equal(planning?.effort, "high");
+  assert.deepEqual(planning?.skills, ["method_loop"]);
+
+  await system.publish({ kind: "memory", name: "h_one", body: "hypothesis 1", scope: "run" });
+  const settled = await planStep();
+  assert.equal(settled?.instruction, undefined, "a live hypothesis with progress must not pay the plan turn");
+  assert.deepEqual(settled?.skills, []);
+
+  const stalled = await planStep(1);
+  assert.match(stalled?.instruction ?? "", /EXPECTING:/);
+});
+
+test("workflow publication runs the pinned replay before an edited workflow can steer the loop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-publish-replay-"));
+  const samples: core.WorkflowReplaySample[] = [
+    { id: "s1", artifactHash: "a1", input: { task: 1 }, expectedValid: true, provenance: "test" },
+  ];
+  const replay = async (source: string) => ({ valid: true, score: source === core.DEFAULT_WORKFLOW_V0 ? 1 : 2 });
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir,
+    workflowTrial: { sampleVersion: "v1", samples, replay } });
+  const body = `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return await ctx.submit({ ok: true }); }`;
+
+  await system.publish({ kind: "orchestration", name: "better_workflow", body, summary: "replay wins", layer: "L5", scope: "run" });
+  assert.ok(system.store.current("orchestration", "better_workflow"));
+  assert.equal(system.log.list().filter(event => event.kind === "workflow_trial").at(-1)!.payload.decision, "promoted");
+
+  const regressing = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-publish-replay-bad-")),
+    workflowTrial: { sampleVersion: "v1", samples, replay: async source => ({ valid: true, score: source === core.DEFAULT_WORKFLOW_V0 ? 2 : 1 }) } });
+  await assert.rejects(
+    regressing.publish({ kind: "orchestration", name: "worse_workflow", body, summary: "replay loses", layer: "L5", scope: "run" }),
+    /workflow replay rejected publication \(rejected\)/,
+  );
+  assert.equal(regressing.store.current("orchestration", "worse_workflow"), undefined);
+  assert.equal(regressing.activeWorkflow().isDefault, true);
+});

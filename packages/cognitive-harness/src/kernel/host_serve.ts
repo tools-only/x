@@ -71,6 +71,8 @@ export type ServeRequest = {
   evaluated_artifact_hashes?: Record<string, string>;
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
   use_workflow?: boolean;
+  /** Seeds the fixed method prior (L4 skill) once per run; pass false to run without it. */
+  seed_method_skill?: boolean;
   model_failure?: { operation: string; error: string };
 };
 export type ReviewSchedule = { scheduled: boolean; due: boolean; source: string; matched_events: string[]; maxRounds: number };
@@ -163,6 +165,7 @@ const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedC
   objectiveCompleted: () => objectiveCompletion.verified,
   allowedLayers: (request.allowed_evolution_layers ?? [...CAPABILITY_LAYERS]).filter(isCapabilityLayer) };
 const evolutionSystem = createSelfEvolutionSystem({ ...systemOptions, components, runTool: runAutomaticTool,
+  seedMethodSkill: request.seed_method_skill !== false,
   dryRun: { enabled: pythonWorkspace, buildToolArgs: sample => ({ code: typeof sample.input === "string" ? sample.input : JSON.stringify(sample.input) }) },
   controlBudgets: { maxIdenticalToolRepeats: 3 },
   toolAllowed: item => {
@@ -767,6 +770,7 @@ ${carrierGuide}
 
 Evolution path:
 Trace a concrete process or deliverable-quality gap to a specific harness layer/carrier, apply the smallest change that enters the next attempt's active loop, and state how subsequent evaluator feedback will confirm or refute it.
+The workflow (L5) is where the method lives: routing a capability into the stage that acts on it is a workflow edit, so prefer patching the active workflow when a capability exists but the loop never reaches it. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
 
 Effect review:
 Compare candidate validity, sub-metric and primary score gains (paired relative scores when available), component adoption (shown -> invoked -> changed action), and total effort to verify whether prior harness changes helped or should be revised/restored.`;
