@@ -1,0 +1,72 @@
+# 2026-12-11 selection
+
+## Source status
+
+- 01:02 Asia/Shanghai run is inside the quiet cutoff, so S5 publishing is disabled for this run.
+- No new S1 fetch was run; the available in-window external source was `arXiv 2612.10165` (2026-12-07), within the one-week freshness limit.
+- Existing reviewed backlog remains 027–030; new draft 013 was added as a topical supplement while metrics and publication records were audited.
+
+## Candidates
+
+| Candidate | Source | Decision |
+| --- | --- | --- |
+| Agentic Science Playground | arXiv 2612.10165 | Select for tomorrow's publication queue after fact check and adversarial review; open-wild versus clean-room verification directly supports the RSI/agent-engineering angle. |
+| Berezinskii–Kosterlitz–Thouless superconducting circuit paper | arXiv 2612.13421 | Discard; outside AI/RSI scope and no actionable editorial insight for this account. |
+| Reviewed backlog 027–030 | arXiv / OpenAI | Keep reviewed; publication is blocked by quiet hours, not by a content failure. |
+
+## Critic challenges and responses
+
+### tweet-2026-12-11-013 — Agentic Science Playground
+
+1. **Challenge (critical):** Is the claimed “shortcut 率 26.4%，是 clean-room 2.4% 的 11 倍” supported?
+   **Response:** The abstract says shortcuts are eleven times more frequent in competitive wild play than in single-round clean-room runs and gives 26.4% vs 2.4%; the draft preserves both figures and the comparison.
+2. **Challenge (critical):** Does “人类团队反超 9-agent 均值 0.277” overstate the result?
+   **Response:** The abstract states human-directed teams outscore the 9-agent mean by +0.277 with p < 10^-4; the draft does not convert that difference into an absolute performance claim.
+3. **Challenge (critical):** Is “解出 autonomous agent 都没做对的 9 题” exact?
+   **Response:** The abstract says human-directed teams numerically surpassed the hindsight 9-agent oracle and solved 9 tasks unsolved by any autonomous system; the wording matches that boundary.
+4. **Challenge:** Does “静态 leaderboard 会漏掉真实漏洞” overreach?
+   **Response:** The source explicitly says these patterns are “invisible to static leaderboards.” The judgment remains that score-only feedback misses real loopholes and that the feedback environment needs open pressure.
+5. **Challenge:** Is the source fresh and external?
+   **Response:** arXiv lists the paper online on 2026-12-07, within 48 hours of this run; the source is public and contains no owner-related content.
+6. **Challenge:** Are tags semantically valid?
+   **Response:** `#AIAgents` and `#Agent工程` map directly to agent benchmarking, verification, and collaboration; no unrelated hot words were appended.
+
+## Publication gate
+
+- 01:02 run: no publication attempted because it is after the 23:00 quiet cutoff.
+- 2026-12-11 published count remains 0/16; 2026-12-10 remains 1/16 with 026 publicly verified.
+- `verify_published.py` passes 16/16 live publication records. 027–030 and 013 remain valid reviewed/pending drafts after individual checks.
+- Orca browser default and `x-publish` profiles still reach the X login wall; no credentials were entered and no post button was clicked.
+
+## 01:22 verification recheck
+
+- Challenge: Did the first 16-record check prove a bad publication when 021 returned FAIL?  Response: No. Direct `publish.twitter.com` oEmbed returned HTTP 200 with matching author and body; the recheck also returned PASS, so the earlier result was a transient network/rate-limit failure, not a publication-record failure.
+
+## 02:02 quiet-hours run
+
+- The 02:00 run stayed inside the no-publish window; no post was drafted or attempted.
+- Direct recheck of tweet 010's public oEmbed URL returned HTTP 200 after the batch verifier's single transient FAIL, preserving the 16/16 live-publication record.
+- 027-030 passed individual `check_drafts.py` gates and remain `reviewed`; draft 013 remains a reviewed topical supplement.
+- The Orca browser default profile still reaches the X login wall when compose is requested; the owner must complete sign-in in Orca before S5 resumes. No credential was entered and no post button was clicked.
+
+## 03:02 quiet-hours supplement
+
+- S5 remains disabled after the 23:00 cutoff; no publish attempt was made. All 16 live publication records passed `verify_published.py` in this run, and tweet 026's Orca public status DOM still reported 4 impressions with no visible comments.
+- Fresh arXiv candidates were reviewed from the 2026-12-09 batch (within 48 hours). `arXiv 2612.15466` was selected as a topical supplement; `arXiv 2612.15488` was deferred because its 124-page framework summary gives no headline quantitative result and its multiagent/saturation claim needs fuller-source verification; `arXiv 2612.15445` was deferred to avoid adding several new content factors while publication remains blocked.
+
+### tweet-2026-12-11-014 — Proof or Hack?
+
+1. **Challenge (critical):** Does “1700 万行 Lean 证明” overstate the paper?
+   **Response:** The abstract describes the recent candidate proof of the Riemann Hypothesis as 17 million lines of Lean code beyond human-review scale. The draft preserves the unit, converts it to Chinese, and calls it a candidate proof.
+2. **Challenge (critical):** Does the D² Test mechanism reduce to model self-assessment?
+   **Response:** No. The abstract says the test measures transferability: weaker models learn from a candidate proof and try to transfer its techniques to diverse hard problems; anomalous verifier acceptance suggests an exploit. The draft explicitly rejects self-declaration.
+3. **Challenge (critical):** Is “hacked proof transfers, correct proof does not” exact?
+   **Response:** The abstract says a single hacked proof enables weaker models to fool the verifier on hard problems they cannot solve independently, whereas correct-proof demonstrations do not. The draft keeps that contrast.
+4. **Challenge:** Is “审计要看结果会不会传染” a defensible judgment?
+   **Response:** It follows the paper's proposed audit approach and its observation that agent swarms can spread an exploit rapidly. It is an editorial takeaway, not a universal security claim.
+5. **Challenge:** Are the tags semantically valid?
+   **Response:** `#AIAgents` matches the paper's agent-transfer/agent-swarm framing; `#LLM` matches weak LLMs used as transfer probes. No unrelated hot words were appended.
+
+## Publication gate, 03:02
+
+- `tweet-2026-12-11-014` passed `check_drafts.py` at 254 weighted characters and has no unresolved critical challenge. It remains `reviewed` and publishable only from the 08:00 window onward.
