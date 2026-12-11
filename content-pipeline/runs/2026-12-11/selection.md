@@ -191,3 +191,13 @@
 - Critic challenge: did duplicate detection introduce a false blocker? Response: No. `tweet-2026-12-11-014` was an exact duplicate of 016 and was retired, leaving 016 as the sole reviewed draft for that topic.
 - Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
 - S6 reloaded public status 026 in Orca. Its visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
+
+## 16:04 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 16:00 hour is unused. S5 stopped at the owner-only X sign-in boundary.
+- Sign-in audit: a fresh `x.com/home` check on the default Orca profile remained on the logged-out marketing/login page; the existing compose tab was already on the X login flow. No credentials were entered, no login control clicked, and no Post button reached.
+- Critic challenge: can the run publish through another profile, API or local Chrome? Response: No. The workflow requires the Orca GUI, forbids API publishing and local Chrome, and the owner reserves X sign-in.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` individually passed `check_drafts.py` at 261 and 277 weighted characters, with 016/017 also reviewed from the earlier audit.
+- Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
+- S1 refreshed 35 usable digest entries; Hugging Face blog failed with `IncompleteRead` and was recorded as a source failure rather than guessed unavailable.
+- S6 reloaded public status 026 in Orca. Its visible article metrics changed to 6 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
