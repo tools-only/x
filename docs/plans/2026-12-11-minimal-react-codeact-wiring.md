@@ -71,3 +71,16 @@
 - 决定与依据：保留实现（改动小、可一键回退、免费检查全绿、与既有回放/预算闸门不冲突）；不做真实 provider 对照，除非用户授权付费预算。
 - 剩余验证与下一可证伪检查：在真实 provider 上跑同一任务 ≥3 组配对，只变 `planMethod`（默认 vs 由 agent 补齐丁），观察（a）补丁是否出现、（b）补丁后 plan 指令是否真的改变下一步 action、（c）动作数/挂钟/分数是否改变。若 (b) 不成立，说明决策点文本不是瓶颈，下一步应改回执结构与 L4 委派路径，而不是继续加提示。
 - 关联 backlog：`docs/deferred-research-todos.md` 的 A（适配器边界）/B、C（父子通信）与 D（上下文连续性）——本次的 consult 回执契约与 `probe_ref` 属 B/C 的候选实现；if 未来做 `ctx.research` 原语，应在此记录上继续，而不是新增第二套委派路径。
+
+## 追加（2026-12-11 下午）：决策点 workflow 入口，真实运行的第一个断点
+
+- 真实失败：`evolution_arm=full` 的两个真实 provider 运行里 `harness/components/` 只有 `memory/ skill/ tool/`，没有任何 orchestration 组件，任务 agent 的 action 全是 `python_eval`。计划阶段的两条入口文本确实进入了每个模型回合（`model-trace.jsonl` 中 21 条请求含 `Two moves are available`），但 `workflow_patch` 与 `consult` 都是 0 次。第一个断点不是文本没送达，而是**送达的入口只覆盖了"控制流坏了"这一种情形**，而本轮没有任何一次 invalid/停滞把它点着（`attentionSignals` 只在 `no_progress_streak>=2` 点名 L5）。
+- 窄命题：把入口从"当障碍是阶段顺序时"改成"每次计划都对照一次阶段顺序，并按结果二选一（发布 / 一行确认现有顺序已匹配）"，能让循环结构成为**每个计划回合的检查对象**，而不是停滞后的急救。可证伪：若下一轮真实运行的首个计划回合仍未出现 orchestration 变更，也未出现"已匹配"的一行，则该入口无效。
+- 改动：
+  - `packages/cognitive-harness/src/kernel/workflow_runtime.ts`：新增 `WORKFLOW_ENTRY`（说明 workflow 决定什么：阶段顺序、每阶段可咨询什么、开门条件；要求对照、并给出发布/一行确认两个出口），`PLAN_DECISION_ENTRIES` 与 `..._OFF` 都以它作第 (2) 条。
+  - `packages/cognitive-harness/src/kernel/host_serve.ts`：evolve 的 Evolution path 段改为同一口径（把"能力有但循环到不了"扩展为"顺序/门位/多余的 stage"三类，并保留一行确认出口）；propose 请求新增 `Active workflow (L5 <name>@v<n> [default]; editable via // workflow-ts-v1; read_component for full source)` 头部（截 1400 字符），evolve 侧保持 4000 字符。
+  - `tests/kernel_workflow_runtime.test.ts`：断言新入口三分句（`workflow declares the loop`、`publish that workflow now so the next request runs it`、`where it already matches, say so in one line`）、method-off 臂保留同一入口、evolve 头部新格式。
+- 成本：入口是计划阶段文本，只在 `needsPlan`（无假设或 `no_progress>=1`）时付费；propose 侧 workflow 头部约 1400 字符/请求，属常驻成本，换的是"无需先读源码即可判断顺序是否匹配"。
+- 免费检查：`kernel_workflow_runtime` 17/17；`kernel_evolution_gate + kernel_host_serve_resilience + kernel_toy_e2e + kernel_context_compiler` 71/71；`arc-thin-smoke --root runs/kernel-workflow-entry-2026-12-11b` 32 个检查全 true。
+- 真实运行中同时发现的既有缺陷（已在本轮修复）：`host_serve` 的两处 `runWorkflow` 未传 `timeoutMs`，`executeWorkflow` 回落 120s，而请求给的单次模型预算是 1,200,000ms → 合法调用被 `AbortError` 掐断，r1 出现 5 次 `model_failure`（4 次 `workflow timeout`），三个 9fb3a48 基线同样被它主导。修复为 `workflowBudgetMs()`（按 `timeout_ms × max_turns + 60s`，`null`→不设限，再与剩余 wall 取小），r2 的 `request_error` 为 0，单次调用最长 213s 正常返回。
+- 证据层级（追加轮）：功能正确=已验证（同上免费检查）；全链路可达=已验证（脚本化 + 真实 provider 的 r1/r2 运行）；自主采用=**未达成**（r1/r2 均零 orchestration 变更、零 consult）；净收益=未验证（r2 尚未跑满 10 候选）。

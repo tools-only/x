@@ -27,6 +27,7 @@ import { FactLedger } from "../fact_ledger.ts";
 import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
 import { parseUnsupportedReasoningEffortError, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
+import { workflowBudgetMs } from "./workflow_runtime.ts";
 
 export type ServeRequest = {
   op: "propose" | "evolve" | "settle" | "refresh_policy" | "precheck";
@@ -563,6 +564,7 @@ if (request.op === "settle" || request.op === "refresh_policy") {
     let wfEvolutionTrigger: { trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
     try {
       await evolutionSystem.runWorkflow("afterSettle", {
+        timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted }),
         outcome: {
           unitId: pass,
           valid: request.feedback?.valid !== false,
@@ -638,7 +640,9 @@ if (request.op === "settle" || request.op === "refresh_policy") {
 
 
 const allowedLayers = (request.allowed_evolution_layers ?? [...CAPABILITY_LAYERS]).filter(isCapabilityLayer);
-const evolutionReview = renderCapabilityLayerGuide(allowedLayers);
+const evolutionReview = request.seed_method_skill === false
+  ? allowedLayers.map(layer => `${layer}: ${layer === "L4" ? "Subagent-assisted decisions and experiment strategy." : layer === "L5" ? "Workflow and budget control across attempts." : layer === "L3" ? "Reusable procedures and constraints." : layer === "L2" ? "State and progress across attempts." : "Perception and extraction from feedback."}`).join("\n")
+  : renderCapabilityLayerGuide(allowedLayers);
 const activeUse = orchestration && state.activeUse?.source.hash === orchestration.hash
   && state.activeUse.source.version === orchestration.version ? state.activeUse.refs : undefined;
 if (orchestration && state.policyEvaluation?.hash === orchestration.hash) {
@@ -662,22 +666,26 @@ const attentionSignals = [
     ? [`unused_shown=${currentDiagnostics.capabilityFriction.unusedShownComponents.length} (check call-site fit, attach hook role, or retire)`] : []),
   ...(effectiveDiagnosticFocus.length > 0 ? [`agent_diagnostic_focus=${effectiveDiagnosticFocus.join(",")}`] : []),
 ];
-const strategyReview = request.feedback?.valid === false
+const strategyReview = request.seed_method_skill === false
+  ? request.feedback?.valid === false ? "The last candidate was invalid. Use the evaluator diagnostic to choose the next change."
+    : request.feedback?.improved === false ? "The last valid candidate did not improve the comparable score. Review the outcome before choosing the next change."
+    : "Review the latest outcome before choosing the next change."
+  : request.feedback?.valid === false
   ? "The last candidate was invalid. Use the evaluator diagnostic to separate a correctness repair from a search-strategy change; do not treat its score as evidence of progress."
   : request.feedback?.improved === false
   ? "The last valid candidate did not improve the comparable score. State competing explanations and choose a next experiment whose possible outcomes distinguish them before rewriting strategy prose."
   : "Check which observed result supports the next candidate choice; preserve uncertainty when timing or other changes confound the comparison.";
 const carrierGuide = ([
   { kind: "prompt", layer: "L3", use: "Put guidance that applies across turns in system context. The body is text that joins later model instructions.",
-    name: "describe_expected_evidence", body: "Frame each candidate around the evidence its result would provide.", summary: "Frame candidate proposals" },
+    name: "describe_expected_evidence", body: request.seed_method_skill === false ? "Summarize the current task constraints." : "Frame each candidate around the evidence its result would provide.", summary: "Frame candidate proposals" },
   { kind: "memory", layer: "L2", use: "Carry observations, hypotheses, or decisions into later attempts. The body appears in the active harness context and can be read by name.",
     name: "score_fields", body: "The evaluator reports validity and score separately.", summary: "Record score fields" },
   { kind: "skill", layer: "L3", use: "Package a procedure or a local strategy for a focused part of the task. The index is shown in context; read the body by name when needed, then apply it to a concrete decision.",
-    name: "compare_trials", body: "Compare valid trials under comparable conditions. When the results reflect several changes at once, propose a follow-up that varies one factor.", summary: "Compare trials and choose a follow-up" },
+    name: "compare_trials", body: request.seed_method_skill === false ? "Summarize the results of valid trials." : "Compare valid trials under comparable conditions. When the results reflect several changes at once, propose a follow-up that varies one factor.", summary: "Compare trials and choose a follow-up" },
   { kind: "tool", layer: "L1", use: 'Executable Python function from a JSON object to a JSON value. Set optional "role":"invariant" (or "preflight"/"checker") to auto-run before submission with {"code":...}->{"ok":bool,"error"?:str}, "role":"sensor" (or "digest") to auto-write observations on inputs/receipts, or "role":"probe" (with optional "readonly":true) for callable tools.',
     name: "sample_count", body: 'def sample_count(args):\n    return len(args["samples"])', summary: "Count samples" },
   { kind: "subagent", layer: "L4", use: 'Delegate a focused epistemic question to an isolated subagent in a separate context. Body describes analysis approach. consult accepts optional Harness slices {"memories":[],"skills":[],"tools":[],"readonly_verify":true} and may issue one bounded read-only {"python_eval":"..."} empirical check.',
-    name: "reviewer", body: "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
+    name: "reviewer", body: request.seed_method_skill === false ? "Review the evaluation history and suggest a next step." : "Develop competing explanations from the evaluation history and propose an experiment with a different predicted outcome for each.", summary: "Independently compare hypotheses" },
   { kind: "orchestration", layer: "L5", use: "Self-modifying TypeScript workflow (// workflow-ts-v1 defining solveStep(ctx) and/or afterSettle(outcome, ctx) using 5 primitives: ctx.state(), ctx.components(), ctx.matched(), ctx.step(), ctx.runTool(), ctx.runAgent(), ctx.evolve(), ctx.submit()) OR executable // loop-policy-ts-v1 policy (initialState/reduce). Never declare completion without objective evidence.",
     name: "current", body: `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return ctx.submit((await ctx.step({ skills: ctx.matched("skill") })).value); }`, summary: "Run a solving step and submit its draft" },
 ] as const).flatMap(({ kind, use, name, body, summary }) => {
@@ -707,9 +715,9 @@ const actionExamples = [
   ...(request.op === "propose" && carrierEnabled("tool")
     ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
   ...(request.op === "propose" && carrierEnabled("skill")
-    ? ['Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}}.'] : []),
+    ? [`Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"${request.seed_method_skill === false ? "Review two valid trials scored 10 and 12." : "Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}"}}.`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? ['Delegate a bounded investigation: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.'] : []),
+    ? [`Delegate a bounded investigation: {"action":{"op":"consult","name":"reviewer","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish the hypotheses?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.`] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -721,7 +729,7 @@ export async function solveStep(ctx: WorkflowCtx) {
   const draft = await ctx.step({ skills: ctx.matched("skill") });
   return await ctx.submit(draft.value);
 }
-${options.policyInstructions ?? ""}`;
+${request.seed_method_skill === false ? (options.policyInstructions ?? "").replace("universal scientific controls", "workflow controls") : options.policyInstructions ?? ""}`;
 const candidateFormat = options.candidateFormat(request);
 const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
 const decisionFacts = [
@@ -736,11 +744,19 @@ const decisionFacts = [
   `completion_verified=${objectiveCompletion.verified} (${objectiveCompletion.reason})`,
 ].join("; ");
 const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
-  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and treat the plan-stage method (WORKFLOW_CONFIG.planMethod) and the stage order (L5 workflow) as editable when the method, not the candidate, is what fails."
+  ? request.seed_method_skill === false
+    ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. L1-L5 components and the plan-stage method (WORKFLOW_CONFIG.planMethod) remain editable."
+    : "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and treat the plan-stage method (WORKFLOW_CONFIG.planMethod) and the stage order (L5 workflow) as editable when the method, not the candidate, is what fails."
   : "";
 const system = request.op === "propose"
-  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\nWhen the Python workspace is available, run a small local experiment against the current candidate and public metrics before submitting: state a falsifiable expectation, compare observed results, and use that evidence to choose the smallest next edit.`
-  : `Goal:
+  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\n${request.seed_method_skill === false ? "When the Python workspace is available, you may check the current candidate against public metrics before submitting." : "When the Python workspace is available, run a small local experiment against the current candidate and public metrics before submitting: state a falsifiable expectation, compare observed results, and use that evidence to choose the smallest next edit."}`
+  : `${request.seed_method_skill === false ? `Goal:
+Review the L1-L5 harness after a scored attempt and apply a concrete harness modification grounded in the evaluator outcome. Keep L4 subagent and L5 workflow editing available. Completion requires objective evidence (completed=true, completion_check passed, or target_score met).
+
+Focus on the evaluator feedback and process facts. Choose a small, executable change that enters the next attempt's active loop.
+A trigger is a solving situation: "use_when" must name when this change acts.
+
+Review inputs: task, evaluator feedback, settlement, decision facts, WorldState, working trace, active harness and active workflow (L5).` : `Goal:
 Review your own L1-L5 harness and working method after a scored attempt, then apply at least one concrete, executable harness modification grounded in objective evidence. Passing checks or an improved score is NOT a reason to skip evolution: inspect how the attempt was produced—missing perception/measurement tools, unbalanced sub-metrics, confounded multi-factor edits, unverified assumptions, unused workspace/verification capabilities, or workflow gaps—and convert the highest-leverage defect into an active harness improvement for the next attempt. Completion requires objective evidence (completed=true, completion_check passed, or target_score met); treat gains and plateaus alike as hypotheses.
 
 Focus on the trigger, process facts, and sub-metric breakdown in the user briefing. Prefer small, low-friction, directly testable changes (such as a focused @tool sensor/checker, a concise WorldState law/hypothesis, a conditional skill, or a targeted workflow/edit revision) over speculative rewrites.
@@ -749,7 +765,7 @@ A named component usually beats prose: prefer a tool or skill the next attempt c
 When evidence supports multiple coupled pieces, submit one atomic batch, e.g. [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
 
 Review inputs:
-- Task, Latest evaluator feedback (including sub-metrics and usage), Pass settlement, Decision facts, WorldState (Facts, SupportedLaws, unverified Hypotheses, Refuted counterexamples), Working trace, Active harness, and Active workflow (L5).
+- Task, Latest evaluator feedback (including sub-metrics and usage), Pass settlement, Decision facts, WorldState (Facts, SupportedLaws, unverified Hypotheses, Refuted counterexamples), Working trace, Active harness, and Active workflow (L5).`}
 ${policyExample}
 
 Strategy review:
@@ -757,22 +773,22 @@ ${strategyReview}
 
 Output:
 Evolution reply: JSON object with a non-empty "changes" array (use "continue":true only if you need another review turn before committing). Include concise handoff metadata:
-- top-level "diagnosis": what capability or methodological gap in the current harness produced the observed limitation or uncertainty;
+- top-level "diagnosis": what capability or ${request.seed_method_skill === false ? "workflow" : "methodological"} gap in the current harness produced the observed limitation or uncertainty;
 - optional "diagnostic_focus" (subset of ["repetition","stagnation","epistemicGaps","capabilityFriction","cognitiveProfile","resourceAndEvolution"]);
-- per-change "rationale", "use_when", and an explicit falsifiable expectation (which next-attempt behavior, sub-metric, validity, or cost metric should improve in the verification window so the host can evaluate keep vs. restore).
+- per-change "rationale", "use_when", and an explicit ${request.seed_method_skill === false ? "expected outcome" : "falsifiable expectation"} (which next-attempt behavior, sub-metric, validity, or cost metric should improve in the verification window so the host can evaluate keep vs. restore).
 ${carrierEnabled("memory") && carrierEnabled("tool") ? '\nMemory can include "verify":{"rule":"check:tool:checker_name"} returning {status:"supported"|"counterexample"|"unknown", witness}.' : ""}${actionGuide}
 
 Optimization targets:
 A layer names the cognitive capability being improved (L1-L5). A carrier (kind) is how that capability is stored or executed. Any enabled carrier may implement any allowed layer.
 ${evolutionReview}
-Use Decision facts and process telemetry to locate where the solving process lacked measurement, hypothesis discipline, local verification, or control—even when the latest candidate improved.
+${request.seed_method_skill === false ? "Use Decision facts and process telemetry to locate a useful change, including when the latest candidate improved." : "Use Decision facts and process telemetry to locate where the solving process lacked measurement, hypothesis discipline, local verification, or control—even when the latest candidate improved."}
 
 Component carriers (kind):
 ${carrierGuide}
 
 Evolution path:
 Trace a concrete process or deliverable-quality gap to a specific harness layer/carrier, apply the smallest change that enters the next attempt's active loop, and state how subsequent evaluator feedback will confirm or refute it.
-The workflow (L5) is where the method lives: routing a capability into the stage that acts on it is a workflow edit, so prefer patching the active workflow when a capability exists but the loop never reaches it. The plan-stage method text is WORKFLOW_CONFIG.planMethod, so a better method is one workflow_patch key, not a rewrite. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
+The workflow (L5) declares the loop: the stage order, what each stage may consult, and the gate that opens a stage. Routing a capability into the stage that acts on it, moving a check before the stage it guards, or dropping a stage the attempt does not need are all workflow edits — patch the active workflow when the loop you would run differs from the one in force, and say so in one line when it already matches. The plan-stage method text is WORKFLOW_CONFIG.planMethod, so a better method is one workflow_patch key, not a rewrite. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
 
 Effect review:
 Compare candidate validity, sub-metric and primary score gains (paired relative scores when available), component adoption (shown -> invoked -> changed action), and total effort to verify whether prior harness changes helped or should be revised/restored.`;
@@ -962,13 +978,14 @@ const attentionBlock = request.op === "evolve" && attentionSignals.length
   ? `\n\nAttention pointers (telemetry highlights; all L1-L5 carriers remain available and judgment stays yours): ${attentionSignals.join("; ")}`
   : "";
 const activeWorkflow = evolutionSystem.activeWorkflow();
-const workflowBlock = request.op === "evolve"
-  ? `\n\nActive workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}):\n${activeWorkflow.body.slice(0, 4000)}${activeWorkflow.body.length > 4000 ? "\n[read_component for full source]" : ""}`
-  : "";
+// The loop is a decision the attempt can act on, so its identity and opening stages are resident in
+// both requests; the full source stays one read_component away instead of being paid on every turn.
+const workflowHead = `Active workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}; read_component for full source):\n${activeWorkflow.body.slice(0, request.op === "propose" ? 1400 : 4000)}${activeWorkflow.body.length > (request.op === "propose" ? 1400 : 4000) ? "\n[read_component for full source]" : ""}`;
+const workflowBlock = request.op === "evolve" ? `\n\n${workflowHead}` : "";
 const workingTraceBlock = request.op === "evolve" && state.lastWorkingTrace
   ? `\n\nLatest solving trace (hot context from propose):\n${JSON.stringify(state.lastWorkingTrace)}` : "";
 let user = request.op === "propose"
-  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${comparisonFactsBlock}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
+  ? `Task:\n${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${request.history.slice(-3500)}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${comparisonFactsBlock}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${workflowHead}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
   : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, components: (settlement as any)?.components, trials: evolutionSystem.trials.all().map(({ kind, name, version, status, remaining, baselineScore, deltas }) => ({ kind, name, version, status, remaining, baselineScore, deltas })), baseline: options.baselineScore?.(request), score: latestFeedbackScore, relative_score: request.feedback?.relative_score, measurement_interval: request.feedback?.measurement_interval ?? request.feedback?.score_interval ?? "unreported" })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
 if (request.op === "propose" && method) user += `\n\nBound method skill/${method.name}@v${method.version}:\n${method.body}`;
 
@@ -998,8 +1015,12 @@ if (projection.metrics.warning) process.stderr.write(`${projection.metrics.warni
 const cycleId = owner === "propose" ? `candidate-${state.cycle}` : `evolution-${state.evolutionCycle}`;
 const allowAgentStop = request.allow_agent_stop !== false;
 const thinkingGuidance = request.op === "evolve"
-  ? 'Keep internal thinking concise and focused on harness, measurement, method, or workflow improvements rather than solving the task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought—encode repeatable checks, probes, or single-factor discipline as concrete harness changes. Commit one focused, verifiable change batch promptly instead of rationalizing a no-op review.'
-  : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
+  ? request.seed_method_skill === false
+    ? "Keep internal thinking concise and focused on improving the harness or workflow rather than solving the task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought. Commit one focused change batch promptly."
+    : 'Keep internal thinking concise and focused on harness, measurement, method, or workflow improvements rather than solving the task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought—encode repeatable checks, probes, or single-factor discipline as concrete harness changes. Commit one focused, verifiable change batch promptly instead of rationalizing a no-op review.'
+  : request.seed_method_skill === false
+    ? "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small checks, then submit the candidate."
+    : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
 const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
 const priorMessages = compactPriorMessages(projection.messages.map(({ action_id, ...message }) => message),
   request.op === "evolve" ? 6000 : 12000);
@@ -1984,6 +2005,7 @@ if (useProposeWorkflow) {
   // model calls it makes carry the abort signal and refuse to start once set.
   const wfRes = await evolutionSystem.runWorkflow("solveStep", {
     noProgressStreak: state.noProgress ?? 0,
+    timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted }),
     handlers: {
       step: async (stepOpts, signal) => {
         // Without this, a timed-out workflow's step would keep calling the model

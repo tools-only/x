@@ -492,7 +492,7 @@ test("host_serve integrates workflow solveStep with invariant repair, L4 Harness
     assert.equal(evolveOut.runtime_error, undefined);
     const evolveUser = seenPayloads.at(-1)!.messages.map(m => m.content).join("\n");
     assert.match(evolveUser, /WorldStateSnapshot:/);
-    assert.match(evolveUser, /Active workflow \(L5 default@v0 \[default\]; editable via \/\/ workflow-ts-v1\)/);
+    assert.match(evolveUser, /Active workflow \(L5 default@v0 \[default\]; editable via \/\/ workflow-ts-v1; read_component for full source\)/);
     assert.match(evolveUser, /export async function solveStep/);
   } finally {
     server.close();
@@ -567,7 +567,9 @@ test("the plan stage carries a patchable method slot and both decision-point ent
   const before = await planStep();
   assert.match(before?.instruction ?? "", /EXPECTING:/);
   assert.match(before?.instruction ?? "", /subagent/);
-  assert.match(before?.instruction ?? "", /workflow edit/);
+  assert.match(before?.instruction ?? "", /workflow declares the loop/);
+  assert.match(before?.instruction ?? "", /publish that workflow now so the next request runs it/);
+  assert.match(before?.instruction ?? "", /where it already matches, say so in one line/);
 
   // One patch key replaces the plan-stage method text; the decision entries stay reachable.
   await system.applyChanges([{ op: "revise", kind: "orchestration", name: "plan_method_patch", layer: "L5",
@@ -612,6 +614,41 @@ test("workflow publication runs the pinned replay before an edited workflow can 
   assert.equal(regressing.activeWorkflow().isDefault, true);
 });
 
+test("evolve prompt isolates the built-in method while retaining L4 and L5 editing", async () => {
+  const capture = async (seed: boolean) => {
+    const root = mkdtempSync(join(tmpdir(), seed ? "evolve-method-on-" : "evolve-method-off-"));
+    const seen: string[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      seen.push((payload.messages as Array<{ content: string }>).map(m => m.content).join("\n"));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"changes":[]}' } }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeServeRuntime({ root, op: "evolve", task: "Fix sample kernel",
+        history: "", feedback: { valid: true, improved: false, score: 0.5 }, model: "scripted",
+        max_tokens: 256, max_turns: 1, remaining_model_calls: 1,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        ...(seed ? {} : { seed_method_skill: false }),
+      });
+      assert.equal(out.runtime_error, undefined);
+    } finally { server.close(); }
+    assert.ok(seen.length > 0, "evolve must reach the model");
+    return seen[0];
+  };
+  const on = await capture(true);
+  assert.match(on, /Late acceptance is not evidence|competing explanations/);
+  const off = await capture(false);
+  assert.doesNotMatch(off, /method_loop|Late acceptance is not evidence|competing explanations|separating observation|EXPECTING:|falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline|one factor|confounded multi-factor|treat gains and plateaus alike as hypotheses/i);
+  assert.match(off, /Active workflow \(L5/);
+  assert.match(off, /kind":"orchestration"|kind=\"orchestration\"/);
+  assert.match(off, /Keep L4 subagent and L5 workflow editing available/);
+  assert.match(off, /"op":"consult"/);
+});
+
 test("serve path shows the kernel-seeded method prior in the first prompt and hides it when seeding is off", async () => {
   const capture = async (seed: boolean) => {
     const root = mkdtempSync(join(tmpdir(), seed ? "serve-seed-on-" : "serve-seed-off-"));
@@ -646,11 +683,24 @@ test("serve path shows the kernel-seeded method prior in the first prompt and hi
   // The plan stage reaches the first model turn with both decision-point entries, seeded or not.
   assert.match(on.prompt, /Two moves are available before acting/);
   assert.match(on.prompt, /Delegate the separating observation to a subagent/);
-  assert.match(on.prompt, /publish a workflow edit/);
+  assert.match(on.prompt, /publish that workflow now so the next request runs it/);
 
   const off = await capture(false);
   assert.equal(off.seeded, false, "seed_method_skill:false writes nothing");
   assert.doesNotMatch(off.prompt, /method_loop/);
-  assert.match(off.prompt, /Late acceptance is not evidence/, "with planMethod null the fallback method text rides the plan stage");
-  assert.match(off.prompt, /Two moves are available before acting/);
+  assert.doesNotMatch(off.prompt, /Late acceptance is not evidence|competing explanations|separating observation|EXPECTING:|falsifiable expectation|state a falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline/, "methodology-off must not expose the built-in scientific method");
+  assert.match(off.prompt, /Plan stage\./, "methodology-off retains the L5 planning decision");
+  assert.match(off.prompt, /publish that workflow now so the next request runs it/, "methodology-off retains the L5 workflow entry");
+});
+
+test("the workflow lifecycle timer follows the request's model budget instead of a fixed cap", () => {
+  // One 20-minute model call across four turns: the old fixed 120s timer aborted calls the request allowed.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 1_200_000, maxTurns: 4 }), 4 * 1_200_000 + 60_000);
+  // An unbounded per-call budget means no timer at all.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: null, maxTurns: 4 }), Infinity);
+  // The remaining wall budget is the outer bound, floored so the workflow still fails on its own terms.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 1_200_000, maxTurns: 4, maxWallMs: 90_000, elapsedMs: 30_000 }), 60_000);
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 1_200_000, maxTurns: 4, maxWallMs: 10_000, elapsedMs: 30_000 }), 1_000);
+  // A host that sends no budget keeps the previous conservative allowance.
+  assert.equal(core.workflowBudgetMs(), 120_000);
 });

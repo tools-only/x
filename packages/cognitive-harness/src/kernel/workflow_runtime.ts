@@ -11,11 +11,19 @@ const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
 /** Default decision-point method text; WORKFLOW_CONFIG.planMethod overrides it with a one-key patch. */
 export const PLAN_METHOD_FALLBACK = "Late acceptance is not evidence: state the competing explanations the observed evidence still allows, the one observation that separates them now, and the result you expect from this step as a single line starting with EXPECTING:. Then submit what that plan calls for.";
 /**
- * Stated at the same decision point so the two non-obvious moves are reachable without a stall:
- * isolated research delegation (ReAct decides, the isolated subagent carries the trace) and a
- * control-flow edit (the stage order, not the candidate, is the obstacle).
+ * The workflow entry states what the workflow decides and when to act on it, so the loop is a check
+ * on every planning turn rather than a fix after a stall. It names situations, not a topic, and
+ * covers both outcomes (publish a different loop, or record that the current one already matches),
+ * so a run that keeps the loop in force can say so instead of silently skipping it.
  */
-export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1) Delegate the separating observation to a subagent when producing it needs a computation, a comparison, or a check that would clutter this loop: its receipt returns the conclusion rather than its trace, so continue from that conclusion. (2) When the obstacle is the stage order rather than the current candidate, publish a workflow edit; it steers the next request.";
+export const WORKFLOW_ENTRY = "(2) The workflow declares the loop this attempt runs: the stage order, what each stage may consult, and the gate that opens a stage. Check it against the order your next steps need: a stage that should run earlier, a capability no stage reaches, or a check placed before the stage it guards is a workflow question, not a candidate question. Where the loop you would run differs, publish that workflow now so the next request runs it; where it already matches, say so in one line.";
+/**
+ * Stated at the same decision point so the two non-obvious moves are reachable without a stall:
+ * isolated research delegation (ReAct decides, the isolated subagent carries the trace) and the
+ * workflow entry (the stage order, not the candidate, is the obstacle).
+ */
+export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1) Delegate the separating observation to a subagent when producing it needs a computation, a comparison, or a check that would clutter this loop: its receipt returns the conclusion rather than its trace, so continue from that conclusion. " + WORKFLOW_ENTRY;
+const PLAN_DECISION_ENTRIES_OFF = "Two moves are available before acting. (1) Delegate a bounded check to a subagent when it would clutter this loop; continue from its conclusion. " + WORKFLOW_ENTRY;
 const WORKFLOW_CONFIG_END = "// __WORKFLOW_CONFIG_END__";
 const WORKFLOW_EVENTS = ["invalid", "contradiction", "no_progress", "improved", "model_failure"];
 /**
@@ -154,7 +162,29 @@ export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {
 }
 `;
 
+export const DEFAULT_WORKFLOW_WITHOUT_METHOD = DEFAULT_WORKFLOW_V0
+  .replace(JSON.stringify(PLAN_METHOD_FALLBACK), JSON.stringify("Choose a next step and submit its result."))
+  .replace(JSON.stringify(PLAN_DECISION_ENTRIES), JSON.stringify(PLAN_DECISION_ENTRIES_OFF));
+
 const compiledCache = new Map<string, CompiledWorkflow>();
+
+/**
+ * How long a workflow may run before its lifecycle timer fires.
+ *
+ * The timer is a safety net, not a policy: it must never preempt work the request
+ * already paid for. One model call may run for `timeoutMs`, and a workflow can take
+ * several calls (`maxTurns`), so the allowance is that product plus slack for tool
+ * and agent work. The remaining wall budget, when finite, is the outer bound.
+ * `Infinity` means the request set no per-call limit, so no timer either.
+ */
+export function workflowBudgetMs(options: { timeoutMs?: number | null; maxTurns?: number | null; maxWallMs?: number | null; elapsedMs?: number } = {}) {
+  const perCall = options.timeoutMs === null ? Infinity : options.timeoutMs ?? 60_000;
+  const turns = Math.max(1, options.maxTurns ?? 1);
+  const allowance = Number.isFinite(perCall) ? perCall * turns + 60_000 : Infinity;
+  if (options.maxWallMs == null) return allowance;
+  const wallLeft = Math.max(1_000, options.maxWallMs - (options.elapsedMs ?? 0));
+  return Math.min(allowance, wallLeft);
+}
 
 export async function compileWorkflow(source: string, timeoutMs = 15000, signal?: AbortSignal): Promise<CompiledWorkflow> {
   if (!source.trim() || Buffer.byteLength(source, "utf8") > SOURCE_BYTES) {
@@ -276,7 +306,7 @@ export async function executeWorkflow(options: {
       void worker.terminate();
     };
     const abort = () => finish(Error("workflow aborted"));
-    const timer = setTimeout(() => finish(Error("workflow timeout")), timeoutMs);
+    const timer = Number.isFinite(timeoutMs) ? setTimeout(() => finish(Error("workflow timeout")), timeoutMs) : undefined;
     options.signal?.addEventListener("abort", abort, { once: true });
     worker.once("error", error => finish(error instanceof Error ? error : Error(String(error))));
     worker.once("exit", code => { if (!done) finish(Error(`workflow worker exited ${code}`)); });
