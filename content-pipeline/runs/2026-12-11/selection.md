@@ -201,3 +201,23 @@
 - Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
 - S1 refreshed 35 usable digest entries; Hugging Face blog failed with `IncompleteRead` and was recorded as a source failure rather than guessed unavailable.
 - S6 reloaded public status 026 in Orca. Its visible article metrics changed to 6 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
+
+## 17:03 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 17:00 hour is unused. S5 stopped at the owner-only X sign-in boundary.
+- Sign-in audit: a fresh x.com/home check on the persisted x-publish profile remained on the logged-out marketing/login page; no credentials were entered, no login control clicked, and no Post button reached.
+- Critic challenge: can the run publish through another profile, API or local Chrome? Response: No. The workflow requires the Orca GUI, forbids API publishing and local Chrome, and the owner reserves X sign-in.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. tweet-2026-12-10-027 and tweet-2026-12-11-015 individually passed check_drafts.py at 261 and 277 weighted characters; 016/017 remain reviewed from the earlier audit.
+- Critic challenge: did existing publication evidence regress? Response: No. verify_published.py re-verified all 16 live publication records as PASS over public oEmbed.
+- S6 reloaded public status 026 in Orca. The conversation region remained on loading post through 17:06; the fresh metrics row records every field as null rather than carrying forward the prior sample.
+
+## 18:08 publish-window run
+
+- S1 refreshed the digest to 36 usable entries; HN (LLM) failed with `IncompleteRead` and was recorded as a transient source failure rather than guessed unavailable. Ledger says 2026-12-11 remains 0/16 and the 18:00 hour is unused.
+- Fresh sign-in audit: both the default and `x-publish` Orca profiles returned to the logged-out X marketing/login page at `https://x.com/`; the persisted compose-intent tabs remain on the login flow. No credential was entered, no login control clicked, and no Post button reached.
+- Critic challenge: can the run publish through another profile, API or local Chrome? Response: No. The workflow requires the Orca GUI, forbids API publishing and local Chrome, and the owner explicitly reserves X sign-in.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` individually passed `check_drafts.py` at 261 and 277 weighted characters; the new supplement `tweet-2026-12-11-018` also passed at 274.
+- Critic challenge: is 018 outside the topical boundary? Response: No. HarnessWeaver is an external arXiv paper submitted on 2026-12-10 and directly addresses continual self-improvement through harness composition and model routing; it contains no owner-related material.
+- Critic challenge: are the numbers and tags traceable? Response: Yes. 31.5% and 56.8% appear verbatim in the abstract's ALFWorld/Omni-MATH first-encounter result; `#AIAgents` maps to the agent framework and `#LLM` to the model-routing layer.
+- Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
+- S6 sampled public status 026 again after reload: visible article metrics remained 6 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
