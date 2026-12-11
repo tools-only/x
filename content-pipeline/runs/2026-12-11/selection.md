@@ -151,3 +151,43 @@
 - Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over the public oEmbed endpoint.
 - S1 refreshed to 36 usable digest entries. Hugging Face blog reported a transient transport failure and LessWrong returned no curated item; arXiv, both HN feeds and Simon Willison remained reachable. No new draft was added while S5 remains owner-blocked.
 - S6 reloaded public status 026 in Orca. The visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed and the fresh sample was appended to `metrics.jsonl`.
+
+## 12:02 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 12:00 hour is unused. S5 did not skip the GUI boundary: fresh compose-intent probes were opened in both Orca profiles.
+- Critic challenge: can S5 publish this run? Response: No. Default and x-publish redirected their compose intents to the X login flow at 12:02; the owner has reserved sign-in, so no credentials were entered, no login control clicked, and no Post button reached.
+- Critic challenge: should another profile, API or local browser be used? Response: No. The workflow requires Orca GUI, forbids API publishing and local Chrome, and another login-wall probe would add no evidence.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. 	weet-2026-12-10-027 and 	weet-2026-12-11-015 individually passed check_drafts.py at 261 and 277 weighted characters, retained eviewed, and had no unresolved critical challenge.
+- Critic challenge: did existing publication evidence regress? Response: No. erify_published.py re-verified all 16 live publication records as PASS over the public oEmbed endpoint.
+- S1 refreshed to 33 usable digest entries. Simon Willison and Hugging Face blog reported transient transport failures; arXiv, both HN feeds and LessWrong remained reachable. No new draft was added while S5 remains owner-blocked.
+- S6 reloaded public status 026 in Orca. The visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed and the fresh sample was appended to metrics.jsonl.
+
+## 13:31 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 13:00 hour is unused. The workflow permits two catch-up posts, but S5 did not attempt publication because the owner-only X login wall remains the active boundary.
+- Sign-in audit: the 13:31 full-batch gate and 13:31 `verify_published.py` run found 027 and 015 individually PASS and all 16 live publication records PASS. Fresh compose-intent probes at 13:02 had already redirected the `x-publish` profile to the X login flow, and the owner has reserved X sign-in; no credential was entered, no login control clicked, and no Post button reached.
+- Critic challenge: should this run repeat another profile, local browser or API path? Response: No. The workflow requires Orca GUI, forbids local Chrome and API publishing, and a further login-wall probe would add no evidence after the 13:02 redirect and persisted 12:02 result.
+- Critic challenge: were the two catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` individually passed `check_drafts.py` at 261 and 277 weighted characters, retained `reviewed`, and had no unresolved critical challenge.
+- S1 refresh produced 38 usable entries. Two fresh arXiv papers were selected for topical supplements: `2612.15466` (online 2026-12-09) and `2612.15488` (online 2026-12-09); both are external, fresh, and directly relevant to verification and autonomous research.
+- Critic challenge: does 016 turn one candidate proof into a universal security law? Response: No. The abstract describes the Riemann Hypothesis candidate as 17 million lines of Lean code beyond human-review scale and specifically contrasts hacked and correct demonstrations; the draft keeps the judgment tied to auditability and transfer.
+- Critic challenge: does 017 equate all multiagent systems with waste? Response: No. The abstract reports compute efficiency and acceleration as a power-law tradeoff and attributes cost to communication, strategy and task; the draft states that acceleration is purchased, not free, rather than calling multiagent work useless. A first gate run found 283 weighted characters; replacing `idea diversity` with the equivalent `想法多样性` brought it to 279 without changing the claim.
+- Critic challenge: are both tags semantically valid? Response: Yes. `#AIAgents` matches weak-model transfer probes, agent swarms and MARS; `#LLM` matches frontier LLM hill-climbing experiments. No unrelated hot words were appended.
+
+## 14:02 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 14:00 hour is unused. The workflow permits two catch-up posts, but S5 stopped at the owner-only X sign-in boundary.
+- Sign-in audit: a fresh x-publish compose-intent probe at 14:02 redirected to the X login flow; the persisted default profile also remains on an old login URL. No credentials were entered, no login control clicked, and no Post button reached.
+- Critic challenge: should this run retry another profile, local Chrome or an API path? Response: No. The workflow requires Orca GUI, forbids local Chrome and API publishing, and the owner has reserved X sign-in; repeated login-wall probes add no evidence.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` remained `reviewed`, individually passed `check_drafts.py` at 261 and 277 weighted characters, and retained source-backed tags plus `source_url` links.
+- Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
+- S6 reloaded public status 026 in Orca. Its visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
+
+## 15:05 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 15:00 hour is unused. The workflow permits two catch-up posts, but S5 stopped at the owner-only X sign-in boundary.
+- Sign-in audit: no new compose probe was attempted because the 14:02 `x-publish` redirect remains the current evidence and repeated login-wall checks add no information. Orca's desktop GUI was offscreen/minimized (`x=-32000,y=-32000`), so the browser login page could not be surfaced to the owner; no credentials were entered and no login control clicked.
+- Critic challenge: can the run publish through another profile, API or local Chrome? Response: No. The workflow requires the Orca GUI, forbids API publishing and local Chrome, and the owner reserves X sign-in.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` individually passed `check_drafts.py` at 261 and 277 weighted characters; newly reviewed `tweet-2026-12-11-016` and `tweet-2026-12-11-017` passed at 254 and 278.
+- Critic challenge: did duplicate detection introduce a false blocker? Response: No. `tweet-2026-12-11-014` was an exact duplicate of 016 and was retired, leaving 016 as the sole reviewed draft for that topic.
+- Critic challenge: did existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over public oEmbed.
+- S6 reloaded public status 026 in Orca. Its visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; no comments were observed, and the fresh sample was appended to `metrics.jsonl`.
