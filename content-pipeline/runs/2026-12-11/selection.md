@@ -114,3 +114,30 @@
 - Before any S5 action, the default and `x-publish` Orca profiles were rechecked. Both remain behind the X login flow; no credential was entered and no login control was clicked.
 - `tweet-2026-12-10-027`, `tweet-2026-12-10-028`, `tweet-2026-12-10-029`, `tweet-2026-12-10-030`, and `tweet-2026-12-11-013..015` remain `reviewed`, individually pass `check_drafts.py`, and have no critical challenge.
 - `verify_published.py` re-verified all 16 live publication records as PASS. Publication remains blocked only by the missing owner sign-in in Orca.
+
+## 08:02 publish-window retry
+
+- The ledger says the 2026-12-11 effective publication count is still 0/16 and neither 08:00 nor 09:00 has been used; the workflow allows up to two catch-up posts in a run.
+- `tweet-2026-12-10-027` and `tweet-2026-12-11-015` were rechecked individually and both passed `check_drafts.py` (261 and 277 weighted characters). `verify_published.py` re-verified all 16 live publication records as PASS.
+- Critic challenge: can S5 publish without the owner?  Response: No. The default and `x-publish` Orca profiles remain behind the X login flow, and the owner has explicitly reserved X sign-in; no credential was entered and no login control was clicked.
+- Critic challenge: should a duplicate be attempted through a separate tab or probe text?  Response: No. Two fresh compose requests were redirected to login, so any further GUI attempt would only repeat the blocked boundary.
+- Critic challenge: did 026 metrics change?  Response: The logged-out public status DOM again kept the conversation region on "loading post" after a full load and wait; the 08:10 metrics row records all fields as null rather than inferring values.
+
+## 09:17 publish-window run
+
+- S5 sign-in audit: `x.com/compose/post` remained redirected to the X login flow on both the default Orca profile and `x-publish`; no credentials were entered and no login control was clicked, so no post was attempted.
+- Critic challenge: can any reviewed draft be published this hour?  Response: No. Two fresh compose checks hit the login boundary, while 027 and 015 both pass `check_drafts.py` and retain `reviewed`.
+- Critic challenge: did the run claim a publish from URL prefill?  Response: No. The preloaded intent tabs were already at login URLs; no Post button was clicked.
+- S1 refresh reached 5 digest entries; arXiv and Simon Willison suffered transient IncompleteRead errors and were logged as source failures, while existing reviewed drafts remained valid.
+- S6 read public status 026 in Orca: 4 views, 0 replies, 0 reposts, 0 likes, 0 bookmarks; the sample was appended to `metrics.jsonl` rather than carrying forward stale values.
+- `verify_published.py` passed 16/16 live publication records. 2026-12-11 remains 0/16; publication is blocked only by owner-only X sign-in in Orca.
+
+## 10:02 publish-window run
+
+- Ledger says the 2026-12-11 effective publication count remains 0/16 and the 10:00 hour is unused. Because the workflow's owner sign-in red line controls the S5 GUI, this run did not perform another compose login-wall attempt; it rechecked the persisted Orca tabs instead.
+- The persisted `x-publish` compose tab still showed the X sign-in page at 10:03, and the persisted default-profile intent tab for 027 also remained on the login flow. No credential was entered, no login control was clicked, and no Post button was reached.
+- Critic challenge: can S5 publish this run? Response: No. The account session is still absent and only the owner may complete X sign-in in Orca; a repeated login-wall probe would add no evidence.
+- Critic challenge: were the catch-up candidates still valid? Response: Yes. `tweet-2026-12-10-027` and `tweet-2026-12-11-015` individually passed `check_drafts.py` at 261 and 277 weighted characters, retained `reviewed`, and had no unresolved critical challenge.
+- Critic challenge: did the existing publication evidence regress? Response: No. `verify_published.py` re-verified all 16 live publication records as PASS over the public oEmbed endpoint.
+- S1 refreshed to 31 usable digest entries. Three sources reported transient transport errors (HN AI agent, Simon Willison, Hugging Face blog) and were recorded as source failures rather than guessed as unavailable; arXiv, HN LLM and LessWrong remained reachable. No new draft was added while S5 remains owner-blocked.
+- S6 reloaded public status 026 in Orca. The visible article metrics remained 4 views, 0 replies, 0 reposts, 0 likes and 0 bookmarks; the fresh sample was appended to `metrics.jsonl`.
