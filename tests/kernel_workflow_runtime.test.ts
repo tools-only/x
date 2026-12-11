@@ -153,6 +153,44 @@ export async function solveStep(ctx: WorkflowCtx) {
   assert.match((rpcOut.value as { error?: string }).error ?? "", /op budget exceeded/);
 });
 
+test("workflow abort aborts and awaits in-flight RPC handlers before rejecting", async () => {
+  const compiled = await core.compileWorkflow(`// workflow-ts-v1
+import type { WorkflowCtx } from "@harness/workflow";
+export async function solveStep(ctx: WorkflowCtx) {
+  const r = await ctx.step({});
+  return ctx.submit(r.value);
+}`);
+  const snapshot: core.WorkflowSnapshot = {
+    state: { unitId: 1, phase: "EXPLORE", invalidStreak: 0, noProgressStreak: 0, contradictions: 0, facts: [], supportedLaws: [], hypotheses: [], refuted: [], refutedIds: [], hypothesisIds: [] },
+    components: [],
+    matched: { skill: [], prompt: [] },
+  };
+  let handlerAborted = false;
+  let handlerSettled = false;
+  let handlerStarted!: () => void;
+  const started = new Promise<void>(resolve => { handlerStarted = resolve; });
+  const abortCtl = new AbortController();
+  const running = core.executeWorkflow({
+    compiled,
+    entrypoint: "solveStep",
+    snapshot,
+    signal: abortCtl.signal,
+    handlers: {
+      step: (_options, signal) => new Promise(resolve => {
+        if (signal?.aborted) handlerAborted = true;
+        signal?.addEventListener("abort", () => { handlerAborted = true; setTimeout(() => { handlerSettled = true; resolve({ ok: false, error: "aborted" }); }, 10); });
+        handlerStarted();
+      }),
+    },
+    timeoutMs: 5000,
+  });
+  await started;
+  abortCtl.abort();
+  await assert.rejects(running, /workflow aborted/);
+  assert.equal(handlerAborted, true, "in-flight handlers receive the abort signal");
+  assert.equal(handlerSettled, true, "the workflow rejects only after in-flight handlers settle");
+});
+
 test("DEFAULT_WORKFLOW_V0 drives L3 auto-mount, L1 invariant repair, null-safe tool fault tolerance, and L4 sliced afterSettle", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-v0-run-"));
   const system = core.createSelfEvolutionSystem({
@@ -512,6 +550,44 @@ test("DEFAULT_WORKFLOW_V0 plans only when the evidence base is empty or progress
   assert.match(stalled?.instruction ?? "", /EXPECTING:/);
 });
 
+test("the plan stage carries a patchable method slot and both decision-point entries, and an L4 method reaches it without its own trigger", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-plan-method-"));
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir, seedMethodSkill: true });
+  const planStep = async () => {
+    const steps: Array<{ skills?: string[]; instruction?: string }> = [];
+    await system.runWorkflow("solveStep", {
+      handlers: {
+        step: opts => { steps.push({ skills: opts.skills, instruction: opts.instruction }); return { ok: true, value: { code: "x" } }; },
+        submit: payload => ({ ok: true, value: payload }),
+      },
+    });
+    return steps[0];
+  };
+
+  const before = await planStep();
+  assert.match(before?.instruction ?? "", /EXPECTING:/);
+  assert.match(before?.instruction ?? "", /subagent/);
+  assert.match(before?.instruction ?? "", /workflow edit/);
+
+  // One patch key replaces the plan-stage method text; the decision entries stay reachable.
+  await system.applyChanges([{ op: "revise", kind: "orchestration", name: "plan_method_patch", layer: "L5",
+    workflow_patch: { planMethod: "Name the falsifier before the observation." },
+    rationale: "the plan-stage method text is one config key", use_when: "the default method under-specifies the plan turn",
+    expectation: "the plan stage states the patched method and keeps both decision-point entries" }]);
+  system.activate(); // host_serve activates at each request boundary, so a publication steers the next request
+  assert.equal(system.activeWorkflow().isDefault, false);
+  const after = await planStep();
+  assert.match(after?.instruction ?? "", /Name the falsifier before the observation\./);
+  assert.doesNotMatch(after?.instruction ?? "", /Late acceptance is not evidence/);
+
+  // A method published as L4 with an unreachable trigger still rides the plan stage.
+  await system.publish({ kind: "skill", name: "falsifier_first", body: "Prefer the observation that can refute the leading explanation.",
+    layer: "L4", scope: "run", summary: "falsifier first", when: "never" });
+  system.activate();
+  const withMethod = await planStep();
+  assert.ok(withMethod?.skills?.includes("falsifier_first"), `plan stage must mount L4 methods: ${withMethod?.skills?.join(",")}`);
+});
+
 test("workflow publication runs the pinned replay before an edited workflow can steer the loop", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-publish-replay-"));
   const samples: core.WorkflowReplaySample[] = [
@@ -567,8 +643,14 @@ test("serve path shows the kernel-seeded method prior in the first prompt and hi
   const on = await capture(true);
   assert.equal(on.seeded, true, "seed is published on a fresh run dir");
   assert.match(on.prompt, /skill\/method_loop/, "a component the kernel writes at construction must reach the first prompt");
+  // The plan stage reaches the first model turn with both decision-point entries, seeded or not.
+  assert.match(on.prompt, /Two moves are available before acting/);
+  assert.match(on.prompt, /Delegate the separating observation to a subagent/);
+  assert.match(on.prompt, /publish a workflow edit/);
 
   const off = await capture(false);
   assert.equal(off.seeded, false, "seed_method_skill:false writes nothing");
   assert.doesNotMatch(off.prompt, /method_loop/);
+  assert.match(off.prompt, /Late acceptance is not evidence/, "with planMethod null the fallback method text rides the plan stage");
+  assert.match(off.prompt, /Two moves are available before acting/);
 });

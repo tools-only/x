@@ -1,4 +1,5 @@
 import type { Component, LayeredComponents } from "../arc_layered_components.ts";
+import { PLAN_GATE } from "./workflow_runtime.ts";
 
 // A fixed, domain-neutral method prior. It carries the solving discipline as an L4 component so the
 // workflow (L5) decides *when* to plan and the component supplies *what* planning means. The agent may
@@ -6,8 +7,9 @@ import type { Component, LayeredComponents } from "../arc_layered_components.ts"
 // never resurrects a retired or revised lineage.
 export const METHOD_SKILL_NAME = "method_loop";
 export const METHOD_SKILL_SUMMARY = "Evidence-first loop: keep rival explanations visible, let one observation separate them, state the expectation before acting";
-// Matches exactly the default workflow's plan stage: no usable hypothesis yet, or progress stalled.
-export const METHOD_SKILL_WHEN = "hypotheses<1 || no_progress>=1";
+// The default workflow's plan gate: no usable hypothesis yet, or progress stalled. One source of
+// truth for both the workflow gate and this component's trigger, so they cannot drift apart.
+export const METHOD_SKILL_WHEN = PLAN_GATE.whenExpr;
 export const METHOD_SKILL_BODY = `Plan with evidence, not with the first plausible story.
 
 1. Split the situation: what the observations settle, what they still leave open, which controls or inputs you can vary, which constraints must hold, and the criterion that tells you a step worked.

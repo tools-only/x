@@ -699,7 +699,7 @@ const allowedActionOps = [
   ...(carrierEnabled("subagent") && request.allow_consult !== false ? ["consult"] : []),
 ];
 const actionExamples = [
-  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5","role":"invariant|sensor|probe|preflight|checker|digest","when":"invalid_streak>=1","readonly":true}]}}. For revise, "edits":[{"find":"unique old text","replace":"new text"}] replaces body/workflow_patch. "role"/"readonly" are optional for tools, "when" is optional for skills/prompts, and restore requires version.',
+  'Change components during this task or review: {"action":{"op":"reflect_component","changes":[{"op":"add|revise|retire|restore","kind":"memory|skill|prompt|tool|subagent|orchestration","name":"component_name","body":"...","summary":"...","layer":"L1..L5","role":"invariant|sensor|probe|preflight|checker|digest","when":"invalid_streak>=1","readonly":true}]}}. For revise, "edits":[{"find":"unique old text","replace":"new text"}] replaces body. A revise of the active orchestration may instead pass "workflow_patch":{"planMethod":"...","planWhenHypothesesBelow":1,"maxRepairSteps":1,"evolveOn":[...]} to change one WORKFLOW_CONFIG key (planMethod is the plan-stage method text). "role"/"readonly" are optional for tools, "when" is optional for skills/prompts, and restore requires version.',
   ...(evidenceEnabled ? ['Read public run evidence: {"action":{"op":"read_process_evidence","source":"process","offset":0,"limit":5}}. Sources: process (actions, receipts, exposures, publications, requests), public (evaluations and failures), feedback (complete latest receipt including action_receipts), candidate (source and parent diff chunks; failed_candidate when present), components (exact version/result associations, not causal effects). Offsets are record indices; next_offset continues the page. No arbitrary file access.'] : []),
   ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
     action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
@@ -709,7 +709,7 @@ const actionExamples = [
   ...(request.op === "propose" && carrierEnabled("skill")
     ? ['Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}}.'] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? ['Consult an active subagent (supports optional Harness slices memories/skills/tools/readonly_verify): {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?","memories":[],"skills":[],"tools":[]}}.'] : []),
+    ? ['Delegate a bounded investigation: {"action":{"op":"consult","name":"reviewer","question":"Which experiment would distinguish the hypotheses?","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.'] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -736,7 +736,7 @@ const decisionFacts = [
   `completion_verified=${objectiveCompletion.verified} (${objectiveCompletion.reason})`,
 ].join("; ");
 const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
-  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and patch L5 workflow when control flow needs adjustment."
+  ? "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and treat the plan-stage method (WORKFLOW_CONFIG.planMethod) and the stage order (L5 workflow) as editable when the method, not the candidate, is what fails."
   : "";
 const system = request.op === "propose"
   ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\nWhen the Python workspace is available, run a small local experiment against the current candidate and public metrics before submitting: state a falsifiable expectation, compare observed results, and use that evidence to choose the smallest next edit.`
@@ -772,7 +772,7 @@ ${carrierGuide}
 
 Evolution path:
 Trace a concrete process or deliverable-quality gap to a specific harness layer/carrier, apply the smallest change that enters the next attempt's active loop, and state how subsequent evaluator feedback will confirm or refute it.
-The workflow (L5) is where the method lives: routing a capability into the stage that acts on it is a workflow edit, so prefer patching the active workflow when a capability exists but the loop never reaches it. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
+The workflow (L5) is where the method lives: routing a capability into the stage that acts on it is a workflow edit, so prefer patching the active workflow when a capability exists but the loop never reaches it. The plan-stage method text is WORKFLOW_CONFIG.planMethod, so a better method is one workflow_patch key, not a rewrite. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
 
 Effect review:
 Compare candidate validity, sub-metric and primary score gains (paired relative scores when available), component adoption (shown -> invoked -> changed action), and total effort to verify whether prior harness changes helped or should be revised/restored.`;
@@ -1013,7 +1013,10 @@ function checkpointHistory() {
 }
 let recoverySubmission = false;
 let workflowStepEffort: "low" | "high" | undefined;
+let activeWorkflowAbort: AbortSignal | undefined;
 async function callModel(input: typeof messages, scope: string = owner, signal?: AbortSignal) {
+  signal = signal ?? activeWorkflowAbort;
+  if (signal?.aborted) throw Error("workflow aborted");
   checkpointHistory();
   let response: { status: number; text: string };
   const retryCount = scope === "compaction" ? 0 : Math.max(0, request.retries ?? 0);
@@ -1422,7 +1425,7 @@ async function runConsultSlice(opts: {
   skills?: string[];
   tools?: string[];
   readonlyVerify?: boolean;
-}): Promise<Record<string, unknown>> {
+}, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const item = components.current("subagent", String(opts.name));
   if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") return { error: "subagent unavailable" };
   if (activeUse && !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) {
@@ -1463,7 +1466,7 @@ async function runConsultSlice(opts: {
     { role: "system", content: consultSystem },
     { role: "user", content: `${request.task}${codeSnippet}${sliceBlock}\nObjective evaluator history: ${JSON.stringify(publicHistory.slice(-8).map(({ valid, score, metrics, validation_diagnostic, error, kind }) => ({ valid, score, metrics, validation_diagnostic, error, kind })))}\nLatest objective feedback: ${JSON.stringify({ valid: request.feedback?.valid, score: request.feedback?.score, metrics: request.feedback?.metrics, validation_diagnostic: request.feedback?.validation_diagnostic, model_failure: request.model_failure })}\nQuestion: ${String(opts.question).slice(0, 500)}\nOutput: (1) one or two competing explanations; (2) a minimal single-factor distinguishing test; (3) predicted observations.` },
   ];
-  let answer = await callModel(consultMessages, "consult");
+  let answer = await callModel(consultMessages, "consult", signal);
   consults++;
   let verificationReceipt: Record<string, unknown> | undefined;
   if (allowEmpiricalProbe) {
@@ -1484,6 +1487,15 @@ async function runConsultSlice(opts: {
       if (modelCalls + 2 > modelCallLimit) {
         verificationReceipt = { skipped: true, reason: "model call budget reserved for parent submission" };
       } else {
+        // Keep the probe source as a citable artifact: the parent reads the conclusion, but the
+        // program that produced it must outlive the isolated context that wrote it.
+        let probeRef: string | undefined;
+        try {
+          const probeDir = join(request.root, "harness", "consult_probes");
+          mkdirSync(probeDir, { recursive: true });
+          probeRef = join("harness", "consult_probes", `${requestId}-${consults}.py`);
+          writeFileSync(join(request.root, probeRef), probeCode);
+        } catch { probeRef = undefined; }
         try {
           // Keep the child probe away from the parent's persistent scratch and Python namespace.
           const scratch = mkdtempSync(join(tmpdir(), "harness-consult-"));
@@ -1504,7 +1516,7 @@ async function runConsultSlice(opts: {
           } finally {
             rmSync(scratch, { recursive: true, force: true });
           }
-          verificationReceipt = { ...evaluated.result, metrics: evaluated.metrics };
+          verificationReceipt = { ...evaluated.result, metrics: evaluated.metrics, ...(probeRef ? { probe_ref: probeRef } : {}) };
           evolutionSystem.control.afterToolCall(
             { name: `consult:${item.name}:python_eval`, op: "python_eval", isLocalVerification: true },
             { ok: !evaluated.result.error, error: evaluated.result.error ? String(evaluated.result.error) : undefined },
@@ -1514,7 +1526,7 @@ async function runConsultSlice(opts: {
         }
         consultMessages.push(
           { role: "assistant", content: rawReply },
-          { role: "user", content: `Read-only python_eval verification receipt:\n${JSON.stringify(verificationReceipt)}\n\nNow provide your final evidence-backed verdict concisely without requesting another tool call.` },
+          { role: "user", content: `Read-only python_eval verification receipt:\n${JSON.stringify(verificationReceipt)}\n\nReturn the conclusion only, in this order: (1) the question and what the probe changed or measured; (2) the key observation that came out; (3) what this check did not cover; (4) the probe reference. State whether the observation separates the competing explanations; the parent decides what to conclude and whether any hypothesis is settled. Do not request another tool call.` },
         );
         answer = await callModel(consultMessages, "consult");
       }
@@ -1967,17 +1979,23 @@ async function executeModelTurnLoop(): Promise<void> {
 let workflowOps: unknown[] | undefined;
 const useProposeWorkflow = request.op === "propose" && (request.use_workflow === true || !activeWorkflow.isDefault);
 if (useProposeWorkflow) {
+  // A workflow that times out must not leave a step still writing receipts and
+  // events into this request's log after the request itself has replied; the
+  // model calls it makes carry the abort signal and refuse to start once set.
   const wfRes = await evolutionSystem.runWorkflow("solveStep", {
     noProgressStreak: state.noProgress ?? 0,
     handlers: {
-      step: async stepOpts => {
+      step: async (stepOpts, signal) => {
+        // Without this, a timed-out workflow's step would keep calling the model
+        // and writing receipts after the request replied, corrupting the log.
+        activeWorkflowAbort = signal ?? undefined;
         workflowStepEffort = stepOpts.effort;
         const extraBlocks: string[] = [];
         for (const sName of stepOpts.skills ?? []) {
           const item = components.current("skill", sName);
           if (item && admitted(item) && !matchedSkillSet.has(`skill/${item.name}`)) {
             components.recordRead("skill", item.name, 0, Number(state.pass ?? 0));
-            extraBlocks.push(`[WORKFLOW-MOUNTED L3 skill/${item.name} v${item.version}]\n${item.body}`);
+            extraBlocks.push(`[WORKFLOW-MOUNTED ${item.layer ?? "L3"} skill/${item.name} v${item.version}]\n${item.body}`);
           }
         }
         for (const pName of stepOpts.prompts ?? []) {
@@ -2025,8 +2043,9 @@ if (useProposeWorkflow) {
           return { ok: false, error: String(err) };
         }
       },
-      runAgent: async opts => {
-        const res = await runConsultSlice(opts);
+      runAgent: async (opts, signal) => {
+        activeWorkflowAbort = signal ?? activeWorkflowAbort;
+        const res = await runConsultSlice(opts, signal);
         return res.error ? { ok: false, error: String(res.error), value: res } : { ok: true, value: res };
       },
       evolve: async opts => {
@@ -2046,6 +2065,9 @@ if (useProposeWorkflow) {
     },
   });
   workflowOps = wfRes.ops;
+  // The workflow's lifecycle controller aborts once it settles, so drop the
+  // stale signal; later model calls in this request must not inherit it.
+  activeWorkflowAbort = undefined;
   if (wfRes.value && typeof wfRes.value === "object" && (wfRes.value as { ok?: boolean }).ok === false) {
     const failure = String((wfRes.value as { error?: unknown }).error ?? "workflow rejected submission");
     state.lastWorkingTrace = extractWorkingTrace(evolutionSystem.continuity.snapshot().unitId, output.decision,

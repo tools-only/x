@@ -8,8 +8,21 @@ import type { WorldStateSnapshot } from "./world_state.ts";
 import type { AgentOptions, EvolveOptions, SettleOutcome, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
 
 const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
+/** Default decision-point method text; WORKFLOW_CONFIG.planMethod overrides it with a one-key patch. */
+export const PLAN_METHOD_FALLBACK = "Late acceptance is not evidence: state the competing explanations the observed evidence still allows, the one observation that separates them now, and the result you expect from this step as a single line starting with EXPECTING:. Then submit what that plan calls for.";
+/**
+ * Stated at the same decision point so the two non-obvious moves are reachable without a stall:
+ * isolated research delegation (ReAct decides, the isolated subagent carries the trace) and a
+ * control-flow edit (the stage order, not the candidate, is the obstacle).
+ */
+export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1) Delegate the separating observation to a subagent when producing it needs a computation, a comparison, or a check that would clutter this loop: its receipt returns the conclusion rather than its trace, so continue from that conclusion. (2) When the obstacle is the stage order rather than the current candidate, publish a workflow edit; it steers the next request.";
 const WORKFLOW_CONFIG_END = "// __WORKFLOW_CONFIG_END__";
 const WORKFLOW_EVENTS = ["invalid", "contradiction", "no_progress", "improved", "model_failure"];
+/**
+ * Single source for the default plan gate: the workflow's `planWhenHypothesesBelow`/`no_progress>=1`
+ * expression and the seeded method component's `when` are the same condition, not two copies.
+ */
+export const PLAN_GATE = { whenExpr: "hypotheses<1 || no_progress>=1", hypothesesBelow: 1, noProgressAtLeast: 1 } as const;
 
 export function applyWorkflowPatch(baseSource: string, patch: Record<string, unknown>): string {
   const start = baseSource.indexOf(WORKFLOW_CONFIG_START);
@@ -25,11 +38,12 @@ export function applyWorkflowPatch(baseSource: string, patch: Record<string, unk
       || ["consultOnInvalid", "consultOnNoProgress", "autoMountSkills"].includes(key) && typeof value === "boolean"
       || key === "stepEffort" && ["low", "high", null].includes(value as string | null)
       || key === "planWhenHypothesesBelow" && (value === null || Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 5)
+      || key === "planMethod" && (value === null || typeof value === "string" && value.length <= 600)
       || key === "evolveOn" && Array.isArray(value) && value.every(event => WORKFLOW_EVENTS.includes(event))) {
       current[key] = value;
     } else throw Error(`invalid workflow patch: ${key}`);
   }
-  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
+  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
 }
 
 export type CompiledWorkflow = {
@@ -50,9 +64,9 @@ export type WorkflowSnapshot = {
 export type RpcHandlerResult = { ok: boolean; value?: unknown; error?: string };
 
 export type WorkflowHandlers = {
-  step?: (options: StepOptions) => Promise<RpcHandlerResult> | RpcHandlerResult;
+  step?: (options: StepOptions, signal?: AbortSignal) => Promise<RpcHandlerResult> | RpcHandlerResult;
   runTool?: (input: { name: string; args: Record<string, unknown> }) => Promise<RpcHandlerResult> | RpcHandlerResult;
-  runAgent?: (input: AgentOptions & { name: string }) => Promise<RpcHandlerResult> | RpcHandlerResult;
+  runAgent?: (input: AgentOptions & { name: string }, signal?: AbortSignal) => Promise<RpcHandlerResult> | RpcHandlerResult;
   evolve?: (options: EvolveOptions) => Promise<RpcHandlerResult> | RpcHandlerResult;
   submit?: (payload: unknown) => Promise<RpcHandlerResult> | RpcHandlerResult;
 };
@@ -68,22 +82,28 @@ export const DEFAULT_WORKFLOW_V0 = `// ${WORKFLOW_FORMAT}
 import type { SettleOutcome, WorkflowCtx } from "@harness/workflow";
 
 // __WORKFLOW_CONFIG_START__
-const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true,"planWhenHypothesesBelow":1};
+const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true,"planWhenHypothesesBelow":${PLAN_GATE.hypothesesBelow},"planMethod":null};
 // __WORKFLOW_CONFIG_END__
 
 export async function solveStep(ctx: WorkflowCtx) {
   const st = ctx.state();
-  const skills = WORKFLOW_CONFIG.autoMountSkills ? ctx.matched("skill") : [];
-  const prompts = ctx.matched("prompt");
 
   // Stage P: when the evidence base carries no usable hypothesis, or progress stalled, plan first.
-  // The stage is a workflow decision (L5), not agent discretion; the plan content itself comes from
-  // mounted L4 method components, so this line only states the output contract.
+  // The stage is a workflow decision (L5), not agent discretion; its method text is the single
+  // patchable slot WORKFLOW_CONFIG.planMethod, and mounted L4 method components elaborate it.
   const planBelow = WORKFLOW_CONFIG.planWhenHypothesesBelow;
-  const needsPlan = planBelow !== null && (st.hypothesisIds.length < planBelow || st.noProgressStreak >= 1);
+  const needsPlan = planBelow !== null && (st.hypothesisIds.length < planBelow || st.noProgressStreak >= ${PLAN_GATE.noProgressAtLeast});
+  // The plan stage mounts every method component (layer L4) whether or not its when clause matches
+  // now: a published method must reach the next decision point without the author also writing a trigger.
+  const methodSkills = ctx.components("skill").filter(item => item.layer === "L4").map(item => item.name);
+  const skills = WORKFLOW_CONFIG.autoMountSkills
+    ? [...new Set([...ctx.matched("skill"), ...(needsPlan ? methodSkills : [])])]
+    : [];
+  const prompts = ctx.matched("prompt");
+  const planInstruction = "Plan stage. " + (WORKFLOW_CONFIG.planMethod ?? ${JSON.stringify(PLAN_METHOD_FALLBACK)}) + "\\n" + ${JSON.stringify(PLAN_DECISION_ENTRIES)};
 
   let draft = needsPlan
-    ? await ctx.step({ skills, prompts, effort: "high", instruction: "Plan stage. Late acceptance is not evidence: state the competing explanations the observed evidence still allows, the one observation that separates them now, and the result you expect from this step as a single line starting with EXPECTING:. Then submit what that plan calls for." })
+    ? await ctx.step({ skills, prompts, effort: "high", instruction: planInstruction })
     : await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
   if (!draft.ok) return draft;
 
@@ -168,55 +188,65 @@ export async function executeWorkflow(options: {
   const ops: WorkflowOpRecord[] = [];
   let submittedPayload: unknown = undefined;
   let hasSubmitted = false;
+  const lifecycle = new AbortController();
+  const inflight = new Set<Promise<unknown>>();
 
-  const dispatchRpc = async (op: string, args: Record<string, unknown>): Promise<RpcHandlerResult> => {
+  const dispatchRpc = (op: string, args: Record<string, unknown>): Promise<RpcHandlerResult> => {
     if (ops.length >= maxOps) {
-      return { ok: false, error: `workflow op budget exceeded (${maxOps})` };
+      return Promise.resolve({ ok: false, error: `workflow op budget exceeded (${maxOps})` });
     }
     const started = Date.now();
-    let res: RpcHandlerResult;
-    try {
-      if (op === "step") {
-        res = options.handlers.step ? await options.handlers.step((args ?? {}) as StepOptions) : { ok: false, error: "step handler unavailable" };
-      } else if (op === "runTool") {
-        const name = String(args?.name ?? "");
-        const toolArgs = (args?.args && typeof args.args === "object" && !Array.isArray(args.args))
-          ? (args.args as Record<string, unknown>) : {};
-        res = options.handlers.runTool
-          ? await options.handlers.runTool({ name, args: toolArgs })
-          : { ok: false, error: "runTool handler unavailable" };
-      } else if (op === "runAgent") {
-        const name = String(args?.name ?? "");
-        res = options.handlers.runAgent
-          ? await options.handlers.runAgent({ ...(args as AgentOptions), name })
-          : { ok: false, error: "runAgent handler unavailable" };
-      } else if (op === "evolve") {
-        res = options.handlers.evolve
-          ? await options.handlers.evolve((args ?? {}) as EvolveOptions)
-          : { ok: true, value: { scheduled: true, ...args } };
-      } else if (op === "submit") {
-        hasSubmitted = true;
-        submittedPayload = args?.payload;
-        res = options.handlers.submit
-          ? await options.handlers.submit(args?.payload)
-          : { ok: true, value: args?.payload ?? null };
-      } else {
-        res = { ok: false, error: `unsupported workflow op: ${op}` };
+    const run = async (): Promise<RpcHandlerResult> => {
+      let res: RpcHandlerResult;
+      try {
+        if (op === "step") {
+          res = options.handlers.step
+            ? await options.handlers.step((args ?? {}) as StepOptions, lifecycle.signal)
+            : { ok: false, error: "step handler unavailable" };
+        } else if (op === "runTool") {
+          const name = String(args?.name ?? "");
+          const toolArgs = (args?.args && typeof args.args === "object" && !Array.isArray(args.args))
+            ? (args.args as Record<string, unknown>) : {};
+          res = options.handlers.runTool
+            ? await options.handlers.runTool({ name, args: toolArgs })
+            : { ok: false, error: "runTool handler unavailable" };
+        } else if (op === "runAgent") {
+          const name = String(args?.name ?? "");
+          res = options.handlers.runAgent
+            ? await options.handlers.runAgent({ ...(args as AgentOptions), name }, lifecycle.signal)
+            : { ok: false, error: "runAgent handler unavailable" };
+        } else if (op === "evolve") {
+          res = options.handlers.evolve
+            ? await options.handlers.evolve((args ?? {}) as EvolveOptions)
+            : { ok: true, value: { scheduled: true, ...args } };
+        } else if (op === "submit") {
+          hasSubmitted = true;
+          submittedPayload = args?.payload;
+          res = options.handlers.submit
+            ? await options.handlers.submit(args?.payload)
+            : { ok: true, value: args?.payload ?? null };
+        } else {
+          res = { ok: false, error: `unsupported workflow op: ${op}` };
+        }
+      } catch (error) {
+        res = { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
-    } catch (error) {
-      res = { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
-    const normalized: RpcHandlerResult = {
-      ok: Boolean(res?.ok),
-      ...(res?.value !== undefined ? { value: res.value } : {}),
-      ...(res?.error ? { error: String(res.error) } : {}),
+      const normalized: RpcHandlerResult = {
+        ok: Boolean(res?.ok),
+        ...(res?.value !== undefined ? { value: res.value } : {}),
+        ...(res?.error ? { error: String(res.error) } : {}),
+      };
+      ops.push({ op, ok: normalized.ok, ...(normalized.error ? { error: normalized.error } : {}), elapsedMs: Date.now() - started });
+      return normalized;
     };
-    ops.push({ op, ok: normalized.ok, ...(normalized.error ? { error: normalized.error } : {}), elapsedMs: Date.now() - started });
-    return normalized;
+    const pending = run();
+    inflight.add(pending);
+    void pending.finally(() => inflight.delete(pending));
+    return pending;
   };
 
-  const value = await new Promise<unknown>((resolve, reject) => {
-    if (options.signal?.aborted) return reject(Error("workflow aborted"));
+  const value = await new Promise<unknown>((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted) return rejectPromise(Error("workflow aborted"));
     const worker = new Worker(new URL("../layered_orchestration_worker.ts", import.meta.url), {
       workerData: {
         op: "run_workflow",
@@ -235,7 +265,15 @@ export async function executeWorkflow(options: {
       done = true;
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
-      void worker.terminate().then(() => (error ? reject(error) : resolve(result)));
+      // Stop in-flight handlers before replying: a stale step/probe that keeps
+      // running after the workflow settles would keep mutating shared run state
+      // (event log, receipts) while the next request is already underway.
+      lifecycle.abort();
+      const settle = () => { if (error) rejectPromise(error); else resolvePromise(result); };
+      const pending = Promise.allSettled([...inflight]);
+      const drainCap = setTimeout(settle, 5000);
+      void pending.then(() => { clearTimeout(drainCap); settle(); });
+      void worker.terminate();
     };
     const abort = () => finish(Error("workflow aborted"));
     const timer = setTimeout(() => finish(Error("workflow timeout")), timeoutMs);
@@ -243,6 +281,7 @@ export async function executeWorkflow(options: {
     worker.once("error", error => finish(error instanceof Error ? error : Error(String(error))));
     worker.once("exit", code => { if (!done) finish(Error(`workflow worker exited ${code}`)); });
     worker.on("message", (msg: { type?: string; callId?: number; op?: string; args?: Record<string, unknown>; value?: unknown; error?: string }) => {
+      if (done) return;
       if (options.signal?.aborted) return abort();
       if (msg?.type === "rpc" && typeof msg.callId === "number") {
         void dispatchRpc(String(msg.op ?? ""), msg.args ?? {}).then(rpcResult => {
