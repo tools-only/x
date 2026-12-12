@@ -28,7 +28,9 @@ test("author orchestration controls review cadence, revisions, restoration and b
       return JSON.parse(readFileSync(join(root, `sync-${sequence}.json`), "utf8"));
     };
     assert.equal((await settle(1)).adapt_due, false);
-    assert.equal((await settle(2)).adapt_due, true);
+    const boundary2 = await settle(2);
+    assert.equal(boundary2.adapt_due, true);
+    assert.equal(boundary2.adapt_timeout_seconds, 60);
     let calls = 0;
     await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
       streamSimple: () => ({ result: async () => { calls++; return { stopReason: "toolUse", usage: {}, content: [
@@ -46,7 +48,9 @@ test("author orchestration controls review cadence, revisions, restoration and b
     assert.equal((await settle(5)).adapt_due, true);
     await publish("adapt_every: 0", "redefine");
     await tools.get("reflect_component").execute("", { op: "retire", kind: "orchestration", name: "routine" });
-    assert.equal((await settle(6)).adapt_due, true);
+    const boundary6 = await settle(6);
+    assert.equal(boundary6.adapt_due, true);
+    assert.equal(boundary6.adapt_timeout_seconds, 600);
     await publish("adapt_every: 0\nadapt_on_failure: true", "redefine");
     assert.equal((await settle(7, "rejected")).adapt_due, true);
     await publish("adapt_every: 0\nadapt_on_failure: false", "redefine");
@@ -212,6 +216,10 @@ test("ADAPT receives complete public events through the settled boundary", async
     assert.equal(dossiers[1].process_evidence.open_findings[0].version, 1);
     assert.equal(dossiers[1].process_evidence.resources.task.input_tokens, 50);
     assert.equal(dossiers[1].process_evidence.resources.adapt.usage_complete, false);
+    assert.deepEqual(dossiers[0].decision_facts, { reviews_completed: 0, reviews_with_changes: 0,
+      consecutive_reviews_without_change: 0, consecutive_failed_public_receipts: 0, open_findings_without_followup_check: 0 });
+    assert.deepEqual(dossiers[1].decision_facts, { reviews_completed: 1, reviews_with_changes: 0,
+      consecutive_reviews_without_change: 1, consecutive_failed_public_receipts: 0, open_findings_without_followup_check: 1 });
     assert.doesNotMatch(JSON.stringify(dossiers), /private reasoning marker/);
     assert.doesNotMatch(JSON.stringify(dossiers[1]), /unsynchronized query/);
     assert.doesNotMatch(JSON.stringify(dossiers), /hidden-score-marker/);

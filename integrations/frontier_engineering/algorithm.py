@@ -93,6 +93,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
         if evolution_arm not in evolution_arms:
             raise ValueError(f"unknown evolution_arm: {evolution_arm}")
         allowed_evolution_layers = evolution_arms[evolution_arm]
+        archive: list[dict[str, Any]] = []
+        controls: dict[str, Any] = {}
+        policy_evolution: dict[str, Any] | None = None
+        last_evolution_index = -1
+        no_progress_streak = 0
 
         def remaining_wall_ms() -> int | None:
             if not math.isfinite(max_wall_seconds):
@@ -131,18 +136,38 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 "relative_score": float(metrics.get("combined_score", 0)) / reference if valid and reference > 0 else None}
             return result, metrics, comparison
 
-        for index in range(iterations + 1):
+        max_consecutive_failures = max(1, int(self.cfg.algorithm.get("max_consecutive_failures", 3)))
+        consecutive_failures = 0
+        index = -1
+        while evaluated_candidates < iterations or index < 0:
+            if consecutive_failures >= max_consecutive_failures:
+                stop_reason = "consecutive_failures_exhausted"
+                break
+            index += 1
             if time.monotonic() - started_at >= max_wall_seconds:
                 stop_reason = "wall_budget_exhausted"
                 break
             candidate = initial_copy if index == 0 else candidates / f"candidate_{index:03d}{initial.suffix}"
             proposal: dict[str, Any] = {}
             if index:
+                parent = best_path
+                selection = controls.get("parentSelection", "best")
+                if selection == "root":
+                    parent = initial_copy
+                elif selection == "diverse" and archive:
+                    alternatives = [entry for entry in archive if Path(entry["path"]) != best_path]
+                    if alternatives:
+                        parent = Path(max(alternatives, key=lambda entry: entry["score"])["path"])
+                elif isinstance(selection, str) and any(Path(entry["path"]).stem == selection for entry in archive):
+                    parent = next(Path(entry["path"]) for entry in archive if Path(entry["path"]).stem == selection)
                 payload = {
                     "op": "propose", "root": str(output), "task": context,
-                    "code": best_path.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "code": parent.read_text(encoding="utf-8"), "history": history.read_text(encoding="utf-8")[-8000:],
+                    "edit_mode": controls.get("editMode"),
                     "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
-                    "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                    "max_tokens": int(self.cfg.llm.max_tokens),
+                    "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
+                    "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                     "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
                     "json_response": bool(self.cfg.llm.get("json_response", False)),
                     "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
@@ -162,20 +187,50 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 except RuntimeError as error:
                     calls, recorded_usage = account_attempt()
                     failed_model_calls += 1
+                    consecutive_failures += 1
                     with history.open("a", encoding="utf-8") as sink:
                         sink.write(json.dumps({"kind": "model_failure", "iteration": index,
                             "operation": "propose", "error": str(error)[-2000:], "model_calls": model_calls,
                             "attempt_calls": calls, "usage": recorded_usage}) + "\n")
                     continue
-                account_attempt()
+                calls, recorded_usage = account_attempt()
+                if proposal.get("error"):
+                    failed_model_calls += 1
+                    consecutive_failures += 1
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "protocol_failure", "iteration": index,
+                            "operation": "propose", "error": proposal["error"],
+                            "receipts": proposal.get("receipts", []), "model_calls": model_calls,
+                            "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
+                    continue
                 code = proposal.get("code")
                 if not isinstance(code, str) or not code.strip():
-                    raise RuntimeError(f"candidate {index}: model did not return code")
+                    failed_model_calls += 1
+                    consecutive_failures += 1
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "protocol_failure", "iteration": index,
+                            "operation": "propose", "error": "model did not return code", "model_calls": model_calls,
+                            "attempt_calls": calls, "usage": recorded_usage}) + "\n")
+                    continue
+                consecutive_failures = 0
                 candidate.write_text(code, encoding="utf-8")
+
+            precheck_error = ""
+            if index and controls.get("precheckTools"):
+                try:
+                    checked = self._runtime({"op": "precheck", "root": str(output),
+                        "code": candidate.read_text(encoding="utf-8"),
+                        "precheck_tools": controls["precheckTools"], "prime_p1": prime["prime_p1"]}, model_env)
+                    precheck_error = str(checked.get("error", ""))
+                except RuntimeError as error:
+                    precheck_error = str(error)[-500:]
 
             if hashlib.sha256(initial_copy.read_bytes()).hexdigest() != initial_hash:
                 raise RuntimeError("initial program changed during the experiment")
-            result, metrics, comparison = await paired_score(candidate)
+            if precheck_error:
+                result, metrics, comparison = None, {"valid": 0, "combined_score": 0}, {}
+            else:
+                result, metrics, comparison = await paired_score(candidate)
             if index:
                 evaluated_candidates += 1
             diagnostic = ""
@@ -194,9 +249,30 @@ class CognitiveHarnessAlgorithm(Algorithm):
             if improved:
                 best_score, best_path = relative_score, candidate
                 best_metrics = metrics
-            event = {"iteration": index, "candidate": str(candidate), "valid": valid,
+            if valid and relative_score is not None and math.isfinite(relative_score):
+                archive.append({"path": str(candidate), "score": relative_score,
+                    "parent": str(parent) if index else None})
+            no_progress_streak = 0 if improved else no_progress_streak + 1
+            # Public scalar metrics only: bound size at the evaluator boundary.
+            public_metrics: dict[str, Any] = {}
+            for name, value in metrics.items():
+                if not isinstance(name, str) or len(name) > 128:
+                    continue
+                if value is not None and not isinstance(value, (str, int, float, bool)):
+                    continue
+                if isinstance(value, float) and not math.isfinite(value):
+                    continue
+                if isinstance(value, str) and len(value) > 512:
+                    continue
+                entry = {**public_metrics, name: value}
+                if len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) <= 4096:
+                    public_metrics = entry
+                if len(public_metrics) >= 64:
+                    break
+            event = {"metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
-                     "validation_diagnostic": diagnostic, "paired": comparison,
+                     "validation_diagnostic": precheck_error or diagnostic, "paired": comparison,
+                     "parent": str(parent) if index else None,
                      "score": score if math.isfinite(score) else None, "best_score": best_score, "improved": improved, "model_calls": model_calls,
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
@@ -208,28 +284,60 @@ class CognitiveHarnessAlgorithm(Algorithm):
             print(json.dumps(event, ensure_ascii=False, default=str))
 
             feedback = dict(event)
-            feedback["metrics"] = metrics
+            feedback["relative_score"] = relative_score
+            feedback["paired_evaluation"] = paired_evaluation
             if artifacts is not None:
                 feedback["artifacts"] = artifacts
-            evolution_payload = {"op": "evolve" if index < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
+            llm_timeout = float(self.cfg.llm.get("timeout", 60))
+            evolution_timeout = float(self.cfg.algorithm.get("evolution_timeout", max(llm_timeout, 300.0)))
+            evolution_payload = {"op": "evolve" if evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and model_calls < budget else "settle", "root": str(output), "task": context,
                                "feedback": feedback, "history": history.read_text(encoding="utf-8")[-8000:],
                                "model": str(self.cfg.llm.model), "api_base": str(self.cfg.llm.api_base),
-                               "max_tokens": int(self.cfg.llm.max_tokens), "temperature": float(self.cfg.llm.get("temperature", 0.7)),
+                               "max_tokens": int(self.cfg.llm.max_tokens),
+                               "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
+                               "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                                "reasoning_effort": self.cfg.llm.get("reasoning_effort"),
                                "json_response": bool(self.cfg.llm.get("json_response", False)),
-                               "timeout_ms": int(float(self.cfg.llm.get("timeout", 60)) * 1000),
+                               "timeout_ms": int(evolution_timeout * 1000),
                                "retries": int(self.cfg.llm.get("retries", 3)),
                                "retry_delay_ms": int(float(self.cfg.llm.get("retry_delay", 5)) * 1000),
                                "max_wall_ms": remaining_wall_ms(),
                                "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                                "max_consults_per_evolution": int(self.cfg.algorithm.get("max_consults_per_evolution", 1)),
+                               "allow_consult": controls.get("allowConsult", True),
                                "allowed_evolution_layers": allowed_evolution_layers,
                                **prime,
                                "remaining_model_calls": budget - model_calls,
-                               "pass_result": {"pass": index + 1, "max_iterations": iterations, "executed": 1,
+                               "pass_result": {"pass": evaluated_candidates + 1, "max_iterations": iterations, "executed": 1,
                                    "new_states": int(improved), "failures": int(not valid), "surprises": 0,
                                    "completed": bool(metrics.get("completed", False)), "no_progress": not improved,
-                                   "facts": [f"candidate={candidate.name}", f"valid={valid}", f"score={score}"]}}
+                                   "facts": [f"candidate={candidate.name}", f"valid={valid}", f"score={score}", "metrics=" + json.dumps(public_metrics, ensure_ascii=False)]}}
+            # Settle the scored unit before deciding whether the next review is worth a model call.
+            settled = self._runtime({**evolution_payload, "op": "settle",
+                "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
+            domain_policy = settled.get("domain_policy")
+            if isinstance(domain_policy, dict):
+                controls = domain_policy.get("controls") or {}
+                policy_evolution = domain_policy.get("evolution")
+                with history.open("a", encoding="utf-8") as sink:
+                    sink.write(json.dumps({"kind": "domain_policy", "after_iteration": index,
+                        "source": domain_policy.get("source"), "version": domain_policy.get("version"),
+                        "controls": controls, "evolution": policy_evolution}) + "\n")
+            else:
+                controls = {}
+                policy_evolution = None
+            if policy_evolution is not None:
+                interval = policy_evolution.get("everyNUnits", 1)
+                events = policy_evolution.get("onEvents") or []
+                wake = (not valid and "invalid" in events or
+                    no_progress_streak >= 2 and "no_progress" in events or
+                    budget - model_calls <= 2 and "budget_low" in events)
+                due = interval > 0 and evaluated_candidates - last_evolution_index >= interval or wake
+                if not due or policy_evolution.get("maxRounds") == 0:
+                    evolution_payload["op"] = "settle"
+            evolution_payload["allow_consult"] = controls.get("allowConsult", True)
+            if evolution_payload["op"] == "settle":
+                continue
             evolution_round = 0
             while True:
                 evolution_payload["remaining_model_calls"] = budget - model_calls
@@ -251,10 +359,20 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     state["recovery"] = str(error)[:200]
                     state_path.parent.mkdir(parents=True, exist_ok=True)
                     state_path.write_text(json.dumps(state), encoding="utf-8")
-                    self._runtime({**evolution_payload, "op": "settle"}, model_env)
+                    self._runtime({**evolution_payload, "op": "settle",
+                        "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
                     break
                 if evolution_payload["op"] == "evolve":
-                    account_attempt()
+                    calls, recorded_usage = account_attempt()
+                    last_evolution_index = evaluated_candidates
+                    if evolution.get("error"):
+                        failed_model_calls += 1
+                        with history.open("a", encoding="utf-8") as sink:
+                            sink.write(json.dumps({"kind": "protocol_failure", "iteration": index,
+                                "operation": "evolve", "error": evolution["error"],
+                                "receipts": evolution.get("receipts", []), "model_calls": model_calls,
+                                "attempt_calls": calls, "usage": recorded_usage}, ensure_ascii=False) + "\n")
+                        break
                 if "loop" in evolution:
                     evolution_round += 1
                     loop = evolution["loop"]
@@ -266,12 +384,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
                             "components_shown": evolution.get("shown"), "components_used": evolution.get("used"),
                             "action_receipts": evolution.get("receipts"), "projected_reasoning_chars": evolution.get("projected_chars", 0),
                             "usage": evolution.get("usage")}, ensure_ascii=False, default=str) + "\n")
-                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0):
+                if not evolution.get("continue_evolution") or model_calls >= budget or (remaining_wall_ms() is not None and remaining_wall_ms() <= 0) or (
+                        policy_evolution and evolution_round >= policy_evolution.get("maxRounds", 10000)):
                     break
                 evolution_payload["history"] = history.read_text(encoding="utf-8")[-8000:]
 
-        if evaluated_candidates < iterations and stop_reason == "iterations_exhausted":
-            stop_reason = "iterations_exhausted_with_failures"
         (output / "result.json").write_text(json.dumps({"best_candidate": str(best_path),
             "best_score": best_score, "best_metrics": best_metrics, "model_calls": model_calls,
             "evolution_arm": evolution_arm,
@@ -286,13 +403,18 @@ class CognitiveHarnessAlgorithm(Algorithm):
     def _runtime(payload: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
         if payload["op"] != "settle":
             (Path(payload["root"]) / "harness" / "runtime-attempt.json").unlink(missing_ok=True)
-        request_timeout = float(payload.get("timeout_ms", 60000)) / 1000
+        default_timeout_ms = 300000 if payload.get("op") == "evolve" else 60000
+        request_timeout = float(payload.get("timeout_ms", default_timeout_ms)) / 1000
         retries = int(payload.get("retries", 0))
         retry_delay = float(payload.get("retry_delay_ms", 5000)) / 1000
         max_turns = max(1, int(payload.get("max_turns", 1)))
-        timeout = (request_timeout * (retries + 1) + retry_delay * retries) * max_turns + 15
+        extra_calls = 1 + (max(0, int(payload.get("max_consults_per_evolution", 1))) if payload.get("op") == "evolve" else 0)
+        call_slots = max_turns + extra_calls
+        if payload.get("remaining_model_calls") is not None:
+            call_slots = min(call_slots, max(1, int(payload["remaining_model_calls"])))
+        timeout = (request_timeout * (retries + 1) + retry_delay * retries) * call_slots + 30
         if payload.get("max_wall_ms") is not None:
-            timeout = min(timeout, float(payload["max_wall_ms"]) / 1000 + 15)
+            timeout = min(timeout, float(payload["max_wall_ms"]) / 1000 + 30)
         try:
             process = subprocess.run(["node", "--experimental-transform-types", str(RUNTIME)],
                 input=json.dumps(payload, default=str), text=True, capture_output=True, env=env,

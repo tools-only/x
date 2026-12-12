@@ -1,0 +1,8 @@
+# Supply a version-pinned Ascend SGLang-Omni image with Qwen3-TTS support.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+WORKDIR /workspace
+COPY integrations/ascend_openrsi_qwen3_tts /workspace/integrations/ascend_openrsi_qwen3_tts
+ENV PYTHONPATH=/workspace
+ENV PYTHONUNBUFFERED=1
+CMD ["bash"]

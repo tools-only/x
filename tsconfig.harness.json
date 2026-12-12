@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "module": "NodeNext",
+    "target": "ES2023",
+    "skipLibCheck": true
+  },
+  "files": [
+    "packages/cognitive-harness/src/index.ts",
+    "demo/arc_layered_extension.ts",
+    "integrations/frontier_engineering/runtime.ts",
+    "integrations/continual_learning_bench/extension.ts"
+  ]
+}

@@ -149,6 +149,61 @@ def test_observe_obeys_author_review_decision(tmp_path, monkeypatch, due):
     assert calls == (["adapt"] if due else [])
 
 
+def test_adapt_after_episode_respects_sync_adapt_timeout_beyond_legacy_cap(tmp_path, monkeypatch):
+    from src.interface import Observation
+    from integrations.continual_learning_bench.qwen_cognitive import system as module
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    instance = module.QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    instance.workspace = tmp_path
+    assert instance.timeout == 600.0
+
+    class FakeKernel:
+        def __init__(self) -> None:
+            self.prompts = []
+
+        def prompt(self, message):
+            self.prompts.append(message)
+            (tmp_path / "adapt-ack.json").write_text('{"ok": true}', encoding="utf-8")
+            return {"success": True}
+
+    kernel = FakeKernel()
+    instance.kernel = kernel
+    monkeypatch.setattr(instance, "_sync_latest_event", lambda _kernel: {"ok": True, "adapt_due": True, "adapt_timeout_seconds": 900})
+    seen_deadlines = []
+
+    def fake_adapt(active_kernel):
+        assert active_kernel is kernel
+        adapt_timeout = instance._pending_adapt_timeout_seconds
+        seen_deadlines.append((adapt_timeout, max(instance.timeout, (adapt_timeout + 30.0) if adapt_timeout else 0.0)))
+        module.QwenCognitiveSystem._adapt_after_episode(instance, active_kernel)
+
+    monkeypatch.setattr(instance, "_adapt_after_episode", fake_adapt)
+    instance.observe(Observation(content="Recorded", instance_complete=True,
+                                 metadata={"action_status": "executed"}), next_query=object())
+    assert seen_deadlines == [(900.0, 930.0)]
+    assert instance._pending_adapt_timeout_seconds is None
+
+    # Verify default minimum deadline exceeds legacy 125s cap even without explicit sync timeout.
+    now = {"t": 1000.0}
+    sleeps = []
+    monkeypatch.setattr(module.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(module.time, "sleep", lambda dt: sleeps.append(dt) or now.__setitem__("t", now["t"] + 1000.0))
+
+    class SlowFakeKernel:
+        def prompt(self, _message):
+            return {"success": True}
+
+    instance.timeout = 120.0
+    instance._pending_adapt_timeout_seconds = None
+    try:
+        module.QwenCognitiveSystem._adapt_after_episode(instance, SlowFakeKernel())
+    except TimeoutError:
+        pass
+    assert sleeps == [0.02]
+
+
 def test_text_only_turn_gets_one_bounded_submission_retry(tmp_path, monkeypatch):
     from pydantic import BaseModel
     from src.interface import Query

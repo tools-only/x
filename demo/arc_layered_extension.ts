@@ -64,7 +64,8 @@ export type LayeredOptions = { scale: number; gridLines: boolean; reminder: bool
   observeLimitPerCycle?: number;
   flags?: { expect?: boolean; graph?: boolean; work?: boolean; model?: boolean; tags?: boolean; claims?: boolean } };
 type Python = Pick<LayeredPython, "init" | "run" | "state" | "close" | "takeMiniReview" | "setMaxActionsPerCall" | "runCompletionCheck">
-  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "setStateToolVersion" | "setPreflightTool" | "setActiveGuards" | "dryRunGuardReplay" | "dryRunCompletionCheck" | "setDeterministicGraphFriction" | "winTransitions" | "componentIdentity" | "setComponentPolicy">>;
+  & { harnessHandler?: LayeredPython["harnessHandler"] }
+  & Partial<Pick<LayeredPython, "gradient" | "capabilitySnapshot" | "syncMemoryChecks" | "validateMemoryChecks" | "memoryCheckStats" | "runtimeTypeCard" | "harnessEnabled" | "toolAvailable" | "setLoopSpec" | "setStateToolVersion" | "setPreflightTool" | "setActiveGuards" | "dryRunGuardReplay" | "dryRunCompletionCheck" | "setDeterministicGraphFriction" | "winTransitions" | "componentIdentity" | "setComponentPolicy" | "runStateTool">>;
 type Content = Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 type AttemptMetrics = { py_calls: number; py_errors: number; truncated: number; observe_limits: number; errors: string[] };
 type CycleMetrics = { python_calls: number; observation_calls: number; actions: number; frame_changes: number; errors: number };
@@ -1168,7 +1169,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     return components.list(kind as Kind | undefined).filter(item => item.status !== "dormant" && item.status !== "variant_broken")
       .map(item => ({ score: terms.reduce((sum, term) =>
-        sum + (item.name.includes(term) ? 3 : 0) + (item.summary.toLowerCase().includes(term) ? 2 : 0) + (item.body.toLowerCase().includes(term) ? 1 : 0)), item }))
+        sum + (item.name.includes(term) ? 3 : 0) + (item.summary.toLowerCase().includes(term) ? 2 : 0) + (item.body.toLowerCase().includes(term) ? 1 : 0), 0), item }))
       .filter(row => row.score > 0)
       .sort((a, b) => b.score - a.score)
       .slice(0, Math.max(1, Math.min(20, limit)))
@@ -1477,7 +1478,7 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
   }
 
   function dualAudit(
-    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed",
+    boundary: "game_over" | "level_complete" | "stall" | "stuck" | "verify_contradiction" | "repeated_surprise" | "method_drift" | "strategy_readiness" | "reset_churn" | "loop_brake" | "loop_goal_completed" | "semantic_drift" | "observation_offload",
     steps: StepFact[],
     state: LayeredState,
     auditLevel: number,
@@ -1945,11 +1946,11 @@ export function installLayered(pi: ExtensionAPI, python: Python, options: Layere
     parameters: Type.Object({ code: Type.String({ description: "Python code to run" }) }),
     async execute(_id: string, params: { code: string }, signal?: AbortSignal, _onUpdate?: unknown) {
       consecutiveLengthStops = 0;
-      if (actedThisTurn) return { details: {}, ...(endReason ? { terminate: true } : {}), content: [{ type: "text", text:
+      if (actedThisTurn) return { details: {}, ...(endReason ? { terminate: true } : {}), content: [{ type: "text" as const, text:
         "Not run: an earlier python call in this reply already acted. Read the new state message first." }] };
-      if (activeHarnessCall) return { details: {}, isError: true, content: [{ type: "text", text:
+      if (activeHarnessCall) return { details: {}, isError: true, content: [{ type: "text" as const, text:
         "Not run: a harness skill is already executing in this Python kernel." }] };
-      if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text", text:
+      if (observeLimitHitThisTurn) return { details: {}, terminate: true, content: [{ type: "text" as const, text:
         "Not run: observation limit reached for this turn. Use the current evidence to choose an action if warranted, or explain why play should stop." }] };
       const journalTaskTools = Boolean(components && primeP1 && /(?:^|\n)\s*@\s*tool\b/.test(params.code));
       if (journalTaskTools) {

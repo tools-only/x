@@ -41,7 +41,7 @@ export function reviewEvidence(events: Evidence[], checks: Evidence[], reviews: 
     const version = isCall ? event.component_version : event.version;
     if (!component || !Number.isSafeInteger(version)) continue;
     const key = `${component}@${version}`;
-    const entry = versions.get(key) ?? { component, version, publication_sequence: null, task_exposures: 0, task_reads: 0,
+    const entry: NonNullable<ReturnType<typeof versions.get>> = versions.get(key) ?? { component, version, publication_sequence: null, task_exposures: 0, task_reads: 0,
       task_invocations: 0, task_invocation_errors: 0, checks: [], semantic_effect: "unverified" };
     if (event.type === "component_change") {
       entry.publication_sequence ??= event.sequence;

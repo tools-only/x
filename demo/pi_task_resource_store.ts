@@ -295,7 +295,7 @@ export function installTaskResourceReader(pi: ExtensionAPI, root: string, allowe
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 65536 })),
 			force_full: Type.Optional(Type.Boolean({ description: "Compatibility option; read always returns the requested exact page." })),
 		}),
-		async execute(_id, p) {
+		async execute(_id, p): Promise<{ content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }> {
 			if (p.action === "read" || p.ref !== undefined) {
 				const ref = String(p.ref ?? "");
 				if (!isAllowed(ref)) throw new Error("resource was not granted to this child invocation");
