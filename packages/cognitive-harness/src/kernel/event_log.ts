@@ -1,7 +1,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { associateComponentOutcomes, pageProcessEvidence, processResourceBreakdown } from "../process_evidence.ts";
 import type { ProcessExposure, ProcessOutcome } from "../process_evidence.ts";
+
+// Two EventLog instances can be open on one file in a single process (a stale
+// request handler and the request that replaced it). Allocating seq from a
+// per-file high-water mark keeps appends contiguous even when their in-memory
+// lists diverge.
+const lastSeqByPath = new Map<string, number>();
 
 export type Provenance = "evaluator" | "agent_precheck" | "host";
 export type KernelEventKind = "input" | "action" | "receipt" | "observation" | "unit_outcome" | "bound_use"
@@ -32,11 +38,15 @@ export class EventLog {
     for (const [index, event] of this.events.entries()) {
       if (event.seq !== index + 1) throw new Error("non-contiguous event sequence");
     }
+    lastSeqByPath.set(resolve(filePath), this.events.length);
   }
   append(input: Omit<KernelEvent, "seq" | "ts">): KernelEvent {
-    const event: KernelEvent = structuredClone({ ...input, seq: this.events.length + 1, ts: new Date().toISOString() });
+    const path = resolve(this.filePath);
+    const seq = Math.max(this.events.length, lastSeqByPath.get(path) ?? 0) + 1;
+    const event: KernelEvent = structuredClone({ ...input, seq, ts: new Date().toISOString() });
     mkdirSync(dirname(this.filePath), { recursive: true });
     appendFileSync(this.filePath, JSON.stringify(event) + "\n", { encoding: "utf8", flush: true });
+    lastSeqByPath.set(path, seq);
     this.events.push(event);
     return structuredClone(event);
   }

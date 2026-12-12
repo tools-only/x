@@ -32,6 +32,40 @@ def legacy_algorithm(**kwargs: object) -> AttrDict:
 
 
 class FrontierCognitiveAdapterTest(unittest.TestCase):
+    def test_seed_method_skill_reaches_propose_and_evolve_runtime_payloads(self):
+        import importlib
+        from unittest.mock import patch
+        base = types.ModuleType("frontier_eval.algorithms.base")
+        base.Algorithm = type("Algorithm", (), {})
+        task_base = types.ModuleType("frontier_eval.tasks.base")
+        task_base.Task = type("Task", (), {})
+        with patch.dict(sys.modules, {"frontier_eval.algorithms.base": base, "frontier_eval.tasks.base": task_base}):
+            algorithm = importlib.import_module("integrations.frontier_engineering.algorithm")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            initial = root / "baseline.py"
+            initial.write_text("baseline")
+            runner = algorithm.CognitiveHarnessAlgorithm.__new__(algorithm.CognitiveHarnessAlgorithm)
+            runner.repo_root = root
+            runner.cfg = AttrDict(run=AttrDict(output_dir=str(root / "run")),
+                algorithm=legacy_algorithm(seed_method_skill=False, iterations=2, max_model_calls=10, max_wall_seconds=30),
+                llm=AttrDict(api_key="scripted", model="scripted", max_tokens=256, timeout=5,
+                    api_base="http://127.0.0.1:1"))
+            task = types.SimpleNamespace(NAME="scripted", initial_program_path=lambda: initial,
+                evaluate_program=lambda path: {"valid": 1, "combined_score": 1})
+            payloads = []
+            def fake_runtime(payload, _env):
+                if payload["op"] in {"propose", "evolve"}:
+                    payloads.append(payload)
+                    return {"code": "candidate"} if payload["op"] == "propose" else {"changes": [], "review_schedule": {"scheduled": False}}
+                if payload["op"] == "settle":
+                    return {"applied": [], "review_schedule": {"scheduled": True}}
+                return {}
+            with patch.object(runner, "_runtime", side_effect=fake_runtime), patch.object(algorithm, "RUNTIME", Path("runtime.ts")):
+                asyncio.run(runner.run(task))
+            self.assertEqual({payload["op"] for payload in payloads}, {"propose", "evolve"})
+            self.assertTrue(all(payload["seed_method_skill"] is False for payload in payloads))
+
     def test_use_workflow_reaches_propose_and_evolve_runtime_payloads(self):
         import importlib
         from unittest.mock import patch

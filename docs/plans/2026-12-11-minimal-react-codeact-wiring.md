@@ -83,4 +83,79 @@
 - 成本：入口是计划阶段文本，只在 `needsPlan`（无假设或 `no_progress>=1`）时付费；propose 侧 workflow 头部约 1400 字符/请求，属常驻成本，换的是"无需先读源码即可判断顺序是否匹配"。
 - 免费检查：`kernel_workflow_runtime` 17/17；`kernel_evolution_gate + kernel_host_serve_resilience + kernel_toy_e2e + kernel_context_compiler` 71/71；`arc-thin-smoke --root runs/kernel-workflow-entry-2026-12-11b` 32 个检查全 true。
 - 真实运行中同时发现的既有缺陷（已在本轮修复）：`host_serve` 的两处 `runWorkflow` 未传 `timeoutMs`，`executeWorkflow` 回落 120s，而请求给的单次模型预算是 1,200,000ms → 合法调用被 `AbortError` 掐断，r1 出现 5 次 `model_failure`（4 次 `workflow timeout`），三个 9fb3a48 基线同样被它主导。修复为 `workflowBudgetMs()`（按 `timeout_ms × max_turns + 60s`，`null`→不设限，再与剩余 wall 取小），r2 的 `request_error` 为 0，单次调用最长 213s 正常返回。
-- 证据层级（追加轮）：功能正确=已验证（同上免费检查）；全链路可达=已验证（脚本化 + 真实 provider 的 r1/r2 运行）；自主采用=**未达成**（r1/r2 均零 orchestration 变更、零 consult）；净收益=未验证（r2 尚未跑满 10 候选）。
+- 证据层级（追加轮）：功能正确=已验证（同上免费检查）；全链路可达=已验证（脚本化 + 真实 provider 的 r1/r2/r3 运行）；自主采用=**未达成**（r1/r2/r3 三个 run 均为零 orchestration 变更、零 consult；r3 的入口文本 22/22 propose 送达仍无采用）；净收益=未验证（八次运行预算/延迟参数不一致，且分数的运行间波动大于版本差异）。
+### r3 收尾（新入口 + 定时器修复，`4edd0ed`）
+
+`result.json`：`best_score=102.39572391570955`（candidate_005，`throughput_geom_mean_mbps` 102.40，8Mbit 2418.8 / 8Kbit 4.33，validate 10/10）、`evaluated_candidates=7`、`unique_evaluated_candidates=4`、`duplicate_evaluated_candidates=3`、`model_calls=44`、`failed_model_calls=1`、`attempted_iterations=8`、`stop_reason=duplicate_plateau_circuit_breaker`（`duplicate_of=candidate_005.cpp`，连续 3 次重复提交）、`completed=false`、`elapsed_seconds=4425.4`、`usage={"prompt_tokens":686242,"completion_tokens":85843,"total_tokens":772085}`。
+
+不重复的四个候选：25.41 → 30.34 → 77.68 → 64.40 → **102.40**；随后三次提交都是 candidate_005 的字节副本（91.81 / 91.80 / 89.72），触发 duplicate 熔断。同一份 artifact 三次权威评测给出 89.72–102.40（≈11.5% 波动），agent 自己把这条写成了 `memory/score_noise_floor`。
+
+自主发布（全部 L1/L2/L4 tool+skill，零 L5、零 consult）：`tool/compile_preflight` v1（unit2，trial 2 次干预后未给结论）、`tool/eval_digest` v1→v4（unit3/5/6/7，unit5 promoted、unit7 rolled_back、unit8 又发 v4）、`tool/record_submitted_sha` v1、`tool/no_duplicate_submission` v1（L4，unit8）、`memory/sha256_bottleneck_8kbit` v1→v3、`memory/score_noise_floor` v1→v2、`skill/single_factor_edit` v1→v2、`skill/method_loop` v1（内核播种）。
+
+任务侧行为（22 次 `python_eval` + 1 次 `read_component`，consult 0）显示 plan 阶段文本确实在驱动实验设计，且引入了测量噪声意识：
+- it3 decision：`Single-factor edit per skill/single_factor_edit: replaced istreambuf_iterator char-by-char stdin read with fread (1MB buffer)…`
+- it4：`Profiling separated the rivals: trivial spawn floor ~1.0ms, our binary ~1.8ms (earlier 4.4ms reading was contention noise)…`
+- it6：`Both bench cells hit compute timeouts, so no new separating evidence was produced this unit…`
+- it7：`Plan-stage separating observations landed this unit: (1) local 1KB e2e = 1.003ms → 7.97 Mbps, confirming the ~7.9 Mbps 8kbit ceiling…`
+- it8：`Plan-stage conclusions this unit: (1) 8kbit arm is spawn-bound — our code adds ~0ms to per-call cost (full 1.092ms vs trivial 1.101ms)…`
+
+### 64.40 → 102.40 的分解（本地重测，非模型调用）
+
+问题：`candidate_004`（64.40）到 `candidate_005`（102.40）涨了 59%，是代码改动还是评测噪声？
+
+重测方法：把 000/002/003/004/005 五个候选各跑 5 次 `frontier_eval/run_eval.py`（交错执行，同一台机器、同一时段），取中位数；另做裸进程计时（每候选 5×50 次 1KB、5×10 次 1MB）确认机制。
+
+| 候选 | 8Kbit 中位 | 8Mbit 中位 | geom 中位 | geom 区间 | 区间宽度 |
+| --- | --- | --- | --- | --- | --- |
+| 000 | 2.51 | 262.6 | 25.9 | 23.9–26.1 | 8.6% |
+| 002 | 2.49 | 301.0 | 27.2 | 26.8–27.8 | 3.6% |
+| 003 | 2.59 | 1609.7 | 64.0 | 62.6–68.4 | 9.1% |
+| 004 | 2.69 | 1667.3 | 67.7 | 64.4–68.9 | 6.6% |
+| 005 | **3.66** | **2092.0** | **87.4** | 87.1–89.5 | 2.7% |
+
+- **003 与 004 不可区分**（64.0 vs 67.7，区间大幅重叠）：删除 `iostream/iomanip/sstream` 头文件本身没有收益，run 里 003=77.68、004=64.40 的 17% 差距是测量波动。agent 在 it5 的 decision 里也自己这么判断（"both arms moved together (-17%), so include-removal was noise-equivalent"）。
+- **005 真实领先 +29%**（67.7 → 87.4，区间不重叠）。改动是 `final_hash()` 从返回 `std::string` 改为写入 `char out[64]`，并删掉 `update(const std::string&)` 重载与全部 C++ 流头文件。
+- **机制**：评测器每个计时迭代都 spawn 一次候选二进制（`benchmarks/_shared/crypto_eval.py` 的 `_run_case` 循环里每次 `_run_once`），所以进程启动成本进分母。`ldd` 显示 005 只链 `libc`，003/004 还链 `libstdc++`+`libgcc_s`+`libm`。裸计时（中位，微秒/次）：空壳 floor 834；004 1561（1KB）/3202（1MB）；005 **896**（1KB）/2374（1MB）。即省掉的是约 0.7ms 的动态链接与 C++ 静态初始化，1KB 情形几乎回到 spawn floor。
+- **幅度**：8Kbit 2.69→3.66（+36%，spawn-bound 情形受益最大）、8Mbit 1667→2092（+25%，同一固定成本摊在 1MB 上）、geom 67.7→87.4（+29%）。哈希本身没有变快。
+- **噪声占比**：run 内 005/004 = 1.59 倍，重测中位比 = 1.29 倍，其余约 1.23 倍来自两次单点测量（004 那次偏低约 5%，005 那次是同一 artifact 四次draw 里最高的 102.40，其余三次 91.81/91.80/89.72，重测中位 87.4）。所以 59% 的涨幅里约 4/5 是真实改动、1/5 是运气。
+- **边界**：这是"每个调用一次进程"的评测形态带来的收益，属任务/评测器特性，不是 SHA-256 实现变快；换成本进程内循环复用的评测就会消失。真正的因果链是 agent 在 it4 自己量出 spawn floor（~1.0ms vs 自己 1.8ms），it5 提出"eliminate all C++ runtime types"并预测 8kbit 升到 3.5–4.0，实测 3.66。
+
+**读法**：这是“方法与观测质量明显改善、分数仍在评估器噪声带内”的一次运行。best 102.40 与 r2 的 53.12、method_off 的 83.85 不可直接相减：同一 artifact 的评测波动已接近 12%，而三个 run 的预算/延迟参数不同、且不同版本的历史候选池不同。能确定的只有两件事：(a) 120s 定时器缺陷已消失（44 次调用仅 1 次失败，且是 runtime 流关闭而非超时）；(b) 新入口把 workflow 显式送进每个 propose 请求，仍没有换来任何一次 workflow 编辑或 consult。
+
+
+## 追加（2026-12-11 晚）：真实 provider 八次运行对照，以及为什么不能据此下结论
+
+任务/环境全部相同：Cryptographic/SHA-256、`algorithm=cognitive_harness`、`evolution_arm=full`、`llm.model=glm-5.3-flash`（`https://az.gptplus5.com/v1`）、WSL `ExoCLI` + `/root/fe-lean/bin/python`；差异只在代码版本与三项预算/延迟参数。产物原始目录在 `/tmp`（已删除的四个在删除前已复制到 `D:/layered-harness/runs/archive-2026-12-11/`，`result.json` 校验值一致）。
+
+| 运行（代码） | 预算差异 | 各候选分数 | best | 有效/尝试 | 模型调用 | 失败调用 | 停止 | 耗时 | tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `9fb3a48` r1（改动前） | `max_model_calls=320`, `llm.timeout=1200`, 工作流上限 120s | 29.44 / 48.12 / 66.70 / 64.06 / 59.39 / 66.42 | 66.70 | 5/7 | 35 | 2 | duplicate_plateau | 3832s | 464,359 |
+| `9fb3a48` r3（改动前） | 同上 | 25.67 / 53.29 | 53.29 | 1/5 | 10 | 4 | consecutive_failures | 579s | — |
+| `d9e28aa-fix` r2 | 同上 | 24.69 / 25.73 / 58.89 | 58.89 | 2/5 | 18 | 3 | consecutive_failures | 614s | 186,167 |
+| `61858c2` r1（单键方法槽） | 同上 | 27.53 / 43.89 / 55.13 | 55.13 | 2/7 | 18 | 5 | consecutive_failures | 891s | 187,705 |
+| `4edd0ed` r2（只修定时器，旧入口） | 同上 | 27.72 / 26.96 / 28.34 / 48.93 / 48.50 / 52.17 / 53.12 | 53.12 | 6/6 | 47 | 0 | duplicate_plateau | 4006s | 922,464 |
+| `4edd0ed` r3（新 workflow 入口） | 同上 | 25.41 / 30.34 / 77.68 / 64.40 / 102.40 / 91.81 / 91.80 / 89.72 | **102.40** | 7/8（唯一 4） | 44 | 1 | duplicate_plateau（3 次重复 candidate_005） | 4425s | 772,085 |
+| ablation `method_on`（内置方法开） | `max_model_calls=80`, `llm.timeout=null`, `max_wall_seconds=3600`, 120s 上限未修 | 27.82 | 27.82 | 0/3 | 4 | 3 | consecutive_failures | 369s | 8,772 |
+| ablation `method_off`（内置方法关） | 同上 | 26.57 / 71.00 / 70.30 / 83.85 / 76.41 / 72.77 / 77.15 / 77.31 / 75.34 / 77.67 / 82.87 | 83.85 | 10/10 | 36 | 0 | iterations_exhausted | 1899s | 544,494 |
+
+| 运行 | 任务侧 action | consult | L5/orchestration 发布 | 其它发布 | 失败构成 |
+| --- | --- | --- | --- | --- | --- |
+| `9fb3a48` r1 | python_eval 19 | 0 | 0 | L4/skill 2、L1/tool 2、L2/memory 2、L4/memory 1、L4/tool 1、L3/skill 1 | 1 `workflow timeout` + 1 `action_exhausted` |
+| `9fb3a48` r3 | python_eval 4 | 0 | 0 | L4/skill 1、L1/tool 1、L2/memory 1 | 4 `workflow timeout` |
+| `d9e28aa-fix` r2 | python_eval 10 | 0 | 0 | L3/tool 2、L2/memory 2 | 3 `workflow timeout` |
+| `61858c2` r1 | python_eval 8 | 0 | 0 | L4/skill 3、L1/tool 2、L3/memory 2 | 1 stream + 4 `workflow timeout` |
+| `4edd0ed` r2 | python_eval 21 | 0 | 0 | L4/skill 4、L1/tool 3、L3/memory 4、L3/skill 2、L2/memory 2 | 无 |
+| `4edd0ed` r3 | python_eval 17 | 0 | 0 | L4/skill 2、L1/tool 3、L2/memory 3、L3/skill 1 | 1 stream |
+| ablation `method_on` | python_eval 1 | 0 | 0 | L4/skill 1 | 3 `workflow timeout` |
+| ablation `method_off` | python_eval 13 + read_component 1 | 0 | **1（trial 回滚）** | L4/skill 2、L2/memory 6、L1/tool 1、L3/skill 2 | 无 |
+
+**读表规则（重要）**
+
+- 唯一可归属的因果：`workflowBudgetMs()` 修复。修复前六次运行共 15 次 `workflow timeout`（含 `9fb3a48` r1/r3、`d9e28aa-fix` r2、`61858c2` r1、ablation `method_on`），`model-trace.jsonl` 记录 `{"name":"AbortError","code":"ABORT_ERR","elapsed_ms":118893}`，而模型预算是 1,200,000ms。修复后 `4edd0ed` r2/r3 共 1 次失败（非 timeout）。
+- 分数列不可直接横向比较：每组只有一个 run，温度 0.7，样本 n=1；且 `max_model_calls`（320 vs 80）、`llm.timeout`（1200 vs null）、`max_wall_seconds`（null vs 3600）在 ablation 与其它运行间不一致；`4edd0ed` r2/r3 还在此期间并发运行，共用同一台 16 核主机。
+- ablation 两臂跑在 `4edd0ed` **之前**的代码：manifest 的 `source_hashes` 为 `host_serve 8703613a…` / `workflow_runtime 09dca042…`，当前工作树为 `dde8df4d…` / `e09b18ad…`；实测两臂 propose 提示均含旧入口文本（`when the obstacle is the stage order`）且**不含**新入口三分句。因此 `method_on` 的 3 次 timeout 是未修复代码的缺陷，不是"内置方法导致失败"。
+- `method_off` 只关闭内置 plan 方法文本（`DEFAULT_WORKFLOW_WITHOUT_METHOD`），不关闭 agent 自写方法：该运行仍由 system 发布 `skill/method_loop` v1/v2，body 以 "Plan with evidence, not with the first plausible story." 开头。
+- 唯一的自主 L5 出现在 `method_off`：unit 8 review 发布 `orchestration/default` v1，summary "Terminal hold policy: remaining attempts resubmit locked candidate_003 bytes, no planning or consult churn"，实际改动是 `WORKFLOW_CONFIG.planMethod` 单键；unit 9 trial（`baselineScore 83.85`，观测 unit9 `75.34`）→ unit 10 `rolled_back`。任务 agent 随后的 action 注释自述 "Terminal hold: another comment-only diff … to re-measure the locked best configuration"——**发布改变了下一步 action**（行为证据成立），但**净收益为负**（trial 回滚）。
+- 入口文本的采用仍未达成：`4edd0ed` r3 的 22 个 propose 请求全部含 `Active workflow (L5 default@v0 …)` 与 "publish that workflow now so the next request runs it"，但仍是零 orchestration、零 consult。故"决策点入口"这一步的可证伪预言（首个计划回合出现发布或一行确认）在 r3 中**未实现**。
+
+**这轮真正暴露的问题**：零 consult、零 workflow_patch 不只出现在旧代码，也出现在入口文本 100% 送达的新代码里。下一步不应继续加提示，而应先做一次"入口可达性"的直接测量：在同一任务上构造一个必须改阶段顺序才能继续的情形（例如把 checker 前的阶段顺序写进 plan 决策），或者把 workflow 编辑做成 plan 阶段的可执行原语（`ctx.evolve` 已在 `solveStep` 接线，但默认 workflow 从不调用），否则无法区分"入口不够显眼"与"agent 缺少编辑控制流的动机"。

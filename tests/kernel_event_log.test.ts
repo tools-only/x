@@ -73,6 +73,17 @@ test("precheck attempts retain exact hashes and timing without overwriting autho
   assert.equal(associated[0].hash, "exact");
 });
 
+test("concurrent log instances over one file allocate unique contiguous sequences", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "kernel-log-shared-")), "events.jsonl");
+  const first = new core.EventLog(path);
+  const second = new core.EventLog(path);
+  assert.equal(first.append({ unitId: 1, actor: "task", kind: "usage", payload: { call: 1 } }).seq, 1);
+  assert.equal(second.append({ unitId: 1, actor: "task", kind: "action", payload: { call: 2 } }).seq, 2);
+  assert.equal(first.append({ unitId: 1, actor: "task", kind: "usage", payload: { call: 3 } }).seq, 3);
+  const reloaded = new core.EventLog(path);
+  assert.deepEqual(reloaded.list().map(event => event.seq), [1, 2, 3]);
+});
+
 test("precheck receipts with proposalRequestId merge with the proposal exposure and evaluator outcome", () => {
   const log = new core.EventLog(join(mkdtempSync(join(tmpdir(), "kernel-precheck-link-")), "events.jsonl"));
   const ref = { kind: "tool", name: "guard", version: 1, hash: "h1" };

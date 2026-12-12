@@ -205,6 +205,7 @@ test("tools/behavioral_probe.mjs extracts real run decision fixtures and scores 
         summary: "Guard syntax before submit",
         rationale: "Catch syntax errors locally",
         use_when: "Auto-runs before submission",
+        expectation: "A body with balanced braces passes; one with an unterminated string does not",
       },
     ],
   });

@@ -717,7 +717,7 @@ const actionExamples = [
   ...(request.op === "propose" && carrierEnabled("skill")
     ? [`Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"${request.seed_method_skill === false ? "Review two valid trials scored 10 and 12." : "Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}"}}.`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? [`Delegate a bounded investigation: {"action":{"op":"consult","name":"reviewer","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish the hypotheses?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.`] : []),
+    ? [`Delegate a bounded investigation: {"action":{"op":"consult","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish the hypotheses?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. Omit name for a one-time investigation driven by your question, without publishing a component first. When name is provided it must identify an existing subagent. Publish a reusable research procedure through reflect_component when useful. Pass the relevant method skills, evidence memories and read-only tools by name. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.`] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -749,7 +749,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
     : "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and treat the plan-stage method (WORKFLOW_CONFIG.planMethod) and the stage order (L5 workflow) as editable when the method, not the candidate, is what fails."
   : "";
 const system = request.op === "propose"
-  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\n${request.seed_method_skill === false ? "When the Python workspace is available, you may check the current candidate against public metrics before submitting." : "When the Python workspace is available, run a small local experiment against the current candidate and public metrics before submitting: state a falsifiable expectation, compare observed results, and use that evidence to choose the smallest next edit."}`
+  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\n${request.seed_method_skill === false ? "When the Python workspace is available, you may check the current candidate against public metrics before submitting." : "Before submitting, test a falsifiable expectation against the current candidate and public metrics, compare observed results, and use that evidence to choose the smallest next edit."}`
   : `${request.seed_method_skill === false ? `Goal:
 Review the L1-L5 harness after a scored attempt and apply a concrete harness modification grounded in the evaluator outcome. Keep L4 subagent and L5 workflow editing available. Completion requires objective evidence (completed=true, completion_check passed, or target_score met).
 
@@ -788,7 +788,7 @@ ${carrierGuide}
 
 Evolution path:
 Trace a concrete process or deliverable-quality gap to a specific harness layer/carrier, apply the smallest change that enters the next attempt's active loop, and state how subsequent evaluator feedback will confirm or refute it.
-The workflow (L5) declares the loop: the stage order, what each stage may consult, and the gate that opens a stage. Routing a capability into the stage that acts on it, moving a check before the stage it guards, or dropping a stage the attempt does not need are all workflow edits — patch the active workflow when the loop you would run differs from the one in force, and say so in one line when it already matches. The plan-stage method text is WORKFLOW_CONFIG.planMethod, so a better method is one workflow_patch key, not a rewrite. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
+The workflow (L5) declares the loop: the stage order, what each stage may consult, and the gate that opens a stage. Routing a capability into the stage that acts on it, moving a check before the stage it guards, or dropping a stage the attempt does not need are all workflow edits — patch the active workflow when the loop you would run differs from the one in force, and say so in one line when it already matches. Use read_component on the active orchestration for its complete source and WorkflowCtx API. A method can be carried by a skill passed to ctx.step or ctx.runAgent; the workflow can run a named subagent, inspect its returned evidence, and pass that evidence to the next ctx.step through instruction. Define a missing subagent with reflect_component before calling it. Change the full workflow source when the order or evidence flow changes; workflow_patch.planMethod changes only the plan instruction. A component no stage of the active workflow can reach is a shelf component; state which stage ("plan", "execute", "verify", "after settle") its "use_when" names.
 
 Effect review:
 Compare candidate validity, sub-metric and primary score gains (paired relative scores when available), component adoption (shown -> invoked -> changed action), and total effort to verify whether prior harness changes helped or should be revised/restored.`;
@@ -1020,7 +1020,7 @@ const thinkingGuidance = request.op === "evolve"
     : 'Keep internal thinking concise and focused on harness, measurement, method, or workflow improvements rather than solving the task in your head. Do not hand-write full candidate implementations or derive numeric constants in thought—encode repeatable checks, probes, or single-factor discipline as concrete harness changes. Commit one focused, verifiable change batch promptly instead of rationalizing a no-op review.'
   : request.seed_method_skill === false
     ? "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small checks, then submit the candidate."
-    : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
+    : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; obtain evidence for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
 const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
 const priorMessages = compactPriorMessages(projection.messages.map(({ action_id, ...message }) => message),
   request.op === "evolve" ? 6000 : 12000);
@@ -1035,7 +1035,9 @@ function checkpointHistory() {
 let recoverySubmission = false;
 let workflowStepEffort: "low" | "high" | undefined;
 let activeWorkflowAbort: AbortSignal | undefined;
-async function callModel(input: typeof messages, scope: string = owner, signal?: AbortSignal) {
+type ConsultToolCall = { id: string; type: string; function: { name: string; arguments: string } };
+type ModelMessage = ServeMessage & { tool_calls?: ConsultToolCall[]; tool_call_id?: string };
+async function callModel(input: ModelMessage[], scope: string = owner, signal?: AbortSignal, offerPython = false) {
   signal = signal ?? activeWorkflowAbort;
   if (signal?.aborted) throw Error("workflow aborted");
   checkpointHistory();
@@ -1183,6 +1185,10 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
       const timeoutMs = Math.min(scope === "compaction" ? 60000 : request.timeout_ms === null ? Infinity : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
       const body = JSON.stringify({ model: request.model, messages: providerInput, stream: true,
+          ...(scope === "consult" && offerPython ? { tools: [{ type: "function", function: {
+            name: "python_eval", description: "Request one isolated read-only Python check; the host returns its receipt.",
+            parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"], additionalProperties: false },
+          } }], tool_choice: "auto", parallel_tool_calls: false } : {}),
           ...(request.max_tokens !== null || scope === "compaction" || contextRetried ? { max_tokens: outputLimit } : {}),
           temperature: request.temperature ?? 0.7,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
@@ -1199,7 +1205,8 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
           const tracePhase = (kind: string) => appendFileSync(tracePath, JSON.stringify({ kind, request_id: requestId,
             call: modelCalls, scope, status, elapsed_ms: Date.now() - started }) + "\n");
           tracePhase("response_headers");
-          const message: Record<string, string> = {};
+          const message: Partial<ModelMessage> = {};
+          const streamedCalls = new Map<number, ConsultToolCall>();
           let pending = "", finishReason: string | undefined, streamUsage: unknown, done = false, received = false;
           const finish = (value: { status: number; text: string }) => {
             if (settled) return;
@@ -1237,9 +1244,28 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
                 if (event.usage != null) streamUsage = event.usage;
                 const choice = event.choices?.find((item: { index?: number }) => (item.index ?? 0) === 0);
                 if (choice?.finish_reason != null) finishReason = choice.finish_reason;
+                if (scope === "consult" && Array.isArray(choice?.delta?.tool_calls)) {
+                  for (const fragment of choice.delta.tool_calls) {
+                    if (!Number.isInteger(fragment.index) || fragment.index < 0 || fragment.index > 8) throw Error("invalid streamed tool call index");
+                    const call = streamedCalls.get(fragment.index) ?? { id: "", type: "", function: { name: "", arguments: "" } };
+                    if (typeof fragment.id === "string" && fragment.id) {
+                      if (call.id && call.id !== fragment.id) throw Error("streamed tool call changed identity");
+                      call.id = fragment.id;
+                    }
+                    if (typeof fragment.type === "string") call.type = fragment.type;
+                    if (typeof fragment.function?.name === "string") call.function.name += fragment.function.name;
+                    if (typeof fragment.function?.arguments === "string") call.function.arguments += fragment.function.arguments;
+                    if (call.function.arguments.length > 100000 || call.id.length > 1024 || call.function.name.length > 256) throw Error("tool call exceeds transport limits");
+                    streamedCalls.set(fragment.index, call);
+                  }
+                  message.tool_calls = [...streamedCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+                }
                 for (const [key, value] of Object.entries(choice?.delta ?? {})) {
                   if (["content", "reasoning_content", "reasoning", "thinking", "signature", "encrypted_content", "redacted"].includes(key)
-                    && typeof value === "string") message[key] = (message[key] ?? "") + value;
+                    && typeof value === "string") {
+                    const field = key as "content" | "reasoning_content" | "reasoning" | "thinking" | "signature" | "encrypted_content" | "redacted";
+                    message[field] = (message[field] ?? "") + value;
+                  }
                 }
                 if (maxReasoningChars > 0 && !(message.content && message.content.length > 0)) {
                   const reasoningLen = (message.reasoning_content?.length ?? 0) + (message.reasoning?.length ?? 0) + (message.thinking?.length ?? 0);
@@ -1336,10 +1362,10 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
       }
       if (response.status >= 200 && response.status < 300 && !emptyRetried && input === messages && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted)) {
-        let first: { choices?: Array<{ finish_reason?: string; message?: { content?: string } }>; usage?: unknown } | undefined;
+        let first: { choices?: Array<{ finish_reason?: string; message?: Partial<ModelMessage> }>; usage?: unknown } | undefined;
         try { first = JSON.parse(response.text); } catch { /* handled by the normal response decoder */ }
         const firstChoice = first?.choices?.[0];
-        if (firstChoice && firstChoice.finish_reason !== "length" && firstChoice.finish_reason !== "reasoning_budget"
+        if (firstChoice && !(scope === "consult" && firstChoice.message?.tool_calls?.length) && firstChoice.finish_reason !== "length" && firstChoice.finish_reason !== "reasoning_budget"
             && (firstChoice.message?.content === "" || firstChoice.message?.content == null)) {
           if (first?.usage !== undefined) {
             usage.push(first.usage);
@@ -1382,7 +1408,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
     }
   }
   if (response.status < 200 || response.status >= 300) throw Error(`model HTTP ${response.status}: ${response.text.slice(0, 500)}`);
-  const reply = JSON.parse(response.text) as { choices?: Array<{ finish_reason?: string; message?: Partial<ServeMessage> }>; usage?: unknown };
+  const reply = JSON.parse(response.text) as { choices?: Array<{ finish_reason?: string; message?: Partial<ModelMessage> }>; usage?: unknown };
   if (scope === "propose") for (const item of promptComponents)
     evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "task", kind: "receipt",
       payload: { component: item, intervention: true, injected: true } }]);
@@ -1392,7 +1418,7 @@ async function callModel(input: typeof messages, scope: string = owner, signal?:
   if (typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens > 0 && inputBytes > 0)
     state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
   writeFileSync(attemptPath, JSON.stringify({ model_calls: modelCalls, usage }));
-  if (!reply.choices?.[0]?.message?.content && (!["length", "reasoning_budget"].includes(String(reply.choices?.[0]?.finish_reason ?? "")) || input !== messages)) {
+  if (!reply.choices?.[0]?.message?.content && !(scope === "consult" && reply.choices?.[0]?.message?.tool_calls?.length) && (!["length", "reasoning_budget"].includes(String(reply.choices?.[0]?.finish_reason ?? "")) || input !== messages)) {
     const choice = reply.choices?.[0];
     throw Error(`model ${request.op} returned no content (finish_reason=${choice?.finish_reason ?? "unknown"}, reasoning_chars=${choice?.message?.reasoning_content?.length ?? 0}, input_chars=${JSON.stringify(input).length}, elapsed_ms=${Date.now() - started})`);
   }
@@ -1447,14 +1473,25 @@ async function runConsultSlice(opts: {
   tools?: string[];
   readonlyVerify?: boolean;
 }, signal?: AbortSignal): Promise<Record<string, unknown>> {
-  const item = components.current("subagent", String(opts.name));
-  if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") return { error: "subagent unavailable" };
-  if (activeUse && !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) {
+  if (!carrierEnabled("subagent") || request.allow_consult === false) return { error: "subagent consult disabled" };
+  const item = opts.name ? components.current("subagent", String(opts.name)) : undefined;
+  if (opts.name && (!item || item.retired || item.status === "dormant" || item.status === "quarantined")) return { error: "subagent unavailable" };
+  if (activeUse && (!item || !activeUse.some(ref => ref.kind === "subagent" && ref.name === item.name && ref.version === item.version && ref.hash === item.hash))) {
     return { error: "subagent is not offered by the active policy" };
   }
   if (consults >= (request.max_consults_per_evolution ?? 1)) return { error: "subagent consult limit reached for this evolution review" };
   if (modelCalls + 2 > modelCallLimit) return { error: "model call budget exhausted" };
 
+  const recordConsult = (ok: boolean, error?: string) => {
+    if (item) {
+      components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok });
+      recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok, ...(error ? { error } : {}) });
+      if (ok) used.push(`subagent/${item.name}@v${item.version}`);
+    } else {
+      recordProcess({ type: "consult_result", transient: true, question: String(opts.question).slice(0, 500), ok, ...(error ? { error } : {}) });
+    }
+  };
+  const procedure = item?.body ?? "Investigate the parent's question using the supplied public evidence. Return findings and limitations; the parent decides the next task action.";
   const slicedContext: string[] = [];
   for (const mName of opts.memories ?? []) {
     const m = components.current("memory", String(mName));
@@ -1480,23 +1517,41 @@ async function runConsultSlice(opts: {
     && (selected.some(ref => ref.kind === "tool" && ref.id === t.id)
       || requestPublishedTools.get(t.name)?.hash === t.hash));
   const consultSystem = allowEmpiricalProbe
-    ? `${item.body}\n\nIf an empirical check would resolve ambiguity, you may run ONE bounded read-only Python check by replying with ONLY {"python_eval":"<python_code>"} before giving your final verdict (tool publication is disabled during consult; otherwise answer directly). Available read-only tools: ${readonlyTools.map(t => `${t.name}(args): ${t.summary ?? "JSON object -> JSON value"}`).join("; ") || "none"}.`
-    : item.body;
+    ? `${procedure}\n\nYou use a host-executed text protocol. Either answer the delegated question directly from the supplied evidence, or request ONE bounded read-only Python check by returning ONLY {"python_eval":"<python_code>"}. This JSON is an execution request, not a claim that you have already run code: the host executes it in an isolated Python workspace and returns a receipt before your final answer. Tool publication is disabled. Additional published read-only tools: ${readonlyTools.map(t => `${t.name}(args): ${t.summary ?? "JSON object -> JSON value"}`).join("; ") || "none; the Python request interface remains available"}.`
+    : procedure;
   const sliceBlock = slicedContext.length ? `\n\nProvided Harness slices:\n${slicedContext.join("\n\n")}` : "";
-  const consultMessages: Array<{ role: string; content: string }> = [
+  const consultMessages: ModelMessage[] = [
     { role: "system", content: consultSystem },
-    { role: "user", content: `${request.task}${codeSnippet}${sliceBlock}\nObjective evaluator history: ${JSON.stringify(publicHistory.slice(-8).map(({ valid, score, metrics, validation_diagnostic, error, kind }) => ({ valid, score, metrics, validation_diagnostic, error, kind })))}\nLatest objective feedback: ${JSON.stringify({ valid: request.feedback?.valid, score: request.feedback?.score, metrics: request.feedback?.metrics, validation_diagnostic: request.feedback?.validation_diagnostic, model_failure: request.model_failure })}\nQuestion: ${String(opts.question).slice(0, 500)}\nOutput: (1) one or two competing explanations; (2) a minimal single-factor distinguishing test; (3) predicted observations.` },
+    { role: "user", content: `${request.task}${codeSnippet}${sliceBlock}\nObjective evaluator history: ${JSON.stringify(publicHistory.slice(-8).map(({ valid, score, metrics, validation_diagnostic, error, kind }) => ({ valid, score, metrics, validation_diagnostic, error, kind })))}\nLatest objective feedback: ${JSON.stringify({ valid: request.feedback?.valid, score: request.feedback?.score, metrics: request.feedback?.metrics, validation_diagnostic: request.feedback?.validation_diagnostic, model_failure: request.model_failure })}\nQuestion: ${String(opts.question).slice(0, 500)}\nOutput: answer the delegated question with findings and limitations, distinguishing observations from proposed tests. If requesting Python execution, return only the execution-request JSON instead; wait for its receipt before reporting measured findings.` },
   ];
-  let answer = await callModel(consultMessages, "consult", signal);
+  let answer = await callModel(consultMessages, "consult", signal, Boolean(allowEmpiricalProbe && modelCalls + 3 <= modelCallLimit));
   consults++;
   let verificationReceipt: Record<string, unknown> | undefined;
+  const nativeCalls = answer.tool_calls;
+  let nativeCall: ConsultToolCall | undefined;
+  let nativeCode: string | undefined;
+  if (nativeCalls?.length) {
+    try {
+      if (!allowEmpiricalProbe || nativeCalls.length !== 1) throw Error("expected one permitted Python request");
+      const call = nativeCalls[0];
+      if (call.type !== "function" || call.function?.name !== "python_eval" || typeof call.id !== "string" || !call.id.trim()) throw Error("unknown or invalid tool request");
+      const args = JSON.parse(call.function.arguments);
+      if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(key => key !== "code")
+          || typeof args.code !== "string" || !args.code.trim() || args.code.length > 16000) throw Error("invalid Python arguments");
+      nativeCall = call;
+      nativeCode = args.code;
+    } catch {
+      recordConsult(false, "invalid_consult_tool_request");
+      return { error: "invalid consult tool request; expected one python_eval with non-empty code of at most 16000 characters" };
+    }
+  }
   if (allowEmpiricalProbe) {
-    let probeCode: string | undefined;
+    let probeCode: string | undefined = nativeCode;
     const rawReply = String(answer.content ?? "").trim();
     const jsonCandidate = rawReply.startsWith("```")
       ? rawReply.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
       : rawReply;
-    if (jsonCandidate.startsWith("{") && jsonCandidate.endsWith("}")) {
+    if (!nativeCall && jsonCandidate.startsWith("{") && jsonCandidate.endsWith("}")) {
       try {
         const parsedProbe = JSON.parse(jsonCandidate) as { python_eval?: unknown };
         if (typeof parsedProbe?.python_eval === "string" && parsedProbe.python_eval.trim() && parsedProbe.python_eval.length <= 16_000) {
@@ -1539,17 +1594,28 @@ async function runConsultSlice(opts: {
           }
           verificationReceipt = { ...evaluated.result, metrics: evaluated.metrics, ...(probeRef ? { probe_ref: probeRef } : {}) };
           evolutionSystem.control.afterToolCall(
-            { name: `consult:${item.name}:python_eval`, op: "python_eval", isLocalVerification: true },
+            { name: `consult:${item?.name ?? "transient"}:python_eval`, op: "python_eval", isLocalVerification: true },
             { ok: !evaluated.result.error, error: evaluated.result.error ? String(evaluated.result.error) : undefined },
           );
         } catch (error) {
           verificationReceipt = { error: String(error) };
         }
+        if (nativeCall) {
+          consultMessages.push(
+            { role: "assistant", content: rawReply, tool_calls: [nativeCall] },
+            { role: "tool", tool_call_id: nativeCall.id, content: JSON.stringify(verificationReceipt) },
+          );
+        } else {
+          consultMessages.push({ role: "assistant", content: rawReply });
+        }
         consultMessages.push(
-          { role: "assistant", content: rawReply },
           { role: "user", content: `Read-only python_eval verification receipt:\n${JSON.stringify(verificationReceipt)}\n\nReturn the conclusion only, in this order: (1) the question and what the probe changed or measured; (2) the key observation that came out; (3) what this check did not cover; (4) the probe reference. State whether the observation separates the competing explanations; the parent decides what to conclude and whether any hypothesis is settled. Do not request another tool call.` },
         );
-        answer = await callModel(consultMessages, "consult");
+        answer = await callModel(consultMessages, "consult", signal);
+        if (answer.tool_calls?.length) {
+          recordConsult(false, "consult_probe_limit_reached");
+          return { error: "consult requested another tool after its single probe", verification_receipt: verificationReceipt };
+        }
       }
     }
   }
@@ -1557,14 +1623,12 @@ async function runConsultSlice(opts: {
     ? "empirically_verified"
     : "unverified_opinion";
   if (verificationReceipt?.skipped) {
-    components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });
-    recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "consult_probe_budget_exhausted" });
+    recordConsult(false, "consult_probe_budget_exhausted");
     return { error: "subagent requested a probe without enough calls for a final verdict", epistemic_status: epistemicStatus,
       verification_receipt: verificationReceipt };
   }
   if (isHollowSubcallAnswer(answer.content)) {
-    components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: false });
-    recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: false, error: "hollow_subcall_reply" });
+    recordConsult(false, "hollow_subcall_reply");
     return {
       error: "subagent returned no substantive content",
       epistemic_status: epistemicStatus,
@@ -1572,9 +1636,7 @@ async function runConsultSlice(opts: {
       ...(verificationReceipt ? { verification_receipt: verificationReceipt } : {}),
     };
   }
-  components.recordInvocation("subagent", item.name, 0, Number(state.pass ?? 0), { ok: true });
-  recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
-  used.push(`subagent/${item.name}@v${item.version}`);
+  recordConsult(true);
   const fullAnswer = String(answer.content);
   const traceRef = fullAnswer.length > 2500 ? `process:${requestId}:consult:${consults}` : undefined;
   if (traceRef) recordProcess({ type: "consult_answer", trace_ref: traceRef, answer: fullAnswer });
@@ -1839,13 +1901,22 @@ async function executeModelTurnLoop(): Promise<void> {
     else if (!carrierEnabled(kind as Kind)) receipt = { error: "component layer disabled" };
     else {
       const item = components.current(kind as Kind, String(action.name));
-      if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "component unavailable" };
+      if (!item && kind === "orchestration" && activeWorkflow.isDefault && String(action.name) === activeWorkflow.name) {
+        // The built-in workflow has no store entry, but is the source currently executing.
+        // Reading it must not manufacture a publication or an adopted component.
+        receipt = { kind, name: activeWorkflow.name, version: activeWorkflow.version,
+          body: activeWorkflow.body, builtin: true,
+          api: readFileSync(new URL("./workflow_abi.d.ts", import.meta.url), "utf8") };
+        recordProcess({ type: "workflow_source_read", name: activeWorkflow.name, version: activeWorkflow.version, builtin: true });
+      } else if (!item || item.retired || item.status === "dormant" || item.status === "quarantined") receipt = { error: "component unavailable" };
       else {
         components.recordRead(item.kind, item.name, 0, Number(state.pass ?? 0));
         recordProcess({ type: "component_read", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash } });
         used.push(`${item.kind}/${item.name}@v${item.version}`);
         receipt = { kind: item.kind, name: item.name, version: item.version, body: item.body,
-          status: item.status ?? "active", ...memoryEvidence(item) };
+          status: item.status ?? "active", ...memoryEvidence(item),
+          ...(item.kind === "orchestration" && isWorkflowSource(item.body)
+            ? { api: readFileSync(new URL("./workflow_abi.d.ts", import.meta.url), "utf8") } : {}) };
       }
     }
   } else if (action.op === "consult" && (request.op === "evolve" || request.op === "propose") && carrierEnabled("subagent") && request.allow_consult !== false) {

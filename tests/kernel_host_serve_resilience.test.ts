@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -650,6 +650,73 @@ test("propose can invoke subagent consult when offered and respects allow_consul
   }
 });
 
+for (const scenario of ["transient", "unknown", "disabled", "carrier-disabled", "policy", "budget", "hollow"] as const) {
+  test(`one-time consult preserves boundaries: ${scenario}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "transient-consult-"));
+    if (scenario === "policy") {
+      const store = new LayeredComponents(join(root, "harness", "components"));
+      await createGate(store, {}).applyChanges([{ op: "add", kind: "orchestration", name: "restricted", body: DEFAULT_WORKFLOW_V0, layer: "L5" }]);
+      const item = store.current("orchestration", "restricted")!;
+      writeFileSync(join(root, "harness", "runtime-state.json"), JSON.stringify({ activeUse: {
+        source: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, refs: [],
+      } }));
+    }
+    let calls = 0, childCalls = 0;
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      const child = payload.messages[0].content.startsWith("Investigate the parent's question");
+      calls++;
+      if (child) childCalls++;
+      const content = child ? (scenario === "hollow" ? "{}" : "The supplied evidence leaves one boundary case unresolved.")
+        : calls === 1 ? JSON.stringify({ action: { op: "consult", question: "Inspect the boundary case",
+          ...(scenario === "unknown" ? { name: "missing" } : {}) } })
+        : JSON.stringify({ code: "checked_candidate", decision: "Continue from receipt" });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const output = await invokeRuntime({ root, op: "propose", task: "Inspect a program", code: "int f(){return 0;}", history: "",
+        model: "scripted", max_tokens: 256, max_turns: 3, remaining_model_calls: scenario === "budget" ? 2 : 6,
+        allow_consult: scenario !== "disabled",
+        ...(scenario === "carrier-disabled" ? { allowed_carriers: ["memory", "tool"] } : {}),
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+      const receipt = output.receipts[0]?.receipt;
+      const expected = { unknown: "subagent unavailable", disabled: "unsupported action", "carrier-disabled": "unsupported action",
+        policy: "subagent is not offered by the active policy", budget: "model call budget exhausted", hollow: "subagent returned no substantive content" };
+      if (scenario === "transient") assert.match(receipt.answer, /boundary case/);
+      else assert.equal(receipt.error, expected[scenario]);
+      assert.equal(childCalls, scenario === "transient" || scenario === "hollow" ? 1 : 0);
+      assert.ok(!output.used?.some((entry: string) => entry.startsWith("subagent/")));
+      assert.equal(new LayeredComponents(join(root, "harness", "components")).list("subagent").length, 0);
+      if (childCalls) {
+        const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+        const result = events.find(e => e.type === "consult_result");
+        assert.equal(result.transient, true);
+        assert.equal(result.ok, scenario === "transient");
+        assert.ok(!events.some(e => e.type === "bound_use" && e.component?.kind === "subagent"));
+      }
+    } finally { server.close(); }
+  });
+}
+
+test("workflow runAgent obeys the shared consult permission", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workflow-consult-permission-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const body = `${DEFAULT_WORKFLOW_V0.split("\n")[0]}
+import type { WorkflowCtx, SettleOutcome } from "@harness/workflow";
+export async function solveStep(ctx: WorkflowCtx) {
+  return ctx.submit({ code: "checked_candidate", decision: JSON.stringify(await ctx.runAgent("", { question: "Inspect" })) });
+}
+export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {}`;
+  await createGate(store, {}).applyChanges([{ op: "add", kind: "orchestration", name: "permission_probe", body, layer: "L5" }]);
+  const output = await invokeRuntime({ root, op: "propose", task: "Inspect a program", code: "int f(){return 0;}", history: "",
+    model: "scripted", api_base: "http://127.0.0.1:9", max_tokens: 256, remaining_model_calls: 6, allow_consult: false });
+  assert.match(output.decision, /subagent consult disabled/);
+});
+
 test("model reasoning profiles adapt effort per architecture family", () => {
   assert.equal(resolveModelReasoningProfile("glm-5.3-flash").family, "glm-thinking");
   assert.equal(resolveReasoningEffort({ model: "glm-5.3-flash", scope: "propose" }), "low");
@@ -1003,6 +1070,127 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
   } finally {
     server.close();
   }
+});
+
+for (const scenario of ["unknown", "multiple", "malformed", "oversize", "disabled"] as const) {
+  test(`native consult rejects unsafe requests: ${scenario}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "native-consult-reject-"));
+    const requests: any[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body));
+      let message: any;
+      if (requests.length === 1) message = { content: JSON.stringify({ action: { op: "consult", question: "Check a value" } }) };
+      else if (requests.length === 2) {
+        const call = { id: "probe-1", type: "function", function: {
+          name: scenario === "unknown" ? "unexpected" : "python_eval",
+          arguments: scenario === "malformed" ? "{" : JSON.stringify({ code: scenario === "oversize" ? "x".repeat(16001) : "print(49)" }),
+        } };
+        message = { content: "", tool_calls: scenario === "multiple" ? [call, { ...call, id: "probe-2" }] : [call] };
+      } else message = { content: JSON.stringify({ code: "def solve(): return 0", decision: "No check executed." }) };
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: message.tool_calls ? "tool_calls" : "stop", message }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeRuntime({ root, op: "propose", task: "Check a value", code: "def solve(): return 0", history: "",
+        model: "scripted", python_workspace: scenario !== "disabled", python_wasi: true,
+        max_tokens: 512, max_turns: 4, remaining_model_calls: 6,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+      assert.equal(requests.length, 3);
+      assert.match(out.receipts[0].receipt.error, /invalid consult tool request/);
+      assert.equal(out.receipts[0].receipt.verification_receipt, undefined);
+      assert.ok(!requests.some(request => request.messages.some((message: any) => message.role === "tool")));
+      if (scenario === "disabled") assert.equal(requests[1].tools, undefined);
+    } finally { server.close(); }
+  });
+}
+
+for (const scenario of ["json-success", "second-request", "reserved-budget"] as const) {
+  test(`native consult execution boundary: ${scenario}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "native-consult-boundary-"));
+    const requests: any[] = [];
+    const nativeRequest = (id: string) => ({ content: "", tool_calls: [{ id, type: "function",
+      function: { name: "python_eval", arguments: JSON.stringify({ code: "print(49)" }) } }] });
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body));
+      const n = requests.length;
+      const message = n === 1 ? { content: JSON.stringify({ action: { op: "consult", question: "Check a value" } }) }
+        : n === 2 ? nativeRequest("probe-1")
+        : scenario !== "reserved-budget" && n === 3
+          ? scenario === "second-request" ? nativeRequest("probe-2") : { content: "The receipt reports 49." }
+          : { content: JSON.stringify({ code: "def solve(): return 49", decision: "Finish within the available budget." }) };
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "tool_calls" in message ? "tool_calls" : "stop", message }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeRuntime({ root, op: "propose", task: "Check a value", code: "def solve(): return 0", history: "",
+        model: "scripted", python_workspace: true, python_wasi: true, max_tokens: 512, max_turns: 4,
+        remaining_model_calls: scenario === "reserved-budget" ? 3 : 6,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+      const receipt = out.receipts[0].receipt;
+      if (scenario === "reserved-budget") {
+        assert.equal(requests.length, 3);
+        assert.equal(requests[1].tools, undefined);
+        assert.equal(receipt.verification_receipt.skipped, true);
+        assert.ok(!requests.some(r => r.messages.some((m: any) => m.role === "tool")));
+      } else {
+        assert.equal(requests.length, 4);
+        assert.equal(requests[2].tools, undefined);
+        assert.equal(requests[2].messages.find((m: any) => m.role === "tool")?.tool_call_id, "probe-1");
+        assert.match(receipt.verification_receipt.text, /49/);
+        if (scenario === "second-request") assert.match(receipt.error, /another tool after its single probe/);
+        else assert.equal(receipt.epistemic_status, "empirically_verified");
+      }
+    } finally { server.close(); }
+  });
+}
+
+test("native consult streams one Python request and returns its matching receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "native-consult-"));
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    const call = requests.length;
+    if (call === 2) {
+      res.setHeader("Content-Type", "text/event-stream");
+      for (const delta of [
+        { tool_calls: [{ index: 0, id: "probe-1", type: "function", function: { name: "python_eval", arguments: '{"code":"print(' } }] },
+        { tool_calls: [{ index: 0, id: "probe-1", type: "function", function: { arguments: '7 * 7)"}' } }] },
+      ]) res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`);
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    const content = call === 1
+      ? JSON.stringify({ action: { op: "consult", question: "Compute 7 * 7 independently" } })
+      : call === 3 ? "The execution receipt reports 49."
+      : JSON.stringify({ code: "def solve(): return 49", decision: "Use the measured result." });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Compute a value", code: "def solve(): return 0",
+      history: "", model: "scripted", python_workspace: true, python_wasi: true,
+      max_tokens: 512, max_turns: 4, remaining_model_calls: 6,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(requests.length, 4);
+    assert.equal(requests[0].tools, undefined);
+    assert.equal(requests[1].tools?.[0]?.function?.name, "python_eval");
+    assert.equal(requests[1].tool_choice, "auto");
+    assert.equal(requests[2].tools, undefined);
+    const receipt = requests[2].messages.find((message: any) => message.role === "tool");
+    assert.equal(receipt?.tool_call_id, "probe-1");
+    assert.match(receipt?.content ?? "", /49/);
+    assert.equal(out.code, "def solve(): return 49");
+    assert.equal(out.receipts[0].receipt.verification_receipt.error, null);
+  } finally { server.close(); }
 });
 
 test("L4 consult with python_workspace supports bounded empirical verification and surfaces L5 phase/controls", async () => {

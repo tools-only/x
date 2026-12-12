@@ -21,7 +21,7 @@ import type { HostPort } from "./host_port.ts";
 import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
-import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
+import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 import { seedMethodSkill } from "./method_skill.ts";
@@ -315,7 +315,7 @@ export function createSelfEvolutionSystem(options: {
     activeWorkflow(): { component?: Component; name: string; version: number; body: string; isDefault: boolean } {
       const wf = live().filter(item => item.kind === "orchestration" && isWorkflowSource(item.body)).at(-1);
       if (wf) return { component: wf, name: wf.name, version: wf.version, body: wf.body, isDefault: false };
-      return { name: "default", version: 0, body: DEFAULT_WORKFLOW_V0, isDefault: true };
+      return { name: "default", version: 0, body: options.seedMethodSkill === false ? DEFAULT_WORKFLOW_WITHOUT_METHOD : DEFAULT_WORKFLOW_V0, isDefault: true };
     },
     async evaluateWorkflowCandidate(candidate?: { name: string; body: string; summary?: string }): Promise<WorkflowTrialDecision> {
       if (!options.workflowTrial) throw new Error("workflow replay is not configured");
