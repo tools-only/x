@@ -120,8 +120,15 @@ export class EvolutionGate {
   private async applyOneChange(staged: LayeredComponents, gate: EvolutionGate, raw: unknown): Promise<{ item: Component; unchanged: boolean }> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("invalid component change");
     const change = raw as Record<string, unknown>;
-    const missing = (["rationale", "use_when", "expectation"] as const).filter(key =>
-      typeof change[key] !== "string" || !change[key].trim());
+    // Required metadata narrows by operation (W2Q #10): a rationale always explains the entry, but
+    // use_when/expectation describe a behavior the entry does not introduce — retire, restore, and an
+    // empty changes batch legally end without them. Permissions, atomicity and parameter validation
+    // below keep their full strength.
+    const metadataRequired = change.op === "add" || change.op === "revise";
+    const requiredKeys: Array<"rationale" | "use_when" | "expectation"> = metadataRequired
+      ? ["rationale", "use_when", "expectation"]
+      : ["rationale"];
+    const missing = requiredKeys.filter(key => typeof change[key] !== "string" || !change[key].trim());
     if (missing.length) throw Error(`missing required change metadata: ${missing.join(", ")}`);
     const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });

@@ -20,7 +20,7 @@ import type { DomainAdapter } from "./domain_adapter.ts";
 import type { HostPort } from "./host_port.ts";
 import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
-import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
+import { matchesWhen, projectWorldState, type WorldStateCheck, type WorldStateSnapshot } from "./world_state.ts";
 import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
@@ -30,7 +30,7 @@ export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
   allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
-  trialWindow?: number; trialBaselineScore?: number;
+  trialWindow?: number; trialBaselineScore?: number; advisoryTrials?: boolean;
   workflowTrial?: { sampleVersion: string; samples: WorkflowReplaySample[]; replay: (workflowSource: string, sample: WorkflowReplaySample) => Promise<WorkflowReplayResult> };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
@@ -127,7 +127,7 @@ export function createSelfEvolutionSystem(options: {
       }
       return { ok: true };
     } });
-  const trials = new TrialController({ store, window: options.trialWindow });
+  const trials = new TrialController({ store, window: options.trialWindow, advisoryOnly: options.advisoryTrials });
   const trialPath = join(options.runDir, "trial-state.json");
   const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
   trials.hydrate(saved?.trials ?? saved?.trial);
@@ -242,7 +242,7 @@ export function createSelfEvolutionSystem(options: {
     && (options.toolAllowed?.(item) ?? true)
     && (!policySource || store.current(policySource.kind, policySource.name)?.hash !== policySource.hash
       || effective.use.tools.componentAllow.some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash));
-  const invoke = async (item: Component, args: unknown) => {
+  const invoke = async (item: Component, args: unknown, requestId?: string) => {
     const started = Date.now();
     let output: unknown, error: string | undefined;
     try {
@@ -251,48 +251,69 @@ export function createSelfEvolutionSystem(options: {
         throw Error(`tool/${item.name} is unavailable`);
       output = await options.runTool(item, args);
     } catch (caught) { error = String(caught); }
-    const [event] = append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "bound_use",
+    const [event] = append([{ unitId: continuity.snapshot().unitId, requestId, actor: "system", kind: "bound_use",
       payload: { component: item, ok: !error, output, error, elapsed_ms: Date.now() - started } }]);
     store.recordInvocation(item.kind, item.name, 0, continuity.snapshot().unitId, { ok: !error, witness: error });
     return { output, error, event };
   };
   const automatic = async (raw: unknown, events: KernelEvent[], verify: boolean) => {
     if (!options.runTool) return events;
+    const requestId = raw && typeof raw === "object" && "requestId" in raw && typeof raw.requestId === "string"
+      ? raw.requestId : undefined;
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
       ...(verify ? { receipt: events.at(-1)?.payload ?? raw } : {}) };
     for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
-      const result = await invoke(item, args);
+      const result = await invoke(item, args, requestId);
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
         append([
-          { unitId: continuity.snapshot().unitId, actor: "system", kind: "observation", payload: { component: item, output: result.output } },
-          { unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } },
+          { unitId: continuity.snapshot().unitId, requestId, actor: "system", kind: "observation", payload: { component: item, output: result.output } },
+          { unitId: continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } },
         ]);
       }
     }
     if (verify && (!options.allowedCarriers || options.allowedCarriers.includes("memory"))) {
       for (const memory of live().filter(item => item.kind === "memory" && Object.keys(item.verify ?? {}).length > 0)) {
         const witnesses: string[] = [], evidenceRefs: string[] = [];
-        let outcome: ProofResult["outcome"] = "supported";
+        const checks: WorldStateCheck[] = [];
         for (const check of Object.values(memory.verify!)) {
           const tool = check.startsWith("check:tool:") ? live().find(item => item.kind === "tool" && item.name === check.slice(11) && toolAllowed(item)) : undefined;
-          let status: ProofResult["outcome"] = "unknown";
-          if (tool) {
-            const result = await invoke(tool, args);
-            const value = result.output as { status?: string; witness?: unknown; ok?: boolean; error?: string; reason?: string } | undefined;
-            evidenceRefs.push(`events.jsonl#${result.event.seq}`);
-            if (!result.error && value && ["supported", "counterexample", "unknown"].includes(String(value.status))) status = value.status as ProofResult["outcome"];
-            else if (!result.error && typeof value?.ok === "boolean") status = value.ok ? "supported" : "counterexample";
-            witnesses.push(String(result.error ?? value?.witness ?? value?.error ?? value?.reason ?? (typeof value?.ok === "boolean" ? `invariant ${tool?.name} ${value.ok ? "passed" : "failed"}` : "check returned no witness")));
-          } else witnesses.push(`${check} unavailable`);
-          if (status === "counterexample" || status === "unknown" && outcome === "supported") outcome = status;
+          const checker = tool ? `tool/${tool.name}@v${tool.version}:${tool.hash}` : `${check}@unavailable`;
+          const target = `memory/${memory.name}@v${memory.version}:${memory.hash}`;
+          if (!tool) {
+            witnesses.push(`${check} unavailable`);
+            // A declared check that never ran is recorded as missing coverage, not as a conclusion.
+            checks.push({ checker, target, result: "unknown", witness: `${check} unavailable`,
+              coverage: { evidenceRefs: [], complete: false } });
+            continue;
+          }
+          const result = await invoke(tool, args, requestId);
+          const value = result.output as { status?: string; witness?: unknown; ok?: boolean; error?: string; reason?: string } | undefined;
+          const ref = `events.jsonl#${result.event.seq}`;
+          evidenceRefs.push(ref);
+          // Only an explicit conclusion from the checker counts. A bare boolean `ok` is a local
+          // signal, not a verdict, so it is recorded as `unknown` with its witness preserved.
+          const declared = Boolean(!result.error && value && ["supported", "counterexample", "unknown"].includes(String(value.status)));
+          const status: WorldStateCheck["result"] = declared ? value!.status as WorldStateCheck["result"] : "unknown";
+          const witness = String(result.error ?? value?.witness ?? value?.error ?? value?.reason
+            ?? (typeof value?.ok === "boolean" ? `checker ${tool.name} returned only a local boolean (${value.ok ? "true" : "false"})` : "check returned no conclusion"));
+          witnesses.push(witness);
+          checks.push({ checker, target, result: status, witness,
+            coverage: { evidenceRefs: [ref], complete: Boolean(!result.error && declared) } });
         }
+        // A verdict needs every declared check to have produced an explicit conclusion with evidence.
+        const complete = checks.length > 0 && checks.every(check => check.coverage.complete && check.result !== "unknown");
+        const outcome: ProofResult["outcome"] = !complete
+          ? "unknown"
+          : checks.some(check => check.result === "counterexample") ? "counterexample" : "supported";
         const proof: ProofResult = { outcome, evidenceRefs, witness: witnesses.join("; ") };
+        const before = store.current(memory.kind, memory.name)?.status;
         store.recordProof(memory.name, proof);
         const proved = store.current(memory.kind, memory.name);
         if (proved) syncLibraryCounterexample(proved);
-        const [event] = append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck",
-          payload: { component: memory, proof, intervention: evidenceRefs.length > 0, changed_action: memory.status !== proved?.status } }]);
+        const [event] = append([{ unitId: continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck",
+          payload: { component: memory, proof, checks, intervention: evidenceRefs.length > 0,
+            changed_action: before !== proved?.status } }]);
         if (outcome === "counterexample") facts.record({ scope: "run", kind: "refuted", key: `memory-${memory.name}`,
           text: proof.witness || "check returned a counterexample", step: event.seq, sourceRef: `events.jsonl#${event.seq}`,
           evidenceRefs, refutes: [`memory/${memory.name}@v${memory.version}:${memory.hash}`] });
@@ -347,7 +368,8 @@ export function createSelfEvolutionSystem(options: {
       return decision;
     },
     async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
-      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number; signal?: AbortSignal;
+      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number;
+      signal?: AbortSignal; requestId?: string;
     }) {
       const active = system.activeWorkflow();
       const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
@@ -362,7 +384,7 @@ export function createSelfEvolutionSystem(options: {
         signal: opts.signal,
       });
       if (active.component) {
-        append([{ unitId: snapshot.state.unitId, actor: "system", kind: "receipt",
+        append([{ unitId: snapshot.state.unitId, requestId: opts.requestId, actor: "system", kind: "receipt",
           payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
         store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
       }
@@ -425,7 +447,13 @@ export function createSelfEvolutionSystem(options: {
       if (settled) return settled.payload as unknown as typeof outcome;
       activate();
       const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; interventions: number; changed_action: boolean }>();
-      for (const event of log.list().filter(event => event.unitId === outcome.unitId && event.actor !== "review")) {
+      const proposalRequestId = outcome.domainFacts?.proposalRequestId;
+      const precheckRequestId = outcome.domainFacts?.precheckRequestId;
+      const sourceEvents = log.list().filter(event => event.actor !== "review" && (
+        typeof proposalRequestId === "string"
+          ? event.requestId === proposalRequestId || typeof precheckRequestId === "string" && event.requestId === precheckRequestId
+          : event.unitId === outcome.unitId));
+      for (const event of sourceEvents) {
         const ref = event.payload.component as Component | undefined;
         if (!ref) continue;
         const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
@@ -444,7 +472,8 @@ export function createSelfEvolutionSystem(options: {
         components.set(key, facts);
       }
       outcome.domainFacts = { ...outcome.domainFacts, components: [...components.values()] };
-      append([{ unitId: outcome.unitId, actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
+      append([{ unitId: outcome.unitId, requestId: typeof proposalRequestId === "string" ? proposalRequestId : undefined,
+        actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
       const settledTrials = trials.recordAll(activeTrial => {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
@@ -471,7 +500,7 @@ export function createSelfEvolutionSystem(options: {
         }
       }
       control.onUnitSettle({ unitId: outcome.unitId, valid: outcome.valid, score: outcome.score });
-      const events = log.list().filter(event => event.unitId === outcome.unitId);
+      const events = sourceEvents;
       for (const item of live().filter(item => !["prompt", "orchestration", "memory"].includes(item.kind) && !item._host?.auto_scope?.role)) {
         const matches = (event: KernelEvent) => { const ref = event.payload.component as Component | undefined; return ref?.kind === item.kind && ref.name === item.name && ref.version === item.version && ref.hash === item.hash; };
         trials.observeOnDemand(item, {

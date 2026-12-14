@@ -132,6 +132,15 @@ test("trial controller makes unused on-demand components dormant after repeated 
   assert.equal(result.status, "dormant");
 });
 
+test("advisory observations do not disable an agent-retained component", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-advisory-unused-")), "components"));
+  const item = store.reflect("add", "skill", "playbook", "Use when relevant", "playbook");
+  const controller = new core.TrialController({ store, dormantAfter: 2, advisoryOnly: true });
+  controller.observeOnDemand(item, { shown: true, used: false });
+  assert.equal(controller.observeOnDemand(item, { shown: true, used: false }).status, "dormant");
+  assert.equal(store.current("skill", "playbook")?.status, "active");
+});
+
 test("passive prompt trial without score gain over baseline remains inconclusive while active tool can promote", () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-prompt-gain-")), "components"));
   const promptItem = store.reflect("add", "prompt", "note", "Try harder", "note");

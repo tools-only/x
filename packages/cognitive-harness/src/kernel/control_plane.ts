@@ -190,11 +190,20 @@ export class ControlPlane {
 
   afterToolCall(
     call: { name: string; op?: string; args?: unknown; isLocalVerification?: boolean },
-    receipt: { ok: boolean; error?: string; elapsedMs?: number },
+    receipt: {
+      ok: boolean; error?: string; elapsedMs?: number;
+      /** Inner verdict of the attempt; an inner failure is not a local verification even if `ok`. */
+      outcome?: "ok" | "inner_failure" | "outer_failure";
+      failure?: "none" | "compile" | "validation" | "timeout" | "runtime";
+      diagnostic?: string;
+    },
   ): void {
     const fp = stableFingerprint(call.op ?? call.name, call.args);
     this.toolFingerprints.set(fp, (this.toolFingerprints.get(fp) ?? 0) + 1);
-    if (call.isLocalVerification && receipt.ok) {
+    // A local verification needs an explicit clean run: neither an inner compile/validation failure
+    // nor an outer kernel/transport failure may stand in for one just because `ok` is true.
+    const clean = receipt.ok && (receipt.outcome ?? "ok") === "ok" && (receipt.failure ?? "none") === "none";
+    if (call.isLocalVerification && clean) {
       this.localVerificationsThisUnit++;
     }
   }

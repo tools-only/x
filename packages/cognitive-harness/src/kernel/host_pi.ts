@@ -27,6 +27,10 @@ export type PiHostOptions = {
   prime: boolean[]; projectionThreshold?: number; projectionEnabled?: boolean; settlementEnabled?: boolean; evolutionEnabled?: boolean;
   submission: { name: string; detailsKey: string }; queryMarker: string;
   validateControls?: (controls: Record<string, unknown>) => void;
+  /** Pi declares no success predicate of its own. Without this, every settled outcome counts as
+   *  provisional evidence: it never grades a component, so ordinary rejections cannot roll one back
+   *  (audit #02). The Serve host reaches the same effect through its `objectiveCompleted` gate. */
+  successPredicate?: () => boolean;
 };
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
@@ -34,7 +38,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const ADAPT_PROMPT = options.reviewPrompt;
   const workRoot = resolve(root, "work");
   mkdirSync(workRoot, { recursive: true });
-  const system = createSelfEvolutionSystem({ adapter: options.adapter, runDir: root });
+  const verifiedOutcome = () => options.successPredicate?.() === true;
+  // Pi has no success predicate unless the domain supplies one, so the default is advisory: the
+  // outcome keeps its original status but is attributed to the host (unverified) instead of the
+  // evaluator, which keeps the trial controller from disposing of a component over a failure the
+  // agent never adopted as its own target.
+  const baseAdapter = options.adapter;
+  const adapter: typeof baseAdapter = {
+    domainId: baseAdapter.domainId,
+    describe: () => baseAdapter.describe(),
+    onInput: raw => baseAdapter.onInput(raw),
+    onReceipt: raw => baseAdapter.onReceipt(raw),
+    closeUnit: raw => {
+      const outcome = baseAdapter.closeUnit(raw);
+      return verifiedOutcome() ? outcome : { ...outcome, provenance: "host" as const };
+    },
+    ...(baseAdapter.workspaceContext ? { workspaceContext: () => baseAdapter.workspaceContext!() } : {}),
+    ...(baseAdapter.validateCandidate
+      ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
+      : {}),
+  };
+  const system = createSelfEvolutionSystem({ adapter, runDir: root });
   const components = system.store;
   const historyPath = resolve(root, "public-events.jsonl");
   const processPath = resolve(root, "process-evidence.jsonl");
@@ -119,7 +143,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const eligible = (item: { retired?: boolean; status?: string } | undefined) => Boolean(item && !item.retired && !["dormant", "contradicted", "quarantined", "semantic_suspect"].includes(item.status ?? ""));
   const toolSelected = (item: { name: string; version: number; hash: string }) => !activePolicy ||
     activePolicy.use.tools.componentAllow.some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash);
-  const pythonBindings = () => prime[0] ? components.list("tool").filter(item => eligible(item) && item.status !== "probation" && toolSelected(item))
+  // `probation` means "cross-instance, unverified, not auto-mounted", not "unreachable". When the
+  // agent names a component itself, current version, policy selection and scope still decide;
+  // retired, dormant, contradicted, quarantined and suspect components stay refused by `eligible`.
+  const invokable = (item: { retired?: boolean; status?: string } | undefined) => eligible(item);
+  const pythonBindings = () => prime[0] ? components.list("tool").filter(item => invokable(item) && toolSelected(item))
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
@@ -315,7 +343,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (kind === "memory" && !prime[1]) throw new Error("memory requires P2");
     const item = components.current(kind, name);
     if (kind === "tool" && item && !toolSelected(item)) throw new Error("tool is not selected by the active policy");
-    if (!eligible(item) || item?.status === "probation") throw new Error(`${kind}/${name} is not active`);
+    if (!invokable(item)) throw new Error(`${kind}/${name} is not active`);
     return item;
   };
   const consult = async (
@@ -432,7 +460,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         try {
           if (!prime[0]) throw new Error("bound Python tools require P1");
           const item = components.current("tool", name);
-          if (!eligible(item) || item?.status === "probation") throw new Error("tool is not active");
+          if (!invokable(item)) throw new Error("tool is not active");
           if (!toolSelected(item)) throw new Error("tool is not selected by the active policy");
           await restorePythonState();
           const output = await python.run({ invoke: { name, source: item.body, args: args.args } },
@@ -626,10 +654,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         latestCheck = undefined;
       if (event.type === "receipt" && (event.receipt ?? event).episode_complete) {
         const settledReceipt = event.receipt ?? event;
+        const settledStatus = String(settledReceipt.status ?? "unknown");
+        // Only a receipt that reports a verdict settles a unit. `proposed` and `unknown` still end
+        // the instance, but report no success, no failure and no unit verification (audit #05).
+        const settled = ["executed", "rejected", "environment_error"].includes(settledStatus);
         system.close(event);
-        system.control.onUnitSettle({
+        if (settled) system.control.onUnitSettle({
           unitId: system.continuity.snapshot().unitId,
-          valid: !["rejected", "environment_error"].includes(String(settledReceipt.status ?? "")),
+          valid: settledStatus === "executed",
         });
         const episodeIndex = reviewBoundary + 1;
         episodes.append({ sequence: episodeIndex, inputSequence: lastTaskSequence, receiptSequence: sequence,
@@ -655,7 +687,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
         let scheduledRounds: number | undefined;
         reviewBoundary++;
-        if (orchestration && isWorkflowSource(orchestration.body)) {
+        if (!settled) {
+          recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
+        } else if (orchestration && isWorkflowSource(orchestration.body)) {
           try {
             let wfEvolve = false;
             await system.runWorkflow("afterSettle", {
@@ -735,11 +769,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           activePolicy = undefined;
           system.control.setControls(undefined);
         }
-        const due = !receipt.run_complete && options.evolutionEnabled &&
+        const due = settled && !receipt.run_complete && options.evolutionEnabled &&
           (scheduledRounds !== undefined ? scheduledRounds > 0
             : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed);
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
-          policy, adapt_due: due };
+          policy, adapt_due: due, settlement: settled ? settledStatus : `skipped:${settledStatus}` };
         writeFileSync(resolve(root, "orchestration-decisions.jsonl"), JSON.stringify(decision) + "\n", { flag: "a" });
         if (orchestration) components.recordInvocation("orchestration", orchestration.name, cycle, cycle, { ok: true, witness: JSON.stringify(decision) });
         pendingEvolution = undefined;
@@ -772,7 +806,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object (optional role='invariant'|'sensor'|'probe'|'preflight'|'checker'|'digest', readonly=true). Skills/prompts may specify when='invalid_streak>=1'|'no_progress>=2'|'always' for auto-mounting. Orchestration may be // workflow-ts-v1 TypeScript (solveStep/afterSettle), // loop-policy-ts-v1, or declarative policy.",
+    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object (optional role='invariant'|'sensor'|'probe'|'preflight'|'checker'|'digest', readonly=true). Skills/prompts may specify when='invalid_streak>=1'|'no_progress>=2'|'always' for auto-mounting. Orchestration may be // workflow-ts-v1 TypeScript (this Pi host wires afterSettle only, so a solveStep body never runs here), // loop-policy-ts-v1, or declarative policy.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
@@ -922,6 +956,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const index = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item))
       .map(item => {
         const role = roleOf(item);
+        const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
         const mode = item.kind === "tool"
           ? (isSensorRole(role) ? " [auto-runs on input/receipt]"
             : isInvariantRole(role) ? " [auto-runs before submission]"
@@ -929,7 +964,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           : item.kind === "skill"
             ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [read_component or harness.run_skill on demand]")
             : "";
-        return `${item.kind}/${item.name}@v${item.version}${mode}: ${item.summary}`;
+        return `${item.kind}/${item.name}@v${item.version}${mode}${probation}: ${item.summary}`;
       }).join("\n");
     const latestAdaptPath = resolve(root, "evolution-latest.json");
     const latestAdapt = existsSync(latestAdaptPath) ? JSON.parse(readFileSync(latestAdaptPath, "utf8")) as {
@@ -959,7 +994,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ].filter(Boolean);
     const activeWf = system.activeWorkflow();
     const wfLine = `\nActive workflow: ${activeWf.name}@v${activeWf.version}${activeWf.isDefault ? " (default)" : ""}`;
-    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    // Say which workflow entries this host actually runs: a solveStep body is never invoked here.
+    const wiringLine = `\nWired by this Pi host: afterSettle only (solveStep is not wired, so a solveStep body never runs here)`;
+    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${wiringLine}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the

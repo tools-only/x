@@ -6,18 +6,18 @@ import { PLAN_GATE } from "./workflow_runtime.ts";
 // revise or retire it through reflect_component like any other component; seeding is idempotent and
 // never resurrects a retired or revised lineage.
 export const METHOD_SKILL_NAME = "method_loop";
-export const METHOD_SKILL_SUMMARY = "Evidence-first loop: keep rival explanations visible, let one observation separate them, state the expectation before acting";
+export const METHOD_SKILL_SUMMARY = "Default planning method, replaceable: pick the next step from any path — act, probe, reuse, research, adjust, or stop";
 // The default workflow's plan gate: no usable hypothesis yet, or progress stalled. One source of
 // truth for both the workflow gate and this component's trigger, so they cannot drift apart.
 export const METHOD_SKILL_WHEN = PLAN_GATE.whenExpr;
-export const METHOD_SKILL_BODY = `Plan with evidence, not with the first plausible story.
+export const METHOD_SKILL_BODY = `A default way to plan, offered as guidance the agent may replace — not a form to satisfy and not a check. Checks are only what is executable.
 
-1. Split the situation: what the observations settle, what they still leave open, which controls or inputs you can vary, which constraints must hold, and the criterion that tells you a step worked.
-2. Keep every explanation the evidence still allows. Choose the next move because its outcome separates those explanations, not because it is the route you started with.
-3. State the expected result before acting, on one line: EXPECTING: <observable>. One local change is not a rule, and repeating a route already taken is not new evidence.
-4. On a surprise or a failed expectation, re-check a precondition and revise the explanation before spending more effort on the same route.
-5. Accept a result only through a check independent of the step that produced it. Publish a query you will run again as a small read-only tool, and re-verify it against live state before trusting it.
-6. Spend the remaining budget on the subgoal the evidence supports, and drop a route whose separating observation keeps failing.`;
+1. Pick the next step from any of these paths, in whatever order the evidence supports: act directly on the most likely move; run a small throwaway probe you will not maintain; reuse a published component instead of building; research first when a fact would change the choice; adjust your own setup (a tool, a prompt, a workflow) when the blocker is the setup; or stop when the evidence says the remaining moves are not worth it.
+2. Prefer the shortest path that would learn the same amount. Direct action is a first-class default, not a last resort.
+3. When two explanations still fit the observations and the next move would not separate them, say so and pick a move that would — but a cheap decisive action beats an elaborate comparison that learns the same thing.
+4. Say what you expect from a step in one line, in your own words. When the result surprises you, that is evidence: revise the explanation and learn from it the same way you learn from failures.
+5. Learn from successes and surprises, not only from the latest failure: when a step works, note why, so the next plan starts from what is already known.
+6. Work that serves one question may end when the question is answered; keeping a method is a choice, not an obligation.`;
 
 /** Idempotent: seeds only when this skill never existed, so retire/revise verdicts survive restarts. */
 export function seedMethodSkill(store: LayeredComponents): Component | undefined {

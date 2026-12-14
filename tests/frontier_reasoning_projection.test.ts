@@ -14,11 +14,12 @@ test("valid cycles batch-project plaintext while preserving canonical, recent an
   const canonical = JSON.stringify(history);
   const result = projectFrontierHistory(history);
   assert.equal(result.messages[0].reasoning, undefined);
-  assert.ok(result.messages.find(message => message.content === "decision 1")?.reasoning);
+  // Every cycleResult settles its cycle now, so the invalid cycle-1 projects alongside valid ones.
+  assert.equal(result.messages.find(message => message.content === "decision 1")?.reasoning, undefined);
   assert.ok(result.messages.find(message => message.content === "decision 3")?.reasoning);
   assert.ok(result.messages.at(-1)?.thinking);
   assert.equal(JSON.stringify(history), canonical);
-  assert.equal(result.metrics.removedChars, 30000);
+  assert.equal(result.metrics.removedChars, 45000);
   assert.deepEqual(projectFrontierHistory(history, result.state).messages, result.messages);
 });
 
@@ -85,7 +86,7 @@ test("failed candidates share a cycle but old sources still retire after scoring
   assert.equal(projected.metrics.removedChars, 0);
 });
 
-test("observation and invalid receipts do not advance the anchor; warnings count distinct valid anchors", () => {
+test("every settlement receipt advances the anchor; warnings count distinct anchors", () => {
   const history: FrontierMessage[] = [];
   let state = {};
   for (let index = 0; index < 6; index++) {
@@ -98,7 +99,9 @@ test("observation and invalid receipts do not advance the anchor; warnings count
   assert.equal(before.metrics.warning, "settled_reasoning_projection_noop");
   history.push({ role: "cycleResult", content: "observation", cycle_id: "observation", valid: true, executed: 0 });
   history.push({ role: "cycleResult", content: "invalid", cycle_id: "invalid", valid: false, executed: 1 });
-  assert.deepEqual(projectFrontierHistory(history, state).state, before.state);
+  const after = projectFrontierHistory(history, state);
+  assert.equal(after.state.lastAnchor, "invalid");
+  assert.equal(after.state.noopAnchors, (before.state.noopAnchors ?? 0) + 1);
 });
 
 test("large failed-cycle retired submissions strip older reasoning while keeping last two scored attempts", () => {
@@ -110,13 +113,24 @@ test("large failed-cycle retired submissions strip older reasoning while keeping
       cycle_id: "retry-1", reasoning_content: "tail-" + "y".repeat(3000) });
     history.push({ role: "cycleResult", content: `invalid ${index}`, cycle_id: "retry-1", valid: false, executed: 0 });
   }
+  // The still-recent failed cycle keeps its reasoning: it is the only distinct settled cycle so far.
+  const untouched = projectFrontierHistory(history, {}, true);
+  assert.equal(untouched.messages[0].reasoning_content, "pre-" + "x".repeat(3000));
+  assert.equal(untouched.metrics.removedChars, 0);
+  // Two later settled cycles make the failed cycle eligible for batch projection.
+  for (const cycle of ["retry-2", "retry-3"]) {
+    history.push({ role: "assistant", content: `source ${cycle}`, settled_content: `attempt ${cycle}`,
+      cycle_id: cycle, reasoning_content: "fresh-" + "z".repeat(3000) });
+    history.push({ role: "cycleResult", content: `scored ${cycle}`, cycle_id: cycle, valid: true, executed: 1 });
+  }
   const projected = projectFrontierHistory(history, {}, true);
   assert.equal(projected.messages[0].reasoning_content, undefined);
   assert.equal(projected.messages[2].reasoning_content, undefined);
   assert.equal(projected.messages[2].content, "attempt 0");
-  // Last two scored submissions (indices 12..19 -> 14 and 18 in history) keep their reasoning intact.
+  // Last two scored attempts (retry-2, retry-3) keep their reasoning; older retired ones strip.
   const assistantMessages = projected.messages.filter(msg => msg.role === "assistant");
   assert.ok(assistantMessages.at(-1)?.reasoning_content);
-  assert.ok(assistantMessages.at(-3)?.reasoning_content);
+  assert.ok(assistantMessages.at(-2)?.reasoning_content);
+  assert.equal(assistantMessages.at(-3)?.reasoning_content, undefined);
   assert.ok(projected.metrics.removedChars >= 18000);
 });

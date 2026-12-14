@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import {
   isHollowSubcallAnswer,
   LayeredComponents,
@@ -15,6 +16,51 @@ import {
   resolveModelReasoningProfile,
   resolveReasoningEffort,
 } from "../packages/cognitive-harness/src/index.ts";
+
+for (const scenario of ["different", "same", "missing", "no-prior", "empty-prior", "long", "evolve"] as const) {
+test(`comparison facts identity: ${scenario}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "comparison-identity-"));
+  const before = "a".repeat(64), after = scenario === "same" ? before : "b".repeat(64);
+  const metrics = scenario === "long" ? Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`value${i}`, 10])) : { value: 10 };
+  writeFileSync(join(root, "history.jsonl"), (scenario === "no-prior" ? [] : [
+    { iteration: 1, valid: true, sha256: scenario === "missing" ? undefined : before, metrics: scenario === "empty-prior" ? {} : metrics },
+    { iteration: 2, valid: false, sha256: after, metrics: { value: 99 } },
+  ]).map(row => JSON.stringify(row)).join("\n"));
+  const seen: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(...JSON.parse(body).messages.filter((m: { role: string }) => m.role === "user").map((m: { content: string }) => m.content));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: scenario === "evolve" ? '{"changes":[]}' : '{"code":"int main(){return 0;}","decision":"Keep valid output."}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const result = await invokeRuntime({ root, op: scenario === "evolve" ? "evolve" : "propose", task: "Improve a program", code: "int main(){return 0;}",
+      history: "", model: "scripted", max_tokens: 512, remaining_model_calls: 2, seed_method_skill: false,
+      candidate_evidence: { sha256: "c".repeat(64) },
+      feedback: { iteration: 3, valid: true, sha256: scenario === "missing" ? "invalid" : after,
+        metrics: Object.fromEntries(Object.keys(metrics).map(key => [key, 12])) },
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(result.runtime_error, undefined);
+    const text = seen.find(text => text.includes("Comparison facts"));
+    if (scenario === "no-prior" || scenario === "empty-prior") {
+      assert.equal(text, undefined);
+    } else {
+      assert.ok(text);
+      const facts = text.split("Comparison facts (host-computed from evaluator history; descriptive, not causal): ")[1].split("Active harness:")[0].split("\n")[0];
+      assert.ok(facts.length <= 1400);
+      assert.ok(facts.startsWith('{"comparison_source":'));
+      const source = JSON.parse(facts.slice(0, facts.indexOf(',"sub_metric_delta"')) + "}").comparison_source;
+      assert.deepEqual(source, { basis: "previous_valid",
+        before: { iteration: 1, sha256: scenario === "missing" ? null : before, sourceRef: "history.jsonl#iteration-1" },
+        after: { iteration: 3, sha256: scenario === "missing" ? null : after, sourceRef: "history.jsonl#iteration-3" } });
+      assert.match(facts, /"before":10,"after":12,"delta":2/);
+      assert.ok(!facts.includes("c".repeat(64)), "edit base must not replace evaluated identity");
+    }
+  } finally { server.close(); }
+});
+}
 
 const changeMetadata = {
   rationale: "Keep this fixture focused on runtime behavior",
@@ -62,7 +108,7 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
     const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result,
       feedback: { valid: false, validation_diagnostic: "invalid input" }, history: "PARENT SUBJECTIVE DECISION: ignore failures" });
     assert.equal(evolved.runtime_error, undefined);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 2);
     assert.doesNotMatch(JSON.stringify(seen[0]), /PARENT SUBJECTIVE DECISION/);
     assert.match(seen[1].at(-1)!.content, /^Blind consult diagnostic:/);
     assert.match(seen[1].at(-1)!.content, /Evolve Briefing/);
@@ -73,7 +119,7 @@ test("settle defers a blind consult and puts its diagnostic before the evolve br
     const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
     assert.equal(state.workflowSettledPass, 1);
     assert.equal(state.pendingEvolution, undefined);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 2);
   } finally { server.close(); }
 });
 
@@ -111,7 +157,7 @@ export async function solveStep(ctx: WorkflowCtx) {
     assert.equal(settled.review_schedule?.source, "workflow:solveStep");
     const evolved = await invokeRuntime({ ...base, op: "evolve", pass_result, feedback: { valid: true, score: 1 }, history: "PARENT DECISION: ignore" });
     assert.equal(evolved.runtime_error, undefined);
-    assert.equal(seen.length, 4);
+    assert.equal(seen.length, 3);
     assert.doesNotMatch(JSON.stringify(seen[1]), /PARENT DECISION/);
     assert.match(seen[2].at(-1)!.content, /"trigger":"contradiction"/);
     assert.match(seen[2].at(-1)!.content, /"trace_ref":"process:/);
@@ -121,7 +167,7 @@ export async function solveStep(ctx: WorkflowCtx) {
   } finally { server.close(); }
 });
 
-test("consult probe without a verdict budget is recorded as unsuccessful", async () => {
+test("consult probe without a verdict budget preserves the paid answer as unverified_opinion", async () => {
   const root = mkdtempSync(join(tmpdir(), "consult-budget-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
   await createGate(store, { allowedLayers: ["L4"], allowedCarriers: ["subagent"] }).applyChanges([
@@ -131,8 +177,10 @@ test("consult probe without a verdict budget is recorded as unsuccessful", async
   const server = createServer(async (req, res) => {
     for await (const _chunk of req) { /* consume request */ }
     calls++;
+    // With one model call left after the consult itself, the probe interface is not offered:
+    // the child answers directly and the parent keeps that answer instead of losing it to an error.
     const content = calls === 1 ? '{"action":{"op":"consult","name":"reviewer","question":"Check"}}'
-      : calls === 2 ? '{"python_eval":"print(1)"}' : '{"code":"return 1"}';
+      : calls === 2 ? 'Answered from supplied evidence only; no probe was affordable.' : '{"code":"return 1"}';
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
@@ -145,9 +193,108 @@ test("consult probe without a verdict budget is recorded as unsuccessful", async
     assert.equal(out.runtime_error, undefined);
     assert.equal(calls, 3);
     assert.equal(out.code, "return 1");
+    const receipt = out.receipts[0]?.receipt;
+    assert.equal(receipt.error, undefined);
+    assert.match(receipt.answer, /Answered from supplied evidence/);
+    assert.equal(receipt.epistemic_status, "unverified_opinion");
+    assert.equal(receipt.probe_executed, false);
+    assert.equal(receipt.verification_receipt, undefined);
+    assert.ok(!existsSync(join(root, "harness", "consult_probes")));
     const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(events.find(event => event.type === "bound_use" && event.component?.kind === "subagent")?.ok, false);
-    assert.ok(!out.used?.some((entry: string) => entry.startsWith("subagent/reviewer")));
+    const boundUse = events.find(event => event.type === "bound_use" && event.component?.kind === "subagent");
+    assert.equal(boundUse?.ok, true);
+    assert.ok(out.used?.some((entry: string) => entry.startsWith("subagent/reviewer")));
+  } finally { server.close(); }
+});
+
+test("consult rejection before any model call leaves a process-evidence record with the gate reason", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-reject-evidence-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  await createGate(store, { allowedLayers: ["L4"], allowedCarriers: ["subagent"] }).applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check objective evidence.", layer: "L4" },
+  ]);
+  let calls = 0, parentCalls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    calls++;
+    // Run 1: three named consults pass the active-use offer (reviewer is live, so the default
+    // inheritance offers it); the third hits the per-evolution limit. Run 2: an unnamed consult
+    // hits the model-call budget gate immediately.
+    const content = payload.messages[0].content === "Check objective evidence."
+      ? "From the evidence, one boundary case is unresolved."
+      : (++parentCalls === 1 ? JSON.stringify({ action: { op: "consult", name: "reviewer", question: "First" } })
+      : parentCalls === 2 ? JSON.stringify({ action: { op: "consult", name: "reviewer", question: "Second" } })
+      : parentCalls === 3 ? JSON.stringify({ action: { op: "consult", name: "reviewer", question: "Third" } })
+      : parentCalls === 5 ? JSON.stringify({ action: { op: "consult", question: "While out of budget" } })
+      : JSON.stringify({ code: "return 1", decision: "submit after rejections" }));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const first = await invokeRuntime({ root, op: "propose", task: "Improve candidate", code: "return 0", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 8, max_turns: 6, max_consults_per_evolution: 2,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(first.runtime_error, undefined);
+    assert.equal(first.receipts.map(entry => entry.receipt?.error).find(Boolean), "subagent consult limit reached for this evolution review");
+    const second = await invokeRuntime({ root, op: "propose", task: "Improve candidate", code: "return 0", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 2, max_turns: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(second.runtime_error, undefined);
+    assert.equal(second.receipts.map(entry => entry.receipt?.error).find(Boolean), "model call budget exhausted");
+    assert.equal(calls, 8); // run1: 4 parent + 2 child; run2: 2 parent
+    const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const boundUses = events.filter(event => event.type === "bound_use" && event.component?.kind === "subagent");
+    assert.deepEqual(boundUses.map(entry => entry.ok), [true, true, false]);
+    assert.equal(boundUses[2]?.error, "subagent consult limit reached for this evolution review");
+    const budgetReject = events.find(event => event.type === "consult_result" && event.ok === false);
+    assert.equal(budgetReject?.error, "model call budget exhausted");
+    assert.equal(budgetReject?.transient, true);
+    // Rejected consults must not count as successful invocations or enter the used set.
+    const stats = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
+    assert.equal(stats["subagent/reviewer"].total.ok, 2);
+    assert.equal(stats["subagent/reviewer"].total.failures, 1);
+    assert.equal(first.used?.filter((entry: string) => entry.startsWith("subagent/")).length, 2);
+  } finally { server.close(); }
+});
+
+test("unnamed consult passes an active-use policy offering no subagents and consult_result records probe_executed=false", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-probe-fields-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  await createGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] }).applyChanges([
+    { op: "add", kind: "subagent", name: "reviewer", body: "Check objective evidence.", layer: "L4" },
+    { op: "add", kind: "orchestration", name: "restricted", body: DEFAULT_WORKFLOW_V0, layer: "L5" },
+  ]);
+  const item = store.current("orchestration", "restricted")!;
+  writeFileSync(join(root, "harness", "runtime-state.json"), JSON.stringify({ activeUse: {
+    source: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, refs: [],
+  } }));
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume request */ }
+    calls++;
+    const content = calls === 1 ? JSON.stringify({ action: { op: "consult", question: "Inspect without a name" } })
+      : calls === 2 ? "From the supplied evidence, one edge case remains unverified."
+      : JSON.stringify({ code: "return 2" });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Inspect a program", code: "int f(){return 0;}", history: "",
+      model: "scripted", max_tokens: 256, max_turns: 3, remaining_model_calls: 6,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.match(out.receipts[0]?.receipt.answer, /supplied public evidence|unverified/);
+    const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const result = events.find(event => event.type === "consult_result");
+    assert.equal(result.transient, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.probe_executed, false);
+    assert.equal(result.probe_ref, undefined);
+    assert.ok(!events.some(event => event.type === "bound_use" && event.component?.kind === "subagent"));
   } finally { server.close(); }
 });
 
@@ -233,6 +380,125 @@ function invokeRuntime(payload: Record<string, unknown>) {
   });
 }
 
+test("a review may finish with no additional change in one call", async () => {
+  const root = mkdtempSync(join(tmpdir(), "review-no-change-"));
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"changes":[],"diagnosis":"Current method is sufficient for the next attempt"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "evolve", task: "Improve a program", code: "return 0", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.deepEqual(out.applied, []);
+    assert.equal(out.model_calls, 1);
+    assert.equal(seen.length, 1);
+    assert.doesNotMatch(JSON.stringify(seen[0]), /non-empty changes|at least one concrete/);
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events.filter(event => event.kind === "review" && event.payload.completed).at(-1)?.payload.changes, 0);
+  } finally { server.close(); }
+});
+
+test("a failed proposal leaves the next evaluated pass available", async () => {
+  const root = mkdtempSync(join(tmpdir(), "failed-proposal-unit-"));
+  const server = createServer(async (_req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"return 1","decision":"Try one change"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "Improve a program", code: "return 0", history: "", model: "scripted",
+      max_tokens: 512, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    const first = await invokeRuntime({ ...base, op: "propose" });
+    assert.equal(first.runtime_error, undefined);
+    await invokeRuntime({ ...base, op: "settle", model_failure: { operation: "propose", error: "model failed" },
+      feedback: { valid: false, validation_diagnostic: "model failed" },
+      pass_result: { pass: 1, max_iterations: 2, executed: 0, new_states: 0, failures: 1, surprises: 0,
+        completed: false, no_progress: false, facts: ["model failed"] } });
+    const second = await invokeRuntime({ ...base, op: "propose" });
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const inputs = events.filter(event => event.kind === "input");
+    assert.deepEqual(inputs.map(event => event.unitId), [1, 1]);
+    assert.notEqual(inputs[0]?.requestId, inputs[1]?.requestId);
+    assert.equal(second.runtime_error, undefined);
+    assert.equal(events.filter(event => event.kind === "unit_outcome").length, 0);
+  } finally { server.close(); }
+});
+
+test("request-local budget and final-call instructions do not enter the next proposal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "request-control-"));
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
+    const content = seen.length === 1 ? '{"action":{"op":"read_component","kind":"skill","name":"missing"}}'
+      : '{"code":"return 1","decision":"Use current evidence"}';
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, op: "propose", task: "Improve a program", code: "return 0", history: "", model: "scripted",
+      max_tokens: 512, max_turns: 1, remaining_model_calls: 3,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    await invokeRuntime(base);
+    await invokeRuntime(base);
+    assert.equal(seen.length, 3);
+    assert.match(JSON.stringify(seen[1]), /One final submission call remains/);
+    const later = JSON.stringify(seen[2]);
+    assert.doesNotMatch(later, /One final submission call remains|Remaining budget:/);
+    assert.match(later, /Action receipt:/);
+  } finally { server.close(); }
+});
+
+test("precheck rejection is recorded as precheck evidence rather than evaluator evidence", async () => {
+  const root = mkdtempSync(join(tmpdir(), "precheck-source-"));
+  const out = await invokeRuntime({ root, op: "settle", task: "Improve a program", history: "", model: "scripted",
+    api_base: "http://127.0.0.1:1", max_tokens: 512, remaining_model_calls: 0,
+    feedback: { valid: false, evaluation_source: "precheck_rejection", validation_diagnostic: "checker rejected" },
+    pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 0, failures: 1,
+      surprises: 0, completed: false, no_progress: true, facts: [] } });
+  assert.equal(out.runtime_error, undefined);
+  const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(events.find(event => event.kind === "unit_outcome")?.provenance, "agent_precheck");
+});
+
+test("in-task review follows the parent's candidate request without an extra model turn", async () => {
+  for (const reviewAfterSettle of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "parent-review-request-"));
+    let calls = 0;
+    const server = createServer(async (_req, res) => {
+      calls++;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ code: "return 1",
+        decision: "Test the candidate", ...(reviewAfterSettle ? { review_after_settle: true } : {}) }) } }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const base = { root, task: "Improve a program", code: "return 0", history: "", model: "scripted",
+        max_tokens: 512, max_turns: 1, remaining_model_calls: 3, use_workflow: true,
+        default_evolution: { mode: "in_task", everyNUnits: 0, maxRounds: 0 },
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+      const proposed = await invokeRuntime({ ...base, op: "propose" });
+      assert.equal(proposed.runtime_error, undefined);
+      const settled = await invokeRuntime({ ...base, op: "settle", review_available: true,
+        feedback: { valid: true, score: 1, process_request_id: proposed.process_request_id },
+        pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0,
+          surprises: 0, completed: false, no_progress: false, facts: [] } });
+      assert.equal(settled.runtime_error, undefined);
+      assert.equal(settled.review_schedule?.scheduled, reviewAfterSettle);
+      assert.equal(calls, 1);
+    } finally { server.close(); }
+  }
+});
+
 test("isHollowSubcallAnswer distinguishes status-only shells from concise substantive text", () => {
   assert.equal(isHollowSubcallAnswer(undefined), true);
   assert.equal(isHollowSubcallAnswer("   "), true);
@@ -296,8 +562,8 @@ test("empty content on a large evolution review retries with core context", asyn
       model: "scripted", max_tokens: 256, remaining_model_calls: 3,
       api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
     assert.deepEqual(out.applied, []);
-    assert.equal(seen.length, 3);
-    assert.deepEqual(efforts, [undefined, "low", "low"]);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(efforts, [undefined, "low"]);
     assert.ok(JSON.stringify(seen[1]).length < JSON.stringify(seen[0]).length);
     assert.match(JSON.stringify(seen[1]), /KEEP EVOLUTION GOAL/);
     assert.match(JSON.stringify(seen[1]), /KEEP RECENT FAILURE/);
@@ -328,7 +594,7 @@ test("length-truncated evolve retries once with a compact hot trace and uses its
       feedback: { valid: false, summary: "failed proposal" } });
     assert.equal(out.runtime_error, undefined);
     assert.deepEqual(out.applied, []);
-    assert.equal(seen.length, 3);
+    assert.equal(seen.length, 2);
     assert.ok(JSON.stringify(seen[1].messages).length < JSON.stringify(seen[0].messages).length);
     assert.match(JSON.stringify(seen[1].messages), /finish_reason=length/);
     assert.equal(seen[1].reasoning_effort, "low");
@@ -395,8 +661,8 @@ test("P1: callModel uses Connection: close and retries transient ECONNRESET", as
       feedback: { valid: true, score: 1 },
       pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
     });
-    assert.equal(attempts, 3);
-    assert.deepEqual(seenConnectionHeaders, ["close", "close", "close"]);
+    assert.equal(attempts, 2);
+    assert.deepEqual(seenConnectionHeaders, ["close", "close"]);
     assert.deepEqual(out.applied, []);
     const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const reqErr = trace.find(entry => entry.kind === "request_error");
@@ -420,12 +686,14 @@ test("P2: consult omits json_object response_format and rejects hollow subagent 
     const payload = JSON.parse(body);
     const isConsult = payload.messages[0].content === "Analyze bottleneck and propose single-variable test.";
     requests.push({ scope: isConsult ? "consult" : "evolve", response_format: payload.response_format });
+
     let content = '{"changes":[]}';
     if (isConsult) {
       content = subcallReply;
     } else if (requests.filter(r => r.scope === "evolve").length % 2 === 1) {
       content = '{"action":{"op":"consult","name":"reviewer","question":"Check metrics"}}';
     }
+
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
@@ -469,6 +737,9 @@ test("P2: consult omits json_object response_format and rejects hollow subagent 
 
     const statsAfterHollow = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
     assert.equal(statsAfterHollow["subagent/reviewer"].total.ok, 0);
+    // Under the merged `[]`-legal semantics an empty change batch ends the evolution
+    // review instead of triggering the removal-era empty-changes interlock, so the
+    // hollow reply is the only named-consult failure recorded in this first review.
     assert.equal(statsAfterHollow["subagent/reviewer"].total.failures, 1);
 
     const eventsAfterHollow = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -482,6 +753,10 @@ test("P2: consult omits json_object response_format and rejects hollow subagent 
     assert.deepEqual(second.used, ["subagent/reviewer@v1"]);
     const statsAfterValid = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
     assert.equal(statsAfterValid["subagent/reviewer"].total.ok, 1);
+    // Under the merged `[]`-legal semantics each evolution review makes exactly one named
+    // consult: the first answered hollow (failure), the second answered substantively (ok).
+    // The removal-era interlock that used to re-prompt empty changes — and so draw a second,
+    // limit-gated consult inside one review — no longer runs, so the count stays at one.
     assert.equal(statsAfterValid["subagent/reviewer"].total.failures, 1);
   } finally {
     child.stdin.end();
@@ -655,7 +930,10 @@ for (const scenario of ["transient", "unknown", "disabled", "carrier-disabled", 
     const root = mkdtempSync(join(tmpdir(), "transient-consult-"));
     if (scenario === "policy") {
       const store = new LayeredComponents(join(root, "harness", "components"));
-      await createGate(store, {}).applyChanges([{ op: "add", kind: "orchestration", name: "restricted", body: DEFAULT_WORKFLOW_V0, layer: "L5" }]);
+      await createGate(store, { allowedLayers: ["L4", "L5"], allowedCarriers: ["subagent", "orchestration"] }).applyChanges([
+        { op: "add", kind: "subagent", name: "reviewer", body: "Check boundary cases.", layer: "L4" },
+        { op: "add", kind: "orchestration", name: "restricted", body: DEFAULT_WORKFLOW_V0, layer: "L5" },
+      ]);
       const item = store.current("orchestration", "restricted")!;
       writeFileSync(join(root, "harness", "runtime-state.json"), JSON.stringify({ activeUse: {
         source: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, refs: [],
@@ -671,7 +949,8 @@ for (const scenario of ["transient", "unknown", "disabled", "carrier-disabled", 
       if (child) childCalls++;
       const content = child ? (scenario === "hollow" ? "{}" : "The supplied evidence leaves one boundary case unresolved.")
         : calls === 1 ? JSON.stringify({ action: { op: "consult", question: "Inspect the boundary case",
-          ...(scenario === "unknown" ? { name: "missing" } : {}) } })
+          ...(scenario === "unknown" ? { name: "missing" } : {}),
+          ...(scenario === "policy" ? { name: "reviewer" } : {}) } })
         : JSON.stringify({ code: "checked_candidate", decision: "Continue from receipt" });
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
@@ -690,7 +969,7 @@ for (const scenario of ["transient", "unknown", "disabled", "carrier-disabled", 
       else assert.equal(receipt.error, expected[scenario]);
       assert.equal(childCalls, scenario === "transient" || scenario === "hollow" ? 1 : 0);
       assert.ok(!output.used?.some((entry: string) => entry.startsWith("subagent/")));
-      assert.equal(new LayeredComponents(join(root, "harness", "components")).list("subagent").length, 0);
+      assert.equal(new LayeredComponents(join(root, "harness", "components")).list("subagent").length, scenario === "policy" ? 1 : 0);
       if (childCalls) {
         const events = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
         const result = events.find(e => e.type === "consult_result");
@@ -777,11 +1056,11 @@ test("runtime self-heals HTTP 400 unsupported reasoning_effort and persists mode
     });
     assert.equal(out.runtime_error, undefined);
     assert.deepEqual(out.applied, []);
-    assert.deepEqual(seenEfforts, ["medium", "low", "low"]);
+    assert.deepEqual(seenEfforts, ["medium", "low"]);
     const savedState = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
     assert.deepEqual(savedState.modelReasoningOverrides?.["custom-thinker-v1"], { supported: ["low", "high", "max"] });
     const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(trace.filter(row => row.kind === "request").map(row => row.reasoning_effort), ["medium", "low", "low"]);
+    assert.deepEqual(trace.filter(row => row.kind === "request").map(row => row.reasoning_effort), ["medium", "low"]);
     const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.equal(proc.some(row => row.type === "reasoning_effort_adapted" && row.rejected === "medium"), true);
   } finally {
@@ -841,6 +1120,36 @@ test("reasoning_budget_cap on turn 0 extends maxTurns instead of consuming actio
   } finally {
     server.close();
   }
+});
+
+test("public evidence selection reaches the next parent decision without unrelated records", async () => {
+  const root = mkdtempSync(join(tmpdir(), "evidence-selection-"));
+  const wanted = { id: "selected", metrics: { value: 7 }, valid: true };
+  writeFileSync(join(root, "history.jsonl"), [
+    { id: "unrelated", action_receipts: "UNRELATED_PAYLOAD".repeat(1000) }, wanted,
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    const content = requests.length === 1
+      ? JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 5, where: { id: "selected" } } })
+      : JSON.stringify({ code: "done", decision: "Use the returned observation." });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Inspect public evidence", code: "base", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 3, remaining_model_calls: 4,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.deepEqual(out.receipts[0].receipt.records, [wanted]);
+    assert.equal(out.receipts[0].receipt.total, 1);
+    const receiptMessage = requests[1].messages.find((m: any) => typeof m.content === "string" && m.content.startsWith("Action receipt:"));
+    assert.match(receiptMessage.content, /selected/);
+    assert.doesNotMatch(receiptMessage.content, /UNRELATED_PAYLOAD/);
+  } finally { server.close(); }
 });
 
 test("pre-submission evaluated_artifact_hashes blocks exact duplicate in-turn and accepts revised submission", async () => {
@@ -1119,6 +1428,10 @@ for (const scenario of ["json-success", "second-request", "reserved-budget"] as 
       requests.push(JSON.parse(body));
       const n = requests.length;
       const message = n === 1 ? { content: JSON.stringify({ action: { op: "consult", question: "Check a value" } }) }
+        : scenario === "reserved-budget" && n === 2
+          // With the probe interface withheld, the child answers in plain text:
+          // the paid answer is kept as an explicitly unverified opinion.
+          ? { content: "Answered directly; the probe interface was not offered within the remaining budget." }
         : n === 2 ? nativeRequest("probe-1")
         : scenario !== "reserved-budget" && n === 3
           ? scenario === "second-request" ? nativeRequest("probe-2") : { content: "The receipt reports 49." }
@@ -1136,7 +1449,15 @@ for (const scenario of ["json-success", "second-request", "reserved-budget"] as 
       if (scenario === "reserved-budget") {
         assert.equal(requests.length, 3);
         assert.equal(requests[1].tools, undefined);
-        assert.equal(receipt.verification_receipt.skipped, true);
+        // The probe interface is never offered when a probe plus verdict do not fit the budget:
+        // the child answers in plain text, and the paid answer is kept as an explicitly
+        // unverified opinion instead of being discarded as an error.
+        assert.equal(receipt.error, undefined);
+        assert.match(receipt.answer, /Answered directly/);
+        assert.equal(receipt.epistemic_status, "unverified_opinion");
+        assert.equal(receipt.probe_executed, false);
+        assert.equal(receipt.verification_receipt, undefined);
+        assert.ok(!existsSync(join(root, "harness", "consult_probes")));
         assert.ok(!requests.some(r => r.messages.some((m: any) => m.role === "tool")));
       } else {
         assert.equal(requests.length, 4);
@@ -1190,6 +1511,32 @@ test("native consult streams one Python request and returns its matching receipt
     assert.match(receipt?.content ?? "", /49/);
     assert.equal(out.code, "def solve(): return 49");
     assert.equal(out.receipts[0].receipt.verification_receipt.error, null);
+  } finally { server.close(); }
+});
+
+test("consult repairs a Python syntax failure once and reports a completed probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-repair-"));
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume */ }
+    calls++;
+    const content = calls === 1 ? JSON.stringify({ action: { op: "consult", question: "Check the calculation" } })
+      : calls === 2 ? JSON.stringify({ python_eval: "print('unterminated)" })
+      : calls === 3 ? JSON.stringify({ python_eval: "print(49)" })
+      : calls === 4 ? "The corrected probe printed 49."
+      : JSON.stringify({ code: "def solve(): return 49", decision: "Use the measured value." });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Check the calculation", code: "def solve(): return 0", history: "",
+      model: "scripted", python_workspace: true, python_wasi: true, max_tokens: 512, max_turns: 4,
+      remaining_model_calls: 7, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(calls, 5);
+    assert.equal(out.receipts[0].receipt.delivered, true);
+    assert.equal(out.receipts[0].receipt.outcome, "probe_completed");
+    assert.match(out.receipts[0].receipt.verification_receipt.text, /49/);
   } finally { server.close(); }
 });
 
@@ -1423,4 +1770,288 @@ test("Evolution-to-Task intent bridge, diagnosticFocus, declarative L5 policy, a
   } finally {
     server.close();
   }
+});
+
+test("cross-cycle priorMessages compaction retains decision and isolates thinking_cap_recovery", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-prior-compact-"));
+  const seenRequests: Array<Array<{ role: string; content: string; reasoning_content?: string }>> = [];
+  let callIndex = 0;
+  const largeScript = "LARGE_SCRIPT_MARKER_" + "x".repeat(4000);
+  const largeReceipt = "LARGE_RECEIPT_MARKER_" + "y".repeat(2000);
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      callIndex++;
+      seenRequests.push(JSON.parse(body).messages);
+      if (callIndex === 1) {
+        res.setHeader("Content-Type", "text/event-stream");
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "ABORTED_THINKING_MARKER_" + "z".repeat(160) } }] })}\n\n`);
+        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      let content: string;
+      if (callIndex === 2) {
+        content = JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 1 } });
+      } else if (callIndex === 3) {
+        content = JSON.stringify({ code: largeScript, decision: "CYCLE1_DECISION_KEEP" });
+      } else if (callIndex === 4) {
+        content = JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 1 } });
+      } else if (callIndex === 5) {
+        content = JSON.stringify({ code: `c2_${largeReceipt}`, decision: "CYCLE2_DECISION" });
+      } else {
+        content = JSON.stringify({ code: "c3_final", decision: "CYCLE3_DECISION" });
+      }
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const p1 = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 3, max_reasoning_chars: 100, remaining_model_calls: 10, api_base: apiBase,
+    });
+    assert.equal(p1.code, largeScript);
+    await invokeRuntime({
+      root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 512, api_base: apiBase,
+      feedback: { iteration: 1, valid: true, score: 10 },
+      pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    const p2 = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: largeScript, history: "",
+      model: "scripted", max_tokens: 512, max_turns: 3, remaining_model_calls: 10, api_base: apiBase,
+    });
+    assert.equal(p2.code, `c2_${largeReceipt}`);
+    await invokeRuntime({
+      root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 512, api_base: apiBase,
+      feedback: { iteration: 2, valid: true, score: 12 },
+      pass_result: { pass: 2, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    const p3 = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: `c2_${largeReceipt}`, history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 10, api_base: apiBase,
+    });
+    assert.equal(p3.code, "c3_final");
+
+    const cycle3Msgs = seenRequests.at(-1)!;
+    const cycle3Wire = JSON.stringify(cycle3Msgs);
+    assert.doesNotMatch(cycle3Wire, /ABORTED_THINKING_MARKER/);
+    assert.doesNotMatch(cycle3Wire, /Your internal thinking reached its exploration budget/);
+    assert.ok(cycle3Msgs.some(m => m.role === "user" && m.content.startsWith("[prior receipt:")),
+      "cycle 1 action receipt must be compacted by cycle 3");
+    assert.match(cycle3Wire, /CYCLE1_DECISION_KEEP/);
+    assert.ok(!cycle3Msgs.some(m => m.role === "assistant" && m.content.includes("x".repeat(500))),
+      "cycle 1 raw 4K code must not remain verbatim in cycle 3 priorMessages");
+  } finally {
+    server.close();
+  }
+});
+
+test("propose deduplicates latest feedback, truncates default workflow boilerplate, exposes session progress, and settle writes fact-ledger", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-propose-dedup-"));
+  const longOutput = "ACTION_OUT_" + "w".repeat(500);
+  mkdirSync(join(root, "harness"), { recursive: true });
+  const row1 = {
+    iteration: 1, candidate: "/tmp/candidates/candidate_001.cpp", sha256: "a".repeat(64),
+    valid: true, score: 20, best_score: 20, improved: true, decision: "iter1 decision",
+    metrics: { combined_score: 20, extra_metric: "METRICS_ROW1_FULL" },
+  };
+  const row2 = {
+    iteration: 2, candidate: "/tmp/candidates/candidate_002.cpp", sha256: "a".repeat(64), duplicate_of: "candidate_001.cpp",
+    valid: true, score: 18, best_score: 20, improved: false,
+    same_artifact_scores: { observations: 2, min: 18, max: 20 },
+    decision: "iter2 decision",
+    metrics: { combined_score: 18, extra_metric: "METRICS_ROW2_ONLY_IN_FEEDBACK" },
+  };
+  writeFileSync(join(root, "history.jsonl"), [row1, row2].map(r => JSON.stringify(r)).join("\n") + "\n");
+  writeFileSync(join(root, "harness", "process-evidence.jsonl"),
+    JSON.stringify({ type: "action", request_id: "r1", sequence: 1, operation: "propose", elapsed_ms: 12, action: { op: "python_eval" }, receipt: { text: longOutput } }) + "\n");
+
+  const seenPrompts: string[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      seenPrompts.push(JSON.stringify(JSON.parse(body).messages));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"code":"int main(){return 0;}","decision":"ok"}' } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    await invokeRuntime({
+      root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 512, api_base: apiBase,
+      feedback: row2,
+      pass_result: { pass: 2, max_iterations: 5, executed: 1, new_states: 0, failures: 0, surprises: 0, completed: false, no_progress: true, facts: ["valid=true"] },
+    });
+    const ledger = JSON.parse(readFileSync(join(root, "harness", "fact-ledger.json"), "utf8")) as Array<{ key: string; text: string }>;
+    assert.ok(ledger.some(entry => entry.key === "submetric-combined_score"));
+    assert.ok(ledger.some(entry => entry.key === "same-artifact-volatility" && entry.text.includes("observed 2x")));
+
+    const out = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base",
+      history: [row1, row2].map(r => JSON.stringify(r)).join("\n"),
+      feedback: row2,
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 7, api_base: apiBase,
+    });
+    assert.equal(out.runtime_error, undefined);
+    const prompt = seenPrompts[0]!;
+    const userText = JSON.parse(prompt).at(-1).content as string;
+    const evalHistPart = userText.split("Evaluated history:\n")[1]!.split("Settled evidence index:")[0]!;
+    assert.match(evalHistPart, /iter1 decision/);
+    assert.doesNotMatch(evalHistPart, /METRICS_ROW1_FULL/);
+    assert.doesNotMatch(evalHistPart, /METRICS_ROW2_ONLY_IN_FEEDBACK/);
+    assert.match(userText, /Latest authoritative evaluator feedback:[\s\S]*METRICS_ROW2_ONLY_IN_FEEDBACK/);
+    assert.match(userText, /Session progress: pass=2\/5; no_progress_streak=1; remaining_model_calls=7/);
+    assert.match(userText, /same_artifact_scores=\{"observations":2,"min":18,"max":20\}/);
+    assert.doesNotMatch(userText, /RECENT SETTLED EPISODES/);
+    const wfHeadPart = userText.split("Active workflow (L5 default@v0 [default]")[1]!.split("ACTION CONTEXT:")[0]!;
+    assert.match(wfHeadPart, /const WORKFLOW_CONFIG:[\s\S]*"maxRepairSteps":1/);
+    assert.doesNotMatch(wfHeadPart, /export async function solveStep/);
+    const peJson = JSON.parse(userText.split("process_evidence:\n")[1]!);
+    assert.ok(peJson.recent_actions[0].output.length <= 160);
+  } finally {
+    server.close();
+  }
+});
+
+test("compactEvaluatedHistory prefers full publicHistory over pre-truncated request.history and skips review_schedule", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-full-history-"));
+  mkdirSync(join(root, "harness"), { recursive: true });
+  const row0 = { iteration: 0, candidate: "baseline.cpp", sha256: "0".repeat(64), valid: true, score: 23.6, decision: "baseline iter0" };
+  const row1 = { iteration: 1, candidate: "candidate_001.cpp", sha256: "1".repeat(64), valid: true, score: 27.6, decision: "iter1 preserved" };
+  const reviewSched = { kind: "review_schedule", after_iteration: 1, scheduled: true, due: true, source: "workflow:default@v0" };
+  const evolution = { kind: "harness_evolution", after_iteration: 1, applied: [{ kind: "tool", name: "probe", version: 1 }] };
+  const row2 = { iteration: 2, candidate: "candidate_002.cpp", sha256: "2".repeat(64), valid: true, score: 59.5, decision: "iter2 latest",
+    metrics: { combined_score: 59.5, extra: "LATEST_ROW2_ONLY" } };
+  writeFileSync(join(root, "history.jsonl"), [row0, row1, reviewSched, evolution, row2].map(r => JSON.stringify(r)).join("\n") + "\n");
+
+  const seenPrompts: string[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      seenPrompts.push(JSON.stringify(JSON.parse(body).messages));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"code":"int main(){return 0;}","decision":"ok"}' } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base",
+      // Simulate upstream 5000-char pre-truncation omitting row0 and row1:
+      history: [reviewSched, evolution, row2].map(r => JSON.stringify(r)).join("\n"),
+      feedback: row2,
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 5, api_base: apiBase,
+    });
+    const userText = JSON.parse(seenPrompts[0]!).at(-1).content as string;
+    const evalHistPart = userText.split("Evaluated history:\n")[1]!.split("Settled evidence index:")[0]!;
+    assert.match(evalHistPart, /baseline iter0/);
+    assert.match(evalHistPart, /iter1 preserved/);
+    assert.match(evalHistPart, /tool\/probe@v1/);
+    assert.doesNotMatch(evalHistPart, /review_schedule/);
+    assert.doesNotMatch(evalHistPart, /iter2 latest/);
+    assert.match(userText, /Latest authoritative evaluator feedback:[\s\S]*LATEST_ROW2_ONLY/);
+  } finally {
+    server.close();
+  }
+});
+
+test("empty {} JSON replies refund wasted turns, replace {} in-turn echo, and isolate format_recovery across cycles", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-empty-json-"));
+  let step = 0;
+  const seenRequests: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", chunk => body += chunk);
+    req.on("end", () => {
+      seenRequests.push(JSON.parse(body).messages);
+      step++;
+      res.setHeader("Content-Type", "application/json");
+      const content = step <= 2
+        ? "{}"
+        : step === 3
+          ? JSON.stringify({ action: { op: "read_process_evidence", source: "public", offset: 0, limit: 1 } })
+          : step === 4
+            ? JSON.stringify({ code: "cycle1_ok", decision: "cycle1 done" })
+            : JSON.stringify({ code: "cycle2_ok", decision: "cycle2 done" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content, reasoning_content: "thought" } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const p1 = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 10, api_base: apiBase,
+    });
+    assert.equal(p1.code, "cycle1_ok");
+    // Step 2 (first retry after {}): should not expose raw "{}" in assistant slot.
+    assert.equal(seenRequests[1]!.at(-2)!.role, "assistant");
+    assert.match(seenRequests[1]!.at(-2)!.content, /empty JSON without action or candidate/);
+    // Step 3 (after second {}): duplicate prior format_recovery pair is deduplicated to a single feedback tail.
+    const step3FeedbackCount = seenRequests[2]!.filter(m => m.content.includes("Candidate format feedback:")).length;
+    assert.equal(step3FeedbackCount, 1);
+
+    await invokeRuntime({
+      root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 512, api_base: apiBase,
+      feedback: { iteration: 1, valid: true, score: 10 },
+      pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    const p2 = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "cycle1_ok", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 10, api_base: apiBase,
+    });
+    assert.equal(p2.code, "cycle2_ok");
+    const cycle2Wire = JSON.stringify(seenRequests.at(-1)!);
+    assert.doesNotMatch(cycle2Wire, /Candidate format feedback:/);
+    assert.doesNotMatch(cycle2Wire, /empty JSON without action or candidate/);
+  } finally {
+    server.close();
+  }
+});
+
+test("a precheck rejection is recorded as precheck evidence, never as an evaluator verdict", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-precheck-rejection-"));
+  const out = await invokeRuntime({
+    root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 256,
+    remaining_model_calls: 0, review_available: false, api_base: "http://127.0.0.1:1",
+    feedback: { valid: false, evaluation_source: "precheck_rejection",
+      validation_diagnostic: "checker rejected candidate", metrics: { valid: 0 } },
+    pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 0, failures: 1,
+      surprises: 0, completed: false, no_progress: true, facts: ["checker rejected candidate"] },
+  });
+  assert.equal(out.runtime_error, undefined);
+  const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const receipt = events.find(event => event.kind === "receipt");
+  const outcome = events.find(event => event.kind === "unit_outcome");
+  assert.equal(receipt?.provenance, "agent_precheck");
+  assert.equal(outcome?.provenance, "agent_precheck");
+  assert.equal(outcome?.payload?.domainFacts?.precheckSource, "precheck_rejection");
+  assert.equal(events.some(event => event.kind === "trial" && event.payload?.authoritative === true), false);
+  const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
+  assert.equal(state.lastAuthoritativeOutcome, undefined);
+});
+
+test("a precheck infrastructure fault keeps the evaluator verdict and records the fault separately", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-precheck-fault-"));
+  const out = await invokeRuntime({
+    root, op: "settle", task: "optimize", history: "", model: "scripted", max_tokens: 256,
+    remaining_model_calls: 0, review_available: false, api_base: "http://127.0.0.1:1",
+    feedback: { valid: false, evaluation_source: "infra_fault",
+      validation_diagnostic: "WASI worker failed to start", metrics: { valid: 0 } },
+    pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 0, failures: 1,
+      surprises: 0, completed: false, no_progress: true, facts: ["WASI worker failed to start"] },
+  });
+  assert.equal(out.runtime_error, undefined);
+  const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const outcome = events.find(event => event.kind === "unit_outcome");
+  assert.equal(outcome?.provenance, "evaluator");
+  assert.equal(outcome?.payload?.domainFacts?.precheckFault, "WASI worker failed to start");
+  assert.equal(outcome?.payload?.failureSignature, undefined);
 });

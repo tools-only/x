@@ -22,7 +22,15 @@ test("scratch submission returns the hashed UTF-8 bytes and rejects escapes and 
     assert.equal(readScratchSubmission(root, { path: "nested/candidate.cpp", sha256 }).code, submission.code);
     for (const path of ["../candidate.cpp", "/scratch/candidate.cpp", "C:\\candidate.cpp", "a/../candidate.cpp", "candidate.cpp:stream"])
       assert.throws(() => readScratchSubmission(root, { path, sha256 }), /path/);
-    assert.throws(() => readScratchSubmission(root, { path: "candidate.cpp", sha256: "0".repeat(64) }), /hash mismatch/);
+    assert.throws(() => readScratchSubmission(root, { path: "candidate.cpp", sha256: "0".repeat(64) }), (error: unknown) => {
+      const message = String((error as Error).message);
+      assert.match(message, /hash mismatch/);
+      assert.match(message, /candidate\.cpp currently hashes to [0-9a-f]{12}/);
+      assert.match(message, /declared 000000000000/);
+      assert.match(message, /Current \/scratch hashes: candidate\.cpp=[0-9a-f]{12}/);
+      assert.match(message, /stale/);
+      return true;
+    });
     assert.throws(() => readScratchSubmission(root, { path: "candidate.cpp", sha256: "invalid" }), /sha256/);
     writeFileSync(join(scratch, "invalid.cpp"), Buffer.from([0xff]));
     assert.throws(() => readScratchSubmission(root, { path: "invalid.cpp", sha256: createHash("sha256").update(Buffer.from([0xff])).digest("hex") }), /UTF-8/);

@@ -9,6 +9,27 @@ export type WorldStateFact = {
   seq?: number;
 };
 
+/**
+ * One explicit `checker@version -> target -> result` record with the coverage that produced it.
+ * A checker that only answered a local boolean is recorded as `unknown`; it never becomes a proof.
+ */
+export type WorldStateCheck = {
+  checker: string;
+  target: string;
+  result: "supported" | "counterexample" | "unknown";
+  witness?: string;
+  coverage: { evidenceRefs: string[]; complete: boolean };
+};
+
+export type WorldStateCoverage = {
+  /** Evidence refs behind the belief's status. */
+  evidenceRefs: string[];
+  /** True only when every declared check has an explicit conclusion and evidence. */
+  complete: boolean;
+  /** Names of checks that were declared but never produced explicit evidence. */
+  missing: string[];
+};
+
 export type WorldStateBelief = {
   name: string;
   version: number;
@@ -17,6 +38,8 @@ export type WorldStateBelief = {
   revisions: number;
   witness?: string;
   verify?: Record<string, string>;
+  checks?: WorldStateCheck[];
+  coverage?: WorldStateCoverage;
 };
 
 export type WorldStateSnapshot = {
@@ -98,9 +121,34 @@ export function projectWorldState(input: {
   const supportedLaws: WorldStateBelief[] = [];
   const hypotheses: WorldStateBelief[] = [];
   const refuted: WorldStateBelief[] = [];
+  // Checker records live in the receipts, not in the component, so the projection reads them
+  // back instead of trusting a stored conclusion that lost its coverage.
+  const checksByMemory = new Map<string, WorldStateCheck[]>();
+  for (const event of events) {
+    if (event.kind !== "receipt") continue;
+    const payload = event.payload as Record<string, unknown>;
+    const component = payload.component as { kind?: string; name?: string } | undefined;
+    const checks = payload.checks;
+    if (component?.kind !== "memory" || typeof component.name !== "string" || !Array.isArray(checks)) continue;
+    const normalized = checks.filter((check): check is WorldStateCheck => Boolean(check) && typeof check === "object"
+      && typeof (check as WorldStateCheck).checker === "string" && typeof (check as WorldStateCheck).target === "string");
+    if (normalized.length) checksByMemory.set(component.name, normalized);
+  }
   for (const item of input.store.list("memory")) {
     if (item.retired || INACTIVE_STATUSES.has(item.status ?? "")) continue;
     const proof = item._host?.proof;
+    const checks = checksByMemory.get(item.name) ?? [];
+    const missing = checks.filter(check => !check.coverage?.complete || check.result === "unknown").map(check => check.checker);
+    const coverage: WorldStateCoverage = {
+      evidenceRefs: [...new Set([...(proof?.evidenceRefs ?? []), ...checks.flatMap(check => check.coverage?.evidenceRefs ?? [])])],
+      complete: checks.length > 0 ? missing.length === 0 : (proof?.evidenceRefs?.length ?? 0) > 0,
+      missing,
+    };
+    // A belief is supported only by an explicit conclusion that still carries its coverage;
+    // a local boolean, a missing check or an unknown result leaves it a hypothesis.
+    const supported =
+      proof?.outcome === "supported" && !proof.counterexample && coverage.complete
+      && checks.every(check => check.result === "supported");
     if (item.status === "contradicted" || proof?.counterexample) {
       const witness = proof?.counterexample?.witness ?? proof?.witness;
       refuted.push({
@@ -111,8 +159,10 @@ export function projectWorldState(input: {
         revisions: item.version,
         ...(witness ? { witness: String(witness).slice(0, 200) } : {}),
         ...(item.verify ? { verify: item.verify } : {}),
+        ...(checks.length ? { checks } : {}),
+        coverage,
       });
-    } else if (proof?.outcome === "supported") {
+    } else if (supported) {
       supportedLaws.push({
         name: item.name,
         version: item.version,
@@ -121,6 +171,8 @@ export function projectWorldState(input: {
         revisions: item.version,
         ...(proof.witness ? { witness: String(proof.witness).slice(0, 200) } : {}),
         ...(item.verify ? { verify: item.verify } : {}),
+        ...(checks.length ? { checks } : {}),
+        coverage,
       });
     } else {
       hypotheses.push({
@@ -130,6 +182,8 @@ export function projectWorldState(input: {
         status: "hypothesis",
         revisions: item.version,
         ...(item.verify ? { verify: item.verify } : {}),
+        ...(checks.length ? { checks } : {}),
+        coverage,
       });
     }
   }
@@ -238,6 +292,11 @@ export function renderWorldState(state: WorldStateSnapshot, maxChars = 1600): st
   }
   if (state.refuted.length) {
     lines.push(`Refuted (${state.refuted.length}): ${state.refuted.map(m => `${m.name}@v${m.version}${m.witness ? ` witness=${m.witness}` : ""}`).join("; ")}`);
+  }
+  const checks = [...state.supportedLaws, ...state.hypotheses, ...state.refuted].flatMap(belief => belief.checks ?? []);
+  if (checks.length) {
+    lines.push(`Checks (${checks.length}): ${checks.slice(-6).map(check =>
+      `${check.checker} -> ${check.target} -> ${check.result} [coverage ${check.coverage.evidenceRefs.length}${check.coverage.complete ? "" : ", incomplete"}]`).join("; ")}`);
   }
   const joined = lines.join("\n");
   return joined.length <= maxChars ? joined : `${joined.slice(0, Math.max(0, maxChars - 16))}\n...[truncated]`;

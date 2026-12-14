@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import { createHash } from "node:crypto";
@@ -28,7 +28,14 @@ export function readScratchSubmission(root: string, input: { path: unknown; sha2
   const bytes = readFileSync(path);
   if (bytes.length > MAX_SCRATCH_CANDIDATE_BYTES) throw Error("scratch candidate exceeds size limit");
   const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== input.sha256) throw Error("scratch candidate hash mismatch");
+  if (actual !== input.sha256) {
+    const listing = readdirSync(scratch).filter(name => lstatSync(resolve(scratch, name)).isFile())
+      .slice(0, 12).map(name => {
+        try { return `${name}=${createHash("sha256").update(readFileSync(resolve(scratch, name))).digest("hex").slice(0, 12)}`; }
+        catch { return null; }
+      }).filter(Boolean);
+    throw Error(`scratch candidate hash mismatch: path ${input.path} currently hashes to ${actual.slice(0, 12)}, declared ${String(input.sha256).slice(0, 12)}. Re-hash the file immediately before submitting; earlier hashes go stale after you overwrite files in /scratch. Current /scratch hashes: ${listing.join(", ")}`);
+  }
   let code: string;
   try { code = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw Error("scratch candidate must be valid UTF-8"); }

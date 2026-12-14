@@ -11,5 +11,12 @@ export interface DomainAdapter {
   onReceipt(raw: unknown): Array<Omit<KernelEvent, "seq" | "ts">>;
   closeUnit(raw: unknown): UnitOutcome;
   workspaceContext?(): Record<string, unknown>;
+  /** Context handed to read-only consult probes. Defaults to workspaceContext(); a domain may
+   *  withhold material that a probe has no use for. */
+  objectiveContext?(): Record<string, unknown>;
+  /** Metric keys that are bookkeeping rather than sub-metrics; excluded from host comparison. */
+  reservedMetricKeys?(): readonly string[];
+  /** Domain-reported baseline facts added to the evolution briefing, rendered verbatim. */
+  evolutionBaseline?(): Record<string, unknown>;
   validateCandidate?(candidate: PublishCandidate, log: EventLog): { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }>;
 }

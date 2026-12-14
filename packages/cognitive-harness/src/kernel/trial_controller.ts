@@ -16,7 +16,8 @@ export class TrialController {
   private readonly slots = new Map<TrialTrack, TrialState>();
   private lastTrack?: TrialTrack;
   private readonly unused = new Map<string, number>();
-  constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents } = {}) {}
+  constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents;
+    advisoryOnly?: boolean } = {}) {}
   activate(ref: Ref, _unitId: number, options: { baselineScore?: number } = {}): TrialState {
     const track = trialTrackOf(ref.kind);
     const existing = this.slots.get(track);
@@ -65,13 +66,17 @@ export class TrialController {
     const active = targetTrack ? this.slots.get(targetTrack) : undefined;
     if (!targetTrack || !active || active.status !== "trial") throw new Error("no active trial");
     const invalidStreak = outcome.authoritative === false ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
-    const trial = { ...active, remaining: active.remaining - 1, invalidStreak, deltas: [...active.deltas, outcome] };
+    const trial = { ...active,
+      remaining: active.remaining - (this.options.advisoryOnly && outcome.authoritative === false ? 0 : 1),
+      invalidStreak, deltas: [...active.deltas, outcome] };
     const valid = trial.deltas.filter(delta => delta.authoritative !== false && delta.valid);
     const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
     const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
-    const verdict: TrialState["status"] | undefined = shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
+    const verdict: TrialState["status"] | undefined = this.options.advisoryOnly
+      ? trial.remaining <= 0 ? "inconclusive" : undefined
+      : shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
         && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
@@ -79,6 +84,7 @@ export class TrialController {
     this.slots.set(targetTrack, updated);
     if (verdict && this.options.store) {
       this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, verdict);
+      if (this.options.advisoryOnly) return { trial: { ...updated, deltas: [...updated.deltas] }, verdict };
       const parent = this.options.store.lineageFor(trial.kind, trial.name).find(entry => entry.version === trial.version)?.parent_version;
       const head = this.options.store.current(trial.kind, trial.name);
       if (verdict === "rolled_back" && head?.version === trial.version && head.hash === trial.hash) {
@@ -110,7 +116,7 @@ export class TrialController {
     if (count > 0) this.unused.set(key, count);
     else this.unused.delete(key);
     const status = count >= (this.options.dormantAfter ?? 3) ? "dormant" : "active";
-    if (status === "dormant" && head?.version === ref.version && head.hash === ref.hash)
+    if (status === "dormant" && !this.options.advisoryOnly && head?.version === ref.version && head.hash === ref.hash)
       this.options.store!.markStatus(ref.kind, ref.name, "dormant");
     return { status };
   }

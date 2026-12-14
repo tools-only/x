@@ -20,6 +20,33 @@ test("large evidence is recoverable across bounded pages with stable offsets", (
   assert.deepEqual(pageProcessEvidence([], { offset: 0, limit: 5 }).records, []);
 });
 
+test("evidence equality selection preserves original fragment indices and duplicate matches", () => {
+  const rows = [{ id: "other", text: "x".repeat(9000) },
+    { id: "wanted", valid: true, text: "y".repeat(5000) },
+    { id: "wanted", valid: false }, { id: "wanted", valid: true, value: 7 }];
+  const fragments: string[] = [];
+  let offset = 0;
+  do {
+    const page = pageProcessEvidence(rows, { offset, limit: 2, where: { id: "wanted", valid: true } });
+    for (const row of page.records as any[]) {
+      if (row.json_fragment) { assert.equal(row.record_index, 1); fragments.push(row.json_fragment); }
+      else assert.deepEqual(row, rows[3]);
+    }
+    if (page.next_offset === null) break;
+    offset = page.next_offset;
+  } while (true);
+  assert.deepEqual(JSON.parse(fragments.join("")), rows[1]);
+  assert.deepEqual(pageProcessEvidence(rows, { offset: 0, limit: 20, where: { id: "absent" } }).records, []);
+  assert.equal(pageProcessEvidence([{ value: 0 }, { value: false }, { value: null }, {}],
+    { offset: 0, limit: 20, where: { value: null } }).records.length, 1);
+  assert.equal(pageProcessEvidence([Object.create({ id: "wanted" })],
+    { offset: 0, limit: 20, where: { id: "wanted" } }).records.length, 0);
+  for (const where of [null, [], {}, { id: {} }, { id: [] }, { id: Infinity },
+    { constructor: "x" }, { id: "x".repeat(1025) }, Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i), i]))]) {
+    assert.throws(() => pageProcessEvidence(rows, { offset: 0, limit: 1, where }), /where/);
+  }
+});
+
 test("component outcomes keep exact versions, duplicates and unscored exposure separate", () => {
   const first = { kind: "tool", name: "validate", version: 1, hash: "hash1" };
   const timedCheck = { ...first, ok: true, elapsed_ms: 13 };

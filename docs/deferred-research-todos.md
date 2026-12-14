@@ -358,6 +358,8 @@ stage33最终：当前完整SDK17/425、advisory1/11、snapshot1/9均通过，44
 
 ## 后续更新
 
+2026-12-13 B/C/D 设计补记，见[单 session 在线自进化整合方案](plans/2026-12-13-session-evolution-integration.md)。Frontier 归档 C1 #291、C2 #316 发现失败重试后提案事件与结算轮次错位，C2 #356 混入前一提案的组件调用。已复核日志，修复与真实复验待做。普通自主研究、父子回流收益与跨压缩认知连续性仍未验收。
+
 2026-11-19 A/D 补记：Python session 中符合通用契约的 Agent 具名函数已在同一次沙箱调用后自动登记到 SelfRoot tool，普通视图只显示功能、适用范围和版本；生产 Pi/bridge + mock ARC SDK + scripted provider 证明下一决策可调用。沙箱属于 Agent runtime，函数源码属于能力组件，未改变环境 adapter。跨压缩后的语义连续性、真实模型自主复用和净收益未验证；A、D 待办保持开放。见[同一变更记录 §10](plans/2026-11-19-arc-selfroot-context-and-evolution.md#10-python-沙箱函数自动纳入-selfroot-能力2026-11-19)。
 
 2026-11-02 第一阶段 MEMORY-A1：真实 `self-harness-bounded-20261102-103200` 中 ADAPT 写入 memory，runtime 持久化且下一 TASK 工作集包含 memory section；下一行动没有遵循该条 memory 的具体建议，日志无法判定是否有意修订或语义采用，实际 provider 请求内容也未单独留证。后续核对真实输入与下一轮判断/行动/反馈，合理不使用单列；收益声明需对照。此项仍开放，见[第一阶段记录](plans/2026-11-02-minimal-self-harness-agent-system.md#2026-11-02-第一阶段真实路径补记)。

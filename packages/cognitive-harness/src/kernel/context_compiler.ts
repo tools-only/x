@@ -37,19 +37,40 @@ export function extractWorkingTrace(unitId: number, decision: unknown, receipts:
 
 // Retain the recent exchange verbatim. Old receipts and settled assistant turns are
 // represented by their bounded factual previews; the persisted transcript is untouched.
+const compactMessage = (message: ServeMessage): ServeMessage => {
+  const { reasoning_content: _rc, reasoning: _r, thinking: _t, signature: _s,
+    encrypted_content: _e, settled_content: _settled, ...rest } = message;
+  return { ...rest, content: message.role === "assistant"
+    ? preview(message.settled_content ?? message.content, 300)
+    : message.content.startsWith("Settlement receipt:")
+      ? `Settlement receipt: ${preview(message.content.slice(19), 200)}`
+      : `[prior receipt: ${preview(message.content, 240)}]` };
+};
+
 export function compactPriorMessages(messages: ServeMessage[], budgetChars: number): ServeMessage[] {
   const lastCycle = messages.at(-1)?.cycle_id;
-  const projected = messages.map(message => {
-    if (message.cycle_id === lastCycle) return message;
-    const { reasoning_content: _rc, reasoning: _r, thinking: _t, signature: _s,
-      encrypted_content: _e, settled_content: _settled, ...rest } = message;
-    return { ...rest, content: message.role === "assistant"
-      ? preview(message.settled_content ?? message.content, 300)
-      : message.content.startsWith("Settlement receipt:")
-        ? `Settlement receipt: ${preview(message.content.slice(19), 200)}`
-        : `[prior receipt: ${preview(message.content, 200)}]` };
-  });
+  const projected = messages.map((message, index) =>
+    (lastCycle !== undefined ? message.cycle_id === lastCycle : index === messages.length - 1)
+      ? message
+      : compactMessage(message));
   let total = projected.reduce((n, message) => n + message.content.length, 0);
+  // If an action-heavy recent cycle pushes the prompt past budgetChars, compact its earlier turns
+  // (and its final submission when settled_content exists) before evicting compressed older cycles.
+  const lastCycleStart = lastCycle !== undefined ? projected.findIndex(message => message.cycle_id === lastCycle) : -1;
+  if (lastCycleStart >= 0 && total > budgetChars - 100) {
+    const tailKeepStart = Math.max(lastCycleStart, projected.length - 2);
+    for (let i = lastCycleStart; i < tailKeepStart && total > budgetChars - 100; i++) {
+      const compacted = compactMessage(projected[i]!);
+      total -= projected[i]!.content.length - compacted.content.length;
+      projected[i] = compacted;
+    }
+    const finalAssistantIdx = projected.length - 2;
+    if (total > budgetChars - 100 && finalAssistantIdx >= lastCycleStart && projected[finalAssistantIdx]?.settled_content !== undefined) {
+      const compacted = compactMessage(projected[finalAssistantIdx]!);
+      total -= projected[finalAssistantIdx]!.content.length - compacted.content.length;
+      projected[finalAssistantIdx] = compacted;
+    }
+  }
   let removed = 0;
   while (total > budgetChars - 100 && projected.length > 1) {
     total -= projected.shift()!.content.length;

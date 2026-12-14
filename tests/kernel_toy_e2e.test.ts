@@ -234,6 +234,53 @@ test("settlement reports exact component facts and excludes review reads and fai
   assert.deepEqual(run.log.list().find(event => event.kind === "unit_outcome")?.payload.domainFacts, outcome.domainFacts);
 });
 
+test("settlement attributes repeated-unit component use to the proposal and precheck requests", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter: {
+    ...adapter,
+    closeUnit: () => ({ unitId: 1, valid: true, done: false, failures: 0, score: 1,
+      provenance: "evaluator", summary: "ok", domainFacts: { proposalRequestId: "good", precheckRequestId: "check" } }),
+  }, runDir: mkdtempSync(join(tmpdir(), "toy-request-attribution-")) });
+  const component = await run.publish({ kind: "skill", name: "method", body: "Compare the same object", scope: "run" });
+  const revised = await run.publish({ kind: "skill", name: "method", body: "Check identity before comparison", scope: "run" });
+  run.append([
+    { unitId: 1, requestId: "failed", actor: "task", kind: "component_read", payload: { component } },
+    { unitId: 1, requestId: "good", actor: "task", kind: "component_exposure", payload: { component } },
+    { unitId: 2, requestId: "good", actor: "task", kind: "component_read", payload: { component } },
+    { unitId: 2, requestId: "check", actor: "task", kind: "bound_use", payload: { component, ok: true } },
+    { unitId: 2, requestId: "good", actor: "task", kind: "component_read", payload: { component: revised } },
+    { unitId: 1, requestId: "other", actor: "task", kind: "component_read", payload: { component } },
+  ]);
+  const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
+  assert.deepEqual(facts.find(ref => ref.name === "method"), {
+    kind: "skill", name: "method", version: component.version, hash: component.hash,
+    shown: true, interventions: 2, changed_action: false,
+  });
+  assert.deepEqual(facts.find(ref => ref.version === revised.version), {
+    kind: "skill", name: "method", version: revised.version, hash: revised.hash,
+    shown: false, interventions: 1, changed_action: false,
+  });
+});
+
+test("workflow execution receipt carries the proposal request identity into settlement", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter: {
+    ...adapter,
+    closeUnit: () => ({ unitId: 1, valid: true, done: false, failures: 0, score: 1,
+      provenance: "evaluator", summary: "ok", domainFacts: { proposalRequestId: "proposal" } }),
+  }, runDir: mkdtempSync(join(tmpdir(), "toy-workflow-request-")) });
+  const workflow = await run.publish({ kind: "orchestration", name: "method", scope: "run",
+    body: core.DEFAULT_WORKFLOW_V0 });
+  run.activate();
+  await run.runWorkflow("solveStep", { requestId: "proposal", handlers: {
+    step: async () => ({ ok: true, value: { code: "return 1" } }),
+    submit: async payload => ({ ok: true, value: payload }),
+  } });
+  const receipt = run.log.list().find(event => event.kind === "receipt" &&
+    (event.payload.component as { name?: string } | undefined)?.name === workflow.name);
+  assert.equal(receipt?.requestId, "proposal");
+  const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
+  assert.equal(facts.find(item => item.name === "method")?.interventions, 1);
+});
+
 test("successful local trials stay out of the shared library without recorded intervention", async () => {
   const root = mkdtempSync(join(tmpdir(), "toy-local-trial-library-")), storeDir = join(root, "library");
   const run = core.createSelfEvolutionSystem({ adapter, runDir: join(root, "run"), storeDir, trialWindow: 1 });
@@ -285,6 +332,27 @@ test("scored degradation restores the inherited exact parent", async () => {
   const revised = await third.publish({ kind: "prompt", name: "method", body: "revised method", scope: "run" });
   assert.ok(revised.version > degraded.version);
   assert.equal(third.store.read("prompt", "method", degraded.version).hash, degraded.hash);
+});
+
+test("advisory trial reports regression without changing the agent's active version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "toy-advisory-trial-"));
+  const scoredAdapter: core.DomainAdapter = { ...adapter,
+    closeUnit: raw => ({ unitId: Number(raw), valid: true, done: false, failures: 0,
+      score: Number(raw) === 1 ? 10 : 5, provenance: Number(raw) === 2 ? "agent_precheck" : "evaluator",
+      summary: "settled" }) };
+  const run = core.createSelfEvolutionSystem({ adapter: scoredAdapter, runDir: root,
+    trialWindow: 1, advisoryTrials: true });
+  run.close(1);
+  const candidate = await run.publish({ kind: "prompt", name: "method", body: "new method", scope: "run" });
+  run.close(2);
+  assert.equal(run.trials.current()?.status, "trial");
+  assert.equal(run.trials.current()?.remaining, 1);
+  const outcome = run.close(3);
+  assert.equal(run.trials.current()?.status, "inconclusive");
+  assert.equal(run.store.current("prompt", "method")?.hash, candidate.hash);
+  assert.equal(run.store.current("prompt", "method")?.status, "active");
+  assert.equal(outcome.domainFacts?.components instanceof Array, true);
+  assert.equal(run.log.list().filter(event => event.kind === "trial").at(-1)?.payload.verdict, "inconclusive");
 });
 
 for (const hasParent of [true, false]) test(`rejected inherited probation cannot return in a later run; parent=${hasParent}`, async () => {

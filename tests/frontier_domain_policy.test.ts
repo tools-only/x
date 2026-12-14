@@ -40,9 +40,11 @@ test("Frontier review reports unlimited and finite model-call budgets accurately
       });
     }
     assert.match(prompts[0], /remaining_model_calls=unmetered/);
-    assert.match(prompts[2], /remaining_model_calls=3/);
-    assert.match(prompts[0], /failed_source_anchor/);
-    assert.match(prompts[0], /failed_candidate/);
+    // With changes:[] a legal final turn, each evolve run emits a single review prompt; the finite-budget run's prompt is the last one.
+    assert.match(prompts.at(-1)!, /remaining_model_calls=3/);
+    // Failed candidate source bytes are injected on propose reviews only; an evolve review carries the public diagnostic instead.
+    assert.match(prompts[0], /failed_case_anchor/);
+    assert.doesNotMatch(prompts[0], /failed_source_anchor/);
   } finally { server.close(); }
 });
 
@@ -88,7 +90,8 @@ test("Frontier settle selects exact component versions for the next proposal", a
     assert.match(prompt, /selected hypothesis/);
     assert.doesNotMatch(prompt, /excluded hypothesis/);
     assert.match(prompt, /latestAuthoritativeOutcome/, "next provider input must include shared continuity");
-    assert.equal(proposed.shown.length, 3); // selected memory, prompt and orchestration
+    assert.equal(proposed.shown.length, 4); // selected memory, prompt, orchestration and the default workflow's method_loop skill
+    assert.ok(proposed.shown.includes("skill/method_loop"));
     assert.ok(existsSync(join(root, "harness", "events.jsonl")), "Serve host must persist shared kernel events");
     const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.ok(events.some(event => event.kind === "unit_outcome" && event.provenance === "evaluator"));
@@ -125,9 +128,9 @@ test("Frontier batch publication feeds one shared scored trial and preserves fai
   const components = new LayeredComponents(join(root, "harness", "components"));
   components.reflect("add", "orchestration", "policy", policy);
   const changes = [
-    [{ op: "add", kind: "memory", name: "discarded", body: "discard me" },
+    [{ op: "add", kind: "memory", name: "discarded", body: "discard me", rationale: "candidate that must never publish when the batch fails", use_when: "never", expectation: "discarded memory absent from published components" },
       { op: "revise", kind: "orchestration", name: "policy", body: "// loop-policy-ts-v1\nexport const broken = true;" }],
-    [{ op: "revise", kind: "orchestration", name: "policy", body: policy.replace('editMode:"patch"', 'editMode:"rewrite"') }],
+    [{ op: "revise", kind: "orchestration", name: "policy", body: policy.replace('editMode:"patch"', 'editMode:"rewrite"'), rationale: "switch the loop to rewrite edit mode", use_when: "patch mode stalls on multi-region edits", expectation: "policy publishes with editMode rewrite and trial scores it" }],
   ];
   const server = createServer(async (req, res) => {
     for await (const _chunk of req) {}
@@ -156,10 +159,13 @@ test("Frontier batch publication feeds one shared scored trial and preserves fai
     await invoke({ op: "settle", feedback: { ...feedback, score: 0.7 }, pass_result: pass(2) });
     await invoke({ op: "settle", feedback: { ...feedback, score: 0.8 }, pass_result: pass(3) });
     const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(events.filter(event => event.kind === "publication").length, 1);
+    // Two publications: the seeded method prior (skill/method_loop) at unit 0, plus the accepted orchestration/policy.
+    assert.equal(events.filter(event => event.kind === "publication").length, 2);
     assert.equal(events.filter(event => event.kind === "activation").length, 1);
-    assert.equal(events.filter(event => event.kind === "trial").at(-1)?.payload.verdict, "rolled_back");
-    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "policy")?.body, policy);
+    // Advisory trials record an exhausted window as inconclusive instead of rolling back the component,
+    // so the revised orchestration/policy (editMode rewrite) stays active.
+    assert.equal(new LayeredComponents(join(root, "harness", "components")).current("orchestration", "policy")?.body,
+      policy.replace('editMode:"patch"', 'editMode:"rewrite"'));
   } finally { server.close(); }
 });
 
@@ -216,7 +222,7 @@ test("Serve schedules event reviews from settled units and bounds continuation r
     assert.deepEqual(scheduled, [false, false, true, false, true, false]);
     assert.deepEqual(matched[2], ["invalid"]);
     assert.deepEqual(matched[4], ["no_progress"]);
-    assert.equal(reviewCalls, 4);
+    assert.equal(reviewCalls, 2);
     const stopped = await invoke({ op: "settle", default_evolution: { mode: "in_task", everyNUnits: 1 },
       feedback: { valid: false }, pass_result: { pass: 7, executed: 1, failures: 1, no_progress: true, facts: [] } });
     assert.equal(stopped.review_schedule.scheduled, false);
@@ -357,7 +363,7 @@ export function reduce():PolicyResult{return {state:null,policy:{use:${offered ?
     });
     await invoke("settle");
     const evolved=await invoke("evolve");
-    assert.equal(calls,offered?4:3);
+    assert.equal(calls,offered?3:2);
     assert.equal(evolved.used.some((name:string)=>name.startsWith("subagent/reviewer@")),offered);
     if(!offered) assert.match(JSON.stringify(evolved.receipts),/not offered by the active policy/);
     else {
@@ -373,7 +379,8 @@ test("Executable L5 policy inherits workspace checker unless precheckTools is ex
   const components = new LayeredComponents(join(root, "harness", "components"));
   const gate = new EvolutionGate(components, { allowedLayers: ["L4"], allowedCarriers: ["tool"] });
   const [{ item: guard }] = await gate.applyChanges([{ op: "add", kind: "tool", name: "guard",
-    body: 'def guard(args):\n    return {"ok": True}', summary: "Guard checker", layer: "L4", role: "checker" }]);
+    body: 'def guard(args):\n    return {"ok": True}', summary: "Guard checker", layer: "L4", role: "checker",
+    rationale: "workspace checker must be inspectable through the gate", use_when: "precheck needs a checker", expectation: "guard tool registered as L4 checker" }]);
   components.reflect("add", "orchestration", "policy", `// loop-policy-ts-v1
 import type {PolicyResult} from "@harness/orchestration";
 export function initialState(){return null;}
@@ -407,7 +414,7 @@ export function reduce():PolicyResult{return {state:null,policy:{use:{},flow:{on
   assert.equal(disabled.error, "");
 });
 
-test("Default events review exponentially backs off on stalled no_progress, rejects unverified TASK COMPLETE, and purges probation orchestration", async () => {
+test("Default events review exponentially backs off on stalled no_progress, rejects unverified TASK COMPLETE, and keeps advisory plateau orchestration in prompts", async () => {
   const root = mkdtempSync(join(tmpdir(), "serve-roi-backoff-"));
   const prompts: string[] = [];
   let reviewCalls = 0;
@@ -424,7 +431,7 @@ test("Default events review exponentially backs off on stalled no_progress, reje
       : reviewCalls === 1
         ? JSON.stringify({ changes: [{ op: "add", kind: "orchestration", name: "current", layer: "L5",
             body: JSON.stringify({ goal: "local optimum hypothesis at 0.6 — switch exploration strategy", max_iterations: 1, max_actions_per_pass: 2 }),
-            summary: "Reframe plateau hypothesis" }] })
+            summary: "Reframe plateau hypothesis", rationale: "stalled no_progress plateau needs a rival explanation", use_when: "no_progress stalls across passes", expectation: "orchestration proposes alternate exploration route" }] })
         : JSON.stringify({ changes: [] });
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
@@ -461,20 +468,21 @@ test("Default events review exponentially backs off on stalled no_progress, reje
       await invoke({ op: "propose", code: "base" });
     }
     // Exponential backoff on stalled no_progress: fires at 3 (+2 from 0), 7 (+4), 15 (+8) => 3 scheduled windows.
-    // The empty-changes interlock grants one extra review turn per scheduled window, so the second and third
-    // windows consume two review calls each ({ changes: [] } is rejected once per request).
+    // changes:[] is a legal final review turn, so each scheduled window consumes exactly one review call.
     assert.deepEqual(scheduledPasses, [3, 7, 15]);
-    assert.equal(reviewCalls, 5);
-    // After 2-pass inconclusive trial (passes 4 & 5), the plateau legacy orchestration is demoted to probation and purged from propose prompts.
+    assert.equal(reviewCalls, 3);
+    // After 2-pass inconclusive trial (passes 4 & 5): advisory trials record the verdict without demotion,
+    // so the plateau legacy orchestration stays active and its FOCUS line remains in propose prompts.
     assert.match(prompts[3], /local optimum hypothesis at 0\.6/);
-    assert.doesNotMatch(prompts.at(-1)!, /local optimum hypothesis at 0\.6/);
+    assert.match(prompts.at(-1)!, /local optimum hypothesis at 0\.6/);
     // Verify objective completion gate via EvolutionGate when target_score is not met vs met.
     const gateStore = new LayeredComponents(join(root, "harness", "components"));
     const rejectServer = createServer(async (_req, res) => {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
         changes: [{ op: "add", kind: "orchestration", name: "fake_done", layer: "L5",
-          body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed." }) }],
+          body: JSON.stringify({ goal: "TASK COMPLETE, score 0.6 is maximum. No new candidates needed." }),
+          summary: "Claim premature completion", rationale: "probe the objective completion gate", use_when: "target_score not yet met", expectation: "gate rejects unverified TASK COMPLETE" }],
       }) } }] }));
     });
     await new Promise<void>(done => rejectServer.listen(0, "127.0.0.1", done));
@@ -518,15 +526,15 @@ test("Evolve surfaces usage counts, blocks blind revision of unexercised skills,
     const content = propose
       ? JSON.stringify({ code: "candidate" })
       : mode === "bad_revise"
-        ? JSON.stringify({ changes: [{ op: "revise", kind: "skill", name: "playbook", body: "Blind v2", summary: "Still unused", layer: "L3" }] })
+        ? JSON.stringify({ changes: [{ op: "revise", kind: "skill", name: "playbook", body: "Blind v2", summary: "Still unused", layer: "L3", rationale: "tighten playbook wording", use_when: "unused playbook revision trial", expectation: "revise is blocked before exercise" }] })
         : mode === "bad_checker_key"
           ? JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_source", layer: "L1", role: "preflight",
-              body: "def lint_source(args):\n    src = args.get('source', '')\n    return {'ok': len(src) > 0}", summary: "Bad key" }] })
+              body: "def lint_source(args):\n    src = args.get('source', '')\n    return {'ok': len(src) > 0}", summary: "Bad key", rationale: "preflight catches empty sources", use_when: "before each submission", expectation: "lint_source blocks empty source" }] })
           : mode === "bad_checker_ret"
             ? JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_bool", layer: "L1", role: "checker",
-                body: "def lint_bool(args):\n    return len(args.get('code', '')) > 0", summary: "Bad return" }] })
+                body: "def lint_bool(args):\n    return len(args.get('code', '')) > 0", summary: "Bad return", rationale: "checker contract probe", use_when: "before each submission", expectation: "lint_bool rejects non-contract returns" }] })
             : JSON.stringify({ changes: [{ op: "add", kind: "tool", name: "lint_code", layer: "L1", role: "preflight",
-                body: "def lint_code(args):\n    return {'ok': len(args.get('code', '')) > 0}", summary: "Valid preflight" }] });
+                body: "def lint_code(args):\n    return {'ok': len(args.get('code', '')) > 0}", summary: "Valid preflight", rationale: "reject empty submissions before scoring", use_when: "before each submission", expectation: "lint_code blocks empty code" }] });
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
@@ -550,7 +558,7 @@ test("Evolve surfaces usage counts, blocks blind revision of unexercised skills,
 
     mode = "bad_revise";
     const blockedRevise = await invoke({ op: "evolve", enforce_usage_for_revise: "always", feedback: { valid: true, score: 0.5 } });
-    assert.match(seenPrompts[0], /\[L3 skill\/playbook@v1; role=-; when=-; uses=0; shown=1; trial_status=none; status=active\]/);
+    assert.match(seenPrompts[0], /\[L3 skill\/playbook@v1; role=-; when=-; cue=-; uses=0; shown=1; trial_status=none; status=active\]/);
     assert.match(String(blockedRevise.runtime_error), /cannot revise unexercised skill\/playbook/);
     assert.equal(new LayeredComponents(components.root).current("skill", "playbook")?.hash, skill.hash);
 

@@ -9,7 +9,7 @@ import type { AgentOptions, EvolveOptions, SettleOutcome, StepOptions, WorkflowC
 
 const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
 /** Default decision-point method text; WORKFLOW_CONFIG.planMethod overrides it with a one-key patch. */
-export const PLAN_METHOD_FALLBACK = "Late acceptance is not evidence: state the competing explanations the observed evidence still allows, the one observation that separates them now, and the result you expect from this step as a single line starting with EXPECTING:. Then submit what that plan calls for.";
+export const PLAN_METHOD_FALLBACK = "Default plan, not a required form: pick the next step from any path — act directly on the most likely move, run a small throwaway probe, reuse a published component, research first, adjust your own setup, or stop if that is what the evidence supports. Shorter routes are preferred when they learn the same amount. Treat the text of this method as guidance, not as a check; a check is only what is executable. Learn from successes and surprises, not only from the latest failure. Then submit what that plan calls for.";
 /**
  * The workflow entry states what the workflow decides and when to act on it, so the loop is a check
  * on every planning turn rather than a fix after a stall. It names situations, not a topic, and
@@ -22,7 +22,7 @@ export const WORKFLOW_ENTRY = "(2) The workflow declares the loop this attempt r
  * isolated research delegation (ReAct decides, the isolated subagent carries the trace) and the
  * workflow entry (the stage order, not the candidate, is the obstacle).
  */
-export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1) Delegate the separating observation to a subagent when producing it needs a computation, a comparison, or a check that would clutter this loop: its receipt returns the conclusion rather than its trace, so continue from that conclusion. " + WORKFLOW_ENTRY;
+export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1) Delegate a bounded check, comparison, or lookup to a subagent when it would clutter this loop; continue from its conclusion. " + WORKFLOW_ENTRY;
 const PLAN_DECISION_ENTRIES_OFF = "Two moves are available before acting. (1) Delegate a bounded check to a subagent when it would clutter this loop; continue from its conclusion. " + WORKFLOW_ENTRY;
 const WORKFLOW_CONFIG_END = "// __WORKFLOW_CONFIG_END__";
 const WORKFLOW_EVENTS = ["invalid", "contradiction", "no_progress", "improved", "model_failure"];
@@ -101,17 +101,16 @@ export async function solveStep(ctx: WorkflowCtx) {
   // patchable slot WORKFLOW_CONFIG.planMethod, and mounted L4 method components elaborate it.
   const planBelow = WORKFLOW_CONFIG.planWhenHypothesesBelow;
   const needsPlan = planBelow !== null && (st.hypothesisIds.length < planBelow || st.noProgressStreak >= ${PLAN_GATE.noProgressAtLeast});
-  // The plan stage mounts every method component (layer L4) whether or not its when clause matches
-  // now: a published method must reach the next decision point without the author also writing a trigger.
-  const methodSkills = ctx.components("skill").filter(item => item.layer === "L4").map(item => item.name);
-  const skills = WORKFLOW_CONFIG.autoMountSkills
-    ? [...new Set([...ctx.matched("skill"), ...(needsPlan ? methodSkills : [])])]
-    : [];
+  // Skills mount by their own declared when clause (the matched set), nothing else: the default method
+  // skill carries the plan gate as its when clause, so it rides exactly the plan stage, and a replaced
+  // method appears when its author's condition holds. Skills whose when clause does not match stay
+  // discoverable in the component index for direct selection; they are not hidden.
+  const skills = WORKFLOW_CONFIG.autoMountSkills ? [...new Set(ctx.matched("skill"))] : [];
   const prompts = ctx.matched("prompt");
   const planInstruction = "Plan stage. " + (WORKFLOW_CONFIG.planMethod ?? ${JSON.stringify(PLAN_METHOD_FALLBACK)}) + "\\n" + ${JSON.stringify(PLAN_DECISION_ENTRIES)};
 
   let draft = needsPlan
-    ? await ctx.step({ skills, prompts, effort: "high", instruction: planInstruction })
+    ? await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? "high", instruction: planInstruction })
     : await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
   if (!draft.ok) return draft;
 

@@ -96,36 +96,66 @@ function normalizeFailureSignature(diagnostic: unknown): string | undefined {
   if (!line) return undefined;
   return line.replace(/[0-9a-fA-F]{12,}/g, "<hex>").replace(/\b\d+\b/g, "<n>").slice(0, 120);
 }
+// A precheck rejection means the self-check refused the candidate before the official evaluator
+// ever scored it: its payload is precheck evidence, so it must never be read as evaluator
+// counter-evidence. An `infra_fault` is different - the self-check could not start, the candidate
+// is released to the official evaluator, and that evaluator's verdict stays authoritative. The
+// fault is recorded alongside it instead of replacing it.
+function isPrecheckEvidence(source: unknown): boolean {
+  return source === "agent_precheck" || source === "precheck_rejection";
+}
 type FrontierRequest = ServeRequest & { edit_mode?: "patch" | "rewrite"; candidate_ids?: string[]; failed_candidate_code?: string | null };
 class FrontierAdapter implements DomainAdapter {
   readonly domainId = "frontier_engineering";
   constructor(private request: FrontierRequest) {}
   describe() { return { taskPrompt: this.request.task, nativeTools: [{ name: "submit_scratch" }], unitName: "candidate", budgets: {},
     defaultEvolution: this.request.default_evolution ?? { everyNUnits: 1, maxRounds: 10000 } }; }
-  onInput(raw: any) { return [{ unitId: Number(raw.unitId ?? raw.pass_result?.pass ?? 0), actor: "system" as const, kind: "input" as const,
+  onInput(raw: any) { return [{ unitId: Number(raw.unitId ?? raw.pass_result?.pass ?? 0), requestId: raw.requestId,
+    actor: "system" as const, kind: "input" as const,
     payload: { goalSummary: String(raw.task), artifact: raw.code, evidence: raw.candidate_evidence } }]; }
   onReceipt(raw: any) {
     const evaluatedArtifact = typeof raw.code === "string"
       ? raw.code
       : (raw.feedback?.valid === false && typeof raw.failed_candidate_code === "string" ? raw.failed_candidate_code : undefined);
-    return [{ unitId: Number(raw.pass_result?.pass ?? 0), actor: "system" as const, kind: "receipt" as const,
-      provenance: raw.feedback?.evaluation_source === "agent_precheck" ? "agent_precheck" as const : "evaluator" as const,
+    return [{ unitId: Number(raw.pass_result?.pass ?? 0), requestId: raw.requestId,
+      actor: "system" as const, kind: "receipt" as const,
+      provenance: isPrecheckEvidence(raw.feedback?.evaluation_source) ? "agent_precheck" as const : "evaluator" as const,
       payload: { ...raw.feedback, summary: String(raw.feedback?.validation_diagnostic ?? ""),
         ...(evaluatedArtifact !== undefined ? { evaluatedArtifact } : {}) } }];
   }
   closeUnit(raw: any): UnitOutcome {
     const feedback = raw.feedback ?? {};
+    const source = feedback.evaluation_source;
+    // A formal verdict is one the evaluator produced, not one a precheck reported for it.
+    const evaluatorVerdict = !isPrecheckEvidence(source) && typeof feedback.valid === "boolean";
     return { unitId: Number(raw.pass_result?.pass ?? 0), valid: feedback.valid === true, done: Boolean(raw.pass_result?.completed),
       score: typeof feedback.relative_score === "number" ? feedback.relative_score : typeof feedback.score === "number" ? feedback.score : null,
       failures: Number(raw.pass_result?.failures ?? (feedback.valid === false ? 1 : 0)), noProgress: raw.pass_result?.no_progress === true,
-      provenance: feedback.evaluation_source === "agent_precheck" ? "agent_precheck" : typeof feedback.valid === "boolean" ? "evaluator" : "host", summary: String(feedback.validation_diagnostic ?? raw.pass_result?.facts?.join("; ") ?? ""),
+      provenance: isPrecheckEvidence(source) ? "agent_precheck" : evaluatorVerdict ? "evaluator" : "host", summary: String(feedback.validation_diagnostic ?? raw.pass_result?.facts?.join("; ") ?? ""),
       artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : undefined,
       checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
-      failureSignature: feedback.valid === false ? normalizeFailureSignature(feedback.validation_diagnostic) : undefined,
-      domainFacts: { proposalRequestId: feedback.process_request_id, precheckRequestId: feedback.precheck_request_id } };
+      // A rejection's diagnostic describes the precheck, and an infra fault's describes the crashed
+      // self-check harness; neither is a property of the submitted candidate.
+      failureSignature: feedback.valid === false && !isPrecheckEvidence(source) && source !== "infra_fault"
+        ? normalizeFailureSignature(feedback.validation_diagnostic) : undefined,
+      domainFacts: { proposalRequestId: feedback.process_request_id, precheckRequestId: feedback.precheck_request_id,
+        ...(isPrecheckEvidence(source) ? { precheckSource: source } : {}),
+        ...(source === "infra_fault" ? { precheckFault: String(feedback.validation_diagnostic ?? "") } : {}) } };
   }
   workspaceContext() { return { candidate_code: this.request.code ?? "", public_metrics: this.request.feedback?.metrics ?? {}, evaluated_history: this.request.history,
     failed_candidate_code: this.request.failed_candidate_code ?? null, latest_failure: this.request.feedback?.latest_failure ?? {} }; }
+  // Consult probes must not see the evaluator history: it would let a probe replay prior
+  // outcomes instead of deriving the answer from the candidate it was given.
+  objectiveContext() {
+    const { evaluated_history: _history, ...rest } = this.workspaceContext();
+    return rest;
+  }
+  reservedMetricKeys() { return ["best_score", "relative_score", "paired", "score"]; }
+  evolutionBaseline() {
+    const feedback = this.request.feedback ?? {};
+    return { relative_score: feedback.relative_score,
+      measurement_interval: feedback.measurement_interval ?? feedback.score_interval ?? "unreported" };
+  }
   validateCandidate(candidate: PublishCandidate) { return validateFrontierCheckerCandidate(candidate); }
 }
 
@@ -164,7 +194,7 @@ await serveHost<FrontierRequest>({
       throw Error("invalid Frontier policy controls");
   },
   candidateFormat: request => (request.python_workspace
-    ? 'Candidate JSON: {"submit_scratch":{"path":"relative_filename","sha256":"64 lowercase hex characters"}} submits a UTF-8 file from /scratch. When candidate bytes already exist there, submit that file reference instead of regenerating the source. Compute hashlib.sha256(Path("/scratch/relative_filename").read_bytes()).hexdigest() in the writing or validation cell. Do not print the full file merely to transfer it. Maximum size 1 MiB. The hash proves byte identity, not correctness. Otherwise, '
+    ? 'Candidate JSON: {"submit_scratch":{"path":"relative_filename","sha256":"64 lowercase hex characters"}} submits a UTF-8 file from /scratch. When candidate bytes already exist there, submit that file reference instead of regenerating the source. Compute hashlib.sha256(Path("/scratch/relative_filename").read_bytes()).hexdigest() in the writing or validation cell, and re-verify it in the same turn you submit: hashes recorded earlier go stale when you overwrite files in /scratch. Do not print the full file merely to transfer it. Maximum size 1 MiB. The hash proves byte identity, not correctness. Otherwise, '
     : 'Candidate JSON: ') + (request.edit_mode === "patch" ? '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits.'
       : '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} or {"code":"complete replacement program"}.') + ' An optional decision string carries the hypothesis. Return the submission as a top-level JSON object without "action".',
   normalizeCandidate(request, output) {

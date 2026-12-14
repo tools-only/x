@@ -78,3 +78,43 @@ test("workflow patch produces compiled source and rejects invalid configuration"
   await gate.applyChanges([{ op: "add", kind: "orchestration", name: "flow", workflow_patch: { stepEffort: "low" } }]);
   assert.match(store.current("orchestration", "flow")!.body, /"stepEffort":"low"/);
 });
+
+test("compactPriorMessages compacts older messages even when cycle_id is omitted", () => {
+  const projected = core.compactPriorMessages([
+    { role: "assistant", content: "early-script-" + "a".repeat(2000), reasoning_content: "secret thinking" },
+    { role: "user", content: "Action receipt: " + "r".repeat(2000) },
+    { role: "assistant", content: "latest-turn-verbatim" },
+  ], 12000);
+  assert.equal(projected.length, 3);
+  assert.ok(projected[0]!.content.length <= 300);
+  assert.equal("reasoning_content" in projected[0]!, false);
+  assert.match(projected[1]!.content, /^\[prior receipt:/);
+  assert.equal(projected[2]!.content, "latest-turn-verbatim");
+});
+
+test("compactPriorMessages compacts intermediate turns of oversized lastCycle before evicting older cycles", () => {
+  const messages: Array<{ role: string; content: string; cycle_id: string; settled_content?: string }> = [];
+  for (let cycle = 0; cycle < 3; cycle++) {
+    messages.push({ role: "assistant", cycle_id: `candidate-${cycle}`, content: `CYCLE${cycle}_WORK ` + "a".repeat(500),
+      settled_content: JSON.stringify({ submitted: "candidate", decision: `CYCLE${cycle}_KEPT` }) });
+    messages.push({ role: "user", cycle_id: `candidate-${cycle}`, content: `Settlement receipt: iter ${cycle} ok` });
+  }
+  // Oversized action-heavy lastCycle (cycle 3) exceeding budgetChars if left completely verbatim.
+  for (let probe = 0; probe < 3; probe++) {
+    messages.push({ role: "assistant", cycle_id: "candidate-3", content: `python_eval probe ${probe} ` + "p".repeat(3200) });
+    messages.push({ role: "user", cycle_id: "candidate-3", content: `Action receipt: probe ${probe} ` + "r".repeat(1200) });
+  }
+  messages.push({ role: "assistant", cycle_id: "candidate-3", content: JSON.stringify({ decision: "CYCLE3_FINAL_SUBMIT", code: "x" }),
+    settled_content: JSON.stringify({ submitted: "candidate", decision: "CYCLE3_FINAL_SUBMIT" }) });
+  messages.push({ role: "user", cycle_id: "candidate-3", content: "Settlement receipt: iter 3 valid=true score=60" });
+
+  const projected = core.compactPriorMessages(messages, 12000);
+  const wire = JSON.stringify(projected);
+  assert.doesNotMatch(wire, /older messages omitted/);
+  assert.match(wire, /CYCLE0_KEPT/);
+  assert.match(wire, /CYCLE1_KEPT/);
+  assert.match(wire, /CYCLE2_KEPT/);
+  assert.match(wire, /CYCLE3_FINAL_SUBMIT/);
+  assert.match(wire, /Settlement receipt: iter 3 valid=true score=60/);
+  assert.ok(projected.some(m => m.role === "assistant" && m.content.startsWith("python_eval probe 0") && m.content.length <= 320));
+});

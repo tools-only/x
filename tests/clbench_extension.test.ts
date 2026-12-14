@@ -432,7 +432,7 @@ test("tool revision and restore retain the authored automatic role", async () =>
   }
 });
 
-test("author roles bind at public boundaries and probation checks prevent negative transfer", async () => {
+test("author roles bind at public boundaries and probation items stay explicitly invokable without auto-mounting", async () => {
   const root = mkdtempSync(join(tmpdir(), "clbench-role-"));
   const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2"];
   const previous = new Map(keys.map(key => [key, process.env[key]]));
@@ -468,7 +468,11 @@ test("author roles bind at public boundaries and probation checks prevent negati
     assert.doesNotMatch(probationContext, /MEMORY hint v1: old rule/);
     assert.match(probationContext, /memory\/hint@v1.*probation.*read_component/);
     assert.equal((await tools.get("read_component").execute("", { kind: "memory", name: "hint" })).isError, false);
-    assert.equal((await tools.get("outline").execute("", { args: { task: { prompt: "x" } } })).isError, true);
+    // Probation means "cross-instance and unverified", not "unreachable": naming the component works.
+    const explicit = await tools.get("outline").execute("", { args: { task: { prompt: "x" } } });
+    assert.equal(explicit.isError, false, explicit.content[0].text);
+    assert.deepEqual(JSON.parse(explicit.content[0].text), { prompt: "x" });
+    assert.match(probationContext, /tool\/outline@v1.*probation/);
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
     await commands.get("_cognitive_sync").handler("3");
     assert.equal(store.current("tool", "outline")?.status, "confirmed");
@@ -1078,6 +1082,168 @@ test("ADAPT handoff and automatic role annotations surface in the next TASK syst
     assert.match(prompt, /work together with the self-evolution review \(ADAPT\)/);
     assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=Added digest for episode receipts; tool\/parse_receipt@v1\[role=digest\]/);
     assert.match(prompt, /tool\/parse_receipt@v1 \[auto-runs on input\/receipt\]/);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test("cross-instance probation keeps the tool, Python and harness.run_skill entries callable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-probation-"));
+  const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2", "CLBENCH_PRIME_P3"];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P2: "1", CLBENCH_PRIME_P3: "1" });
+  try {
+    const tools = new Map<string, any>();
+    const hooks = new Map<string, any>();
+    const commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (event: string, handler: any) => hooks.set(event, handler),
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    const python = tools.get("python");
+    const published = await python.execute("", { code: "@tool\ndef convert(args):\n    return 4\n@tool(role='digest')\ndef outline(args):\n    return {'prompt': args['task']['prompt']}" });
+    assert.equal(published.isError, false, published.content[0].text);
+    const skill = await tools.get("reflect_component").execute("", { op: "define", kind: "skill", name: "adjust",
+      body: "Convert through the shared tool tool:convert", summary: "Convert a value through the shared tool" });
+    assert.equal(skill.isError, false, skill.content[0].text);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "first" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const action = await tools.get("submit_response").execute("probation-action", { action: { answer: "ok" } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: action.details.action_id, status: "executed", feedback: "first result", episode_complete: true, run_complete: false,
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const store = new LayeredComponents(join(root, "components"));
+    assert.equal(store.current("tool", "convert")?.status, "probation");
+    assert.equal(store.current("skill", "adjust")?.status, "probation");
+    const context = (await hooks.get("before_agent_start")({ systemPrompt: "base" })).systemPrompt;
+    assert.match(context, /skill\/adjust@v1.*probation/);
+    const direct = await tools.get("convert").execute("", { args: {} });
+    assert.equal(direct.isError, false, direct.content[0].text);
+    assert.equal(direct.content[0].text, "4");
+    const bound = await python.execute("", { code: "convert({})" });
+    assert.equal(bound.isError, false, bound.content[0].text);
+    assert.match(bound.content[0].text, /4/);
+    const throughSkill = await python.execute("", { code: "harness.run_skill('adjust')" });
+    assert.equal(throughSkill.isError, false, throughSkill.content[0].text);
+    assert.match(throughSkill.content[0].text, /4/);
+    // The Pi view says which workflow entries this host really runs (afterSettle only).
+    assert.match(context, /Wired by this Pi host: afterSettle only/);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("3");
+    assert.equal(store.current("tool", "convert")?.status, "probation");
+    assert.equal((await tools.get("convert").execute("", { args: {} })).isError, false);
+    // Pi declares no success predicate, so the trial keeps the outcome as provisional evidence.
+    const trial = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
+    const tracked = trial.trials.find((entry: any) => entry.name === "outline");
+    assert.ok(tracked, "the digest component is tracked as a trial");
+    assert.equal(tracked.deltas.every((delta: any) => delta.authoritative === false), true);
+    assert.equal(tracked.invalidStreak, 0);
+    // Explicit invocation does not widen the refusal rules: absent and out-of-scope names still fail.
+    for (const missing of ["convert_missing", "adjust_missing"]) {
+      const refused = await python.execute("", { code: `harness.get("tool", ${JSON.stringify(missing)})` });
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, new RegExp(`tool/${missing} is not active`));
+    }
+    const refusedSkill = await python.execute("", { code: "harness.run_skill('absent')" });
+    assert.equal(refusedSkill.isError, true);
+    assert.match(refusedSkill.content[0].text, /skill\/absent is not active/);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test("rejected public instances no longer roll back a probation digest component", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-advisory-"));
+  const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1"];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1" });
+  try {
+    const tools = new Map<string, any>();
+    const hooks = new Map<string, any>();
+    const commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (event: string, handler: any) => hooks.set(event, handler),
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    const published = await tools.get("python").execute("", { code: "@tool(role='digest')\ndef outline(args):\n    return {'prompt': args['task']['prompt']}" });
+    assert.equal(published.isError, false, published.content[0].text);
+    const rejectEpisode = async (sequence: number, prompt: string) => {
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence, type: "input", task: { prompt } }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(sequence));
+      const action = await tools.get("submit_response").execute(`episode-${sequence}`, { action: { answer: prompt } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: sequence + 1, type: "receipt", receipt: {
+        action_id: action.details.action_id, status: "rejected", feedback: "format rejected", episode_complete: true, run_complete: false,
+      } }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(sequence + 1));
+    };
+    await rejectEpisode(1, "first");
+    await rejectEpisode(3, "second");
+    const trial = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
+    const tracked = trial.trials.find((entry: any) => entry.name === "outline");
+    assert.ok(tracked, "the digest component is tracked as a trial");
+    assert.notEqual(tracked.status, "rolled_back");
+    assert.equal(tracked.invalidStreak, 0);
+    assert.deepEqual(tracked.deltas.map((delta: any) => [delta.valid, delta.authoritative, delta.interventions]),
+      [[false, false, 0], [false, false, 0]]);
+    assert.equal(trial.trial?.status, "trial");
+    assert.doesNotMatch(readFileSync(join(root, "events.jsonl"), "utf8"), /"verdict":"rolled_back"/);
+    const store = new LayeredComponents(join(root, "components"));
+    assert.notEqual(store.current("tool", "outline")?.status, "retired");
+    const explicit = await tools.get("outline").execute("", { args: { task: { prompt: "still usable" } } });
+    assert.equal(explicit.isError, false, explicit.content[0].text);
+    assert.deepEqual(JSON.parse(explicit.content[0].text), { prompt: "still usable" });
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test("an unknown public receipt settles no success and no failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clbench-unknown-"));
+  const keys = ["CLBENCH_RUN_ROOT", "CLBENCH_PRIME_P1"];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_PRIME_P1: "1" });
+  try {
+    const tools = new Map<string, any>();
+    const hooks = new Map<string, any>();
+    const commands = new Map<string, any>();
+    install({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (event: string, handler: any) => hooks.set(event, handler),
+      registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
+    const published = await tools.get("python").execute("", { code: "@tool(role='digest')\ndef outline(args):\n    return {'prompt': args['task']['prompt']}" });
+    assert.equal(published.isError, false, published.content[0].text);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "first" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const action = await tools.get("submit_response").execute("known-action", { action: { answer: "ok" } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: action.details.action_id, status: "executed", feedback: "graded", episode_complete: true, run_complete: false,
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const graded = JSON.parse(readFileSync(join(root, "continuity-state.json"), "utf8"));
+    assert.equal(graded.operational.latestAuthoritativeOutcome?.unitId, 1);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("3");
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: {
+      status: "unknown", feedback: "uncertain", episode_complete: true, run_complete: false,
+    } }) + "\n");
+    await commands.get("_cognitive_sync").handler("4");
+    const ungraded = JSON.parse(readFileSync(join(root, "continuity-state.json"), "utf8"));
+    assert.equal(ungraded.operational.latestAuthoritativeOutcome?.unitId, 1);
+    assert.equal(ungraded.operational.latestFailure, undefined);
+    const events = readFileSync(join(root, "events.jsonl"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(events.filter(event => event.kind === "receipt" && !Object.hasOwn(event.payload, "valid")).length, 1);
+    // The boundary still settles, but the unit reports no verdict and no evaluator provenance.
+    const ungradedOutcomes = events.filter(event => event.kind === "unit_outcome" && event.payload?.summary === "uncertain");
+    assert.equal(ungradedOutcomes.length, 1);
+    assert.equal(Object.hasOwn(ungradedOutcomes[0].payload, "valid"), false);
+    assert.equal(ungradedOutcomes[0].payload.provenance, "host");
+    assert.match(readFileSync(join(root, "process-evidence.jsonl"), "utf8"), /"type":"orchestration_settle_skipped","status":"unknown"/);
+    const episodes = JSON.parse(readFileSync(join(root, "episode-index.json"), "utf8")) as Array<{ outcome: string }>;
+    assert.equal(episodes.at(-1)?.outcome, "unknown");
+    const trial = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
+    assert.equal(trial.trials.every((entry: any) => entry.invalidStreak === 0), true);
+    assert.doesNotMatch(readFileSync(join(root, "events.jsonl"), "utf8"), /"verdict":"rolled_back"/);
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

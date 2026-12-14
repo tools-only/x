@@ -537,7 +537,7 @@ test("DEFAULT_WORKFLOW_V0 plans only when the evidence base is empty or progress
   };
 
   const planning = await planStep();
-  assert.match(planning?.instruction ?? "", /EXPECTING:/);
+  assert.match(planning?.instruction ?? "", /Default plan, not a required form/);
   assert.equal(planning?.effort, "high");
   assert.deepEqual(planning?.skills, ["method_loop"]);
 
@@ -547,10 +547,21 @@ test("DEFAULT_WORKFLOW_V0 plans only when the evidence base is empty or progress
   assert.deepEqual(settled?.skills, []);
 
   const stalled = await planStep(1);
-  assert.match(stalled?.instruction ?? "", /EXPECTING:/);
+  assert.match(stalled?.instruction ?? "", /Default plan, not a required form/);
+  assert.match(stalled?.instruction ?? "", /guidance, not as a check/);
+  assert.match(stalled?.instruction ?? "", /Learn from successes and surprises/);
+
+  // The method wording above is guidance, not a contract; the separate stepEffort override still has
+  // to reach the plan stage, so this coverage is kept alongside the new assertions.
+  await system.applyChanges([{ op: "revise", kind: "orchestration", name: "low_plan_effort", layer: "L5",
+    workflow_patch: { stepEffort: "low" },
+    rationale: "test plan-stage effort override", use_when: "when testing stepEffort", expectation: "plan stage runs with low effort" }]);
+  system.activate();
+  const lowEffortPlan = await planStep(1);
+  assert.equal(lowEffortPlan?.effort, "low");
 });
 
-test("the plan stage carries a patchable method slot and both decision-point entries, and an L4 method reaches it without its own trigger", async () => {
+test("the plan stage carries a patchable method slot and both decision-point entries, and mounts a skill only when its declared when matches", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-plan-method-"));
   const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir, seedMethodSkill: true });
   const planStep = async () => {
@@ -565,7 +576,8 @@ test("the plan stage carries a patchable method slot and both decision-point ent
   };
 
   const before = await planStep();
-  assert.match(before?.instruction ?? "", /EXPECTING:/);
+  assert.match(before?.instruction ?? "", /Default plan, not a required form/);
+  assert.match(before?.instruction ?? "", /guidance, not as a check/);
   assert.match(before?.instruction ?? "", /subagent/);
   assert.match(before?.instruction ?? "", /workflow declares the loop/);
   assert.match(before?.instruction ?? "", /publish that workflow now so the next request runs it/);
@@ -580,14 +592,18 @@ test("the plan stage carries a patchable method slot and both decision-point ent
   assert.equal(system.activeWorkflow().isDefault, false);
   const after = await planStep();
   assert.match(after?.instruction ?? "", /Name the falsifier before the observation\./);
-  assert.doesNotMatch(after?.instruction ?? "", /Late acceptance is not evidence/);
+  assert.doesNotMatch(after?.instruction ?? "", /Default plan, not a required form/);
 
-  // A method published as L4 with an unreachable trigger still rides the plan stage.
+  // Skills mount by their own declared when: an L4 method whose trigger does not match is not
+  // force-mounted, and stays discoverable in the component index instead.
   await system.publish({ kind: "skill", name: "falsifier_first", body: "Prefer the observation that can refute the leading explanation.",
     layer: "L4", scope: "run", summary: "falsifier first", when: "never" });
   system.activate();
   const withMethod = await planStep();
-  assert.ok(withMethod?.skills?.includes("falsifier_first"), `plan stage must mount L4 methods: ${withMethod?.skills?.join(",")}`);
+  assert.ok(withMethod?.skills?.includes("method_loop"), `plan stage keeps the method whose when matches: ${withMethod?.skills?.join(",")}`);
+  assert.ok(!withMethod?.skills?.includes("falsifier_first"), `plan stage must respect the declared when: ${withMethod?.skills?.join(",")}`);
+  assert.ok(system.store.list("skill").some(item => item.name === "falsifier_first" && item.retired !== true),
+    "a skill whose when does not match stays discoverable in the component index");
 });
 
 test("workflow publication runs the pinned replay before an edited workflow can steer the loop", async () => {
@@ -640,9 +656,9 @@ test("evolve prompt isolates the built-in method while retaining L4 and L5 editi
     return seen[0];
   };
   const on = await capture(true);
-  assert.match(on, /Late acceptance is not evidence|competing explanations/);
+  assert.match(on, /Default plan, not a required form|guidance, not as a check/);
   const off = await capture(false);
-  assert.doesNotMatch(off, /method_loop|Late acceptance is not evidence|competing explanations|separating observation|EXPECTING:|falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline|one factor|confounded multi-factor|treat gains and plateaus alike as hypotheses/i);
+  assert.doesNotMatch(off, /method_loop|Default plan, not a required form|guidance, not as a check|act directly on the most likely move|Learn from successes and surprises|EXPECTING:|falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline|one factor|confounded multi-factor|treat gains and plateaus alike as hypotheses/i);
   assert.match(off, /Active workflow \(L5/);
   assert.match(off, /kind":"orchestration"|kind=\"orchestration\"/);
   assert.match(off, /Keep L4 subagent and L5 workflow editing available/);
@@ -682,13 +698,13 @@ test("serve path shows the kernel-seeded method prior in the first prompt and hi
   assert.match(on.prompt, /skill\/method_loop/, "a component the kernel writes at construction must reach the first prompt");
   // The plan stage reaches the first model turn with both decision-point entries, seeded or not.
   assert.match(on.prompt, /Two moves are available before acting/);
-  assert.match(on.prompt, /Delegate the separating observation to a subagent/);
+  assert.match(on.prompt, /Delegate a bounded check, comparison, or lookup to a subagent/);
   assert.match(on.prompt, /publish that workflow now so the next request runs it/);
 
   const off = await capture(false);
   assert.equal(off.seeded, false, "seed_method_skill:false writes nothing");
   assert.doesNotMatch(off.prompt, /method_loop/);
-  assert.doesNotMatch(off.prompt, /Late acceptance is not evidence|competing explanations|separating observation|EXPECTING:|falsifiable expectation|state a falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline/, "methodology-off must not expose the built-in scientific method");
+  assert.doesNotMatch(off.prompt, /Default plan, not a required form|guidance, not as a check|act directly on the most likely move|Learn from successes and surprises|EXPECTING:|falsifiable expectation|state a falsifiable expectation|excluded alternatives|hypothesis discipline|methodological gap|single-factor discipline/, "methodology-off must not expose the built-in scientific method");
   assert.match(off.prompt, /Plan stage\./, "methodology-off retains the L5 planning decision");
   assert.match(off.prompt, /publish that workflow now so the next request runs it/, "methodology-off retains the L5 workflow entry");
 });

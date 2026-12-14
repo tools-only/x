@@ -12,14 +12,25 @@ export class CLBenchAdapter implements DomainAdapter {
   }
   onReceipt(raw: any) {
     const receipt = raw.receipt ?? raw;
-    return [{ unitId: this.unitId, actor: "system" as const, kind: "receipt" as const, provenance: "evaluator" as const,
-      payload: { valid: receipt.status === "executed", summary: String(receipt.feedback ?? receipt.status ?? "unknown"), ...receipt } }];
+    const status = String(receipt.status ?? "unknown");
+    // Only these three statuses carry a verdict. `proposed` and `unknown` keep their source status
+    // and settle nothing, so a missing verdict is never read as success or failure (audit #05).
+    const graded = ["executed", "rejected", "environment_error"].includes(status);
+    return [{ unitId: this.unitId, actor: "system" as const, kind: "receipt" as const,
+      provenance: graded ? "evaluator" as const : "host" as const,
+      payload: { ...receipt, status, ...(graded ? { valid: status === "executed" } : {}),
+        summary: String(receipt.feedback ?? status) } }];
   }
   closeUnit(raw: any): UnitOutcome {
     const receipt = raw.receipt ?? raw;
-    return { unitId: this.unitId++, valid: receipt.status === "executed", done: Boolean(receipt.run_complete),
-      failures: Number(["rejected", "environment_error"].includes(receipt.status)), provenance: receipt.status === "unknown" ? "host" : "evaluator",
-      score: typeof receipt.score === "number" ? receipt.score : undefined, summary: String(receipt.feedback ?? receipt.status ?? "unknown") };
+    const status = String(receipt.status ?? "unknown");
+    const graded = ["executed", "rejected", "environment_error"].includes(status);
+    const outcome: UnitOutcome = { unitId: this.unitId++, valid: status === "executed", done: Boolean(receipt.run_complete),
+      failures: Number(["rejected", "environment_error"].includes(status)), provenance: graded ? "evaluator" : "host",
+      score: typeof receipt.score === "number" ? receipt.score : undefined, summary: String(receipt.feedback ?? status) };
+    // An ungraded unit settles its boundary without claiming success or failure.
+    if (!graded) delete (outcome as { valid?: boolean }).valid;
+    return outcome;
   }
 }
 

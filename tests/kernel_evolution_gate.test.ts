@@ -252,6 +252,49 @@ test("evolution gate blocks revising unexercised on-demand components while allo
   await assert.rejects(exposureGate.applyChanges([{ op: "revise", kind: "tool", name: "draft_tool", body: "def draft_tool(args):\n    return {'y': args}" }]), /cannot revise unexercised tool\/draft_tool/);
 });
 
+test("retire, restore, and an empty changes batch legally omit use_when and expectation, while add and revise still require them", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-metadata-narrow-")), "components"));
+  const rawGate = new core.EvolutionGate(store, { allowedLayers: ["L1", "L2"], allowedCarriers: ["memory", "skill"] });
+  const rationale = { rationale: "stop paying for a rule the evidence outgrew" };
+
+  // add/revise keep the full metadata contract.
+  await rawGate.applyChanges([{ op: "add", kind: "memory", name: "law", body: "value", layer: "L2" }]).then(() => { throw new Error("unreachable"); }, (error: unknown) => {
+    assert.match(String(error), /missing required change metadata: rationale, use_when, expectation/);
+  });
+  await rawGate.applyChanges([{ op: "add", kind: "memory", name: "law", body: "value", layer: "L2",
+    rationale: "records the observed bound", use_when: "when the bound is checked", expectation: "the bound holds on the next attempt" }]);
+  assert.equal(store.current("memory", "law")?.version, 1);
+  await assert.rejects(
+    rawGate.applyChanges([{ op: "revise", kind: "memory", name: "law", body: "value2", layer: "L2", rationale: "tighten" }]),
+    /missing required change metadata: use_when, expectation/,
+  );
+  await assert.rejects(
+    rawGate.applyChanges([{ op: "add", kind: "memory", name: "law2", body: "x", layer: "L2", use_when: "when needed", expectation: "it works" }]),
+    /missing required change metadata: rationale/,
+  );
+
+  // retire needs only a rationale.
+  await rawGate.applyChanges([{ op: "retire", kind: "memory", name: "law", ...rationale }]);
+  assert.equal(store.current("memory", "law")?.retired, true);
+
+  // restore needs only a rationale.
+  await rawGate.applyChanges([{ op: "restore", kind: "memory", name: "law", version: 1, rationale: "the bound was lifted for a different reason" }]);
+  assert.ok(!store.current("memory", "law")?.retired, "restored head is active again");
+
+  // An empty changes batch stays legal without any metadata.
+  await rawGate.applyChanges([]);
+
+  // Validation strength is untouched: retire still rejects edits and unknown ops still fail.
+  await assert.rejects(
+    rawGate.applyChanges([{ op: "retire", kind: "memory", name: "law", edits: [{ find: "v", replace: "x" }], ...rationale }]),
+    /edits require revise/,
+  );
+  await assert.rejects(
+    rawGate.applyChanges([{ op: "replace", kind: "memory", name: "law", ...rationale }]),
+    /invalid component operation|missing required change metadata/,
+  );
+});
+
 test("validateChanges collects all per-item errors non-destructively without mutating the store", async () => {
   const root = join(mkdtempSync(join(tmpdir(), "gate-validate-batch-")), "components");
   const store = new core.LayeredComponents(root);
