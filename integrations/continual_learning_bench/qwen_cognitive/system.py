@@ -120,7 +120,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
         provider: str = "openai",
         thinking: str | None = None,
         project_root: str | None = None,
-        timeout: float = 300.0,
+        timeout: float = 600.0,
         name: str = "qwen_cognitive",
     ) -> None:
         self._name = name
@@ -153,6 +153,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
         self._usage_totals = {"input": 0, "output": 0, "reasoning": 0, "calls": 0}
         self._usage_unknown = 0
         self._turn_failure: dict[str, Any] | None = None
+        self._pending_adapt_timeout_seconds: float | None = None
 
     def _stop(self) -> None:
         if self.kernel is not None:
@@ -185,6 +186,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
         self._usage_totals = {"input": 0, "output": 0, "reasoning": 0, "calls": 0}
         self._usage_unknown = 0
         self._turn_failure = None
+        self._pending_adapt_timeout_seconds = None
         (self.workspace / "public-events.jsonl").write_text("", encoding="utf-8")
 
     def _record_completion_usage(self, event: Any) -> None:
@@ -400,6 +402,14 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             if self.kernel is not None:
                 sync = self._sync_latest_event(self.kernel)
                 if observation_marks_instance_complete(observation) and next_query is not None and sync.get("adapt_due", True):
+                    raw_adapt_timeout = sync.get("adapt_timeout_seconds")
+                    self._pending_adapt_timeout_seconds = (
+                        float(raw_adapt_timeout)
+                        if isinstance(raw_adapt_timeout, (int, float))
+                        and not isinstance(raw_adapt_timeout, bool)
+                        and raw_adapt_timeout > 0
+                        else None
+                    )
                     self._adapt_after_episode(self.kernel)
             self._pending_action_id = None
             self._pending_action = None
@@ -412,7 +422,10 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             response = kernel.prompt("/_cognitive_adapt")
             if response.get("success") is not True:
                 raise RuntimeError("Pi rejected cognitive ADAPT command")
-            deadline = time.monotonic() + min(self.timeout, 125)
+            adapt_timeout = self._pending_adapt_timeout_seconds
+            self._pending_adapt_timeout_seconds = None
+            adapt_wait = (adapt_timeout + 30.0) if adapt_timeout is not None else max(self.timeout, 600.0) + 30.0
+            deadline = time.monotonic() + max(self.timeout, adapt_wait)
             while time.monotonic() < deadline:
                 if ack.is_file():
                     result = json.loads(ack.read_text(encoding="utf-8"))

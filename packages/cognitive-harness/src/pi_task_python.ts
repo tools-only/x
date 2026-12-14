@@ -22,7 +22,7 @@ export type TaskPythonLimits = { -readonly [K in keyof typeof TASK_PYTHON_DEFAUL
 export type TaskPythonRuntime = { python_version: string; runner_sha256: string };
 export type ValidatedTaskPythonProgram = {
 	format: typeof TASK_PYTHON_FORMAT; source: string; limits: Partial<TaskPythonLimits>;
-	effective_limits: TaskPythonLimits; runtime: TaskPythonRuntime;
+	effective_limits: TaskPythonLimits & { hard_grace_ms?: number }; runtime: TaskPythonRuntime;
 };
 export class TaskPythonError extends Error {
 	constructor(readonly code: string, message: string, readonly path = "$program",

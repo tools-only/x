@@ -9,5 +9,5 @@ export const artifactHash = (artifact: Omit<CompiledPolicy, "artifactHash">) => 
 ]));
 export async function compilePolicy(source: string, signal?: AbortSignal): Promise<CompiledPolicy> {
   if (!source.trim() || Buffer.byteLength(source) > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);
-  return policyWorker({ op: "compile", source }, 2000, signal);
+  return policyWorker({ op: "compile", source }, 10000, signal);
 }

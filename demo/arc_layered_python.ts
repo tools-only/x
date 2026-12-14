@@ -20,6 +20,7 @@ export type ActionBatch = { executed: number; actions: string[]; lines: string[]
   level_changed: boolean; game_over: boolean; win: boolean; reset?: boolean; surprise?: boolean; expect_hits?: string | null;
   steps?: StepFact[]; notes?: string[] };
 export type StepFact = { step: number; action: string; tries: number; same: boolean; last_try: number;
+  attempt_id?: number; before_hash?: string; after_hash?: string;
   new: boolean; level: number; changed: boolean; death: boolean; level_up: boolean;
   source: string | null; fatal: boolean; claims_failed: string[]; claims_held: string[];
   verify_failed?: string[]; changed_cells?: number; change_box?: [number, number, number, number] | null;

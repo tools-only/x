@@ -6,13 +6,13 @@ export function reviewPolicy(body: string): ReviewPolicy {
       const separator = line.indexOf(":");
       return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
     }));
-  const policy: ReviewPolicy = { adapt_every: 1, adapt_on_failure: true, adapt_rounds: 0, adapt_timeout_seconds: 120 };
+  const policy: ReviewPolicy = { adapt_every: 1, adapt_on_failure: true, adapt_rounds: 0, adapt_timeout_seconds: 600 };
   for (const key of ["adapt_every", "adapt_rounds", "adapt_timeout_seconds"] as const) {
     if (values[key] === undefined) continue;
     const raw: unknown = values[key];
     const value = typeof raw === "number" || typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : NaN;
     const minimum = key === "adapt_timeout_seconds" ? 1 : 0;
-    const maximum = key === "adapt_timeout_seconds" ? 120 : Number.MAX_SAFE_INTEGER;
+    const maximum = key === "adapt_timeout_seconds" ? 1800 : Number.MAX_SAFE_INTEGER;
     if (!Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`invalid ${key}: expected ${minimum}..${maximum}`);
     policy[key] = value;
   }

@@ -218,9 +218,23 @@ export type LoopCheck = {
 };
 
 export type LoopDecision =
+  | { kind: "stop"; reason: string; evidence: string[] }
   | { kind: "continue" }
   | { kind: "brake"; reason: "max_iterations" | "budget" | "time" | "no_progress" }
   | { kind: "completed" };
+
+/** Explicit agent termination; ordinary prose never implies a stop. */
+export function parseAgentStop(value: Record<string, unknown>): Extract<LoopDecision, { kind: "stop" }> | undefined {
+  if (value.stop === undefined || value.stop === false) return;
+  if (value.stop !== true || typeof value.reason !== "string" || !value.reason.trim() || value.reason.length > 2000)
+    throw Error("stop requires true and a nonempty reason (max 2000 characters)");
+  if (["code", "edits", "submit_scratch", "action", "changes", "continue"].some(key => value[key] !== undefined))
+    throw Error("stop cannot be combined with candidate, action or evolution changes");
+  const evidence = value.evidence ?? [];
+  if (!Array.isArray(evidence) || evidence.length > 32 || evidence.some(ref => typeof ref !== "string" || !ref.trim() || ref.length > 1000))
+    throw Error("stop evidence must be bounded reference strings");
+  return { kind: "stop", reason: value.reason.trim(), evidence };
+}
 
 export function evaluateLoopChecks(check: LoopCheck): LoopDecision {
   if (check.completed) return { kind: "completed" };

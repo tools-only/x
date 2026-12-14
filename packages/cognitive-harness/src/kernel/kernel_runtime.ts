@@ -1,0 +1,470 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { EventLog, type KernelEvent } from "./event_log.ts";
+import { ContinuityStateStore } from "./continuity_state.ts";
+import { FactLedger } from "../fact_ledger.ts";
+import { EpisodeStore } from "../episodic_store.ts";
+import { LayeredComponents, type Component, type Kind, type ProofResult } from "../arc_layered_components.ts";
+import { EvolutionGate, type PublishCandidate } from "./evolution_gate.ts";
+import { TrialController, type TrialState } from "./trial_controller.ts";
+import { PolicyEngine, type PolicyEvent } from "./policy_engine.ts";
+import { defaultPolicy } from "./default_policy.ts";
+import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
+import { resolvePolicy, isAutoRole, isInvariantRole, isSensorRole, isWorkflowSource, type Policy, type EffectivePolicy, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
+import { diagnosticSnapshot, renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
+import { CAPABILITY_LAYERS, CARRIER_KINDS, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
+import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
+import type { TaskPythonRuntime } from "../pi_task_python.ts";
+import type { DomainAdapter } from "./domain_adapter.ts";
+import type { HostPort } from "./host_port.ts";
+import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
+import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
+import { matchesWhen, projectWorldState, type WorldStateSnapshot } from "./world_state.ts";
+import { DEFAULT_WORKFLOW_V0, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
+import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
+export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
+
+export function createSelfEvolutionSystem(options: {
+  adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
+  allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
+  trialWindow?: number; trialBaselineScore?: number;
+  enforceUsageForRevise?: "always" | "after_exposure" | "off";
+  objectiveCompleted?: () => boolean;
+  runTool?: (item: Component, args: unknown) => Promise<unknown>;
+  toolAllowed?: (item: Component) => boolean;
+  dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
+  controlBudgets?: ControlBudgets;
+}) {
+  mkdirSync(options.runDir, { recursive: true });
+  const log = new EventLog(join(options.runDir, "events.jsonl"));
+  const facts = new FactLedger(join(options.runDir, "facts.json"));
+  const episodes = new EpisodeStore(join(options.runDir, "episodes.json"));
+  const continuity = new ContinuityStateStore(join(options.runDir, "continuity-state.json"), { facts, episodes });
+  for (const event of log.list()) continuity.fold(event);
+  const store = options.components ?? new LayeredComponents(join(options.runDir, "components"));
+  const library = options.storeDir ? new LayeredComponents(join(options.storeDir, "components")) : undefined;
+  const fresh = !existsSync(join(options.runDir, "trial-state.json"));
+  if (fresh && library && library.root !== store.root) library.exportLibraryTo(store);
+  const componentUsage = (kind: Kind, name: string) => {
+    const head = store.current(kind, name);
+    let uses = 0, shown = 0, currentUses = 0, currentShown = 0;
+    const refsIn = (event: KernelEvent): Array<Partial<Component>> => {
+      const one = event.payload.component as Partial<Component> | undefined;
+      const many = event.payload.components as Array<Partial<Component>> | undefined;
+      return one ? [one] : Array.isArray(many) ? many : [];
+    };
+    const isCurrent = (ref: Partial<Component>) => Boolean(head && ref.version === head.version && ref.hash === head.hash);
+    for (const event of log.list()) {
+      const refs = refsIn(event).filter(ref => ref.kind === kind && ref.name === name);
+      if (!refs.length) continue;
+      if (event.kind === "component_exposure" && event.actor !== "review") {
+        shown++;
+        if (refs.some(isCurrent)) currentShown++;
+      } else if (
+        (kind === "skill" && event.actor !== "review" && (event.kind === "bound_use" || event.kind === "component_read"))
+        || ((kind === "tool" || kind === "subagent") && event.kind === "bound_use")
+        || (!["skill", "tool", "subagent"].includes(kind) && (event.kind === "bound_use" || (event.kind === "component_read" && event.actor !== "review")))
+      ) {
+        uses++;
+        if (refs.some(isCurrent)) currentUses++;
+      }
+    }
+    return { uses, shown, currentUses, currentShown };
+  };
+  const control = new ControlPlane({ budgets: options.controlBudgets, log });
+  const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
+    allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
+    componentUsage,
+    enforceUsageForRevise: options.enforceUsageForRevise ?? "off",
+    objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
+      || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
+    validate: async candidate => {
+      const adapterCheck = await options.adapter.validateCandidate?.(candidate, log);
+      if (adapterCheck && !adapterCheck.ok) return adapterCheck;
+      if (options.dryRun?.enabled) {
+        if (candidate.kind === "tool" && options.runTool) {
+          const report = await dryRunToolCandidate({
+            candidate,
+            log,
+            runTool: options.runTool,
+            buildArgs: options.dryRun.buildToolArgs,
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+          const historical = extractHistoricalSamples(log);
+          if (report.samplesTested > 0 && historical.positives.length > 0 && historical.negatives.length > 0)
+            return { ok: true, dryRunProof: { outcome: "supported" as const,
+              evidenceRefs: [...historical.positives, ...historical.negatives].map(sample => sample.sourceRef!),
+              witness: `initial dry-run discriminated ${report.samplesTested} historical samples` } };
+        } else if (candidate.kind === "orchestration" && isWorkflowSource(candidate.body)) {
+          const report = await dryRunWorkflowCandidate({
+            candidate,
+            snapshot: buildWorkflowSnapshot(),
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+        } else if (candidate.kind === "orchestration" && isExecutablePolicy(candidate.body)) {
+          const report = await dryRunPolicyCandidate({
+            candidate,
+            log,
+            eligible: live(),
+            bounds: bounds(),
+            tempDir: options.runDir,
+            validateEffective: options.dryRun.validatePolicy,
+          });
+          if (!report.ok) return { ok: false, reason: report.reason };
+        }
+      }
+      return { ok: true };
+    } });
+  const trials = new TrialController({ store, window: options.trialWindow });
+  const trialPath = join(options.runDir, "trial-state.json");
+  const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
+  trials.hydrate(saved?.trials ?? saved?.trial);
+  trials.hydrateUnused(saved?.unused);
+  const automaticComponent = (item: Component) => item.kind === "prompt"
+    || item.kind === "orchestration"
+    || Boolean(item._host?.auto_scope?.role && isAutoRole(item._host.auto_scope.role))
+    || (item.kind === "skill" && Boolean(item.when));
+  let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
+  const persistTrial = () => {
+    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), trials: trials.exportTrials(), pending, unused: trials.exportUnused() }));
+    renameSync(`${trialPath}.tmp`, trialPath);
+  };
+  const syncLibraryCounterexample = (item: Component) => {
+    if (!library || library.root === store.root || !item._host?.proof?.counterexample) return;
+    const durable = library.current(item.kind, item.name);
+    if (durable?.version !== item.version || durable.hash !== item.hash) return;
+    const counterexample = item._host.proof.counterexample;
+    library.recordProof(item.name, { ...counterexample, evidenceRefs: counterexample.evidenceRefs.map(ref =>
+      ref.startsWith("events.jsonl#") ? `${resolve(log.filePath)}${ref.slice("events.jsonl".length)}` : ref) });
+    library.updateLineageVerdict(item.kind, item.name, item.version, "epistemic_falsified");
+  };
+  const append = (events: Array<Omit<KernelEvent, "seq" | "ts">>) => events.map(event => { const saved = log.append(event); continuity.fold(saved); return saved; });
+  const live = () => store.list().filter(item => !["dormant", "contradicted", "quarantined", "variant_broken"].includes(item.status ?? "")
+    && !pending.some(ref => ref.kind === item.kind && ref.name === item.name && ref.hash === item.hash));
+  const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
+    layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
+    verification: item.kind === "memory" ? item._host?.proof?.counterexample ? "counterexample" : item._host?.proof?.outcome ?? "unverified" : undefined })));
+  const buildWorkflowSnapshot = (noProgressStreak?: number): WorkflowSnapshot => {
+    const ws = projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak });
+    const items = live();
+    const refs: WorkflowComponentRef[] = items.map(item => {
+      const rawRole = item._host?.auto_scope?.role;
+      const role = item.kind === "tool"
+        ? (isInvariantRole(rawRole) ? "invariant" : isSensorRole(rawRole) ? "sensor" : "probe")
+        : (typeof rawRole === "string" ? rawRole : undefined);
+      return {
+        kind: item.kind,
+        name: item.name,
+        version: item.version,
+        hash: item.hash,
+        ...(item.layer ? { layer: item.layer } : {}),
+        ...(role ? { role } : {}),
+        ...(item._host?.auto_scope?.readonly === true ? { readonly: true } : {}),
+        ...(item.when ? { when: item.when } : {}),
+        ...(item.summary ? { summary: item.summary } : {}),
+      };
+    });
+    return {
+      state: ws,
+      components: refs,
+      matched: {
+        skill: items.filter(item => item.kind === "skill" && matchesWhen(item.when, ws)).map(item => item.name),
+        prompt: items.filter(item => item.kind === "prompt" && matchesWhen(item.when, ws)).map(item => item.name),
+      },
+    };
+  };
+  const activate = () => {
+    for (const item of pending) {
+      const head = store.current(item.kind, item.name);
+      if (head?.version !== item.version || head.hash !== item.hash) continue;
+      const score = options.trialBaselineScore ?? continuity.snapshot().operational.latestAuthoritativeOutcome?.score;
+      const trial = trials.activate(item, continuity.snapshot().unitId, { baselineScore: typeof score === "number" ? score : undefined });
+      append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "activation", payload: { component: item, superseded: trial.status === "superseded" } }]);
+    }
+    pending = [];
+    persistTrial();
+    syncCapabilities();
+  };
+  const description = options.adapter.describe();
+  const nativeNames = description.nativeTools.map(tool => typeof tool === "string" ? tool : String((tool as { name?: string }).name ?? "")).filter(Boolean);
+  const bounds = (): HostBounds => ({ nativeAllowed: nativeNames, nativeRequired: [], componentsAllowed: live().filter(item => item.kind === "tool").map(item => item.name),
+    maxActionsPerPass: Number(description.budgets.maxActionsPerPass ?? 10000), maxActionsPerCall: Number(description.budgets.maxActionsPerCall ?? 10000),
+    remainingPassActions: continuity.snapshot().budgets.actionsLeft ?? Number(description.budgets.maxActionsPerPass ?? 10000) });
+  const inherit = (policy: Policy) => ({ ...policy, use: { ...policy.use,
+    prompt: policy.use.prompt ?? live().filter(item => item.kind === "prompt").map(item => item.name),
+    memory: policy.use.memory ?? live().filter(item => item.kind === "memory").map(item => item.name),
+    skill: policy.use.skill ?? live().filter(item => item.kind === "skill").map(item => item.name),
+    subagent: { offer: policy.use.subagent?.offer ?? live().filter(item => item.kind === "subagent").map(item => item.name) } } });
+  let effective: EffectivePolicy = resolvePolicy(inherit(defaultPolicy), live(), bounds());
+  let policyEventId = log.list().length;
+  let policyContext: { source?: Component; view?: LoopView; bounds?: HostBounds; validate?: (effective: EffectivePolicy) => void } | undefined;
+  const policies = new PolicyEngine({ ...defaultPolicy, evolution: description.defaultEvolution }, async event => {
+    const source = policyContext?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
+    let policy: Policy = { ...defaultPolicy, evolution: description.defaultEvolution };
+    if (source) {
+      const state = continuity.snapshot(), outcome = state.operational.latestAuthoritativeOutcome;
+      const view: LoopView = { level: state.unitId, pass: state.unitId, unitIndex: state.unitId,
+        lastPass: { failures: outcome?.valid === false ? 1 : 0, no_progress: false, new_states: 0, completed: outcome?.valid ?? false },
+        budget: { actionsLeft: state.budgets.actionsLeft ?? 10000, passActionsLeft: state.budgets.actionsLeft ?? 10000, timeLeftMs: state.budgets.wallLeftMs ?? 10000 }, components: live(), outputs: {} };
+      effective = await evaluateDomainPolicy({ body: source.body, source, eventId: ++policyEventId, eventKind: event.kind,
+        view: policyContext?.view ?? view, statePath: join(options.runDir, "policy-state.json"), eligible: live(), bounds: policyContext?.bounds ?? bounds(), onPolicy: value => { policy = value; } });
+    } else effective = resolvePolicy(inherit(policy), live(), bounds());
+    policyContext?.validate?.(effective);
+    const evolution = policy.evolution ?? description.defaultEvolution;
+    return evolution === undefined ? policy : { ...policy, evolution };
+  }, log.list().filter(event => event.kind === "review" && (event.payload.event as PolicyEvent | undefined)?.kind === "unit_closed").length);
+  const recordPublication = (result: { item: Component; unchanged: boolean }) => {
+    if (result.unchanged) return result.item;
+    append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...result.item } }]);
+    if (!result.item.retired && result.item._host?.auto_scope?.role)
+      trials.resetUnused(result.item.kind, result.item.name);
+    if (!result.item.retired && automaticComponent(result.item)) pending.push(result.item);
+    if (!result.item.retired && result.item.scope === "library" && !automaticComponent(result.item) && library && library.root !== store.root)
+      store.promoteToLibrary(result.item.kind, result.item.name, result.item.version, result.item.hash, library);
+    persistTrial(); syncCapabilities();
+    return result.item;
+  };
+  let policySource: Component | undefined;
+  const toolAllowed = (item: Component) => (!options.allowedCarriers || options.allowedCarriers.includes("tool"))
+    && (options.toolAllowed?.(item) ?? true)
+    && (!policySource || store.current(policySource.kind, policySource.name)?.hash !== policySource.hash
+      || effective.use.tools.componentAllow.some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash));
+  const invoke = async (item: Component, args: unknown) => {
+    const started = Date.now();
+    let output: unknown, error: string | undefined;
+    try {
+      const current = live().find(candidate => candidate.kind === item.kind && candidate.name === item.name);
+      if (!options.runTool || current?.version !== item.version || current?.hash !== item.hash || !toolAllowed(item))
+        throw Error(`tool/${item.name} is unavailable`);
+      output = await options.runTool(item, args);
+    } catch (caught) { error = String(caught); }
+    const [event] = append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "bound_use",
+      payload: { component: item, ok: !error, output, error, elapsed_ms: Date.now() - started } }]);
+    store.recordInvocation(item.kind, item.name, 0, continuity.snapshot().unitId, { ok: !error, witness: error });
+    return { output, error, event };
+  };
+  const automatic = async (raw: unknown, events: KernelEvent[], verify: boolean) => {
+    if (!options.runTool) return events;
+    const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
+      ...(verify ? { receipt: events.at(-1)?.payload ?? raw } : {}) };
+    for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
+      const result = await invoke(item, args);
+      if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
+        continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
+        append([
+          { unitId: continuity.snapshot().unitId, actor: "system", kind: "observation", payload: { component: item, output: result.output } },
+          { unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", payload: { component: item, changed_action: true } },
+        ]);
+      }
+    }
+    if (verify && (!options.allowedCarriers || options.allowedCarriers.includes("memory"))) {
+      for (const memory of live().filter(item => item.kind === "memory" && Object.keys(item.verify ?? {}).length > 0)) {
+        const witnesses: string[] = [], evidenceRefs: string[] = [];
+        let outcome: ProofResult["outcome"] = "supported";
+        for (const check of Object.values(memory.verify!)) {
+          const tool = check.startsWith("check:tool:") ? live().find(item => item.kind === "tool" && item.name === check.slice(11) && toolAllowed(item)) : undefined;
+          let status: ProofResult["outcome"] = "unknown";
+          if (tool) {
+            const result = await invoke(tool, args);
+            const value = result.output as { status?: string; witness?: unknown; ok?: boolean; error?: string; reason?: string } | undefined;
+            evidenceRefs.push(`events.jsonl#${result.event.seq}`);
+            if (!result.error && value && ["supported", "counterexample", "unknown"].includes(String(value.status))) status = value.status as ProofResult["outcome"];
+            else if (!result.error && typeof value?.ok === "boolean") status = value.ok ? "supported" : "counterexample";
+            witnesses.push(String(result.error ?? value?.witness ?? value?.error ?? value?.reason ?? (typeof value?.ok === "boolean" ? `invariant ${tool?.name} ${value.ok ? "passed" : "failed"}` : "check returned no witness")));
+          } else witnesses.push(`${check} unavailable`);
+          if (status === "counterexample" || status === "unknown" && outcome === "supported") outcome = status;
+        }
+        const proof: ProofResult = { outcome, evidenceRefs, witness: witnesses.join("; ") };
+        store.recordProof(memory.name, proof);
+        const proved = store.current(memory.kind, memory.name);
+        if (proved) syncLibraryCounterexample(proved);
+        const [event] = append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck",
+          payload: { component: memory, proof, intervention: evidenceRefs.length > 0, changed_action: memory.status !== proved?.status } }]);
+        if (outcome === "counterexample") facts.record({ scope: "run", kind: "refuted", key: `memory-${memory.name}`,
+          text: proof.witness || "check returned a counterexample", step: event.seq, sourceRef: `events.jsonl#${event.seq}`,
+          evidenceRefs, refutes: [`memory/${memory.name}@v${memory.version}:${memory.hash}`] });
+      }
+    }
+    syncCapabilities();
+    return events;
+  };
+  const system = {
+    adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
+    append, activate, live, componentUsage,
+    worldState(extra?: { noProgressStreak?: number }): WorldStateSnapshot {
+      return projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak: extra?.noProgressStreak });
+    },
+    matchedComponents(kind: "skill" | "prompt", state?: WorldStateSnapshot): Component[] {
+      const ws = state ?? projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase });
+      return live().filter(item => item.kind === kind && matchesWhen(item.when, ws));
+    },
+    activeWorkflow(): { component?: Component; name: string; version: number; body: string; isDefault: boolean } {
+      const wf = live().filter(item => item.kind === "orchestration" && isWorkflowSource(item.body)).at(-1);
+      if (wf) return { component: wf, name: wf.name, version: wf.version, body: wf.body, isDefault: false };
+      return { name: "default", version: 0, body: DEFAULT_WORKFLOW_V0, isDefault: true };
+    },
+    async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
+      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number; signal?: AbortSignal;
+    }) {
+      const active = system.activeWorkflow();
+      const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
+      const res = await executeWorkflow({
+        source: active.body,
+        entrypoint,
+        snapshot,
+        outcome: opts.outcome,
+        handlers: opts.handlers,
+        maxOps: control.getMaxWorkflowOpsPerStep(),
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      });
+      if (active.component) {
+        append([{ unitId: snapshot.state.unitId, actor: "system", kind: "receipt",
+          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
+        store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
+      }
+      return res;
+    },
+    async invokeTool(kind: "tool", name: string, args: unknown) {
+      const item = live().find(candidate => candidate.kind === kind && candidate.name === name);
+      if (!item) throw Error(`tool/${name} is unavailable`);
+      const result = await invoke(item, args);
+      if (result.error) throw Error(result.error);
+      return result.output;
+    },
+    diagnostics: () => diagnosticSnapshot({ log, continuity: continuity.snapshot(), rejectedLineageHashes: store.lineageFor().filter(entry => entry.verdict === "rolled_back").map(entry => entry.body_hash) }),
+    async publish(candidate: PublishCandidate) {
+      return recordPublication(await gate.publish(candidate));
+    },
+    validateChanges(changes: unknown[]) {
+      return gate.validateChanges(changes);
+    },
+    async applyChanges(changes: unknown[]) {
+      return (await gate.applyChanges(changes)).map(recordPublication);
+    },
+    publishWorkspace(request: WorkspaceToolRequest, runtime?: TaskPythonRuntime) { return system.publish(workspaceToolCandidate(request, { runtime })); },
+    input(raw: unknown) { return automatic(raw, append(options.adapter.onInput(raw)), false); },
+    receipt(raw: unknown) { return automatic(raw, append(options.adapter.onReceipt(raw)), true); },
+    async evaluatePolicy(event: PolicyEvent, context?: typeof policyContext) {
+      policyContext = context;
+      const previous = JSON.stringify(effective);
+      const result = await policies.evaluate(event);
+      policyContext = undefined;
+      policySource = result.fallback ? undefined : context?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
+      if (result.fallback) effective = resolvePolicy(inherit(defaultPolicy), live(), bounds());
+      const source = policySource;
+      append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "review", payload: { event, fallback: result.fallback ?? false, reviewRounds: result.reviewRounds } }]);
+      if (source) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt",
+        payload: { component: source, intervention: true, changed_action: previous !== JSON.stringify(effective) } }]);
+      return { ...result, effective };
+    },
+    async toolsCompleted(batch: { id: number; signals?: PolicyEvent["signals"] }) {
+      activate();
+      const result = await system.evaluatePolicy({ kind: "tools_completed", ...batch });
+      if (result.reviewRounds && options.host) await options.host.callModelForReview({ context: JSON.stringify(system.diagnostics()), maxRounds: result.reviewRounds });
+    },
+    close(raw: unknown) {
+      const outcome = options.adapter.closeUnit(raw);
+      const settled = log.list().find(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId);
+      if (settled) return settled.payload as unknown as typeof outcome;
+      activate();
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; interventions: number; changed_action: boolean }>();
+      for (const event of log.list().filter(event => event.unitId === outcome.unitId && event.actor !== "review")) {
+        const ref = event.payload.component as Component | undefined;
+        if (!ref) continue;
+        const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
+        const activation = log.list().find(entry => {
+          const component = entry.payload.component as Component | undefined;
+          return entry.kind === "activation" && component?.kind === ref.kind && component.name === ref.name
+            && component.version === ref.version && component.hash === ref.hash;
+        });
+        if (activation && event.seq < activation.seq) continue;
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
+        facts.shown ||= event.kind === "component_exposure";
+        if (event.kind === "component_read"
+            || event.kind === "bound_use" && event.payload.ok === true
+            || event.kind === "receipt" && event.payload.intervention === true) facts.interventions++;
+        facts.changed_action ||= event.payload.changed_action === true;
+        components.set(key, facts);
+      }
+      outcome.domainFacts = { ...outcome.domainFacts, components: [...components.values()] };
+      append([{ unitId: outcome.unitId, actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
+      const settledTrials = trials.recordAll(activeTrial => {
+        const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
+        const interventions = trialFacts?.interventions ?? 0;
+        return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
+          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions };
+      });
+      for (const trial of settledTrials) {
+        const trialFacts = components.get(`${trial.trial.kind}/${trial.trial.name}@v${trial.trial.version}:${trial.trial.hash}`);
+        const interventions = trialFacts?.interventions ?? 0;
+        append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, interventions, ...trial.trial } }]);
+        if (trial.verdict === "rolled_back" && library && library.root !== store.root) {
+          const { kind, name, version, hash } = trial.trial;
+          const durable = library.current(kind, name);
+          store.exportHistoryTo(library, kind, name);
+          if (durable) {
+            if (durable.version === version && durable.hash === hash) {
+              const history = store.lineageFor(kind, name);
+              const parent = history.find(entry => entry.version === version)?.parent_version;
+              if (parent) library.importVersion({ ...store.read(kind, name, parent), scope: "library" }, history.find(entry => entry.version === parent));
+              else library.reflect("retire", kind, name);
+            }
+          } else library.importVersion({ ...store.read(kind, name, version), scope: "library", retired: true },
+            store.lineageFor(kind, name).find(entry => entry.version === version));
+        }
+      }
+      control.onUnitSettle({ unitId: outcome.unitId, valid: outcome.valid, score: outcome.score });
+      const events = log.list().filter(event => event.unitId === outcome.unitId);
+      for (const item of live().filter(item => !["prompt", "orchestration", "memory"].includes(item.kind) && !item._host?.auto_scope?.role)) {
+        const matches = (event: KernelEvent) => { const ref = event.payload.component as Component | undefined; return ref?.kind === item.kind && ref.name === item.name && ref.version === item.version && ref.hash === item.hash; };
+        trials.observeOnDemand(item, {
+          shown: events.some(event => event.kind === "component_exposure" && event.actor !== "review" && matches(event)),
+          used: events.some(event => matches(event) && (event.kind === "bound_use" || event.kind === "component_read" && event.actor !== "review")),
+        });
+      }
+      persistTrial(); syncCapabilities();
+      return outcome;
+    },
+  };
+  syncCapabilities();
+  if (options.host) {
+    options.host.registerTools([
+      { name: "reflect_component", execute: async args => system.publish(args) },
+      { name: "read_component", execute: async args => { const item = store.current(args.kind, args.name); if (!item) throw Error("component not found");
+        append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "component_read", payload: { component: item } }]); return item; } },
+      { name: "evidence", execute: async args => log.page(args.source, args) },
+    ]);
+    options.host.onContext(request => {
+      const selected = [...effective.use.prompt, ...effective.use.memory];
+      const byId = new Map<string, Component>();
+      for (const ref of selected) {
+        const item = store.current(ref.kind, ref.name);
+        if (item?.hash === ref.hash) byId.set(`${item.kind}/${item.name}`, item);
+      }
+      const ws = system.worldState();
+      for (const item of [...system.matchedComponents("skill", ws), ...system.matchedComponents("prompt", ws)]) {
+        byId.set(`${item.kind}/${item.name}`, item);
+      }
+      const injected = [...byId.values()];
+      for (const item of live()) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "component_exposure", payload: { component: item } }]);
+      for (const item of injected) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "receipt", payload: { component: item, injected: true, intervention: true } }]);
+      return { ...request, systemPrompt: [request.systemPrompt, description.taskPrompt, continuity.render(), renderDiagnosticSummary(system.diagnostics()), ...injected.map(item => item.body)].filter(Boolean).join("\n\n") };
+    });
+    options.host.onBeforeTool(async call => {
+      const guards = [...live().filter(item => item.kind === "tool" && isInvariantRole(item._host?.auto_scope?.role) && toolAllowed(item)),
+        ...(effective.guards?.preflightTools ?? []).map(ref => store.read(ref.kind, ref.name, ref.version))];
+      for (const item of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {
+        const invoked = await invoke(item, call.args);
+        const result = invoked.output as { ok?: boolean; reason?: string } | undefined;
+        const valid = !invoked.error && result?.ok === true;
+        append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: item, valid } }]);
+        if (!valid) return { block: true as const, reason: invoked.error ?? result?.reason ?? "preflight rejected" };
+      }
+    });
+    options.host.onToolsCompleted(system.toolsCompleted);
+    options.host.onBeforeSettle(async () => effective.flow.onSettle);
+  }
+  return system;
+}
+export type SelfEvolutionSystem = ReturnType<typeof createSelfEvolutionSystem>;

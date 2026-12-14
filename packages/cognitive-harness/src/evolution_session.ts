@@ -1,5 +1,35 @@
 import { Type } from "typebox";
 
+export function createSessionDeadline(options: {
+  timeoutMs: number;
+  signal?: AbortSignal;
+  timeoutError?: () => Error;
+}) {
+  const controller = new AbortController();
+  const error = () => options.timeoutError?.() ?? new Error("ADAPT timed out");
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
+  const timer = setTimeout(abort, options.timeoutMs);
+  return {
+    signal: controller.signal,
+    async run<T>(dispatch: () => Promise<T>): Promise<T> {
+      if (controller.signal.aborted) throw error();
+      let rejectOnAbort: () => void = () => {};
+      const cancelled = new Promise<never>((_resolve, reject) => {
+        rejectOnAbort = () => reject(error());
+        controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
+      });
+      try { return await Promise.race([dispatch(), cancelled]); }
+      finally { controller.signal.removeEventListener("abort", rejectOnAbort); }
+    },
+    dispose() {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
+    },
+  };
+}
+
 export type EvolutionTool = {
   name: string;
   description: string;
@@ -19,30 +49,21 @@ export async function runEvolutionSession(options: {
   maxRounds: number;
   record: (event: Record<string, unknown>) => void;
 }): Promise<{ decision: string; mutations: string[]; note: string }> {
-  const controller = new AbortController();
-  if (options.signal?.aborted) controller.abort();
-  const abort = () => controller.abort();
-  options.signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
-  let timeout: (() => void) | undefined;
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timeout = () => reject(new Error("ADAPT timed out"));
-    controller.signal.addEventListener("abort", timeout, { once: true });
-    if (controller.signal.aborted) timeout();
-  });
+  const deadline = createSessionDeadline(options);
+  const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
   const mutations: string[] = [];
   let decision = "incomplete";
   let note = "";
   try {
     for (let round = 1; options.maxRounds === 0 || round <= options.maxRounds; round++) {
-      const reply: any = await Promise.race([options.modelRegistry.streamSimple(options.model, {
+      const reply: any = await deadline.run(() => options.modelRegistry.streamSimple(options.model, {
         systemPrompt: options.systemPrompt,
         messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
           name: "finish_evolution", description: "End this review and return to the task.",
           parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change")]), note: Type.String() }),
         }],
-      }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result(), deadline]);
+      }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result());
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
       if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted")
         throw new Error(reply.errorMessage ?? `ADAPT ${controller.signal.aborted ? "timed out" : reply.stopReason}`);
@@ -76,9 +97,7 @@ export async function runEvolutionSession(options: {
     options.record({ type: "error", error: String(error), timed_out: controller.signal.aborted });
     options.record({ type: "usage", model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
   } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", abort);
-    if (timeout) controller.signal.removeEventListener("abort", timeout);
+    deadline.dispose();
   }
   options.record({ type: "finish", decision, mutations, note });
   return { decision, mutations, note };

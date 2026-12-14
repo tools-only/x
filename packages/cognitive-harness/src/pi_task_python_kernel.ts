@@ -39,7 +39,7 @@ export class PythonKernel {
   /** Why the last kernel ended. */
   lastExit?: string;
 
-  constructor(private program: ValidatedTaskPythonProgram) {}
+  constructor(private program: ValidatedTaskPythonProgram, private launch?: { command: string; args: string[]; check(): void }, private enforceTransportLimits = false) {}
 
   get alive() { return Boolean(this.child); }
 
@@ -48,8 +48,9 @@ export class PythonKernel {
 
   private start(): Promise<{ compile_ms?: number }> {
     if (this.ready) return this.ready;
-    assertTaskPythonRuntimeAvailable(this.program.runtime);
-      const child = spawn("python", ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false });
+    if (this.launch) this.launch.check();
+    else assertTaskPythonRuntimeAvailable(this.program.runtime);
+    const child = spawn(this.launch?.command ?? "python", this.launch?.args ?? ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false });
     this.child = child;
     this.stopping = undefined;
     const ready = new Promise<{ compile_ms?: number }>((resolve, reject) => {
@@ -80,7 +81,9 @@ export class PythonKernel {
           else if (message.event === "done") {
             const cell = this.cell; this.cell = undefined;
             trace("out", { event: "done", result: message.result, metrics: message.metrics });
-            cell?.resolve({ result: message.result, metrics: message.metrics });
+            if (this.enforceTransportLimits && Buffer.byteLength(JSON.stringify(message.result)) > this.program.effective_limits.output_bytes)
+              cell?.reject(new TaskPythonError("invalid_output", "Kernel result exceeds output_bytes"));
+            else cell?.resolve({ result: message.result, metrics: message.metrics });
           } else if (message.event === "request") {
             trace("out", message);
             const cell = this.cell;
@@ -122,6 +125,8 @@ export class PythonKernel {
     Promise<{ result: any; metrics: KernelMetrics; fresh: boolean; previousExit?: string }> {
     const go = async () => {
       if (signal?.aborted) throw new TaskPythonError("cancelled", "Python calculation cancelled");
+      if (this.enforceTransportLimits && Buffer.byteLength(JSON.stringify(request)) > this.program.effective_limits.input_bytes)
+        throw new TaskPythonError("invalid_input", "Kernel request exceeds input_bytes");
       const fresh = !this.alive, previousExit = fresh ? this.lastExit : undefined;
       const startedAt = performance.now();
       const ready = await this.start();
