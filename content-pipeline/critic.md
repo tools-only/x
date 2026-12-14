@@ -26,3 +26,4 @@
 ## critic lineage
 
 {"version": 1, "date": "2026-12-03", "motivation": "run 5 错记/伪造 012 发布 URL（oEmbed 404，雪花 ID 与 22:18 发布时间矛盾，与 011 的 ID 仅差末两位）；账本核验仅依赖发布会话自述，缺独立审核", "change": "建立对抗审核协议 v1：全链路审核对象、发布核验机械化（verify_published.py）、判决规则与审核方演化规则", "claim": "后续 published 事件全部通过公网 oEmbed 核验，不再出现虚假发布记录；每条发布稿均留有 challenge 与回应记录", "trial_window": "后续 7 天", "verdict": "trial"}
+{"version": 2, "date": "2026-12-14", "motivation": "032 同稿多次组合时，S5 依赖快照正文会漏掉 rich-text drift，两条 drift 记录未纳入账本；且 runs/ 被 .gitignore 忽略，审核轨迹不可复现", "change": "S5 每次点击 Post 前重取 composer 纯文本并必须与 reviewed 哈希精确匹配；偏离尝试记为 publish_attempt_invalidated；每日 selection.md 强制 git add -f 纳入版本库", "claim": "同稿重试不再产生未审计的已发帖记录，drift 会在发布前拦截；每次运行发布前发布后均可复现 critic 记录", "trial_window": "未来 16 条发布", "verdict": "trial"}
