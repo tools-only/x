@@ -46,10 +46,15 @@ def _repo_revision_meta(repo_root: Path) -> dict[str, Any]:
     head_raw = run_git(["rev-parse", "HEAD"])
     branch_raw = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
     status_raw = run_git(["status", "--porcelain"])
+    diff_raw = run_git(["diff", "HEAD"])
+    diff_bytes = diff_raw.encode("utf-8") if diff_raw else b""
     return {
         "git_head": head_raw.strip() if head_raw is not None else None,
         "git_branch": branch_raw.strip() if branch_raw is not None else None,
         "git_dirty": None if status_raw is None else bool(status_raw.strip()),
+        "worktree_path": str(repo_root),
+        "patch_bytes": len(diff_bytes) if diff_raw is not None else None,
+        "patch_sha256": hashlib.sha256(diff_bytes).hexdigest() if diff_bytes else None,
         # Exact measurement inputs for provenance (#08): raw byte counts and the
         # unstripped git outputs, side by side with the display values above.
         "git_head_bytes": len(head_raw.encode("utf-8")) if head_raw is not None else None,

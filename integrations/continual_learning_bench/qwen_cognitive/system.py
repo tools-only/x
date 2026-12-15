@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import tempfile
 from pathlib import Path
@@ -122,11 +123,17 @@ class QwenCognitiveSystem(ContinualLearningSystem):
         project_root: str | None = None,
         timeout: float = 600.0,
         name: str = "qwen_cognitive",
+        evolution: bool | None = None,
     ) -> None:
         self._name = name
         self.provider = provider
         self.thinking = thinking
         self.timeout = timeout
+        self.evolution_enabled = (
+            evolution
+            if evolution is not None
+            else os.environ.get("CLBENCH_EVOLUTION", "1").strip().lower() not in {"0", "false", "no", "off"}
+        )
         self.project_root = Path(project_root).resolve() if project_root else Path(autoresearch_pi.__file__).resolve().parents[2]
         environment = load_project_dotenv(self.project_root)
         self.settings = resolve_model_settings(environment)
@@ -235,7 +242,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             "CLBENCH_RUN_ROOT": str(self.workspace),
             "CLBENCH_REASONING_PROJECTION": "1",
             "CLBENCH_ACTION_CYCLE_SETTLEMENT": "1",
-            "CLBENCH_EVOLUTION": "1",
+            "CLBENCH_EVOLUTION": "1" if self.evolution_enabled else "0",
             **{f"CLBENCH_PRIME_P{number}": "1" for number in range(1, 5)},
         })
         expected_cli = self.project_root / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js"
@@ -505,8 +512,9 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             "source_branch": "codex/clbench-cognitive-harness",
             "settled_cycles": self._settlement_cycle,
             "features": {"reasoning_projection": True, "action_cycle_settlement": True,
-                         "boundary_evolution": True,
+                         "boundary_evolution": self.evolution_enabled,
                          **{f"prime_p{number}": True for number in range(1, 5)}},
+            "evolution_enabled": self.evolution_enabled,
             "feature_effective": {"executed_settlement": self._settlement_cycle > 0,
                                   "reasoning_projection": bool(self.workspace and (self.workspace / "projection.jsonl").is_file())},
             "receipt_status_source": "observation.metadata.action_status; unknown when absent",

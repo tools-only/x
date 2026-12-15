@@ -28,6 +28,7 @@ import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
 import { parseUnsupportedReasoningEffortError, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
 import { workflowBudgetMs } from "./workflow_runtime.ts";
+import { formatMetadataSchemaHint } from "./evolution_gate.ts";
 
 export type ServeRequest = {
   op: "propose" | "evolve" | "settle" | "refresh_policy" | "precheck";
@@ -947,9 +948,9 @@ const actionExamples = [
   ...(pythonWorkspace && carrierEnabled("tool") && request.python_wasi !== true && processPolicy.executables.length
     ? [`Run a program in the same isolated /scratch workspace: {"action":{"op":"run_process","argv":[${JSON.stringify(processPolicy.executables[0])},"-O2","/scratch/candidate.cpp","-o","/scratch/candidate"],"timeout_ms":${processPolicy.maxTimeoutMs}}}. Pass argv as an array, without a shell. ${processPolicy.promptHint} stdout, stderr and exit code return in the receipt.`] : []),
   ...(request.op === "propose" && carrierEnabled("skill")
-    ? [`Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"${request.seed_method_skill === false ? "Review two valid trials scored 10 and 12." : "Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}"}}.`] : []),
+    ? [`Apply a published skill directly (0 extra model calls): {"action":{"op":"run_skill","name":"skill_name"}} (returns its procedure for this turn; add "input":"..." only when you want a focused subcall).`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? [`Delegate a bounded investigation: {"action":{"op":"consult","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish the hypotheses?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. Omit name for a one-time investigation driven by your question, without publishing a component first. When name is provided it must identify an existing subagent. Publish a reusable research procedure through reflect_component when useful. Pass the relevant method skills, evidence memories and read-only tools by name. It runs in its own context (optional Harness slices plus at most one read-only python probe); its raw trace stays out of this loop and only the conclusion comes back, so the next move continues from that conclusion. Do not delegate a decision you can already make.`] : []),
+    ? [`Delegate a bounded investigation when hypotheses compete, a sub-metric regresses, or you need an isolated check: {"action":{"op":"consult","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish competing hypotheses or isolate a sub-metric drop?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. Omit name for a one-time investigation, or pass an existing subagent name. Pass relevant published memories, skills, and readonly tools by name so the subagent verifies in its own context and returns only the conclusion.`] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -988,7 +989,7 @@ const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length 
     : "\nYou and the self-evolution review share one goal: higher-quality, more reliable solutions with less repeated effort. Ground hypotheses in L2 WorldState, encode repeatable checks as L1 invariant/sensor/probe tools, mount L3 skills via `when`, slice L4 subagents with evidence, and treat the plan-stage method (WORKFLOW_CONFIG.planMethod) and the stage order (L5 workflow) as editable when the method, not the candidate, is what fails."
   : "";
 const system = request.op === "propose"
-  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\n${allowedLayers.length && allowedCarriers.length ? 'If feedback on this candidate should prompt a deeper review of your method, add "review_after_settle":true to the final candidate JSON. Otherwise omit it and continue directly after feedback.' : ''}\n${request.seed_method_skill === false ? "When the Python workspace is available, you may check the current candidate against public metrics before submitting." : "Before submitting, test a falsifiable expectation against the current candidate and public metrics, compare observed results, and use that evidence to choose the smallest next edit."}`
+  ? `You are optimizing a candidate program that implements the task interface.${evolutionCooperation}\n${candidateFormat}${actionGuide}\n${allowedLayers.length && allowedCarriers.length ? 'When diagnosing regressions, competing hypotheses, or unfamiliar constraints, invoke relevant published skills/tools (`run_skill`/`run_tool`) or delegate an isolated check via `consult`. If feedback on this candidate should prompt a deeper review of your method, add "review_after_settle":true to the final candidate JSON. Otherwise omit it and continue directly after feedback.' : ''}\n${request.seed_method_skill === false ? "When the Python workspace is available, you may check the current candidate against public metrics before submitting." : "Before submitting, test a falsifiable expectation against the current candidate and public metrics, compare observed results, and use that evidence to choose the smallest next edit."}`
   : `${request.seed_method_skill === false ? `Goal:
 Review the L1-L5 harness after a scored attempt. Choose a concrete modification only when it is likely to help later task action. Keep L4 subagent and L5 workflow editing available. Completion requires objective evidence (completed=true, completion_check passed, or target_score met).
 
@@ -1015,6 +1016,7 @@ Evolution reply: JSON object with a "changes" array; [] means no additional chan
 - top-level "diagnosis": what capability or ${request.seed_method_skill === false ? "workflow" : "methodological"} gap in the current harness produced the observed limitation or uncertainty;
 - optional "diagnostic_focus" (subset of ["repetition","stagnation","epistemicGaps","capabilityFriction","cognitiveProfile","resourceAndEvolution"]);
 - per-change "rationale", "use_when", and an explicit ${request.seed_method_skill === false ? "expected outcome" : "falsifiable expectation"} (which next-attempt behavior, sub-metric, validity, or cost metric should improve so you can decide whether to keep, revise, or restore it after feedback).
+${formatMetadataSchemaHint()}
 ${carrierEnabled("memory") && carrierEnabled("tool") ? '\nMemory can include "verify":{"rule":"check:tool:checker_name"} returning {status:"supported"|"counterexample"|"unknown", witness}.' : ""}${actionGuide}
 
 Optimization targets:
@@ -1043,9 +1045,11 @@ const selected = request.op === "propose" && activeUse
  *  `visible` (declared before the settle branch runs) so the report is complete
  *  for every operation. */
 function buildContextReport(): Record<string, unknown> {
+  // All six CARRIER_KINDS (including prompt, subagent, orchestration) can appear in `visible`
+  // when published, enabled, and admitted.
   const carrierCounts: Record<string, number> = { memory: 0, skill: 0, prompt: 0, tool: 0, subagent: 0, orchestration: 0 };
   for (const item of visible) {
-    const kind = String((item as { carrier?: string }).carrier ?? "");
+    const kind = String(item.kind ?? "");
     if (kind in carrierCounts) carrierCounts[kind]++;
   }
   const compactionCount = records(tracePath).filter(row => row.kind === "compaction" && row.request_id === requestId).length;
@@ -1210,7 +1214,7 @@ function computeComparisonFacts(): Record<string, unknown> | null {
   const iteration = Number(feedback?.iteration ?? request.pass_result?.pass ?? -1);
   const previous = priorValidMetrics(iteration);
   const parent = previous.metrics;
-  const reserved = new Set(["valid", "improved", "completed", "best_score", "relative_score", "paired", "score", ...(adapter.reservedMetricKeys?.() ?? [])]);
+  const reserved = new Set(["valid", "improved", "completed", ...(adapter.reservedMetricKeys?.() ?? [])]);
   const deltas: Array<{ metric: string; before: number; after: number; delta: number;
     ratio?: number | string; relative_gap?: number }> = Object.entries(metrics)
     .filter(([key]) => !reserved.has(key))
@@ -1905,6 +1909,7 @@ async function runConsultSlice(opts: {
     } else {
       recordProcess({ type: "consult_result", transient: true, question: String(opts.question).slice(0, 500), ok,
         ...(outcome ? { outcome } : {}), probe_executed: probe?.executed ?? false, ...(probe?.ref ? { probe_ref: probe.ref } : {}), ...(error ? { error } : {}) });
+      if (ok) used.push("consult/transient");
     }
   };
   // A rejected consult must leave the same kind of process-evidence trace as a completed one,
@@ -2084,7 +2089,10 @@ async function runConsultSlice(opts: {
             try {
               const { kernel } = createWorkspaceKernel(scratch, options.wslDistro, request.python_wasi === true);
               try {
-                const { evaluated_history: _history, ...objectiveContext } = (adapter.workspaceContext?.() ?? {}) as Record<string, unknown>;
+                const publicProvider = (adapter as { publicContext?: () => Record<string, unknown> | undefined }).publicContext;
+                const objectiveContext = opts.consultView !== "public_only"
+                  ? (adapter.objectiveContext?.() ?? adapter.workspaceContext?.() ?? {})
+                  : (typeof publicProvider === "function" ? (publicProvider.call(adapter) ?? {}) : {});
                 const evaluated = await kernel.run({ code: repairCode, bindings: workspaceToolBindings(readonlyTools), context: objectiveContext },
                   async () => ({ error: "consult cannot publish or mutate tools" }));
                 verificationReceipt = { ...evaluated.result, metrics: evaluated.metrics, probe_ref: repairRef };
@@ -2467,8 +2475,13 @@ async function executeModelTurnLoop(): Promise<void> {
     }
   } else if (action.op === "run_skill" && request.op === "propose" && carrierEnabled("skill")) {
     const item = components.current("skill", String(action.name));
-    if (!item || !admitted(item) || !selected.some(ref => ref.kind === "skill" && ref.id === item.id) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
-    else if (modelCalls + 2 > modelCallLimit) receipt = { error: "model call budget exhausted" };
+    if (!item || !admitted(item) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
+    else if (typeof action.input !== "string" || !action.input.trim()) {
+      components.recordInvocation("skill", item.name, 0, Number(state.pass ?? 0), { ok: true });
+      recordProcess({ type: "bound_use", component: { kind: item.kind, name: item.name, version: item.version, hash: item.hash }, ok: true });
+      used.push(`skill/${item.name}@v${item.version}`);
+      receipt = { kind: item.kind, name: item.name, version: item.version, body: item.body, applied: true };
+    } else if (modelCalls + 2 > modelCallLimit) receipt = { error: "model call budget exhausted" };
     else {
       const answer = await callModel([{ role: "system", content: item.body },
         { role: "user", content: `${request.task}\nCurrent candidate:\n${request.code}\n${String(action.input).slice(0, 1000)}` }], "run_skill");
@@ -2500,11 +2513,14 @@ async function executeModelTurnLoop(): Promise<void> {
           const outcome = await getWorkspace().kernel.run({ invoke: { name, source: item.body, args: action.args } }, async () => ({ error: "unsupported workspace request" }));
           const error = outcome.result.error;
           components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: !error, witness: error });
+          recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: !error, ...(error ? { error: String(error) } : {}) });
+          if (!error) used.push(`tool/${name}@v${item.version}`);
           receipt = outcome.result;
           appendFileSync(tracePath, JSON.stringify({ kind: "tool_invocation", source: "run_tool", name, version: item.version, ok: !error }) + "\n");
         } catch (error) {
           receipt = { error: String(error) };
           components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: false, witness: String(error) });
+          recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: false, error: String(error) });
         }
       } else {
         const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",

@@ -2376,3 +2376,133 @@ test("reasoning cap: explicit max_reasoning_chars wins; default stays 20000 evol
   assert.ok(capDefault);
   assert.equal(capDefault.max_reasoning_chars, 20000, "evolve default cap must stay 20000");
 });
+
+test("W3-1: direct run_skill and consult produce invocations > 0 and components_used while passive reads stay invocations = 0", async () => {
+  const root = mkdtempSync(join(tmpdir(), "w31-l3-invocations-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "skill", "noise_gate", "Check 8kbits vs 8mbits before reverting.", "Classify noise", undefined, undefined, { layer: "L4", scope: "run" });
+  store.reflect("define", "subagent", "diag", "Analyze sub-metric regressions.", "Sub-metric analyst", undefined, undefined, { layer: "L4", scope: "run" });
+
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const parsed = JSON.parse(body);
+    const isConsult = String(parsed.messages?.[0]?.content ?? "").includes("Analyze sub-metric regressions.");
+    res.setHeader("Content-Type", "application/json");
+    if (isConsult) {
+      res.end(JSON.stringify({ choices: [{ message: { content: "Observed 8kbits noise only; keep current candidate." } }] }));
+      return;
+    }
+    calls++;
+    // Turn 1: passive read_component on method_loop (must stay invocations=0)
+    // Turn 2: direct run_skill on noise_gate (0 extra model calls, invocations=1)
+    // Turn 3: consult named subagent diag (invocations=1)
+    // Turn 4: submit candidate
+    const content = calls === 1 ? JSON.stringify({ action: { op: "read_component", kind: "skill", name: "method_loop" } })
+      : calls === 2 ? JSON.stringify({ action: { op: "run_skill", name: "noise_gate" } })
+      : calls === 3 ? JSON.stringify({ action: { op: "consult", name: "diag", question: "Is 8kbits drop noise?" } })
+      : JSON.stringify({ code: "int main(){return 0;}", decision: "Applied noise_gate and diag." });
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "propose", task: "Optimize throughput", code: "int main(){return 0;}", history: "",
+      model: "scripted", max_tokens: 512, remaining_model_calls: 8, max_turns: 6,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(calls, 4, "direct run_skill must not consume an extra sub-LLM call");
+    assert.ok(out.used.includes("skill/noise_gate@v1"), "used must include invoked skill");
+    assert.ok(out.used.includes("subagent/diag@v1"), "used must include invoked subagent");
+
+    const stats = JSON.parse(readFileSync(join(root, "harness", "components", "stats.json"), "utf8"));
+    assert.equal(stats["skill/method_loop"].total.reads >= 1, true);
+    assert.equal(stats["skill/method_loop"].total.invocations, 0, "passive read/auto-mount must keep invocations=0");
+    assert.equal(stats["skill/noise_gate"].total.invocations, 1, "direct run_skill must record invocations=1");
+    assert.equal(stats["subagent/diag"].total.invocations, 1, "consult must record invocations=1");
+  } finally {
+    server.close();
+  }
+});
+
+test("W3-2: context_report.carrierCounts accurately counts visible components by kind", async () => {
+  const root = mkdtempSync(join(tmpdir(), "w32-carrier-counts-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  store.reflect("define", "skill", "s1", "Skill body", "Skill summary", undefined, undefined, { layer: "L3", scope: "run" });
+  store.reflect("define", "memory", "m1", "Memory 1", "Memory 1", undefined, undefined, { layer: "L2", scope: "run" });
+  store.reflect("define", "memory", "m2", "Memory 2", "Memory 2", undefined, undefined, { layer: "L2", scope: "run" });
+  store.reflect("define", "memory", "m_dormant", "Hidden", "Hidden", undefined, undefined, { layer: "L2", scope: "run" });
+  store.reflect("retire", "memory", "m_dormant");
+
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"int main(){return 0;}","decision":"ok"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    await invokeRuntime({
+      root, op: "propose", task: "Check carrierCounts", code: "int main(){return 0;}", history: "",
+      model: "scripted", max_tokens: 256, remaining_model_calls: 2, seed_method_skill: false,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    const events = readFileSync(join(root, "harness", "events.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    const report = events.filter(e => e.kind === "context_report").at(-1)?.payload;
+    assert.ok(report, "context_report must be emitted");
+    assert.deepEqual(report.carrierCounts, {
+      memory: 2,
+      skill: 1,
+      prompt: 0,
+      tool: 0,
+      subagent: 0,
+      orchestration: 0,
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("W3-4: evolve missing metadata returns actionable per-field recovery guidance and succeeds on retry", async () => {
+  const root = mkdtempSync(join(tmpdir(), "w34-evolve-recovery-"));
+  let calls = 0;
+  let seenPrompts: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const msgs = JSON.parse(body).messages as Array<{ role: string; content: string }>;
+    seenPrompts = msgs.map(m => m.content);
+    calls++;
+    res.setHeader("Content-Type", "application/json");
+    const content = calls === 1
+      ? JSON.stringify({ changes: [{ op: "add", kind: "memory", name: "bound_law", body: "N <= 100", layer: "L2" }] })
+      : JSON.stringify({
+        changes: [{
+          op: "add", kind: "memory", name: "bound_law", body: "N <= 100", layer: "L2",
+          rationale: "Observed upper bound", use_when: "before sizing buffers", expectation: "avoids overflow",
+        }],
+      });
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "evolve", task: "Improve", code: "int main(){return 0;}", history: "",
+      model: "scripted", max_tokens: 512, remaining_model_calls: 4, max_turns: 3,
+      feedback: { iteration: 1, valid: true, score: 10 },
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(calls, 2, "must recover on retry in same evolve request");
+    assert.equal(out.applied.length, 1);
+    assert.match(seenPrompts[0] ?? "", /add\/revise require/, "evolve system prompt must include REQUIRED_METADATA hint");
+    const retryMsg = seenPrompts.at(-1) ?? "";
+    assert.match(retryMsg, /rationale \(why this component exists\)/);
+    assert.match(retryMsg, /use_when \(when the model should reach for it\)/);
+    assert.match(retryMsg, /expectation \(what observable outcome it predicts\)/);
+  } finally {
+    server.close();
+  }
+});

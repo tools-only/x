@@ -12,6 +12,25 @@ import { applyWorkflowPatch, compileWorkflow, DEFAULT_WORKFLOW_V0 } from "./work
 import { validateWhenExpr } from "./world_state.ts";
 
 export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; when?: string; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
+export type ChangeOp = "add" | "revise" | "retire" | "restore";
+export type ChangeMetadataField = "rationale" | "use_when" | "expectation";
+export const METADATA_FIELD_DESCRIPTIONS: Record<ChangeMetadataField, string> = {
+  rationale: "why this component exists",
+  use_when: "when the model should reach for it",
+  expectation: "what observable outcome it predicts",
+};
+export const REQUIRED_METADATA: Record<ChangeOp, readonly ChangeMetadataField[]> = {
+  add: ["rationale", "use_when", "expectation"],
+  revise: ["rationale", "use_when", "expectation"],
+  retire: ["rationale"],
+  restore: ["rationale"],
+};
+export function formatMetadataSchemaHint(): string {
+  const fullOps = (Object.keys(REQUIRED_METADATA) as ChangeOp[]).filter(op => REQUIRED_METADATA[op].length === 3).join("/");
+  const fullFields = REQUIRED_METADATA.add.map(f => `"${f}" (${METADATA_FIELD_DESCRIPTIONS[f]})`).join(", ");
+  const exemptOps = (Object.keys(REQUIRED_METADATA) as ChangeOp[]).filter(op => REQUIRED_METADATA[op].length < 3).join("/");
+  return `Required per-change metadata: ${fullOps} require ${fullFields}; ${exemptOps}/[] do not require all three (${REQUIRED_METADATA.retire.join(", ")} only for ${exemptOps}).`;
+}
 export type ChangeValidationIssue = { index: number; op?: string; kind?: string; name?: string; error: string };
 export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; allowedCarriers: readonly CarrierKind[]; level?: number;
   objectiveCompleted?: () => boolean;
@@ -124,12 +143,15 @@ export class EvolutionGate {
     // use_when/expectation describe a behavior the entry does not introduce — retire, restore, and an
     // empty changes batch legally end without them. Permissions, atomicity and parameter validation
     // below keep their full strength.
-    const metadataRequired = change.op === "add" || change.op === "revise";
-    const requiredKeys: Array<"rationale" | "use_when" | "expectation"> = metadataRequired
-      ? ["rationale", "use_when", "expectation"]
+    const op = String(change.op ?? "") as ChangeOp;
+    const requiredKeys: readonly ChangeMetadataField[] = Object.hasOwn(REQUIRED_METADATA, op)
+      ? REQUIRED_METADATA[op]
       : ["rationale"];
-    const missing = requiredKeys.filter(key => typeof change[key] !== "string" || !change[key].trim());
-    if (missing.length) throw Error(`missing required change metadata: ${missing.join(", ")}`);
+    const missing = requiredKeys.filter(key => typeof change[key] !== "string" || !String(change[key]).trim());
+    if (missing.length) {
+      const details = missing.map(key => `${key} (${METADATA_FIELD_DESCRIPTIONS[key]})`).join(", ");
+      throw Error(`missing required change metadata: ${missing.join(", ")} — ${details}. Resubmit the same change with ${missing.length === 1 ? "this field" : "these fields"}.`);
+    }
     const resolved = resolveEvolutionLayer({ kind: change.kind, requestedLayer: change.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
     if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");

@@ -290,3 +290,35 @@ def test_repeated_text_only_turn_fails_after_one_retry(tmp_path, monkeypatch):
         system.respond(Query(prompt="public", response_schema=Action))
     assert len(kernel.prompts) == 3
     assert len(system._response_errors) == 2
+
+
+def test_clbench_evolution_env_switch_forwards_to_pi_and_artifacts(tmp_path, monkeypatch):
+    from integrations.continual_learning_bench.qwen_cognitive import system as module
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    monkeypatch.setattr(module, "_pi_cli_version", lambda _: "0.87.0")
+
+    monkeypatch.setenv("CLBENCH_EVOLUTION", "0")
+    off_sys = module.QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    off_sys.workspace = tmp_path / "off"
+    off_sys.workspace.mkdir()
+    captured_off = {}
+    monkeypatch.setattr(module, "PiKernel", lambda *args, **kwargs: captured_off.update(kwargs) or object())
+    off_sys._start()
+    assert captured_off["env"]["CLBENCH_EVOLUTION"] == "0"
+    off_artifacts = off_sys.get_run_artifacts()
+    assert off_artifacts["evolution_enabled"] is False
+    assert off_artifacts["features"]["boundary_evolution"] is False
+
+    monkeypatch.setenv("CLBENCH_EVOLUTION", "1")
+    on_sys = module.QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    on_sys.workspace = tmp_path / "on"
+    on_sys.workspace.mkdir()
+    captured_on = {}
+    monkeypatch.setattr(module, "PiKernel", lambda *args, **kwargs: captured_on.update(kwargs) or object())
+    on_sys._start()
+    assert captured_on["env"]["CLBENCH_EVOLUTION"] == "1"
+    on_artifacts = on_sys.get_run_artifacts()
+    assert on_artifacts["evolution_enabled"] is True
+    assert on_artifacts["features"]["boundary_evolution"] is True

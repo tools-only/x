@@ -401,3 +401,52 @@ test("loop-policy-json-v1 lowers declarative JSON policies into executable loop-
     /use \/\/ loop-policy-ts-v1/,
   );
 });
+
+test("W3-4: REQUIRED_METADATA drives actionable per-op field guidance and exempts retire/restore/[]", async () => {
+  const storeRoot = join(mkdtempSync(join(tmpdir(), "gate-meta-guidance-")), "components");
+  const store = new core.LayeredComponents(storeRoot);
+  const rawGate = new core.EvolutionGate(store, { allowedLayers: ["L2", "L3"], allowedCarriers: ["memory", "skill"] });
+
+  assert.deepEqual(core.REQUIRED_METADATA.add, ["rationale", "use_when", "expectation"]);
+  assert.deepEqual(core.REQUIRED_METADATA.revise, ["rationale", "use_when", "expectation"]);
+  assert.deepEqual(core.REQUIRED_METADATA.retire, ["rationale"]);
+  assert.deepEqual(core.REQUIRED_METADATA.restore, ["rationale"]);
+  assert.match(core.formatMetadataSchemaHint(), /add\/revise require/);
+
+  // 1. add missing rationale only -> lists rationale + semantic description
+  const missingOne = await rawGate.validateChanges([
+    { op: "add", kind: "memory", name: "m1", body: "fact", layer: "L2", use_when: "always", expectation: "helps" },
+  ]);
+  assert.equal(missingOne.length, 1);
+  assert.match(missingOne[0]!.error, /rationale \(why this component exists\)/);
+  assert.match(missingOne[0]!.error, /Resubmit the same change with this field/);
+
+  // 2. add missing all three -> lists all three at once
+  const missingAll = await rawGate.validateChanges([
+    { op: "add", kind: "memory", name: "m1", body: "fact", layer: "L2" },
+  ]);
+  assert.equal(missingAll.length, 1);
+  assert.match(missingAll[0]!.error, /rationale \(why this component exists\)/);
+  assert.match(missingAll[0]!.error, /use_when \(when the model should reach for it\)/);
+  assert.match(missingAll[0]!.error, /expectation \(what observable outcome it predicts\)/);
+  assert.match(missingAll[0]!.error, /Resubmit the same change with these fields/);
+
+  // 3. add with all three fields -> passes
+  const applied = await rawGate.applyChanges([
+    { op: "add", kind: "memory", name: "m1", body: "fact", layer: "L2", rationale: "r", use_when: "u", expectation: "e" },
+  ]);
+  assert.equal(applied.length, 1);
+
+  // 4. revise missing fields -> lists missing fields with descriptions
+  const reviseMissing = await rawGate.validateChanges([
+    { op: "revise", kind: "memory", name: "m1", body: "fact2", layer: "L2", rationale: "r2" },
+  ]);
+  assert.equal(reviseMissing.length, 1);
+  assert.match(reviseMissing[0]!.error, /use_when \(when the model should reach for it\)/);
+  assert.match(reviseMissing[0]!.error, /expectation \(what observable outcome it predicts\)/);
+
+  // 5. [] / retire / restore do not require all three fields
+  assert.deepEqual(await rawGate.validateChanges([]), []);
+  assert.deepEqual(await rawGate.validateChanges([{ op: "retire", kind: "memory", name: "m1", rationale: "done" }]), []);
+  assert.deepEqual(await rawGate.validateChanges([{ op: "restore", kind: "memory", name: "m1", version: 1, rationale: "needed" }]), []);
+});
