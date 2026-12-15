@@ -26,6 +26,7 @@ export const PLAN_DECISION_ENTRIES = "Two moves are available before acting. (1)
 const PLAN_DECISION_ENTRIES_OFF = "Two moves are available before acting. (1) Delegate a bounded check to a subagent when it would clutter this loop; continue from its conclusion. " + WORKFLOW_ENTRY;
 const WORKFLOW_CONFIG_END = "// __WORKFLOW_CONFIG_END__";
 const WORKFLOW_EVENTS = ["invalid", "contradiction", "no_progress", "improved", "model_failure"];
+
 /**
  * Single source for the default plan gate: the workflow's `planWhenHypothesesBelow`/`no_progress>=1`
  * expression and the seeded method component's `when` are the same condition, not two copies.
@@ -143,8 +144,46 @@ export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {
 
   const agents = (!outcome.valid && WORKFLOW_CONFIG.consultOnInvalid || st.noProgressStreak >= WORKFLOW_CONFIG.adaptOnNoProgress && WORKFLOW_CONFIG.consultOnNoProgress)
     ? ctx.components("subagent") : [];
-  const inquiry = agents.length > 0
-    ? await ctx.runAgent(agents[0].name, {
+  // Consult the subagent whose declared when clause matches this settle's world state;
+  // components without a when clause keep their index order as the fallback pool.
+  // Same numeric clause vocabulary as world_state.ts; unparsable clauses match nothing
+  // so an author's mistake never silently claims the consult slot.
+  const evalWhen = (expr: string, world: Record<string, number>): boolean => {
+    const text = expr.trim();
+    if (!text) return false;
+    if (text === "always") return true;
+    if (text === "never") return false;
+    if (text.length > 120) return false;
+    const compare = (name: string, op: string, right: string): boolean | null => {
+      const l = Number.isFinite(world[name]) ? world[name]! : NaN;
+      const r = Number(right);
+      if (!Number.isFinite(l) || !Number.isFinite(r)) return null;
+      if (op === ">=") return l >= r;
+      if (op === "<=") return l <= r;
+      if (op === ">") return l > r;
+      if (op === "<") return l < r;
+      if (op === "==" || op === "=") return l === r;
+      if (op === "!=") return l !== r;
+      return null;
+    };
+    return text.split("||").some(group => group.split("&&").every(clause => {
+      const part = clause.trim();
+      if (!part) return false;
+      const match = /^(\\w+)\\s*(>=|<=|!=|==|=|>|<)\\s*(-?\\d+)$/.exec(part);
+      if (!match) return part === "always";
+      return compare(match[1]!, match[2]!, match[3]!) === true;
+    }));
+  };
+  const world = { invalid_streak: st.invalidStreak, no_progress: st.noProgressStreak, contradictions: st.contradictions, unit: st.unitId, hypotheses: st.hypothesisIds.length, supported_laws: st.supportedLaws.length };
+  const whenMatched = agents.filter(agent => agent.when && evalWhen(agent.when, world));
+  // Selection: agents whose declared when matches the world first; otherwise the
+  // always-applicable agents with no when claim at all (a stale when is a narrower
+  // contract than no when, so unmatched when-declared agents sit behind them); the
+  // full list is only the last resort. Within each tier the original order stands.
+  const unconditioned = agents.filter(agent => !agent.when);
+  const pool = whenMatched.length > 0 ? whenMatched : unconditioned.length > 0 ? unconditioned : agents;
+  const inquiry = pool.length > 0
+    ? await ctx.runAgent(pool[0].name, {
         question: "Diagnose the latest failure or plateau with empirical evidence.",
         memories: st.refutedIds.concat(st.hypothesisIds.slice(0, 4)),
         tools: ctx.components("tool", { readonly: true }).map(t => t.name),
@@ -171,15 +210,19 @@ const compiledCache = new Map<string, CompiledWorkflow>();
  * How long a workflow may run before its lifecycle timer fires.
  *
  * The timer is a safety net, not a policy: it must never preempt work the request
- * already paid for. One model call may run for `timeoutMs`, and a workflow can take
- * several calls (`maxTurns`), so the allowance is that product plus slack for tool
- * and agent work. The remaining wall budget, when finite, is the outer bound.
+ * already paid for. One model call may run for `timeoutMs`, and each attempt of
+ * that call (attempts = `retries` + 1) can itself run the full `timeoutMs` before
+ * the host retries it, so one turn's worst case is `timeoutMs * attempts`. A
+ * workflow can take several turns (`maxTurns`), so the allowance is the per-turn
+ * product times the turn count plus slack for tool and agent work. The remaining
+ * wall budget, when finite, is the outer bound.
  * `Infinity` means the request set no per-call limit, so no timer either.
  */
-export function workflowBudgetMs(options: { timeoutMs?: number | null; maxTurns?: number | null; maxWallMs?: number | null; elapsedMs?: number } = {}) {
+export function workflowBudgetMs(options: { timeoutMs?: number | null; maxTurns?: number | null; maxWallMs?: number | null; elapsedMs?: number; retries?: number | null } = {}) {
   const perCall = options.timeoutMs === null ? Infinity : options.timeoutMs ?? 60_000;
   const turns = Math.max(1, options.maxTurns ?? 1);
-  const allowance = Number.isFinite(perCall) ? perCall * turns + 60_000 : Infinity;
+  const attempts = Math.max(0, options.retries ?? 0) + 1;
+  const allowance = Number.isFinite(perCall) ? perCall * attempts * turns + 60_000 : Infinity;
   if (options.maxWallMs == null) return allowance;
   const wallLeft = Math.max(1_000, options.maxWallMs - (options.elapsedMs ?? 0));
   return Math.min(allowance, wallLeft);

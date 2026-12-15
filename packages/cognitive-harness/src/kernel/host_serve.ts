@@ -76,6 +76,69 @@ export type ServeRequest = {
   seed_method_skill?: boolean;
   model_failure?: { operation: string; error: string };
 };
+/** Upper bound on concurrently citable artifact refs; oldest citations expire first
+ *  and an expired ref must fail closed instead of silently degrading to code submission. */
+const MAX_ARTIFACT_REFS = 256;
+
+export type ArtifactRefEntry = { sha256: string; bytes: number; firstTurn: number; code: string };
+
+/** Host-owned, host-verifiable registry of submitted artifact bytes. Only the host mints
+ *  refs (the model cannot forge one the registry would accept), and each ref stays
+ *  immutable: the recorded sha256 can never be rewritten. */
+export class ArtifactRefRegistry {
+  private entries = new Map<string, ArtifactRefEntry>();
+  private issued = 0;
+
+  /** Mints a ref for exact candidate bytes; identical bytes return the same ref, so identity
+   *  follows the bytes rather than the citation. The bytes are kept so a later ref-only citation
+   *  can be materialized without the model re-transcribing the source. */
+  issue(code: string, turn: number): { ref: string; sha256: string } {
+    const sha256 = createHash("sha256").update(code, "utf8").digest("hex");
+    for (const [existing, entry] of this.entries) {
+      if (entry.sha256 === sha256) {
+        this.entries.delete(existing);
+        this.entries.set(existing, entry);
+        return { ref: existing, sha256 };
+      }
+    }
+    while (this.entries.size >= MAX_ARTIFACT_REFS) {
+      const oldest = this.entries.keys().next().value as string;
+      this.entries.delete(oldest);
+    }
+    this.issued++;
+    const ref = `art_${sha256.slice(0, 12)}_${this.issued}`;
+    this.entries.set(ref, { sha256, bytes: Buffer.byteLength(code, "utf8"), firstTurn: turn, code });
+    return { ref, sha256 };
+  }
+
+  /** Resolves a citation or reports why it fails closed. `entry === undefined` means the
+   *  ref resolved (citation recency refreshes so actively cited refs survive longer). */
+  resolve(ref: unknown): { ref: string; entry: ArtifactRefEntry | undefined; error?: string } {
+    if (typeof ref !== "string" || !ref.trim()) return { ref: String(ref ?? ""), entry: undefined, error: "artifact ref must be a non-empty string" };
+    const entry = this.entries.get(ref);
+    if (!entry) return { ref, entry: undefined, error: `unknown artifact ref ${ref}: it was never issued by the host or has expired; re-derive the artifact and submit it via code or a scratch file reference` };
+    this.entries.delete(ref);
+    this.entries.set(ref, entry);
+    return { ref, entry };
+  }
+}
+
+const artifactRefRegistries = new Map<string, ArtifactRefRegistry>();
+
+/** Host-owned per-root registry. Refs are minted only here; models cite them. */
+export function artifactRefRegistryFor(root: string): ArtifactRefRegistry {
+  let registry = artifactRefRegistries.get(root);
+  if (!registry) {
+    while (artifactRefRegistries.size >= 16) {
+      const oldest = artifactRefRegistries.keys().next().value as string;
+      artifactRefRegistries.delete(oldest);
+    }
+    registry = new ArtifactRefRegistry();
+    artifactRefRegistries.set(root, registry);
+  }
+  return registry;
+}
+
 /** Shape of a published consult outcome, shared by receipts, deferred diagnostics and tests. */
 export type ConsultResult = {
   answer?: string;
@@ -90,6 +153,96 @@ export type ConsultResult = {
   raw_preview?: string;
 };
 export type ReviewSchedule = { scheduled: boolean; due: boolean; source: string; matched_events: string[]; maxRounds: number };
+
+/** One claim on the settle cycle's review schedule, built at one of the five write sites. */
+export type ReviewIntent = {
+  /** "agent_policy" | "events" | "periodic" | "in_task" | "workflow:x@vN" | "workflow:solveStep" | "review_continuation" | "action_exhausted" */
+  source: string;
+  scheduled: boolean;
+  due: boolean;
+  matched_events: string[];
+  maxRounds: number;
+  /** Settle cycle the intent belongs to; same (source, unitId) pairs are deduplicated. */
+  unitId?: number;
+  /** Terminal intents win outright: they reset the schedule instead of merging. */
+  terminal?: boolean;
+  /** Higher wins when several intents claim the cycle; equals merge. Default 0. */
+  priority?: number;
+  /** Explicit post-write state.reviewRoundsRemaining; default scheduled ? maxRounds : 0. */
+  roundsRemaining?: number;
+};
+
+const REVIEW_INTENT_PRIORITY = {
+  cadence: 10,
+  workflowAfterSettle: 20,
+  workflowSolveStep: 20,
+  reviewContinuation: 30,
+} as const;
+
+/** Apply the winner's explicit roundsRemaining, or the default schedule rule. */
+function reviewRoundsRemainingFor(winner: ReviewIntent, schedule: ReviewSchedule): number {
+  return winner.roundsRemaining ?? (schedule.scheduled ? schedule.maxRounds : 0);
+}
+
+/**
+ * Resolve one settle cycle's competing review intents into the single schedule
+ * written to state.reviewSchedule. Terminal intents (action_exhausted) reset the
+ * schedule outright; otherwise the highest priority wins outright, and intents
+ * sharing the top priority merge (any/any/union/max, first-listed source).
+ */
+export function resolveReview(intents: ReviewIntent[]): ReviewSchedule {
+  return resolveReviewOutcome(intents).schedule;
+}
+
+function resolveReviewOutcome(intents: ReviewIntent[]): { schedule: ReviewSchedule; roundsRemaining: number } {
+  // One (source, unitId) pair may only claim a settle cycle once; later duplicates are dropped.
+  const seen = new Set<string>();
+  const unique: ReviewIntent[] = [];
+  for (const intent of intents) {
+    const key = `${intent.source}\u0000${intent.unitId ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(intent);
+  }
+  let winner: ReviewIntent | null = null;
+  let schedule: ReviewSchedule;
+  const terminal = unique.filter(intent => intent.terminal === true);
+  if (terminal.length > 0) {
+    winner = terminal[0];
+    schedule = { scheduled: winner.scheduled, due: winner.due, source: winner.source, matched_events: winner.matched_events, maxRounds: winner.maxRounds };
+  } else {
+    const maxPriority = Math.max(...unique.map(intent => intent.priority ?? 0), 0);
+    const top = unique.filter(intent => (intent.priority ?? 0) === maxPriority);
+    if (top.length === 0) {
+      schedule = { scheduled: false, due: false, source: "none", matched_events: [], maxRounds: 0 };
+    } else if (top.length === 1) {
+      winner = top[0];
+      schedule = { scheduled: winner.scheduled, due: winner.due, source: winner.source, matched_events: winner.matched_events, maxRounds: winner.maxRounds };
+    } else {
+      // Same priority merge: any/any/union/max; source stays the first-listed intent's
+      // (earliest construction in request order — keeps the result deterministic and
+      // preserves the "first requester wins the label" reading of the old overwrite chain).
+      winner = top[0];
+      const matched = new Set<string>();
+      for (const intent of top) for (const event of intent.matched_events) matched.add(event);
+      schedule = {
+        scheduled: top.some(intent => intent.scheduled),
+        due: top.some(intent => intent.due),
+        source: top[0].source,
+        matched_events: [...matched],
+        maxRounds: Math.max(...top.map(intent => intent.maxRounds)),
+      };
+    }
+  }
+  return { schedule, roundsRemaining: winner ? reviewRoundsRemainingFor(winner, schedule) : 0 };
+}
+
+function applyReviewSchedule(state: { reviewSchedule?: ReviewSchedule; reviewRoundsRemaining?: number }, intents: ReviewIntent[]): void {
+  const outcome = resolveReviewOutcome(intents);
+  state.reviewSchedule = outcome.schedule;
+  state.reviewRoundsRemaining = outcome.roundsRemaining;
+}
+
 export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
   adapter(request: Request): DomainAdapter;
   evidence(request: Request, improved: boolean): EvidenceRecord;
@@ -109,6 +262,26 @@ export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
 const HOLLOW_LITERAL_SET = new Set(["{}", "[]", "null", "ok", "done", "success"]);
 const HOLLOW_META_KEYS = new Set(["status", "ok", "reasoning_truncated", "done", "success", "empty", "truncated", "error"]);
 const HOLLOW_TRIVIAL_VALUES = new Set(["", "ok", "done", "success", "true", "false", "null"]);
+
+/** Single source of truth for the reasoning character cap (#16).
+ *  Explicit `max_reasoning_chars` wins when it is a positive number;
+ *  otherwise the safe per-operation defaults apply (evolve 20000, everything else 32000).
+ *  Both former hardcoded sites (:1326 cap selection, :1930 reasoning_budget_cap trace) call this. */
+function reasoningCharCap(request: Pick<ServeRequest, "max_reasoning_chars" | "op">): number {
+  if (typeof request.max_reasoning_chars === "number" && request.max_reasoning_chars > 0) {
+    return request.max_reasoning_chars;
+  }
+  return request.op === "evolve" ? 20000 : 32000;
+}
+
+/** Structured budget-exhaustion error (#17): the human message stays byte-identical
+ *  (consumers and tests match the string), while `error.budget` names which budget
+ *  ran out: "model_calls" | "wall" | "local_actions" | "total". */
+function budgetExhaustedError(budget: "model_calls" | "wall" | "local_actions" | "total", message: string): Error {
+  const error = new Error(message) as Error & { budget: "model_calls" | "wall" | "local_actions" | "total" };
+  error.budget = budget;
+  return error;
+}
 
 export function isHollowSubcallAnswer(content: unknown): boolean {
   if (typeof content !== "string") return true;
@@ -135,6 +308,9 @@ export async function serveHost<Request extends ServeRequest>(options: ServeHost
 const workspaces = new Map<string, ReturnType<typeof createWorkspaceKernel>>();
 async function runRequest(request: Request) {
 const runtimeStarted = Date.now();
+/** Wall seconds remaining at report time, computed defensively for the
+ *  context_report (which also fires on settle, before decisionFacts run). */
+const reportWallRemainingSeconds = () => request.max_wall_ms == null ? null : Math.floor(Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted)) / 1000);
 const modelCallLimit = request.remaining_model_calls === null ? Infinity : request.remaining_model_calls ?? 1;
 const outputTokenLimit = request.max_tokens ?? Infinity;
 const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
@@ -158,6 +334,15 @@ const allowedCarriers: Kind[] = CARRIER_KINDS.filter(
 );
 const carrierEnabled = (kind: Kind) => allowedCarriers.includes(kind);
 const adapter = options.adapter(request);
+const processPolicy = (() => {
+  const declared = adapter.processPolicy?.() ?? {};
+  const maxTimeoutMs = declared.maxTimeoutMs ?? 4000;
+  return {
+    executables: declared.executables ?? ["/usr/bin/g++"],
+    maxTimeoutMs,
+    promptHint: declared.promptHint ?? `The per-action process timeout is at most ${maxTimeoutMs} ms.`,
+  };
+})();
 const targetScore = typeof request.target_score === "number" && Number.isFinite(request.target_score) ? request.target_score : undefined;
 const latestFeedbackScore = typeof request.feedback?.score === "number" && Number.isFinite(request.feedback.score)
   ? request.feedback.score
@@ -581,9 +766,11 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const scheduled = reviewDue && evaluated.reviewRounds > 0 && request.review_available !== false
         && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
       if (request.op === "settle") {
-        state.reviewSchedule = { scheduled, due: reviewDue, source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
-          matched_events: matched, maxRounds: evaluated.reviewRounds };
-        state.reviewRoundsRemaining = scheduled ? evaluated.reviewRounds : 0;
+        applyReviewSchedule(state, [{
+          source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
+          scheduled, due: reviewDue, matched_events: matched, maxRounds: evaluated.reviewRounds,
+          unitId: pass, priority: REVIEW_INTENT_PRIORITY.cadence,
+        }]);
       }
       state.policyEvaluation = { pass, hash, result: domainPolicy };
     }
@@ -591,14 +778,14 @@ if (request.op === "settle" || request.op === "refresh_policy") {
   const activeWf = evolutionSystem.activeWorkflow();
   if (request.op === "settle" && state.workflowSettledPass !== request.pass_result?.pass
       && !activeOrchestration && carrierEnabled("orchestration") && request.pass_result
-      && (!activeWf.isDefault || request.use_workflow === true && request.default_evolution?.mode !== "in_task")) {
+      && ((!activeWf.isDefault || request.use_workflow === true) && request.default_evolution?.mode !== "in_task")) {
     const pass = request.pass_result.pass;
     const noProgress = evolutionSystem.diagnostics().stagnation.noProgressStreak;
     let wfEvolutionTrigger: { trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
     try {
       await evolutionSystem.runWorkflow("afterSettle", {
         requestId,
-        timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted }),
+        timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted, retries: request.retries }),
         outcome: {
           unitId: pass,
           valid: request.feedback?.valid !== false,
@@ -637,14 +824,17 @@ if (request.op === "settle" || request.op === "refresh_policy") {
         const canRunReview = request.review_available !== false && modelCallLimit > 0
           && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
         const rounds = Math.max(1, adapter.describe().defaultEvolution?.maxRounds ?? 1);
-        state.reviewSchedule = {
-          scheduled: canRunReview && rounds > 0,
-          due: true,
+        // A workflow trigger must not force a review onto a settle cycle the cadence
+        // did not already claim (it only escalates a due cycle to "workflow" source).
+        const cadenceDue = state.reviewSchedule?.due === true;
+        applyReviewSchedule(state, [{
           source: `workflow:${activeWf.name}@v${activeWf.version}`,
+          scheduled: canRunReview && rounds > 0 && cadenceDue,
+          due: true,
           matched_events: wfEvolutionTrigger.trigger ? [wfEvolutionTrigger.trigger] : [],
           maxRounds: canRunReview ? rounds : 0,
-        };
-        state.reviewRoundsRemaining = state.reviewSchedule.maxRounds;
+          unitId: pass, priority: REVIEW_INTENT_PRIORITY.workflowAfterSettle,
+        }]);
       }
     } catch (err) {
       appendFileSync(tracePath, JSON.stringify({ kind: "workflow_settle_error", error: String(err) }) + "\n");
@@ -662,13 +852,16 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const canRunReview = request.review_available !== false && modelCallLimit > 0
         && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
       const rounds = Math.max(1, adapter.describe().defaultEvolution?.maxRounds ?? 1);
-      state.reviewSchedule = { scheduled: canRunReview && rounds > 0, due: true, source: "workflow:solveStep",
-        matched_events: pending.trigger ? [pending.trigger] : [], maxRounds: canRunReview ? rounds : 0 };
-      state.reviewRoundsRemaining = state.reviewSchedule.maxRounds;
+      applyReviewSchedule(state, [{
+        source: "workflow:solveStep", scheduled: canRunReview && rounds > 0, due: true,
+        matched_events: pending.trigger ? [pending.trigger] : [], maxRounds: canRunReview ? rounds : 0,
+        unitId: pending.unitId, priority: REVIEW_INTENT_PRIORITY.workflowSolveStep,
+      }]);
     }
   }
   writeFileSync(statePath, JSON.stringify(state));
-  process.stdout.write(JSON.stringify({ settlement, domain_policy: domainPolicy, review_schedule: state.reviewSchedule, model_calls: 0 }));
+  const settleContextReport = appendContextReport();
+  process.stdout.write(JSON.stringify({ settlement, domain_policy: domainPolicy, review_schedule: state.reviewSchedule, model_calls: 0, context_report: settleContextReport }));
   return;
 }
 
@@ -751,8 +944,8 @@ const actionExamples = [
   })}.`] : []),
   ...(request.op === "propose" && carrierEnabled("tool")
     ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
-  ...(pythonWorkspace && carrierEnabled("tool") && request.python_wasi !== true
-    ? ['Run a program in the same isolated /scratch workspace: {"action":{"op":"run_process","argv":["/usr/bin/g++","-O2","/scratch/candidate.cpp","-o","/scratch/candidate"],"timeout_ms":4000}}. Pass argv as an array, without a shell. The per-action process timeout is at most 4000 ms. stdout, stderr and exit code return in the receipt.'] : []),
+  ...(pythonWorkspace && carrierEnabled("tool") && request.python_wasi !== true && processPolicy.executables.length
+    ? [`Run a program in the same isolated /scratch workspace: {"action":{"op":"run_process","argv":[${JSON.stringify(processPolicy.executables[0])},"-O2","/scratch/candidate.cpp","-o","/scratch/candidate"],"timeout_ms":${processPolicy.maxTimeoutMs}}}. Pass argv as an array, without a shell. ${processPolicy.promptHint} stdout, stderr and exit code return in the receipt.`] : []),
   ...(request.op === "propose" && carrierEnabled("skill")
     ? [`Apply a skill to a concrete decision: {"action":{"op":"run_skill","name":"compare_trials","input":"${request.seed_method_skill === false ? "Review two valid trials scored 10 and 12." : "Two valid trials scored 10 and 12. The second changed X and Y. What follow-up would separate their effects?"}"}}.`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
@@ -771,6 +964,9 @@ export async function solveStep(ctx: WorkflowCtx) {
 ${request.seed_method_skill === false ? (options.policyInstructions ?? "").replace("universal scientific controls", "workflow controls") : options.policyInstructions ?? ""}`;
 const candidateFormat = options.candidateFormat(request);
 const wallRemainingMs = request.max_wall_ms == null ? null : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
+const plannedActionTurns = modelCalls >= modelCallLimit
+  ? 0
+  : Math.max(1, Math.min(8, request.max_turns ?? 1, modelCallLimit - modelCalls));
 const decisionFacts = [
   `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
   `phase=${effectivePhase}`,
@@ -780,6 +976,10 @@ const decisionFacts = [
   ...(activeControls.compactThresholdRatio != null ? [`compact_ratio=${activeControls.compactThresholdRatio}`] : []),
   `remaining_model_calls=${request.remaining_model_calls === null ? "unmetered" : request.remaining_model_calls ?? 1}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
+  `remaining_local_actions=${plannedActionTurns}`,
+  `submit_chances=${request.op === "propose" ? 1 : 0}`,
+  `parent_cost=null`,
+  `child_cost=null`,
   `completion_verified=${objectiveCompletion.verified} (${objectiveCompletion.reason})`,
 ].join("; ");
 const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
@@ -837,6 +1037,51 @@ const matchedSkillSet = new Set(matchedSkills.map(s => `${s.kind}/${s.name}`));
 const selected = request.op === "propose" && activeUse
   ? visible.filter(item => item.kind === "orchestration" || matchedSkillSet.has(`${item.kind}/${item.name}`) || activeUse.some(ref => ref.kind === item.kind
     && ref.name === item.name && ref.version === item.version && ref.hash === item.hash)) : visible;
+/** Read-only observation report appended to the event log before each request
+ *  returns (#T5-Observe). Every field is built from already-recorded facts; a
+ *  field with no data source is `null`, never interpolated. Carrier counts read
+ *  `visible` (declared before the settle branch runs) so the report is complete
+ *  for every operation. */
+function buildContextReport(): Record<string, unknown> {
+  const carrierCounts: Record<string, number> = { memory: 0, skill: 0, prompt: 0, tool: 0, subagent: 0, orchestration: 0 };
+  for (const item of visible) {
+    const kind = String((item as { carrier?: string }).carrier ?? "");
+    if (kind in carrierCounts) carrierCounts[kind]++;
+  }
+  const compactionCount = records(tracePath).filter(row => row.kind === "compaction" && row.request_id === requestId).length;
+  const reviewSchedule = (state.reviewSchedule ?? null) as { scheduled?: boolean; source?: string; maxRounds?: number } | null;
+  const defaultEvolution = adapter.describe().defaultEvolution;
+  const settlementPass = (settlement as { result?: { pass?: number } } | undefined)?.result?.pass;
+  return {
+    unitId: evolutionSystem.continuity.snapshot().unitId,
+    // Settles without feedback carry the pass in state.evaluatedPass (the
+    // feedback-driven settlement result is absent there).
+    pass: settlementPass ?? state.pass ?? state.evaluatedPass ?? null,
+    activeWorkflow: (() => { const wf = evolutionSystem.activeWorkflow(); return wf ? { name: wf.name, version: wf.version, isDefault: wf.isDefault } : null; })(),
+    evolution: {
+      mode: reviewSchedule?.source ?? null,
+      maxRounds: reviewSchedule?.maxRounds ?? defaultEvolution?.maxRounds ?? null,
+      scheduled: reviewSchedule?.scheduled ?? false,
+      source: reviewSchedule?.source ?? null,
+    },
+    carrierCounts,
+    budgets: {
+      remainingModelCalls: request.remaining_model_calls === null ? null : Math.max(0, (request.remaining_model_calls ?? 1) - modelCalls),
+      remainingWallSeconds: reportWallRemainingSeconds(),
+      parentCost: null,
+      childCost: null,
+      submitChances: request.op === "propose" ? 1 : 0,
+    },
+    projectedChars,
+    contextLimitTokens: request.context_window_tokens ?? null,
+    compactionCount,
+  };
+}
+function appendContextReport(): Record<string, unknown> {
+  const payload = buildContextReport();
+  evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: request.op === "evolve" ? "review" : "task", kind: "context_report", payload }]);
+  return payload;
+}
 if (request.op === "propose") {
   for (const item of matchedSkills) {
     if (!selected.some(s => s.kind === item.kind && s.name === item.name)) continue;
@@ -1133,6 +1378,10 @@ const proposeSessionProgress = [
   `no_progress_streak=${state.noProgress ?? 0}`,
   `remaining_model_calls=${request.remaining_model_calls === null ? "unmetered" : request.remaining_model_calls ?? 1}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
+  `remaining_local_actions=${plannedActionTurns}`,
+  `submit_chances=1`,
+  `parent_cost=null`,
+  `child_cost=null`,
   ...(sameArtifactFeedback && typeof sameArtifactFeedback.observations === "number" && sameArtifactFeedback.observations >= 2
     ? [`same_artifact_scores=${JSON.stringify(sameArtifactFeedback)}`] : []),
 ].join("; ");
@@ -1322,17 +1571,16 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
   }
   if (outputLimit < minOutput)
     throw Error(`model input exceeds configured context window: estimated_input_tokens=${inputEstimate}, context_window_tokens=${contextLimit}`);
-  const rawMaxReasoningChars = request.max_reasoning_chars === undefined
-    ? (request.op === "evolve" ? 20000 : 32000) : request.max_reasoning_chars;
+  const rawMaxReasoningChars = reasoningCharCap(request);
   const maxReasoningChars = scope === owner && !recoverySubmission && typeof rawMaxReasoningChars === "number" && rawMaxReasoningChars > 0
     ? rawMaxReasoningChars : 0;
   let contextRetried = false;
   let emptyRetried = false;
   let effortRetried = false;
   for (let attempt = 0; ; attempt++) {
-    if (modelCalls >= modelCallLimit) throw Error("model call budget exhausted");
+    if (modelCalls >= modelCallLimit) throw budgetExhaustedError("model_calls", "model call budget exhausted");
     const wallLeft = request.max_wall_ms == null ? Infinity : request.max_wall_ms - (Date.now() - runtimeStarted);
-    if (wallLeft <= 0) throw Error("wall time budget exhausted");
+    if (wallLeft <= 0) throw budgetExhaustedError("wall", "wall time budget exhausted");
     const wireInput = providerInput.map(({ request_control: _control, cycle_id: _cycleId, ...message }) => message);
     modelCalls++;
     const reasoningEffort = evolutionSystem.control.beforeModelCall({
@@ -1644,6 +1892,7 @@ async function runConsultSlice(opts: {
   skills?: string[];
   tools?: string[];
   readonlyVerify?: boolean;
+  consultView?: "parent_context" | "public_only";
 }, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const item = opts.name ? components.current("subagent", String(opts.name)) : undefined;
   // Wave 1 moved these four gates into `rejectConsult` so a refusal also leaves a trace; the
@@ -1712,6 +1961,11 @@ async function runConsultSlice(opts: {
   consults++;
   let verificationReceipt: Record<string, unknown> | undefined;
   let probeArtifactRef: string | undefined;
+  // consult_view (#T5-Observe): public_only without an adapter publicContext() degrades
+  // to an empty view; the receipt must say so even when no probe runs.
+  const consultViewDegraded = opts.consultView === "public_only"
+    && typeof (adapter as { publicContext?: unknown }).publicContext !== "function";
+  if (consultViewDegraded) verificationReceipt = { consult_view_degraded: true };
   const nativeCalls = answer.tool_calls;
   let nativeCall: ConsultToolCall | undefined;
   let nativeCode: string | undefined;
@@ -1763,7 +2017,20 @@ async function runConsultSlice(opts: {
           try {
             const { kernel } = createWorkspaceKernel(scratch, options.wslDistro, request.python_wasi === true);
             const bindings = workspaceToolBindings(readonlyTools);
-            const objectiveContext = adapter.objectiveContext?.() ?? adapter.workspaceContext?.() ?? {};
+            // consult_view (#T5-Observe): "parent_context" keeps the current objectiveContext();
+            // "public_only" prefers an adapter-provided publicContext() and otherwise degrades to
+            // an empty context, flagged in the receipt (never silently falls back to parent view).
+            let objectiveContext: Record<string, unknown> = {};
+            if (opts.consultView !== "public_only") {
+              objectiveContext = adapter.objectiveContext?.() ?? adapter.workspaceContext?.() ?? {};
+            } else {
+              const publicProvider = (adapter as { publicContext?: () => Record<string, unknown> | undefined }).publicContext;
+              if (typeof publicProvider === "function") {
+                objectiveContext = publicProvider.call(adapter) ?? {};
+              } else {
+                objectiveContext = {};
+              }
+            }
             try {
               evaluated = await kernel.run(
                 { code: probeCode, bindings, context: objectiveContext },
@@ -1875,6 +2142,7 @@ async function runConsultSlice(opts: {
     probe_executed: probeExecuted,
     ...(probeArtifactRef ? { probe_ref: probeArtifactRef } : {}),
     ...(verificationReceipt ? { verification_receipt: verificationReceipt } : {}),
+    ...(consultViewDegraded ? { consult_view_degraded: true } : {}),
   };
 }
 
@@ -1897,11 +2165,13 @@ let compactEvolveRetried = false;
 let duplicateGuardWarned = false;
 let phaseGateWarned = false;
 let finalizationGranted = false;
+let artifactRef: string | undefined;
 async function executeModelTurnLoop(): Promise<void> {
   output = {};
+  artifactRef = undefined;
   let formatTurnRefunds = 0;
   let maxTurns = modelCalls >= modelCallLimit ? 0 : Math.max(1, Math.min(8, request.max_turns ?? 1, modelCallLimit - modelCalls));
-  if (maxTurns === 0) throw Error("model call budget exhausted");
+  if (maxTurns === 0) throw budgetExhaustedError("model_calls", "model call budget exhausted");
   for (let turn = 0; turn < maxTurns; turn++) {
   let reply = await callModel(messages);
   let content = reply.content ?? "";
@@ -1927,7 +2197,7 @@ async function executeModelTurnLoop(): Promise<void> {
       const thoughtText = String(reasoning_content ?? reasoning ?? thinking ?? "");
       if (reasoningCapped) {
         appendFileSync(tracePath, JSON.stringify({ kind: "reasoning_budget_cap", request_id: requestId, call: modelCalls,
-          scope: owner, reasoning_chars: thoughtText.length, max_reasoning_chars: request.max_reasoning_chars ?? (request.op === "evolve" ? 20000 : 32000) }) + "\n");
+          scope: owner, reasoning_chars: thoughtText.length, max_reasoning_chars: reasoningCharCap(request) }) + "\n");
       }
       truncationRecovered = true;
       recoverySubmission = true;
@@ -1936,10 +2206,10 @@ async function executeModelTurnLoop(): Promise<void> {
         ? request.op === "propose"
           ? (turn + 2 < maxTurns
               ? `Your internal thinking reached its exploration budget before producing an action or submission.${tailExcerpt}\nStop simulating in thought: immediately return EITHER one concise verification action (python_eval/run_tool/read_component/consult) OR a direct candidate submission.${candidateFormat ? `\n${candidateFormat}` : ""}`
-              : `Your internal thinking reached its exploration budget before completing the submission.${tailExcerpt}\n${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits."} Keep the decision brief; do not request another action.\n${candidateFormat}`)
+              : `Your internal thinking reached its exploration budget before completing the submission.${tailExcerpt}\n${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate bytes are unchanged, cite the host-issued artifact ref (from receipts or feedback submission.ref); otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits."} Keep the decision brief; do not request another action.\n${candidateFormat}`)
           : `Your internal thinking reached its review budget without a decision.${tailExcerpt}\nStop analyzing candidate code and immediately output a concise JSON object with a changes array; [] is valid when no further change is justified.`
         : request.op === "propose"
-          ? `The previous response reached its output token budget before completing the submission. ${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate is already in /scratch, submit its file reference and exact byte hash; otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts."} Keep the decision brief; do not request another action.\n${candidateFormat}`
+          ? `The previous response reached its output token budget before completing the submission. ${pythonWorkspace ? "Return directly a complete submission using the current source and action receipts. If the candidate bytes are unchanged, cite the host-issued artifact ref (from receipts or feedback submission.ref); otherwise use minimal find/replace edits." : "Return directly a minimal edits JSON with only the necessary find/replace edits, using the current source and action receipts."} Keep the decision brief; do not request another action.\n${candidateFormat}`
           : 'The previous response reached its output token budget before completing the review. Return directly a minimal JSON object with a changes array; [] is valid when no further change is justified.';
       const lastMsg = messages.at(-1);
       if (lastMsg?.role === "assistant" && !lastMsg.content) lastMsg.request_control = "thinking_cap_recovery";
@@ -1972,10 +2242,22 @@ async function executeModelTurnLoop(): Promise<void> {
     options.normalizeCandidate(request, output);
     const stopping = parseAgentStop(output);
     if (stopping && !allowAgentStop) throw Error("early search stop is disabled for this run");
-    if (request.op === "propose" && !output.action && output.stop !== true && typeof output.code === "string") {
-      const artifactSha = request.evaluated_artifact_hashes
-        ? createHash("sha256").update(output.code, "utf8").digest("hex")
-        : undefined;
+    if (request.op === "propose" && !output.action && output.stop !== true && (typeof output.code === "string" || output.artifact_ref !== undefined)) {
+      const registry = artifactRefRegistryFor(request.root);
+      const cited = output.artifact_ref === undefined ? undefined : registry.resolve(output.artifact_ref);
+      if (cited && cited.error !== undefined) {
+        recordProcess({ type: "artifact_ref_rejected", ref: cited.ref, reason: cited.error, turn });
+        throw Error(`artifact ref rejected: ${cited.error}`);
+      }
+      const candidateCode = cited && typeof output.code !== "string" ? cited.entry!.code : output.code as string;
+      const artifactSha = createHash("sha256").update(candidateCode, "utf8").digest("hex");
+      if (cited && cited.entry!.sha256 !== artifactSha) {
+        const reason = `artifact ref ${cited.ref} was issued for other bytes (sha256=${cited.entry!.sha256.slice(0, 12)}), not this submission's (sha256=${artifactSha.slice(0, 12)})`;
+        recordProcess({ type: "artifact_ref_rejected", ref: cited.ref, reason, turn });
+        throw Error(`artifact ref rejected: ${reason}; cite the ref issued for these exact bytes or submit code directly`);
+      }
+      if (cited && typeof output.code !== "string") output.code = candidateCode;
+      artifactRef = registry.issue(candidateCode, turn).ref;
       const canRetrySubmissionGate = turn + 1 < maxTurns
         || (!finalizationGranted && maxTurns < 8 && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted));
       const decision = evolutionSystem.control.beforeToolCall({
@@ -1996,8 +2278,15 @@ async function executeModelTurnLoop(): Promise<void> {
           throw Error(decision.reason ?? "submission blocked by phase gate");
         }
       }
+      if (typeof output.submission !== "object" || output.submission === null || Array.isArray(output.submission)) output.submission = {};
+      const submissionEcho = output.submission as Record<string, unknown>;
+      submissionEcho.ref = artifactRef;
+      submissionEcho.sha256 = artifactSha;
+      submissionEcho.bytes = Buffer.byteLength(candidateCode, "utf8");
     }
-    if (output.submission) recordProcess({ type: "scratch_submission", ...output.submission as object });
+    const submissionRecord = output.submission as Record<string, unknown> | undefined;
+    if (submissionRecord && submissionRecord.path !== undefined)
+      recordProcess({ type: "scratch_submission", ...submissionRecord });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
       const issues = await evolutionSystem.validateChanges(output.changes);
@@ -2020,7 +2309,7 @@ async function executeModelTurnLoop(): Promise<void> {
       && turn + 1 < maxTurns && modelCalls < modelCallLimit) {
     truncationRecovered = true;
     recoverySubmission = true;
-    messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? (pythonWorkspace ? "submission JSON using a scratch file reference and exact byte hash when available, otherwise minimal edits using the current source; keep the decision brief and do not request another action" : "minimal edits JSON using the current source; keep the decision brief and do not request another action") : "minimal JSON object with a changes array"}.` });
+    messages.push({ role: "user", content: `The previous JSON submission was truncated. Submit a complete ${request.op === "propose" ? (pythonWorkspace ? "submission JSON citing the host-issued artifact ref when the candidate bytes are unchanged, otherwise minimal edits using the current source; keep the decision brief and do not request another action" : "minimal edits JSON using the current source; keep the decision brief and do not request another action") : "minimal JSON object with a changes array"}.` });
     continue;
   }
   const action = output.action as Record<string, unknown> | undefined;
@@ -2162,6 +2451,10 @@ async function executeModelTurnLoop(): Promise<void> {
       }
     }
   } else if (action.op === "consult" && (request.op === "evolve" || request.op === "propose") && carrierEnabled("subagent") && request.allow_consult !== false) {
+    const consultView = action.consult_view === undefined ? "parent_context" : action.consult_view;
+    if (consultView !== "parent_context" && consultView !== "public_only") {
+      receipt = { error: `invalid consult_view: expected "parent_context" or "public_only", got ${JSON.stringify(consultView)}` };
+    } else {
     receipt = await runConsultSlice({
       name: String(action.name ?? ""),
       question: String(action.question ?? ""),
@@ -2169,7 +2462,9 @@ async function executeModelTurnLoop(): Promise<void> {
       skills: Array.isArray(action.skills) ? action.skills.map(String) : undefined,
       tools: Array.isArray(action.tools) ? action.tools.map(String) : undefined,
       readonlyVerify: action.readonly_verify === true,
+      consultView,
     });
+    }
   } else if (action.op === "run_skill" && request.op === "propose" && carrierEnabled("skill")) {
     const item = components.current("skill", String(action.name));
     if (!item || !admitted(item) || !selected.some(ref => ref.kind === "skill" && ref.id === item.id) || admitSkill(item).surface !== "active_panel") receipt = { error: "skill unavailable" };
@@ -2238,17 +2533,17 @@ async function executeModelTurnLoop(): Promise<void> {
     const requestedTimeout = action.timeout_ms;
     if (!Array.isArray(argv) || !argv.length || argv.length > 64 || argv.some(arg => typeof arg !== "string" || !arg || arg.length > 4096))
       receipt = { error: "run_process argv must contain 1..64 nonempty string arguments" };
-    else if (!(argv[0] === "/usr/bin/g++" || /^\/scratch\/[A-Za-z0-9_.+-]+$/.test(argv[0])))
-      receipt = { error: "run_process executable must be /usr/bin/g++ or a direct /scratch file" };
-    else if (requestedTimeout !== undefined && (typeof requestedTimeout !== "number" || !Number.isInteger(requestedTimeout) || requestedTimeout < 1 || requestedTimeout > 4000))
-      receipt = { error: "run_process timeout_ms must be an integer between 1 and 4000" };
+    else if (!(processPolicy.executables.includes(argv[0]) || /^\/scratch\/[A-Za-z0-9_.+-]+$/.test(argv[0])))
+      receipt = { error: `run_process executable must be ${[...processPolicy.executables, "a direct /scratch file"].join(" or ")}` };
+    else if (requestedTimeout !== undefined && (typeof requestedTimeout !== "number" || !Number.isInteger(requestedTimeout) || requestedTimeout < 1 || requestedTimeout > processPolicy.maxTimeoutMs))
+      receipt = { error: `run_process timeout_ms must be an integer between 1 and ${processPolicy.maxTimeoutMs}` };
     else {
       try {
         const { kernel } = getWorkspace();
         const remaining = request.max_wall_ms == null ? 30000 : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
         if (!remaining) receipt = { error: "wall time budget exhausted" };
         else {
-          const evaluated = await kernel.run({ code: `import subprocess, json\n_p = subprocess.run(${JSON.stringify(argv)}, cwd='/scratch', capture_output=True, timeout=${Math.min(typeof requestedTimeout === "number" ? requestedTimeout : 4000, 4000, remaining) / 1000})\nprint(json.dumps({'exit_code': _p.returncode, 'stdout': _p.stdout[:8192].decode('utf-8', 'replace'), 'stderr': _p.stderr[:8192].decode('utf-8', 'replace')}))` }, async () => ({ error: "run_process cannot publish tools" }));
+          const evaluated = await kernel.run({ code: `import subprocess, json\n_p = subprocess.run(${JSON.stringify(argv)}, cwd='/scratch', capture_output=True, timeout=${Math.min(typeof requestedTimeout === "number" ? requestedTimeout : processPolicy.maxTimeoutMs, processPolicy.maxTimeoutMs, remaining) / 1000})\nprint(json.dumps({'exit_code': _p.returncode, 'stdout': _p.stdout[:8192].decode('utf-8', 'replace'), 'stderr': _p.stderr[:8192].decode('utf-8', 'replace')}))` }, async () => ({ error: "run_process cannot publish tools" }));
           const output = String(evaluated.result.text ?? "").trim();
           receipt = evaluated.result.error ? { error: evaluated.result.error, metrics: evaluated.metrics }
             : { ...JSON.parse(output), metrics: evaluated.metrics };
@@ -2328,7 +2623,7 @@ async function executeModelTurnLoop(): Promise<void> {
     finalizationGranted = true;
     maxTurns++;
     messages.push({ role: "user", request_control: "final_submission", content: request.op === "propose"
-      ? `One final submission call remains. ${pythonWorkspace ? "Submit the scratch file reference and byte hash if available, otherwise edits or code" : "Submit candidate edits or code now"}; do not request another action. ${candidateFormat}`
+      ? `One final submission call remains. ${pythonWorkspace ? "Cite the host-issued artifact ref if the candidate bytes are unchanged (preferred), otherwise submit edits or code" : "Submit candidate edits or code now"}; do not request another action. ${candidateFormat}`
       : 'One final submission call remains. Submit the changes array now; [] is valid when no further change is justified. Do not request another action.' });
   }
   checkpointHistory();
@@ -2344,7 +2639,7 @@ if (useProposeWorkflow) {
   const wfRes = await evolutionSystem.runWorkflow("solveStep", {
     requestId,
     noProgressStreak: state.noProgress ?? 0,
-    timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted }),
+    timeoutMs: workflowBudgetMs({ timeoutMs: request.timeout_ms, maxTurns: request.max_turns, maxWallMs: request.max_wall_ms, elapsedMs: Date.now() - runtimeStarted, retries: request.retries }),
     handlers: {
       step: async (stepOpts, signal) => {
         // Without this, a timed-out workflow's step would keep calling the model
@@ -2458,15 +2753,17 @@ if (output.action) {
     evolutionSystem.continuity.snapshot().unitId, output.decision, receipts, used,
     { kind: "protocol_failure", detail: "action_exhausted" });
   if (request.op === "evolve") {
-    state.reviewRoundsRemaining = 0;
-    state.reviewSchedule = { scheduled: false, due: false, source: "action_exhausted", matched_events: [], maxRounds: 0 };
+    applyReviewSchedule(state, [{
+      source: "action_exhausted", scheduled: false, due: false, matched_events: [], maxRounds: 0,
+      unitId: request.pass_result?.pass, terminal: true, priority: Number.POSITIVE_INFINITY,
+    }]);
     evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, actor: "review", kind: "review",
       payload: { completed: false, error: "action_exhausted", changes: 0 } }]);
   }
   checkpointHistory();
   process.stdout.write(JSON.stringify({ ...(request.op === "propose" ? { code: null }
     : { applied: [], continue_evolution: false, review_schedule: state.reviewSchedule }),
-    error: "action_exhausted", features: prime, shown: selected.map(item => item.id), used, receipts,
+    error: "action_exhausted", budget: "local_actions", features: prime, shown: selected.map(item => item.id), used, receipts,
     model_calls: modelCalls, projected_chars: projectedChars, usage }));
   return;
 }
@@ -2537,14 +2834,20 @@ if (request.op === "evolve") {
     state.noProgressReviewStreak = (state.noProgressReviewStreak ?? 0) + 1;
   }
   state.lastReviewUnit = request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId;
-  state.reviewRoundsRemaining = Math.max(0, (state.reviewRoundsRemaining ?? adapter.describe().defaultEvolution?.maxRounds ?? 10000) - 1);
-  const continuing = output.continue === true && state.reviewRoundsRemaining > 0
+  const remainingAfterReview = Math.max(0, (state.reviewRoundsRemaining ?? adapter.describe().defaultEvolution?.maxRounds ?? 10000) - 1);
+  const continuing = output.continue === true && remainingAfterReview > 0
     && modelCalls < modelCallLimit && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
-  state.reviewSchedule = { scheduled: continuing, due: output.continue === true, source: "review_continuation", matched_events: [], maxRounds: state.reviewRoundsRemaining };
+  applyReviewSchedule(state, [{
+    source: "review_continuation", scheduled: continuing, due: output.continue === true,
+    matched_events: [], maxRounds: remainingAfterReview, roundsRemaining: remainingAfterReview,
+    unitId: state.lastReviewUnit, priority: REVIEW_INTENT_PRIORITY.reviewContinuation,
+  }]);
   evolutionSystem.append([{ unitId: state.lastReviewUnit, actor: "review", kind: "review", payload: { completed: true, changes: applied.length, elapsed_ms: Date.now() - runtimeStarted } }]);
-  process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage }));
+  const evolveContextReport = appendContextReport();
+  process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, context_report: evolveContextReport }));
 } else {
-  process.stdout.write(JSON.stringify({ code: output.code, submission: output.submission, process_request_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, ...(workflowOps ? { workflow_ops: workflowOps } : {}) }));
+  const proposeContextReport = appendContextReport();
+  process.stdout.write(JSON.stringify({ code: output.code, submission: output.submission, artifact_ref: artifactRef, process_request_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, ...(workflowOps ? { workflow_ops: workflowOps } : {}), context_report: proposeContextReport }));
 }
 writeFileSync(statePath, JSON.stringify(state));
 
@@ -2554,12 +2857,26 @@ if (process.argv.includes("--serve")) {
   try {
     for await (const line of lines) {
       try { await runRequest(JSON.parse(line)); }
-      catch (error) { process.stdout.write(JSON.stringify({ runtime_error: String(error) })); }
+      catch (error) {
+        // #17: surface which budget ran out when the error carries a structured marker;
+        // the message string itself is unchanged for existing consumers.
+        const budget = error && typeof error === "object" && "budget" in error ? (error as { budget: string }).budget : undefined;
+        process.stdout.write(JSON.stringify({ runtime_error: String(error), ...(budget ? { budget } : {}) }));
+      }
       process.stdout.write("\n");
     }
   } finally { for (const { kernel } of workspaces.values()) kernel.close(); }
 } else {
-  try { await runRequest(JSON.parse(readFileSync(0, "utf8"))); }
-  finally { for (const { kernel } of workspaces.values()) kernel.close(); }
+  try {
+    await runRequest(JSON.parse(readFileSync(0, "utf8")));
+  } catch (error) {
+    // Non-serve single-request mode: keep the process exit non-zero and the error on
+    // stderr (historical contract, py tests grep stderr), while the runtime_error
+    // envelope keeps structured budget kinds observable on stdout (#17).
+    const budget = error && typeof error === "object" && "budget" in error ? (error as { budget: string }).budget : undefined;
+    process.stdout.write(JSON.stringify({ runtime_error: String(error), ...(budget ? { budget } : {}) }));
+    console.error(String(error));
+    process.exitCode = 1;
+  } finally { for (const { kernel } of workspaces.values()) kernel.close(); }
 }
 }

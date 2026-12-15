@@ -19,4 +19,14 @@ export interface DomainAdapter {
   /** Domain-reported baseline facts added to the evolution briefing, rendered verbatim. */
   evolutionBaseline?(): Record<string, unknown>;
   validateCandidate?(candidate: PublishCandidate, log: EventLog): { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }>;
+  /** Process execution policy for run_process actions; omitted means the kernel default
+   *  (/usr/bin/g++ plus direct /scratch programs, 4000 ms per-action timeout cap). */
+  processPolicy?(): {
+    /** Allowed argv[0] values (exact match) beyond direct /scratch programs. */
+    executables?: readonly string[];
+    /** Hard cap on a single run_process timeout_ms. */
+    maxTimeoutMs?: number;
+    /** Hint text appended to the run_process guidance shown to the model. */
+    promptHint?: string;
+  };
 }

@@ -39,15 +39,23 @@ def _repo_revision_meta(repo_root: Path) -> dict[str, Any]:
                 capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             return None
-        return proc.stdout.strip() if proc.returncode == 0 else None
+        # #08: no silent newline stripping — return the exact bytes git produced;
+        # consumers strip explicitly at the point of display.
+        return proc.stdout if proc.returncode == 0 else None
 
-    head = run_git(["rev-parse", "HEAD"])
-    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
-    status = run_git(["status", "--porcelain"])
+    head_raw = run_git(["rev-parse", "HEAD"])
+    branch_raw = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status_raw = run_git(["status", "--porcelain"])
     return {
-        "git_head": head,
-        "git_branch": branch,
-        "git_dirty": None if status is None else bool(status),
+        "git_head": head_raw.strip() if head_raw is not None else None,
+        "git_branch": branch_raw.strip() if branch_raw is not None else None,
+        "git_dirty": None if status_raw is None else bool(status_raw.strip()),
+        # Exact measurement inputs for provenance (#08): raw byte counts and the
+        # unstripped git outputs, side by side with the display values above.
+        "git_head_bytes": len(head_raw.encode("utf-8")) if head_raw is not None else None,
+        "git_branch_bytes": len(branch_raw.encode("utf-8")) if branch_raw is not None else None,
+        "git_status_bytes": len(status_raw.encode("utf-8")) if status_raw is not None else None,
+        "git_status_raw": status_raw,
     }
 
 
@@ -182,6 +190,13 @@ class CognitiveHarnessAlgorithm(Algorithm):
         stop_detail = None
         candidate_hashes = {}
         block_duplicate_submissions = bool(self.cfg.algorithm.get("block_duplicate_submissions", self.cfg.algorithm.get("python_workspace", True)))
+        # Calibration runs (#18) re-measure identical artifacts deliberately: an explicit opt-in
+        # switch disables the cross-unit duplicate relaxation gates below. Nothing implicit.
+        calibration_mode = bool(self.cfg.algorithm.get("calibration", False))
+        raw_max_duplicates = self.cfg.algorithm.get("max_consecutive_duplicates", 3 if block_duplicate_submissions else None)
+        max_consecutive_duplicates = None if raw_max_duplicates is None else max(1, int(raw_max_duplicates))
+        if calibration_mode and "max_consecutive_duplicates" not in self.cfg.algorithm:
+            max_consecutive_duplicates = None  # duplicate_observed is recorded; the run is not stopped
         artifact_scores: dict[str, list[float]] = {}
         started_at = time.monotonic()
         configured_wall_seconds = self.cfg.algorithm.get("max_wall_seconds")
@@ -227,8 +242,17 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "evolution_arm": evolution_arm,
             "iterations": iterations,
             "paired_evaluation": paired_evaluation,
+            "calibration_mode": calibration_mode,
             "max_tokens": self.cfg.llm.get("max_tokens"),
             "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        # Measurement conditions travel beside the run identity (#08): baseline scores and
+        # thresholds are recorded as data, never as hardcoded noise cutoffs in the evaluator.
+        run_meta["measurement_conditions"] = {
+            "paired_evaluation": paired_evaluation,
+            "block_duplicate_submissions": block_duplicate_submissions,
+            "max_consecutive_duplicates": max_consecutive_duplicates,
+            "target_score": target_score,
         }
         (output / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
         print(json.dumps({"kind": "run_meta", **run_meta}, ensure_ascii=False))
@@ -305,8 +329,6 @@ class CognitiveHarnessAlgorithm(Algorithm):
             return result, metrics, comparison
 
         max_consecutive_failures = max(1, int(self.cfg.algorithm.get("max_consecutive_failures", 3)))
-        raw_max_duplicates = self.cfg.algorithm.get("max_consecutive_duplicates", 3 if block_duplicate_submissions else None)
-        max_consecutive_duplicates = None if raw_max_duplicates is None else max(1, int(raw_max_duplicates))
         consecutive_failures = 0
         consecutive_duplicates = 0
         last_duplicate_of: str | None = None
@@ -366,7 +388,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "reasoning_projection": reasoning_projection, "max_turns": max_turns,
                     "allow_consult": controls.get("allowConsult", True),
                     "allow_agent_stop": allow_agent_stop,
-                    **({"evaluated_artifact_hashes": dict(candidate_hashes)} if block_duplicate_submissions and candidate_hashes else {}),
+                    **({"evaluated_artifact_hashes": dict(candidate_hashes)} if block_duplicate_submissions and candidate_hashes and not calibration_mode else {}),
                     **({"target_score": target_score} if target_score is not None else {}),
                     **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
                     **prime,
@@ -508,7 +530,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     parent.read_text(encoding="utf-8").splitlines(keepends=True),
                     candidate.read_text(encoding="utf-8").splitlines(keepends=True),
                     fromfile=parent.name, tofile=candidate.name))
-            event = {"submission": proposal.get("submission"), "process_request_id": proposal.get("process_request_id"), "sha256": candidate_hash, **({"duplicate_of": duplicate_of} if duplicate_of else {}), "metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
+            event = {"submission": proposal.get("submission"), "process_request_id": proposal.get("process_request_id"), "sha256": candidate_hash, **({"duplicate_of": duplicate_of} if duplicate_of else {}), "candidate_bytes": len(candidate_bytes), "metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
                      "evaluation_source": "precheck_rejection" if precheck_rejection else "infra_fault" if precheck_fault else "evaluator",
                      "validation_diagnostic": precheck_rejection or precheck_fault or diagnostic, "precheck_checks": precheck_checks, "precheck_request_id": precheck_request_id, "paired": comparison,
@@ -516,6 +538,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                      "score": None if precheck_rejection else score if math.isfinite(score) else None,
                      "best_score": best_score, "improved": improved,
                      "score_record_improved": score_record_improved, "same_artifact_scores": same_artifact_scores, "model_calls": model_calls,
+                     **({"duplicate_observed": True} if calibration_mode and duplicate_of is not None else {}),
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
                      "components_used": proposal.get("used") if index else [],

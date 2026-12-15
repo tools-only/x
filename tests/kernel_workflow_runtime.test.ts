@@ -720,3 +720,34 @@ test("the workflow lifecycle timer follows the request's model budget instead of
   // A host that sends no budget keeps the previous conservative allowance.
   assert.equal(core.workflowBudgetMs(), 120_000);
 });
+
+test("the workflow lifecycle timer covers a full retry chain within each turn", () => {
+  // Each attempt of a model call can run the full timeoutMs before the host retries,
+  // so one turn's worst case is timeoutMs * (retries + 1). With timeoutMs=300000,
+  // retries=3 and maxTurns=4, the old formula (perCall * turns + slack) was less than
+  // a single turn's retry chain (4 * 300000 = 1,200,000), so one retry chain alone
+  // consumed 95% of the 1,260,000 ms budget and later turns were always cut off.
+  const retried = core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3, maxTurns: 4 });
+  assert.equal(retried, 300_000 * 4 * 4 + 60_000);
+  const legacy = 300_000 * 4 + 60_000; // old formula without the retry factor
+  assert.ok(retried > legacy, "budget must exceed the old formula because one full retry chain (4 x 300000) already used 95% of it");
+  assert.ok(retried > 4 * 300_000, "budget must cover one complete maxTurns turn retry chain without exhausting the whole allowance");
+});
+
+test("the workflow lifecycle timer ignores the retry factor unless retries are positive", () => {
+  // Missing, null, and zero retries all mean one attempt per call: identical to the old behavior.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, maxTurns: 4 }), 300_000 * 4 + 60_000);
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: null, maxTurns: 4 }), 300_000 * 4 + 60_000);
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 0, maxTurns: 4 }), 300_000 * 4 + 60_000);
+});
+
+test("the workflow lifecycle timer keeps its infinity, wall-bound, and default-turn semantics", () => {
+  // An unbounded per-call budget means no timer regardless of the retry factor.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: null, retries: 3, maxTurns: 4 }), Infinity);
+  // A finite remaining wall budget is still the outer bound.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3, maxTurns: 4, maxWallMs: 90_000, elapsedMs: 30_000 }), 60_000);
+  // The wall floor keeps the workflow failing on its own terms.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3, maxTurns: 4, maxWallMs: 10_000, elapsedMs: 30_000 }), 1_000);
+  // maxTurns defaults to 1 even with retries.
+  assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3 }), 300_000 * 4 + 60_000);
+});

@@ -139,6 +139,7 @@ class FrontierAdapter implements DomainAdapter {
       failureSignature: feedback.valid === false && !isPrecheckEvidence(source) && source !== "infra_fault"
         ? normalizeFailureSignature(feedback.validation_diagnostic) : undefined,
       domainFacts: { proposalRequestId: feedback.process_request_id, precheckRequestId: feedback.precheck_request_id,
+        artifactRef: typeof feedback.submission?.ref === "string" ? feedback.submission.ref : undefined,
         ...(isPrecheckEvidence(source) ? { precheckSource: source } : {}),
         ...(source === "infra_fault" ? { precheckFault: String(feedback.validation_diagnostic ?? "") } : {}) } };
   }
@@ -194,7 +195,7 @@ await serveHost<FrontierRequest>({
       throw Error("invalid Frontier policy controls");
   },
   candidateFormat: request => (request.python_workspace
-    ? 'Candidate JSON: {"submit_scratch":{"path":"relative_filename","sha256":"64 lowercase hex characters"}} submits a UTF-8 file from /scratch. When candidate bytes already exist there, submit that file reference instead of regenerating the source. Compute hashlib.sha256(Path("/scratch/relative_filename").read_bytes()).hexdigest() in the writing or validation cell, and re-verify it in the same turn you submit: hashes recorded earlier go stale when you overwrite files in /scratch. Do not print the full file merely to transfer it. Maximum size 1 MiB. The hash proves byte identity, not correctness. Otherwise, '
+    ? 'Candidate JSON: {"artifact_ref":"host-issued ref"} cites the artifact ref the host issued for unchanged candidate bytes (shown in receipts and feedback as submission.ref) without re-sending the source; {"submit_scratch":{"path":"relative_filename","sha256":"64 lowercase hex characters"}} submits a UTF-8 file from /scratch instead — compute hashlib.sha256(Path("/scratch/relative_filename").read_bytes()).hexdigest() in the writing or validation cell, and re-verify it in the same turn you submit: hashes recorded earlier go stale when you overwrite files in /scratch. Do not print the full file merely to transfer it. Maximum size 1 MiB. Otherwise, '
     : 'Candidate JSON: ') + (request.edit_mode === "patch" ? '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} for ordered edits.'
       : '{"edits":[{"find":"exact unique source text","replace":"replacement text"}]} or {"code":"complete replacement program"}.') + ' An optional decision string carries the hypothesis. Return the submission as a top-level JSON object without "action".',
   normalizeCandidate(request, output) {
@@ -251,7 +252,7 @@ await serveHost<FrontierRequest>({
       output.code = code;
     }
     if (request.edit_mode === "patch" && output.submit_scratch === undefined && !Array.isArray(output.edits)) throw Error("patch mode requires edits");
-    if (typeof output.code !== "string" || !output.code.trim()) throw Error("candidate code missing");
+    if (output.artifact_ref === undefined && (typeof output.code !== "string" || !output.code.trim())) throw Error("candidate code missing");
   },
   workspaceInstructions: 'Persistent Python: {"action":{"op":"python_eval","code":"..."}} analyzes candidate_code, public_metrics and evaluated_history. Variables survive turns. last_failed_cell holds {code,error} for the latest failed Python cell (null after kernel restart); inspect or locally repair that code without regenerating it. Define @tool(scope="local"|"run", layer="L1".."L5", role="digest"|"checker"|"preflight") on a one-argument JSON function to publish and mount it. Imports must be in the same cell; scratch globals cannot be tool dependencies. /scratch is the only persistent writable workspace. candidate_code, public_metrics and evaluated_history are refreshed public copies. failed_candidate_code is the exact latest failed submission (null when absent); latest_failure carries its public diagnostic. The failed source may differ from candidate_code, the current edit base. Evaluator scripts and host baseline paths are not mounted. Published tools survive kernel restart; scratch variables do not. Tools are callable in Python or run_tool. A role="checker" or role="preflight" tool receives {code} and returns {ok:boolean,error?:string}; it runs automatically before submissions unless a policy explicitly overrides precheckTools or deselects the tool. A role="digest" tool receives {raw,sequence,receipt?} on inputs and receipts and returns a JSON object automatically injected into the settled state digest. Retire a tool or remove its role to stop automatic hooks.\n',
   wslDistro: process.env.FRONTIER_CHECK_WSL_DISTRO,

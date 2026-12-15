@@ -663,9 +663,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
                 self.assertEqual(response.returncode,0,response.stderr)
                 result=json.loads(response.stdout)
                 instructions = requests[0]["messages"][0]["content"]
-                self.assertLess(instructions.index('Candidate JSON: {"submit_scratch"'), instructions.index('{"edits"'))
+                self.assertLess(instructions.index('Candidate JSON: {"artifact_ref"'), instructions.index('{"edits"'))
+                self.assertLess(instructions.index('{"submit_scratch"'), instructions.index('{"edits"'))
                 self.assertIn("Do not print the full file merely to transfer it", instructions)
-                self.assertIn("Submit the scratch file reference and byte hash", requests[1]["messages"][-1]["content"])
+                self.assertIn("Cite the host-issued artifact ref", requests[1]["messages"][-1]["content"])
                 self.assertEqual(result["code"].encode("utf-8"),raw)
                 self.assertEqual(result["submission"]["sha256"],digest)
                 self.assertEqual(result["submission"]["validation"],"hash_matched")
