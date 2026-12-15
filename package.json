@@ -3,7 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check:boundaries": "node tools/check_core_boundaries.mjs"
+    "check:boundaries": "node tools/check_core_boundaries.mjs",
+    "test:ts": "node --experimental-transform-types --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "test:py": "python -m pytest",
+    "check": "npm run check:boundaries && npm run test:ts && npm run test:py"
   },
   "dependencies": {
     "@antonz/python-wasi": "3.12.0",
