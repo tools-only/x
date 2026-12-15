@@ -17,7 +17,9 @@ export const METHOD_SKILL_BODY = `A default way to plan, offered as guidance the
 3. When two explanations still fit the observations and the next move would not separate them, say so and pick a move that would — but a cheap decisive action beats an elaborate comparison that learns the same thing.
 4. Say what you expect from a step in one line, in your own words. When the result surprises you, that is evidence: revise the explanation and learn from it the same way you learn from failures.
 5. Learn from successes and surprises, not only from the latest failure: when a step works, note why, so the next plan starts from what is already known.
-6. Work that serves one question may end when the question is answered; keeping a method is a choice, not an obligation.`;
+6. Work that serves one question may end when the question is answered; keeping a method is a choice, not an obligation.
+7. When a high-upside path exceeds one turn's local budget, leave a small reproducible WIP artifact or isolating micro-test in the workspace and continue from it on the next opportunity instead of restarting from scratch.
+8. Treat published memory and skill entries as falsifiable priors bounded by remaining budget: do not spend repeated evaluation slots re-confirming the same unchanged hypothesis when the outcome will not change the next move; narrow or retire any rule that stalls exploration.`;
 
 /** Idempotent: seeds only when this skill never existed, so retire/revise verdicts survive restarts. */
 export function seedMethodSkill(store: LayeredComponents): Component | undefined {

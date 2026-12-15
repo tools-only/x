@@ -2336,7 +2336,7 @@ test("wall time budget exhaustion keeps its message and carries the wall budget 
   } finally { server.close(); }
 });
 
-test("reasoning cap: explicit max_reasoning_chars wins; default stays 20000 evolve / 32000 propose", async () => {
+test("reasoning cap: explicit max_reasoning_chars wins; default stays 20000 evolve / 48000 propose", async () => {
   // The cap is selected inside runRequest; expose it through the recorded decision facts
   // (the reasoning_budget_cap trace row only fires on a capped reply) by probing the
   // trace rows the runtime always writes: kind "request" rows carry the cap indirectly
@@ -2375,6 +2375,20 @@ test("reasoning cap: explicit max_reasoning_chars wins; default stays 20000 evol
   const capDefault = traceDefault.find(row => row.kind === "reasoning_budget_cap");
   assert.ok(capDefault);
   assert.equal(capDefault.max_reasoning_chars, 20000, "evolve default cap must stay 20000");
+
+  const rootProposeDefault = mkdtempSync(join(tmpdir(), "reasoning-cap-propose-default-"));
+  await capServer(rootProposeDefault, "propose");
+  const traceProposeDefault = readFileSync(join(rootProposeDefault, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const capProposeDefault = traceProposeDefault.find(row => row.kind === "reasoning_budget_cap");
+  assert.ok(capProposeDefault, "capped propose reply must record reasoning_budget_cap");
+  assert.equal(capProposeDefault.max_reasoning_chars, 48000, "propose default cap is calibrated to 48000");
+
+  const rootProposeExplicit = mkdtempSync(join(tmpdir(), "reasoning-cap-propose-explicit-"));
+  await capServer(rootProposeExplicit, "propose", 1234);
+  const traceProposeExplicit = readFileSync(join(rootProposeExplicit, "harness", "model-trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const capProposeExplicit = traceProposeExplicit.find(row => row.kind === "reasoning_budget_cap");
+  assert.ok(capProposeExplicit);
+  assert.equal(capProposeExplicit.max_reasoning_chars, 1234, "explicit propose override wins");
 });
 
 test("W3-1: direct run_skill and consult produce invocations > 0 and components_used while passive reads stay invocations = 0", async () => {
@@ -2503,6 +2517,140 @@ test("W3-4: evolve missing metadata returns actionable per-field recovery guidan
     assert.match(retryMsg, /use_when \(when the model should reach for it\)/);
     assert.match(retryMsg, /expectation \(what observable outcome it predicts\)/);
   } finally {
+    server.close();
+  }
+});
+
+test("Cut 1: evolve partial batch applies valid memory and skill while returning only the failing dry-run tool for repair", async () => {
+  const root = mkdtempSync(join(tmpdir(), "evolve-partial-"));
+  mkdirSync(join(root, "harness"), { recursive: true });
+  writeFileSync(join(root, "harness", "events.jsonl"), [
+    { seq: 1, ts: new Date().toISOString(), unitId: 1, actor: "task", kind: "input", payload: { artifact: "1+1" } },
+    { seq: 2, ts: new Date().toISOString(), unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { valid: true, summary: "ok" } },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const prompts: Array<Array<{ role: string; content: string }>> = [];
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    prompts.push(JSON.parse(body).messages);
+    calls++;
+    const content = calls === 1
+      ? JSON.stringify({ changes: [
+        { op: "add", kind: "memory", name: "sha256_submetric_law", body: "Compare hard submetrics before trusting totals.", layer: "L2",
+          rationale: "Keep a verified submetric law for later attempts", use_when: "when totals improve but a submetric regresses", expectation: "the next candidate checks the submetric first" },
+        { op: "add", kind: "skill", name: "small_stream_first", summary: "Stream small inputs before large ones.", body: "Measure small streams first.", layer: "L3",
+          rationale: "Capture an effective ordering for later attempts", use_when: "when streaming input processing starts", expectation: "small streams are measured before large ones" },
+        { op: "add", kind: "tool", name: "sha256_hotpath_check", role: "invariant", body: "def sha256_hotpath_check(args):\n    return {'ok': False}", layer: "L1",
+          rationale: "Check a suspected hotpath invariant", use_when: "when a candidate claims hotpath progress", expectation: "the check accepts historical valid artifacts" },
+      ] })
+      : JSON.stringify({ changes: [] });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "evolve", task: "optimize", history: "", model: "scripted", max_tokens: 1024,
+      max_turns: 3, remaining_model_calls: 6, python_workspace: true, seed_method_skill: false,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      feedback: { valid: true, score: 1 },
+      pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(calls, 2);
+    const store = new LayeredComponents(join(root, "harness", "components"));
+    assert.equal(store.current("memory", "sha256_submetric_law")?.version, 1);
+    assert.equal(store.current("skill", "small_stream_first")?.version, 1);
+    assert.equal(store.current("tool", "sha256_hotpath_check"), undefined);
+    assert.deepEqual(out.applied.map((entry: { kind: string; name: string }) => `${entry.kind}/${entry.name}`),
+      ["memory/sha256_submetric_law", "skill/small_stream_first"]);
+    const repairText = prompts[1].filter(message => message.role === "user").map(message => message.content).join("\n");
+    assert.match(repairText, /Applied: \[0\] memory\/sha256_submetric_law@v1, \[1\] skill\/small_stream_first@v1/);
+    assert.match(repairText, /Rejected\/repairable: \[2\] add tool\/sha256_hotpath_check: dry-run rejected tool\/sha256_hotpath_check/);
+  } finally {
+    server.close();
+  }
+});
+
+test("Cut 2/3: propose context reports scratch WIP files, iterations_remaining, and consecutive duplicate or unchanged submissions", async () => {
+  const runPropose = async (root: string) => {
+    const seen: string[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      seen.push(...(payload.messages as Array<{ role: string; content: string }>).filter(m => m.role === "user").map(m => m.content));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"int main(){return 0;}","decision":"Keep valid output."}' } }] }));
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const history = [
+        '{"iteration":1,"valid":true,"score":1}',
+        '{"iteration":2,"valid":true,"duplicate_of":1}',
+        '{"iteration":3,"valid":true,"unchanged":true}',
+      ].join("\n");
+      const out = await invokeRuntime({
+        root, op: "propose", task: "Improve a program", code: "int main(){return 0;}", history,
+        model: "scripted", max_tokens: 256, max_turns: 1, remaining_model_calls: 2,
+        python_workspace: true, seed_method_skill: false,
+        pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      });
+      assert.equal(out.runtime_error, undefined);
+      return seen.join("\n");
+    } finally {
+      server.close();
+    }
+  };
+  const populated = mkdtempSync(join(tmpdir(), "propose-facts-populated-"));
+  mkdirSync(join(populated, "harness", "python-scratch"), { recursive: true });
+  writeFileSync(join(populated, "harness", "python-scratch", "wip_shani.cpp"), "// wip artifact\n");
+  writeFileSync(join(populated, "harness", "python-scratch", "micro_test.py"), "print(1)\n");
+  const populatedText = await runPropose(populated);
+  assert.match(populatedText, /iterations_remaining=3/);
+  assert.match(populatedText, /consecutive_unchanged_or_duplicate_submissions=2/);
+  assert.match(populatedText, /scratch_files=micro_test\.py \(9 B\), wip_shani\.cpp \(16 B\)/);
+  const empty = mkdtempSync(join(tmpdir(), "propose-facts-empty-"));
+  const emptyText = await runPropose(empty);
+  assert.match(emptyText, /scratch_files=\(none\)/);
+});
+
+test("Cut 4: stalled SSE stream after first chunk trips idle watchdog and retries cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "idle-watchdog-"));
+  let calls = 0;
+  const stalledResponses: Array<import("node:http").ServerResponse> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls++;
+    if (calls === 1) {
+      stalledResponses.push(res);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"int main(){return 0;}","decision":"Recovered after idle timeout."}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const started = Date.now();
+    const out = await invokeRuntime({
+      root, op: "propose", task: "Improve a program", code: "int main(){return 0;}", history: "",
+      model: "scripted", max_tokens: 256, max_turns: 1, remaining_model_calls: 4,
+      timeout_ms: null, stream_idle_timeout_ms: 150, retries: 1, retry_delay_ms: 0,
+      seed_method_skill: false,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(calls, 2, "idle stream must fail fast and retry");
+    assert.ok(elapsed < 5000, `idle watchdog should abort far sooner than 120s default (elapsed=${elapsed}ms)`);
+  } finally {
+    for (const res of stalledResponses) res.destroy();
+    server.closeAllConnections?.();
     server.close();
   }
 });

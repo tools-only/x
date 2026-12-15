@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { readScratchSubmission } from "../integrations/frontier_engineering/scratch_submission.ts";
+import { readScratchSubmission, scratchFileInventory } from "../integrations/frontier_engineering/scratch_submission.ts";
 
 test("scratch submission returns the hashed UTF-8 bytes and rejects escapes and mismatches", () => {
   const root = mkdtempSync(join(tmpdir(), "scratch-submit-"));
@@ -126,5 +126,21 @@ test("hash mismatch keeps rich structured rejection without weakening", () => {
       assert.equal((error as { code?: string }).code, "scratch_hash_mismatch");
       assert.equal((error as { recoverable?: boolean }).recoverable, true);
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test("scratchFileInventory lists regular /scratch files with byte sizes and reports empty workspaces cleanly", () => {
+  const root = mkdtempSync(join(tmpdir(), "scratch-inventory-"));
+  try {
+    assert.equal(scratchFileInventory(root), "(none)");
+    const scratch = join(root, "harness", "python-scratch");
+    mkdirSync(scratch, { recursive: true });
+    assert.equal(scratchFileInventory(root), "(none)");
+    writeFileSync(join(scratch, "wip_shani.cpp"), "// wip artifact\n");
+    writeFileSync(join(scratch, "micro_test.py"), "print(1)\n");
+    mkdirSync(join(scratch, "nested"));
+    writeFileSync(join(scratch, "nested", "ignored.cpp"), "ignored");
+    assert.equal(scratchFileInventory(root), "micro_test.py (9 B), wip_shani.cpp (16 B)");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

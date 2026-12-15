@@ -129,8 +129,11 @@ function detectUnverifiedCompletionClaim(body: string, summary?: string): string
 }
 
 export class EvolutionGate {
-  private readonly batchDryRunProofs = new Map<string, ProofResult>();
-  constructor(private readonly store: LayeredComponents, private readonly options: EvolutionGateOptions) {}
+  private readonly batchDryRunProofs: Map<string, ProofResult>;
+  constructor(private readonly store: LayeredComponents, private readonly options: EvolutionGateOptions,
+    sharedProofs?: Map<string, ProofResult>) {
+    this.batchDryRunProofs = sharedProofs ?? new Map<string, ProofResult>();
+  }
 
   publishWorkspace(request: WorkspaceToolRequest, runtime: TaskPythonRuntime = taskPythonRuntimeIdentity()) {
     return this.publish(workspaceToolCandidate(request, { runtime }));
@@ -246,11 +249,33 @@ export class EvolutionGate {
   async applyChanges(changes: unknown[]): Promise<Array<{ item: Component; unchanged: boolean }>> {
     if (!changes.length) return [];
     return this.store.transaction(async staged => {
-      const gate = new EvolutionGate(staged, this.options);
+      const gate = new EvolutionGate(staged, this.options, this.batchDryRunProofs);
       const results: Array<{ item: Component; unchanged: boolean }> = [];
       for (const raw of changes) results.push(await this.applyOneChange(staged, gate, raw));
       return results;
     });
+  }
+
+  /** Validate each item independently and commit valid entries immediately; invalid siblings stay repairable. */
+  async applyChangesPartial(changes: unknown[]): Promise<{
+    applied: Array<{ index: number; item: Component; unchanged: boolean }>;
+    issues: ChangeValidationIssue[];
+  }> {
+    const applied: Array<{ index: number; item: Component; unchanged: boolean }> = [];
+    const issues: ChangeValidationIssue[] = [];
+    for (let index = 0; index < changes.length; index++) {
+      const raw = changes[index];
+      try {
+        const result = await this.store.transaction(async staged => {
+          const gate = new EvolutionGate(staged, this.options, this.batchDryRunProofs);
+          return await this.applyOneChange(staged, gate, raw);
+        });
+        applied.push({ index, ...result });
+      } catch (error) {
+        issues.push({ index, ...describeRawChange(raw), error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { applied, issues };
   }
 
   async publish(candidate: PublishCandidate): Promise<{ item: Component; unchanged: boolean }> {

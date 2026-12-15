@@ -3858,7 +3858,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             self.assertTrue(propose_payload["python_workspace"])
             self.assertTrue(propose_payload["reasoning_projection"])
             self.assertEqual(propose_payload["max_turns"], 6)
-            self.assertEqual(propose_payload["max_reasoning_chars"], 32000)
+            self.assertEqual(propose_payload["max_reasoning_chars"], 48000)
             self.assertTrue(propose_payload["allow_consult"])
             self.assertFalse(propose_payload["allow_agent_stop"])
             settle_payload = next(p for p in seen if p["op"] == "settle")

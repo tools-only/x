@@ -384,7 +384,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "context_window_tokens": int(self.cfg.llm.get("context_window_tokens", 102400)),
                     "temperature": float(self.cfg.llm.get("temperature", 0.7)),
                     "reasoning_effort": self.cfg.llm.get("propose_reasoning_effort", self.cfg.llm.get("reasoning_effort")),
-                    "max_reasoning_chars": self.cfg.algorithm.get("propose_max_reasoning_chars", 32000),
+                    "max_reasoning_chars": self.cfg.algorithm.get("propose_max_reasoning_chars", 48000),
                     "json_response": bool(self.cfg.llm.get("json_response", False)),
                     "timeout_ms": None if self.cfg.llm.get("timeout", 60) is None else int(float(self.cfg.llm.get("timeout", 60)) * 1000),
                     "retries": int(self.cfg.llm.get("retries", 3)),

@@ -420,6 +420,13 @@ export function createSelfEvolutionSystem(options: {
     async applyChanges(changes: unknown[]) {
       return (await gate.applyChanges(changes)).map(recordPublication);
     },
+    async applyChangesPartial(changes: unknown[]) {
+      const partial = await gate.applyChangesPartial(changes);
+      return {
+        applied: partial.applied.map(entry => ({ index: entry.index, item: recordPublication({ item: entry.item, unchanged: entry.unchanged }), unchanged: entry.unchanged })),
+        issues: partial.issues,
+      };
+    },
     publishWorkspace(request: WorkspaceToolRequest, runtime?: TaskPythonRuntime) { return system.publish(workspaceToolCandidate(request, { runtime })); },
     input(raw: unknown) { return automatic(raw, append(options.adapter.onInput(raw)), false); },
     receipt(raw: unknown) { return automatic(raw, append(options.adapter.onReceipt(raw)), true); },

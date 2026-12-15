@@ -48,6 +48,7 @@ export type ServeRequest = {
   json_response?: boolean;
   temperature?: number;
   timeout_ms?: number | null;
+  stream_idle_timeout_ms?: number | null;
   retries?: number;
   retry_delay_ms?: number;
   reasoning_projection?: boolean;
@@ -257,6 +258,7 @@ export type ServeHostOptions<Request extends ServeRequest = ServeRequest> = {
   additionalEvidence?(request: Request): Record<string, Array<Record<string, unknown>>>;
   checkerInputHint?(request: Request, name: string): string;
   baselineScore?(request: Request): number | undefined;
+  proposeFacts?(request: Request): string | string[];
   wslDistro?: string;
 };
 
@@ -266,13 +268,13 @@ const HOLLOW_TRIVIAL_VALUES = new Set(["", "ok", "done", "success", "true", "fal
 
 /** Single source of truth for the reasoning character cap (#16).
  *  Explicit `max_reasoning_chars` wins when it is a positive number;
- *  otherwise the safe per-operation defaults apply (evolve 20000, everything else 32000).
+ *  otherwise the safe per-operation defaults apply (evolve 20000, propose 48000).
  *  Both former hardcoded sites (:1326 cap selection, :1930 reasoning_budget_cap trace) call this. */
 function reasoningCharCap(request: Pick<ServeRequest, "max_reasoning_chars" | "op">): number {
   if (typeof request.max_reasoning_chars === "number" && request.max_reasoning_chars > 0) {
     return request.max_reasoning_chars;
   }
-  return request.op === "evolve" ? 20000 : 32000;
+  return request.op === "evolve" ? 20000 : 48000;
 }
 
 /** Structured budget-exhaustion error (#17): the human message stays byte-identical
@@ -1377,6 +1379,8 @@ const compactHistory = request.op === "propose"
   ? compactEvaluatedHistory(request.history, request.feedback as Record<string, unknown> | undefined, publicHistory.length > 0 ? publicHistory : undefined)
   : "";
 const sameArtifactFeedback = request.feedback?.same_artifact_scores as { observations?: number; min?: number; max?: number } | undefined;
+const rawProposeFacts = request.op === "propose" && options.proposeFacts ? options.proposeFacts(request) : [];
+const proposeExtraFacts = (Array.isArray(rawProposeFacts) ? rawProposeFacts : [rawProposeFacts]).filter((fact): fact is string => typeof fact === "string" && fact.length > 0);
 const proposeSessionProgress = [
   `pass=${state.pass ?? 0}/${(settlement as any)?.result?.max_iterations ?? loop.max_iterations ?? 3}`,
   `no_progress_streak=${state.noProgress ?? 0}`,
@@ -1388,6 +1392,7 @@ const proposeSessionProgress = [
   `child_cost=null`,
   ...(sameArtifactFeedback && typeof sameArtifactFeedback.observations === "number" && sameArtifactFeedback.observations >= 2
     ? [`same_artifact_scores=${JSON.stringify(sameArtifactFeedback)}`] : []),
+  ...proposeExtraFacts,
 ].join("; ");
 let user = request.op === "propose"
   ? `Task:
@@ -1607,7 +1612,10 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
       const url = new URL(`${apiBase}/chat/completions`);
       const transport = url.protocol === "https:" ? https : url.protocol === "http:" ? http : undefined;
       if (!transport) throw new Error(`unsupported model API protocol: ${url.protocol}`);
-      const timeoutMs = Math.min(scope === "compaction" ? 60000 : request.timeout_ms === null ? Infinity : request.timeout_ms ?? (request.op === "evolve" ? 300000 : 60000), wallLeft);
+      const defaultTimeoutMs = scope === "compaction" ? 60000 : 300000;
+      const configuredTimeoutMs = typeof request.timeout_ms === "number" && request.timeout_ms > 0 ? request.timeout_ms : defaultTimeoutMs;
+      const timeoutMs = Math.min(configuredTimeoutMs, wallLeft);
+      const idleTimeoutMs = Math.min(timeoutMs, typeof request.stream_idle_timeout_ms === "number" && request.stream_idle_timeout_ms > 0 ? request.stream_idle_timeout_ms : 120000);
       const body = JSON.stringify({ model: request.model, messages: wireInput, stream: true,
           ...(scope === "consult" && offerPython ? { tools: [{ type: "function", function: {
             name: "python_eval", description: "Request one isolated read-only Python check; the host returns its receipt.",
@@ -1619,7 +1627,28 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
           ...(request.json_response && scope === owner ? { response_format: { type: "json_object" } } : {}) });
       response = await new Promise((resolve, reject) => {
         let settled = false;
-        const req = transport.request(url, { method: "POST", agent: false, signal, headers: {
+        let done = false;
+        let idleTimer: NodeJS.Timeout | undefined;
+        let timer: NodeJS.Timeout | undefined;
+        const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
+        let req: ReturnType<typeof transport.request>;
+        const finish = (value: { status: number; text: string }) => {
+          if (settled) return;
+          settled = true;
+          done = true;
+          clearTimeout(timer);
+          clearIdle();
+          resolve(value);
+        };
+        const fail = (error: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearIdle();
+          reject(error);
+          req?.destroy();
+        };
+        req = transport.request(url, { method: "POST", agent: false, signal, headers: {
           "Content-Type": "application/json", Authorization: `Bearer ${process.env.COGNITIVE_MODEL_API_KEY ?? ""}`,
           "Content-Length": Buffer.byteLength(body),
           Connection: "close",
@@ -1631,24 +1660,21 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
           tracePhase("response_headers");
           const message: Partial<ModelMessage> = {};
           const streamedCalls = new Map<number, ConsultToolCall>();
-          let pending = "", finishReason: string | undefined, streamUsage: unknown, done = false, received = false;
-          const finish = (value: { status: number; text: string }) => {
-            if (settled) return;
-            settled = true;
-            done = true;
-            clearTimeout(timer);
-            resolve(value);
+          let pending = "", finishReason: string | undefined, streamUsage: unknown, received = false;
+          const armIdle = () => {
+            clearIdle();
+            if (settled || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
+            idleTimer = setTimeout(() => {
+              const error = new Error(`model stream idle for ${idleTimeoutMs}ms without data`);
+              error.name = "TimeoutError";
+              fail(error);
+            }, idleTimeoutMs);
           };
-          function fail(error: Error) {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            reject(error);
-            req.destroy();
-          }
+          armIdle();
           res.setEncoding("utf8");
           res.on("error", fail);
           res.on("data", (chunk: string) => {
+            armIdle();
             if (!received) { received = true; tracePhase("response_first_byte"); }
             pending += chunk;
             if (!streaming || done) return;
@@ -1705,17 +1731,19 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
           });
           res.on("end", () => {
             clearTimeout(timer);
+            clearIdle();
             if (streaming && !done) { fail(Error("model stream ended before [DONE]")); return; }
             if (!streaming) finish({ status, text: pending });
           });
         });
-        const timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
+        timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
           const error = new Error(`model request timed out after ${timeoutMs}ms`);
           error.name = "TimeoutError";
-          req.destroy(error);
+          fail(error);
         }, timeoutMs) : undefined;
         req.on("error", error => {
           clearTimeout(timer);
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
           if (!settled) { settled = true; reject(error); }
         });
         req.end(body);
@@ -1850,9 +1878,11 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
 }
 type HandoffChange = NonNullable<typeof state.lastEvolutionHandoff>["changes"][number];
 const evolveHandoffChanges: HandoffChange[] = [];
+const evolveAppliedChanges: Array<{ kind: Component["kind"]; name: string; version: number; retired?: boolean }> = [];
+let evolveRepairFailedRaw: unknown[] | undefined;
 const boundedMeta = (value: unknown, limit: number) =>
   typeof value === "string" && value.trim() ? value.trim().slice(0, limit) : undefined;
-async function applyComponentChanges(changes: unknown[]) {
+function collectChangeMeta(changes: unknown[]) {
   const changeMeta = new Map<string, { rationale?: string; useWhen?: string; expectation?: string }>();
   for (const raw of changes) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
@@ -1864,12 +1894,20 @@ async function applyComponentChanges(changes: unknown[]) {
       if (rationale || useWhen || expectation) changeMeta.set(`${entry.kind}:${entry.name}`, { rationale, useWhen, expectation });
     }
   }
-  const published = await evolutionSystem.applyChanges(changes);
+  return changeMeta;
+}
+function recordPublishedComponents(published: Array<{ kind: Component["kind"]; name: string; version: number; retired?: boolean; summary?: string; _host?: Component["_host"] }>, changeSource: unknown[]) {
+  const changeMeta = collectChangeMeta(changeSource);
   const applied = published.map(({ kind, name, version, retired }) => ({ kind, name, version, ...(retired ? { retired: true } : {}) }));
   if (request.op === "evolve") {
+    for (const entry of applied) {
+      const index = evolveAppliedChanges.findIndex(existing => existing.kind === entry.kind && existing.name === entry.name);
+      if (index >= 0) evolveAppliedChanges[index] = entry;
+      else evolveAppliedChanges.push(entry);
+    }
     for (const item of published) {
       const meta = changeMeta.get(`${item.kind}:${item.name}`);
-      evolveHandoffChanges.push({
+      const change: HandoffChange = {
         kind: item.kind, name: item.name, version: item.version,
         ...(item._host?.auto_scope?.role ? { role: String(item._host.auto_scope.role) } : {}),
         summary: item.summary ?? "",
@@ -1877,7 +1915,10 @@ async function applyComponentChanges(changes: unknown[]) {
         ...(meta?.useWhen ? { useWhen: meta.useWhen } : {}),
         ...(meta?.expectation ? { expectation: meta.expectation } : {}),
         ...(item.retired ? { retired: true } : {}),
-      });
+      };
+      const index = evolveHandoffChanges.findIndex(existing => existing.kind === change.kind && existing.name === change.name && existing.version === change.version);
+      if (index >= 0) evolveHandoffChanges[index] = change;
+      else evolveHandoffChanges.push(change);
     }
   }
   evolutionSystem.activate();
@@ -1888,6 +1929,10 @@ async function applyComponentChanges(changes: unknown[]) {
   recordProcess({ type: "publication", components: applied });
   writeFileSync(statePath, JSON.stringify(state));
   return { applied, nextLoop };
+}
+async function applyComponentChanges(changes: unknown[]) {
+  const published = await evolutionSystem.applyChanges(changes);
+  return recordPublishedComponents(published, changes);
 }
 async function runConsultSlice(opts: {
   name: string;
@@ -2297,15 +2342,20 @@ async function executeModelTurnLoop(): Promise<void> {
       recordProcess({ type: "scratch_submission", ...submissionRecord });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
-      const issues = await evolutionSystem.validateChanges(output.changes);
-      if (issues.length > 0) {
+      const partial = await evolutionSystem.applyChangesPartial(output.changes);
+      if (partial.applied.length > 0)
+        recordPublishedComponents(partial.applied.map(entry => entry.item), output.changes);
+      if (partial.issues.length > 0) {
         const canRepair = (turn + 1 < maxTurns || (maxTurns > 1 && !finalizationGranted && maxTurns < 8))
           && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
         if (canRepair) {
-          const detail = issues.map(issue => `[${issue.index}] ${issue.op ?? "?"} ${issue.kind ?? "?"}/${issue.name ?? "<missing>"}: ${issue.error}`).join("; ");
-          throw Error(`invalid component changes: ${detail}`);
+          const detail = partial.issues.map(issue => `[${issue.index}] ${issue.op ?? "?"} ${issue.kind ?? "?"}/${issue.name ?? "<missing>"}: ${issue.error}`).join("; ");
+          const appliedText = partial.applied.map(entry => `[${entry.index}] ${entry.item.kind}/${entry.item.name}@v${entry.item.version}`).join(", ") || "(none)";
+          evolveRepairFailedRaw = partial.issues.map(issue => output.changes[issue.index]);
+          throw Error(`invalid component changes: ${detail}. Applied: ${appliedText || "(none)"}; Rejected/repairable: ${detail}. Already-applied entries are persisted and active; do not resubmit them. Repair or drop ONLY the rejected entries (empty changes array is valid).`);
         }
+        output.changes = [];
       }
     }
   } catch (error) {
@@ -2352,12 +2402,16 @@ async function executeModelTurnLoop(): Promise<void> {
         delete lastMsg.reasoning_content;
         delete lastMsg.reasoning;
         delete lastMsg.thinking;
+      } else if (evolveRepairFailedRaw) {
+        lastMsg.content = JSON.stringify({ ...output, changes: evolveRepairFailedRaw });
       }
     }
     const lastSaved = transcript.at(-1);
     if (lastSaved?.role === "assistant" && lastSaved.cycle_id === cycleId) {
       lastSaved.request_control = "format_recovery";
+      if (evolveRepairFailedRaw) lastSaved.content = JSON.stringify({ ...output, changes: evolveRepairFailedRaw });
     }
+    evolveRepairFailedRaw = undefined;
     if (messages.length >= 3 && messages.at(-2)?.request_control === "format_recovery"
         && messages.at(-3)?.request_control === "format_recovery") {
       messages.splice(messages.length - 3, 2);
@@ -2801,7 +2855,9 @@ if (request.op === "propose" && output.review_after_settle === true && allowedLa
 if (request.op === "evolve") {
   const changes = output.changes;
   if (!Array.isArray(changes)) throw Error("evolution must return a changes array");
-  const { applied, nextLoop } = await applyComponentChanges(changes);
+  const applied = [...evolveAppliedChanges];
+  const activeOrchestration = components.list("orchestration").find(item => admitted(item) && item.status !== "probation");
+  const nextLoop = effectiveLoopSpec(activeOrchestration && !isExecutablePolicy(activeOrchestration.body) && !isWorkflowSource(activeOrchestration.body) ? parseLoopSpec(activeOrchestration.body) : undefined);
   for (const ref of requestPublishedTools.values()) {
     if (evolveHandoffChanges.some(c => c.kind === "tool" && c.name === ref.name && c.version === ref.version)) continue;
     const item = components.current("tool", ref.name);

@@ -31,6 +31,15 @@ function realScratchFiles(scratch: string): string[] {
   }).slice(0, 12);
 }
 
+export function scratchFileInventory(root: string): string {
+  const scratch = resolve(root, "harness", "python-scratch");
+  const files = realScratchFiles(scratch).sort().map(name => {
+    try { return `${name} (${lstatSync(resolve(scratch, name)).size} B)`; }
+    catch { return name; }
+  });
+  return files.join(", ") || "(none)";
+}
+
 export function readScratchSubmission(root: string, input: { path: unknown; sha256: unknown }) {
   if (typeof input.path !== "string" || !input.path || input.path.includes("\\") || input.path.includes(":")
       || isAbsolute(input.path) || input.path.split(/[\/]/).some(part => !part || part === "." || part === ".."))

@@ -450,3 +450,29 @@ test("W3-4: REQUIRED_METADATA drives actionable per-op field guidance and exempt
   assert.deepEqual(await rawGate.validateChanges([{ op: "retire", kind: "memory", name: "m1", rationale: "done" }]), []);
   assert.deepEqual(await rawGate.validateChanges([{ op: "restore", kind: "memory", name: "m1", version: 1, rationale: "needed" }]), []);
 });
+
+test("partial batch apply commits valid cognitive entries even when a sibling tool fails dry-run", async () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "gate-partial-")), "components"));
+  const gate = new core.EvolutionGate(store, {
+    allowedLayers: ["L1", "L2", "L3"],
+    allowedCarriers: ["memory", "skill", "tool"],
+    validate: candidate => candidate.kind === "tool"
+      ? { ok: false, reason: "dry-run rejected tool/sha256_hotpath_check: false positive on historical valid unit #1" }
+      : { ok: true },
+  });
+  const result = await gate.applyChangesPartial(withChangeMetadata([
+    { op: "add", kind: "memory", name: "sha256_submetric_law", body: "Compare hard submetrics before trusting totals.", layer: "L2" },
+    { op: "add", kind: "skill", name: "small_stream_first", summary: "Stream small inputs before large ones.", body: "Measure small streams first.", layer: "L3" },
+    { op: "add", kind: "tool", name: "sha256_hotpath_check", role: "invariant", body: "def sha256_hotpath_check(args):\n    return {'ok': True}", layer: "L1" },
+  ]));
+  assert.deepEqual(result.applied.map(entry => [entry.index, entry.item.kind, entry.item.name]), [
+    [0, "memory", "sha256_submetric_law"],
+    [1, "skill", "small_stream_first"],
+  ]);
+  assert.equal(result.issues.length, 1);
+  assert.equal(result.issues[0].index, 2);
+  assert.match(result.issues[0].error, /dry-run rejected tool\/sha256_hotpath_check/);
+  assert.equal(store.current("memory", "sha256_submetric_law")?.version, 1);
+  assert.equal(store.current("skill", "small_stream_first")?.version, 1);
+  assert.equal(store.current("tool", "sha256_hotpath_check"), undefined);
+});

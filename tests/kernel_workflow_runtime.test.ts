@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import * as core from "../packages/cognitive-harness/src/index.ts";
+import { METHOD_SKILL_BODY } from "../packages/cognitive-harness/src/kernel/method_skill.ts";
 
 const changeMetadata = {
   rationale: "Keep this fixture focused on workflow behavior",
@@ -750,4 +751,11 @@ test("the workflow lifecycle timer keeps its infinity, wall-bound, and default-t
   assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3, maxTurns: 4, maxWallMs: 10_000, elapsedMs: 30_000 }), 1_000);
   // maxTurns defaults to 1 even with retries.
   assert.equal(core.workflowBudgetMs({ timeoutMs: 300_000, retries: 3 }), 300_000 * 4 + 60_000);
+});
+
+
+test("method prior carries the WIP continuation and anti-ossification principles", () => {
+  assert.match(METHOD_SKILL_BODY, /reproducible WIP artifact or isolating micro-test/i);
+  assert.match(METHOD_SKILL_BODY, /falsifiable priors bounded by remaining budget/i);
+  assert.doesNotMatch(METHOD_SKILL_BODY, /\b(ARC|grid|colour|color|game|SHA-NI|SHA256)\b/);
 });

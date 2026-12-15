@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { serveHost, type ServeRequest } from "../../packages/cognitive-harness/src/kernel/host_serve.ts";
 import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 import { frontierEvidence } from "./env_adapter.ts";
-import { readScratchSubmission } from "./scratch_submission.ts";
+import { readScratchSubmission, scratchFileInventory } from "./scratch_submission.ts";
 
 const CHECKER_CONTRACT_AST_SCRIPT = `import ast, json, sys
 fn_name = sys.argv[1]
@@ -105,6 +105,33 @@ function isPrecheckEvidence(source: unknown): boolean {
   return source === "agent_precheck" || source === "precheck_rejection";
 }
 type FrontierRequest = ServeRequest & { edit_mode?: "patch" | "rewrite"; candidate_ids?: string[]; failed_candidate_code?: string | null };
+function frontierHistoryRows(history: string | undefined): Array<Record<string, unknown>> {
+  const rows: Array<Record<string, unknown>> = [];
+  for (const line of String(history ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const row = JSON.parse(trimmed) as unknown;
+      if (row && typeof row === "object" && !Array.isArray(row)) rows.push(row as Record<string, unknown>);
+    } catch { /* history may contain non-JSON diagnostics */ }
+  }
+  return rows;
+}
+function frontierProposeFacts(request: FrontierRequest): string[] {
+  const facts: string[] = [];
+  const maxIterations = Number(request.pass_result?.max_iterations ?? request.feedback?.max_iterations ?? 3);
+  const passed = Number(request.pass_result?.pass ?? 0);
+  facts.push(`iterations_remaining=${Number.isFinite(maxIterations) ? Math.max(0, Math.floor(maxIterations - passed)) : "unknown"}`);
+  let consecutive = 0;
+  for (const row of frontierHistoryRows(request.history).reverse()) {
+    if (row.kind) continue;
+    if (row.duplicate_of || row.unchanged === true) consecutive++;
+    else break;
+  }
+  facts.push(`consecutive_unchanged_or_duplicate_submissions=${consecutive}`);
+  if (request.python_workspace === true) facts.push(`scratch_files=${scratchFileInventory(request.root)}`);
+  return facts;
+}
 class FrontierAdapter implements DomainAdapter {
   readonly domainId = "frontier_engineering";
   constructor(private request: FrontierRequest) {}
@@ -164,6 +191,7 @@ await serveHost<FrontierRequest>({
   adapter: request => new FrontierAdapter(request),
   policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), allowConsult, plus universal scientific controls: phase (EXPLORE/VERIFY/EXPLOIT/REFRAME), verifyBeforeSubmit (boolean), effort (low/high), compactThresholdRatio (0.5..0.95), diagnosticFocus (array of telemetry lenses: repetition, stagnation, epistemicGaps, capabilityFriction, cognitiveProfile, resourceAndEvolution). Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult obeys carrier permissions, controls.allowConsult, and host budgets. When an active policy restricts component use, named consult requires the exact offered subagent version; outside such a restriction, an unnamed one-time consult does not require publishing a role.",
   latestFailure: request => request.feedback?.latest_failure,
+  proposeFacts: request => frontierProposeFacts(request),
   additionalEvidence: request => {
     const failure = request.feedback?.latest_failure;
     if (!["propose", "evolve"].includes(request.op) || !failure || typeof failure !== "object" || typeof request.failed_candidate_code !== "string") return {};
