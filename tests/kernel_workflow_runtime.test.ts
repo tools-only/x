@@ -748,6 +748,33 @@ test("the workflow lifecycle timer keeps its infinity, wall-bound, and default-t
 });
 
 
+test("plateau no-progress drives structural-switch planning and evolve focus deterministically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-plateau-"));
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir });
+  system.append([
+    { unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { unitId: 1, valid: true, noProgress: true, improved: false } },
+    { unitId: 2, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { unitId: 2, valid: true, noProgress: true, improved: false } },
+  ]);
+  let instruction = "";
+  await system.runWorkflow("solveStep", { handlers: {
+    step: opts => { instruction = opts.instruction ?? ""; return { ok: true, value: { code: "draft" } }; },
+    submit: payload => ({ ok: true, value: payload }),
+  } });
+  assert.match(instruction, /Plateau evidence/i);
+  assert.match(instruction, /non-best\/root branch|structural\/algorithm-family hypothesis switch/i);
+  assert.doesNotMatch(instruction, /\b(ARC|grid|colour|color|game|JobShop|Quantum)\b/);
+
+  let focus: unknown;
+  await system.runWorkflow("afterSettle", {
+    outcome: { unitId: 2, valid: true, improved: false, noProgress: true },
+    handlers: {
+      runAgent: () => ({ ok: true, value: { verdict: "plateau check" } }),
+      evolve: opts => { focus = opts.focus; return { ok: true, value: { scheduled: true } }; },
+    },
+  });
+  assert.deepEqual(focus, ["plateau", "structural_or_algorithm_family_switch", "reopen_non_best_or_root_branch"]);
+});
+
 test("method prior carries the WIP continuation and anti-ossification principles", () => {
   assert.match(METHOD_SKILL_BODY, /reproducible WIP artifact or isolating micro-test/i);
   assert.match(METHOD_SKILL_BODY, /falsifiable priors bounded by remaining budget/i);

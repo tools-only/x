@@ -110,7 +110,11 @@ export async function solveStep(ctx: WorkflowCtx) {
   // discoverable in the component index for direct selection; they are not hidden.
   const skills = WORKFLOW_CONFIG.autoMountSkills ? [...new Set(ctx.matched("skill"))] : [];
   const prompts = ctx.matched("prompt");
-  const planInstruction = "Plan stage. " + (WORKFLOW_CONFIG.planMethod ?? ${JSON.stringify(PLAN_METHOD_FALLBACK)}) + "\\n" + ${JSON.stringify(PLAN_DECISION_ENTRIES)};
+  const plateau = st.noProgressStreak >= WORKFLOW_CONFIG.adaptOnNoProgress;
+  const plateauInstruction = plateau
+    ? "\\nPlateau evidence: progress has stalled for " + st.noProgressStreak + " rounds. Reopen a non-best/root branch or test a structural/algorithm-family hypothesis switch rather than another local edit; resume local attribution after an improvement."
+    : "";
+  const planInstruction = "Plan stage. " + (WORKFLOW_CONFIG.planMethod ?? ${JSON.stringify(PLAN_METHOD_FALLBACK)}) + "\\n" + ${JSON.stringify(PLAN_DECISION_ENTRIES)} + plateauInstruction;
 
   let draft = needsPlan
     ? await ctx.step({ skills, prompts, instruction: planInstruction })
@@ -194,9 +198,11 @@ export async function afterSettle(outcome: SettleOutcome, ctx: WorkflowCtx) {
 
   const trigger = outcome.modelFailure ? "model_failure" : outcome.improved ? "improved" : !outcome.valid ? "invalid" : st.contradictions > 0 ? "contradiction" : "no_progress";
   if (!WORKFLOW_CONFIG.evolveOn.includes(trigger)) return { adapt: false };
+  const plateau = st.noProgressStreak >= WORKFLOW_CONFIG.adaptOnNoProgress;
   return await ctx.evolve({
     trigger,
     inquiry: inquiry && inquiry.ok ? inquiry.value : undefined,
+    ...(plateau ? { focus: ["plateau", "structural_or_algorithm_family_switch", "reopen_non_best_or_root_branch"] } : {}),
   });
 }
 `;

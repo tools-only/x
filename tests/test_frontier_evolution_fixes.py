@@ -230,5 +230,45 @@ class FrontierEvolutionStep1Test(unittest.TestCase):
         self.assertEqual(result3["evaluated_candidates"], 2)
 
 
+class FrontierEvolutionStep2Test(unittest.TestCase):
+    def test_plateau_switches_deterministically_to_root_then_non_best_branch(self) -> None:
+        codes = ["A", "B", "C", "D", "E"]
+        scores = {"0": 10.0, "A": 30.0, "B": 20.0, "C": 20.0, "D": 20.0, "E": 20.0}
+
+        def evaluate(path: Path) -> dict[str, Any]:
+            return {"valid": 1, "combined_score": scores[path.read_text(encoding="utf-8")]}
+
+        result, seen, history = run_scripted(
+            proposals=[{"code": code} for code in codes],
+            evaluate=evaluate,
+            algorithm_overrides={"plateau_switch_after": 2},
+        )
+        parents = [payload["code"] for payload in seen if payload["op"] == "propose"]
+        self.assertEqual(parents, ["0", "A", "A", "0", "B"])
+        self.assertEqual(history[4]["parent_selection"]["reason"], "plateau_exploration")
+        self.assertEqual(history[4]["parent_selection"]["applied"], "root")
+        self.assertEqual(history[5]["parent_selection"]["applied"], "archive")
+        self.assertEqual(result["plateau_switches"], 2)
+        self.assertEqual(result["best_score"], 30.0)
+
+    def test_plateau_switch_can_be_disabled_and_preserves_best_parent(self) -> None:
+        codes = ["A", "B", "C", "D"]
+        scores = {"0": 10.0, "A": 30.0, "B": 20.0, "C": 20.0, "D": 20.0}
+
+        def evaluate(path: Path) -> dict[str, Any]:
+            return {"valid": 1, "combined_score": scores[path.read_text(encoding="utf-8")]}
+
+        result, seen, history = run_scripted(
+            proposals=[{"code": code} for code in codes],
+            evaluate=evaluate,
+            algorithm_overrides={"plateau_switch_after": 0},
+        )
+        parents = [payload["code"] for payload in seen if payload["op"] == "propose"]
+        self.assertEqual(parents, ["0", "A", "A", "A"])
+        self.assertTrue(all("parent_selection" not in event for event in history))
+        self.assertEqual(result["plateau_switches"], 0)
+        self.assertEqual(result["best_score"], 30.0)
+
+
 if __name__ == "__main__":
     unittest.main()

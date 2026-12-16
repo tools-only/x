@@ -187,6 +187,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
         no_progress_stop_rounds = self.cfg.algorithm.get("no_progress_stop_rounds", 0)
         if type(no_progress_stop_rounds) is not int or no_progress_stop_rounds < 0:
             raise ValueError("no_progress_stop_rounds must be a nonnegative integer")
+        plateau_switch_after = self.cfg.algorithm.get("plateau_switch_after", 2)
+        if type(plateau_switch_after) is not int or plateau_switch_after < 0:
+            raise ValueError("plateau_switch_after must be a nonnegative integer")
         best_path = initial_copy
         best_score: float | None = None
         history = output / "history.jsonl"
@@ -222,6 +225,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         no_progress_streak = 0
         recent_valid_scores: list[float] = []
         best_confidence: dict[str, Any] | None = None
+        plateau_switches = 0
         started_at = time.monotonic()
         configured_wall_seconds = self.cfg.algorithm.get("max_wall_seconds")
         max_wall_seconds = math.inf if configured_wall_seconds is None else float(configured_wall_seconds)
@@ -280,6 +284,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "max_artifact_retests": max_artifact_retests,
             "max_retests_per_artifact": max_retests_per_artifact,
             "no_progress_stop_rounds": no_progress_stop_rounds,
+            "plateau_switch_after": plateau_switch_after,
             "target_score": target_score,
         }
         (output / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
@@ -387,10 +392,35 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 break
             candidate = initial_copy if index == 0 else candidates / f"candidate_{index:03d}{initial.suffix}"
             proposal: dict[str, Any] = {}
+            parent_selection = None
             if index:
                 parent = best_path
                 selection = controls.get("parentSelection", "best")
-                if selection == "root":
+                plateau_active = plateau_switch_after > 0 and no_progress_streak >= plateau_switch_after
+                if plateau_active and selection in {"best", "diverse"}:
+                    plateau_switches += 1
+                    best_hash = hashlib.sha256(best_path.read_bytes()).hexdigest() if best_path.is_file() else None
+                    choices: list[tuple[Path, float | None, str]] = []
+                    seen_hashes: set[str] = set()
+                    for choice_path, choice_score, origin in [
+                        (initial_copy, None, "root"),
+                        *[(Path(entry["path"]), entry.get("score"), "archive")
+                          for entry in sorted(archive, key=lambda entry: (-float(entry.get("score", float("-inf"))), Path(entry["path"]).name))],
+                    ]:
+                        if not choice_path.is_file():
+                            continue
+                        choice_hash = hashlib.sha256(choice_path.read_bytes()).hexdigest()
+                        if choice_hash == best_hash or choice_hash in seen_hashes:
+                            continue
+                        seen_hashes.add(choice_hash)
+                        choices.append((choice_path, choice_score, origin))
+                    if choices:
+                        chosen_index = (plateau_switches - 1) % len(choices)
+                        parent, chosen_score, origin = choices[chosen_index]
+                        parent_selection = {"reason": "plateau_exploration", "requested": selection,
+                            "applied": origin, "candidate": parent.name, "score": chosen_score,
+                            "no_progress_streak": no_progress_streak, "switch_index": chosen_index}
+                elif selection == "root":
                     parent = initial_copy
                 elif selection == "diverse" and archive:
                     alternatives = [entry for entry in archive if Path(entry["path"]) != best_path]
@@ -586,7 +616,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
             if valid and math.isfinite(score):
                 recent_valid_scores.append(score)
             if valid and relative_score is not None and math.isfinite(relative_score):
-                archive.append({"path": str(candidate), "score": relative_score,
+                archive.append({"path": str(candidate), "score": relative_score, "sha256": candidate_hash,
                     "parent": str(parent) if index else None})
             # Public scalar metrics only: bound size at the evaluator boundary.
             public_metrics: dict[str, Any] = {}
@@ -634,7 +664,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
                      "artifact_confidence": artifact_confidence,
                      "retested": retest_allowed, **({"retest_reason": retest_reason} if retest_allowed else {}),
                      **({"retest_rejected": True} if duplicate_of is not None and retest_reason and not retest_allowed else {}),
-                     "no_progress_streak": no_progress_streak, "model_calls": model_calls,
+                     "no_progress_streak": no_progress_streak,
+                     **({"parent_selection": parent_selection} if parent_selection else {}),
+                     "model_calls": model_calls,
                      **({"duplicate_observed": True} if calibration_mode and duplicate_of is not None else {}),
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
@@ -819,6 +851,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "artifact_retests": total_artifact_retests,
             "confirmation_evaluations": confirmation_evaluation_count,
             "best_confidence": best_confidence,
+            "plateau_switches": plateau_switches,
             "completed": evaluated_candidates == iterations,
             "stop_reason": stop_reason, **({"stop_detail": stop_detail} if stop_detail else {}),
             "usage": total_usage, "failed_model_calls": failed_model_calls,
