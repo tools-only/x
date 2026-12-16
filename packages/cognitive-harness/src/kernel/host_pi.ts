@@ -1630,13 +1630,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           return result("preflight tool is not available under the active policy", true);
         const checked = await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
           async () => ({ error: "host access is disabled during preflight" }));
-        const output = checked.result.value as { ok?: boolean; reason?: string } | undefined;
+        const output = checked.result.value as { ok?: boolean; reason?: string; error?: string } | undefined;
         const valid = !checked.result.error && output?.ok === true;
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
           payload: { component: guard, ok: !checked.result.error, via: "precheck", automatic: true, trigger: "automatic", output, error: checked.result.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
-        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: String(checked.result.error ?? output?.reason ?? "") });
-        if (!valid) return result(String(checked.result.error ?? output?.reason ?? "preflight rejected"), true);
+        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: String(checked.result.error ?? output?.reason ?? output?.error ?? "") });
+        if (!valid) return result(String(checked.result.error ?? output?.reason ?? output?.error ?? "preflight rejected"), true);
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
