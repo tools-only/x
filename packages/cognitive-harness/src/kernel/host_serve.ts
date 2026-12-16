@@ -2615,19 +2615,41 @@ async function executeModelTurnLoop(): Promise<void> {
   } else if (action.op === "run_process" && pythonWorkspace && request.python_wasi !== true && carrierEnabled("tool")) {
     const argv = action.argv;
     const requestedTimeout = action.timeout_ms;
+    const requestedStdin = action.stdin;
     if (!Array.isArray(argv) || !argv.length || argv.length > 64 || argv.some(arg => typeof arg !== "string" || !arg || arg.length > 4096))
       receipt = { error: "run_process argv must contain 1..64 nonempty string arguments" };
     else if (!(processPolicy.executables.includes(argv[0]) || /^\/scratch\/[A-Za-z0-9_.+-]+$/.test(argv[0])))
       receipt = { error: `run_process executable must be ${[...processPolicy.executables, "a direct /scratch file"].join(" or ")}` };
     else if (requestedTimeout !== undefined && (typeof requestedTimeout !== "number" || !Number.isInteger(requestedTimeout) || requestedTimeout < 1 || requestedTimeout > processPolicy.maxTimeoutMs))
       receipt = { error: `run_process timeout_ms must be an integer between 1 and ${processPolicy.maxTimeoutMs}` };
+    else if (requestedStdin !== undefined && (typeof requestedStdin !== "string" || requestedStdin.length > 64_000))
+      receipt = { error: "run_process stdin must be a string up to 64000 characters" };
     else {
       try {
         const { kernel } = getWorkspace();
         const remaining = request.max_wall_ms == null ? 30000 : Math.max(0, request.max_wall_ms - (Date.now() - runtimeStarted));
         if (!remaining) receipt = { error: "wall time budget exhausted" };
         else {
-          const evaluated = await kernel.run({ code: `import subprocess, json\n_p = subprocess.run(${JSON.stringify(argv)}, cwd='/scratch', capture_output=True, timeout=${Math.min(typeof requestedTimeout === "number" ? requestedTimeout : processPolicy.maxTimeoutMs, processPolicy.maxTimeoutMs, remaining) / 1000})\nprint(json.dumps({'exit_code': _p.returncode, 'stdout': _p.stdout[:8192].decode('utf-8', 'replace'), 'stderr': _p.stderr[:8192].decode('utf-8', 'replace')}))` }, async () => ({ error: "run_process cannot publish tools" }));
+          // Never let the child inherit the kernel's protocol stdin: a reader such as `g++ -`
+          // could consume the next cell JSON line and wedge the session. Run in its own process
+          // group so a timeout can kill grandchildren that would otherwise keep the pipes open.
+          const timeoutSeconds = Math.min(typeof requestedTimeout === "number" ? requestedTimeout : processPolicy.maxTimeoutMs, processPolicy.maxTimeoutMs, remaining) / 1000;
+          const input = typeof requestedStdin === "string" ? requestedStdin : null;
+          const runner = [
+            "import subprocess, json, os, signal",
+            `_argv = ${JSON.stringify(argv)}`,
+            `_input = ${input === null ? "None" : JSON.stringify(input)}`,
+            "_proc = subprocess.Popen(_argv, cwd='/scratch', stdin=(subprocess.PIPE if _input is not None else subprocess.DEVNULL), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)",
+            "try:",
+            `    _out, _err = _proc.communicate(input=(_input.encode() if _input is not None else None), timeout=${timeoutSeconds})`,
+            "except subprocess.TimeoutExpired:",
+            "    try: os.killpg(_proc.pid, signal.SIGKILL)",
+            "    except ProcessLookupError: pass",
+            "    _out, _err = _proc.communicate()",
+            "    raise",
+            "print(json.dumps({'exit_code': _proc.returncode, 'stdout': _out[:8192].decode('utf-8', 'replace'), 'stderr': _err[:8192].decode('utf-8', 'replace')}))",
+          ].join("\n");
+          const evaluated = await kernel.run({ code: runner }, async () => ({ error: "run_process cannot publish tools" }));
           const output = String(evaluated.result.text ?? "").trim();
           receipt = evaluated.result.error ? { error: evaluated.result.error, metrics: evaluated.metrics }
             : { ...JSON.parse(output), metrics: evaluated.metrics };

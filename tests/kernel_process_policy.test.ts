@@ -184,6 +184,47 @@ test("default policy: guidance text, accepted g++ run, rejected /bin/sh, rejecte
   } finally { await close(); }
 });
 
+test("run_process forwards stdin, isolates its stdin, and kills timed-out process groups without losing the next turn", async () => {
+  const root = mkdtempSync(join(tmpdir(), "process-policy-stdin-"));
+  const { seen, listen, close, base } = startServer((turn, seenArg) => {
+    if (turn === 1) return { action: { op: "run_process", argv: ["/usr/bin/g++", "-x", "c++", "-", "-o", "/scratch/from_stdin"], timeout_ms: 4000, stdin: "int main(){return 0;}\n" } };
+    if (turn === 2) {
+      const first = parseTurnReceipt(2, seenArg);
+      assert.ok(!first?.error, `stdin compile failed: ${first?.error}`);
+      assert.equal(first?.exit_code, 0);
+      return { action: { op: "run_process", argv: ["/usr/bin/g++", "-x", "c++", "-", "-o", "/scratch/sleeper"], timeout_ms: 4000, stdin: "#include <unistd.h>\nint main(){sleep(30);return 0;}\n" } };
+    }
+    if (turn === 3) {
+      const second = parseTurnReceipt(3, seenArg);
+      assert.ok(!second?.error, `sleeper compile failed: ${second?.error}`);
+      assert.equal(second?.exit_code, 0);
+      return { action: { op: "run_process", argv: ["/scratch/sleeper"], timeout_ms: 1000 } };
+    }
+    if (turn === 4) {
+      const timeout = parseTurnReceipt(4, seenArg);
+      assert.match(timeout?.error ?? "", /timed out after 1(?:\.0+)? seconds?/);
+      return { action: { op: "run_process", argv: ["/usr/bin/g++", "-x", "c++", "-", "-o", "/scratch/from_stdin2"], timeout_ms: 4000, stdin: "int main(){return 0;}\n" } };
+    }
+    if (turn === 5) {
+      const after = parseTurnReceipt(5, seenArg);
+      assert.ok(!after?.error, `kernel lost protocol after timeout: ${after?.error}`);
+      assert.equal(after?.exit_code, 0);
+      return { code: "int main(){return 0;}", decision: "keep" };
+    }
+    if (turn === 6) return { code: "int main(){return 0;}", decision: "keep" };
+    throw Error(`unexpected turn ${turn}`);
+  });
+  await listen();
+  try {
+    const { code, stdout, stderr } = await runServe(baseRequest(root, base()));
+    assert.equal(code, 0, stderr);
+    const result = JSON.parse(stdout) as ServeOutput;
+    assert.equal(result.runtime_error, undefined);
+    assert.equal(result.receipts?.length, 4);
+    assert.equal(seen.length, 5);
+  } finally { await close(); }
+});
+
 test("custom policy: alternate executable accepted, g++ rejected, 2001 rejected, 2000 accepted", async () => {
   const root = mkdtempSync(join(tmpdir(), "process-policy-custom-"));
   const { seen, listen, close, base } = startServer((turn, seenArg) => {
