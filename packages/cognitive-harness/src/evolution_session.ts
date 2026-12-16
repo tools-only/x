@@ -61,7 +61,9 @@ export async function runEvolutionSession(options: {
         systemPrompt: options.systemPrompt,
         messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
           name: "finish_evolution", description: "End this review and return to the task.",
-          parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change")]), note: Type.String() }),
+          parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change"), Type.Literal("applied")]),
+            note: Type.String(), mutations: Type.Optional(Type.Array(Type.String())),
+            changed_components: Type.Optional(Type.Array(Type.String())) }),
         }],
       }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result());
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
@@ -74,7 +76,11 @@ export async function runEvolutionSession(options: {
         if (controller.signal.aborted) throw new Error("ADAPT timed out");
         let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean };
         if (call.name === "finish_evolution") {
-          decision = mutations.length ? "evolved" : "no_change";
+          const declaredDecision = String(call.arguments?.decision ?? "no_change");
+          const declaredChanges = Array.isArray(call.arguments?.changed_components)
+            ? call.arguments.changed_components.filter((item: unknown) => typeof item === "string")
+            : [];
+          decision = mutations.length || declaredDecision === "applied" || declaredChanges.length ? "evolved" : "no_change";
           note = String(call.arguments?.note ?? "");
           result = { content: [{ type: "text", text: `review finished: ${decision}` }] };
         } else {

@@ -210,18 +210,20 @@ def run_algorithm(root: Path, *, evolution_arm="full", iterations=1, responder=N
     with sse:
         cfg = AttrDict(
             algorithm=AttrDict(
-                python_workspace=True,
-                paired_evaluation=False,
-                reasoning_projection=False,
-                evolution_schedule="periodic",
-                allow_agent_stop=True,
-                max_turns=8,
-                iterations=iterations,
-                max_model_calls=40,
-                max_wall_seconds=180,
-                evolution_arm=evolution_arm,
-                isolation_mode="auto",
-                **(extra_algorithm or {}),
+                **{
+                    "python_workspace": True,
+                    "paired_evaluation": False,
+                    "reasoning_projection": False,
+                    "evolution_schedule": "periodic",
+                    "allow_agent_stop": True,
+                    "max_turns": 8,
+                    "iterations": iterations,
+                    "max_model_calls": 40,
+                    "max_wall_seconds": 180,
+                    "evolution_arm": evolution_arm,
+                    "isolation_mode": "auto",
+                    **(extra_algorithm or {}),
+                }
             ),
             llm=AttrDict(api_key="local-key", model="mock-model", api_base=sse.base,
                          max_tokens=512, timeout=60, retries=0),

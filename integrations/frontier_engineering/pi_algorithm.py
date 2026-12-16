@@ -182,20 +182,44 @@ class CognitivePiAlgorithm(Algorithm):
         return response
 
     def _complete_adapt(self, kernel: Any, sync_out: dict[str, Any], iteration: int) -> dict[str, Any]:
-        """Finish a pending ADAPT review without asking the model.
+        """Run the host's model-driven ADAPT review for a pending episode.
 
-        The route-A arm measures CodeAct on the task and the L1-L5 host
-        machinery; a full model-driven ADAPT review is out of scope for this
-        runner, so the review completes as a justified no-op while keeping the
-        host's schema and the ``adapt-ack.json`` handshake.
+        Invokes the ``_cognitive_adapt`` extension command through Pi RPC; the
+        host runs ADAPT against the same model (tools include
+        ``finish_evolution``), publishes any revised components and writes
+        ``evolution-latest.json`` / ``adapt-ack.json``.  The review is recorded
+        as a history row so later prompts and artifacts see it.
         """
-        decision = {"decision": "noop", "note": "runner auto-complete: no component change", "mutations": [], "changed_components": []}
-        out = {**decision, "iteration": iteration}
+        timeout = float(sync_out.get("adapt_timeout_seconds") or 120.0)
+        ack = self._adapt(kernel, timeout)
+        review: dict[str, Any] = {}
+        latest = self._state_dir() / "evolution-latest.json"
+        if latest.exists():
+            try:
+                review = json.loads(latest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                review = {}
+        changed = review.get("changed_components") or []
+        out = {"decision": "evolved" if changed else (review.get("decision") or "no_change"),
+               "note": str(review.get("note") or ""), "mutations": [], "changed_components": changed,
+               "iteration": iteration, "sequence": review.get("sequence"), "ack": ack}
         try:
-            (self._state_dir() / "adapt-handoff.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-            (self._state_dir() / "adapt-ack.json").write_text(json.dumps({"ok": True, "decision": "noop"}), encoding="utf-8")
+            (self._state_dir() / "adapt-handoff.json").write_text(json.dumps(out, ensure_ascii=False, default=str), encoding="utf-8")
+            (self._state_dir() / "adapt-ack.json").write_text(json.dumps({"ok": True, "decision": out["decision"]}), encoding="utf-8")
         except OSError:
             pass
+        rows = getattr(self, "_adapt_history_rows", None)
+        summary = {"iteration": iteration, "round": 0, "kind": "adapt_review",
+                   "decision": out["decision"], "note": out["note"],
+                   "changed_components": changed, "components": changed}
+        if isinstance(rows, list):
+            rows.append(summary)
+        tracker = getattr(self, "_adapt_tracker", None)
+        if tracker is not None:
+            try:
+                tracker.write_history(summary)
+            except Exception:  # noqa: BLE001 - history mirror is best effort
+                pass
         return out
 
     def _adapt(self, kernel: Any, timeout: float) -> dict[str, Any]:
@@ -481,6 +505,8 @@ class CognitivePiAlgorithm(Algorithm):
             tracker.note_submission(root_record)
             baseline_row = tracker.record_evaluation(root_record, self._evaluate(task, initial_copy))
             history_rows: list[dict[str, Any]] = [baseline_row]
+            self._adapt_history_rows = history_rows
+            self._adapt_tracker = tracker
             model_calls_before = int(getattr(proxy, "calls", 0))
             sequence = 0
             pending_receipt: dict[str, Any] | None = None
