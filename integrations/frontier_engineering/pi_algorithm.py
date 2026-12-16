@@ -522,7 +522,7 @@ class CognitivePiAlgorithm(Algorithm):
             (agent_dir / "models.json").write_text(json.dumps({"providers": {PROVIDER: {
                 "baseUrl": proxy.url, "api": "openai-completions", "apiKey": "local-proxy",
                 "models": [{"id": model, "name": model, "reasoning": True, "contextWindow": 128000,
-                            "maxTokens": int(getattr(self.cfg.llm, "max_tokens", 4096))}]}}}), encoding="utf-8")
+                            "maxTokens": int(getattr(self.cfg.llm, "max_tokens", None) or 4096)}]}}}), encoding="utf-8")
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
                                                       encoding="utf-8")
 
