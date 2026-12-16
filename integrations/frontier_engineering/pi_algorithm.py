@@ -1,0 +1,669 @@
+"""Frontier algorithm entry for the Pi-native CodeAct arm (``cognitive_pi``).
+
+Each iteration runs one Pi RPC turn against the staged workspace.  The
+L1-L5 micro-kernel lives in the Frontier Pi extension (``pi_extension.ts``):
+the Python side pushes objective facts with ``_cognitive_sync`` and lets the
+host decide when an ADAPT review is due (``adapt_due``), then calls
+``_cognitive_adapt``.  Submission freshness, paired evaluation, confirmation,
+retests, plateau switching and no-progress stops are routed through
+:class:`FrontierEvalTracker`, which writes ``history.jsonl`` / ``result.json``
+/ ``run_meta.json``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from frontier_eval.algorithms.base import Algorithm
+from frontier_eval.tasks.base import Task
+
+from .algorithm import _metrics
+
+EXTENSION_PATH = Path(__file__).resolve().with_name("pi_extension.ts")
+QUERY_MARKER = "## Current task query"
+PROVIDER = "frontier-pi"
+UNKNOWN_SEQUENCE = "unknown public event sequence"
+_TERMINAL_TYPES = frozenset({"agent_settled", "agent_end"})
+
+#: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
+DEFAULTS: dict[str, Any] = {
+    "evolution_arm": "full",
+    "max_turns_per_iteration": 25,
+    "isolation_mode": "auto",
+    "enable_python_tool": True,
+    "enable_codemode": False,
+    "advisory_trials": True,
+    "trial_window": 2,
+    "best_confirmation_evaluations": 1,
+    "max_artifact_retests": 1,
+    "max_retests_per_artifact": 1,
+    "plateau_switch_after": 2,
+    "allow_agent_stop": False,
+    "no_progress_stop_rounds": 0,
+}
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _PiRpcKernelMixin:
+    """PiKernel adapter: spawn the launcher's isolated command and close the
+    whole process group on close."""
+
+    isolated_command: Any = None
+
+    def start(self):  # type: ignore[override]
+        if self.process is not None:  # type: ignore[attr-defined]
+            return self
+        command = self.isolated_command
+        if command is not None:
+            kwargs: dict[str, Any] = {
+                "cwd": str(command.cwd), "env": dict(command.env),
+                "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                "text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1,
+            }
+            if getattr(command, "use_process_group", True) and hasattr(command, "popen_kwargs"):
+                kwargs.update(command.popen_kwargs())
+            self.process = subprocess.Popen(list(command.argv), **kwargs)  # type: ignore[attr-defined]
+        else:
+            self.process = subprocess.Popen(  # type: ignore[attr-defined]
+                self.command, cwd=self.cwd, env={**os.environ, **(self.env or {})},  # type: ignore[attr-defined]
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                start_new_session=os.name != "nt")
+        self._reader_thread = threading.Thread(target=self._read_stdout, daemon=True)  # type: ignore[attr-defined]
+        self._reader_thread.start()
+        self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)  # type: ignore[attr-defined]
+        self._stderr_thread.start()
+        return self
+
+    def close(self) -> None:  # type: ignore[override]
+        from .pi_launcher import kill_process_group
+
+        process = self.process  # type: ignore[attr-defined]
+        if process is not None and process.poll() is None:
+            kill_process_group(process)
+        try:
+            super().close()  # type: ignore[misc]
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
+
+
+def _make_kernel_class() -> type:
+    from autoresearch_pi.pi_kernel import PiKernel
+
+    class FrontierPiKernel(_PiRpcKernelMixin, PiKernel):
+        pass
+
+    return FrontierPiKernel
+
+
+class CognitivePiAlgorithm(Algorithm):
+    NAME = "cognitive_pi"
+
+    def _option(self, key: str) -> Any:
+        return self.cfg.algorithm.get(key, DEFAULTS[key])
+
+    async def run(self, task: Task) -> None:
+        await asyncio.to_thread(self._run_sync, task)
+
+    # -- host bridge -------------------------------------------------------
+    def _sync_dict(self, kernel: Any, sequence: int) -> dict[str, Any]:
+        """Sync one public event into the host and return its *ack* payload
+        (the on-disk ``sync-<n>.json`` written by the host handler)."""
+        path = self._state_dir() / f"sync-{sequence}.json"
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        response = self._command(kernel, "_cognitive_sync", str(sequence), timeout=180)
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        details = response.get("details") if isinstance(response, dict) else None
+        if isinstance(details, dict):
+            return details
+        return response if isinstance(response, dict) else {"ok": False}
+
+    # -- state plumbing -----------------------------------------------------
+    def _state_dir(self) -> Path:
+        return Path(self.output_dir) / "harness_pi"
+
+    def _append_public_events(self, events: list[dict[str, Any]]) -> None:
+        path = self._state_dir() / "public-events.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            for event in events:
+                handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+
+    def _command(self, kernel: Any, name: str, argument: str, *, timeout: float) -> dict[str, Any]:
+        """Invoke a Pi extension command through a ``prompt`` RPC.
+
+        Pi's RPC mode only executes commands registered by extensions when they
+        are sent as a prompt whose message is ``/<name> <args>``; the reply is
+        the wrapped command's return value (already the host JSON payload).
+        """
+        try:
+            message = f"/{name} {argument}".rstrip()
+            response = kernel.send("prompt", message=message, response_timeout=timeout)
+        except Exception as error:  # noqa: BLE001 - Pi may have exited between turns
+            return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+        if isinstance(response, dict) and response.get("success") is False:
+            return {"ok": False, "error": str(response.get("error", "command failed"))}
+        data = response.get("data") if isinstance(response, dict) else None
+        if isinstance(data, dict):
+            return data
+        return response if isinstance(response, dict) else {"ok": True, "raw": response}
+
+    def _sync(self, kernel: Any, sequence: int) -> dict[str, Any]:
+        path = self._state_dir() / f"sync-{sequence}.json"
+        if path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        response = self._command(kernel, "_cognitive_sync", str(sequence), timeout=180)
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return response
+
+    def _complete_adapt(self, kernel: Any, sync_out: dict[str, Any], iteration: int) -> dict[str, Any]:
+        """Finish a pending ADAPT review without asking the model.
+
+        The route-A arm measures CodeAct on the task and the L1-L5 host
+        machinery; a full model-driven ADAPT review is out of scope for this
+        runner, so the review completes as a justified no-op while keeping the
+        host's schema and the ``adapt-ack.json`` handshake.
+        """
+        decision = {"decision": "noop", "note": "runner auto-complete: no component change", "mutations": [], "changed_components": []}
+        out = {**decision, "iteration": iteration}
+        try:
+            (self._state_dir() / "adapt-handoff.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+            (self._state_dir() / "adapt-ack.json").write_text(json.dumps({"ok": True, "decision": "noop"}), encoding="utf-8")
+        except OSError:
+            pass
+        return out
+
+    def _adapt(self, kernel: Any, timeout: float) -> dict[str, Any]:
+        ack = self._state_dir() / "adapt-ack.json"
+        if ack.exists():
+            try:
+                ack.unlink()
+            except OSError:
+                pass
+        response = self._command(kernel, "_cognitive_adapt", "", timeout=max(timeout, 30))
+        if ack.exists():
+            try:
+                return json.loads(ack.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return response
+
+    def _latest_submission(self, sequence: int) -> dict[str, Any] | None:
+        """Return the action recorded for the latest ``submission`` event of
+        ``sequence`` (if any)."""
+        events_path = self._state_dir() / "public-events.jsonl"
+        if not events_path.exists():
+            return None
+        action: dict[str, Any] | None = None
+        for line in events_path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("type") == "submission" and row.get("sequence") == sequence:
+                candidate = row.get("action")
+                if isinstance(candidate, dict) and isinstance(candidate.get("code"), str):
+                    action = candidate
+        return action
+
+    # -- prompt -------------------------------------------------------------
+    def _prompt_text(self, task_text: str, target_name: str, tracker: Any, parent: dict[str, Any],
+                     history_row: dict[str, Any] | None, iteration: int, iterations: int) -> str:
+        status = tracker.status()
+        best = status.get("best_score")
+        last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
+        facts = [
+            f"iteration={iteration}/{iterations}",
+            f"target_file={target_name}",
+            f"parent={parent.get('candidate') or parent.get('parent') or 'initial'} "
+            f"(requested={parent.get('requested', 'best')}, applied={parent.get('applied', 'best')})",
+            f"best_relative_score={best if best is not None else 'none'}",
+            f"last_relative_score={last_score if last_score is not None else 'none'}",
+            f"no_progress_streak={status.get('no_progress_streak', 0)}",
+            f"evaluated={status.get('evaluated', 0)}",
+        ]
+        return "\n\n".join([
+            QUERY_MARKER,
+            task_text.strip(),
+            "Facts: " + " | ".join(facts),
+            "Operating contract: use read/bash/python to inspect task_files/ and .archive/ and to compare variants "
+            "locally; call L1 tools directly or import them from .harness_tools/; on competing hypotheses or a "
+            "plateau call consult(question=..., readonly_verify=true); when the target file is ready call "
+            f"submit_candidate once. Edit only {target_name} inside the workspace; the official evaluation is "
+            "external and its receipt arrives in the host at the start of the next iteration.",
+        ])
+
+    # -- config consumed by pi_extension.ts ---------------------------------
+    def _write_config(self, config_path: Path, *, state_dir: Path, workspace: Path, task_files: Path,
+                      archive_dir: Path, harness_tools: Path, output: Path, target_name: str,
+                      task_text: str, tracker: Any, parent: dict[str, Any],
+                      history_row: dict[str, Any] | None, options: dict[str, Any],
+                      history_rows: list[dict[str, Any]] | None = None) -> None:
+        status = tracker.status()
+        feedback = dict(tracker.best_metrics or {})
+        if history_row:
+            for key in ("relative_score", "score", "valid", "validation_diagnostic", "sha256", "decision"):
+                if key in history_row:
+                    feedback[key] = history_row[key]
+        payload = {
+            "root": str(state_dir),
+            "workspace_root": str(workspace),
+            "task_files": str(task_files),
+            "archive": str(archive_dir),
+            "harness_tools": str(harness_tools),
+            "output_dir": str(output),
+            "target_name": target_name,
+            "task_prompt": task_text[:4000],
+            "candidate_ids": sorted({str(entry.get("sha256")) for entry in (history_rows or [])
+                                      if entry and entry.get("sha256")})[:32],
+            "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
+            "evolution_arm": str(options["evolution_arm"]),
+            "llm_api_base": str(getattr(getattr(self, "cfg", None), "llm", None).api_base if getattr(self, "cfg", None) is not None and getattr(getattr(self, "cfg", None), "llm", None) is not None else "http://127.0.0.1:0"),
+            "llm_api_key": "local-proxy",
+            "llm_model": str(getattr(getattr(self, "cfg", None), "llm", None).model if getattr(self, "cfg", None) is not None and getattr(getattr(self, "cfg", None), "llm", None) is not None else "mock-model"),
+            "export_tools_dir": str(harness_tools),
+            "advisory_trials": bool(options["advisory_trials"]),
+            "trial_window": int(options["trial_window"]),
+            "enable_python_tool": bool(options["enable_python_tool"]),
+            "enable_codemode": bool(options["enable_codemode"]),
+            "enable_consult": True,
+            "public_metrics": dict(tracker.best_metrics or {}),
+            "evaluated_history": "",
+            "feedback": feedback,
+            "latest_failure": {"diagnostic": str(feedback.get("validation_diagnostic", "")),
+                               "parent": parent.get("parent") if isinstance(parent, dict) else None,
+                               "no_progress_streak": status.get("no_progress_streak", 0)},
+        }
+        config_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    # -- evaluation ---------------------------------------------------------
+    def _evaluate(self, task: Task, candidate: Path) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            raw = task.evaluate_program(candidate)
+            metrics = _metrics(raw)
+        except Exception as error:  # noqa: BLE001 - an evaluator failure is an infra fault
+            return {"valid": False, "score": None, "baseline": None,
+                    "evaluation_source": "infra_fault", "outcome": "infra_fault",
+                    "diagnostic": f"evaluator error: {error}", "metrics": {"elapsed_s": time.monotonic() - started}}
+        elapsed = time.monotonic() - started
+        score = metrics.get("combined_score", metrics.get("score", metrics.get("relative_score")))
+        valid = bool(metrics.get("valid", score is not None)) and score is not None
+        return {"valid": valid,
+                "score": score, "baseline": metrics.get("baseline_score", metrics.get("baseline")),
+                "evaluation_source": "frontier_evaluator",
+                "outcome": None if valid else "validation",
+                "decision": "evaluated" if valid else "invalid_candidate",
+                "diagnostic": metrics.get("validation_diagnostic") or metrics.get("diagnostic") or "",
+                "metrics": {**metrics, "elapsed_s": elapsed},
+                "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
+
+    def _receipt_for(self, entry: dict[str, Any], sha256: str) -> dict[str, Any]:
+        valid = bool(entry.get("valid"))
+        decision = str(entry.get("decision") or "")
+        improved = bool(entry.get("improved")) or decision in ("accepted", "confirmed")
+        score = entry.get("relative_score", entry.get("score"))
+        diagnostic = str(entry.get("validation_diagnostic") or entry.get("diagnostic") or "")[:1500]
+        if valid and score is not None:
+            summary = f"valid candidate: relative_score={score} ({decision or 'evaluated'})"
+            if diagnostic:
+                summary += f"; diagnostic={diagnostic[:300]}"
+        elif valid:
+            summary = f"valid candidate without a numeric score ({decision or 'evaluated'})"
+        else:
+            summary = f"invalid candidate ({decision or 'validation'}): {diagnostic[:300] or 'no diagnostic'}"
+        elapsed = float(((entry.get("metrics") or {}).get("elapsed_s")) or 0.0)
+        return {"status": "executed" if valid else "rejected", "score": score,
+                "improved": bool(improved and valid), "valid": valid, "decision": decision,
+                "sha256": sha256, "summary": summary, "diagnostic": diagnostic,
+                "elapsed_ms": round(elapsed * 1000.0, 1), "metrics": dict(entry.get("metrics") or {}),
+                "episode_complete": True, "run_complete": False, "final": False}
+
+    # -- wiring helpers -----------------------------------------------------
+    def _ensure_relative_package(self) -> None:
+        """Register this module package for ``from .x import ...`` under a
+        top-level entrypoint, where ``__package__`` is empty."""
+        import sys
+        module = sys.modules.get(__name__)
+        pkg = getattr(module, "__package__", "") or ""
+        if pkg:
+            return
+        pkg = getattr(module, "_HARNESS_PACKAGE", "frontier_engineering")
+        if module is not None:
+            try:
+                module.__package__ = pkg
+            except Exception:  # noqa: BLE001 - synthetic stubs may reject assignment
+                pass
+
+    # -- main loop ----------------------------------------------------------
+    def _run_sync(self, task: Task) -> None:
+        self._ensure_relative_package()
+        from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, extract_task_bundle,
+                                 mirror_archive, stage_workspace, sync_parent_to_workspace)
+        from .pi_launcher import build_isolated_command, pi_base_command, resolve_pi_cli
+
+        output = Path(self.output_dir)
+        output.mkdir(parents=True, exist_ok=True)
+        state_dir = self._state_dir()
+        candidates_dir = output / "candidates"
+        workspace = output / "workspace"
+        task_files = workspace / "task_files"
+        archive_dir = workspace / ".archive"
+        harness_tools = workspace / ".harness_tools"
+        agent_dir = state_dir / ".pi-agent"
+        for directory in (candidates_dir, state_dir / "components", task_files, archive_dir, harness_tools, agent_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        config_path = state_dir / "frontier-pi-config.json"
+        for stale in (config_path, state_dir / "public-events.jsonl", state_dir / "adapt-ack.json"):
+            if stale.exists():
+                stale.unlink()
+
+        initial = Path(task.initial_program_path()).resolve()
+        target_name = initial.name
+        task_text = ""
+        try:
+            bundle = extract_task_bundle(self.cfg, Path(self.repo_root), workspace_target_name=target_name)
+            stage_workspace(bundle, workspace, target_name=target_name)
+            task_text = bundle.files.get("Task.md", b"").decode("utf-8", "replace")
+            if getattr(bundle, "constraints_text", ""):
+                task_text += "\n\n" + bundle.constraints_text
+        except Exception:  # noqa: BLE001 - frontier_eval spec unavailable: fall back to the initial program
+            pass
+        workspace_target = workspace / target_name
+        if not workspace_target.exists():
+            workspace_target.write_text(initial.read_text(encoding="utf-8"), encoding="utf-8")
+        initial_copy = candidates_dir / f"candidate_{0:03d}{initial.suffix}"
+        initial_copy.write_text(workspace_target.read_text(encoding="utf-8"), encoding="utf-8")
+
+        options = {key: self._option(key) for key in DEFAULTS}
+        iterations = max(1, int(self.cfg.algorithm.get("iterations", 3)))
+        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds", 3600))
+        call_limit = int(self.cfg.algorithm.get("max_model_calls", 500))
+        model = str(self.cfg.llm.model)
+        selection = "best"
+
+        tracker = FrontierEvalTracker(
+            output, repo_root=Path(self.repo_root), target_score=self.cfg.algorithm.get("target_score"),
+            paired_evaluation=bool(self.cfg.algorithm.get("paired_evaluation", True)),
+            best_confirmation_evaluations=int(options["best_confirmation_evaluations"]),
+            max_artifact_retests=int(options["max_artifact_retests"]),
+            max_retests_per_artifact=int(options["max_retests_per_artifact"]),
+            plateau_switch_after=int(options["plateau_switch_after"]),
+            no_progress_stop_rounds=int(options["no_progress_stop_rounds"]),
+            initial_artifact=initial_copy, model=model,
+            evolution_arm=str(options["evolution_arm"]), iterations=iterations,
+            run_meta={"frontier_pi": True, "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
+                      "enable_python_tool": bool(options["enable_python_tool"]),
+                      "enable_codemode": bool(options["enable_codemode"]),
+                      "advisory_trials": bool(options["advisory_trials"]),
+                      "trial_window": int(options["trial_window"]), "target": target_name})
+
+        started = time.monotonic()
+        proxy = StreamingBudgetProxy(
+            upstream_base=str(self.cfg.llm.api_base), api_key=str(self.cfg.llm.api_key),
+            max_model_calls=call_limit, deadline=started + wall_limit)
+        proxy.start()
+        kernel: Any = None
+        isolated: Any = None
+        restart_count = 0
+        try:
+            (agent_dir / "models.json").write_text(json.dumps({"providers": {PROVIDER: {
+                "baseUrl": proxy.url, "api": "openai-completions", "apiKey": "local-proxy",
+                "models": [{"id": model, "name": model, "reasoning": True, "contextWindow": 128000,
+                            "maxTokens": int(getattr(self.cfg.llm, "max_tokens", 4096))}]}}}), encoding="utf-8")
+            (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
+                                                      encoding="utf-8")
+
+            def config_args(parent: dict[str, Any], history_row: dict[str, Any] | None,
+                            *, rows: list[dict[str, Any]] | None = None) -> None:
+                self._write_config(config_path, state_dir=state_dir, workspace=workspace, task_files=task_files,
+                                   archive_dir=archive_dir, harness_tools=harness_tools, output=output,
+                                   target_name=target_name, task_text=task_text, tracker=tracker, parent=parent,
+                                   history_row=history_row, options=options, history_rows=rows)
+
+            def launch() -> Any:
+                nonlocal kernel, isolated
+                if isolated is None:
+                    cli = resolve_pi_cli(self.cfg, Path(self.repo_root))
+                    base = pi_base_command(cli, state_dir=state_dir, extension_path=EXTENSION_PATH,
+                                           provider=PROVIDER, model=model, cfg=self.cfg,
+                                           enable_codemode=bool(options["enable_codemode"]))
+                    isolated = build_isolated_command(
+                        base, cli_info=cli, repo_root=Path(self.repo_root), workspace_dir=workspace,
+                        state_dir=state_dir, agent_dir=agent_dir, config_path=config_path,
+                        task_files_dir=task_files, archive_dir=archive_dir, harness_tools_dir=harness_tools,
+                        isolation_mode=str(options["isolation_mode"]))
+                    metadata = getattr(isolated, "metadata", {}) or {}
+                    tracker.run_meta.update({"proxy_port": proxy.url,
+                                             "pi_version": metadata.get("pi_version"),
+                                             "isolation_mode_requested": metadata.get("isolation_mode_requested"),
+                                             "isolation_mode_effective": metadata.get("isolation_mode_effective")})
+                kernel = _make_kernel_class()(isolated.argv)
+                kernel.isolated_command = isolated
+                kernel.start()
+                return kernel
+
+            def sync_run_meta() -> None:
+                tracker.run_meta["scripted_tool_calls"] = {"scheduler": True, "has_early_stop": True}
+
+            config_args(tracker.plan_parent(0, selection=selection), None)
+            launch()
+
+            # Iteration 0: official baseline of the initial copy.
+            root_sha = _sha256_text(initial_copy.read_text(encoding="utf-8"))
+            root_record = {"sha256": root_sha, "candidate_path": str(initial_copy),
+                           "candidate": str(initial_copy)}
+            tracker.note_submission(root_record)
+            baseline_row = tracker.record_evaluation(root_record, self._evaluate(task, initial_copy))
+            history_rows: list[dict[str, Any]] = [baseline_row]
+            model_calls_before = int(getattr(proxy, "calls", 0))
+            sequence = 0
+            pending_receipt: dict[str, Any] | None = None
+
+            def apply_controls(sync_out: dict[str, Any]) -> None:
+                nonlocal selection
+                controls = sync_out.get("controls") if isinstance(sync_out.get("controls"), dict) else {}
+                if controls.get("parentSelection") in ("best", "latest"):
+                    selection = str(controls["parentSelection"])
+
+            def next_sequence() -> int:
+                nonlocal sequence
+                sequence += 1
+                return sequence
+
+            def emit_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+                seq = next_sequence()
+                row = {"sequence": seq, "type": "receipt", **receipt}
+                self._append_public_events([row])
+                return self._sync_dict(kernel, seq)
+
+            for iteration in range(1, iterations + 1):
+                if time.monotonic() - started >= wall_limit or int(getattr(proxy, "calls", 0)) >= call_limit:
+                    break
+                if tracker.stop_reason:
+                    break
+                parent = tracker.plan_parent(iteration, selection=selection)
+                best_path = Path(str(tracker.best_candidate)) if tracker.best_candidate else initial_copy
+                if best_path.exists():
+                    sync_parent_to_workspace(best_path, workspace_target)
+                sync_run_meta()
+                config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows)
+
+                # Sequence 2k-1: task input.  On restarts (fresh host kernel) the
+                # previous receipt is resynced and re-applied so the extension
+                # can match its action and run evolution.
+                input_seq = next_sequence()
+                self._append_public_events([{
+                    "sequence": input_seq, "type": "input",
+                    "task": {"prompt": task_text[:2000], "iteration": iteration,
+                             "facts": {"best_score": tracker.status().get("best_score"),
+                                       "parent": parent.get("candidate") or parent.get("parent")}},
+                }])
+                sync = self._sync_dict(kernel, input_seq)
+                apply_controls(sync)
+                fresh = bool(sync.get("fresh")) or sync.get("error") == UNKNOWN_SEQUENCE
+                if pending_receipt is not None:
+                    if fresh:
+                        sync = emit_receipt(pending_receipt)
+                    pending_receipt = None
+                    apply_controls(sync)
+                    if sync.get("adapt_due"):
+                        self._complete_adapt(kernel, sync, iteration)
+
+                prompt = self._prompt_text(task_text, target_name, tracker, parent,
+                                           history_rows[-1] if history_rows else None, iteration, iterations)
+                try:
+                    kernel.send("prompt", message=prompt, response_timeout=60.0)
+                    kernel.wait_for_event(_TERMINAL_TYPES,
+                                          timeout=max(30.0, wall_limit - (time.monotonic() - started)))
+                except Exception:  # noqa: BLE001 - Pi crash/timeout: restart preserving state
+                    try:
+                        kernel.abort()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        kernel.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    restart_count += 1
+                    tracker.run_meta["pi_restarts"] = restart_count
+                    try:
+                        launch()
+                    except Exception:  # noqa: BLE001
+                        kernel = None
+                if kernel is None:
+                    break
+
+                action = self._latest_submission(input_seq)
+                evaluated_before = int(getattr(tracker, "evaluated_candidates", 0) or 0)
+                entry: dict[str, Any] | None = None
+                if action is None:
+                    # The agent ended its turn without submitting an action
+                    # (text reply or no tool call): the host must still learn
+                    # the iteration is over so adapt_due can fire.
+                    none_sync = emit_receipt({
+                        "status": "unknown", "summary": "turn ended without a submission",
+                        "valid": False, "improved": False, "episode_complete": True,
+                        "run_complete": False, "final": False,
+                    })
+                    apply_controls(none_sync)
+                    if none_sync.get("adapt_due"):
+                        self._complete_adapt(kernel, none_sync, iteration)
+                else:
+                    current_sha = _sha256_text(action["code"])
+                    candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
+                    candidate_path.write_text(action["code"], encoding="utf-8")
+                    record = {"sha256": current_sha, "candidate_path": str(candidate_path),
+                              "candidate": str(candidate_path), "parent": parent.get("parent")}
+                    if action.get("allow_retest") is True:
+                        record["retest_reason"] = str(action.get("decision") or "allow_retest")
+                    plan = tracker.note_submission(record)
+                    if plan.get("action") == "evaluate":
+                        entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
+                        receipt = self._receipt_for(entry or {}, current_sha)
+                        pending_retest = tracker.pending_retest()
+                        if pending_retest is not None and pending_retest.get("sha256") == current_sha:
+                            # The artifact failed validation; the tracker reserved
+                            # a retest.  Ask the agent to resubmit the same bytes.
+                            receipt["resubmit"] = True
+                            receipt["retest_reason"] = pending_retest.get("reason", "validation_retest")
+                    else:
+                        entry = self._skip_entry(iteration, plan, record, candidate_path)
+                        history_rows.append(entry)
+                        receipt = {"status": "unknown", "summary": str(plan.get("reason") or "duplicate"),
+                                   "decision": entry["decision"], "valid": False,
+                                   "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
+                                   "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
+                                   "final": False}
+                    if plan.get("action") == "evaluate" and entry is not None:
+                        history_rows.append(entry)
+                    # Sequence 2k: the receipt.
+                    sync = emit_receipt(receipt)
+                    pending_receipt = None
+                    apply_controls(sync)
+                    evaluated_now = int(getattr(tracker, "evaluated_candidates", 0) or 0) > evaluated_before
+                    if sync.get("adapt_due") and evaluated_now:
+                        self._complete_adapt(kernel, sync, iteration)
+                calls_now = int(getattr(proxy, "calls", 0))
+                if calls_now > model_calls_before:
+                    tracker.record_model_usage(calls=calls_now - model_calls_before)
+                    model_calls_before = calls_now
+                if entry is not None and tracker.evaluate_stop(entry):
+                    break
+                if tracker.stop_reason:
+                    break
+                mirror_archive(candidates_dir, archive_dir)
+            if not tracker.stop_reason:
+                tracker.finish("iterations_exhausted", "", completed=True)
+        except Exception as error:  # noqa: BLE001 - record failures in the run artifacts, then re-raise
+            try:
+                tracker.finish("error", f"{type(error).__name__}: {error}", completed=False)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        finally:
+            if kernel is not None:
+                try:
+                    kernel.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proxy.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _skip_entry(self, iteration: int, plan: dict[str, Any], record: dict[str, Any],
+                    candidate_path: Path) -> dict[str, Any]:
+        return {
+            "iteration": iteration,
+            "candidate": str(candidate_path),
+            "sha256": record.get("sha256"),
+            "parent": record.get("parent"),
+            "metrics": {},
+            "valid": False,
+            "decision": plan.get("reason") or "duplicate_submission",
+            "evaluation_source": "precheck_rejection",
+            "validation_diagnostic": f"duplicate of {plan.get('duplicate_of')}",
+            "artifact_sha256": record.get("sha256"),
+            "score": None,
+            "relative_score": None,
+            "improved": False,
+        }
+
+
+def _register() -> None:
+    try:
+        from frontier_eval.registry_algorithms import _ALGORITHMS
+
+        _ALGORITHMS[CognitivePiAlgorithm.NAME] = CognitivePiAlgorithm
+    except Exception:  # noqa: BLE001 - registry is optional at import time
+        pass
+
+
+_register()
+

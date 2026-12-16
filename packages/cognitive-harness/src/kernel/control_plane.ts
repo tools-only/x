@@ -94,6 +94,20 @@ export class ControlPlane {
     return { ...this.controls };
   }
 
+  /** Stable economy numbers the host renders into its self-view (no policy decisions). */
+  scientificControlStatus(now: number = Date.now()): {
+    modelCalls: number; totalTokens: number; elapsedMs: number;
+    localVerificationsThisUnit: number; budgets: ControlBudgets;
+  } {
+    return {
+      modelCalls: this.modelCalls,
+      totalTokens: this.totalTokens,
+      elapsedMs: Math.max(0, now - this.startedAt),
+      localVerificationsThisUnit: this.localVerificationsThisUnit,
+      budgets: { ...this.budgets },
+    };
+  }
+
   beforeModelCall(input: {
     model: string;
     scope: ReasoningScope;

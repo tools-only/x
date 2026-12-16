@@ -1081,7 +1081,8 @@ test("ADAPT handoff and automatic role annotations surface in the next TASK syst
     const prompt = (await hooks.get("before_agent_start")({ systemPrompt: baseTaskPrompt }, {})).systemPrompt;
     assert.match(prompt, /work together with the self-evolution review \(ADAPT\)/);
     assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=Added digest for episode receipts; tool\/parse_receipt@v1\[role=digest\]/);
-    assert.match(prompt, /tool\/parse_receipt@v1 \[auto-runs on input\/receipt\]/);
+    // Route A: automatic L1 sensors/digests are labelled as auto-running on eval receipts.
+    assert.match(prompt, /tool\/parse_receipt@v1 \[auto on eval receipt\]/);
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

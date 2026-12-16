@@ -86,7 +86,7 @@ export function validateResult(raw: unknown): PolicyResult {
     names(guards.preflightTools, "guards.preflightTools");
   }
   if (policy.evolution !== undefined) {
-    const evolution = fields(policy.evolution, "evolution", ["mode", "everyNUnits", "onEvents", "maxRounds"]);
+    const evolution = fields(policy.evolution, "evolution", ["mode", "everyNUnits", "onEvents", "maxRounds", "noProgressCooldown"]);
     if (evolution.mode !== undefined && !["in_task", "on_events", "periodic"].includes(String(evolution.mode))) return invalid("evolution.mode");
     for (const key of ["everyNUnits", "maxRounds"] as const) {
       const value = evolution[key];

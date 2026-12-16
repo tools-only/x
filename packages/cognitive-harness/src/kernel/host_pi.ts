@@ -1,12 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, relative, resolve, sep } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { LayeredComponents, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem } from "./kernel_runtime.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
 import { workspacePythonSource } from "../workspace_tool_bridge.ts";
-import { defaultLayerForCarrier } from "../capability_model.ts";
+import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { SettledReasoningProjection } from "../arc_layered_reasoning.ts";
 import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../layered_loop.ts";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "../pi_task_python.ts";
@@ -22,22 +22,99 @@ import { EpisodeStore } from "../episodic_store.ts";
 
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
+export type PiWorkspacePolicy = {
+  /** Agent 读写工作区根目录（绝对路径）。 */
+  workspaceRoot: string;
+  /** 允许只读但禁止写入/编辑的路径列表（绝对路径）。 */
+  readonlyPaths?: string[];
+  /** 禁止读写与 shell 引用的路径列表（绝对路径，如状态目录与外部候选目录）。 */
+  denyPaths?: string[];
+  /** 成功执行后计入 localVerificationsThisUnit 的工具名，默认 ["python"]。 */
+  localVerificationTools?: string[];
+  /** 是否注册内置 python 持久工具，默认 true。 */
+  enablePythonTool?: boolean;
+  pythonCwd?: string;
+  pythonTimeoutMs?: number;
+  /** 是否注册原有仅限 .md 的 work 工具，默认 true；启用原生 read/write/edit 时设为 false。 */
+  enableWorkTool?: boolean;
+  /** 单次提交周期内的最大非提交工具调用软上限（不设则不限）。 */
+  maxToolCallsPerUnit?: number;
+  /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
+  exportToolsDir?: string;
+  /** 领域扩展自定义的 tool_call 拦截钩子。 */
+  onBeforeToolCall?: (event: { toolName: string; input: Record<string, unknown> }) => { block: true; reason: string } | void;
+};
+export type PiSubmissionPrepResult =
+  | {
+      ok: true;
+      action: Record<string, unknown>;
+      artifactSha256?: string;
+      allowRetest?: boolean;
+      preflightArgs?: Record<string, unknown>;
+      details?: Record<string, unknown>;
+    }
+  | { ok: false; error: string };
 export type PiHostOptions = {
   root: string; adapter: import("./domain_adapter.ts").DomainAdapter; reviewPrompt: string;
   prime: boolean[]; projectionThreshold?: number; projectionEnabled?: boolean; settlementEnabled?: boolean; evolutionEnabled?: boolean;
-  submission: { name: string; detailsKey: string }; queryMarker: string;
+  submission: {
+    name: string; detailsKey: string; description?: string; parameters?: TSchema;
+    prepareSubmission?: (
+      args: Record<string, unknown>,
+      ctx: { syncedSequence: number; lastTask: Record<string, unknown> },
+    ) => Promise<PiSubmissionPrepResult> | PiSubmissionPrepResult;
+    getEvaluatedHashes?: () => { evaluated: Record<string, string>; retested?: readonly string[] };
+  }; queryMarker: string;
   validateControls?: (controls: Record<string, unknown>) => void;
   /** Pi declares no success predicate of its own. Without this, every settled outcome counts as
    *  provisional evidence: it never grades a component, so ordinary rejections cannot roll one back
    *  (audit #02). The Serve host reaches the same effect through its `objectiveCompleted` gate. */
   successPredicate?: () => boolean;
+  allowedLayers?: readonly CapabilityLayer[];
+  allowedCarriers?: readonly Kind[];
+  advisoryTrials?: boolean;
+  trialWindow?: number;
+  enforceUsageForRevise?: "always" | "after_exposure" | "off";
+  seedMethodSkill?: boolean;
+  allowRetireAnyKind?: boolean;
+  defaultEvolution?: {
+    mode: "periodic" | "on_events";
+    everyNUnits?: number;
+    onEvents?: string[];
+    maxRounds?: number;
+    noProgressCooldown?: boolean;
+  };
+  workspacePolicy?: PiWorkspacePolicy;
+  earlyStop?: {
+    enabled: boolean;
+    toolName?: string;
+    minNoProgressStreak?: number;
+  };
+  consultPolicy?: {
+    allowTransient?: boolean;
+    maxPerUnit?: number;
+    enableReadonlyVerify?: boolean;
+    maxVerifyRounds?: number;
+  };
+  /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
+  wiredControlKeys?: readonly string[];
 };
+
+const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit"];
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const root = options.root;
   const ADAPT_PROMPT = options.reviewPrompt;
   const workRoot = resolve(root, "work");
   mkdirSync(workRoot, { recursive: true });
+  // Per-adapter default evolution cadence can travel through DomainAdapter.describe().
+  // The declared type predates defaultEvolution, so read it structurally here.
+  const adapterDefaultEvolution = () => {
+    const described = options.adapter.describe() as unknown as {
+      defaultEvolution?: PiHostOptions["defaultEvolution"]; wiredControlKeys?: readonly string[];
+    };
+    return { evolution: described.defaultEvolution, wiredControlKeys: described.wiredControlKeys };
+  };
   const verifiedOutcome = () => options.successPredicate?.() === true;
   // Pi has no success predicate unless the domain supplies one, so the default is advisory: the
   // outcome keeps its original status but is attributed to the host (unverified) instead of the
@@ -58,7 +135,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
       : {}),
   };
-  const system = createSelfEvolutionSystem({ adapter, runDir: root });
+  const system = createSelfEvolutionSystem({ adapter, runDir: root,
+    allowedLayers: options.allowedLayers as CapabilityLayer[] | undefined,
+    allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
+    advisoryTrials: options.advisoryTrials, trialWindow: options.trialWindow,
+    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.seedMethodSkill });
   const components = system.store;
   const historyPath = resolve(root, "public-events.jsonl");
   const processPath = resolve(root, "process-evidence.jsonl");
@@ -70,10 +151,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const startupHistory = history();
   if (startupHistory.length && (startupHistory.length > 1 || startupHistory[0]?.sequence !== 1 || startupHistory[0]?.type !== "input"))
     throw new Error("domain extension cannot resume an existing run");
-  const pythonLimits = taskPythonLimits({ timeout_ms: 10000 });
+  const workspacePolicy = options.workspacePolicy;
+  const earlyStop = options.earlyStop;
+  const earlyStopTool = earlyStop?.toolName ?? "stop_search";
+  const consultPolicy = options.consultPolicy ?? {};
+  const consultCallsThisUnit = { count: 0 };
+  const pythonTimeoutMs = workspacePolicy?.pythonTimeoutMs ?? 10000;
+  const pythonLimits = taskPythonLimits({ timeout_ms: pythonTimeoutMs });
   const python = new PythonKernel({ format: TASK_PYTHON_FORMAT,
     source: workspacePythonSource(),
-    limits: { timeout_ms: 10000 }, effective_limits: pythonLimits, runtime: taskPythonRuntimeIdentity() });
+    limits: { timeout_ms: pythonTimeoutMs }, effective_limits: pythonLimits, runtime: taskPythonRuntimeIdentity() },
+    undefined, false, workspacePolicy?.pythonCwd);
   const projection = new SettledReasoningProjection();
   const projectionThreshold = options.projectionThreshold ?? 12000;
   if (!Number.isSafeInteger(projectionThreshold) || projectionThreshold < 1) throw new Error("invalid reasoning projection threshold");
@@ -94,6 +182,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let loopComponentName: string | undefined;
   let reviewBoundary = 0;
   let activePolicy: EffectivePolicy | undefined;
+  let defaultEvolutionEvents: string[] = [];
+  let lastAdaptReviewBoundary = -Infinity;
+  let noProgressStreak = 0;
   let latestCheck: { sequence: number; memory: string; version: number; status: string; witness: string } | undefined;
   let latestCompletion: { sequence: number; tool: string; status: string; progress?: number; error?: string } | undefined;
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
@@ -101,9 +192,207 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
   const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
   const mounted = new Set<string>();
+  const exportToolsDir = workspacePolicy?.exportToolsDir ? resolve(workspacePolicy.exportToolsDir) : undefined;
+  const syncExportTools = () => {
+    if (!exportToolsDir) return;
+    try {
+      mkdirSync(exportToolsDir, { recursive: true });
+      const activeTools = components.list("tool").filter(item => eligible(item) && toolSelected(item));
+      const names = new Set<string>();
+      for (const item of activeTools) {
+        const fileName = `${String(item.name).replace(/[^a-zA-Z0-9_]/g, "_")}.py`;
+        names.add(fileName);
+        const filePath = resolve(exportToolsDir, fileName);
+        const body = item.body;
+        const stamp = `${item.version}:${item.hash}`;
+        let changed = true;
+        try { changed = !existsSync(filePath) || !readFileSync(filePath, "utf8").startsWith(`# ${stamp}\n`); } catch { changed = true; }
+        if (changed) {
+          writeFileSync(filePath, `# ${stamp}\n${body}\n`, "utf8");
+          try { chmodSync(filePath, 0o444); } catch { /* best effort on platforms without chmod */ }
+        }
+      }
+      const initPath = resolve(exportToolsDir, "__init__.py");
+      const initContent = activeTools.map(item => `from .${String(item.name).replace(/[^a-zA-Z0-9_]/g, "_")} import *  # noqa`).join("\n");
+      if (!existsSync(initPath) || readFileSync(initPath, "utf8") !== initContent) {
+        writeFileSync(initPath, initContent, "utf8");
+        try { chmodSync(initPath, 0o444); } catch { /* best effort */ }
+      }
+      for (const entry of readdirSync(exportToolsDir)) {
+        if (entry === "__init__.py" || !entry.endsWith(".py") || names.has(entry)) continue;
+        try { unlinkSync(resolve(exportToolsDir, entry)); } catch { /* best effort */ }
+      }
+    } catch { /* export mirror is best-effort; never break publication */ }
+  };
   let consultContext: any;
   let evolutionController: AbortController | undefined;
   let pendingEvolution: { sequence: number; task: Record<string, unknown>; receipt: unknown; components: unknown[]; recent: unknown[]; loop?: CompiledLoopGraph; policy: ReviewPolicy } | undefined;
+  // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
+  const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
+  const readonlyPaths = (workspacePolicy?.readonlyPaths ?? []).map(p => resolve(p));
+  const denyPaths = (workspacePolicy?.denyPaths ?? []).map(p => resolve(p));
+  const localVerificationTools = workspacePolicy?.localVerificationTools ?? ["python"];
+  const within = (root: string, target: string) => target === root || target.startsWith(root + sep);
+  const canonical = (value: string) => {
+    try { return realpathSync(value); } catch { return undefined; }
+  };
+  const hitsAny = (paths: string[], target: string) => paths.some(root =>
+    within(root, target) || (() => { const real = canonical(target); const realRoot = canonical(root); return Boolean(real && realRoot && within(realRoot, real)); })());
+  const guardTarget = (rawPath: unknown): string => {
+    if (!wsRoot) throw new Error("workspace policy is not configured");
+    if (typeof rawPath !== "string" || !rawPath || rawPath.includes("\0")) throw new Error("path must be a non-empty string");
+    const target = resolve(wsRoot, rawPath);
+    if (hitsAny(denyPaths, target)) throw new Error("path is blocked by workspace policy");
+    return target;
+  };
+  const guardRead = (rawPath: unknown) => {
+    const target = guardTarget(rawPath);
+    if (!within(wsRoot!, target) && !hitsAny(readonlyPaths, target)) throw new Error("read outside workspace is not allowed");
+    return target;
+  };
+  const guardWrite = (rawPath: unknown) => {
+    const target = guardTarget(rawPath);
+    if (!within(wsRoot!, target)) throw new Error("write outside workspace is not allowed");
+    if (hitsAny(readonlyPaths, target)) throw new Error("path is read-only");
+    return target;
+  };
+  const commandMentionsDeny = (command: unknown) => {
+    if (typeof command !== "string" || !denyPaths.length) return false;
+    const normalized = command.replace(/\\/g, "/");
+    return denyPaths.some(root => normalized.includes(root.replace(/\\/g, "/")) || normalized.includes(basename(root)));
+  };
+  let toolCallsThisUnit = 0;
+  const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
+  const countWorkspaceFiles = (relativePath: string) => {
+    const base = resolve(wsRoot!, relativePath);
+    let files = 0;
+    const visit = (dir: string) => {
+      if (files > 5000 || !existsSync(dir)) return;
+      let entries: ReturnType<typeof readdirSync>;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries as any[]) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        const target = resolve(dir, entry.name);
+        if (entry.isDirectory()) visit(target);
+        else if (entry.isFile()) files++;
+      }
+    };
+    visit(base);
+    return files;
+  };
+  const executionSurfaceLines = () => {
+    if (!workspacePolicy || !wsRoot) return "";
+    const taskFiles = countWorkspaceFiles("task_files");
+    const archiveFiles = countWorkspaceFiles(".archive");
+    const harnessTools = countWorkspaceFiles(".harness_tools");
+    return [
+      "[Execution Surface]",
+      "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
+      `task_files=./task_files (RO, ${taskFiles} authorized public files); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
+      `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
+    ].join("\n");
+  };
+  const unitEconomicsLine = () => {
+    const status = system.control.scientificControlStatus();
+    const lastReceipt = publicReceipts.at(-1) as { elapsed_ms?: number; elapsed_s?: number; metrics?: { elapsed_s?: number } } | undefined;
+    const rawSeconds = typeof lastReceipt?.elapsed_ms === "number" ? lastReceipt.elapsed_ms / 1000
+      : typeof lastReceipt?.elapsed_s === "number" ? lastReceipt.elapsed_s
+      : typeof lastReceipt?.metrics?.elapsed_s === "number" ? lastReceipt.metrics.elapsed_s : undefined;
+    const evalSeconds = typeof rawSeconds === "number" && Number.isFinite(rawSeconds) ? rawSeconds.toFixed(1) : "unknown";
+    const remaining = maxToolCallsPerUnit === undefined ? "unbounded"
+      : `${Math.max(0, maxToolCallsPerUnit - toolCallsThisUnit)}/${maxToolCallsPerUnit}`;
+    const modelLeft = status.budgets.maxModelCalls === undefined ? "unbounded"
+      : String(Math.max(0, status.budgets.maxModelCalls - status.modelCalls));
+    const wallLeft = status.budgets.maxWallMs === undefined ? "unbounded"
+      : String(Math.max(0, Math.ceil((status.budgets.maxWallMs - status.elapsedMs) / 1000)));
+    return ["[Unit Economics]",
+      `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`].join("\n");
+  };
+  const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
+    const target = guardRead(rawPath);
+    if (!existsSync(target) || !statSync(target).isFile()) throw new Error("workspace file not found");
+    const text = readFileSync(target, "utf8");
+    const lines = text.split("\n");
+    const from = typeof startLine === "number" && startLine > 0 ? Math.floor(startLine) : undefined;
+    const to = typeof endLine === "number" && endLine > 0 ? Math.floor(endLine) : (from ? from + 199 : undefined);
+    const body = from !== undefined
+      ? lines.slice(from - 1, to).join("\n")
+      : text.length <= 4000 ? text : `${text.slice(0, 4000)}\n[Truncated; request start_line/end_line for more]`;
+    const rel = relative(wsRoot!, target).replace(/\\/g, "/");
+    return { path: rel, bytes: Buffer.byteLength(text, "utf8"), lines: lines.length, content: body };
+  };
+  const listWorkspaceFiles = (subdir: string, maxEntries: number) => {
+    const base = subdir ? guardRead(subdir) : wsRoot!;
+    if (!existsSync(base)) return [] as string[];
+    const files: string[] = [];
+    const visit = (dir: string) => {
+      if (files.length >= maxEntries) return;
+      let entries: ReturnType<typeof readdirSync>;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries as any[]) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        const target = resolve(dir, entry.name);
+        if (entry.isDirectory()) visit(target);
+        else if (entry.isFile()) files.push(relative(wsRoot!, target).replace(/\\/g, "/"));
+        if (files.length >= maxEntries) return;
+      }
+    };
+    visit(base);
+    return files;
+  };
+  const workspaceFileSummary = () => {
+    const top = listWorkspaceFiles("", 200);
+    const byDir = new Map<string, { files: number; bytes: number }>();
+    for (const rel of top) {
+      const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ".";
+      const entry = byDir.get(dir) ?? { files: 0, bytes: 0 };
+      entry.files++;
+      try { entry.bytes += statSync(resolve(wsRoot!, rel)).size; } catch { /* deleted between listing and stat */ }
+      byDir.set(dir, entry);
+    }
+    return {
+      total_files: top.length,
+      truncated: top.length >= 200,
+      by_directory: [...byDir.entries()].sort((a, b) => b[1].files - a[1].files).slice(0, 20)
+        .map(([dir, stat]) => ({ dir, files: stat.files, bytes: stat.bytes })),
+      files: top.slice(0, 60),
+      files_truncated: top.length > 60,
+    };
+  };
+  const blockReasonOf = (error: unknown) => {
+    const message = String((error as Error)?.message ?? error);
+    return { block: true as const, reason: message };
+  };
+  pi.on?.("tool_call", (event: any) => {
+    const name = String(event?.toolName ?? "");
+    const input = (event?.input ?? {}) as Record<string, unknown>;
+    const isStop = earlyStop?.enabled && name === earlyStopTool;
+    const isSubmit = name === options.submission.name;
+    if (workspacePolicy) {
+      try {
+        if (["read", "grep", "find", "ls"].includes(name)) {
+          for (const key of ["path", "file", "filePath", "dir", "directory"]) {
+            if (typeof input[key] === "string") guardRead(input[key]);
+          }
+        } else if (["write", "edit"].includes(name)) {
+          for (const key of ["path", "file", "filePath"]) {
+            if (typeof input[key] === "string") guardWrite(input[key]);
+          }
+        } else if (["bash", "powershell"].includes(name)) {
+          if (commandMentionsDeny(input.command)) return { block: true as const, reason: "command references a denied path" };
+        }
+      } catch (error) { return blockReasonOf(error); }
+    }
+    if (!isSubmit && !isStop) {
+      if (maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit) {
+        return { block: true as const, reason: `tool call limit reached (${maxToolCallsPerUnit}) for this submission cycle; submit your result` };
+      }
+      toolCallsThisUnit++;
+    }
+    const custom = workspacePolicy?.onBeforeToolCall?.({ toolName: name, input });
+    if (custom?.block) return { block: true as const, reason: custom.reason };
+    return undefined;
+  });
   const recordProcess = (event: Record<string, unknown>) => {
     writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
@@ -122,6 +411,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use", payload: { component, ok: call.ok } }]);
     }
   };
+  const usageTokens = (usage: unknown) => {
+    if (!usage || typeof usage !== "object") return 0;
+    const raw = usage as Record<string, unknown>;
+    const pick = (...keys: string[]) => {
+      for (const key of keys) {
+        const value = raw[key];
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+      }
+      return undefined;
+    };
+    const total = pick("totalTokens", "total_tokens");
+    if (total !== undefined) return total;
+    return (pick("input", "input_tokens", "prompt_tokens") ?? 0) + (pick("output", "output_tokens", "completion_tokens") ?? 0);
+  };
   const runningTools = new Map<string, { started: number; args: unknown; version?: number }>();
   pi.on("tool_execution_start", event => {
     runningTools.set(event.toolCallId, { started: Date.now(), args: event.args, version: components.current("tool", event.toolName)?.version });
@@ -133,9 +436,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       args: started?.args, result: event.result, ok: !event.isError && !event.result?.isError,
       component_version: started?.version,
       elapsed_ms: started ? Date.now() - started.started : null });
+    if (localVerificationTools.includes(event.toolName) && !event.isError && !event.result?.isError) {
+      system.control.afterToolCall({ name: event.toolName, op: event.toolName, isLocalVerification: true }, { ok: true });
+    }
   });
   pi.on("message_end", event => {
-    if (event.message.role === "assistant") recordProcess({ type: "usage", usage: event.message.usage ?? null });
+    if (event.message.role === "assistant") {
+      recordProcess({ type: "usage", usage: event.message.usage ?? null });
+      system.control.recordModelOutcome({ ok: true, tokens: usageTokens(event.message.usage) });
+    }
   });
   let pythonTool: any;
   let reflectTool: any;
@@ -223,7 +532,35 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
       })(),
     };
+    const unitToolSummary = (() => {
+      const since = boundary.sequence;
+      const tools = processEvents.filter(event => event.type === "tool" && event.sequence >= since);
+      const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
+      for (const event of tools) {
+        const name = String(event.tool ?? "unknown");
+        const entry = byTool.get(name) ?? { calls: 0, elapsed_ms: 0, failures: 0 };
+        entry.calls++;
+        entry.elapsed_ms += Number(event.elapsed_ms ?? 0);
+        if (!event.ok) entry.failures++;
+        byTool.set(name, entry);
+      }
+      return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })) };
+    })();
+    const lastEvalElapsed = (() => {
+      const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
+      if (typeof receipt?.elapsed_ms === "number") return receipt.elapsed_ms / 1000;
+      if (typeof receipt?.elapsed_s === "number") return receipt.elapsed_s;
+      const metrics = (receipt?.metrics ?? receipt?.result) as Record<string, unknown> | undefined;
+      if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
+      return null;
+    })();
+    const wiredControls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) };
     const dossier = JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
+      component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
+      ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
+      last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
+      unit_tool_summary: unitToolSummary,
+      wired_controls: wiredControls, wired_l5_controls: wiredControls,
       active_components: boundary.components, current_loop: boundary.loop, review_policy: boundary.policy,
       decision_facts: decisionFacts, recent_public_events: boundary.recent,
       process_evidence: { task_recent: processEvents.filter(event => event.sequence >= lastTaskSequence),
@@ -269,6 +606,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
       { name: "reflect_component", description: reflectTool.description, parameters: reflectTool.parameters,
         execute: (args: Record<string, any>) => reflectTool.execute("adapt-reflect", args) },
+      ...(workspacePolicy ? [
+        { name: "list_workspace_files", description: "List files inside the read-only workspace view (excluding denied paths). Use it to see what local scripts the task agent wrote; you cannot modify the workspace.",
+          parameters: Type.Object({ subdir: Type.Optional(Type.String()), max_entries: Type.Optional(Type.Number()) }),
+          execute: async (args: Record<string, any>) => {
+            try {
+              const limit = Math.max(1, Math.min(500, Math.floor(Number(args.max_entries ?? 100))));
+              return result({ files: listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit), truncated: false });
+            } catch (error) { return result(String(error), true); }
+          } },
+        { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, optional start_line/end_line, truncated when large). You cannot write the workspace or change solver code.",
+          parameters: Type.Object({ path: Type.String(), start_line: Type.Optional(Type.Number()), end_line: Type.Optional(Type.Number()) }),
+          execute: async (args: Record<string, any>) => {
+            try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
+            catch (error) { return result(String(error), true); }
+          } },
+      ] : []),
       { name: "python_inspect", description: "Analyze synchronized inputs and receipts in persistent Python via public_events. Define @tool to publish reusable computation when justified. Environment actions are disabled.",
         parameters: Type.Object({ code: Type.String() }),
         execute: async (args: Record<string, any>) => {
@@ -288,6 +641,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 components.recordChange("tool", name, cycle, cycle);
                 recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: "define" });
                 mountTool(name);
+                syncExportTools();
                 return { result: { version: item.version } };
               } catch (error) {
                 components.recordPublishFailure(name, cycle, cycle, String(error));
@@ -338,7 +692,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (restored.fresh) kernelGeneration++;
     return Boolean(restored.previousExit);
   };
-  const reserved = ["python", "work", options.submission.name, "reflect_component", "read_component", "search_components", "consult"];
+  const reserved = ["python", "work", options.submission.name, "reflect_component", "read_component", "search_components", "consult",
+    "read", "write", "edit", "bash", "powershell", "grep", "find", "ls", earlyStopTool];
   const active = (kind: Kind, name: string) => {
     if (kind === "memory" && !prime[1]) throw new Error("memory requires P2");
     const item = components.current(kind, name);
@@ -347,16 +702,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return item;
   };
   const consult = async (
-    name: string,
+    name: string | undefined,
     question: string,
     signal?: AbortSignal,
     ctx: any = consultContext,
     slices?: { memories?: string[]; skills?: string[]; tools?: string[] },
+    readonlyVerify?: boolean,
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
-    if (activePolicy && !activePolicy.use.subagent.offer.some(ref => ref.name === name)) throw new Error("subagent is not offered by the active policy");
-    const role = active("subagent", name);
+    if (consultPolicy.maxPerUnit !== undefined && consultCallsThisUnit.count >= consultPolicy.maxPerUnit)
+      throw new Error(`consult limit reached (${consultPolicy.maxPerUnit}) for this unit`);
+    consultCallsThisUnit.count++;
+    const transient = !name;
+    if (transient && !consultPolicy.allowTransient) throw new Error("consult requires a subagent name unless transient consults are allowed");
+    let role: any = undefined;
+    if (!transient) {
+      if (activePolicy && !activePolicy.use.subagent.offer.some(ref => ref.name === name)) throw new Error("subagent is not offered by the active policy");
+      role = active("subagent", name!);
+    }
     if (!ctx?.model) throw new Error("no selected model for consult");
+    const consultantName = transient ? "transient" : String(name);
     const sliceTexts: string[] = [];
     for (const mName of slices?.memories ?? []) {
       const m = components.current("memory", mName);
@@ -372,28 +737,83 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         sliceTexts.push(`[SLICED L3 skill/${s.name}@v${s.version}]\n${s.body}`);
       }
     }
-    const slicedPrompt = sliceTexts.length ? `${role.body}\n\n${sliceTexts.join("\n\n")}` : role.body;
+    const basePrompt = transient
+      ? "You are a clean-context isolated consultant. Answer the question below concisely and concretely. You cannot act on the main task; return only a conclusion, quantified findings/probes, and caveats."
+      : role.body;
+    const slicedPrompt = sliceTexts.length ? `${basePrompt}\n\n${sliceTexts.join("\n\n")}` : basePrompt;
+    const verifyEnabled = readonlyVerify === true && consultPolicy.enableReadonlyVerify === true && Boolean(workspacePolicy);
+    const recordChildUsage = (usage: unknown, incomplete = false) => {
+      writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
+        provider: ctx.model.provider, kind: verifyEnabled ? "consult_verify" : "consult",
+        ...(verifyEnabled ? { max_rounds: consultPolicy.maxVerifyRounds ?? 4 } : {}),
+        usage: usage ?? {}, ...(incomplete ? { incomplete: true } : {}) }) + "\n", { flag: "a" });
+    };
     let usageRecorded = false;
     try {
-      const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
-        systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
-      } as any, { signal } as any).result();
-      const answer = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
-      const ok = Boolean(answer) && !["error", "aborted"].includes(reply.stopReason);
-      writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
-        provider: ctx.model.provider, usage: reply.usage ?? {} }) + "\n", { flag: "a" });
-      recordProcess({ type: "usage", actor: "task_child", usage: reply.usage ?? {} });
-      usageRecorded = true;
-      if (!ok) throw new Error(reply.errorMessage ?? "consult returned no answer");
-      components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
+      let answer = "";
+      if (verifyEnabled) {
+        const probeDir = resolve(root, "consult_probes");
+        mkdirSync(probeDir, { recursive: true });
+        let probeCount = 0;
+        const verifyTools = [
+          { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, start_line?, end_line?). Never writes.",
+            parameters: Type.Object({ path: Type.String(), start_line: Type.Optional(Type.Number()), end_line: Type.Optional(Type.Number()) }),
+            execute: async (args: Record<string, any>) => {
+              try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
+              catch (error) { return result(String(error), true); }
+            } },
+          { name: "python_probe", description: "Run a short Python probe (<= 20s, read-only) for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.",
+            parameters: Type.Object({ code: Type.String() }),
+            execute: async (args: Record<string, any>) => {
+              if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
+              const probeRef = resolve(probeDir, `${syncedSequence}-${++probeCount}.py`);
+              writeFileSync(probeRef, args.code, "utf8");
+              try {
+                const out = await runEvolutionSession({
+                  model: ctx.model, modelRegistry: ctx.modelRegistry,
+                  thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
+                  systemPrompt: "You are running a single read-only Python probe for an isolated consultant.",
+                  dossier: args.code, tools: [], timeoutMs: 20000, maxRounds: 0,
+                  signal, record: item => { if (item.type === "usage") { recordChildUsage(item.usage); recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {} }); } },
+                });
+                return result({ probe_ref: probeRef, note: out.note, decision: out.decision });
+              } catch (error) { return result(String(error), true); }
+            } },
+        ];
+        const session = await runEvolutionSession({
+          model: ctx.model, modelRegistry: ctx.modelRegistry,
+          thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
+          systemPrompt: slicedPrompt,
+          dossier: JSON.stringify({ question }),
+          tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
+          record: item => {
+            if (item.type === "usage") {
+              recordChildUsage(item.usage);
+              recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {} });
+              usageRecorded = true;
+            }
+          },
+        });
+        answer = session.note?.trim() || `consult finished: ${session.decision}`;
+      } else {
+        const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
+          systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
+        } as any, { signal } as any).result();
+        answer = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
+        const ok = Boolean(answer) && !["error", "aborted"].includes(reply.stopReason);
+        recordChildUsage(reply.usage ?? {});
+        recordProcess({ type: "usage", actor: "task_child", usage: reply.usage ?? {} });
+        usageRecorded = true;
+        if (!ok) throw new Error(reply.errorMessage ?? "consult returned no answer");
+      }
+      if (!transient && name) components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
       return answer;
     } catch (error) {
       if (!usageRecorded) {
-        writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
-          provider: ctx.model.provider, usage: {} }) + "\n", { flag: "a" });
+        recordChildUsage({}, true);
         recordProcess({ type: "usage", actor: "task_child", usage: {}, incomplete: true });
       }
-      components.recordInvocation("subagent", name, cycle, cycle, { ok: false, witness: String(error) });
+      if (!transient && name) components.recordInvocation("subagent", name, cycle, cycle, { ok: false, witness: String(error) });
       throw error;
     }
   };
@@ -440,11 +860,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (request.op === "consult") {
         if (!prime[3]) throw new Error("consult requires P4");
         const data = request.data == null ? "" : `\nAdditional data: ${JSON.stringify(request.data).slice(0, 1000)}`;
-        return { result: await consult(name, `${String(request.question ?? "").slice(0, 500)}${data}`, undefined, consultContext, {
+        return { result: await consult(name || undefined, `${String(request.question ?? "").slice(0, 500)}${data}`, undefined, consultContext, {
           memories: Array.isArray(request.memories) ? request.memories.map(String) : undefined,
           skills: Array.isArray(request.skills) ? request.skills.map(String) : undefined,
           tools: Array.isArray(request.tools) ? request.tools.map(String) : undefined,
-        }) };
+        }, request.readonly_verify === true) };
       }
       throw new Error(`unknown harness op: ${request.op}`);
     } catch (error) { return { error: String(error) }; }
@@ -480,7 +900,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   for (const item of components.list("tool")) mountTool(item.name);
 
   pythonTool = { name: "python", label: "python", executionMode: "sequential",
-    description: "Run Python in the persistent rollout session. Variables survive cells and task instances; @tool functions publish reusable versioned tools.",
+    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. A `@tool` function publishes a reusable versioned tool that is mounted as a native callable tool and mirrored to `.harness_tools/<name>.py` for `import` in bash/python.",
     parameters: Type.Object({ code: Type.String() }),
     async execute(_id, args, signal) {
       try {
@@ -499,6 +919,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             components.recordChange("tool", name, cycle, cycle);
             recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: previous ? "redefine" : "define" });
             mountTool(name);
+            syncExportTools();
             return { result: { version: item.version } };
           } catch (error) {
             components.recordPublishFailure(String(request.name), cycle, cycle, String(error));
@@ -517,7 +938,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return result(String(error), true); }
     },
   };
-  pi.registerTool(pythonTool);
+  if (workspacePolicy?.enablePythonTool !== false) pi.registerTool(pythonTool);
 
   pi.registerCommand?.("_cognitive_sync", {
     description: "Apply a committed public task event without starting a model turn.",
@@ -738,7 +1159,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               cadenceFacts: { reviewsCompleted: reviews.length,
                 consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0 ? reviews.length : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
                 consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
-                openUncheckedFindings: 0, noProgressStreak: 0 },
+                openUncheckedFindings: 0, noProgressStreak },
               domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
                 digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))) } };
             const evaluated = await system.evaluatePolicy({ kind: "unit_closed", id: sequence,
@@ -768,26 +1189,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         } else {
           activePolicy = undefined;
           system.control.setControls(undefined);
+          // No custom orchestration: the adapter's default evolution cadence governs.
+          if (settled) {
+            const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
+            if (defaultEvo?.mode === "on_events") {
+              const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
+              const scoreOf = (item: unknown) => {
+                const value = (item as { score?: unknown } | undefined)?.score;
+                return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+              };
+              const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
+              const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
+              const score = scoreOf(receipt);
+              const improved = settledStatus === "executed" && score !== undefined && (previousBest === undefined || score > previousBest);
+              const streakNow = failed || settledStatus === "rejected" || settledStatus === "environment_error" ? 0
+                : improved ? 0
+                : settledStatus === "executed" ? noProgressStreak + 1 : noProgressStreak;
+              noProgressStreak = streakNow;
+              const signal = failed ? "invalid" : improved ? "improved" : streakNow >= 1 ? "no_progress" : undefined;
+              const cooldown = defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
+              const cooled = !Number.isFinite(lastAdaptReviewBoundary) || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
+              defaultEvolutionEvents = signal && onEvents.includes(signal) && cooled ? [signal] : [];
+              if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
+            }
+          }
         }
-        const due = settled && !receipt.run_complete && options.evolutionEnabled &&
-          (scheduledRounds !== undefined ? scheduledRounds > 0
-            : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed);
+        const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
+        const eventDue = !orchestration && settled && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
+        const due = settled && !receipt.run_complete && options.evolutionEnabled && (
+          eventDue
+            || (defaultEvo?.mode !== "on_events" && (scheduledRounds !== undefined ? scheduledRounds > 0
+              : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed)));
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due, settlement: settled ? settledStatus : `skipped:${settledStatus}` };
         writeFileSync(resolve(root, "orchestration-decisions.jsonl"), JSON.stringify(decision) + "\n", { flag: "a" });
         if (orchestration) components.recordInvocation("orchestration", orchestration.name, cycle, cycle, { ok: true, witness: JSON.stringify(decision) });
         pendingEvolution = undefined;
-        if (due)
+        if (due) {
+          lastAdaptReviewBoundary = reviewBoundary;
           pendingEvolution = { sequence, task: lastTask, receipt: event.receipt ?? event,
             policy,
             recent: publicEvents.slice(-8).filter(item => item.sequence !== lastTaskSequence && item.sequence !== sequence), loop,
             components: components.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status })) };
+        }
       }
       if (sync.fresh) kernelGeneration++;
       syncedSequence = sequence;
       writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({
         sequence, ok: true, adapt_due: Boolean(pendingEvolution),
         ...(pendingEvolution ? { adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds } : {}),
+        controls: activePolicy?.controls ?? {},
+        no_progress_streak: noProgressStreak,
       }));
       } catch (error) {
         writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({ sequence, ok: false, error: String(error) }));
@@ -806,7 +1258,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, or restore a versioned component. Retire an orchestration to resume default scheduling. Tool body: named Python function taking one JSON object (optional role='invariant'|'sensor'|'probe'|'preflight'|'checker'|'digest', readonly=true). Skills/prompts may specify when='invalid_streak>=1'|'no_progress>=2'|'always' for auto-mounting. Orchestration may be // workflow-ts-v1 TypeScript (this Pi host wires afterSettle only, so a solveStep body never runs here), // loop-policy-ts-v1, or declarative policy.",
+    description: "Define, revise, restore, or retire a versioned component. Where each kind takes effect in this host: "
+      + "tool — role='preflight'|'invariant' runs automatically before submit_candidate; role='sensor'|'digest' runs automatically on each eval receipt; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
+      + "memory — injected into context; when its body contains check:tool:<name> it is re-checked on every receipt and a counterexample marks it contradicted; "
+      + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches, otherwise read_component on demand; "
+      + "subagent — selected by consult via name; "
+      + "orchestration — // loop-policy-ts-v1, // workflow-ts-v1 (afterSettle only; solveStep is not wired), or declarative policy; its controls take effect on the next iteration (see the Wired L5 controls line for the live keys). "
+      + "Retiring an orchestration resumes default scheduling.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
@@ -823,7 +1281,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
           throw new Error("invalid tool role");
-        if (args.op === "retire" && args.kind !== "orchestration") throw new Error("retire is only available for orchestration");
+        if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
         if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
         if (args.kind === "tool" && reserved.includes(args.name))
           throw new Error("reserved tool name");
@@ -880,6 +1338,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (item.retired) activePolicy = undefined;
         }
         if (item.kind === "tool") mountTool(item.name);
+        if (item.kind === "tool") syncExportTools();
         return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}`);
       } catch (error) {
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, String(error));
@@ -888,6 +1347,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   };
   pi.registerTool(reflectTool);
+  // earlyStop: the Agent may stop searching when it judges the plateau settled.
+  // Validated against minNoProgressStreak; evidence is attached to a terminating tool result.
+  if (earlyStop?.enabled) {
+    pi.registerTool({
+      name: earlyStopTool, label: earlyStopTool, executionMode: "sequential",
+      description: "Stop searching: end the run with a reason and evidence when further attempts are not worthwhile (for example after repeated plateaus). Requires the configured no-progress evidence threshold.",
+      parameters: Type.Object({ reason: Type.String(), evidence: Type.Optional(Type.String()) }),
+      async execute(_id, args) {
+        const minStreak = earlyStop.minNoProgressStreak ?? 0;
+        if (minStreak > 0 && noProgressStreak < minStreak) {
+          return result(`early stop not allowed yet: no_progress_streak=${noProgressStreak} < required ${minStreak}`, true);
+        }
+        const evidence = typeof args.evidence === "string" ? args.evidence : "";
+        recordProcess({ type: "early_stop", reason: args.reason, evidence, no_progress_streak: noProgressStreak });
+        return { content: [{ type: "text", text: `Stopped: ${args.reason}` }],
+          details: { early_stop: { reason: args.reason, evidence } },
+          evidence: { arc_action_boundary: true }, terminate: true };
+      },
+    });
+  }
   pi.registerTool({ name: "search_components", label: "search_components", executionMode: "sequential",
     description: "Find Agent-authored components by terms in their name, summary, and body; read a match for full details.",
     parameters: Type.Object({ query: Type.String(), kind: Type.Optional(componentKinds) }),
@@ -915,10 +1394,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   pi.registerTool(readTool);
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
-    description: "Ask the selected model for a single, non-acting clean-context perspective using a saved subagent role and optional Harness slices.",
+    description: "Ask the selected model for a clean-context isolated perspective. `name` is optional (omit for a one-off isolated consult); pass `readonly_verify=true` so the consultant may read workspace files via read_workspace_file and run read-only `python_probe` code checks, returning a concise conclusion plus probe_ref without polluting the main context.",
     parameters: Type.Object({
-      name: Type.String(),
+      name: Type.Optional(Type.String()),
       question: Type.String(),
+      readonly_verify: Type.Optional(Type.Boolean()),
       memories: Type.Optional(Type.Array(Type.String())),
       skills: Type.Optional(Type.Array(Type.String())),
       tools: Type.Optional(Type.Array(Type.String())),
@@ -927,7 +1407,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         return result(await consult(args.name, args.question, signal, ctx, {
           memories: args.memories, skills: args.skills, tools: args.tools,
-        }));
+        }, args.readonly_verify === true));
       } catch (error) { return result(String(error), true); }
     },
   });
@@ -958,11 +1438,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const role = roleOf(item);
         const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
         const mode = item.kind === "tool"
-          ? (isSensorRole(role) ? " [auto-runs on input/receipt]"
-            : isInvariantRole(role) ? " [auto-runs before submission]"
-            : " [callable in python]")
+          ? (isSensorRole(role) || role === "digest" ? " [auto on eval receipt]"
+            : isInvariantRole(role) || role === "preflight" ? ` [auto before ${options.submission.name}]`
+            : role === "probe" ? " [callable in python]"
+            : " [direct tool + .harness_tools/" + item.name + ".py]")
           : item.kind === "skill"
-            ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [read_component or harness.run_skill on demand]")
+            ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]")
             : "";
         return `${item.kind}/${item.name}@v${item.version}${mode}${probation}: ${item.summary}`;
       }).join("\n");
@@ -986,16 +1467,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
       recordProcess({ type: "component_injection", kind: item.kind, name: item.name, version: item.version, injected: true, intervention: true });
     }
-    const controls = system.control.getControls();
+    const controls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
     ].filter(Boolean);
+    // Report the controls the domain adapter declares as wired next-iteration keys (the core
+    // kernel stays domain-neutral; the adapter/domain policy supplies the key names).
+    const wiredKeys = (options.wiredControlKeys ?? adapterDefaultEvolution().wiredControlKeys ?? WIRED_CONTROL_KEYS);
+    const wiredL5 = wiredKeys.map(name => {
+      const value = controls[name];
+      return `${name}=${value === undefined ? "unset" : (Array.isArray(value) ? value.join("|") || "(empty)" : JSON.stringify(value))}`;
+    }).join(", ");
+    const wiredL5Line = `Wired L5 controls -> next iteration: ${wiredL5}`;
+    const executionSurface = executionSurfaceLines();
+    const unitEconomics = executionSurface ? unitEconomicsLine() : "";
     const activeWf = system.activeWorkflow();
     const wfLine = `\nActive workflow: ${activeWf.name}@v${activeWf.version}${activeWf.isDefault ? " (default)" : ""}`;
     // Say which workflow entries this host actually runs: a solveStep body is never invoked here.
     const wiringLine = `\nWired by this Pi host: afterSettle only (solveStep is not wired, so a solveStep body never runs here)`;
-    return { systemPrompt: `${event.systemPrompt}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${wiringLine}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${wiringLine}${wiredL5Line ? `\n${wiredL5Line}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the
@@ -1047,7 +1538,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return files.sort();
   };
 
-  pi.registerTool({
+  if (workspacePolicy?.enableWorkTool !== false) pi.registerTool({
     name: "work",
     label: "work",
     description: "Manage your rollout-local cognitive workspace. Use list/read/write/delete for Markdown files under work/. This material survives later task instances in this rollout and is cleared on reset. No files are loaded from the benchmark checkout.",
@@ -1084,15 +1575,43 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.registerTool({
     name: options.submission.name,
     label: options.submission.name,
-    description: "Submit exactly one structured action matching the current task response schema. The task environment executes and scores it.",
+    description: options.submission.description
+      ?? "Submit exactly one structured action matching the current task response schema. The task environment executes and scores it. Local verification with python should come first; pass allow_retest=true only to re-check evaluation noise.",
     executionMode: "sequential",
-    parameters: Type.Object({ action: Type.Record(Type.String(), Type.Any()) }, { additionalProperties: false }),
-    execute: async (toolCallId: string, args: any) => {
+    parameters: options.submission.parameters
+      ?? Type.Object({ action: Type.Record(Type.String(), Type.Any()) }, { additionalProperties: false }),
+    execute: async (toolCallId: string, rawArgs: any) => {
       if (pendingAction) throw new Error("previous action is awaiting a benchmark receipt");
+      const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+      let action: Record<string, unknown> = (args.action && typeof args.action === "object" && !Array.isArray(args.action))
+        ? args.action as Record<string, unknown> : args;
+      let artifactSha256: string | undefined;
+      let allowRetest = args.allow_retest === true;
+      let preflightArgs: Record<string, unknown> = { task: lastTask, draft: action, sequence: syncedSequence };
+      let prepDetails: Record<string, unknown> = {};
+      if (options.submission.prepareSubmission) {
+        let prepared: PiSubmissionPrepResult;
+        try {
+          prepared = await options.submission.prepareSubmission(args, { syncedSequence, lastTask: lastTask as Record<string, unknown> });
+        } catch (error) {
+          return result(`submission preparation failed: ${String(error)}`, true);
+        }
+        if (!prepared.ok) return result((prepared as { ok: false; error: string }).error, true);
+        action = prepared.action;
+        artifactSha256 = prepared.artifactSha256;
+        if (prepared.allowRetest === true) allowRetest = true;
+        if (prepared.preflightArgs) preflightArgs = prepared.preflightArgs;
+        if (prepared.details) prepDetails = prepared.details;
+      }
+      const hashInfo = options.submission.getEvaluatedHashes?.() ?? { evaluated: {} as Record<string, string>, retested: [] as readonly string[] };
       const submissionGate = system.control.beforeToolCall({
         name: options.submission.name,
         op: "submit",
         isSubmission: true,
+        ...(artifactSha256 ? { artifactSha256 } : {}),
+        ...(options.submission.getEvaluatedHashes || artifactSha256 ? { evaluatedArtifactHashes: hashInfo.evaluated } : {}),
+        ...(hashInfo.retested?.length ? { retestedArtifactHashes: hashInfo.retested } : {}),
+        allowDuplicateRetest: allowRetest,
       });
       if (submissionGate.action === "block") {
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification via python before submission", true);
@@ -1104,21 +1623,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const current = components.current("tool", guard.name);
         if (!eligible(current) || current.version !== guard.version || current.hash !== guard.hash || !toolSelected(guard))
           return result("preflight tool is not available under the active policy", true);
-        const checked = await python.run({ invoke: { name: guard.name, source: guard.body, args: { task: lastTask, draft: args.action, sequence: syncedSequence } } },
+        const checked = await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
           async () => ({ error: "host access is disabled during preflight" }));
         const output = checked.result.value as { ok?: boolean; reason?: string } | undefined;
         const valid = !checked.result.error && output?.ok === true;
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
-          payload: { component: guard, ok: !checked.result.error, output, error: checked.result.error } },
+          payload: { component: guard, ok: !checked.result.error, via: "precheck", automatic: true, trigger: "automatic", output, error: checked.result.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
         components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: String(checked.result.error ?? output?.reason ?? "") });
         if (!valid) return result(String(checked.result.error ?? output?.reason ?? "preflight rejected"), true);
       }
-      await runRole("checker", { task: lastTask, draft: args.action, sequence: syncedSequence }, syncedSequence);
+      await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
       completedActions.set(toolCallId, pendingAction);
+      toolCallsThisUnit = 0;
+      consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],
-        details: { [options.submission.detailsKey]: args.action, action_id: pendingAction.id, acted: { proposed: true } },
+        details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true } },
         evidence: { arc_action_boundary: true }, terminate: true };
     },
   });

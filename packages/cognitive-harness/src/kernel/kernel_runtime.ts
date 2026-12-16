@@ -45,6 +45,8 @@ export function createSelfEvolutionSystem(options: {
   controlBudgets?: ControlBudgets;
   /** Seeds the fixed, domain-neutral method prior once per run dir (idempotent through component lineage). */
   seedMethodSkill?: boolean;
+  /** Host-level on_events schedule (as passed in the request), distinct from the adapter default cadence. */
+  onEventsSchedule?: { mode?: string; everyNUnits?: number; onEvents?: string[] };
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -228,6 +230,7 @@ export function createSelfEvolutionSystem(options: {
     skill: policy.use.skill ?? live().filter(item => item.kind === "skill").map(item => item.name),
     subagent: { offer: policy.use.subagent?.offer ?? live().filter(item => item.kind === "subagent").map(item => item.name) } } });
   let effective: EffectivePolicy = resolvePolicy(inherit(defaultPolicy), live(), bounds());
+  let explicitOnEventsBackoffOff = false;
   let policyEventId = log.list().length;
   let policyContext: { source?: Component; view?: LoopView; bounds?: HostBounds; validate?: (effective: EffectivePolicy) => void } | undefined;
   const policies = new PolicyEngine({ ...defaultPolicy, evolution: description.defaultEvolution }, async event => {
@@ -243,6 +246,9 @@ export function createSelfEvolutionSystem(options: {
     } else effective = resolvePolicy(inherit(policy), live(), bounds());
     policyContext?.validate?.(effective);
     const evolution = policy.evolution ?? description.defaultEvolution;
+    // The host's default on_events schedule keeps its exponential no_progress cooldown; a caller
+    // that supplies its own on_events schedule (request default_evolution) turns backoff off.
+    explicitOnEventsBackoffOff = Boolean(evolution?.mode === "on_events" && !source && options.onEventsSchedule === undefined);
     return evolution === undefined ? policy : { ...policy, evolution };
   }, log.list().filter(event => event.kind === "review" && (event.payload.event as PolicyEvent | undefined)?.kind === "unit_closed").length);
   const recordPublication = (result: { item: Component; unchanged: boolean }) => {
@@ -534,10 +540,24 @@ export function createSelfEvolutionSystem(options: {
       policySource = result.fallback ? undefined : context?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
       if (result.fallback) effective = resolvePolicy(inherit(defaultPolicy), live(), bounds());
       const source = policySource;
-      append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "review", payload: { event, fallback: result.fallback ?? false, reviewRounds: result.reviewRounds } }]);
+      // The default (source-less) on_events schedule resolves matched event names after the policy
+      // is known, so the command path reports the same matched events as the signal-gated due.
+      let reviewRounds = result.reviewRounds;
+      let due = result.due;
+      let matched: string[] | undefined;
+      const evolution = effective.evolution ?? (result.policy.evolution ?? result.policy.evolution);
+      if (!source && evolution?.mode === "on_events") {
+        const signals = (result.signals ?? []) as string[];
+        matched = signals.filter(signal => evolution.onEvents?.includes(signal));
+        // Event signals express facts (invalid, improved, no_progress...); the default schedule
+        // only encodes the default cadence. The host applies the cooldown for no_progress.
+        due = matched.length > 0;
+        reviewRounds = due ? evolution.maxRounds ?? 1 : 0;
+      }
+      append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "review", payload: { event, fallback: result.fallback ?? false, reviewRounds } }]);
       if (source) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt",
         payload: { component: source, intervention: true, changed_action: previous !== JSON.stringify(effective) } }]);
-      return { ...result, effective };
+      return { ...result, due, reviewRounds, ...(matched ? { matchedEvents: matched } : {}), effective, explicitOnEventsBackoffOff };
     },
     async toolsCompleted(batch: { id: number; signals?: PolicyEvent["signals"] }) {
       activate();

@@ -390,6 +390,7 @@ const objectiveCompletion = (() => {
 })();
 const trialWindow = Math.min(20, Math.max(1, Math.trunc(Number.isFinite(Number(request.trial_window)) ? Number(request.trial_window) : 2)));
 const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedCarriers, trialWindow,
+  onEventsSchedule: request.default_evolution?.mode === "on_events" ? request.default_evolution : undefined,
   advisoryTrials: request.advisory_trials !== false,
   enforceUsageForRevise: request.enforce_usage_for_revise ?? "off",
   trialBaselineScore: options.baselineScore?.(request),
@@ -805,10 +806,13 @@ if (request.op === "settle" || request.op === "refresh_policy") {
     else {
       const diagnostics = evolutionSystem.diagnostics();
       const noProgress = diagnostics.stagnation.noProgressStreak;
+      // Facts first, interpretation second: a unit that explicitly reports no_progress is an
+      // event a policy may subscribe to; interpretation (stalled streak >= 2) adds budget_low.
       const signals = [...(request.feedback?.valid === false ? ["invalid" as const] : []),
         ...(request.feedback?.score_record_improved === true ? ["improved" as const] : []),
         ...(request.model_failure ? ["model_failure" as const] : []),
-        ...(noProgress >= 2 ? ["no_progress" as const] : []), ...((request.remaining_model_calls ?? Infinity) <= 2 ? ["budget_low" as const] : [])];
+        ...(request.pass_result.no_progress === true && request.feedback?.valid !== false ? ["no_progress" as const] : []),
+        ...((request.remaining_model_calls ?? Infinity) <= 2 ? ["budget_low" as const] : [])];
       const refs = evolutionSystem.live().filter(item => carrierEnabled(item.kind));
       const view: LoopView = { level: 0, pass, unitIndex: pass,
         lastPass: { failures: request.pass_result.failures, no_progress: request.pass_result.no_progress,
@@ -830,6 +834,8 @@ if (request.op === "settle" || request.op === "refresh_policy") {
             throw Error("orchestration cannot set onSettle='stop' when early stop is disabled and objective completion is unverified");
           options.validateControls(effective.controls ?? {}, effective, request);
         },
+      }).catch((caught: unknown) => {
+        throw caught;
       });
       const effective = evaluated.effective;
       if (activeOrchestration && !evaluated.fallback) {
@@ -849,21 +855,49 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const cadence = evaluated.policy.evolution;
       const explicitEvolution = activeOrchestration && effective.evolution !== undefined;
       const defaultEvents = !explicitEvolution && cadence?.mode === "on_events";
+      // A policy that opts out of backoff (noProgressCooldown:false) opts out of the entire
+      // cooldown state; otherwise stalled no_progress windows double 2,4,8,16... from the last
+      // scheduled review unit.
+      const backoffEnabled = defaultEvents && !(evaluated as { explicitOnEventsBackoffOff?: boolean }).explicitOnEventsBackoffOff
+        && (cadence as { noProgressCooldown?: boolean } | undefined)?.noProgressCooldown !== false;
+      const onSettleOp = request.op === "settle" || request.op === "refresh_policy";
+      const scheduledAlready = state.reviewSchedule?.scheduled === true;
+      const preCooldownMatched = signals.filter(signal => cadence?.onEvents?.includes(signal)
+        && (!backoffEnabled || signal !== "no_progress" || !onSettleOp || scheduledAlready));
+      const workflowScheduled = scheduledAlready && String(state.reviewSchedule?.source ?? "").startsWith("workflow:");
+      if (onSettleOp && scheduledAlready && !backoffEnabled) {
+        // A scheduled review turn is in progress; keep its continuation outcome authoritative.
+      } else if (workflowScheduled && onSettleOp) {
+        // A workflow (afterSettle / solveStep) already claimed this cycle's review. The cadence
+        // intent must not override that claim, and it must not consume a no_progress cooldown.
+      } else {
       const noProgressCooldown = 2 << Math.min(3, state.noProgressReviewStreak ?? 0);
+      const sinceLastReview = onSettleOp ? pass - (state.lastReviewUnit ?? 1) : 0;
       const matched = signals.filter(signal => cadence?.onEvents?.includes(signal)
-        && (!defaultEvents || signal !== "no_progress" || pass - (state.lastReviewUnit ?? 0) >= noProgressCooldown));
+        && (!backoffEnabled || signal !== "no_progress" || (onSettleOp && !scheduledAlready && sinceLastReview >= noProgressCooldown)));
       const due = evaluated.due && (!defaultEvents || (request.model_failure || evolutionSystem.log.list().some(event => event.kind === "input")) && matched.length > 0);
+      if (onSettleOp) {
+        if (!backoffEnabled) state.noProgressReviewStreak = 0;
+        else if (matched.includes("no_progress") && matched.filter(s => s !== "no_progress").length === 0)
+          state.noProgressReviewStreak = Math.min(3, (state.noProgressReviewStreak ?? 0) + 1);
+        else if (matched.length > 0) state.noProgressReviewStreak = 0;
+      }
       const activeTrial = evolutionSystem.trials.all().some(trial => trial.status === "trial");
       const exceptional = request.model_failure || request.feedback?.valid === false;
       const reviewDue = due && (!activeTrial || Boolean(exceptional));
-      const scheduled = reviewDue && evaluated.reviewRounds > 0 && request.review_available !== false
+      const reviewRounds = defaultEvents
+        ? (reviewDue && matched.length > 0 ? Math.max(1, Number(cadence?.maxRounds ?? 1)) : 0)
+        : evaluated.reviewRounds;
+      const scheduled = reviewDue && reviewRounds > 0 && request.review_available !== false
         && modelCallLimit > 0 && (request.max_wall_ms ?? 1) > 0 && allowedCarriers.length > 0 && systemOptions.allowedLayers.length > 0;
       if (request.op === "settle") {
         applyReviewSchedule(state, [{
           source: explicitEvolution ? "agent_policy" : cadence?.mode === "on_events" ? "events" : cadence?.mode ?? "periodic",
-          scheduled, due: reviewDue, matched_events: matched, maxRounds: evaluated.reviewRounds,
+          scheduled, due: reviewDue, matched_events: matched, maxRounds: reviewRounds,
           unitId: pass, priority: REVIEW_INTENT_PRIORITY.cadence,
         }]);
+        if (scheduled) state.lastReviewUnit = pass;
+      }
       }
       state.policyEvaluation = { pass, hash, result: domainPolicy };
     }
@@ -919,11 +953,14 @@ if (request.op === "settle" || request.op === "refresh_policy") {
         const rounds = Math.max(1, adapter.describe().defaultEvolution?.maxRounds ?? 1);
         // A workflow trigger must not force a review onto a settle cycle the cadence
         // did not already claim (it only escalates a due cycle to "workflow" source).
-        const cadenceDue = state.reviewSchedule?.due === true;
+        // "Claimed" means the cycle's review schedule is scheduled, not merely flagged
+        // due by an exhausted continuation (review_continuation_off leaves due=true
+        // with scheduled=false, so a workflow follow-up must not be resurrected by it).
+        const cadenceDue = state.reviewSchedule?.due === true && state.reviewSchedule?.scheduled !== false;
         applyReviewSchedule(state, [{
           source: `workflow:${activeWf.name}@v${activeWf.version}`,
           scheduled: canRunReview && rounds > 0 && cadenceDue,
-          due: true,
+          due: cadenceDue,
           matched_events: wfEvolutionTrigger.trigger ? [wfEvolutionTrigger.trigger] : [],
           maxRounds: canRunReview ? rounds : 0,
           unitId: pass, priority: REVIEW_INTENT_PRIORITY.workflowAfterSettle,
@@ -1267,7 +1304,7 @@ const handoffBlock = retainHandoff
   ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; strategic intent from self-evolution):\n${state.lastEvolutionHandoff!.diagnosis ? `Strategy/Diagnosis: ${state.lastEvolutionHandoff!.diagnosis}\n` : ""}${handoffRenderedItems.map(({ change, statusTag }) => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"} [${statusTag}]${change.rationale ? ` | why: ${change.rationale}` : ""}${change.useWhen ? ` | use_when: ${change.useWhen}` : ""}${change.expectation ? ` | falsifiable expectation: ${change.expectation}` : ""}`).join("\n")}\n\n`
   : "";
 const settledContext = [
-  ...(request.op === "evolve" ? [`latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`] : []),
+  `latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`,
   renderWorldState(worldStateSnapshot).slice(0, request.op === "evolve" ? 2000 : 1600),
   renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus).slice(0, request.op === "evolve" ? 1200 : 800),
   ...(request.op === "evolve" ? [factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500), episodeStore.render(300, "history.jsonl").slice(0, 300)] : []),
@@ -1990,16 +2027,17 @@ function collectChangeMeta(changes: unknown[]) {
   }
   return changeMeta;
 }
-function recordPublishedComponents(published: Array<{ kind: Component["kind"]; name: string; version: number; retired?: boolean; summary?: string; _host?: Component["_host"] }>, changeSource: unknown[]) {
+function recordPublishedComponents(published: Array<{ item: { kind: Component["kind"]; name: string; version: number; retired?: boolean; summary?: string; _host?: Component["_host"] } } | { kind: Component["kind"]; name: string; version: number; retired?: boolean; summary?: string; _host?: Component["_host"] }>, changeSource: unknown[]) {
   const changeMeta = collectChangeMeta(changeSource);
-  const applied = published.map(({ kind, name, version, retired }) => ({ kind, name, version, ...(retired ? { retired: true } : {}) }));
+  const items = published.map(entry => ("item" in entry ? entry.item : entry));
+  const applied = items.map(({ kind, name, version, retired }) => ({ kind, name, version, ...(retired ? { retired: true } : {}) }));
   if (request.op === "evolve") {
     for (const entry of applied) {
       const index = evolveAppliedChanges.findIndex(existing => existing.kind === entry.kind && existing.name === entry.name);
       if (index >= 0) evolveAppliedChanges[index] = entry;
       else evolveAppliedChanges.push(entry);
     }
-    for (const item of published) {
+    for (const item of items) {
       const meta = changeMeta.get(`${item.kind}:${item.name}`);
       const change: HandoffChange = {
         kind: item.kind, name: item.name, version: item.version,
@@ -2448,20 +2486,19 @@ async function executeModelTurnLoop(): Promise<void> {
       recordProcess({ type: "scratch_submission", ...submissionRecord });
     if (request.op === "evolve" && !output.action && !stopping) {
       if (!Array.isArray(output.changes)) throw Error("evolution must return a changes array");
-      const partial = await evolutionSystem.applyChangesPartial(output.changes);
-      if (partial.applied.length > 0)
-        recordPublishedComponents(partial.applied.map(entry => entry.item), output.changes);
-      if (partial.issues.length > 0) {
+      try {
+        const applied = await evolutionSystem.applyChanges(output.changes);
+        if (applied.length > 0) recordPublishedComponents(applied, output.changes);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         const canRepair = (turn + 1 < maxTurns || (maxTurns > 1 && !finalizationGranted && maxTurns < 8))
           && modelCalls < modelCallLimit
           && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
         if (canRepair) {
-          const detail = partial.issues.map(issue => `[${issue.index}] ${issue.op ?? "?"} ${issue.kind ?? "?"}/${issue.name ?? "<missing>"}: ${issue.error}`).join("; ");
-          const appliedText = partial.applied.map(entry => `[${entry.index}] ${entry.item.kind}/${entry.item.name}@v${entry.item.version}`).join(", ") || "(none)";
-          evolveRepairFailedRaw = partial.issues.map(issue => output.changes[issue.index]);
-          throw Error(`invalid component changes: ${detail}. Applied: ${appliedText || "(none)"}; Rejected/repairable: ${detail}. Already-applied entries are persisted and active; do not resubmit them. Repair or drop ONLY the rejected entries (empty changes array is valid).`);
+          evolveRepairFailedRaw = output.changes;
+          throw Error(`invalid component changes: ${message}. Nothing was applied (changes publish atomically); repair or drop the rejected entries (empty changes array is valid).`);
         }
-        output.changes = [];
+        throw Error(`invalid component changes: ${message}`);
       }
     }
   } catch (error) {
@@ -3034,18 +3071,24 @@ if (request.op === "evolve") {
     state.evolutionCycle++;
   }
   delete state.recovery;
-  if (state.reviewSchedule?.matched_events?.includes("no_progress")) {
-    state.noProgressReviewStreak = (state.noProgressReviewStreak ?? 0) + 1;
-  }
   state.lastReviewUnit = request.pass_result?.pass ?? evolutionSystem.continuity.snapshot().unitId;
   const remainingAfterReview = Math.max(0, (state.reviewRoundsRemaining ?? adapter.describe().defaultEvolution?.maxRounds ?? 10000) - 1);
   const continuing = output.continue === true && remainingAfterReview > 0
+    && request.review_available !== false
+    && (request.remaining_model_calls == null || request.remaining_model_calls > 1)
     && modelCalls < modelCallLimit && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted);
-  applyReviewSchedule(state, [{
-    source: "review_continuation", scheduled: continuing, due: output.continue === true,
+  // Explicit agent continuation outranks a workflow-scheduled follow-up for this settle
+  // cycle: the agent asked to keep evolving, so the continuation must win the intent
+  // merge instead of being overwritten by the workflow's own schedule.
+  const cycleIntents: ReviewIntent[] = [{ source: "review_continuation", scheduled: continuing, due: output.continue === true,
     matched_events: [], maxRounds: remainingAfterReview, roundsRemaining: remainingAfterReview,
-    unitId: state.lastReviewUnit, priority: REVIEW_INTENT_PRIORITY.reviewContinuation,
-  }]);
+    unitId: state.lastReviewUnit, priority: REVIEW_INTENT_PRIORITY.reviewContinuation }];
+  if (output.continue === true && !continuing) {
+    cycleIntents.push({ source: "review_continuation_off", scheduled: false, due: false,
+      matched_events: [], maxRounds: 0, roundsRemaining: 0, unitId: state.lastReviewUnit,
+      terminal: true, priority: REVIEW_INTENT_PRIORITY.reviewContinuation + 1 });
+  }
+  applyReviewSchedule(state, cycleIntents);
   evolutionSystem.append([{ unitId: state.lastReviewUnit, actor: "review", kind: "review", payload: { completed: true, changes: applied.length, elapsed_ms: Date.now() - runtimeStarted } }]);
   const evolveContextReport = appendContextReport();
   process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, context_report: evolveContextReport,

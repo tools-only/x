@@ -1,0 +1,1883 @@
+"""Frontier cognitive-Pi evaluation infrastructure: budget proxy, task staging,
+and the paired-evaluation tracker.
+
+This module is self-contained (no ``frontier_eval`` import at module scope) so it
+can be unit-tested offline; the host package is imported lazily inside
+:func:`extract_task_bundle`.
+
+Public API
+----------
+``StreamingBudgetProxy(upstream_base, api_key, *, max_model_calls, deadline, ...)``
+    Context manager (``with StreamingBudgetProxy(...) as proxy:``) starting a
+    ``ThreadingHTTPServer`` on ``127.0.0.1:0``.  Every model request is
+    counted atomically and checked against ``calls < max_model_calls`` and
+    ``time.monotonic() < deadline``; exhausted requests get HTTP 429 JSON and
+    never reach the upstream.  Streaming requests (``stream: true``) are TRUE
+    SSE passthrough: each upstream line is forwarded and flushed immediately
+    (latency preserved), ``stream_options.include_usage`` is injected when the
+    client did not ask for usage (stripped and retried once if the upstream
+    rejects it with 400), and ``usage`` objects in SSE chunks or non-streaming
+    JSON bodies are recorded as the authoritative usage ledger.  The real API
+    key only ever appears in the ``Authorization`` header sent upstream.
+    Attributes: ``url``, ``port``, ``calls``, ``rejected``, ``usage`` (list of
+    upstream usage dicts), ``usage_totals``, ``stream_requests``,
+    ``non_stream_requests``, ``upstream_errors``, ``injected_usage_failed``.
+``extract_task_bundle(cfg, repo_root, *, workspace_target_name=None) -> TaskBundle``
+    Loads the ``unified`` task spec (``load_unified_task_spec``), resolves the
+    agent-visible files (``Task.md`` first, then ``spec.agent_files``), and
+    validates each path is inside ``spec.benchmark_dir`` (no ``..``, no
+    symlink escape, no absolute path, no authorized-list violation).  Stores
+    the files in memory together with ``constraints_text`` and
+    ``summarize_task_md``.
+``stage_workspace(bundle, workspace_dir) -> Path``
+    Writes the bundle to ``<workspace>/task_files/`` and sets every file and
+    directory read-only.
+``sync_parent_to_workspace(parent_path, workspace_target) -> Path``
+    Copies a parent archive file into the workspace, overwriting ONLY that
+    target (never deleting agent-created files); the overwrite is allowed even
+    when the target is read-only (the read-only bit is restored afterwards).
+``mirror_archive(candidates_dir, archive_dir) -> Path``
+    Read-only snapshot of ``candidates_dir`` into ``archive_dir``.
+``FrontierEvalTracker``
+    Re-implementation of the ``algorithm.py`` Step 1–2 evaluation rule for the
+    Pi route, with historical-compat state:
+    * ``paired_evaluation``: each candidate is scored as the median of
+      ``baseline_before`` and ``baseline_after`` paired evaluations, relative
+      score ``candidate / baseline``.
+    * ``best_confirmation_evaluations``: a strictly-improving score is
+      confirmed by re-evaluating it that many total times; the median is the
+      authoritative score; a conflicting confirmation rejects the candidate.
+    * ``max_artifact_retests`` / ``max_retests_per_artifact``: budget for
+      re-evaluating ONE cached artifact after a non-improving, non-evaluator
+      rejection (validation/schema mutation or infra sample); a rejected
+      retest is recorded and the original rejection stands.
+    * ``same_artifact_scores`` / ``best_confidence``: per-artifact score
+      spread observations and the confirmation record of the best artifact.
+    * ``plateau_switch_after``: after that many consecutive non-improving
+      scored evaluations, parent selection switches to a cycling root /
+      archive parent instead of the best.
+    * ``no_progress_stop_rounds``: stop once that many consecutive scored
+      evaluations show no improvement and no noise/saturation signal.
+    * ``initial_hash``: the first evaluated artifact hash is pinned in
+      ``run_meta.json`` and re-checked (integrity) before every confirmation.
+    Outputs (``algorithm.py`` compatible): ``history.jsonl`` (per-candidate
+    decision records + ``kind`` events), ``result.json``, ``run_meta.json``.
+    All writes are done by :class:`FrontierEvalTracker`.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import http.client
+import json
+import math
+import os
+import shutil
+import socket
+import stat
+import threading
+import time
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlsplit
+
+
+# ---------------------------------------------------------------------------
+# StreamingBudgetProxy
+# ---------------------------------------------------------------------------
+
+_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
+               "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        value = obj.get(key, default)
+    else:
+        value = getattr(obj, key, default)
+    return default if value is None else value
+
+
+class StreamingBudgetProxy:
+    """Local OpenAI-compatible proxy that enforces model-call and wall-clock budgets.
+
+    The proxy is intentionally an HTTP/1.1 streaming pass-through: it never
+    buffers a response body before forwarding, so the client sees chunks with
+    the upstream latency, while usage chunks are parsed on the fly.
+    """
+
+    def __init__(
+        self,
+        upstream_base: str,
+        api_key: str,
+        *,
+        max_model_calls: int = 0,
+        deadline: float | None = None,
+        host: str = "127.0.0.1",
+        timeout: float = 120.0,
+        inject_stream_usage: bool = True,
+        upstream_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self.upstream_base = str(upstream_base).rstrip("/")
+        parsed = urlsplit(self.upstream_base)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"invalid upstream_base {upstream_base!r}")
+        self._api_key = str(api_key)
+        self.max_model_calls = int(max_model_calls) if max_model_calls is not None else 0
+        self.deadline = float(deadline) if deadline is not None else float("inf")
+        self.host = host
+        self.timeout = float(timeout)
+        self.inject_stream_usage = bool(inject_stream_usage)
+        self.upstream_headers = dict(upstream_headers or {})
+
+        self._lock = threading.Lock()
+        self.calls = 0
+        self.reserved = 0
+        self.rejected = 0
+        self.bytes_upstream = 0
+        self.bytes_client = 0
+        self.usage: list[dict[str, Any]] = []
+        self.stream_requests = 0
+        self.non_stream_requests = 0
+        self.upstream_errors = 0
+        self.injected_usage_failed = False
+        self._usage_lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+        self.last_reject_reason: str | None = None
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self) -> "StreamingBudgetProxy":
+        proxy = self
+
+        class Handler(_ProxyHandler):
+            pass
+
+        Handler.proxy = proxy  # type: ignore[attr-defined]
+        server = ThreadingHTTPServer((self.host, 0), Handler)
+        server.daemon_threads = True
+        self._server = server
+        self.port = int(server.server_address[1])
+        self._thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                                        name="frontier-budget-proxy", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        server, thread = self._server, self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                server.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        if thread is not None:
+            thread.join(timeout=5)
+
+    def __enter__(self) -> "StreamingBudgetProxy":
+        return self.start()
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+    # -- state -------------------------------------------------------------
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    @property
+    def usage_totals(self) -> dict[str, int]:
+        totals = {key: 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens", "calls")}
+        for item in list(self.usage):
+            totals["calls"] += 1
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = item.get(key)
+                if isinstance(value, (int, float)):
+                    totals[key] += int(value)
+        return totals
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return self.last_reject_reason is not None
+
+    def _try_acquire(self) -> tuple[bool, str | None]:
+        with self._lock:
+            if time.monotonic() >= self.deadline:
+                self.rejected += 1
+                self.last_reject_reason = "wall_clock_budget_exhausted"
+                return False, self.last_reject_reason
+            if self.max_model_calls and self.calls + self.reserved >= self.max_model_calls:
+                self.rejected += 1
+                self.last_reject_reason = "model_call_budget_exhausted"
+                return False, self.last_reject_reason
+            self.calls += 1
+            self.reserved += 1
+            return True, None
+
+    def _release(self) -> None:
+        with self._lock:
+            self.reserved = max(0, self.reserved - 1)
+
+    def _record_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        with self._usage_lock:
+            self.usage.append(dict(usage))
+
+    # -- upstream ----------------------------------------------------------
+    def _open_upstream(self, method: str, path: str, headers: Mapping[str, str],
+                       body: bytes) -> http.client.HTTPConnection:
+        parsed = urlsplit(self.upstream_base)
+        connection_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        connection = connection_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
+                                    timeout=self.timeout)
+        prefix = parsed.path.rstrip("/")
+        connection.putrequest(method, f"{prefix}{path}")
+        forward_headers = {
+            "Host": parsed.netloc,
+            "Content-Length": str(len(body)),
+            **self.upstream_headers,
+        }
+        for name, value in headers.items():
+            lower = name.lower()
+            if lower in ("host", "authorization", "content-length", "accept-encoding", "connection"):
+                continue
+            forward_headers[name] = value
+        if self._api_key:
+            forward_headers["Authorization"] = f"Bearer {self._api_key}"
+        for name, value in forward_headers.items():
+            connection.putheader(name, value)
+        connection.endheaders()
+        if body:
+            connection.send(body)
+        return connection
+
+
+class _ProxyHandler(BaseHTTPRequestHandler):
+    proxy: StreamingBudgetProxy
+    protocol_version = "HTTP/1.1"
+    server_version = "FrontierBudgetProxy/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        return  # never log request lines: headers/keys must not leak
+
+    # -- helpers -----------------------------------------------------------
+    def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
+    def _read_body(self) -> bytes:
+        length = self.headers.get("Content-Length")
+        if length is not None:
+            try:
+                return self.rfile.read(int(length))
+            except ValueError:
+                return b""
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size = int(line.strip().split(b";", 1)[0] or b"0", 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline()
+            return b"".join(chunks)
+        return b""
+
+    def _forward_headers(self, upstream_response: http.client.HTTPResponse,
+                         *, streaming: bool, rewritten_length: int | None) -> None:
+        self.send_response(upstream_response.status)
+        for name, value in upstream_response.getheaders():
+            lower = name.lower()
+            if lower in ("transfer-encoding", "connection", "content-length", "content-encoding"):
+                continue
+            self.send_header(name, value)
+        if streaming:
+            self.send_header("Content-Type", upstream_response.getheader("Content-Type", "text/event-stream"))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Content-Length",
+                             str(rewritten_length if rewritten_length is not None else len(b"")))
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    # -- verb dispatch -----------------------------------------------------
+    def do_GET(self) -> None:
+        self._proxy_request("GET")
+
+    def do_POST(self) -> None:
+        self._proxy_request("POST")
+
+    def do_PUT(self) -> None:
+        self._proxy_request("PUT")
+
+    def do_DELETE(self) -> None:
+        self._proxy_request("DELETE")
+
+    def _proxy_request(self, method: str) -> None:
+        proxy = self.proxy
+        body = self._read_body() if method in ("POST", "PUT") else b""
+        payload: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body else None
+            payload = parsed if isinstance(parsed, dict) else None
+        except (UnicodeDecodeError, ValueError):
+            payload = None
+        streaming = bool(payload and payload.get("stream") is True)
+
+        allowed, reason = proxy._try_acquire()
+        if not allowed:
+            if payload is not None and payload.get("stream") is True:
+                self._send_json(429, _error_body(reason or "budget_exhausted", "rate_limit_exceeded", 429))
+            else:
+                self._send_json(429, _error_body(reason or "budget_exhausted", "rate_limit_exceeded", 429))
+            proxy._release()
+            return
+
+        try:
+            if streaming:
+                proxy.stream_requests += 1
+                self._handle_streaming(method, payload or {}, body)
+            else:
+                proxy.non_stream_requests += 1
+                self._handle_non_streaming(method, body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proxy._release()
+
+    # -- non-streaming -----------------------------------------------------
+    def _handle_non_streaming(self, method: str, body: bytes) -> None:
+        proxy = self.proxy
+        try:
+            upstream = proxy._open_upstream(method, self.path, self.headers, body)
+            response = upstream.getresponse()
+            raw = response.read()
+        except (OSError, http.client.HTTPException) as error:
+            proxy.upstream_errors += 1
+            self._send_json(502, _error_body(f"upstream_unreachable: {type(error).__name__}", "upstream_error", 502))
+            return
+        finally:
+            try:
+                upstream.close()  # type: ignore[possibly-undefined]
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            decoded = json.loads(raw.decode("utf-8")) if raw else None
+        except (UnicodeDecodeError, ValueError):
+            decoded = None
+        if isinstance(decoded, dict) and isinstance(decoded.get("usage"), dict):
+            proxy._record_usage(decoded["usage"])
+        self._forward_headers(response, streaming=False, rewritten_length=len(raw))
+        try:
+            self.wfile.write(raw)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # -- streaming ---------------------------------------------------------
+    def _handle_streaming(self, method: str, payload: dict[str, Any], raw_body: bytes) -> None:
+        proxy = self.proxy
+        request_body = raw_body
+        header_present = False
+        if proxy.inject_stream_usage and not proxy.injected_usage_failed:
+            options = payload.get("stream_options")
+            if not isinstance(options, dict) or not options.get("include_usage"):
+                patched = copy.deepcopy(payload)
+                options = dict(patched.get("stream_options") or {}) if isinstance(patched.get("stream_options"), dict) else {}
+                options["include_usage"] = True
+                patched["stream_options"] = options
+                request_body = json.dumps(patched).encode("utf-8")
+                header_present = True
+
+        attempted = False
+        while True:
+            attempted = True
+            try:
+                upstream = proxy._open_upstream(method, self.path, self.headers, request_body)
+                response = upstream.getresponse()
+            except (OSError, http.client.HTTPException) as error:
+                proxy.upstream_errors += 1
+                self._send_json(502, _error_body(f"upstream_unreachable: {type(error).__name__}",
+                                                 "upstream_error", 502))
+                return
+            if response.status == 400 and header_present and not proxy.injected_usage_failed:
+                # Upstream rejected stream_options: strip it, remember, retry once.
+                try:
+                    response.read()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    upstream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                proxy.injected_usage_failed = True
+                request_body = raw_body
+                header_present = False
+                continue
+            break
+        self._stream_response(response, upstream)
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if not attempted:  # pragma: no cover - defensive
+            self._send_json(500, _error_body("streaming_not_attempted", "proxy_error", 500))
+
+    def _stream_response(self, response: http.client.HTTPResponse,
+                         upstream: http.client.HTTPConnection) -> None:
+        proxy = self.proxy
+        self.send_response(response.status)
+        for name, value in response.getheaders():
+            lower = name.lower()
+            if lower in ("transfer-encoding", "connection", "content-length", "content-encoding"):
+                continue
+            self.send_header(name, value)
+        self.send_header("Content-Type", response.getheader("Content-Type", "text/event-stream"))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if response.status >= 400:
+            # Non-stream error body: forward as-is so the client sees the status.
+            try:
+                remainder = response.read()
+            except Exception:  # noqa: BLE001
+                remainder = b""
+            try:
+                self.wfile.write(remainder)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        sse_data_lines: list[str] = []
+        try:
+            while True:
+                line = response.readline()
+                if not line:
+                    break
+                proxy.bytes_upstream += len(line)
+                # Forward immediately, before any parsing, to preserve latency.
+                try:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                proxy.bytes_client += len(line)
+                stripped = line.strip()
+                if stripped.startswith(b"data:"):
+                    sse_data_lines.append(stripped[5:].strip().decode("utf-8", "replace"))
+                if not stripped:
+                    if sse_data_lines:
+                        data = "\n".join(sse_data_lines)
+                        sse_data_lines = []
+                        if data and data != "[DONE]":
+                            try:
+                                chunk = json.loads(data)
+                            except ValueError:
+                                chunk = None
+                            if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+                                proxy._record_usage(chunk["usage"])
+            # Anything left without a trailing blank line.
+            if sse_data_lines:
+                data = "\n".join(sse_data_lines)
+                if data and data != "[DONE]":
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        chunk = None
+                    if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+                        proxy._record_usage(chunk["usage"])
+        except (OSError, http.client.HTTPException):
+            pass
+
+
+def _error_body(message: str, error_type: str, status: int) -> dict[str, Any]:
+    return {"error": {"message": message, "type": error_type, "code": str(status)}}
+
+
+# ---------------------------------------------------------------------------
+# Task bundle extraction / staging / sync
+# ---------------------------------------------------------------------------
+
+class TaskBundleError(ValueError):
+    """Raised when the unified task spec cannot be validated or staged."""
+
+
+def _safe_resolve_relative(benchmark_dir: Path, relative: str, authorized: list[str]) -> Path:
+    """Resolve a task-relative path and reject escapes."""
+    if not relative or os.path.isabs(relative) or relative.startswith(("/", "\\")):
+        raise TaskBundleError(f"task file path must be relative: {relative!r}")
+    candidate = (benchmark_dir / relative).resolve()
+    if not candidate.is_relative_to(benchmark_dir):
+        raise TaskBundleError(f"task file escapes benchmark_dir: {relative!r} -> {candidate}")
+    # Reject raw ``..`` segments even when they happen to resolve inside the
+    # benchmark dir (``a/../Task.md``): the authorized list is relative to the
+    # benchmark root and must not traverse.
+    if ".." in Path(relative.replace("\\", "/")).parts:
+        raise TaskBundleError(f"task file path may not contain '..': {relative!r}")
+    if authorized:
+        normalized = Path(relative).as_posix().lstrip("./") if relative.startswith("./") else Path(relative).as_posix()
+        allowed = {Path(item).as_posix().lstrip("./") if item.startswith("./") else Path(item).as_posix()
+                   for item in authorized}
+        if normalized not in allowed and not any(normalized == f or normalized.startswith(f + "/") for f in allowed):
+            raise TaskBundleError(f"task file {relative!r} is not in the authorized agent_files list")
+    return candidate
+
+
+@dataclass
+class TaskBundle:
+    benchmark_dir: Path
+    files: dict[str, bytes]
+    constraints_text: str
+    summarize_task_md: str
+    target_name: str
+
+    @property
+    def manifest(self) -> list[dict[str, Any]]:
+        return [{"path": rel, "size": len(data),
+                 "sha256": hashlib.sha256(data).hexdigest()} for rel, data in sorted(self.files.items())]
+
+
+def extract_task_bundle(cfg: Any, repo_root: Path | str, *, workspace_target_name: str | None = None) -> TaskBundle:
+    """Read and validate the agent-visible files of the unified task spec."""
+    try:
+        from frontier_eval.tasks.unified.spec import load_unified_task_spec  # type: ignore
+    except ImportError as error:  # pragma: no cover - host package missing
+        raise TaskBundleError(f"frontier_eval is required to load the unified task spec: {error}") from error
+    try:
+        spec = load_unified_task_spec(task_cfg=cfg.task, repo_root=Path(repo_root))
+    except TypeError:
+        spec = load_unified_task_spec(cfg.task, Path(repo_root))  # type: ignore[call-arg]
+    benchmark_dir = Path(getattr(spec, "benchmark_dir", "") or "").resolve()
+    if not benchmark_dir.is_dir():
+        raise TaskBundleError(f"benchmark_dir is not a directory: {benchmark_dir}")
+    agent_files = [str(item) for item in (getattr(spec, "agent_files", None) or [])]
+    relative_files = list(agent_files)
+    if "Task.md" not in [item.replace("\\", "/") for item in relative_files]:
+        relative_files.insert(0, "Task.md")
+    # Task.md is always the root entry; other files must be authorized.
+    files: dict[str, bytes] = {}
+    for relative in relative_files:
+        normalized = relative.replace("\\", "/")
+        authorized = [] if normalized == "Task.md" else agent_files
+        if normalized == "Task.md":
+            # A traversal in the authorized list itself is rejected too.
+            if ".." in Path(normalized).parts:
+                raise TaskBundleError(f"invalid task file path: {relative!r}")
+        source = _safe_resolve_relative(benchmark_dir, normalized, authorized)
+        if not source.is_file():
+            raise TaskBundleError(f"task file does not exist: {normalized} ({source})")
+        files[normalized] = source.read_bytes()
+    if "Task.md" not in files:
+        raise TaskBundleError("Task.md missing from the task bundle")
+    constraints_text = str(getattr(spec, "constraints_text", "") or "")
+    summarize = getattr(spec, "summarize_task_md", None)
+    summarize_text = ""
+    if callable(summarize):
+        try:
+            summarize_text = str(summarize(files["Task.md"].decode("utf-8", "replace")) or "")
+        except Exception:  # noqa: BLE001 - optional helper
+            summarize_text = ""
+    target_name = workspace_target_name or "Task.md"
+    return TaskBundle(benchmark_dir=benchmark_dir, files=files, constraints_text=constraints_text,
+                      summarize_task_md=summarize_text, target_name=target_name)
+
+
+def _chmod_readonly(path: Path) -> None:
+    try:
+        mode = path.stat().st_mode
+        os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    except OSError:
+        pass
+
+
+def stage_workspace(bundle: TaskBundle, workspace_dir: Path | str,
+                    *, target_name: str | None = None) -> Path:
+    """Write the bundle under ``<workspace>/task_files`` and make it read-only."""
+    workspace = Path(workspace_dir).resolve()
+    task_files = workspace / "task_files"
+    if task_files.exists():
+        # Clear prior staging (may contain read-only entries).
+        for root, dirs, files in os.walk(task_files, topdown=False):
+            for name in files:
+                try:
+                    os.chmod(Path(root) / name, stat.S_IWUSR)
+                except OSError:
+                    pass
+            for name in dirs:
+                try:
+                    os.chmod(Path(root) / name, stat.S_IRWXU)
+                except OSError:
+                    pass
+        shutil.rmtree(task_files, ignore_errors=True)
+    task_files.mkdir(parents=True, exist_ok=True)
+    for relative, data in bundle.files.items():
+        destination = task_files / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+    # Make files read-only, then directories read-only (bottom-up).
+    directories: list[Path] = []
+    for root, dirs, files in os.walk(task_files):
+        for name in files:
+            _chmod_readonly(Path(root) / name)
+        for name in dirs:
+            directories.append(Path(root) / name)
+    directories.append(task_files)
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        _chmod_readonly(directory)
+    root_target = workspace / bundle.target_name
+    if not root_target.exists():
+        root_target.write_bytes(bundle.files["Task.md"])
+    return task_files
+
+
+def sync_parent_to_workspace(parent_path: Path | str, workspace_target: Path | str) -> Path:
+    """Copy ``parent_path`` onto ``workspace_target`` only (never deletes others)."""
+    source = Path(parent_path)
+    target = Path(workspace_target)
+    if not source.exists():
+        raise FileNotFoundError(f"parent artifact not found: {source}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_dir():
+        raise IsADirectoryError(f"workspace target is a directory: {target}")
+    if target.exists():
+        try:
+            os.chmod(target, target.stat().st_mode | stat.S_IWUSR)
+        except OSError:
+            pass
+    if source.is_dir():
+        for root, _dirs, files in os.walk(source):
+            for name in files:
+                src_file = Path(root) / name
+                rel = src_file.relative_to(source)
+                dst_file = target / rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                if dst_file.exists():
+                    try:
+                        os.chmod(dst_file, dst_file.stat().st_mode | stat.S_IWUSR)
+                    except OSError:
+                        pass
+                shutil.copy2(src_file, dst_file)
+    else:
+        shutil.copy2(source, target)
+    return target
+
+
+def mirror_archive(candidates_dir: Path | str, archive_dir: Path | str) -> Path:
+    """Read-only snapshot of the candidate archive directory."""
+    source = Path(candidates_dir)
+    target = Path(archive_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        for root, dirs, files in os.walk(source):
+            rel_root = Path(root).relative_to(source)
+            destination_root = target / rel_root
+            destination_root.mkdir(parents=True, exist_ok=True)
+            dirs[:] = [d for d in dirs if d not in ("__pycache__",)]
+            for name in files:
+                src_file = Path(root) / name
+                dst_file = destination_root / name
+                if dst_file.exists():
+                    try:
+                        os.chmod(dst_file, dst_file.stat().st_mode | stat.S_IWUSR)
+                    except OSError:
+                        pass
+                shutil.copy2(src_file, dst_file)
+    directories: list[Path] = []
+    for root, dirs, files in os.walk(target):
+        for name in files:
+            _chmod_readonly(Path(root) / name)
+        for name in dirs:
+            directories.append(Path(root) / name)
+    directories.append(target)
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        _chmod_readonly(directory)
+    return target
+
+
+# ---------------------------------------------------------------------------
+# FrontierEvalTracker
+# ---------------------------------------------------------------------------
+
+def _median(values: Iterable[float]) -> float:
+    ordered = sorted(float(v) for v in values)
+    if not ordered:
+        raise ValueError("median of empty values")
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _jsonl_append(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def _validate_int_rule(name: str, value: Any, *, positive: bool = False, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        try:
+            converted = int(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{name} must be an integer, got {value!r}") from error
+        if float(value) != converted:
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+        value = converted
+    if positive and value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _git_revision_meta(repo_root: Path) -> dict[str, Any]:
+    """Best-effort git state snapshot for run_meta.json (never raises)."""
+    import subprocess
+
+    def run(args: list[str]) -> str | None:
+        try:
+            completed = subprocess.run(["git", *args], cwd=str(repo_root), capture_output=True,
+                                       text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return completed.stdout.strip() if completed.returncode == 0 else None
+
+    head = run(["rev-parse", "HEAD"])
+    branch = run(["rev-parse", "--abbrev-ref", "HEAD"])
+    status = run(["status", "--porcelain"])
+    return {
+        "git_head": head,
+        "git_branch": branch,
+        "git_dirty": bool(status),
+        "worktree_path": str(Path(repo_root).resolve()),
+    }
+
+
+@dataclass
+class EvaluationSample:
+    """One scored (or rejected) evaluation returned by the evaluator."""
+
+    score: float | None
+    baseline: float | None = None
+    valid: bool = True
+    decision: str | None = None
+    evaluation_source: str | None = None
+    diagnostic: Any = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    evaluator_used: str | None = None
+    baseline_before: float | None = None
+    baseline_after: float | None = None
+    noise: bool = False
+    saturation: bool = False
+    artifact_sha256: str | None = None
+    outcome: str | None = None  # "valid" | "validation" | "infra" | "infra_fault"
+    comparison: dict[str, Any] = field(default_factory=dict)
+    # optional metadata carried through from the submission record
+    candidate: str | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | Any) -> "EvaluationSample":
+        def get(key: str, default: Any = None) -> Any:
+            return _cfg_get(raw, key, default)
+
+        return cls(
+            score=get("score", None),
+            baseline=get("baseline", None),
+            valid=bool(get("valid", get("score") is not None)),
+            decision=get("decision", None),
+            evaluation_source=get("evaluation_source", None),
+            diagnostic=get("validation_diagnostic", get("diagnostic", None)),
+            metrics=dict(get("metrics", {}) or {}),
+            evaluator_used=get("evaluator_used", None),
+            baseline_before=get("baseline_before", None),
+            baseline_after=get("baseline_after", None),
+            noise=bool(get("noise", False)),
+            saturation=bool(get("saturation", False)),
+            artifact_sha256=get("artifact_sha256", get("sha256", None)),
+            outcome=get("outcome", None),
+            comparison=dict(get("comparison", None) or get("paired", None) or {}),
+            candidate=get("candidate", None),
+        )
+
+
+class FrontierEvalTracker:
+    """Paired-evaluation, confirmation, retest, plateau and stop rules.
+
+    Typical use (all decisions are made before the caller evaluates):
+
+    ``plan = tracker.plan_evaluation(sha256, parent, cached=...)`` returns a
+    dict with ``action`` in ``{"evaluate", "skip"}``; for ``evaluate`` the
+    caller evaluates each artifact and feeds results back via
+    :meth:`record_evaluation(record, sample)` (artifacts keyed by
+    ``artifact_sha256``).  A *record* is the submission dict with at least
+    ``sha256``; the caller may include ``parent``, ``duplicate_of``,
+    ``candidate_bytes``, ``process_request_id``, ``model_calls``, ``usage``
+    etc. which are copied into ``history.jsonl``.
+
+    Phase mapping (mirrors ``algorithm.py``):
+    1. ``paired_evaluation`` → score = relative score from paired baselines.
+    2. ``best_confirmation_evaluations`` → a strictly improving score is
+       re-evaluated up to that many total observations under a re-confirmed
+       baseline pair; the median is authoritative; a confirmation with score
+       ≤ current best rejects the candidate.
+    3. ``same_artifact_scores`` / ``best_confidence`` → per-artifact spread
+       records and the best artifact confirmation record.
+    4. ``artifact_retests`` → one retest per artifact (bounded by total and
+       per-artifact limits) after a non-improving, non-evaluator rejection.
+    5. ``plateau_switch_after`` → parent selection cycles root + archive while
+       the streak of non-improving scored evaluations is at/above the switch.
+    6. ``no_progress_stop_rounds`` → stop when the streak is at/above the
+       threshold and there is noise or saturation.
+    7. ``initial_hash`` integrity → the first evaluated artifact hash is
+       pinned in ``run_meta.json`` and re-checked before confirmations.
+    """
+
+    def __init__(
+        self,
+        output_dir: Path | str,
+        *,
+        repo_root: Path | str | None = None,
+        target_score: float | None = None,
+        paired_evaluation: bool = True,
+        best_confirmation_evaluations: int = 1,
+        max_artifact_retests: int = 0,
+        max_retests_per_artifact: int = 0,
+        plateau_switch_after: int = 2,
+        no_progress_stop_rounds: int = 0,
+        block_duplicate_submissions: bool = True,
+        max_consecutive_duplicates: int | None = None,
+        calibration_mode: bool = False,
+        initial_artifact: Path | str | None = None,
+        model: str | None = None,
+        evolution_arm: str = "full",
+        iterations: int | None = None,
+        run_meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.history_path = self.output_dir / "history.jsonl"
+        self.result_path = self.output_dir / "result.json"
+        self.run_meta_path = self.output_dir / "run_meta.json"
+        self.paired_evaluation = bool(paired_evaluation)
+        self.best_confirmation_evaluations = _validate_int_rule(
+            "best_confirmation_evaluations", best_confirmation_evaluations, positive=True)
+        self.max_artifact_retests = _validate_int_rule("max_artifact_retests", max_artifact_retests)
+        self.max_retests_per_artifact = _validate_int_rule("max_retests_per_artifact", max_retests_per_artifact)
+        self.plateau_switch_after = _validate_int_rule("plateau_switch_after", plateau_switch_after)
+        self.no_progress_stop_rounds = _validate_int_rule("no_progress_stop_rounds", no_progress_stop_rounds)
+        self.block_duplicate_submissions = bool(block_duplicate_submissions)
+        self.calibration_mode = bool(calibration_mode)
+        explicit_limit_passed = max_consecutive_duplicates is not None
+        self.max_consecutive_duplicates = max(1, int(
+            max_consecutive_duplicates if max_consecutive_duplicates is not None else 1))
+        if calibration_mode and "max_consecutive_duplicates" not in (run_meta or {}) \
+                and not explicit_limit_passed:
+            # calibration runs record duplicates but never stop on them
+            self.max_consecutive_duplicates = 0
+        self.target_score = float(target_score) if target_score is not None else None
+        self.initial_artifact = Path(initial_artifact).resolve() if initial_artifact else None
+        self.evolution_arm = evolution_arm
+        self.iterations = iterations
+        self.model = model
+
+        # Historical-compat state (attribute names follow algorithm.py).
+        self.best_candidate: str | None = None
+        self.best_score: float | None = None
+        self.best_metrics: dict[str, Any] = {}
+        self.best_hash: str | None = None
+        self.best_confidence: dict[str, Any] | None = None
+        self.initial_hash: str | None = None
+        self.initial_hash_ak: Path | None = None
+        self.init_integrity_ok = True
+        self.init_integrity_detail = ""
+        self.model_calls = 0
+        self.failed_model_calls = 0
+        self.attempted_iterations = 0
+        self.evaluated_candidates = 0
+        self.unique_evaluated_candidates = 0
+        self.duplicate_evaluated_candidates = 0
+        self.artifact_retests = 0
+        self.confirmation_evaluations = 0
+        self.plateau_switches = 0
+        self.no_progress_streak = 0
+        self.artifact_scores: dict[str, list[float]] = {}
+        self.artifact_relative_scores: dict[str, list[float]] = {}
+        self.artifact_records: dict[str, dict[str, Any]] = {}
+        self.submissions: dict[str, Any] = {}
+        self.rejected_hashes: set[str] = set()
+        self.evaluated_hashes: dict[str, Any] = {}
+        self.artifact_retest_counts: dict[str, int] = {}
+        self.retests_used: dict[str, int] = {}
+        self.usage: dict[str, Any] = {}
+        self.started_at = time.time()
+        self.stop_reason: str | None = None
+        self.stop_detail: str = ""
+        self.completed = False
+        self.last_candidate_hash: str | None = None
+        self.last_candidate: str | None = None
+        self.last_candidate_regular_score: float | None = None
+        self.last_candidate_has_noise: bool = False
+        self._consecutive_duplicates = 0
+        self._pending_retest: dict[str, Any] | None = None
+        self._pending_confirmation: dict[str, Any] | None = None
+        self._pending_retest_hash: str | None = None
+        self.pending_parent_relative: float | None = None
+
+        self.run_meta: dict[str, Any] = {
+            "measurement_conditions": {
+                "paired_evaluation": self.paired_evaluation,
+                "block_duplicate_submissions": self.block_duplicate_submissions,
+                "max_consecutive_duplicates": self.max_consecutive_duplicates,
+                "best_confirmation_evaluations": self.best_confirmation_evaluations,
+                "max_artifact_retests": self.max_artifact_retests,
+                "max_retests_per_artifact": self.max_retests_per_artifact,
+                "no_progress_stop_rounds": self.no_progress_stop_rounds,
+                "plateau_switch_after": self.plateau_switch_after,
+                "target_score": self.target_score,
+            },
+            "model": model,
+            "evolution_arm": evolution_arm,
+            "iterations": iterations,
+            "paired_evaluation": self.paired_evaluation,
+            "started_at": self.started_at,
+        }
+        if repo_root is not None:
+            try:
+                self.run_meta["git"] = _git_revision_meta(Path(repo_root))
+            except Exception:  # noqa: BLE001
+                self.run_meta["git"] = {}
+        if run_meta:
+            self.run_meta.update(dict(run_meta))
+        self.run_meta_initial = copy.deepcopy(self.run_meta)
+        self._write_run_meta()
+
+    # -- persistence -------------------------------------------------------
+    def _write_run_meta(self) -> None:
+        meta = dict(self.run_meta)
+        meta["initial_hash"] = self.initial_hash
+        meta["initial_hash_ak"] = str(self.initial_hash_ak) if self.initial_hash_ak else None
+        meta["initial_hash_integrity"] = {"ok": self.init_integrity_ok, "detail": self.init_integrity_detail}
+        _write_json(self.run_meta_path, meta)
+
+    def _write_result(self) -> None:
+        payload = {
+            "best_candidate": self.best_candidate,
+            "best_score": self.best_score,
+            "best_metrics": self.best_metrics,
+            "model_calls": self.model_calls,
+            "evolution_arm": self.evolution_arm,
+            "planned_iterations": self.iterations,
+            "attempted_iterations": self.attempted_iterations,
+            "evaluated_candidates": self.evaluated_candidates,
+            "unique_evaluated_candidates": self.unique_evaluated_candidates,
+            "duplicate_evaluated_candidates": self.duplicate_evaluated_candidates,
+            "artifact_retests": self.artifact_retests,
+            "confirmation_evaluations": self.confirmation_evaluations,
+            "best_confidence": self.best_confidence,
+            "plateau_switches": self.plateau_switches,
+            "initial_hash": self.initial_hash,
+            "completed": self.completed,
+            "stop_reason": self.stop_reason,
+            "stop_detail": self.stop_detail,
+            "usage": self.usage,
+            "failed_model_calls": self.failed_model_calls,
+            "elapsed_seconds": round(time.time() - self.started_at, 3),
+        }
+        _write_json(self.result_path, payload)
+
+    def write_history(self, record: Mapping[str, Any]) -> None:
+        _jsonl_append(self.history_path, record)
+
+    def finish(self, stop_reason: str, stop_detail: str = "", *, completed: bool = True) -> dict[str, Any]:
+        self.stop_reason = stop_reason
+        self.stop_detail = stop_detail
+        self.completed = completed
+        self._write_result()
+        self._write_run_meta()
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "best_candidate": self.best_candidate,
+            "best_score": self.best_score,
+            "best_metrics": self.best_metrics,
+            "model_calls": self.model_calls,
+            "attempted_iterations": self.attempted_iterations,
+            "evaluated_candidates": self.evaluated_candidates,
+            "unique_evaluated_candidates": self.unique_evaluated_candidates,
+            "duplicate_evaluated_candidates": self.duplicate_evaluated_candidates,
+            "artifact_retests": self.artifact_retests,
+            "confirmation_evaluations": self.confirmation_evaluations,
+            "best_confidence": self.best_confidence,
+            "plateau_switches": self.plateau_switches,
+            "no_progress_streak": self.no_progress_streak,
+            "initial_hash": self.initial_hash,
+            "stop_reason": self.stop_reason,
+            "completed": self.completed,
+        }
+
+    # -- model usage -------------------------------------------------------
+    def record_model_usage(self, calls: int = 0, usage: Mapping[str, Any] | None = None,
+                           failed: int = 0) -> None:
+        self.model_calls += int(calls)
+        self.failed_model_calls += int(failed)
+        if usage:
+            for key, value in usage.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    self.usage[key] = int(self.usage.get(key, 0)) + int(value)
+
+    # -- rules -------------------------------------------------------------
+    def same_artifact_scores(self, artifact_sha256: str) -> dict[str, Any] | None:
+        observations = list(self.artifact_scores.get(artifact_sha256, []))
+        if not observations:
+            return None
+        by_score: dict[float, int] = {}
+        for score in observations:
+            by_score[score] = by_score.get(score, 0) + 1
+        return {"observations": len(observations), "min": min(observations),
+                "max": max(observations), "scores": by_score}
+
+    def score_median(self, artifact_sha256: str) -> float | None:
+        observations = list(self.artifact_scores.get(artifact_sha256, []))
+        if not observations:
+            return None
+        return _median(observations)
+
+    def _score_from_sample(self, sample: EvaluationSample) -> tuple[float | None, float | None]:
+        """Return (absolute_score, relative_score) for a valid sample."""
+        if sample.score is None:
+            return None, None
+        score = float(sample.score)
+        if not self.paired_evaluation:
+            return score, score
+        before = sample.baseline_before if sample.baseline_before is not None else sample.baseline
+        after = sample.baseline_after if sample.baseline_after is not None else before
+        if before is None or after is None:
+            return score, score
+        baseline = _median([float(before), float(after)])
+        if baseline == 0:
+            return score, score
+        return score, score / baseline
+
+    def plan_evaluation(self, sha256: str, *, cached: bool = False,
+                        parent: str | None = None, retest_reason: str = "") -> dict[str, Any]:
+        """Decide what to do with an incoming submission artifact.
+
+        Returns a dict with ``action`` (``"evaluate"`` | ``"skip"``),
+        ``reason``, ``kind`` (``"main"`` | ``"retest"`` | ``"duplicate"`` |
+        ``"stop"``), ``parent``, ``artifact_sha256`` and, when skipping, a
+        ``record`` ready to write to ``history.jsonl``.  This is the pure
+        decision (no state mutation): duplicate handling with the explicit
+        ``retest_reason`` budget mirrors ``algorithm.py`` (an already
+        evaluated hash is a duplicate; an explicit retest reason within the
+        retest budget allows the duplicate to be evaluated as a retest).
+        ``note_submission`` remains the stateful submission gate and should
+        be used together with ``record_evaluation``.
+        """
+        if self.stop_reason is not None:
+            return {"action": "skip", "reason": self.stop_reason, "kind": "stop", "artifact_sha256": sha256}
+        reason_text = str(retest_reason or "").strip()[:500]
+        duplicate_of = None
+        if sha256 in self.submissions or sha256 in self.evaluated_hashes:
+            if self._root_hash() != sha256:
+                duplicate_of = (self.evaluated_hashes.get(sha256)
+                                or self.submissions.get(sha256)
+                                or self.best_candidate or sha256)
+        if duplicate_of is None:
+            return {"action": "evaluate", "reason": "new_submission", "kind": "main",
+                    "artifact_sha256": sha256, "parent": parent}
+        retest_allowed = bool(reason_text) and self._can_retest(sha256)
+        record = {
+            "iteration": self.attempted_iterations,
+            "candidate": None,
+            "sha256": sha256,
+            "duplicate_of": duplicate_of,
+            "parent": parent,
+            "valid": False,
+            "decision": "duplicate_submission",
+            "evaluation_source": "precheck_rejection",
+            "retested": retest_allowed,
+            **({"retest_reason": reason_text} if retest_allowed else {}),
+            **({"retest_rejected": True} if reason_text and not retest_allowed else {}),
+            "no_progress_streak": self.no_progress_streak,
+        }
+        plan: dict[str, Any] = {
+            "action": "skip", "reason": "duplicate_submission", "kind": "duplicate",
+            "artifact_sha256": sha256, "parent": parent, "duplicate_of": duplicate_of,
+            "record": record,
+        }
+        if retest_allowed:
+            self.retests_used[sha256] = self.retests_used.get(sha256, 0) + 1
+            self.artifact_retest_counts[sha256] = self.artifact_retest_counts.get(sha256, 0) + 1
+            self.artifact_retests += 1
+            self._pending_retest = {"sha256": sha256, "reason": reason_text, "parent": parent}
+            plan["retest_allowed"] = True
+            plan["retest_reason"] = reason_text
+        return plan
+
+    def retest_budget_summary(self) -> dict[str, Any]:
+        """Expose the retest budget to the proposal payload."""
+        return {
+            "allow_artifact_retest": self.artifact_retests < self.max_artifact_retests,
+            "retested_artifact_hashes": [
+                sha for sha, count in self.artifact_retest_counts.items()
+                if count >= self.max_retests_per_artifact
+            ],
+            "remaining_artifact_retests": max(0, self.max_artifact_retests - self.artifact_retests),
+        }
+
+    def evaluated_artifact_hashes(self) -> dict[str, Any]:
+        return dict(self.evaluated_hashes)
+
+    def _can_retest(self, sha256: str) -> bool:
+        return (self.max_artifact_retests > 0 and self.max_retests_per_artifact > 0
+                and self.artifact_retests < self.max_artifact_retests
+                and self.retests_used.get(sha256, 0) < self.max_retests_per_artifact)
+
+    def _reserve_retest(self, sha256: str, reason: str, parent: str | None) -> dict[str, Any]:
+        self.retests_used[sha256] = self.retests_used.get(sha256, 0) + 1
+        self.artifact_retest_counts[sha256] = self.artifact_retest_counts.get(sha256, 0) + 1
+        self.artifact_retests += 1
+        context = {"sha256": sha256, "reason": reason, "parent": parent}
+        self._pending_retest = context
+        return context
+
+    def _pin_initial_hash(self, sha256: str, *, baseline: bool = False) -> None:
+        """Pin the baseline artifact hash on the first evaluation.
+
+        Only the *baseline* evaluation (index 0, ``baseline=True``) is subject
+        to integrity: the first pinned hash wins, and a different baseline
+        evaluation afterwards flags an integrity failure.  Later candidates,
+        confirmations and retests naturally carry different hashes.
+        """
+        if self.initial_hash is None:
+            self.initial_hash = sha256
+            self._root_hash_cache = sha256
+            self._write_run_meta()
+            return
+        if baseline and sha256 != self.initial_hash:
+            # Integrity check: the pinned initial artifact must not be silently replaced.
+            self.init_integrity_ok = False
+            self.init_integrity_detail = f"initial_hash {self.initial_hash} != current {sha256}"
+            self._write_run_meta()
+
+    def best_parent(self) -> str | None:
+        return self.best_candidate
+
+    # -- submission lifecycle ---------------------------------------------
+    def note_submission(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a submitted candidate before any evaluation.
+
+        Handles duplicate-submission blocking (same sha256 as the previous
+        submission, ``block_duplicate_submissions``) or routes the artifact
+        to a known pending confirmation / retest.  Returns a plan dict with
+        ``action`` in ``{"evaluate", "skip"}``, ``kind`` in ``{"main",
+        "confirmation", "retest", "duplicate"}``, ``parent``,
+        ``artifact_sha256`` and optionally a history ``record`` for skips.
+        """
+        sha256 = str(_cfg_get(record, "sha256", ""))
+        if not sha256:
+            raise ValueError("record needs a sha256")
+        if self.stop_reason is not None:
+            return {"action": "skip", "reason": self.stop_reason, "kind": "stop", "artifact_sha256": sha256}
+        root_sha = self._root_hash()
+        retest_reason = str(_cfg_get(record, "retest_reason", "") or "").strip()[:500]
+        # Pending confirmation / retest of a known artifact first: a re-submitted
+        # candidate under confirmation is the confirmation evaluation, not a
+        # duplicate.  The root artifact (index 0) is never a "duplicate".
+        pending_confirmation = self._pending_confirmation
+        if (pending_confirmation is not None and pending_confirmation.get("sha256") == sha256
+                and self.best_confirmation_evaluations > 1
+                and len(self.artifact_relative_scores.get(sha256, [])) < self.best_confirmation_evaluations):
+            self._consecutive_duplicates = 0
+            self._pending_confirmation = None
+            return {"action": "evaluate", "reason": "confirmation", "kind": "confirmation",
+                    "artifact_sha256": sha256, "parent": pending_confirmation.get("parent")}
+        pending_retest = self._pending_retest
+        if pending_retest is not None and pending_retest.get("sha256") == sha256:
+            self._consecutive_duplicates = 0
+            # The pending retest is consumed by the evaluation itself (so the
+            # evaluation entry is marked retested); do not clear it here.
+            explicit_retest = bool(retest_reason)
+            retest_plan = {"action": "evaluate", "reason": pending_retest.get("reason", "retest"),
+                           "kind": "retest", "artifact_sha256": sha256,
+                           "parent": pending_retest.get("parent")}
+            if not explicit_retest:
+                # A re-submission without an explicit retest reason while a
+                # retest is pending is routed once to the retest evaluation.
+                self.submissions[sha256] = _cfg_get(record, "candidate_path", sha256)
+            return retest_plan
+        duplicate_of = self.submissions.get(sha256)
+        if duplicate_of is not None and (sha256 == root_sha
+                                         or (self.initial_hash is not None and sha256 == self.initial_hash)):
+            duplicate_of = None  # the root artifact is the baseline, never a duplicate
+        if duplicate_of is not None:
+            self._consecutive_duplicates += 1
+            self.duplicate_evaluated_candidates += 1
+            retest_allowed = False
+            retest_reason_out = ""
+            if retest_reason and self._can_retest(sha256):
+                retest_allowed = True
+                retest_reason_out = retest_reason
+                self._reserve_retest(sha256, retest_reason, _cfg_get(record, "parent", None))
+            duplicate = {
+                "iteration": self.attempted_iterations,
+                "candidate": _cfg_get(record, "candidate_path", None) or _cfg_get(record, "candidate", None),
+                "submission": _cfg_get(record, "submission", None),
+                "process_request_id": _cfg_get(record, "process_request_id", None),
+                "sha256": sha256,
+                "duplicate_of": duplicate_of,
+                "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
+                "parent": _cfg_get(record, "parent", None),
+                "valid": False,
+                "decision": "duplicate_submission",
+                "evaluation_source": "precheck_rejection",
+                "paired": None,
+                "retested": retest_allowed,
+                **({"retest_reason": retest_reason_out} if retest_allowed else {}),
+                **({"retest_rejected": True} if retest_reason and not retest_allowed else {}),
+                **({"duplicate_observed": True} if self.calibration_mode else {}),
+                "duplicate_streak": self._consecutive_duplicates,
+                "no_progress_streak": self.no_progress_streak,
+            }
+            self.write_history(duplicate)
+            stop = (self.max_consecutive_duplicates > 0
+                    and self._consecutive_duplicates >= self.max_consecutive_duplicates)
+            if stop:
+                self.stop_reason = "duplicate_plateau_circuit_breaker"
+                self.stop_detail = (f"{self._consecutive_duplicates} consecutive duplicate submissions "
+                                    f"of {duplicate_of}")
+                self.completed = True
+                self._write_result()
+            plan = {"action": "skip", "reason": "duplicate_submission_stop" if stop else "duplicate_submission",
+                    "kind": "duplicate", "artifact_sha256": sha256, "duplicate_of": duplicate_of,
+                    "retest_reason": retest_reason_out or None, "record": duplicate}
+            if retest_allowed:
+                plan["retest_allowed"] = True
+            if stop:
+                plan["stop"] = True
+            return plan
+        self._consecutive_duplicates = 0
+        self.submissions[sha256] = _cfg_get(record, "candidate_path", sha256)
+        return {"action": "evaluate", "reason": "new_submission", "kind": "main",
+                "artifact_sha256": sha256, "parent": _cfg_get(record, "parent", None)}
+
+    def _root_hash(self) -> str | None:
+        data = getattr(self, "_root_hash_cache", None)
+        if data is not None or self.initial_artifact is None:
+            return data
+        try:
+            data = hashlib.sha256(self.initial_artifact.read_bytes()).hexdigest()
+        except OSError:
+            data = None
+        self._root_hash_cache = data
+        return data
+
+    def has_confirmation(self) -> bool:
+        return self._pending_confirmation is not None
+
+    def pending_confirmation(self) -> dict[str, Any] | None:
+        return dict(self._pending_confirmation) if self._pending_confirmation else None
+
+    def pending_retest(self) -> dict[str, Any] | None:
+        return dict(self._pending_retest) if self._pending_retest else None
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "stop": self.stop_reason,
+            "best_score": self.best_score,
+            "best_candidate": self.best_candidate,
+            "no_progress_streak": self.no_progress_streak,
+            "plateau_switches": self.plateau_switches,
+            "evaluated": self.evaluated_candidates,
+            "retests": self.artifact_retests,
+            "confirmations": self.confirmation_evaluations,
+            "model_calls": self.model_calls,
+        }
+
+    def select_parent_for_submission(self, index: int,
+                                     *, selection: str | None = "best") -> dict[str, Any]:
+        """Parent selection with plateau switching.
+
+        ``index`` is the 1-based submission index (index 1 is the initial
+        copy / root).  With ``plateau_switch_after > 0`` and
+        ``no_progress_streak >= plateau_switch_after`` the parent rotates
+        over the root artifact and the non-best archive entries (highest
+        score first, matching ``algorithm.py``'s ``sorted(archive,
+        key=lambda e: (-e["score"], e["path"]))`` order minus the current
+        best and duplicate hashes).  ``parent_selection`` mirrors
+        ``algorithm.py``'s dict: ``reason``, ``requested``, ``applied``,
+        ``candidate``, ``score``, ``no_progress_streak``, ``switch_index``.
+        """
+        if index <= 1:
+            return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
+                    "score": None, "no_progress_streak": self.no_progress_streak}
+        requested = selection or "best"
+        if requested in ("best", "diverse") and self.plateau_switch_after and \
+                self.no_progress_streak >= self.plateau_switch_after:
+            return self._plateau_parent(requested)
+        if self.best_candidate is not None:
+            return {"parent": self.best_candidate, "reason": "best", "applied": "best",
+                    "candidate": self.best_candidate, "score": self.best_score,
+                    "no_progress_streak": self.no_progress_streak,
+                    "requested": requested}
+        return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
+                "score": None, "no_progress_streak": self.no_progress_streak,
+                "requested": requested}
+
+    def _plateau_parent(self, requested: str = "best") -> dict[str, Any]:
+        candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
+        seen: set[str] = set()
+        for sha, record in sorted(self.artifact_records.items(),
+                                  key=lambda item: (-(item[1].get("score") or 0.0), item[0])):
+            if sha == self.best_hash or sha in seen:
+                continue
+            seen.add(sha)
+            candidates.append({"candidate": sha, "score": record.get("score"), "kind": "archive",
+                               "name": record.get("candidate")})
+        self.plateau_switches += 1
+        chosen = candidates[(self.plateau_switches - 1) % len(candidates)]
+        parent = chosen["candidate"]
+        name = chosen.get("name") or parent or "root"
+        selection = {
+            "parent": parent,
+            "reason": "plateau_exploration",
+            "requested": requested,
+            "applied": chosen["kind"],
+            "candidate": name if chosen["kind"] == "archive" else "root",
+            "score": chosen["score"],
+            "no_progress_streak": self.no_progress_streak,
+            "switch_index": self.plateau_switches - 1,
+            "parent_sha256": parent,
+        }
+        self.last_parent_selection = dict(selection)
+        return selection
+
+    def plan_parent(self, index: int, *, selection: str = "best") -> dict[str, Any]:
+        """Non-mutating preview of the parent for submission ``index``."""
+        if index <= 1:
+            return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
+                    "score": None, "no_progress_streak": self.no_progress_streak}
+        requested = selection or "best"
+        if requested in ("best", "diverse") and self.plateau_switch_after and \
+                self.no_progress_streak >= self.plateau_switch_after:
+            candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
+            for sha, record in sorted(self.artifact_records.items(),
+                                      key=lambda item: (-(item[1].get("score") or 0.0), item[0])):
+                if sha == self.best_hash:
+                    continue
+                candidates.append({"candidate": sha, "score": record.get("score"), "kind": "archive"})
+            switch_index = self.plateau_switches
+            chosen = candidates[switch_index % len(candidates)]
+            return {"parent": chosen["candidate"], "reason": "plateau_exploration",
+                    "requested": requested, "applied": chosen["kind"],
+                    "score": chosen["score"], "no_progress_streak": self.no_progress_streak,
+                    "switch_index": switch_index}
+        if self.best_candidate is not None:
+            return {"parent": self.best_candidate, "reason": "best", "applied": "best",
+                    "candidate": self.best_candidate, "score": self.best_score,
+                    "no_progress_streak": self.no_progress_streak, "requested": requested}
+        return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
+                "score": None, "no_progress_streak": self.no_progress_streak,
+                "requested": requested}
+
+    def record_evaluation(self, record: Mapping[str, Any], sample: EvaluationSample | Mapping[str, Any] | Any,
+                          *, parent_selection: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Record one evaluation sample for ``record`` (submission dict) and
+        return the ``history.jsonl`` entry written.
+
+        Semantics mirror ``algorithm.py``:
+
+        * index 0 (first evaluation) is the initial copy: its relative score
+          is always 1.0 when paired, it is accepted without confirmation and
+          never a duplicate; later evaluations of the same sha256 are
+          observations for the artifact's confidence interval.
+        * ``best_confirmation_evaluations > 1`` (``k``): an artifact that
+          prospectively improves on the best must collect ``k`` relative
+          observations; while ``len < k`` the decision is
+          ``confirmation_pending`` and the aggregate (median) is not yet
+          committed (the previous best stays).  When ``len >= k`` the
+          aggregate median is compared to ``best_score``: strictly greater
+          commits the artifact (``confirmed`` / ``accepted``).
+        * same-artifact observations are bounded: no evaluation is made for
+          an artifact that already has ``>= k`` observations unless it is an
+          approved retest.
+        * a new evaluation of an artifact with positive observations and a
+          finite non-improving aggregate increments ``no_progress_streak``;
+          any ``improved`` evaluation resets it.
+        * ``no_progress_stop_rounds > 0``: once the streak reaches the limit
+          the stop fires only when the evidence is noise or saturation
+          (``sample.noise`` / ``sample.saturation``, target reached, or two
+          identical observations of one artifact / recent valid scores
+          within ``1e-9``); otherwise the streak is reset and evolution
+          continues.  Fires ``stop_reason = "no_progress_noise_or_saturation"``.
+        * a retest consumes the reserved budget in ``pending_retest`` and
+          rescues the artifact only if the retest scores.
+        """
+        if not isinstance(sample, EvaluationSample):
+            sample = EvaluationSample.from_mapping(sample)
+        sha256 = str(_cfg_get(record, "sha256", "") or sample.artifact_sha256 or "")
+        if not sha256:
+            raise ValueError("record needs a sha256")
+        is_initial = self.attempted_iterations == 0 and self._root_hash() in (None, sha256)
+        if not is_initial:
+            self.attempted_iterations += 1
+        is_retest = self._pending_retest is not None and self._pending_retest.get("sha256") == sha256
+        retest_reason = self._pending_retest.get("reason") if is_retest else None
+        retest_parent = self._pending_retest.get("parent") if is_retest else None
+        if is_retest:
+            self._pending_retest = None
+        # Only the first evaluation (index 0) is the baseline: it pins the
+        # initial hash and is subject to integrity checks.
+        self._pin_initial_hash(sha256, baseline=is_initial)
+
+        duplicate_of = self.submissions.get(sha256)
+        if duplicate_of is not None and (sha256 == self._root_hash() or is_initial):
+            duplicate_of = None  # root artifact is the baseline, never a duplicate
+        prior_observations = len(self.artifact_scores.get(sha256, []))
+        is_confirmation_observation = prior_observations > 0 and not is_retest
+        if not is_retest and sha256 not in self.submissions:
+            self.submissions[sha256] = _cfg_get(record, "candidate_path", None) or sha256
+
+        entry: dict[str, Any] = {
+            "iteration": self.attempted_iterations,
+            "candidate": None,
+            "submission": _cfg_get(record, "submission", None),
+            "process_request_id": _cfg_get(record, "process_request_id", None),
+            "sha256": sha256,
+            **({"duplicate_of": duplicate_of} if duplicate_of is not None else {}),
+            "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
+            "parent": self._parent_text(_cfg_get(record, "parent", None)),
+            "model_calls": _cfg_get(record, "model_calls", None),
+            "proposal_usage": _cfg_get(record, "proposal_usage", None),
+            "metrics": dict(sample.metrics or {}),
+            "paired": sample.comparison if sample.comparison else None,
+            "valid": bool(sample.valid),
+            "decision": sample.decision,
+            "evaluation_source": sample.evaluation_source,
+            "validation_diagnostic": sample.diagnostic,
+            "evaluator_used": sample.evaluator_used,
+            "artifact_sha256": sha256,
+            "score": None,
+            "improved": False,
+            "score_record_improved": False,
+            "best_score_before": self.best_score,
+            "best_score_after": self.best_score,
+            "retested": is_retest,
+            "retest_reason": retest_reason,
+            "retest_rejected": False,
+            "no_progress_streak": self.no_progress_streak,
+        }
+        entry["candidate"] = (_cfg_get(record, "candidate_path", None)
+                              or _cfg_get(record, "candidate", None)
+                              or sample.candidate
+                              or (self.evaluated_hashes.get(sha256) if not is_initial else None))
+        if parent_selection:
+            entry["parent_selection"] = dict(parent_selection)
+        if is_retest and retest_parent is not None and entry["parent"] is None:
+            entry["parent"] = self._parent_text(retest_parent)
+
+        if sample.decision == "precheck_rejection":
+            return self._finish_rejected(entry, record, sha256, is_retest, "precheck_rejection")
+        if not sample.valid and sample.outcome == "validation" and not is_retest:
+            # Validation (schema/precheck) rejection: not a scored sample, but
+            # it still earns a retest of the same artifact within budget.
+            entry["valid"] = False
+            entry["decision"] = entry["decision"] or "rejected"
+            entry["evaluation_source"] = entry["evaluation_source"] or "precheck_rejection"
+            self.rejected_hashes.add(sha256)
+            entry["no_progress_streak"] = self.no_progress_streak
+            if (self._can_retest(sha256) and sha256 not in self.retests_used
+                    and self.max_retests_per_artifact > 0):
+                self._reserve_retest(sha256, "validation_retest",
+                                     _cfg_get(record, "parent", None))
+            self.evaluate_stop(entry)
+            self.write_history(entry)
+            return entry
+        if sample.outcome == "infra_fault" or sample.evaluation_source == "infra_fault":
+            entry["decision"] = entry["decision"] or "infra_fault"
+            entry["evaluation_source"] = "infra_fault"
+            self.failed_model_calls += 1
+            self.write_history(entry)
+            return entry
+
+        valid = (bool(sample.valid) and sample.outcome in (None, "valid")
+                 and sample.decision != "precheck_rejection")
+        absolute, relative = self._score_from_sample(sample) if valid else (None, None)
+        if valid and (absolute is None or relative is None):
+            valid = False
+
+        if not valid:
+            outcome = sample.outcome or "evaluator"
+            entry["decision"] = entry["decision"] or (
+                "rejected" if outcome in ("validation", "evaluator") else "evaluator_rejected")
+            entry["evaluation_source"] = entry["evaluation_source"] or (
+                "precheck_rejection" if outcome == "validation" else "evaluator")
+            if is_retest:
+                entry["retest_rejected"] = True
+                entry["retested"] = True
+            self.rejected_hashes.add(sha256)
+            if outcome == "validation":
+                # Schema/validation rejections never increment the streak.
+                entry["no_progress_streak"] = self.no_progress_streak
+            elif outcome in ("evaluator",) or sample.outcome is None:
+                self.no_progress_streak += 1
+                entry["no_progress_streak"] = self.no_progress_streak
+            if not is_retest and outcome != "infra_fault" and self._can_retest(sha256) \
+                    and sha256 not in self.retests_used:
+                self._reserve_retest(sha256, "validation_retest",
+                                     _cfg_get(record, "parent", None))
+            self._pending_confirmation = None if self._pending_confirmation and \
+                self._pending_confirmation.get("sha256") == sha256 else self._pending_confirmation
+            self.evaluate_stop(entry)
+            self.write_history(entry)
+            return entry
+
+        assert absolute is not None and relative is not None
+        observations = self.artifact_scores.setdefault(sha256, [])
+        relative_observations = self.artifact_relative_scores.setdefault(sha256, [])
+        observations.append(absolute)
+        relative_observations.append(relative)
+        is_root = is_initial or (self._root_hash() is not None and sha256 == self._root_hash())
+        if sha256 not in self.artifact_records:
+            self.unique_evaluated_candidates += 1
+            self.artifact_records[sha256] = {
+                "candidate": entry["candidate"],
+                "path": entry["candidate"],
+                "score": None,
+                "metrics": dict(sample.metrics or {}),
+                "sha256": sha256,
+                "parent": entry["parent"],
+            }
+        else:
+            self.artifact_records[sha256]["metrics"] = dict(sample.metrics or {})
+        self.evaluated_hashes.setdefault(sha256, entry["candidate"])
+        if is_confirmation_observation:
+            self.confirmation_evaluations += 1
+        if is_retest:
+            entry["retested"] = True
+
+        self.last_candidate_hash = sha256
+        self.last_candidate = _cfg_get(record, "candidate_path", None) or entry["candidate"] or self.last_candidate
+        self.last_candidate_has_noise = bool(sample.noise)
+        entry["noise"] = bool(sample.noise)
+        entry["saturation"] = bool(sample.saturation)
+        entry["regular_score"] = absolute
+        entry["relative_score"] = relative
+        self._last_unique_hash = sha256
+        self._last_duplicate_of = duplicate_of
+        self._last_is_retest = is_retest
+        self._last_is_confirmation = is_confirmation_observation
+        self._last_root_eval = is_root
+        self._last_counted_for_streak = False
+        entry = self._apply_scored(entry, record, sha256, sample, absolute, relative,
+                                   confirmation_kind="retest" if is_retest else None)
+        self.write_history(entry)
+        return entry
+
+    def _parent_text(self, value: Any) -> Any:
+        return str(value) if isinstance(value, Path) else value
+
+    def _finish_rejected(self, entry: dict[str, Any], record: Mapping[str, Any], sha256: str,
+                         is_retest: bool, reason: str) -> dict[str, Any]:
+        entry["valid"] = False
+        entry["decision"] = "rejected"
+        entry["evaluation_source"] = "precheck_rejection"
+        self.rejected_hashes.add(sha256)
+        entry["no_progress_streak"] = self.no_progress_streak
+        if is_retest:
+            entry["retest_rejected"] = True
+        else:
+            # A validation rejection (schema/precheck, not infra) earns one
+            # retest of the same artifact within the retest budgets.
+            if (self._can_retest(sha256) and sha256 not in self.retests_used
+                    and self.max_retests_per_artifact > 0):
+                self._reserve_retest(sha256, "validation_retest",
+                                     _cfg_get(record, "parent", None))
+        self.evaluate_stop(entry)
+        self.write_history(entry)
+        return entry
+
+    def _apply_scored(self, entry: dict[str, Any], record: Mapping[str, Any], sha256: str,
+                      sample: EvaluationSample, absolute: float, relative: float,
+                      *, confirmation_kind: str | None) -> dict[str, Any]:
+        """Apply ``algorithm.py``'s prospective/confirmation/aggregate rules."""
+        observations = self.artifact_scores[sha256]
+        relative_observations = self.artifact_relative_scores[sha256]
+        k = self.best_confirmation_evaluations
+        is_root = bool(getattr(self, "_last_root_eval", False))
+        archive = self._archive_entries()
+        record_high = False
+        aggregate: float | None = None
+        confirmed = True
+        prospective = False
+
+        if is_root:
+            # Baseline artifact: relative score is 1.0 (paired) / absolute when
+            # unpaired; accepted as the first best without confirmation.
+            aggregate = 1.0 if self.paired_evaluation else absolute
+            entry["score"] = aggregate
+            record_high = True
+            confirmed = True
+            self.artifact_records[sha256]["score"] = aggregate
+            self._commit_best(entry, sha256, aggregate, sample, relative_observations, k, confirmed)
+            entry["decision"] = "accepted"
+            entry["improved"] = True
+            entry["same_artifact_scores"] = self.same_artifact_scores(sha256)
+            entry["artifact_confidence"] = dict(self.best_confidence or {})
+            entry["best_score_after"] = self.best_score
+            self._reset_last(entry)
+            return entry
+
+        # Prospective: a finite relative score above the current best, or the
+        # median of the observations so far above it.
+        if relative_observations:
+            med = _median(relative_observations)
+            prospective = (self.best_score is None or relative > self.best_score
+                           or (math.isfinite(med) and med > self.best_score))
+        aggregate = relative if (len(relative_observations) == 1 or k <= 1) \
+            else _median(relative_observations)
+        confirmed = len(relative_observations) >= k
+        pending_confirmation = self._pending_confirmation
+        awaiting = (pending_confirmation is not None
+                    and pending_confirmation.get("sha256") == sha256)
+        entry["same_artifact_scores"] = self.same_artifact_scores(sha256)
+        entry["artifact_confidence"] = {
+            "k": len(relative_observations),
+            "observations": len(relative_observations),
+            "aggregate_score": aggregate,
+            "min": min(relative_observations),
+            "max": max(relative_observations),
+            "spread": max(relative_observations) - min(relative_observations),
+            "confirmed": bool(confirmed),
+        }
+
+        if prospective and len(relative_observations) < k and (awaiting or k > 1):
+            # Collect more observations before committing a new best.
+            entry["score"] = aggregate
+            entry["decision"] = "confirmation_pending"
+            entry["improved"] = False
+            self.artifact_records[sha256]["score"] = aggregate
+            self._pending_confirmation = {"sha256": sha256, "candidate": entry["candidate"],
+                                          "parent": entry["parent"], "parent_relative": None}
+            entry["best_score_after"] = self.best_score
+            self._reset_last(entry)
+            return entry
+
+        self._pending_confirmation = None
+        if confirmed and prospective and (self.best_score is None or aggregate > self.best_score):
+            record_high = True
+            self.artifact_records[sha256]["score"] = aggregate
+            self._commit_best(entry, sha256, aggregate, sample, relative_observations, k, confirmed)
+            entry["score"] = aggregate
+            entry["decision"] = "confirmed" if len(relative_observations) >= k and k > 1 else "accepted"
+            entry["improved"] = True
+            entry["best_score_after"] = self.best_score
+            self._reset_last(entry)
+            return entry
+
+        # Not a new best: record the aggregate, update noise/saturation
+        # streak bookkeeping.
+        if self.artifact_records[sha256].get("score") is None:
+            self.artifact_records[sha256]["score"] = aggregate
+        entry["score"] = aggregate
+        entry["decision"] = "rejected_no_improvement" if confirmed else "confirmation_rejected"
+        entry["improved"] = False
+        entry["best_score_after"] = self.best_score
+        if not is_root and not self._last_counted_for_streak and confirmed:
+            self.no_progress_streak += 1
+            self._last_counted_for_streak = True
+            entry["no_progress_streak"] = self.no_progress_streak
+        self.evaluate_stop(entry)
+        self._reset_last(entry)
+        return entry
+
+    def _archive_entries(self) -> list[dict[str, Any]]:
+        """Archive view matching ``algorithm.py``'s list (path, score, sha256)."""
+        entries = []
+        for sha, record in self.artifact_records.items():
+            if record.get("score") is None:
+                continue
+            entries.append({"path": record.get("path") or record.get("candidate"),
+                            "score": record.get("score"), "sha256": sha,
+                            "candidate": record.get("candidate")})
+        return entries
+
+    def record_failure(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a non-evaluation failure (precheck/schema/agent stop)."""
+        sha256 = str(_cfg_get(record, "sha256", "") or "")
+        entry: dict[str, Any] = {
+            "iteration": self.attempted_iterations,
+            "candidate": _cfg_get(record, "candidate_path", None),
+            "submission": _cfg_get(record, "submission", None),
+            "process_request_id": _cfg_get(record, "process_request_id", None),
+            "sha256": sha256 or None,
+            "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
+            "parent": self._parent_text(_cfg_get(record, "parent", None)),
+            "model_calls": _cfg_get(record, "model_calls", None),
+            "proposal_usage": _cfg_get(record, "proposal_usage", None),
+            "metrics": {},
+            "paired": None,
+            "valid": False,
+            "decision": _cfg_get(record, "decision", "rejected"),
+            "evaluation_source": "precheck_rejection",
+            "validation_diagnostic": _cfg_get(record, "validation_diagnostic", None),
+            "precheck_checks": _cfg_get(record, "precheck_checks", None),
+            "precheck_request_id": _cfg_get(record, "precheck_request_id", None),
+            "evaluator_used": None,
+            "artifact_sha256": sha256 or None,
+            "score": None,
+            "improved": False,
+            "best_score_before": self.best_score,
+            "best_score_after": self.best_score,
+            "retested": False,
+            "retest_reason": None,
+            "retest_rejected": False,
+            "no_progress_streak": self.no_progress_streak,
+        }
+        self.attempted_iterations += 1
+        self.evaluated_candidates += 1
+        if sha256:
+            self.rejected_hashes.add(sha256)
+        self.evaluate_stop(entry)
+        self.write_history(entry)
+        return entry
+
+    def evaluate_stop(self, entry: Mapping[str, Any]) -> bool:
+        """Update ``no_progress_stop_rounds`` state and set ``stop_reason``.
+
+        Mirrors ``algorithm.py``: after a non-improving valid evaluation the
+        streak is checked against ``no_progress_stop_rounds``; the stop only
+        fires when noise or saturation is evidenced, otherwise the streak is
+        reset.  Returns True when this call triggered the stop.
+        """
+        if not self.no_progress_stop_rounds or self.no_progress_streak < self.no_progress_stop_rounds:
+            return False
+        if self.completed and self.stop_reason == "no_progress_noise_or_saturation":
+            return False
+        evidence_entry = dict(entry) if isinstance(entry, Mapping) else {}
+        if self.last_candidate_has_noise:
+            evidence_entry["noise"] = True
+        noise_ok, saturation_ok, detail = self._stop_evidence(evidence_entry)
+        if not (noise_ok or saturation_ok):
+            self.no_progress_streak = 0
+            return False
+        self.stop_reason = "no_progress_noise_or_saturation"
+        self.stop_detail = (f"{detail}; no_progress_streak={self.no_progress_streak}; "
+                            f"best_score={self.best_score}")
+        self.completed = True
+        self.write_history({
+            "kind": "bounded_early_stop",
+            "reason": "sustained_no_progress_with_noise_or_saturation",
+            "detail": self.stop_detail,
+            "iteration": self.attempted_iterations,
+            "no_progress_streak": self.no_progress_streak,
+            "best_score": self.best_score,
+            "best_candidate": self.best_candidate,
+        })
+        self._write_result()
+        return True
+
+    def _stop_evidence(self, entry: Mapping[str, Any]) -> tuple[bool, bool, str]:
+        noise = bool(entry.get("noise")) if isinstance(entry, Mapping) else False
+        saturation = bool(entry.get("saturation")) if isinstance(entry, Mapping) else False
+        recent: list[float] = []
+        for relative in self.artifact_relative_scores.values():
+            recent.extend(relative[-self.no_progress_stop_rounds:])
+        # A majority of the last window being repeat observations of the same
+        # artifact is the noise/saturation signal (the second observation of a
+        # candidate already shows evaluation noise); before confirmations the
+        # streak simply resets.
+        if recent:
+            window = recent[-self.no_progress_stop_rounds:]
+            repeated = len(window) - len(set(round(v, 9) for v in window))
+            # evidence requires a window whose majority are repeat
+            # observations of the SAME artifact (len(window) > repeated * 2)
+            if len(window) > repeated * 2 and repeated > 0:
+                spread = max(window) - min(window)
+                if spread <= 1e-9:
+                    saturation = True
+                else:
+                    # same no-progress plateau but repeated evaluations
+                    # fluctuate: evaluation noise evidence.
+                    noise = True
+        detail = f"noise={noise} saturation={saturation}"
+        return noise, saturation, detail
+
+    def _reset_last(self, entry: dict[str, Any]) -> None:
+        self._last_root_eval = False
+        self._last_unique_hash = None
+        self._last_duplicate_of = None
+        self._last_is_retest = False
+        self._last_is_confirmation = False
+
+    def _commit_best(self, entry: dict[str, Any], sha256: str, aggregate: float,
+                     sample: EvaluationSample, relative_observations: list[float],
+                     k: int, confirmed: bool) -> None:
+        entry["best_score_before"] = self.best_score
+        self.best_candidate = entry.get("candidate")
+        self.best_hash = sha256
+        self.best_score = aggregate
+        self.best_metrics = dict(sample.metrics or {})
+        self.best_confidence = {
+            "k": len(relative_observations),
+            "observations": len(relative_observations),
+            "aggregate_score": aggregate,
+            "min": min(relative_observations),
+            "max": max(relative_observations),
+            "spread": max(relative_observations) - min(relative_observations),
+            "confirmed": bool(confirmed),
+        }
+        self.artifact_records.setdefault(sha256, {})["score"] = aggregate
+        self.artifact_records[sha256]["metrics"] = dict(sample.metrics or {})
+        self.no_progress_streak = 0
+        self._write_result()
+
+
+__all__ = [
+    "StreamingBudgetProxy",
+    "TaskBundle",
+    "TaskBundleError",
+    "extract_task_bundle",
+    "stage_workspace",
+    "sync_parent_to_workspace",
+    "mirror_archive",
+    "EvaluationSample",
+    "FrontierEvalTracker",
+]

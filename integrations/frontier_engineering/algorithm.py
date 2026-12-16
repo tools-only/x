@@ -19,6 +19,7 @@ from frontier_eval.algorithms.base import Algorithm
 from frontier_eval.tasks.base import Task
 
 
+_DEBUG_WFD = os.environ.get('HOST_SERVE_DEBUG') == '1'
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "integrations" / "frontier_engineering" / "runtime.ts"
 
@@ -709,6 +710,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
             evolution_timeout = self.cfg.algorithm.get("evolution_timeout", None if llm_timeout is None else max(float(llm_timeout), 300.0))
             attempts_remaining = max_candidate_attempts is None or attempted_iterations < max_candidate_attempts
             review_available = bool(attempts_remaining and evaluated_candidates < iterations and time.monotonic() - started_at < max_wall_seconds and allowed_evolution_layers and (budget is None or model_calls < budget))
+            if _DEBUG_WFD:
+                print('WFD algorithm', index, 'eval', evaluated_candidates, 'iter', iterations, 'att', attempted_iterations, 'mca', max_candidate_attempts, 'attempts_remaining', attempts_remaining, 'model_calls', model_calls, 'budget', budget, 'layers', allowed_evolution_layers, 'review_available', review_available, flush=True)
             evolution_payload = {"op": "evolve", "root": str(output), "task": context,
                                "default_evolution": default_evolution, "review_available": review_available,
                                "feedback": feedback, "code": candidate.read_text(encoding="utf-8"), "candidate_evidence": candidate_evidence, "history": _history_context(history),
@@ -762,11 +765,15 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 guards = {}
                 policy_evolution = None
             review_schedule = settled.get("review_schedule") or {"scheduled": False}
+            if _DEBUG_WFD:
+                print('WFD settled2', 'model_calls', model_calls, 'schedule', review_schedule, 'settled_keys', sorted(settled.keys()) if isinstance(settled, dict) else type(settled).__name__, flush=True)
             if evolution_schedule in {"events", "in_task"}:
                 with history.open("a", encoding="utf-8") as sink:
                     sink.write(json.dumps({"kind": "review_schedule", "after_iteration": index, **review_schedule}) + "\n")
                 evolution_payload["history"] = _history_context(history)
             evolution_payload["allow_consult"] = controls.get("allowConsult", True)
+            if _DEBUG_WFD:
+                print('WFD after-sched', review_schedule.get('scheduled'), flush=True)
             if not review_schedule["scheduled"]:
                 continue
             evolution_round = 0
@@ -776,6 +783,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 if evolution_payload["op"] == "evolve" and ((budget is not None and model_calls >= budget) or
                         (remaining_wall_ms() is not None and remaining_wall_ms() <= 0)):
                     break
+                if _DEBUG_WFD:
+                    print('WFD pre-invoke op', evolution_payload.get('op'), 'rem', evolution_payload.get('remaining_model_calls'), flush=True)
                 try:
                     evolution = await invoke(evolution_payload, model_env)
                 except RuntimeError as error:
@@ -793,6 +802,8 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     await invoke({**evolution_payload, "op": "settle",
                         "candidate_ids": [Path(entry["path"]).stem for entry in archive]}, model_env)
                     break
+                if _DEBUG_WFD:
+                    print('WFD evolution', type(evolution).__name__, list(evolution.keys()) if isinstance(evolution, dict) else evolution, flush=True)
                 if evolution_payload["op"] == "evolve":
                     calls, recorded_usage = account_attempt()
                     if evolution.get("error"):

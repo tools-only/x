@@ -334,10 +334,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         requests = []
         replies = iter([
             {"action": {"op": "reflect_component", "changes": [
-                {"op": "add", "kind": "skill", "name": "validate", "layer": "L3", "body": "Check the public result before submitting.", "summary": "Validate before submission"},
-                {"op": "add", "kind": "tool", "name": "identity", "body": "def identity(args): return args", "summary": "Return input"}]}},
+                {"op": "add", "kind": "skill", "name": "validate", "layer": "L3", "body": "Check the public result before submitting.", "summary": "Validate before submission", "rationale": "test fixture add of validate", "use_when": "test fixture uses validate", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "tool", "name": "identity", "body": "def identity(args): return args", "summary": "Return input", "rationale": "test fixture add of identity", "use_when": "test fixture uses identity", "expectation": "test fixture expects the change to apply"}]}},
             {"action": {"op": "read_component", "kind": "skill", "name": "validate"}},
-            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "skill", "name": "validate"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "skill", "name": "validate", "rationale": "test fixture retire of validate"}]}},
             {"action": {"op": "read_component", "kind": "skill", "name": "validate"}},
             {"code": "candidate"},
         ])
@@ -392,11 +392,11 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         "sandboxed workspace requires WSL on Windows")
     def test_reflected_tool_is_callable_and_retires_within_same_request(self):
         replies = iter([
-            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 1", "summary": "Increment input"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 1", "summary": "Increment input", "rationale": "test fixture add of increment", "use_when": "test fixture uses increment", "expectation": "test fixture expects the change to apply"}]}},
             {"action": {"op": "run_tool", "name": "increment", "args": {"value": 6}}},
-            {"action": {"op": "reflect_component", "changes": [{"op": "revise", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 2", "summary": "Increment by two"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "revise", "kind": "tool", "name": "increment", "body": "def increment(args): return args['value'] + 2", "summary": "Increment by two", "rationale": "test fixture revise of increment", "use_when": "test fixture uses increment", "expectation": "test fixture expects the change to apply"}]}},
             {"action": {"op": "python_eval", "code": "increment({'value': 6})"}},
-            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "tool", "name": "increment"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "tool", "name": "increment", "rationale": "test fixture retire of increment"}]}},
             {"action": {"op": "run_tool", "name": "increment", "args": {"value": 6}}},
             {"action": {"op": "python_eval", "code": "increment({'value': 6})"}},
             {"code": "candidate"},
@@ -434,11 +434,11 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_in_task_reflection_keeps_atomicity_and_carrier_permissions(self):
         replies = iter([
             {"action": {"op": "reflect_component", "changes": [
-                {"op": "add", "kind": "skill", "name": "partial", "body": "procedure", "summary": "procedure"},
-                {"op": "add", "kind": "skill", "name": "invalid", "body": "procedure"}]}},
+                {"op": "add", "kind": "skill", "name": "partial", "body": "procedure", "summary": "procedure", "rationale": "test fixture add of partial", "use_when": "test fixture uses partial", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "skill", "name": "invalid", "body": "procedure", "rationale": "test fixture add of invalid", "use_when": "test fixture uses invalid", "expectation": "test fixture expects the change to apply"}]}},
             {"action": {"op": "read_component", "kind": "skill", "name": "partial"}},
             {"action": {"op": "reflect_component", "changes": [
-                {"op": "add", "kind": "tool", "name": "blocked", "body": "def blocked(args): return args"}]}},
+                {"op": "add", "kind": "tool", "name": "blocked", "body": "def blocked(args): return args", "rationale": "test fixture add of blocked", "use_when": "test fixture uses blocked", "expectation": "test fixture expects the change to apply"}]}},
             {"code": "candidate"},
         ])
         class Handler(BaseHTTPRequestHandler):
@@ -470,9 +470,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_reflect_component_uses_next_request_context_and_records_lifecycle(self):
         replies = iter([
-            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "memory", "name": "note", "body": "remember this", "summary": "note", "layer": "L2"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "add", "kind": "memory", "name": "note", "body": "remember this", "summary": "note", "layer": "L2", "rationale": "test fixture add of note", "use_when": "test fixture uses note", "expectation": "test fixture expects the change to apply"}]}},
             {"code": "candidate"},
-            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "memory", "name": "note"}]}},
+            {"action": {"op": "reflect_component", "changes": [{"op": "retire", "kind": "memory", "name": "note", "rationale": "test fixture retire of note"}]}},
             {"code": "next candidate"},
             {"code": "final candidate"},
         ])
@@ -843,9 +843,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = [
             {"changes": [
                 {"op": "add", "kind": "tool", "name": "validate", "layer": "L3",
-                 "body": "def validate(args):\n return {'status':'counterexample','witness':'negative input disproves monotonicity'}"},
+                 "body": "def validate(args):\n return {'status':'counterexample','witness':'negative input disproves monotonicity'}", "rationale": "test fixture add of validate", "use_when": "test fixture uses validate", "expectation": "test fixture expects the change to apply"},
                 {"op": "add", "kind": "memory", "name": "claim", "layer": "L3", "body": "monotonicity hypothesis",
-                 "verify": {"valid": {"kind": "tool_check", "tool": "validate"}}}]},
+                 "verify": {"valid": {"kind": "tool_check", "tool": "validate"}}, "rationale": "test fixture add of claim", "use_when": "test fixture uses claim", "expectation": "test fixture expects the change to apply"}]},
             {"code": "candidate", "decision": "Excluded constant model because negative input failed"},
             {"code": "candidate2"},
         ]
@@ -1190,7 +1190,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             stop = {"stop": True, "reason": "plateau", "evidence": ["receipt#1"]}
             replies = iter(([{"stop": True, "reason": ""}, {"code": "1"}, stop] if phase == "propose" else
                 [{"changes": []}, {"code": "1"}, stop] if phase == "evolve" else
-                [{"changes": [{"op": "add", "kind": "orchestration", "name": "finish", "body": policy}]}, {"code": "1"}]))
+                [{"changes": [{"op": "add", "kind": "orchestration", "name": "finish", "body": policy, "rationale": "test fixture add of finish", "use_when": "test fixture uses finish", "expectation": "test fixture expects the change to apply"}]}, {"code": "1"}]))
             class Handler(BaseHTTPRequestHandler):
                 def do_POST(self):
                     requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -1419,7 +1419,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             {"action": {"op": "python_eval", "code": "scratch_value = 6\nscratch_value + 1"}},
             {"action": {"op": "python_eval", "code": '@tool(layer="L3")\ndef identity(args):\n    return args'}},
             {"action": {"op": "reflect_component", "changes": [
-                {"op": "add", "kind": "memory", "name": "note", "body": "claim", "summary": "claim"}]}},
+                {"op": "add", "kind": "memory", "name": "note", "body": "claim", "summary": "claim", "rationale": "test fixture add of note", "use_when": "test fixture uses note", "expectation": "test fixture expects the change to apply"}]}},
             {"action": {"op": "python_eval", "code": "scratch_value + 2"}},
             {"code": "candidate"},
         ])
@@ -2266,7 +2266,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_p1_tool_invocation_is_isolated_and_counted(self) -> None:
         replies = iter([
             {"changes": [{"op": "add", "kind": "tool", "name": "calculate",
-                "body": "def calculate(args):\n    return args['value'] * 2", "summary": "calculate", "layer": "L1"}]},
+                "body": "def calculate(args):\n    return args['value'] * 2", "summary": "calculate", "layer": "L1", "rationale": "test fixture add of calculate", "use_when": "test fixture uses calculate", "expectation": "test fixture expects the change to apply"}]},
             {"action": {"op": "run_tool", "name": "calculate", "args": {"value": 7}}},
             {"code": "14"},
         ])
@@ -2315,10 +2315,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_runtime_settlement_reads_consult_and_reasoning_projection(self) -> None:
         reasoning = "prior reasoning " * 1100
         replies = iter([
-            {"changes": [{"op": "add", "kind": "memory", "name": "hypothesis", "body": "keep interface", "summary": "test", "layer": "L2"}]},
+            {"changes": [{"op": "add", "kind": "memory", "name": "hypothesis", "body": "keep interface", "summary": "test", "layer": "L2", "rationale": "test fixture add of hypothesis", "use_when": "test fixture calls hypothesis", "expectation": "test fixture expects the path to work"}]},
             {"action": {"op": "read_component", "kind": "memory", "name": "hypothesis"}},
             {"code": "candidate 1"},
-            {"changes": [{"op": "add", "kind": "subagent", "name": "reviewer", "body": "Review independently", "summary": "test", "layer": "L4"}]},
+            {"changes": [{"op": "add", "kind": "subagent", "name": "reviewer", "body": "Review independently", "summary": "test", "layer": "L4", "rationale": "test fixture add of reviewer", "use_when": "test fixture calls reviewer", "expectation": "test fixture expects the path to work"}]},
             {"action": {"op": "consult", "name": "reviewer", "question": "What next?"}},
             None,
             {"changes": []},
@@ -2420,7 +2420,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         reasoning = "old reasoning " * 1100
         replies = iter([
             {"changes": [{"op": "add", "kind": "skill", "name": "review", "body": "Review the candidate",
-                "summary": "review", "layer": "L3"}]},
+                "summary": "review", "layer": "L3", "rationale": "test fixture add of review", "use_when": "test fixture uses review", "expectation": "test fixture expects the change to apply"}]},
             {"action": {"op": "read_component", "kind": "skill", "name": "review"}},
             {"action": {"op": "run_skill", "name": "review", "input": "Find an improvement"}},
             None,
@@ -2521,7 +2521,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = iter([
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"preserve validity","max_actions_per_pass":2,"no_progress_after":2}',
-                "summary": "two attempts per pass", "layer": "L5"}]},
+                "summary": "two attempts per pass", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"code": initial.read_text(encoding="utf-8")},
             {"changes": []},
             {"code": initial.read_text(encoding="utf-8")},
@@ -2593,7 +2593,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             {"action": {"op": "python_eval", "code": "persisted = 11"}},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"improve score","max_actions_per_pass":2,"no_progress_after":2}',
-                "summary": "two evaluations per pass", "layer": "L5"}]},
+                "summary": "two evaluations per pass", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"action": {"op": "python_eval", "code": "from pathlib import Path\nPath('/scratch/final.py').write_bytes(bytes([50,13,10]))\npersisted + 1"}},
             {"code": "1"},
             {"changes": []},
@@ -2791,7 +2791,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = iter([
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"improve score","max_actions_per_pass":2,"no_progress_after":2}',
-                "summary": "two evaluations per pass", "layer": "L5"}]},
+                "summary": "two evaluations per pass", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"code": "1"},
             {"changes": []},
             {"code": "2"},
@@ -2848,11 +2848,11 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_strategy_and_loop_revisions_reach_later_candidates(self) -> None:
         replies = iter([
             {"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-                "body": "Test one change and preserve the public interface", "summary": "candidate strategy", "layer": "L4"}]},
+                "body": "Test one change and preserve the public interface", "summary": "candidate strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}]},
             {"code": "candidate one"},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return ctx.submit((await ctx.step()).value); } // test a different bottleneck',
-                "summary": "reframe the next pass", "layer": "L5"}]},
+                "summary": "reframe the next pass", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"code": "candidate two"},
         ])
         prompts: list[str] = []
@@ -2908,7 +2908,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_evolution_infers_tool_layer_when_full_arm_allows_it(self) -> None:
         replies = iter([{"changes": [{"op": "add", "kind": "tool", "name": "sample_count",
-            "body": "def sample_count(args):\n    return len(args['samples'])", "summary": "Count samples"}]}])
+            "body": "def sample_count(args):\n    return len(args['samples'])", "summary": "Count samples", "rationale": "test fixture add of sample_count", "use_when": "test fixture uses sample_count", "expectation": "test fixture expects the change to apply"}]}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -2946,7 +2946,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_evolution_arm_blocks_disallowed_layer_before_publication(self) -> None:
         replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-            "body": "try another path", "summary": "strategy", "layer": "L4"}]}])
+            "body": "try another path", "summary": "strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}]}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -3057,12 +3057,12 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_evolution_allows_cross_layer_carrier_combinations(self) -> None:
         replies = iter([
             {"changes": [
-                {"op": "add", "kind": "tool", "name": "surrogate_check", "body": "def surrogate_check(args):\n    return args", "summary": "L3 tool", "layer": "L3"},
-                {"op": "add", "kind": "tool", "name": "search_planner", "body": "def search_planner(args):\n    return args", "summary": "L4 tool", "layer": "L4"},
-                {"op": "add", "kind": "memory", "name": "search_policy", "body": "Vary one parameter per trial.", "summary": "L4 memory", "layer": "L4"},
-                {"op": "add", "kind": "prompt", "name": "meta_rhythm", "body": "Stop narrowing when score plateaus.", "summary": "L5 prompt", "layer": "L5"},
+                {"op": "add", "kind": "tool", "name": "surrogate_check", "body": "def surrogate_check(args):\n    return args", "summary": "L3 tool", "layer": "L3", "rationale": "test fixture add of surrogate_check", "use_when": "test fixture uses surrogate_check", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "tool", "name": "search_planner", "body": "def search_planner(args):\n    return args", "summary": "L4 tool", "layer": "L4", "rationale": "test fixture add of search_planner", "use_when": "test fixture uses search_planner", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "memory", "name": "search_policy", "body": "Vary one parameter per trial.", "summary": "L4 memory", "layer": "L4", "rationale": "test fixture add of search_policy", "use_when": "test fixture uses search_policy", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "prompt", "name": "meta_rhythm", "body": "Stop narrowing when score plateaus.", "summary": "L5 prompt", "layer": "L5", "rationale": "test fixture add of meta_rhythm", "use_when": "test fixture uses meta_rhythm", "expectation": "test fixture expects the change to apply"},
             ]},
-            {"changes": [{"op": "add", "kind": "tool", "name": "blocked_tool", "body": "def blocked_tool(args):\n    return args", "summary": "blocked", "layer": "L1"}]},
+            {"changes": [{"op": "add", "kind": "tool", "name": "blocked_tool", "body": "def blocked_tool(args):\n    return args", "summary": "blocked", "layer": "L1", "rationale": "test fixture add of blocked_tool", "use_when": "test fixture calls blocked_tool", "expectation": "test fixture expects the path to work"}]},
         ])
 
         class Handler(BaseHTTPRequestHandler):
@@ -3122,7 +3122,7 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         prompts: list[str] = []
         replies = iter([
             {"changes": [{"op": "add", "kind": "subagent", "name": "reviewer",
-                "body": "Review hypotheses independently", "summary": "review", "layer": "L4"}]},
+                "body": "Review hypotheses independently", "summary": "review", "layer": "L4", "rationale": "test fixture add of reviewer", "use_when": "test fixture uses reviewer", "expectation": "test fixture expects the change to apply"}]},
             {"action": {"op": "consult", "name": "reviewer", "question": "First hypothesis?"}},
             None,
             {"action": {"op": "consult", "name": "reviewer", "question": "Second hypothesis?"}},
@@ -3188,11 +3188,11 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
         replies = iter([
             {"changes": [{"op": "add", "kind": "memory", "name": "strategy", "body": "Check the next candidate",
-                "summary": "strategy", "layer": "L4"}]},
+                "summary": "strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}]},
             {"code": "1"},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"test a new path","mode":"REFRAME","max_actions_per_pass":2}',
-                "summary": "change cadence", "layer": "L5"}]},
+                "summary": "change cadence", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"code": "2"},
             {"changes": []},
             {"code": "3"},
@@ -3253,10 +3253,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_evolution_can_publish_l4_and_l5_together(self) -> None:
         replies = iter([{"changes": [
             {"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
-                "summary": "strategy", "layer": "L4"},
+                "summary": "strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"},
             {"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"test a smaller input","mode":"REFRAME"}',
-                "summary": "reframe", "layer": "L5"}]}, {"code": "candidate"}])
+                "summary": "reframe", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]}, {"code": "candidate"}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -3301,9 +3301,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
     def test_invalid_second_change_does_not_publish_first(self) -> None:
         replies = iter([{"changes": [
             {"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
-                "summary": "strategy", "layer": "L4"},
+                "summary": "strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"},
             {"op": "add", "kind": "memory", "name": "Invalid Name", "body": "bad",
-                "summary": "bad", "layer": "L4"}]}])
+                "summary": "bad", "layer": "L4", "rationale": "test fixture add of Invalid Name", "use_when": "test fixture uses Invalid Name", "expectation": "test fixture expects the change to apply"}]}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -3341,9 +3341,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
             thread.join()
 
     def test_evolution_format_feedback_recovers_within_shared_budget(self) -> None:
-        replies = iter([{"changes": [{"op": "add", "kind": "L2", "name": "strategy"}]},
+        replies = iter([{"changes": [{"op": "add", "kind": "L2", "name": "strategy", "rationale": "test fixture add of strategy", "use_when": "test fixture calls strategy", "expectation": "test fixture expects the path to work"}]},
             {"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-                "body": "compare the next result", "summary": "retain evidence", "layer": "L2"}]}])
+                "body": "compare the next result", "summary": "retain evidence", "layer": "L2", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}]}])
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -3392,10 +3392,10 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
         replies = iter([
             {"changes": [{"op": "add", "kind": "memory", "name": "strategy", "body": "test a smaller input",
-                "summary": "strategy", "layer": "L4"}], "continue": True},
+                "summary": "strategy", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
                 "body": '{"goal":"test a smaller input","mode":"REFRAME"}',
-                "summary": "reframe", "layer": "L5"}]},
+                "summary": "reframe", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]},
             {"code": "1"},
         ])
 
@@ -3449,8 +3449,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
 
     def test_evolution_batch_failure_preserves_previous_heads(self) -> None:
         replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-            "body": "use evidence", "layer": "L4"}, {"op": "add", "kind": "orchestration",
-            "name": "current", "body": "", "layer": "L5"}]}])
+            "body": "use evidence", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}, {"op": "add", "kind": "orchestration",
+            "name": "current", "body": "", "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}]}])
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -3497,9 +3497,9 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         from integrations.frontier_engineering.algorithm import CognitiveHarnessAlgorithm
 
         replies = iter([{"changes": [{"op": "add", "kind": "memory", "name": "strategy",
-            "body": "test another route", "layer": "L4"}], "continue": True},
+            "body": "test another route", "layer": "L4", "rationale": "test fixture add of strategy", "use_when": "test fixture uses strategy", "expectation": "test fixture expects the change to apply"}], "continue": True},
             {"changes": [{"op": "add", "kind": "orchestration", "name": "current",
-                "body": '{"goal":"new route","mode":"REFRAME"}', "layer": "L5"}], "continue": True},
+                "body": '{"goal":"new route","mode":"REFRAME"}', "layer": "L5", "rationale": "test fixture add of current", "use_when": "test fixture uses current", "expectation": "test fixture expects the change to apply"}], "continue": True},
             {"changes": []}, {"code": "1"}])
 
         class Handler(BaseHTTPRequestHandler):
@@ -3630,8 +3630,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = iter([
             {"finish_reason": "stop", "message": {"content": json.dumps({"code": "base_1"})}},
             {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [
-                {"op": "add", "kind": "tool", "name": "my_tool", "body": 'def my_tool(args):\n    return {"ok": True}', "summary": "Validate candidate fast", "layer": "L4"},
-                {"op": "add", "kind": "skill", "name": "my_skill", "body": "Run checks carefully.", "summary": "Check before submit", "layer": "L3"},
+                {"op": "add", "kind": "tool", "name": "my_tool", "body": 'def my_tool(args):\n    return {"ok": True}', "summary": "Validate candidate fast", "layer": "L4", "rationale": "test fixture add of my_tool", "use_when": "test fixture uses my_tool", "expectation": "test fixture expects the change to apply"},
+                {"op": "add", "kind": "skill", "name": "my_skill", "body": "Run checks carefully.", "summary": "Check before submit", "layer": "L3", "rationale": "test fixture add of my_skill", "use_when": "test fixture uses my_skill", "expectation": "test fixture expects the change to apply"},
             ]})}},
             {"finish_reason": "stop", "message": {"content": json.dumps({"code": "base_2"})}},
         ])
@@ -3693,8 +3693,8 @@ class FrontierCognitiveAdapterTest(unittest.TestCase):
         replies = iter([
             {"finish_reason": "stop", "message": {"content": json.dumps({"action": {"op": "python_eval", "code": '@tool(layer="L4", role="checker")\ndef guard(args):\n    return {"ok": "bad" not in args["code"], "error": "rejected bad"}'}})}},
             {"finish_reason": "stop", "message": {"content": json.dumps({"code": "good"})}},
-            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "add", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"}}};}'}]})}},
-            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "revise", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"},controls:{precheckTools:[]}}};}'}]})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "add", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"}}};}', "rationale": "test fixture add of policy", "use_when": "test fixture uses policy", "expectation": "test fixture expects the change to apply"}]})}},
+            {"finish_reason": "stop", "message": {"content": json.dumps({"changes": [{"op": "revise", "kind": "orchestration", "name": "policy", "layer": "L5", "body": '// loop-policy-ts-v1\nimport type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";\nexport function initialState(){return null;}\nexport function reduce(_event:LoopEvent,state:null,_view:LoopView):PolicyResult{return {state,policy:{use:{},flow:{onSettle:"inherit"},controls:{precheckTools:[]}}};}', "rationale": "test fixture revise of policy", "use_when": "test fixture uses policy", "expectation": "test fixture expects the change to apply"}]})}},
         ])
 
         class Handler(BaseHTTPRequestHandler):

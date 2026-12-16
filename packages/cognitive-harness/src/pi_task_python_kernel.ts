@@ -39,7 +39,7 @@ export class PythonKernel {
   /** Why the last kernel ended. */
   lastExit?: string;
 
-  constructor(private program: ValidatedTaskPythonProgram, private launch?: { command: string; args: string[]; check(): void }, private enforceTransportLimits = false) {}
+  constructor(private program: ValidatedTaskPythonProgram, private launch?: { command: string; args: string[]; check(): void }, private enforceTransportLimits = false, private cwd?: string) {}
 
   get alive() { return Boolean(this.child); }
 
@@ -50,7 +50,7 @@ export class PythonKernel {
     if (this.ready) return this.ready;
     if (this.launch) this.launch.check();
     else assertTaskPythonRuntimeAvailable(this.program.runtime);
-    const child = spawn(this.launch?.command ?? "python", this.launch?.args ?? ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false });
+    const child = spawn(this.launch?.command ?? "python", this.launch?.args ?? ["-I", host], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, ...(this.cwd ? { cwd: this.cwd } : {}) });
     this.child = child;
     this.stopping = undefined;
     const ready = new Promise<{ compile_ms?: number }>((resolve, reject) => {
