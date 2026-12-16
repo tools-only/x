@@ -135,6 +135,48 @@ test("session effort stays fixed across requests even when a later host request 
   } finally { server.close(); }
 });
 
+test("first explicit host effort locks after an unspecified default-free request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "late-initial-effort-"));
+  const efforts: Array<string | undefined> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    efforts.push(JSON.parse(body).reasoning_effort);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: efforts.length === 1 ? '{"changes":[]}' : '{"code":"return 1"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "Improve", history: "", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    assert.equal((await invokeRuntime({ ...base, op: "evolve" })).runtime_error, undefined);
+    assert.equal(JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8")).sessionReasoningEffort, undefined);
+    assert.equal((await invokeRuntime({ ...base, op: "propose", code: "return 0", reasoning_effort: "low" })).runtime_error, undefined);
+    assert.equal((await invokeRuntime({ ...base, op: "propose", code: "return 0", reasoning_effort: "high" })).runtime_error, undefined);
+    assert.deepEqual(efforts, [undefined, "low", "low"]);
+  } finally { server.close(); }
+});
+
+test("profile default locks before a later conflicting host effort", async () => {
+  const root = mkdtempSync(join(tmpdir(), "profile-initial-effort-"));
+  const efforts: Array<string | undefined> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    efforts.push(JSON.parse(body).reasoning_effort);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"return 1"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, op: "propose", task: "Improve", code: "return 0", history: "", model: "glm-5.3-flash",
+      max_tokens: 256, remaining_model_calls: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    assert.equal((await invokeRuntime(base)).runtime_error, undefined);
+    assert.equal((await invokeRuntime({ ...base, reasoning_effort: "high" })).runtime_error, undefined);
+    assert.deepEqual(efforts, ["low", "low"]);
+  } finally { server.close(); }
+});
+
 test("settle defers a blind consult and puts its diagnostic before the evolve briefing", async () => {
   const root = mkdtempSync(join(tmpdir(), "deferred-consult-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
@@ -2011,7 +2053,9 @@ test("propose deduplicates latest feedback, truncates default workflow boilerpla
     assert.doesNotMatch(wfHeadPart, /export async function solveStep/);
     const peJson = JSON.parse(userText.split("process_evidence:\n")[1]!);
     assert.equal(peJson.recent_actions[0].output.length, 160);
-    assert.equal(peJson.component_outcomes, undefined);
+    assert.ok(Array.isArray(peJson.component_outcomes));
+    assert.ok(peJson.component_outcomes.length <= 6);
+    assert.equal(peJson.component_outcomes.length, 0);
     assert.equal(peJson.recent, undefined);
   } finally {
     server.close();

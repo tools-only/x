@@ -26,7 +26,7 @@ import { pageProcessEvidence, associateComponentOutcomes } from "../process_evid
 import { FactLedger } from "../fact_ledger.ts";
 import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
-import { parseUnsupportedReasoningEffortError, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
+import { parseUnsupportedReasoningEffortError, resolveModelReasoningProfile, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
 import { workflowBudgetMs } from "./workflow_runtime.ts";
 import { formatMetadataSchemaHint } from "./evolution_gate.ts";
 
@@ -508,10 +508,11 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
   contextTokensPerByte?: number;
   sessionReasoningEffort?: { requested?: string };
   modelReasoningOverrides?: Record<string, RuntimeReasoningOverride>; } : {};
-// Lock the first model-bearing request's host effort for this session. An absent host
-// setting is itself a choice: subsequent requests still use the model's initial default.
+// Freeze an actual initial host setting or model-profile default, not an empty
+// placeholder: a model with no default can still accept the first explicit host value.
 if ((request.op === "propose" || request.op === "evolve") && !state.sessionReasoningEffort) {
-  state.sessionReasoningEffort = request.reasoning_effort === undefined ? {} : { requested: request.reasoning_effort };
+  const initialEffort = request.reasoning_effort ?? resolveModelReasoningProfile(request.model).defaultEffort[request.op];
+  if (initialEffort) state.sessionReasoningEffort = { requested: initialEffort };
 }
 const requestId = randomUUID();
 if (request.op === "settle" && request.model_failure) {
@@ -1424,6 +1425,7 @@ if (latestFailure && request.op === "propose") {
 }
 if (evidenceEnabled) user += `\n\nprocess_evidence:\n${JSON.stringify(request.op === "evolve" ? evidenceIndex : {
   sources: evidenceIndex.sources,
+  component_outcomes: evidenceIndex.component_outcomes,
   recent_actions: evidenceIndex.recent_actions,
   recent_failures: evidenceIndex.recent_failures,
 })}`;
