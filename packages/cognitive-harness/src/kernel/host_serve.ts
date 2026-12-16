@@ -319,6 +319,24 @@ const outputTokenLimit = request.max_tokens ?? Infinity;
 const componentLimits = { limits: { memory: null, skill: null, prompt: null, subagent: null, tool: null, orchestration: null } };
 let components = new LayeredComponents(join(request.root, "harness", "components"), componentLimits);
 const pythonWorkspace = request.python_workspace === true;
+const pythonWasi = request.python_wasi === true;
+const workspaceKernel = pythonWorkspace || pythonWasi;
+let legacySandboxReady: boolean | undefined;
+const legacySandboxAvailable = () => {
+  if (legacySandboxReady !== undefined) return legacySandboxReady;
+  if (process.platform === "linux") {
+    legacySandboxReady = spawnSync("bwrap", ["--version"], { encoding: "utf8", timeout: 3000, windowsHide: true }).status === 0;
+  } else if (process.platform === "win32" && options.wslDistro) {
+    legacySandboxReady = spawnSync("wsl.exe", ["-d", options.wslDistro, "--", "bwrap", "--version"],
+      { encoding: "utf8", timeout: 5000, windowsHide: true }).status === 0;
+  } else {
+    legacySandboxReady = false;
+  }
+  return legacySandboxReady;
+};
+const isolatedPythonFailure = () => `isolated Python unavailable: ${process.platform === "win32" && !options.wslDistro
+  ? "no native Windows sandbox is configured; set HARNESS_WINDOWS_SANDBOX and HARNESS_WINDOWS_PYTHON, configure wslDistro, or enable python_wasi"
+  : "bwrap is not available; enable python_wasi or install a supported sandbox"}`;
 const getWorkspace = () => {
   let workspace = workspaces.get(request.root);
   if (!workspace) {
@@ -400,20 +418,25 @@ if data.get('workspace'):
  imports=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom))]
 exec(compile(ast.Module(body=imports+functions,type_ignores=[]),'<agent-tool>','exec'),namespace)
 print(json.dumps(namespace[name](data['args']),default=str))`;
+function runLegacyBwrapTool(item: Component, name: string, args: unknown) {
+  if (!legacySandboxAvailable()) throw Error(isolatedPythonFailure());
+  const sandbox = ["--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--", "/usr/bin/python3", "-I", "-c", toolRunner];
+  const distro = process.platform === "win32" ? options.wslDistro : undefined;
+  return spawnSync(distro ? "wsl.exe" : "bwrap", distro ? ["-d", distro, "--", "bwrap", ...sandbox] : sandbox,
+    { input: JSON.stringify({ source: item.body, name, workspace: item._host?.auto_scope?.workspace === true, args }),
+      encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
+      env: { PATH: "/usr/bin:/bin", HOME: "/tmp" } });
+}
 async function runAutomaticTool(item: Component, args: unknown): Promise<unknown> {
-  if (pythonWorkspace) {
+  if (workspaceKernel) {
     const result = (await getWorkspace().kernel.run({ invoke: { name: item.name, source: item.body, args } },
       async () => ({ error: "host access disabled during automatic checks" }))).result;
     if (result.error) throw Error(result.error);
     return result.value;
   }
-  const sandbox = ["--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/usr", "/usr",
-    "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--", "/usr/bin/python3", "-I", "-c", toolRunner];
-  const distro = process.platform === "win32" ? options.wslDistro : undefined;
-  const run = spawnSync(distro ? "wsl.exe" : "bwrap", distro ? ["-d", distro, "--", "bwrap", ...sandbox] : sandbox,
-    { input: JSON.stringify({ source: item.body, name: item.name, workspace: item._host?.auto_scope?.workspace === true, args }),
-      encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true });
+  const run = runLegacyBwrapTool(item, item.name, args);
   if (run.status !== 0) throw Error(String(run.error ?? run.stderr).slice(0, 500));
   return JSON.parse(run.stdout);
 }
@@ -467,13 +490,13 @@ if (request.op === "precheck") {
     { unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck",
       payload: { component: item, valid: !error, intervention: false, changed_action: Boolean(error), error: error || undefined } }]);
     components.recordInvocation("tool", name, 0, 0, { ok: !error, witness: error || undefined });
-    const check = { kind: "tool", name, version: item.version, hash: item.hash, requestId, proposalRequestId: request.process_request_id, ok: !error, elapsed_ms: Date.now() - checkStarted, error: error || undefined };
+    const check = { kind: "tool", name, version: item.version, hash: item.hash, requestId, proposalRequestId: request.process_request_id, ok: !error, elapsed_ms: Date.now() - checkStarted, error: error || undefined, trigger: automatic ? "automatic" : "requested", via: "precheck" };
     checks.push(check);
     appendFileSync(join(request.root, "harness", "model-trace.jsonl"), JSON.stringify({ kind: "precheck", ...check }) + "\n");
     if (error) break;
   }
   evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { valid: !error, error, checks, proposalRequestId: request.process_request_id, ...(workflowVerifiedNames.size ? { skipped_workflow_verified: [...workflowVerifiedNames] } : {}) } }]);
-  process.stdout.write(JSON.stringify({ error, checks, precheck_request_id: requestId, ...(workflowVerifiedNames.size ? { skipped_workflow_verified: [...workflowVerifiedNames] } : {}) }));
+  process.stdout.write(JSON.stringify({ error, checks, automatic, precheck_request_id: requestId, ...(workflowVerifiedNames.size ? { skipped_workflow_verified: [...workflowVerifiedNames] } : {}) }));
   return;
 }
 const statePath = join(request.root, "harness", "runtime-state.json");
@@ -614,6 +637,49 @@ let modelCalls = 0;
 let consults = 0;
 let projectedChars = 0;
 const usage: unknown[] = [];
+type UsageTotals = { calls: number; prompt_tokens: number | null; completion_tokens: number | null; total_tokens: number | null };
+type NormalizedUsage = { prompt_tokens: number | null; completion_tokens: number | null; total_tokens: number | null };
+const actorUsages: Record<"parent" | "child", NormalizedUsage[]> = { parent: [], child: [] };
+function normalizeUsage(value: unknown): NormalizedUsage | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const metric = (...keys: string[]) => {
+    for (const key of keys) {
+      const candidate = record[key];
+      if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate;
+    }
+    return null;
+  };
+  const prompt = metric("prompt_tokens", "input_tokens");
+  const completion = metric("completion_tokens", "output_tokens");
+  let total = metric("total_tokens");
+  if (total === null && prompt !== null && completion !== null) total = prompt + completion;
+  if (prompt === null && completion === null && total === null) return null;
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total };
+}
+function recordModelUsage(scope: string, value: unknown) {
+  usage.push(value);
+  recordProcess({ type: "usage", call: modelCalls, scope, usage: value ?? null });
+  const normalized = normalizeUsage(value);
+  if (normalized) actorUsages[scope === "consult" ? "child" : "parent"].push(normalized);
+}
+function costSummary(actor: "parent" | "child"): UsageTotals | null {
+  const entries = actorUsages[actor];
+  if (!entries.length) return null;
+  const sum = (key: keyof NormalizedUsage) => entries.some(entry => entry[key] !== null)
+    ? entries.reduce((total, entry) => total + (entry[key] ?? 0), 0) : null;
+  return { calls: entries.length, prompt_tokens: sum("prompt_tokens"), completion_tokens: sum("completion_tokens"), total_tokens: sum("total_tokens") };
+}
+const autoAttached: Array<Record<string, unknown>> = [];
+const autoAttachedSeen = new Set<string>();
+function recordAutoAttached(kind: Kind, item: Component, trigger: string) {
+  const key = `${kind}/${item.name}@v${item.version}`;
+  if (autoAttachedSeen.has(key)) return;
+  autoAttachedSeen.add(key);
+  const ref = { kind, name: item.name, version: item.version, hash: item.hash };
+  autoAttached.push({ ...ref, trigger, used: false });
+  recordProcess({ type: "component_auto", trigger, via: trigger, component: ref, ok: true });
+}
 if (request.op !== "settle" && request.op !== "refresh_policy") writeFileSync(attemptPath, JSON.stringify({ model_calls: 0, usage }));
 let settlement = state.settlement;
 if (prime.p3 && request.op !== "propose" && request.op !== "refresh_policy" && request.feedback && Number(request.pass_result?.pass ?? -1) !== state.pass) {
@@ -941,8 +1007,8 @@ const allowedActionOps = [
   "reflect_component",
   ...(evidenceEnabled ? ["read_process_evidence"] : []),
   ...(readableKinds.length ? ["read_component"] : []),
-  ...(request.op === "propose" && carrierEnabled("tool") ? ["run_tool"] : []),
-  ...(pythonWorkspace && carrierEnabled("tool") ? ["python_eval", ...(request.python_wasi !== true ? ["run_process"] : [])] : []),
+  ...(request.op === "propose" && carrierEnabled("tool") && (workspaceKernel || legacySandboxAvailable()) ? ["run_tool"] : []),
+  ...(pythonWorkspace && carrierEnabled("tool") ? ["python_eval", ...(pythonWasi !== true ? ["run_process"] : [])] : []),
   ...(request.op === "propose" && carrierEnabled("skill") ? ["run_skill"] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false ? ["consult"] : []),
 ];
@@ -952,9 +1018,9 @@ const actionExamples = [
   ...(readableKinds.length ? [`Read an active component by kind (${readableKinds.join(", ")}) and name: ${JSON.stringify({
     action: { op: "read_component", kind: readableKinds[0], name: "component_name" },
   })}.`] : []),
-  ...(request.op === "propose" && carrierEnabled("tool")
+  ...(request.op === "propose" && carrierEnabled("tool") && (workspaceKernel || legacySandboxAvailable())
     ? ['Run a tool for a calculation: {"action":{"op":"run_tool","name":"sample_count","args":{"samples":[10,20]}}}.'] : []),
-  ...(pythonWorkspace && carrierEnabled("tool") && request.python_wasi !== true && processPolicy.executables.length
+  ...(pythonWorkspace && carrierEnabled("tool") && pythonWasi !== true && processPolicy.executables.length
     ? [`Run a program in the same isolated /scratch workspace: {"action":{"op":"run_process","argv":[${JSON.stringify(processPolicy.executables[0])},"-O2","/scratch/candidate.cpp","-o","/scratch/candidate"],"timeout_ms":${processPolicy.maxTimeoutMs}}}. Pass argv as an array, without a shell. ${processPolicy.promptHint} stdout, stderr and exit code return in the receipt.`] : []),
   ...(request.op === "propose" && carrierEnabled("skill")
     ? [`Apply a published skill directly (0 extra model calls): {"action":{"op":"run_skill","name":"skill_name"}} (returns its procedure for this turn; add "input":"..." only when you want a focused subcall).`] : []),
@@ -987,8 +1053,8 @@ const decisionFacts = [
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
   `remaining_local_actions=${plannedActionTurns}`,
   `submit_chances=${request.op === "propose" ? 1 : 0}`,
-  `parent_cost=null`,
-  `child_cost=null`,
+  `parent_cost=${JSON.stringify(costSummary("parent"))}`,
+  `child_cost=${JSON.stringify(costSummary("child"))}`,
   `completion_verified=${objectiveCompletion.verified} (${objectiveCompletion.reason})`,
 ].join("; ");
 const evolutionCooperation = allowedLayers.length > 0 && allowedCarriers.length > 0
@@ -1081,8 +1147,8 @@ function buildContextReport(): Record<string, unknown> {
     budgets: {
       remainingModelCalls: request.remaining_model_calls === null ? null : Math.max(0, (request.remaining_model_calls ?? 1) - modelCalls),
       remainingWallSeconds: reportWallRemainingSeconds(),
-      parentCost: null,
-      childCost: null,
+      parentCost: costSummary("parent"),
+      childCost: costSummary("child"),
       submitChances: request.op === "propose" ? 1 : 0,
     },
     projectedChars,
@@ -1399,8 +1465,8 @@ const proposeSessionProgress = [
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
   `remaining_local_actions=${plannedActionTurns}`,
   `submit_chances=1`,
-  `parent_cost=null`,
-  `child_cost=null`,
+  `parent_cost=${JSON.stringify(costSummary("parent"))}`,
+  `child_cost=${JSON.stringify(costSummary("child"))}`,
   ...(sameArtifactFeedback && typeof sameArtifactFeedback.observations === "number" && sameArtifactFeedback.observations >= 2
     ? [`same_artifact_scores=${JSON.stringify(sameArtifactFeedback)}`] : []),
   ...proposeExtraFacts,
@@ -1458,7 +1524,7 @@ const thinkingGuidance = request.op === "evolve"
   : request.seed_method_skill === false
     ? "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; use python_eval or available tools early for small checks, then submit the candidate."
     : "Keep internal thinking concise and decisive. Do not hand-simulate large algorithms or compute constants in thought; obtain evidence for small verified steps, then commit cleanly. Carry key hypotheses, excluded alternatives, and the next expected result in one or two visible sentences or in memory, skills, or tools.";
-const systemMessage = { role: "system", content: `${pythonWorkspace && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
+const systemMessage = { role: "system", content: `${workspaceKernel && carrierEnabled("tool") ? options.workspaceInstructions : ""}${system}${allowAgentStop ? '\nYou may end the whole search with {"stop":true,"reason":"...","evidence":["reference"]} instead of a candidate or changes. This differs from ending only this review.' : ""}\n${thinkingGuidance}` };
 // Preserve cycle_id and settled_content across projectServeHistory (whose own output strips them)
 // so compactPriorMessages compacts older turns cleanly without evicting prior cycles.
 const priorMessages = compactPriorMessages(
@@ -1834,10 +1900,7 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
         const firstChoice = first?.choices?.[0];
         if (firstChoice && !(scope === "consult" && firstChoice.message?.tool_calls?.length) && firstChoice.finish_reason !== "length" && firstChoice.finish_reason !== "reasoning_budget"
             && (firstChoice.message?.content === "" || firstChoice.message?.content == null)) {
-          if (first?.usage !== undefined) {
-            usage.push(first.usage);
-            recordProcess({ type: "usage", call: modelCalls, scope, usage: first.usage });
-          }
+          if (first?.usage !== undefined) recordModelUsage(scope, first.usage);
           compactCurrent(Math.max(256, Math.floor(inputBytes / 12)));
           inputBytes = estimateInputBytes(providerInput);
           inputEstimate = Math.ceil(inputBytes * tokensPerByte) + 8 * providerInput.length;
@@ -1879,8 +1942,7 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
   if (scope === "propose") for (const item of promptComponents)
     evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "task", kind: "receipt",
       payload: { component: item, intervention: true, injected: true } }]);
-  usage.push(reply.usage);
-  recordProcess({ type: "usage", call: modelCalls, scope, usage: reply.usage ?? null });
+  recordModelUsage(scope, reply.usage);
   const promptTokens = (reply.usage as { prompt_tokens?: unknown } | undefined)?.prompt_tokens;
   if (typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens > 0 && inputBytes > 0)
     state.contextTokensPerByte = Math.max(state.contextTokensPerByte ?? 0, promptTokens / inputBytes * 1.01);
@@ -2577,7 +2639,7 @@ async function executeModelTurnLoop(): Promise<void> {
     else if (item._host?.auto_scope?.role === "checker" && typeof (action.args as Record<string, unknown>).code !== "string")
       receipt = { error: `checker expects args.code to be a string.${options.checkerInputHint?.(request, name) ?? ""}` };
     else {
-      if (pythonWorkspace) {
+      if (workspaceKernel) {
         try {
           const outcome = await getWorkspace().kernel.run({ invoke: { name, source: item.body, args: action.args } }, async () => ({ error: "unsupported workspace request" }));
           const error = outcome.result.error;
@@ -2591,14 +2653,12 @@ async function executeModelTurnLoop(): Promise<void> {
           components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: false, witness: String(error) });
           recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: false, error: String(error) });
         }
+      } else if (!legacySandboxAvailable()) {
+        receipt = { error: isolatedPythonFailure() };
+        components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: false, witness: isolatedPythonFailure() });
+        recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: false, error: isolatedPythonFailure() });
       } else {
-        const run = spawnSync("bwrap", ["--unshare-net", "--die-with-parent", "--ro-bind", "/usr", "/usr",
-          "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
-          "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--",
-          "/usr/bin/python3", "-I", "-c", toolRunner], {
-          input: JSON.stringify({ source: item.body, name, workspace: item._host?.auto_scope?.workspace === true, args: action.args }), encoding: "utf8", timeout: 5000,
-          maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },
-        });
+        const run = runLegacyBwrapTool(item, name, action.args);
         let value: unknown;
         let failure = run.status === 0 ? "" : (run.stderr || String(run.error || `exit ${run.status}`)).slice(0, 500);
         if (!failure) {
@@ -2613,7 +2673,7 @@ async function executeModelTurnLoop(): Promise<void> {
       if (ok) used.push(`tool/${name}@v${item.version}`);
       recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok });
     }
-  } else if (action.op === "run_process" && pythonWorkspace && request.python_wasi !== true && carrierEnabled("tool")) {
+  } else if (action.op === "run_process" && pythonWorkspace && !pythonWasi && carrierEnabled("tool")) {
     const argv = action.argv;
     const requestedTimeout = action.timeout_ms;
     const requestedStdin = action.stdin;
@@ -2755,14 +2815,18 @@ if (useProposeWorkflow) {
         const extraBlocks: string[] = [];
         for (const sName of stepOpts.skills ?? []) {
           const item = components.current("skill", sName);
-          if (item && admitted(item) && !matchedSkillSet.has(`skill/${item.name}`)) {
-            components.recordRead("skill", item.name, 0, Number(state.pass ?? 0));
-            extraBlocks.push(`[WORKFLOW-MOUNTED ${item.layer ?? "L3"} skill/${item.name} v${item.version}]\n${item.body}`);
+          if (item && admitted(item)) {
+            recordAutoAttached("skill", item, "workflow_step");
+            if (!matchedSkillSet.has(`skill/${item.name}`)) {
+              components.recordRead("skill", item.name, 0, Number(state.pass ?? 0));
+              extraBlocks.push(`[WORKFLOW-MOUNTED ${item.layer ?? "L3"} skill/${item.name} v${item.version}]\n${item.body}`);
+            }
           }
         }
         for (const pName of stepOpts.prompts ?? []) {
           const item = components.current("prompt", pName);
           if (item && admitted(item) && !selected.some(s => s.kind === "prompt" && s.name === item.name)) {
+            recordAutoAttached("prompt", item, "workflow_step");
             extraBlocks.push(`[WORKFLOW-MOUNTED L3 prompt/${item.name} v${item.version}]\n${item.body}`);
           }
         }
@@ -2770,6 +2834,7 @@ if (useProposeWorkflow) {
           const item = components.current("memory", mName);
           if (item && admitted(item)) {
             components.recordRead("memory", item.name, 0, Number(state.pass ?? 0));
+            recordAutoAttached("memory", item, "workflow_step");
             extraBlocks.push(`[WORKFLOW-SLICED L2 memory/${item.name} v${item.version}]\n${item.body}`);
           }
         }
@@ -2836,7 +2901,8 @@ if (useProposeWorkflow) {
       receipts, used, { kind: "invalid", detail: failure });
     checkpointHistory();
     process.stdout.write(JSON.stringify({ code: null, error: failure, shown: selected.map(item => item.id),
-      used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, workflow_ops: workflowOps }));
+      used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, workflow_ops: workflowOps,
+      ...(autoAttached.length ? { auto_attached: autoAttached } : {}) }));
     return;
   }
   if (!output.action && output.code === undefined && !output.submission && !output.stop && wfRes.value && typeof wfRes.value === "object") {
@@ -2870,7 +2936,8 @@ if (output.action) {
   process.stdout.write(JSON.stringify({ ...(request.op === "propose" ? { code: null }
     : { applied: [], continue_evolution: false, review_schedule: state.reviewSchedule }),
     error: "action_exhausted", budget: "local_actions", features: prime, shown: selected.map(item => item.id), used, receipts,
-    model_calls: modelCalls, projected_chars: projectedChars, usage }));
+    model_calls: modelCalls, projected_chars: projectedChars, usage,
+    ...(autoAttached.length ? { auto_attached: autoAttached } : {}) }));
   return;
 }
 checkpointHistory();
@@ -2952,10 +3019,11 @@ if (request.op === "evolve") {
   }]);
   evolutionSystem.append([{ unitId: state.lastReviewUnit, actor: "review", kind: "review", payload: { completed: true, changes: applied.length, elapsed_ms: Date.now() - runtimeStarted } }]);
   const evolveContextReport = appendContextReport();
-  process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, context_report: evolveContextReport }));
+  process.stdout.write(JSON.stringify({ applied, continue_evolution: continuing, review_schedule: state.reviewSchedule, loop: nextLoop, settlement, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, context_report: evolveContextReport,
+    ...(autoAttached.length ? { auto_attached: autoAttached } : {}) }));
 } else {
   const proposeContextReport = appendContextReport();
-  process.stdout.write(JSON.stringify({ code: output.code, submission: output.submission, artifact_ref: artifactRef, process_request_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, ...(workflowOps ? { workflow_ops: workflowOps } : {}), context_report: proposeContextReport }));
+  process.stdout.write(JSON.stringify({ code: output.code, submission: output.submission, artifact_ref: artifactRef, process_request_id: requestId, decision: typeof output.decision === "string" ? output.decision : undefined, features: prime, shown: selected.map(item => item.id), used, receipts, model_calls: modelCalls, projected_chars: projectedChars, usage, ...(workflowOps ? { workflow_ops: workflowOps } : {}), ...(autoAttached.length ? { auto_attached: autoAttached } : {}), context_report: proposeContextReport }));
 }
 writeFileSync(statePath, JSON.stringify(state));
 

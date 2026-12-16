@@ -2794,3 +2794,153 @@ test("Cut 4: stalled SSE stream after first chunk trips idle watchdog and retrie
     server.close();
   }
 });
+
+test("Step 0 telemetry: SSE provider usage populates proposal_usage and cost summaries", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sse-usage-cost-"));
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("Content-Type", "text/event-stream");
+    const events = [
+      { choices: [{ index: 0, delta: { content: JSON.stringify({ code: "return 1", decision: "one change" }) }, finish_reason: "stop" }] },
+      { choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } },
+    ];
+    res.write(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
+    res.end();
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Improve a program", code: "return 0", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 3, remaining_model_calls: 2,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(out.usage[0].total_tokens, 15);
+    assert.deepEqual(out.context_report.budgets.parentCost,
+      { calls: 1, prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 });
+    assert.equal(out.context_report.budgets.childCost, null);
+    const processEvents = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    const usageEvent = processEvents.find(event => event.type === "usage" && event.scope === "propose");
+    assert.equal(usageEvent?.usage.total_tokens, 15);
+    const contextReport = readFileSync(join(root, "harness", "events.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line)).filter(event => event.kind === "context_report").at(-1);
+    assert.deepEqual(contextReport?.payload.budgets.parentCost, out.context_report.budgets.parentCost);
+  } finally { server.close(); }
+});
+
+test("Step 0 telemetry: parent and child (consult) model costs are attributed separately", async () => {
+  const root = mkdtempSync(join(tmpdir(), "parent-child-cost-"));
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls++;
+    const content = calls === 1 ? JSON.stringify({ action: { op: "consult", question: "Check a value" } })
+      : calls === 2 ? "The value checks out."
+      : JSON.stringify({ code: "return 1", decision: "used consult" });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }],
+      usage: calls === 1 ? { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+        : calls === 2 ? { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 }
+        : { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", task: "Check a value", code: "return 0", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 4, remaining_model_calls: 6,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.deepEqual(out.context_report.budgets.parentCost,
+      { calls: 2, prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 });
+    assert.deepEqual(out.context_report.budgets.childCost,
+      { calls: 1, prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 });
+  } finally { server.close(); }
+});
+
+test("Step 0 telemetry: workflow auto-mounted skill is recorded as automatic, not explicit use", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workflow-auto-mount-"));
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ code: "int x = 1;" }) } }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({ root, op: "propose", use_workflow: true, task: "Fix sample kernel",
+      code: "", history: "", model: "scripted", max_tokens: 256, max_turns: 2, remaining_model_calls: 4,
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
+    assert.equal(out.runtime_error, undefined);
+    assert.ok(out.auto_attached.some((item: any) => item.kind === "skill" && item.name === "method_loop"
+      && item.trigger === "workflow_step" && item.used === false));
+    assert.ok(!(out.used ?? []).some((ref: string) => ref.startsWith("skill/method_loop@")));
+    const processEvents = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    const autoEvent = processEvents.find(event => event.type === "component_auto" && event.component?.name === "method_loop");
+    assert.equal(autoEvent?.trigger, "workflow_step");
+    assert.equal(autoEvent?.via, "workflow_step");
+  } finally { server.close(); }
+});
+
+test("Step 0 fallback: run_tool uses python_wasi when python_workspace is false", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wasi-tool-fallback-"));
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls++;
+    const content = calls === 1 ? JSON.stringify({ changes: [{
+      op: "add", kind: "tool", name: "quick_len", layer: "L1",
+      body: "def quick_len(args):\n    return len(args.get('s', ''))", summary: "Measure length",
+      rationale: "Avoid hand-counting", use_when: "Before offset edits", expectation: "fewer boundary errors" }] })
+      : calls === 2 ? JSON.stringify({ action: { op: "run_tool", name: "quick_len", args: { s: "abcd" } } })
+      : JSON.stringify({ code: "def solve(): return 4", decision: "used tool" });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const evolved = await invokeRuntime({ root, op: "evolve", task: "optimize", code: "return 0",
+      history: "", model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 4,
+      python_workspace: false, python_wasi: true, api_base: apiBase });
+    assert.equal(evolved.runtime_error, undefined);
+    assert.equal(evolved.applied.length, 1);
+    const proposed = await invokeRuntime({ root, op: "propose", task: "optimize", code: "return 0",
+      history: "", model: "scripted", max_tokens: 512, max_turns: 4, remaining_model_calls: 4,
+      python_workspace: false, python_wasi: true, api_base: apiBase });
+    assert.equal(proposed.runtime_error, undefined);
+    assert.equal(proposed.receipts?.[0]?.receipt?.value, 4);
+    assert.ok((proposed.used ?? []).includes("tool/quick_len@v1"));
+  } finally { server.close(); }
+});
+
+test("Step 0 fallback: without bwrap or python_wasi, run_tool reports capability unavailable", async () => {
+  if (process.platform === "linux" && spawnSync("bwrap", ["--version"], { encoding: "utf8" }).status === 0) return;
+  if (process.platform === "win32" && process.env.HARNESS_WSL_DISTRO) return;
+  const root = mkdtempSync(join(tmpdir(), "no-bwrap-degraded-"));
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls++;
+    const content = calls === 1 ? JSON.stringify({ changes: [{
+      op: "add", kind: "tool", name: "quick_len", layer: "L1",
+      body: "def quick_len(args):\n    return len(args.get('s', ''))", summary: "Measure length",
+      rationale: "Avoid hand-counting", use_when: "Before offset edits", expectation: "fewer boundary errors" }] })
+      : calls === 2 ? JSON.stringify({ action: { op: "run_tool", name: "quick_len", args: { s: "abcd" } } })
+      : JSON.stringify({ code: "def solve(): return 0", decision: "tool unavailable" });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    await invokeRuntime({ root, op: "evolve", task: "optimize", code: "return 0", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 2, remaining_model_calls: 4, api_base: apiBase });
+    const proposed = await invokeRuntime({ root, op: "propose", task: "optimize", code: "return 0", history: "",
+      model: "scripted", max_tokens: 512, max_turns: 4, remaining_model_calls: 4, api_base: apiBase });
+    assert.equal(proposed.runtime_error, undefined);
+    assert.match(proposed.receipts?.[0]?.receipt?.error ?? "", /isolated Python unavailable/);
+    assert.ok(!(proposed.used ?? []).some((ref: string) => ref.startsWith("tool/quick_len@")));
+  } finally { server.close(); }
+});

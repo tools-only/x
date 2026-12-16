@@ -535,6 +535,17 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     parent.read_text(encoding="utf-8").splitlines(keepends=True),
                     candidate.read_text(encoding="utf-8").splitlines(keepends=True),
                     fromfile=parent.name, tofile=candidate.name))
+            auto_components: list[dict[str, Any]] = []
+            for check in precheck_checks if isinstance(precheck_checks, list) else []:
+                if isinstance(check, dict):
+                    auto_components.append({"kind": check.get("kind", "tool"), "name": check.get("name"),
+                        "version": check.get("version"), "trigger": check.get("trigger", "precheck"),
+                        "via": "precheck", "ok": check.get("ok")})
+            for item in (proposal.get("auto_attached") if index and isinstance(proposal.get("auto_attached"), list) else []):
+                if isinstance(item, dict):
+                    auto_components.append({"kind": item.get("kind"), "name": item.get("name"),
+                        "version": item.get("version"), "trigger": item.get("trigger", "workflow_step"),
+                        "via": "auto_attached", "used": bool(item.get("used"))})
             event = {"submission": proposal.get("submission"), "process_request_id": proposal.get("process_request_id"), "sha256": candidate_hash, **({"duplicate_of": duplicate_of} if duplicate_of else {}), "candidate_bytes": len(candidate_bytes), "metrics": public_metrics, "iteration": index, "candidate": str(candidate), "valid": valid,
                      "decision": proposal.get("decision"),
                      "evaluation_source": "precheck_rejection" if precheck_rejection else "infra_fault" if precheck_fault else "evaluator",
@@ -547,6 +558,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
                      "components_used": proposal.get("used") if index else [],
+                     "components_auto": auto_components[:24],
                      "action_receipts": proposal.get("receipts") if index else [],
                      "projected_reasoning_chars": proposal.get("projected_chars", 0) if index else 0}
             latest_failure = None if valid else {"candidate": candidate.name, "sha256": candidate_hash,
