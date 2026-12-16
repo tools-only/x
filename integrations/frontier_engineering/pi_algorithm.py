@@ -50,6 +50,38 @@ DEFAULTS: dict[str, Any] = {
     "no_progress_stop_rounds": 0,
 }
 
+EVOLUTION_ARMS: dict[str, list[str]] = {
+    "fixed": [],
+    "l1_l3": ["L1", "L2", "L3"],
+    "l1_l4": ["L1", "L2", "L3", "L4"],
+    "l1_l5": ["L1", "L2", "L3", "L5"],
+    "full": ["L1", "L2", "L3", "L4", "L5"],
+}
+
+
+def _extract_rpc_outcome(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    """Extract committed submit_candidate action, action_id, and early_stop from Pi RPC events."""
+    action: dict[str, Any] | None = None
+    action_id: str | None = None
+    early_stop: dict[str, Any] | None = None
+    for event in events:
+        if event.get("type") != "tool_execution_end" or event.get("isError", False):
+            continue
+        tool_name = event.get("toolName")
+        result = event.get("result") if isinstance(event.get("result"), dict) else {}
+        details = result.get("details") if isinstance(result.get("details"), dict) else {}
+        if tool_name == "submit_candidate":
+            candidate = details.get("frontier_pi_candidate")
+            if isinstance(candidate, dict) and isinstance(candidate.get("code"), str):
+                action = candidate
+                raw_id = details.get("action_id")
+                action_id = raw_id if isinstance(raw_id, str) else None
+        elif tool_name == "stop_search":
+            stop_info = details.get("early_stop")
+            if isinstance(stop_info, dict):
+                early_stop = stop_info
+    return action, action_id, early_stop
+
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -127,11 +159,14 @@ class CognitivePiAlgorithm(Algorithm):
         except OSError:
             pass
         response = self._command(kernel, "_cognitive_sync", str(sequence), timeout=180)
-        if path.exists():
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pass
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if path.exists():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    pass
+            time.sleep(0.02)
         details = response.get("details") if isinstance(response, dict) else None
         if isinstance(details, dict):
             return details
@@ -237,12 +272,18 @@ class CognitivePiAlgorithm(Algorithm):
                 ack.unlink()
             except OSError:
                 pass
-        response = self._command(kernel, "_cognitive_adapt", "", timeout=max(timeout, 30))
-        if ack.exists():
-            try:
-                return json.loads(ack.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pass
+        wait_seconds = max(float(timeout), 30.0)
+        response = self._command(kernel, "_cognitive_adapt", "", timeout=wait_seconds)
+        if isinstance(response, dict) and response.get("ok") is False and response.get("error"):
+            return response
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if ack.exists():
+                try:
+                    return json.loads(ack.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    pass
+            time.sleep(0.02)
         return response
 
     def _latest_submission(self, sequence: int) -> dict[str, Any] | None:
@@ -302,6 +343,11 @@ class CognitivePiAlgorithm(Algorithm):
             for key in ("relative_score", "score", "valid", "validation_diagnostic", "sha256", "decision"):
                 if key in history_row:
                     feedback[key] = history_row[key]
+        arm = str(options["evolution_arm"])
+        if arm not in EVOLUTION_ARMS:
+            raise ValueError(f"unknown evolution_arm: {arm}")
+        raw_carriers = self.cfg.algorithm.get("allowed_carriers")
+        allowed_carriers = list(raw_carriers) if isinstance(raw_carriers, list) else None
         payload = {
             "root": str(state_dir),
             "workspace_root": str(workspace),
@@ -314,7 +360,16 @@ class CognitivePiAlgorithm(Algorithm):
             "candidate_ids": sorted({str(entry.get("sha256")) for entry in (history_rows or [])
                                       if entry and entry.get("sha256")})[:32],
             "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
-            "evolution_arm": str(options["evolution_arm"]),
+            "evolution_arm": arm,
+            "allowed_evolution_layers": EVOLUTION_ARMS[arm],
+            **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
+            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill", True)),
+            "reasoning_projection": bool(self.cfg.algorithm.get("reasoning_projection", False)),
+            "enforce_usage_for_revise": str(self.cfg.algorithm.get("enforce_usage_for_revise", "off")),
+            "allow_agent_stop": bool(options["allow_agent_stop"]),
+            "no_progress_stop_rounds": int(options["no_progress_stop_rounds"]),
+            "evaluated_hashes": dict(tracker.evaluated_artifact_hashes()),
+            "retested_hashes": list(tracker.retest_budget_summary().get("retested_artifact_hashes", [])),
             "llm_api_base": str(getattr(getattr(self, "cfg", None), "llm", None).api_base if getattr(self, "cfg", None) is not None and getattr(getattr(self, "cfg", None), "llm", None) is not None else "http://127.0.0.1:0"),
             "llm_api_key": "local-proxy",
             "llm_model": str(getattr(getattr(self, "cfg", None), "llm", None).model if getattr(self, "cfg", None) is not None and getattr(getattr(self, "cfg", None), "llm", None) is not None else "mock-model"),
@@ -433,9 +488,9 @@ class CognitivePiAlgorithm(Algorithm):
         initial_copy.write_text(workspace_target.read_text(encoding="utf-8"), encoding="utf-8")
 
         options = {key: self._option(key) for key in DEFAULTS}
-        iterations = max(1, int(self.cfg.algorithm.get("iterations", 3)))
-        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds", 3600))
-        call_limit = int(self.cfg.algorithm.get("max_model_calls", 500))
+        iterations = max(1, int(self.cfg.algorithm.get("iterations") or 3))
+        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds") or 3600)
+        call_limit = int(self.cfg.algorithm.get("max_model_calls") or 500)
         model = str(self.cfg.llm.model)
         selection = "best"
 
@@ -516,14 +571,37 @@ class CognitivePiAlgorithm(Algorithm):
             self._adapt_history_rows = history_rows
             self._adapt_tracker = tracker
             model_calls_before = int(getattr(proxy, "calls", 0))
+            usage_before = len(getattr(proxy, "usage", []))
             sequence = 0
             pending_receipt: dict[str, Any] | None = None
 
             def apply_controls(sync_out: dict[str, Any]) -> None:
                 nonlocal selection
                 controls = sync_out.get("controls") if isinstance(sync_out.get("controls"), dict) else {}
-                if controls.get("parentSelection") in ("best", "latest"):
-                    selection = str(controls["parentSelection"])
+                raw_sel = controls.get("parentSelection")
+                if isinstance(raw_sel, str) and raw_sel.strip():
+                    selection = raw_sel.strip()
+
+            def resolve_parent_path(parent_info: dict[str, Any]) -> Path:
+                if selection == "root" or parent_info.get("applied") == "root" or parent_info.get("parent") is None:
+                    return initial_copy
+                if selection not in ("best", "diverse", "latest"):
+                    for candidate_file in sorted(candidates_dir.glob(f"*{initial.suffix}")):
+                        if candidate_file.stem == selection:
+                            return candidate_file
+                parent_ref = str(parent_info.get("parent") or "")
+                record = tracker.artifact_records.get(parent_ref)
+                if isinstance(record, dict) and record.get("candidate"):
+                    candidate_file = Path(str(record["candidate"]))
+                    if candidate_file.exists():
+                        return candidate_file
+                candidate_str = parent_info.get("candidate")
+                if candidate_str and candidate_str != "root":
+                    candidate_file = Path(str(candidate_str))
+                    if candidate_file.exists():
+                        return candidate_file
+                best = Path(str(tracker.best_candidate)) if tracker.best_candidate else initial_copy
+                return best if best.exists() else initial_copy
 
             def next_sequence() -> int:
                 nonlocal sequence
@@ -536,21 +614,26 @@ class CognitivePiAlgorithm(Algorithm):
                 self._append_public_events([row])
                 return self._sync_dict(kernel, seq)
 
+            from autoresearch_pi.pi_kernel import AgentLoopWatchdog
+
+            watchdog = AgentLoopWatchdog(
+                read_only_tools=frozenset({"read", "grep", "find", "ls", "read_component", "search_components"}),
+                progress_tools=frozenset({"submit_candidate", "stop_search", "edit", "write", "bash", "python"}),
+            )
+
             for iteration in range(1, iterations + 1):
                 if time.monotonic() - started >= wall_limit or int(getattr(proxy, "calls", 0)) >= call_limit:
                     break
                 if tracker.stop_reason:
                     break
-                parent = tracker.plan_parent(iteration, selection=selection)
-                best_path = Path(str(tracker.best_candidate)) if tracker.best_candidate else initial_copy
-                if best_path.exists():
-                    sync_parent_to_workspace(best_path, workspace_target)
+                parent = tracker.select_parent_for_submission(iteration, selection=selection)
+                parent_path = resolve_parent_path(parent)
+                if parent_path.exists():
+                    sync_parent_to_workspace(parent_path, workspace_target)
                 sync_run_meta()
                 config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows)
 
-                # Sequence 2k-1: task input.  On restarts (fresh host kernel) the
-                # previous receipt is resynced and re-applied so the extension
-                # can match its action and run evolution.
+                # Sequence 2k-1: task input.
                 input_seq = next_sequence()
                 self._append_public_events([{
                     "sequence": input_seq, "type": "input",
@@ -571,10 +654,30 @@ class CognitivePiAlgorithm(Algorithm):
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            history_rows[-1] if history_rows else None, iteration, iterations)
+                action: dict[str, Any] | None = None
+                action_id: str | None = None
+                early_stop: dict[str, Any] | None = None
                 try:
                     kernel.send("prompt", message=prompt, response_timeout=60.0)
-                    kernel.wait_for_event(_TERMINAL_TYPES,
-                                          timeout=max(30.0, wall_limit - (time.monotonic() - started)))
+                    turn_events = kernel.wait_for_agent_events(
+                        timeout=max(30.0, wall_limit - (time.monotonic() - started)),
+                        watchdog=watchdog,
+                        stop_after_progress_tools={"submit_candidate", "stop_search"},
+                    )
+                    action, action_id, early_stop = _extract_rpc_outcome(turn_events)
+                    if action is None and early_stop is None and int(getattr(proxy, "calls", 0)) < call_limit:
+                        kernel.send(
+                            "prompt",
+                            message=f"No candidate was submitted. Call submit_candidate once when {target_name} is ready"
+                                    + (" or call stop_search." if options["allow_agent_stop"] else "."),
+                            response_timeout=60.0,
+                        )
+                        retry_events = kernel.wait_for_agent_events(
+                            timeout=max(30.0, wall_limit - (time.monotonic() - started)),
+                            watchdog=watchdog,
+                            stop_after_progress_tools={"submit_candidate", "stop_search"},
+                        )
+                        action, action_id, early_stop = _extract_rpc_outcome(retry_events)
                 except Exception:  # noqa: BLE001 - Pi crash/timeout: restart preserving state
                     try:
                         kernel.abort()
@@ -593,13 +696,12 @@ class CognitivePiAlgorithm(Algorithm):
                 if kernel is None:
                     break
 
-                action = self._latest_submission(input_seq)
                 evaluated_before = int(getattr(tracker, "evaluated_candidates", 0) or 0)
                 entry: dict[str, Any] | None = None
+                if early_stop is not None:
+                    tracker.finish("stop_search", str(early_stop.get("reason") or "agent_stopped"), completed=True)
+                    break
                 if action is None:
-                    # The agent ended its turn without submitting an action
-                    # (text reply or no tool call): the host must still learn
-                    # the iteration is over so adapt_due can fire.
                     none_sync = emit_receipt({
                         "status": "unknown", "summary": "turn ended without a submission",
                         "valid": False, "improved": False, "episode_complete": True,
@@ -619,11 +721,15 @@ class CognitivePiAlgorithm(Algorithm):
                     plan = tracker.note_submission(record)
                     if plan.get("action") == "evaluate":
                         entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
+                        history_rows.append(entry)
+                        while tracker.has_confirmation():
+                            entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
+                            history_rows.append(entry)
                         receipt = self._receipt_for(entry or {}, current_sha)
+                        if action_id:
+                            receipt["action_id"] = action_id
                         pending_retest = tracker.pending_retest()
                         if pending_retest is not None and pending_retest.get("sha256") == current_sha:
-                            # The artifact failed validation; the tracker reserved
-                            # a retest.  Ask the agent to resubmit the same bytes.
                             receipt["resubmit"] = True
                             receipt["retest_reason"] = pending_retest.get("reason", "validation_retest")
                     else:
@@ -634,18 +740,28 @@ class CognitivePiAlgorithm(Algorithm):
                                    "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                                    "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
                                    "final": False}
-                    if plan.get("action") == "evaluate" and entry is not None:
-                        history_rows.append(entry)
+                        if action_id:
+                            receipt["action_id"] = action_id
                     # Sequence 2k: the receipt.
                     sync = emit_receipt(receipt)
                     pending_receipt = None
                     apply_controls(sync)
-                    evaluated_now = int(getattr(tracker, "evaluated_candidates", 0) or 0) > evaluated_before
+                    evaluated_now = plan.get("action") == "evaluate"
                     if sync.get("adapt_due") and evaluated_now:
                         self._complete_adapt(kernel, sync, iteration)
                 calls_now = int(getattr(proxy, "calls", 0))
-                if calls_now > model_calls_before:
-                    tracker.record_model_usage(calls=calls_now - model_calls_before)
+                proxy_usages = list(getattr(proxy, "usage", []))
+                new_usages = proxy_usages[usage_before:]
+                usage_before = len(proxy_usages)
+                if calls_now > model_calls_before or new_usages:
+                    if new_usages:
+                        for idx_u, u_item in enumerate(new_usages):
+                            tracker.record_model_usage(
+                                calls=(calls_now - model_calls_before) if idx_u == 0 else 0,
+                                usage=u_item if isinstance(u_item, dict) else None,
+                            )
+                    else:
+                        tracker.record_model_usage(calls=calls_now - model_calls_before)
                     model_calls_before = calls_now
                 if entry is not None and tracker.evaluate_stop(entry):
                     break

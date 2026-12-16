@@ -378,7 +378,7 @@ export type PiHostOptions = {
 4. **`integrations/frontier_engineering/pi_algorithm.py`**（新建）与 **`__main__.py`**（注册）：
    - 定义 `CognitivePiAlgorithm(Algorithm)`，`NAME = "cognitive_pi"`，在 `__main__.py` 注册。
    - 推荐默认配置：`evolution_arm="full"`、`max_turns_per_iteration=25`、`isolation_mode="auto"`、`enable_python_tool=True`、`enable_codemode=False`、`advisory_trials=True`（实验可设 `False`）、`trial_window=2`、`best_confirmation_evaluations=1`、`max_artifact_retests=1`、`max_retests_per_artifact=1`、`plateau_switch_after=2`、`allow_agent_stop=False`、`no_progress_stop_rounds=0`。
-   - 使用 `PiKernel` JSONL-RPC + `AgentLoopWatchdog` 驱动每轮迭代与 `/_cognitive_sync`、 ` /_cognitive_adapt`；若 Pi 异常退出则干净清理并重启恢复（保留 `workspace/` 与 `harness_pi/components/`）。
+   - 使用 `PiKernel` JSONL-RPC + `AgentLoopWatchdog` 驱动每轮迭代：由于 Pi RPC 的固定命令分发不直接暴露扩展命令，`_cognitive_sync <seq>` 与 `/_cognitive_adapt` 通过 `prompt` RPC 消息触发扩展内联命令，并轮询等待扩展落盘的 `sync-<seq>.json` / `adapt-ack.json`（与 CL-Bench 保持一致）；`submit_candidate` / `stop_search` 通过 `wait_for_agent_events(..., stop_after_progress_tools=...)` 从 `tool_execution_end` 的 `result.details` 直接提取提交内容与 `action_id`；若 Pi 异常退出则干净清理并重启恢复（保留 `workspace/` 与 `harness_pi/components/`）。
 
 ---
 
@@ -430,14 +430,16 @@ export type PiHostOptions = {
 
 ---
 
-## 7. 证据状态与关联待办（实现完成后据实回填）
+## 7. 证据状态与关联待办（2026-12-17 实测回填）
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | :--- | :--- | :--- | :--- |
-| 功能正确 | 未验证（待实现） | — | Phase 1–3 单测与边界检查 |
-| 全链路可达 | 未验证（待实现） | — | Phase 4 真实本地 Pi RPC + Mock SSE 离线集成 |
-| 自主采用 | 未验证 | 待授权真实运行 | 需真实 provider 普通运行检验 |
-| 净收益 | 未验证 | 待授权真实运行 | 需 Arm 0/1/2 同预算独立重复对照 |
+| 功能正确 | **已验证** | 本地 Node 25.5 / Python 3.12 | `node tools/check_core_boundaries.mjs` 0 违规；`kernel_host_pi_codeact` + `clbench_extension` + `clbench_domain_policy` + `kernel_component_lifecycle` 50/50 通过；`test_frontier_pi_infra.py` + `test_frontier_evolution_fixes.py` 通过（2 skipped 为 Linux `bwrap`/symlink 用例）。 |
+| 全链路可达 | **已验证（离线真实 Pi RPC + Mock SSE）** | 本地 Pi `0.87.0` & Pi `1.10.0`（`--no-mcp`）+ `MockSSEServer` + `MockTask` | `tests/test_frontier_cognitive_pi.py` 8/8 通过：覆盖 `read→edit→bash→submit_candidate` 全链与 token usage、只读/拒绝路径负例、`ADAPT` 归因/只读工作区可见性 + `Latest ADAPT handoff` + `preflight` 自动拦截、4 处 Agent 入口送达、`best_confirmation_evaluations=2` + `plateau_switch`（保留工作区脚本）+ `stop_search` 及 Pi 1.10.0 RPC 冒烟。 |
+| 自主采用 | **未验证** | 待授权真实运行 | 需真实 provider 普通运行检验（模型是否自主写本地 CodeAct 脚本、复用 `.harness_tools/`、调用 `consult` 与调整 L5）。 |
+| 净收益 | **未验证** | 待授权真实运行 | 需 Arm 0/1/2 同预算独立重复对照。 |
+
+> **既有基线说明**：`tests/test_frontier_cognitive_adapter.py` 存在 `9ddf651` 遗留基线失败（`test_clbench_cognitive_timeout.py` 在当前 conda 环境缺 `litellm`）；`tests/kernel_host_serve_resilience.test.ts` 有 2 项既有 `host_serve.ts` 路径失败，均非 `cognitive_pi` 引入。
 
 - **关联延后待办**（[deferred-research-todos.md](../deferred-research-todos.md)）：
   - **§A（Adapter 职责边界）**：本设计通过 `PiWorkspacePolicy` 与 `FrontierPiAdapter` 明确领域供给（公开资产/校验/提交契约）与通用内核（事件/组件/Trial/隔离执行）的边界。

@@ -33,6 +33,15 @@ export type FrontierPiConfig = {
   trial_window: number;
   enable_python_tool: boolean;
   enable_codemode: boolean;
+  allow_agent_stop?: boolean;
+  no_progress_stop_rounds?: number;
+  reasoning_projection?: boolean;
+  seed_method_skill?: boolean;
+  allowed_evolution_layers?: Array<"L1" | "L2" | "L3" | "L4" | "L5">;
+  allowed_carriers?: Array<"memory" | "skill" | "prompt" | "tool" | "subagent" | "orchestration">;
+  enforce_usage_for_revise?: "always" | "after_exposure" | "off";
+  evaluated_hashes?: Record<string, string>;
+  retested_hashes?: string[];
 };
 
 /** Shared control validation for the Frontier family: permissive on the L5 universal
@@ -147,7 +156,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
   return {
     workspaceRoot: config.workspace_root,
     readonlyPaths: [config.task_files, config.archive, config.harness_tools].filter(Boolean),
-    denyPaths: [config.root, config.output_dir, resolve(config.output_dir, "candidates")].filter(Boolean),
+    denyPaths: [config.root, resolve(config.output_dir, "candidates")].filter(Boolean),
     localVerificationTools: ["bash", "powershell", "python"],
     enableWorkTool: false,
     enablePythonTool: config.enable_python_tool !== false,
@@ -177,15 +186,25 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
       return originalRegister(name, command);
     }) as typeof pi.registerCommand;
   }
+  const readLatestConfig = (): FrontierPiConfig => {
+    const configPath = process.env.FRONTIER_PI_CONFIG;
+    if (!configPath || !existsSync(configPath)) return config;
+    try { return JSON.parse(readFileSync(configPath, "utf8")) as FrontierPiConfig; }
+    catch { return config; }
+  };
   installPiHost(wrappedPi, {
     root: config.root,
     adapter,
     reviewPrompt: readFileSync(new URL("./pi_adapt_prompt.md", import.meta.url), "utf8"),
     prime: [1, 2, 3, 4].map(() => full),
     projectionThreshold: 12000,
-    projectionEnabled: false,
+    projectionEnabled: config.reasoning_projection === true,
     settlementEnabled: true,
     evolutionEnabled: full,
+    allowedLayers: config.allowed_evolution_layers,
+    allowedCarriers: config.allowed_carriers,
+    seedMethodSkill: config.seed_method_skill !== false,
+    enforceUsageForRevise: config.enforce_usage_for_revise ?? "off",
     // Frontier's default cadence is event-driven (invalid / improved / no_progress)
     // rather than periodic; a review can also run immediately after a settled
     // unit when the host reports adapt_due on the sync receipt.
@@ -193,6 +212,9 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     allowRetireAnyKind: true,
+    earlyStop: config.allow_agent_stop
+      ? { enabled: true, toolName: "stop_search", minNoProgressStreak: config.no_progress_stop_rounds ?? 0 }
+      : undefined,
     submission: {
       name: "submit_candidate",
       detailsKey: "frontier_pi_candidate",
@@ -204,6 +226,13 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
           decision: { type: "string", description: "Short hypothesis carried with this candidate." },
           allow_retest: { type: "boolean", description: "Request a retest of already-evaluated artifact bytes." },
         },
+      },
+      getEvaluatedHashes: () => {
+        const latest = readLatestConfig();
+        return {
+          evaluated: latest.evaluated_hashes ?? {},
+          retested: latest.retested_hashes ?? [],
+        };
       },
       prepareSubmission: async (args: Record<string, unknown>) => {
         const paths = adapter.candidatePaths();

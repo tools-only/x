@@ -259,7 +259,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const commandMentionsDeny = (command: unknown) => {
     if (typeof command !== "string" || !denyPaths.length) return false;
     const normalized = command.replace(/\\/g, "/");
-    return denyPaths.some(root => normalized.includes(root.replace(/\\/g, "/")) || normalized.includes(basename(root)));
+    return denyPaths.some(root => {
+      const normRoot = root.replace(/\\/g, "/");
+      const base = basename(root);
+      if (normalized.includes(normRoot)) return true;
+      if (!base) return false;
+      const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(?:^|[\\s"'=/\\\\;])${escaped}(?:$|[\\s"'/\\\\:;])`).test(normalized);
+    });
   };
   let toolCallsThisUnit = 0;
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
@@ -1108,17 +1115,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
         let scheduledRounds: number | undefined;
         reviewBoundary++;
-        // `unknown` closes an episode without a verdict; it must not run custom
-        // orchestration policies, but the default event-driven cadence below
-        // still gets a chance to schedule ADAPT for it.
-        const cadenceEligible = settled || settledStatus === "unknown";
         if (!settled) {
           recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
-        }
-        if (!cadenceEligible) {
-          // no verdict: skip custom orchestration, but the default event-driven
-          // cadence below still gets a chance to schedule ADAPT (see below).
-        } else if (settled && orchestration && isWorkflowSource(orchestration.body)) {
+        } else if (orchestration && isWorkflowSource(orchestration.body)) {
           try {
             let wfEvolve = false;
             await system.runWorkflow("afterSettle", {
@@ -1154,7 +1153,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } catch (error) {
             recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
           }
-        } else if (settled && orchestration && isExecutablePolicy(orchestration.body)) {
+        } else if (orchestration && isExecutablePolicy(orchestration.body)) {
           try {
             const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
               kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
@@ -1197,42 +1196,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         } else {
           activePolicy = undefined;
           system.control.setControls(undefined);
-          // No custom orchestration: the adapter's default evolution cadence governs.
-          // A completed-but-verdictless (unknown) episode also counts for the
-          // event-driven cadence so route-A meta-evolution is reachable without
-          // an official evaluation.
-          if (settled || settledStatus === "unknown") {
-            const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-            if (defaultEvo?.mode === "on_events") {
-              const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
-              const scoreOf = (item: unknown) => {
-                const value = (item as { score?: unknown } | undefined)?.score;
-                return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-              };
-              const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
-              const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
-              const score = scoreOf(receipt);
-              const improved = settledStatus === "executed" && score !== undefined && (previousBest === undefined || score > previousBest);
-              const streakNow = failed || settledStatus === "rejected" || settledStatus === "environment_error" ? 0
-                : improved ? 0
-                : (settledStatus === "executed" || settledStatus === "unknown") ? noProgressStreak + 1 : noProgressStreak;
-              noProgressStreak = streakNow;
-              const signal = failed ? "invalid" : improved ? "improved" : streakNow >= 1 ? "no_progress" : undefined;
-              const cooldown = defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
-              const cooled = !Number.isFinite(lastAdaptReviewBoundary) || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
-              defaultEvolutionEvents = signal && onEvents.includes(signal) && cooled ? [signal] : [];
-              if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
-            }
+          const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
+          if (defaultEvo?.mode === "on_events") {
+            const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
+            const scoreOf = (item: unknown) => {
+              const value = (item as { score?: unknown } | undefined)?.score;
+              return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+            };
+            const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
+            const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
+            const score = scoreOf(receipt);
+            const improved = settledStatus === "executed" && score !== undefined && (previousBest === undefined || score > previousBest);
+            const streakNow = failed || settledStatus === "rejected" || settledStatus === "environment_error" ? 0
+              : improved ? 0
+              : settledStatus === "executed" ? noProgressStreak + 1 : noProgressStreak;
+            noProgressStreak = streakNow;
+            const signal = failed ? "invalid" : improved ? "improved" : streakNow >= 1 ? "no_progress" : undefined;
+            const cooldown = defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
+            const cooled = !Number.isFinite(lastAdaptReviewBoundary) || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
+            defaultEvolutionEvents = signal && onEvents.includes(signal) && cooled ? [signal] : [];
+            if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
           }
         }
         const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-        // A completed episode that carries no verdict (unknown) still ends a unit
-        // the model worked on; when the default cadence is event-driven give it a
-        // review opportunity so meta-evolution is reachable even without an
-        // official evaluation (route-A ADAPT wiring).
-        const unknownEpisode = !settled && settledStatus === "unknown" && !orchestration;
-        const eventDue = !orchestration && (settled || unknownEpisode) && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
-        const due = (settled || unknownEpisode) && !receipt.run_complete && options.evolutionEnabled && (
+        const eventDue = !orchestration && settled && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
+        const due = settled && !receipt.run_complete && options.evolutionEnabled && (
           eventDue
             || (defaultEvo?.mode !== "on_events" && (scheduledRounds !== undefined ? scheduledRounds > 0
               : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed)));

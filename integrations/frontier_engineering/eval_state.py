@@ -1720,7 +1720,7 @@ class FrontierEvalTracker:
         entry["decision"] = "rejected_no_improvement" if confirmed else "confirmation_rejected"
         entry["improved"] = False
         entry["best_score_after"] = self.best_score
-        if not is_root and not self._last_counted_for_streak and confirmed:
+        if not is_root and not self._last_counted_for_streak and (confirmed or not prospective):
             self.no_progress_streak += 1
             self._last_counted_for_streak = True
             entry["no_progress_streak"] = self.no_progress_streak

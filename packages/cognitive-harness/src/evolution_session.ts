@@ -76,11 +76,7 @@ export async function runEvolutionSession(options: {
         if (controller.signal.aborted) throw new Error("ADAPT timed out");
         let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean };
         if (call.name === "finish_evolution") {
-          const declaredDecision = String(call.arguments?.decision ?? "no_change");
-          const declaredChanges = Array.isArray(call.arguments?.changed_components)
-            ? call.arguments.changed_components.filter((item: unknown) => typeof item === "string")
-            : [];
-          decision = mutations.length || declaredDecision === "applied" || declaredChanges.length ? "evolved" : "no_change";
+          decision = mutations.length ? "evolved" : "no_change";
           note = String(call.arguments?.note ?? "");
           result = { content: [{ type: "text", text: `review finished: ${decision}` }] };
         } else {
