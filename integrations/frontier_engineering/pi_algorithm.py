@@ -138,6 +138,14 @@ class CognitivePiAlgorithm(Algorithm):
         return response if isinstance(response, dict) else {"ok": False}
 
     # -- state plumbing -----------------------------------------------------
+    @property
+    def output_dir(self) -> Path:
+        return getattr(self, "_output_dir", None) or Path(str(self.cfg.run.output_dir)).resolve()
+
+    @output_dir.setter
+    def output_dir(self, value: Path) -> None:
+        self._output_dir = Path(value)
+
     def _state_dir(self) -> Path:
         return Path(self.output_dir) / "harness_pi"
 
