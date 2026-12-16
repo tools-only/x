@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 
-test("ControlPlane resolves per-model effort with L5 override and enforces budgets & provider circuit breaker", () => {
+test("ControlPlane keeps session-initial effort despite agent controls and enforces budgets & provider circuit breaker", () => {
   const cp = new core.ControlPlane({
     budgets: { maxModelCalls: 3, maxTotalTokens: 1000, maxConsecutiveProviderErrors: 2 },
     controls: { phase: "VERIFY", effort: "high", verifyBeforeSubmit: true, compactThresholdRatio: 0.7 },
@@ -10,7 +10,12 @@ test("ControlPlane resolves per-model effort with L5 override and enforces budge
 
   const glmDecision = cp.beforeModelCall({ model: "glm-5.3-flash", scope: "propose" });
   assert.equal(glmDecision.action, "allow");
-  assert.equal(glmDecision.reasoningEffort, "high");
+  assert.equal(glmDecision.reasoningEffort, "low");
+  assert.equal(cp.getControls().phase, "VERIFY");
+  assert.equal("effort" in cp.getControls(), false);
+  assert.equal(cp.beforeModelCall({ model: "glm-5.3-flash", scope: "propose", requestedEffort: "medium" }).reasoningEffort, "low");
+  cp.setControls({ effort: "high", phase: "VERIFY" });
+  assert.equal(cp.beforeModelCall({ model: "glm-5.3-flash", scope: "propose", requestedEffort: "low" }).reasoningEffort, "low");
 
   const qwenDecision = cp.beforeModelCall({ model: "qwen3.8-27B", scope: "propose" });
   assert.equal(qwenDecision.action, "allow");

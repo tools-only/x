@@ -990,7 +990,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
-      controls.effort ? `effort=${controls.effort}` : "",
     ].filter(Boolean);
     const activeWf = system.activeWorkflow();
     const wfLine = `\nActive workflow: ${activeWf.name}@v${activeWf.version}${activeWf.isDefault ? " (default)" : ""}`;

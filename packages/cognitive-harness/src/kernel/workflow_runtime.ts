@@ -45,14 +45,16 @@ export function applyWorkflowPatch(baseSource: string, patch: Record<string, unk
     if (key === "maxRepairSteps" && Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 3
       || key === "adaptOnNoProgress" && Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 5
       || ["consultOnInvalid", "consultOnNoProgress", "autoMountSkills"].includes(key) && typeof value === "boolean"
-      || key === "stepEffort" && ["low", "high", null].includes(value as string | null)
       || key === "planWhenHypothesesBelow" && (value === null || Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 5)
       || key === "planMethod" && (value === null || typeof value === "string" && value.length <= 600)
       || key === "evolveOn" && Array.isArray(value) && value.every(event => WORKFLOW_EVENTS.includes(event))) {
       current[key] = value;
     } else throw Error(`invalid workflow patch: ${key}`);
   }
-  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
+  // No new workflow may introduce effort control; legacy policies can still load, but the
+  // ControlPlane ignores their retained audit-only effort field.
+  delete current.stepEffort; // Strip legacy agent-writable settings when patching an older workflow.
+  return baseSource.slice(0, start) + `${WORKFLOW_CONFIG_START}\nconst WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = ${JSON.stringify(current)};\n` + baseSource.slice(end);
 }
 
 export type CompiledWorkflow = {
@@ -91,7 +93,7 @@ export const DEFAULT_WORKFLOW_V0 = `// ${WORKFLOW_FORMAT}
 import type { SettleOutcome, WorkflowCtx } from "@harness/workflow";
 
 // __WORKFLOW_CONFIG_START__
-const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; stepEffort: "low" | "high" | null; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"stepEffort":null,"autoMountSkills":true,"planWhenHypothesesBelow":${PLAN_GATE.hypothesesBelow},"planMethod":null};
+const WORKFLOW_CONFIG: { maxRepairSteps: number; consultOnInvalid: boolean; consultOnNoProgress: boolean; adaptOnNoProgress: number; evolveOn: string[]; autoMountSkills: boolean; planWhenHypothesesBelow: number | null; planMethod: string | null } = {"maxRepairSteps":1,"consultOnInvalid":true,"consultOnNoProgress":true,"adaptOnNoProgress":2,"evolveOn":["invalid","no_progress","improved","model_failure"],"autoMountSkills":true,"planWhenHypothesesBelow":${PLAN_GATE.hypothesesBelow},"planMethod":null};
 // __WORKFLOW_CONFIG_END__
 
 export async function solveStep(ctx: WorkflowCtx) {
@@ -111,8 +113,8 @@ export async function solveStep(ctx: WorkflowCtx) {
   const planInstruction = "Plan stage. " + (WORKFLOW_CONFIG.planMethod ?? ${JSON.stringify(PLAN_METHOD_FALLBACK)}) + "\\n" + ${JSON.stringify(PLAN_DECISION_ENTRIES)};
 
   let draft = needsPlan
-    ? await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? "high", instruction: planInstruction })
-    : await ctx.step({ skills, prompts, effort: WORKFLOW_CONFIG.stepEffort ?? undefined });
+    ? await ctx.step({ skills, prompts, instruction: planInstruction })
+    : await ctx.step({ skills, prompts });
   if (!draft.ok) return draft;
 
   const invariants = ctx.components("tool", { role: "invariant" });
@@ -128,7 +130,6 @@ export async function solveStep(ctx: WorkflowCtx) {
     const fixed = await ctx.step({
       skills,
       prompts,
-      effort: WORKFLOW_CONFIG.stepEffort ?? undefined,
       feedback: { kind: "invariant_failed", failed },
     });
     if (!fixed.ok) return fixed;

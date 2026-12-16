@@ -539,27 +539,21 @@ test("DEFAULT_WORKFLOW_V0 plans only when the evidence base is empty or progress
 
   const planning = await planStep();
   assert.match(planning?.instruction ?? "", /Default plan, not a required form/);
-  assert.equal(planning?.effort, "high");
+  assert.equal(planning?.effort, undefined, "the workflow must not supply an effort override");
   assert.deepEqual(planning?.skills, ["method_loop"]);
 
   await system.publish({ kind: "memory", name: "h_one", body: "hypothesis 1", scope: "run" });
   const settled = await planStep();
   assert.equal(settled?.instruction, undefined, "a live hypothesis with progress must not pay the plan turn");
+  assert.equal(settled?.effort, undefined);
   assert.deepEqual(settled?.skills, []);
 
   const stalled = await planStep(1);
   assert.match(stalled?.instruction ?? "", /Default plan, not a required form/);
   assert.match(stalled?.instruction ?? "", /guidance, not as a check/);
   assert.match(stalled?.instruction ?? "", /Learn from successes and surprises/);
-
-  // The method wording above is guidance, not a contract; the separate stepEffort override still has
-  // to reach the plan stage, so this coverage is kept alongside the new assertions.
-  await system.applyChanges([{ op: "revise", kind: "orchestration", name: "low_plan_effort", layer: "L5",
-    workflow_patch: { stepEffort: "low" },
-    rationale: "test plan-stage effort override", use_when: "when testing stepEffort", expectation: "plan stage runs with low effort" }]);
-  system.activate();
-  const lowEffortPlan = await planStep(1);
-  assert.equal(lowEffortPlan?.effort, "low");
+  assert.equal(stalled?.effort, undefined);
+  assert.throws(() => core.applyWorkflowPatch(core.DEFAULT_WORKFLOW_V0, { stepEffort: "low" }), /invalid workflow patch: stepEffort/);
 });
 
 test("the plan stage carries a patchable method slot and both decision-point entries, and mounts a skill only when its declared when matches", async () => {

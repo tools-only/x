@@ -189,7 +189,7 @@ class FrontierAdapter implements DomainAdapter {
 
 await serveHost<FrontierRequest>({
   adapter: request => new FrontierAdapter(request),
-  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), allowConsult, plus universal scientific controls: phase (EXPLORE/VERIFY/EXPLOIT/REFRAME), verifyBeforeSubmit (boolean), effort (low/high), compactThresholdRatio (0.5..0.95), diagnosticFocus (array of telemetry lenses: repetition, stagnation, epistemicGaps, capabilityFriction, cognitiveProfile, resourceAndEvolution). Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult obeys carrier permissions, controls.allowConsult, and host budgets. When an active policy restricts component use, named consult requires the exact offered subagent version; outside such a restriction, an unnamed one-time consult does not require publishing a role.",
+  policyInstructions: "controls supports parentSelection (best/diverse/root or candidate id), editMode (patch/rewrite), precheckTools (selected checker names), allowConsult, plus universal scientific controls: phase (EXPLORE/VERIFY/EXPLOIT/REFRAME), verifyBeforeSubmit (boolean), compactThresholdRatio (0.5..0.95), diagnosticFocus (array of telemetry lenses: repetition, stagnation, epistemicGaps, capabilityFriction, cognitiveProfile, resourceAndEvolution). Checkers require tools.componentAllow; omitting controls.precheckTools and guards.preflightTools inherits eligible role=\"checker\"/\"preflight\" tools in tools.componentAllow, while explicit controls.precheckTools: [] disables automatic prechecks. Consult obeys carrier permissions, controls.allowConsult, and host budgets. When an active policy restricts component use, named consult requires the exact offered subagent version; outside such a restriction, an unnamed one-time consult does not require publishing a role.",
   latestFailure: request => request.feedback?.latest_failure,
   proposeFacts: request => frontierProposeFacts(request),
   additionalEvidence: request => {
@@ -210,14 +210,13 @@ await serveHost<FrontierRequest>({
     request.feedback?.paired_evaluation === true && typeof request.feedback.relative_score === "number" ? request.feedback.relative_score - 1 : null, noProgressStreak }),
   validateControls(controls, effective, request) {
     const allowedDiagnosticLenses = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
-    if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "effort", "compactThresholdRatio", "diagnosticFocus"].includes(key))
+    if (Object.keys(controls).some(key => !["parentSelection", "editMode", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus"].includes(key))
       || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string" || !["best", "diverse", "root", ...(request.candidate_ids ?? [])].includes(controls.parentSelection))
       || controls.editMode !== undefined && !["patch", "rewrite"].includes(String(controls.editMode))
       || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
       || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools) || controls.precheckTools.some(name => typeof name !== "string" || !effective.use.tools.componentAllow.some(ref => ref.name === name)))
       || controls.phase !== undefined && !["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"].includes(String(controls.phase))
       || controls.verifyBeforeSubmit !== undefined && typeof controls.verifyBeforeSubmit !== "boolean"
-      || controls.effort !== undefined && !["low", "high"].includes(String(controls.effort))
       || controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number" || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95)
       || controls.diagnosticFocus !== undefined && (!Array.isArray(controls.diagnosticFocus) || controls.diagnosticFocus.some(lens => typeof lens !== "string" || !allowedDiagnosticLenses.includes(lens))))
       throw Error("invalid Frontier policy controls");

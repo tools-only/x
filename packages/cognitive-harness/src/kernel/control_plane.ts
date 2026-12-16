@@ -8,7 +8,6 @@ export type ControlPhase = "EXPLORE" | "VERIFY" | "EXPLOIT" | "REFRAME";
 export interface ScientificControls {
   phase?: ControlPhase;
   verifyBeforeSubmit?: boolean;
-  effort?: "low" | "high";
   compactThresholdRatio?: number;
   diagnosticFocus?: DiagnosticLens[];
 }
@@ -79,9 +78,6 @@ export class ControlPlane {
       if (typeof raw.verifyBeforeSubmit === "boolean") {
         next.verifyBeforeSubmit = raw.verifyBeforeSubmit;
       }
-      if (raw.effort === "low" || raw.effort === "high") {
-        next.effort = raw.effort;
-      }
       if (typeof raw.compactThresholdRatio === "number" && Number.isFinite(raw.compactThresholdRatio)) {
         next.compactThresholdRatio = Math.max(0.5, Math.min(0.95, raw.compactThresholdRatio));
       }
@@ -133,7 +129,7 @@ export class ControlPlane {
     const reasoningEffort = resolveReasoningEffort({
       model: input.model,
       scope: input.scope,
-      requested: input.requestedEffort ?? this.controls.effort,
+      requested: input.requestedEffort,
       recovery: input.recovery,
       runtimeOverride: input.runtimeOverride,
     });

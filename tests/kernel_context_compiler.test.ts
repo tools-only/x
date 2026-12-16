@@ -69,14 +69,17 @@ test("one validated batch mounts invariant, initial proof, and conditional skill
 });
 
 test("workflow patch produces compiled source and rejects invalid configuration", async () => {
-  const source = core.applyWorkflowPatch(core.DEFAULT_WORKFLOW_V0, { stepEffort: "low", maxRepairSteps: 2 });
-  assert.match(source, /"stepEffort":"low"/);
+  const source = core.applyWorkflowPatch(core.DEFAULT_WORKFLOW_V0, { maxRepairSteps: 2 });
+  assert.match(source, /"maxRepairSteps":2/);
+  assert.doesNotMatch(source, /stepEffort/);
   assert.equal((await core.compileWorkflow(source)).entrypoints.solveStep, true);
   assert.throws(() => core.applyWorkflowPatch(source, { maxRepairSteps: 20 }), /invalid workflow patch/);
+  assert.throws(() => core.applyWorkflowPatch(source, { stepEffort: "high" }), /invalid workflow patch: stepEffort/);
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "patch-gate-")), "components"));
   const gate = createGate(store, { allowedLayers: ["L5"], allowedCarriers: ["orchestration"] });
-  await gate.applyChanges([{ op: "add", kind: "orchestration", name: "flow", workflow_patch: { stepEffort: "low" } }]);
-  assert.match(store.current("orchestration", "flow")!.body, /"stepEffort":"low"/);
+  await gate.applyChanges([{ op: "add", kind: "orchestration", name: "flow", workflow_patch: { maxRepairSteps: 2 } }]);
+  assert.doesNotMatch(store.current("orchestration", "flow")!.body, /stepEffort/);
+  await assert.rejects(gate.applyChanges([{ op: "revise", kind: "orchestration", name: "flow", workflow_patch: { stepEffort: "high" } }]), /invalid workflow patch: stepEffort/);
 });
 
 test("compactPriorMessages compacts older messages even when cycle_id is omitted", () => {
@@ -111,8 +114,10 @@ test("compactPriorMessages compacts intermediate turns of oversized lastCycle be
   const projected = core.compactPriorMessages(messages, 12000);
   const wire = JSON.stringify(projected);
   assert.doesNotMatch(wire, /older messages omitted/);
-  assert.match(wire, /CYCLE0_KEPT/);
-  assert.match(wire, /CYCLE1_KEPT/);
+  assert.ok(projected.some(m => m.role === "user" && m.content.includes("CYCLE0_KEPT") && m.content.includes("iter 0")));
+  assert.ok(projected.some(m => m.role === "user" && m.content.includes("CYCLE1_KEPT") && m.content.includes("iter 1")));
+  assert.equal(projected.filter(m => m.cycle_id === "candidate-0").length, 1);
+  assert.equal(projected.filter(m => m.cycle_id === "candidate-1").length, 1);
   assert.match(wire, /CYCLE2_KEPT/);
   assert.match(wire, /CYCLE3_FINAL_SUBMIT/);
   assert.match(wire, /Settlement receipt: iter 3 valid=true score=60/);

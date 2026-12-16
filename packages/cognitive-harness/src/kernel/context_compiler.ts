@@ -49,10 +49,33 @@ const compactMessage = (message: ServeMessage): ServeMessage => {
 
 export function compactPriorMessages(messages: ServeMessage[], budgetChars: number): ServeMessage[] {
   const lastCycle = messages.at(-1)?.cycle_id;
-  const projected = messages.map((message, index) =>
-    (lastCycle !== undefined ? message.cycle_id === lastCycle : index === messages.length - 1)
-      ? message
-      : compactMessage(message));
+  const cycles = [...new Set(messages.map(message => message.cycle_id).filter((id): id is string => id !== undefined))];
+  const oldCycles = new Set(cycles.slice(0, -2));
+  const projected: ServeMessage[] = [];
+  const summarizedCycles = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.cycle_id && oldCycles.has(message.cycle_id)) {
+      if (summarizedCycles.has(message.cycle_id)) continue;
+      summarizedCycles.add(message.cycle_id);
+      const members = messages.filter(entry => entry.cycle_id === message.cycle_id);
+      const decision = members.filter(entry => entry.role === "assistant" && entry.settled_content !== undefined).at(-1)
+        ?? members.filter(entry => entry.role === "assistant").at(-1);
+      let decisionText = decision?.settled_content ?? decision?.content ?? "none";
+      try {
+        const parsed = JSON.parse(decisionText) as Record<string, unknown>;
+        decisionText = typeof parsed.decision === "string" ? parsed.decision : decisionText;
+      } catch { /* A plain-text decision is already a useful preview. */ }
+      const settlement = members.filter(entry => entry.role === "user" && entry.content.startsWith("Settlement receipt:")).at(-1);
+      const scoreOrError = settlement?.content.match(/(?:score|error|valid)\s*[=:]\s*[^,;\s}]+/gi)?.join("; ")
+        ?? settlement?.content.slice("Settlement receipt:".length).trim() ?? "not settled";
+      projected.push({ role: "user", cycle_id: message.cycle_id,
+        content: `[prior cycle ${message.cycle_id}: decision=${preview(decisionText, 120)}; settlement=${preview(scoreOrError, 120)}]` });
+      continue;
+    }
+    projected.push((cycles.length ? message.cycle_id === cycles.at(-1) : i === messages.length - 1)
+      ? message : compactMessage(message));
+  }
   let total = projected.reduce((n, message) => n + message.content.length, 0);
   // If an action-heavy recent cycle pushes the prompt past budgetChars, compact its earlier turns
   // (and its final submission when settled_content exists) before evicting compressed older cycles.

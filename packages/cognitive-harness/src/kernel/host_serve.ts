@@ -506,7 +506,13 @@ const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")
     }>;
   };
   contextTokensPerByte?: number;
+  sessionReasoningEffort?: { requested?: string };
   modelReasoningOverrides?: Record<string, RuntimeReasoningOverride>; } : {};
+// Lock the first model-bearing request's host effort for this session. An absent host
+// setting is itself a choice: subsequent requests still use the model's initial default.
+if ((request.op === "propose" || request.op === "evolve") && !state.sessionReasoningEffort) {
+  state.sessionReasoningEffort = request.reasoning_effort === undefined ? {} : { requested: request.reasoning_effort };
+}
 const requestId = randomUUID();
 if (request.op === "settle" && request.model_failure) {
   const previous = state.lastWorkingTrace;
@@ -952,7 +958,7 @@ const actionExamples = [
   ...(request.op === "propose" && carrierEnabled("skill")
     ? [`Apply a published skill directly (0 extra model calls): {"action":{"op":"run_skill","name":"skill_name"}} (returns its procedure for this turn; add "input":"..." only when you want a focused subcall).`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? [`Delegate a bounded investigation when hypotheses compete, a sub-metric regresses, or you need an isolated check: {"action":{"op":"consult","question":"${request.seed_method_skill === false ? "Review the evaluation history." : "Which experiment would distinguish competing hypotheses or isolate a sub-metric drop?"}","memories":[],"skills":[],"tools":[],"readonly_verify":true}}. Omit name for a one-time investigation, or pass an existing subagent name. Pass relevant published memories, skills, and readonly tools by name so the subagent verifies in its own context and returns only the conclusion.`] : []),
+    ? [`Delegate a concrete block (unfamiliar spec or low-level semantics, repeated local failures, or clean isolated verification) without cluttering this loop: {"action":{"op":"consult","question":"..."}}. Omit name for a one-time investigation, or pass an existing subagent name. memories/skills/tools/readonly_verify are optional; the host supplies defaults. Use the returned conclusion to decide the next action; consult is optional.`] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -975,7 +981,6 @@ const decisionFacts = [
   `phase=${effectivePhase}`,
   `no_progress_streak=${state.noProgress ?? 0}`,
   ...(activeControls.verifyBeforeSubmit ? ["verify_before_submit=true"] : []),
-  ...(activeControls.effort ? [`effort=${activeControls.effort}`] : []),
   ...(activeControls.compactThresholdRatio != null ? [`compact_ratio=${activeControls.compactThresholdRatio}`] : []),
   `remaining_model_calls=${request.remaining_model_calls === null ? "unmetered" : request.remaining_model_calls ?? 1}`,
   `remaining_wall_seconds=${wallRemainingMs == null ? "unmetered" : Math.floor(wallRemainingMs / 1000)}`,
@@ -1004,6 +1009,7 @@ Review your own L1-L5 harness and working method after a scored attempt. Inspect
 Focus on the trigger, process facts, and sub-metric breakdown in the user briefing. Prefer small, low-friction, directly testable changes (such as a focused @tool sensor/checker, a concise WorldState law/hypothesis, a conditional skill, or a targeted workflow/edit revision) over speculative rewrites.
 A trigger is a solving situation, not a topic: "use_when" must name the moment in the next attempt where this change acts (e.g. "when two consecutive invalid submissions fail the same check"), not the subject it describes.
 A named component usually beats prose: prefer a tool or skill the next attempt can invoke or copy over a paragraph in always-on memory; a paragraph in always-on text is paid for on every run and travels badly.
+When revising memory, replace/distill superseded iteration data rather than append (target <= 600 chars); retire obsolete or closed memories.
 When evidence supports multiple coupled pieces, submit one atomic batch, e.g. [{"op":"add","kind":"tool","name":"boundary_check","role":"invariant","body":"def boundary_check(args): ..."},{"op":"add","kind":"memory","name":"boundary_law","verify":{"rule":"check:tool:boundary_check"},"body":"..."},{"op":"add","kind":"skill","name":"boundary_repair","when":"invalid_streak>=1","body":"..."}]. Supply real executable source and evidence; this is a shape example.
 
 Review inputs:
@@ -1137,7 +1143,7 @@ const usageTag = (item: Component) => {
     ? `; uses=0 (unexercised; shown=${stats.shown})`
     : `; uses=${stats.uses} (v${item.version}=${stats.currentUses}; shown=${stats.shown})`;
 };
-const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.status ?? "active"}${usageTag(item)}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "orchestration" || request.op === "evolve" && item.kind === "tool" ? `${item.summary ?? ""} [read_component for source]` : item.kind === "skill" && !matchedSkillSet.has(`${item.kind}/${item.name}`) ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
+const componentText = selected.map(item => `[${item.layer ?? item.kind} ${item.kind}/${item.name} v${item.version}; ${item.kind === "memory" ? `${item.body.length} chars; ` : ""}${item.status ?? "active"}${usageTag(item)}${memoryVerificationTag(item)}${mountTag(item) ? `; ${mountTag(item)}` : ""}] ${item.status === "contradicted" ? `COUNTEREXAMPLE: ${JSON.stringify(item._host?.proof?.counterexample)}\nClaim requiring revision: ` : ""}${item.kind === "orchestration" || request.op === "evolve" && item.kind === "tool" ? `${item.summary ?? ""} [read_component for source]` : item.kind === "skill" && !matchedSkillSet.has(`${item.kind}/${item.name}`) ? `${item.summary ?? ""} [hash=${item.hash}]` : item.body}`).join("\n\n");
 const pendingEvolution = request.op === "evolve" && state.pendingEvolution?.unitId === Number(state.pass)
   ? state.pendingEvolution : undefined;
 const trialStates = evolutionSystem.trials.all();
@@ -1177,11 +1183,10 @@ const handoffBlock = retainHandoff
   ? `Latest evolution handoff (unit ${state.lastEvolutionHandoff!.unitId}; strategic intent from self-evolution):\n${state.lastEvolutionHandoff!.diagnosis ? `Strategy/Diagnosis: ${state.lastEvolutionHandoff!.diagnosis}\n` : ""}${handoffRenderedItems.map(({ change, statusTag }) => `- ${change.kind}/${change.name}@v${change.version}${change.role ? ` [role=${change.role}]` : ""}${change.retired ? " (retired)" : ""}: ${change.summary || "no summary"} [${statusTag}]${change.rationale ? ` | why: ${change.rationale}` : ""}${change.useWhen ? ` | use_when: ${change.useWhen}` : ""}${change.expectation ? ` | falsifiable expectation: ${change.expectation}` : ""}`).join("\n")}\n\n`
   : "";
 const settledContext = [
-  `latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`,
+  ...(request.op === "evolve" ? [`latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`] : []),
   renderWorldState(worldStateSnapshot).slice(0, request.op === "evolve" ? 2000 : 1600),
   renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus).slice(0, request.op === "evolve" ? 1200 : 800),
-  factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500),
-  ...(request.op === "evolve" ? [episodeStore.render(300, "history.jsonl").slice(0, 300)] : []),
+  ...(request.op === "evolve" ? [factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500), episodeStore.render(300, "history.jsonl").slice(0, 300)] : []),
 ].filter(Boolean).join("\n");
 // Host-computed comparison facts (zero agent burden): sub-metric deltas/spread vs the
 // last valid parent, and structural coupling of the last edit. Derived only from public
@@ -1274,7 +1279,6 @@ const loopSpecView = orchestration && !isExecutablePolicy(orchestration.body) &&
   ? loop : { mode: effectivePhase, ...(Object.keys(activeControls).length ? { controls: activeControls } : {}) };
 const controlTags = [
   activeControls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
-  activeControls.effort ? `effort=${activeControls.effort}` : "",
 ].filter(Boolean);
 const attentionBlock = request.op === "evolve"
   ? `\n\nDiagnostic fact inventory (host-computed counts and identities at review time; zero values shown as 0; the host draws no conclusions and every L1-L5 carrier stays available; the focused JSON of agent-selected lenses is in the settled-evidence index):\n${diagnosticFactInventory.join("\n")}`
@@ -1285,7 +1289,13 @@ const activeWorkflow = evolutionSystem.activeWorkflow();
 const defaultWorkflowConfigLine = activeWorkflow.isDefault
   ? activeWorkflow.body.split("\n").find(line => line.includes("const WORKFLOW_CONFIG"))
   : undefined;
-const workflowHead = request.op === "propose" && activeWorkflow.isDefault && defaultWorkflowConfigLine
+const workflowConfigMatch = /const WORKFLOW_CONFIG: [^=]+ = (\{[^;]+\});/s.exec(activeWorkflow.body);
+const workflowConfig = workflowConfigMatch ? JSON.parse(workflowConfigMatch[1]!) as Record<string, unknown> : null;
+if (workflowConfig) delete workflowConfig.stepEffort;
+const workflowConfigLine = workflowConfig ? `WORKFLOW_CONFIG: ${JSON.stringify(workflowConfig)}` : "WORKFLOW_CONFIG unavailable; read_component for full source";
+const workflowHead = request.op === "evolve"
+  ? `Active workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}; read_component for full source):\n${workflowConfigLine}\nworkflow_patch example: {"workflow_patch":{"planMethod":"..."}}. consultOnInvalid/consultOnNoProgress automatically invoke published subagent components when present.\n${activeWorkflow.body.slice(0, 4000)}${activeWorkflow.body.length > 4000 ? "\n[read_component for full source]" : ""}`
+  : request.op === "propose" && activeWorkflow.isDefault && defaultWorkflowConfigLine
   ? `Active workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version} [default]; editable via // ${WORKFLOW_FORMAT}; read_component for full source):\n${defaultWorkflowConfigLine}\n[read_component for full source]`
   : `Active workflow (L5 ${activeWorkflow.name}@v${activeWorkflow.version}${activeWorkflow.isDefault ? " [default]" : ""}; editable via // ${WORKFLOW_FORMAT}; read_component for full source):\n${activeWorkflow.body.slice(0, request.op === "propose" ? 1400 : 4000)}${activeWorkflow.body.length > (request.op === "propose" ? 1400 : 4000) ? "\n[read_component for full source]" : ""}`;
 const workflowBlock = request.op === "evolve" ? `\n\n${workflowHead}` : "";
@@ -1412,7 +1422,11 @@ if (latestFailure && request.op === "propose") {
     .sort((a, b) => Number(a.char_offset) - Number(b.char_offset)).map(row => row.text).join("");
   if (failedSource) user += `\n\nFailed candidate source:\n${failedSource.length <= 4000 ? failedSource : failedSource.slice(0, 2500) + "\n[Source truncated; read source failed_candidate for the complete submitted bytes.]"}`;
 }
-if (evidenceEnabled) user += `\n\nprocess_evidence:\n${JSON.stringify(evidenceIndex)}`;
+if (evidenceEnabled) user += `\n\nprocess_evidence:\n${JSON.stringify(request.op === "evolve" ? evidenceIndex : {
+  sources: evidenceIndex.sources,
+  recent_actions: evidenceIndex.recent_actions,
+  recent_failures: evidenceIndex.recent_failures,
+})}`;
 recordProcess({ type: "exposure", components: selected.map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash })),
   candidate: evidenceIndex.candidate });
 const apiBase = request.api_base.replace(/\/+$/, "");
@@ -1462,7 +1476,6 @@ function checkpointHistory() {
   writeFileSync(statePath, JSON.stringify(state));
 }
 let recoverySubmission = false;
-let workflowStepEffort: "low" | "high" | undefined;
 let activeWorkflowAbort: AbortSignal | undefined;
 type ConsultToolCall = { id: string; type: string; function: { name: string; arguments: string } };
 type ModelMessage = ServeMessage & { tool_calls?: ConsultToolCall[]; tool_call_id?: string };
@@ -1595,7 +1608,7 @@ async function callModel(input: ModelMessage[], scope: string = owner, signal?: 
     const reasoningEffort = evolutionSystem.control.beforeModelCall({
       model: request.model,
       scope: scope as ReasoningScope,
-      requestedEffort: workflowStepEffort ?? request.reasoning_effort,
+      requestedEffort: state.sessionReasoningEffort?.requested,
       recovery: recoverySubmission && scope === owner,
       runtimeOverride: state.modelReasoningOverrides?.[request.model],
     }).reasoningEffort;
@@ -2237,7 +2250,6 @@ async function executeModelTurnLoop(): Promise<void> {
     compactEvolveRetried = true;
     appendFileSync(tracePath, JSON.stringify({ kind: "compact_evolve_retry", request_id: requestId, call: modelCalls }) + "\n");
     recoverySubmission = true;
-    workflowStepEffort = "low";
     const indexOnly = selected.map(item => `${item.kind}/${item.name}@v${item.version}: ${item.summary}`).join("\n").slice(0, 1000);
     const retryMessages: ServeMessage[] = [systemMessage, { role: "user", content:
       `Task:\n${request.task.slice(0, 500)}\nLatest evaluator feedback:\n${JSON.stringify(reviewFeedback).slice(0, 600)}\nLatest solving trace:\n${JSON.stringify(state.lastWorkingTrace ?? {}).slice(0, 600)}\nActive harness index:\n${indexOnly.slice(0, 300)}\nReturn concise JSON with a changes array; [] is valid when no further change is justified.` }];
@@ -2715,7 +2727,6 @@ if (useProposeWorkflow) {
         // Without this, a timed-out workflow's step would keep calling the model
         // and writing receipts after the request replied, corrupting the log.
         activeWorkflowAbort = signal ?? undefined;
-        workflowStepEffort = stepOpts.effort;
         const extraBlocks: string[] = [];
         for (const sName of stepOpts.skills ?? []) {
           const item = components.current("skill", sName);

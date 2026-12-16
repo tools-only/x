@@ -78,6 +78,63 @@ function createGate(store: LayeredComponents, options: ConstructorParameters<typ
   return gate;
 }
 
+test("evolve inlines patched workflow config and shows exact active memory size", async () => {
+  const root = mkdtempSync(join(tmpdir(), "evolve-config-memory-"));
+  const store = new LayeredComponents(join(root, "harness", "components"));
+  const gate = createGate(store, { allowedLayers: ["L2", "L5"], allowedCarriers: ["memory", "orchestration"] });
+  await gate.applyChanges([
+    { op: "add", kind: "memory", name: "compact_law", layer: "L2", body: "exactly 17 chars!" },
+    { op: "add", kind: "orchestration", name: "flow", layer: "L5", workflow_patch: { maxRepairSteps: 2, consultOnInvalid: false } },
+  ]);
+  const seen: Array<Array<{ role: string; content: string }>> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: seen.length === 1 ? '{"changes":[]}' : '{"code":"return 1"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, task: "Improve candidate", model: "scripted", max_tokens: 256,
+      remaining_model_calls: 2, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    const evolved = await invokeRuntime({ ...base, op: "evolve", history: "" });
+    assert.equal(evolved.runtime_error, undefined);
+    const text = seen[0]!.at(-1)!.content;
+    assert.match(text, /WORKFLOW_CONFIG: \{"maxRepairSteps":2,"consultOnInvalid":false/);
+    assert.doesNotMatch(text, /stepEffort/);
+    assert.match(text, /workflow_patch example: \{"workflow_patch":\{"planMethod":"\.\.\."\}\}/);
+    assert.match(text, /consultOnInvalid\/consultOnNoProgress automatically invoke published subagent components/);
+    assert.match(seen[0]![0]!.content, /replace\/distill superseded iteration data/);
+    const proposed = await invokeRuntime({ ...base, op: "propose", code: "return 0", history: "" });
+    assert.equal(proposed.runtime_error, undefined);
+    assert.match(seen[1]!.at(-1)!.content, /\[L2 memory\/compact_law v1; 17 chars;/);
+    assert.match(seen[1]![0]!.content, /\{"action":\{"op":"consult","question":"\.\.\."\}\}/);
+  } finally { server.close(); }
+});
+
+test("session effort stays fixed across requests even when a later host request changes it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "session-effort-immutable-"));
+  const efforts: Array<string | undefined> = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    efforts.push(JSON.parse(body).reasoning_effort);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"code":"return 1"}' } }] }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const base = { root, op: "propose", task: "Improve", code: "return 0", history: "", model: "glm-5.3-flash",
+      max_tokens: 256, remaining_model_calls: 1, api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+    assert.equal((await invokeRuntime({ ...base, reasoning_effort: "low" })).runtime_error, undefined);
+    assert.equal((await invokeRuntime({ ...base, reasoning_effort: "high" })).runtime_error, undefined);
+    assert.deepEqual(efforts, ["low", "low"]);
+    const state = JSON.parse(readFileSync(join(root, "harness", "runtime-state.json"), "utf8"));
+    assert.deepEqual(state.sessionReasoningEffort, { requested: "low" });
+  } finally { server.close(); }
+});
+
 test("settle defers a blind consult and puts its diagnostic before the evolve briefing", async () => {
   const root = mkdtempSync(join(tmpdir(), "deferred-consult-"));
   const store = new LayeredComponents(join(root, "harness", "components"));
@@ -1309,7 +1366,24 @@ test("evaluated_artifact_hashes blocks duplicate even when max_turns is 1 via fi
   }
 });
 
-test("L5 verifyBeforeSubmit + effort controls flow through settle -> propose and repeat guard blocks identical tool loops", async () => {
+test("Frontier policy rejects agent-authored effort before model calls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "policy-effort-reject-"));
+  const components = new LayeredComponents(join(root, "harness", "components"));
+  components.reflect("add", "orchestration", "effort_policy", `// loop-policy-ts-v1
+import type { LoopEvent, LoopView, PolicyResult } from "@harness/orchestration";
+export function initialState() { return null; }
+export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
+  return { state, policy: { use: {}, flow: { onSettle: "inherit" }, controls: { effort: "high" } } };
+}`, "Attempt effort override", undefined, undefined, { format: "loop-policy-ts-v1", layer: "L5", status: "active" });
+  const settled = await invokeRuntime({ root, op: "settle", task: "Optimize", history: "", model: "scripted",
+    max_tokens: 256, api_base: "http://127.0.0.1:1", feedback: { valid: true, score: 1 },
+    pass_result: { pass: 1, max_iterations: 2, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] } });
+  assert.equal("effort" in (settled.domain_policy?.controls ?? {}), false);
+  const trace = readFileSync(join(root, "harness", "model-trace.jsonl"), "utf8");
+  assert.match(trace, /policy evaluation or controls rejected/);
+});
+
+test("L5 verifyBeforeSubmit controls persist while agent effort cannot override session effort", async () => {
   const root = mkdtempSync(join(tmpdir(), "resilience-l5-control-"));
   const components = new LayeredComponents(join(root, "harness", "components"));
   const l5Policy = `// loop-policy-ts-v1
@@ -1321,7 +1395,7 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
     policy: {
       use: {},
       flow: { onSettle: "inherit" },
-      controls: { phase: "VERIFY", verifyBeforeSubmit: true, effort: "high" },
+      controls: { phase: "VERIFY", verifyBeforeSubmit: true },
     },
   };
 }`;
@@ -1344,7 +1418,7 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
     pass_result: { pass: 1, max_iterations: 4, executed: 1, new_states: 1, failures: 0, surprises: 0, completed: false, no_progress: false, facts: [] },
   });
   assert.equal(settled.domain_policy?.controls?.verifyBeforeSubmit, true);
-  assert.equal(settled.domain_policy?.controls?.effort, "high");
+  assert.equal("effort" in (settled.domain_policy?.controls ?? {}), false);
 
   const seenEfforts: Array<string | undefined> = [];
   const prompts: string[] = [];
@@ -1386,10 +1460,12 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
       max_tokens: 512,
       max_turns: 7,
       remaining_model_calls: 8,
+      reasoning_effort: "low",
       api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
     });
     // Wait: reflect_component is not isLocalVerification; check that repeated read_process_evidence hit circuit breaker!
-    assert.equal(seenEfforts[0], "high");
+    assert.equal(seenEfforts[0], "low");
+    assert.doesNotMatch(prompts[0] ?? "", /effort=high/);
     assert.match(prompts[1] ?? "", /verifyBeforeSubmit/);
     assert.equal(out.receipts?.[3]?.receipt?.error, "repeated tool call blocked by circuit breaker; change arguments or proceed to submission");
   } finally {
@@ -1578,7 +1654,7 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
     policy: {
       use: {},
       flow: { onSettle: "inherit" },
-      controls: { phase: "VERIFY", verifyBeforeSubmit: true, effort: "low" },
+      controls: { phase: "VERIFY", verifyBeforeSubmit: true },
     },
   };
 }`;
@@ -1640,7 +1716,8 @@ export function reduce(_e: LoopEvent, state: null, _v: LoopView): PolicyResult {
       api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
     });
     assert.equal(callCount, 4);
-    assert.match(seenPrompts[0] ?? "", /Current phase: VERIFY \(verifyBeforeSubmit=true, effort=low\)/);
+    assert.match(seenPrompts[0] ?? "", /Current phase: VERIFY \(verifyBeforeSubmit=true\)/);
+    assert.doesNotMatch(seenPrompts[0] ?? "", /effort=low/);
     assert.match(seenPrompts[2] ?? "", /Read-only python_eval verification receipt/);
     assert.match(seenPrompts[2] ?? "", /49/);
     assert.match(seenPrompts[3] ?? "", /Verified empirically: 7 \* 7 prints 49/);
@@ -1921,14 +1998,21 @@ test("propose deduplicates latest feedback, truncates default workflow boilerpla
     assert.doesNotMatch(evalHistPart, /METRICS_ROW1_FULL/);
     assert.doesNotMatch(evalHistPart, /METRICS_ROW2_ONLY_IN_FEEDBACK/);
     assert.match(userText, /Latest authoritative evaluator feedback:[\s\S]*METRICS_ROW2_ONLY_IN_FEEDBACK/);
+    assert.equal(userText.split("Latest authoritative evaluator feedback:\n").length - 1, 1);
+    assert.equal(userText.split("METRICS_ROW2_ONLY_IN_FEEDBACK").length - 1, 1);
+    assert.equal(userText.split("Comparison facts (host-computed from evaluator history; descriptive, not causal): ").length - 1, 1);
+    assert.match(userText, /history\.jsonl#iteration-1/);
     assert.match(userText, /Session progress: pass=2\/5; no_progress_streak=1; remaining_model_calls=7/);
     assert.match(userText, /same_artifact_scores=\{"observations":2,"min":18,"max":20\}/);
     assert.doesNotMatch(userText, /RECENT SETTLED EPISODES/);
     const wfHeadPart = userText.split("Active workflow (L5 default@v0 [default]")[1]!.split("ACTION CONTEXT:")[0]!;
     assert.match(wfHeadPart, /const WORKFLOW_CONFIG:[\s\S]*"maxRepairSteps":1/);
+    assert.doesNotMatch(wfHeadPart, /stepEffort/);
     assert.doesNotMatch(wfHeadPart, /export async function solveStep/);
     const peJson = JSON.parse(userText.split("process_evidence:\n")[1]!);
-    assert.ok(peJson.recent_actions[0].output.length <= 160);
+    assert.equal(peJson.recent_actions[0].output.length, 160);
+    assert.equal(peJson.component_outcomes, undefined);
+    assert.equal(peJson.recent, undefined);
   } finally {
     server.close();
   }

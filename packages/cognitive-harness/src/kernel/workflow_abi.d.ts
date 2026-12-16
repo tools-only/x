@@ -40,7 +40,6 @@ export type StepOptions = {
   memories?: string[];
   tools?: string[];
   phase?: string;
-  effort?: "low" | "high";
   feedback?: unknown;
   instruction?: string;
 };
