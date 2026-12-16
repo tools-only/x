@@ -157,6 +157,8 @@ export class ControlPlane {
     isSubmission?: boolean;
     artifactSha256?: string;
     evaluatedArtifactHashes?: Record<string, string>;
+    /** True only when the caller supplied an explicit, bounded retest reason. */
+    allowDuplicateRetest?: boolean;
   }): ControlDecision {
     if (call.isSubmission) {
       if (this.controls.verifyBeforeSubmit === true && this.localVerificationsThisUnit === 0) {
@@ -165,7 +167,7 @@ export class ControlPlane {
           reason: "phase gate (verifyBeforeSubmit): run at least one local verification action before submitting",
         };
       }
-      if (call.artifactSha256 && call.evaluatedArtifactHashes?.[call.artifactSha256]) {
+      if (call.artifactSha256 && call.evaluatedArtifactHashes?.[call.artifactSha256] && call.allowDuplicateRetest !== true) {
         return {
           action: "block",
           reason: "duplicate_submission",

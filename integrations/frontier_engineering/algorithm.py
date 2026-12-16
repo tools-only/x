@@ -175,6 +175,18 @@ class CognitiveHarnessAlgorithm(Algorithm):
         shutil.copy2(initial, initial_copy)
         initial_hash = hashlib.sha256(initial_copy.read_bytes()).hexdigest()
         paired_evaluation = bool(self.cfg.algorithm.get("paired_evaluation", False))
+        confirmation_evaluations = self.cfg.algorithm.get("best_confirmation_evaluations", 1)
+        if type(confirmation_evaluations) is not int or confirmation_evaluations < 1:
+            raise ValueError("best_confirmation_evaluations must be a positive integer")
+        max_artifact_retests = self.cfg.algorithm.get("max_artifact_retests", 1)
+        if type(max_artifact_retests) is not int or max_artifact_retests < 0:
+            raise ValueError("max_artifact_retests must be a nonnegative integer")
+        max_retests_per_artifact = self.cfg.algorithm.get("max_retests_per_artifact", 1)
+        if type(max_retests_per_artifact) is not int or max_retests_per_artifact < 0:
+            raise ValueError("max_retests_per_artifact must be a nonnegative integer")
+        no_progress_stop_rounds = self.cfg.algorithm.get("no_progress_stop_rounds", 0)
+        if type(no_progress_stop_rounds) is not int or no_progress_stop_rounds < 0:
+            raise ValueError("no_progress_stop_rounds must be a nonnegative integer")
         best_path = initial_copy
         best_score: float | None = None
         history = output / "history.jsonl"
@@ -203,6 +215,13 @@ class CognitiveHarnessAlgorithm(Algorithm):
         if calibration_mode and "max_consecutive_duplicates" not in self.cfg.algorithm:
             max_consecutive_duplicates = None  # duplicate_observed is recorded; the run is not stopped
         artifact_scores: dict[str, list[float]] = {}
+        artifact_relative_scores: dict[str, list[float]] = {}
+        artifact_retest_counts: dict[str, int] = {}
+        total_artifact_retests = 0
+        confirmation_evaluation_count = 0
+        no_progress_streak = 0
+        recent_valid_scores: list[float] = []
+        best_confidence: dict[str, Any] | None = None
         started_at = time.monotonic()
         configured_wall_seconds = self.cfg.algorithm.get("max_wall_seconds")
         max_wall_seconds = math.inf if configured_wall_seconds is None else float(configured_wall_seconds)
@@ -257,6 +276,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "paired_evaluation": paired_evaluation,
             "block_duplicate_submissions": block_duplicate_submissions,
             "max_consecutive_duplicates": max_consecutive_duplicates,
+            "best_confirmation_evaluations": confirmation_evaluations,
+            "max_artifact_retests": max_artifact_retests,
+            "max_retests_per_artifact": max_retests_per_artifact,
+            "no_progress_stop_rounds": no_progress_stop_rounds,
             "target_score": target_score,
         }
         (output / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
@@ -313,6 +336,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
             with history.open("a", encoding="utf-8") as sink:
                 sink.write(json.dumps({"kind": "friction_recovery", "after_iteration": index,
                     "applied": result.get("applied", []), "error": result.get("error"), "model_calls": model_calls}) + "\n")
+
+        def score_median(values: list[float]) -> float:
+            ordered = sorted(values)
+            middle = len(ordered) // 2
+            return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
 
         async def paired_score(candidate: Path) -> tuple[Any, dict[str, Any], dict[str, Any]]:
             if not paired_evaluation:
@@ -394,6 +422,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
                     "allow_consult": controls.get("allowConsult", True),
                     "allow_agent_stop": allow_agent_stop,
                     **({"evaluated_artifact_hashes": dict(candidate_hashes)} if block_duplicate_submissions and candidate_hashes and not calibration_mode else {}),
+                    "allow_artifact_retest": max_artifact_retests > 0 and total_artifact_retests < max_artifact_retests,
+                    **({"retested_artifact_hashes": [artifact_hash for artifact_hash, count in artifact_retest_counts.items()
+                        if count >= max_retests_per_artifact]} if artifact_retest_counts else {}),
                     **({"target_score": target_score} if target_score is not None else {}),
                     **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
                     **prime,
@@ -474,6 +505,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
             else:
                 result, metrics, comparison = await paired_score(candidate)
                 candidate_hashes.setdefault(candidate_hash, candidate.name)
+            retest_reason = proposal.get("retest_reason") if isinstance(proposal.get("retest_reason"), str) else ""
+            retest_reason = retest_reason.strip()[:500]
+            retest_allowed = False
             if index:
                 evaluated_candidates += 1
                 if not precheck_rejection:
@@ -481,6 +515,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
                         duplicate_evaluated_candidates += 1
                         consecutive_duplicates += 1
                         last_duplicate_of = duplicate_of
+                        if (retest_reason and total_artifact_retests < max_artifact_retests
+                                and artifact_retest_counts.get(candidate_hash, 0) < max_retests_per_artifact):
+                            retest_allowed = True
+                            total_artifact_retests += 1
+                            artifact_retest_counts[candidate_hash] = artifact_retest_counts.get(candidate_hash, 0) + 1
                     else:
                         consecutive_duplicates = 0
                         last_duplicate_of = None
@@ -497,17 +536,55 @@ class CognitiveHarnessAlgorithm(Algorithm):
             if not math.isfinite(score):
                 score = float("-inf")
             relative_score = comparison.get("relative_score") if paired_evaluation else score if math.isfinite(score) else None
-            record_high = valid and relative_score is not None and math.isfinite(relative_score) and (best_score is None or relative_score > best_score)
-            score_record_improved = index > 0 and record_high
-            improved = score_record_improved and duplicate_of is None
-            if record_high:
-                best_score, best_path = relative_score, candidate
-                best_metrics = metrics
             same_artifact_scores = None
+            artifact_confidence = None
+            aggregate_score: float | None = None
+            confirmed = False
             if not precheck_rejection and math.isfinite(score):
                 observations = artifact_scores.setdefault(candidate_hash, [])
                 observations.append(score)
-                same_artifact_scores = {"observations": len(observations), "min": min(observations), "max": max(observations)}
+                if valid and relative_score is not None and math.isfinite(relative_score):
+                    relative_observations = artifact_relative_scores.setdefault(candidate_hash, [])
+                    relative_observations.append(relative_score)
+                    prospective = index == 0 or best_score is None or relative_score > best_score or score_median(relative_observations) > best_score
+                    if index > 0 and confirmation_evaluations > 1 and len(relative_observations) < confirmation_evaluations and prospective:
+                        while len(relative_observations) < confirmation_evaluations and time.monotonic() - started_at < max_wall_seconds:
+                            extra_result, extra_metrics, extra_comparison = await paired_score(candidate)
+                            confirmation_evaluation_count += 1
+                            extra_score = float(extra_metrics.get("combined_score", float("-inf")))
+                            if not math.isfinite(extra_score):
+                                break
+                            extra_valid = float(extra_metrics.get("valid", 0)) > 0
+                            extra_relative = extra_comparison.get("relative_score") if paired_evaluation else extra_score if math.isfinite(extra_score) else None
+                            if extra_valid and extra_relative is not None and math.isfinite(extra_relative):
+                                observations.append(extra_score)
+                                relative_observations.append(extra_relative)
+                            else:
+                                break
+                    same_artifact_scores = {"observations": len(observations), "min": min(observations), "max": max(observations)}
+                    aggregate_score = relative_score if index == 0 or confirmation_evaluations == 1 else score_median(relative_observations)
+                    confirmed = index == 0 or confirmation_evaluations == 1 or len(relative_observations) >= confirmation_evaluations
+                    artifact_confidence = {"k": confirmation_evaluations, "observations": len(relative_observations),
+                        "aggregate_score": aggregate_score, "min": min(relative_observations), "max": max(relative_observations),
+                        "spread": max(relative_observations) - min(relative_observations), "confirmed": confirmed}
+                else:
+                    same_artifact_scores = {"observations": len(observations), "min": min(observations), "max": max(observations)}
+            record_high = bool(valid and aggregate_score is not None and math.isfinite(aggregate_score)
+                and confirmed and (best_score is None or aggregate_score > best_score))
+            score_record_improved = index > 0 and record_high
+            improved = score_record_improved and duplicate_of is None
+            if record_high:
+                best_score, best_path = aggregate_score, candidate
+                best_metrics = metrics
+                if artifact_confidence is not None:
+                    best_confidence = artifact_confidence
+            if index > 0 and not precheck_rejection:
+                if improved:
+                    no_progress_streak = 0
+                elif valid and math.isfinite(score):
+                    no_progress_streak += 1
+            if valid and math.isfinite(score):
+                recent_valid_scores.append(score)
             if valid and relative_score is not None and math.isfinite(relative_score):
                 archive.append({"path": str(candidate), "score": relative_score,
                     "parent": str(parent) if index else None})
@@ -553,7 +630,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
                      "parent": str(parent) if index else None,
                      "score": None if precheck_rejection else score if math.isfinite(score) else None,
                      "best_score": best_score, "improved": improved,
-                     "score_record_improved": score_record_improved, "same_artifact_scores": same_artifact_scores, "model_calls": model_calls,
+                     "score_record_improved": score_record_improved, "same_artifact_scores": same_artifact_scores,
+                     "artifact_confidence": artifact_confidence,
+                     "retested": retest_allowed, **({"retest_reason": retest_reason} if retest_allowed else {}),
+                     **({"retest_rejected": True} if duplicate_of is not None and retest_reason and not retest_allowed else {}),
+                     "no_progress_streak": no_progress_streak, "model_calls": model_calls,
                      **({"duplicate_observed": True} if calibration_mode and duplicate_of is not None else {}),
                      "proposal_usage": proposal.get("usage") if index else None,
                      "components_shown": proposal.get("shown") if index else [],
@@ -569,6 +650,26 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 sink.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
             print(json.dumps(event, ensure_ascii=False, default=str))
 
+            if no_progress_stop_rounds > 0 and index > 0 and no_progress_streak >= no_progress_stop_rounds:
+                noise = [{"sha256": artifact_hash[:12], "observations": len(values), "spread": max(values) - min(values)}
+                    for artifact_hash, values in artifact_scores.items() if len(values) >= 2 and max(values) > min(values)]
+                saturation: list[str] = []
+                if target_score is not None and best_score is not None and best_score >= target_score:
+                    saturation.append("target_score_reached")
+                if any(len(values) >= 2 and max(values) == min(values) for values in artifact_scores.values()):
+                    saturation.append("repeat_scores_identical")
+                recent = recent_valid_scores[-no_progress_stop_rounds:]
+                if len(recent) >= 2 and max(recent) - min(recent) <= 1e-9:
+                    saturation.append("recent_scores_plateau")
+                if noise or saturation:
+                    stop_reason = "no_progress_noise_or_saturation"
+                    stop_detail = {"reason": "sustained_no_progress_with_noise_or_saturation",
+                        "no_progress_rounds": no_progress_streak, "noise": noise[:8], "saturation": saturation[:8],
+                        "best_score": best_score, "best_candidate": str(best_path)}
+                    with history.open("a", encoding="utf-8") as sink:
+                        sink.write(json.dumps({"kind": "bounded_early_stop", "iteration": index, **stop_detail,
+                            "model_calls": model_calls}, ensure_ascii=False) + "\n")
+                    break
             feedback = dict(event)
             feedback["relative_score"] = relative_score
             feedback["paired_evaluation"] = paired_evaluation
@@ -715,6 +816,9 @@ class CognitiveHarnessAlgorithm(Algorithm):
             "evaluated_candidates": evaluated_candidates,
             "unique_evaluated_candidates": max(0, evaluated_candidates - duplicate_evaluated_candidates),
             "duplicate_evaluated_candidates": duplicate_evaluated_candidates,
+            "artifact_retests": total_artifact_retests,
+            "confirmation_evaluations": confirmation_evaluation_count,
+            "best_confidence": best_confidence,
             "completed": evaluated_candidates == iterations,
             "stop_reason": stop_reason, **({"stop_detail": stop_detail} if stop_detail else {}),
             "usage": total_usage, "failed_model_calls": failed_model_calls,

@@ -72,6 +72,11 @@ export type ServeRequest = {
   default_evolution?: EvolutionControl;
   review_available?: boolean;
   evaluated_artifact_hashes?: Record<string, string>;
+  /** Bounded opt-in for an explicitly reasoned re-evaluation of an already eval
+   *  uated artifact; reasonless duplicates stay blocked. */
+  allow_artifact_retest?: boolean;
+  /** Artifacts that already used their configured retest allowance. */
+  retested_artifact_hashes?: string[];
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
   use_workflow?: boolean;
   /** Seeds the fixed method prior (L4 skill) once per run; pass false to run without it. */
@@ -2390,17 +2395,24 @@ async function executeModelTurnLoop(): Promise<void> {
       artifactRef = registry.issue(candidateCode, turn).ref;
       const canRetrySubmissionGate = turn + 1 < maxTurns
         || (!finalizationGranted && maxTurns < 8 && (request.max_wall_ms == null || request.max_wall_ms > Date.now() - runtimeStarted));
+      const retestReason = typeof output.retest_reason === "string" ? output.retest_reason.trim().slice(0, 500) : "";
+      const alreadyRetested = Boolean(artifactSha && request.retested_artifact_hashes?.includes(artifactSha));
+      const retestAllowed = request.allow_artifact_retest === true && retestReason.length > 0 && !alreadyRetested;
       const decision = evolutionSystem.control.beforeToolCall({
         name: "submit",
         isSubmission: true,
         artifactSha256: artifactSha,
         evaluatedArtifactHashes: request.evaluated_artifact_hashes,
+        allowDuplicateRetest: retestAllowed,
       });
       if (decision.action === "block" && canRetrySubmissionGate && modelCalls < modelCallLimit) {
         if (decision.duplicateOf && !duplicateGuardWarned) {
           duplicateGuardWarned = true;
           recordProcess({ type: "duplicate_submission_blocked", sha256: artifactSha, duplicate_of: decision.duplicateOf, turn });
-          throw Error(`duplicate submission blocked: identical bytes (sha256=${artifactSha!.slice(0, 12)}) were already evaluated as ${decision.duplicateOf}; modify the artifact or finish fixing your scratch implementation before submitting`);
+          const retestHint = request.allow_artifact_retest === true && !alreadyRetested
+            ? " or supply retest_reason to request an explicitly reasoned re-evaluation"
+            : alreadyRetested ? "; this artifact already used its configured retest allowance" : "";
+          throw Error(`duplicate submission blocked: identical bytes (sha256=${artifactSha!.slice(0, 12)}) were already evaluated as ${decision.duplicateOf}; modify the artifact or finish fixing your scratch implementation before submitting${retestHint}`);
         }
         if (!decision.duplicateOf && !phaseGateWarned) {
           phaseGateWarned = true;
@@ -2413,6 +2425,11 @@ async function executeModelTurnLoop(): Promise<void> {
       submissionEcho.ref = artifactRef;
       submissionEcho.sha256 = artifactSha;
       submissionEcho.bytes = Buffer.byteLength(candidateCode, "utf8");
+      if (retestAllowed && artifactSha && request.evaluated_artifact_hashes?.[artifactSha]) {
+        submissionEcho.retested = true;
+        submissionEcho.retest_reason = retestReason;
+        recordProcess({ type: "duplicate_submission_retest", sha256: artifactSha, duplicate_of: request.evaluated_artifact_hashes[artifactSha], retest_reason: retestReason, turn });
+      }
     }
     const submissionRecord = output.submission as Record<string, unknown> | undefined;
     if (submissionRecord && submissionRecord.path !== undefined)

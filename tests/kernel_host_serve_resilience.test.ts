@@ -2944,3 +2944,79 @@ test("Step 0 fallback: without bwrap or python_wasi, run_tool reports capability
     assert.ok(!(proposed.used ?? []).some((ref: string) => ref.startsWith("tool/quick_len@")));
   } finally { server.close(); }
 });
+
+test("Step 1 duplicate gate: explicit reasoned retest is allowed once and records retest event", async () => {
+  const root = mkdtempSync(join(tmpdir(), "resilience-dup-retest-"));
+  const dupHash = createHash("sha256").update("dup_code", "utf8").digest("hex");
+  let callCount = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      callCount++;
+      const content = JSON.stringify({ code: "dup_code", decision: "confirm noisy score",
+        retest_reason: "Earlier score may be a noisy single evaluation; confirm with another run." });
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+    });
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  try {
+    const out = await invokeRuntime({
+      root, op: "propose", task: "optimize", code: "base", history: "", model: "scripted",
+      max_tokens: 512, max_turns: 3, remaining_model_calls: 4,
+      evaluated_artifact_hashes: { [dupHash]: "candidate_000.cpp" },
+      allow_artifact_retest: true, retested_artifact_hashes: [],
+      api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    });
+    assert.equal(out.runtime_error, undefined);
+    assert.equal(callCount, 1);
+    assert.equal(out.code, "dup_code");
+    assert.equal(out.submission?.retested, true);
+    assert.match(String(out.submission?.retest_reason ?? ""), /noisy single evaluation/);
+    const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(proc.some(row => row.type === "duplicate_submission_retest" && row.duplicate_of === "candidate_000.cpp"), true);
+    assert.equal(proc.some(row => row.type === "duplicate_submission_blocked"), false);
+  } finally { server.close(); }
+});
+
+test("Step 1 duplicate gate: reasonless or already-retested duplicates stay blocked", async () => {
+  for (const [label, extra] of [
+    ["reasonless", { allow_artifact_retest: true, retested_artifact_hashes: [] as string[] }],
+    ["already-used", { allow_artifact_retest: true, retested_artifact_hashes: ["HASH"] }],
+    ["disabled", { allow_artifact_retest: false, retested_artifact_hashes: [] as string[] }],
+  ] as const) {
+    const root = mkdtempSync(join(tmpdir(), `resilience-dup-still-blocked-${label}-`));
+    const code = `dup_code_${label}`;
+    const dupHash = createHash("sha256").update(code, "utf8").digest("hex");
+    const retested = extra.retested_artifact_hashes.map(hash => hash === "HASH" ? dupHash : hash);
+    let callCount = 0;
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        callCount++;
+        const content = callCount === 1
+          ? JSON.stringify(label === "reasonless"
+              ? { code, decision: "same bytes" }
+              : { code, decision: "same bytes", retest_reason: "please retest" })
+          : JSON.stringify({ code: `improved_${label}`, decision: "revised after block" });
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }] }));
+      });
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const out = await invokeRuntime({
+        root, op: "propose", task: "optimize", code: "base", history: "", model: "scripted",
+        max_tokens: 512, max_turns: 3, remaining_model_calls: 4,
+        evaluated_artifact_hashes: { [dupHash]: "candidate_000.cpp" },
+        ...extra, retested_artifact_hashes: retested,
+        api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      });
+      assert.equal(out.runtime_error, undefined, label);
+      assert.equal(callCount, 2, label);
+      assert.equal(out.code, `improved_${label}`, label);
+      const proc = readFileSync(join(root, "harness", "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(proc.some(row => row.type === "duplicate_submission_blocked" && row.duplicate_of === "candidate_000.cpp"), true, label);
+    } finally { server.close(); }
+  }
+});
