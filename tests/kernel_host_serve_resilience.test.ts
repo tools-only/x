@@ -110,6 +110,8 @@ test("evolve inlines patched workflow config and shows exact active memory size"
     assert.equal(proposed.runtime_error, undefined);
     assert.match(seen[1]!.at(-1)!.content, /\[L2 memory\/compact_law v1; 17 chars;/);
     assert.match(seen[1]![0]!.content, /\{"action":\{"op":"consult","question":"\.\.\."\}\}/);
+    assert.match(seen[1]![0]!.content, /read-only isolated analyst.*ephemeral sandbox cannot read or modify your \/scratch files or publish tools/);
+    assert.match(seen[1]![0]!.content, /put needed snippets in question.*persistent edits via python_eval/);
   } finally { server.close(); }
 });
 
@@ -274,8 +276,11 @@ test("consult probe without a verdict budget preserves the paid answer as unveri
     { op: "add", kind: "subagent", name: "reviewer", body: "Check objective evidence.", layer: "L4" },
   ]);
   let calls = 0;
+  const seen: Array<Array<{ role: string; content: string }>> = [];
   const server = createServer(async (req, res) => {
-    for await (const _chunk of req) { /* consume request */ }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push(JSON.parse(body).messages);
     calls++;
     // With one model call left after the consult itself, the probe interface is not offered:
     // the child answers directly and the parent keeps that answer instead of losing it to an error.
@@ -292,6 +297,10 @@ test("consult probe without a verdict budget preserves the paid answer as unveri
       api_base: `http://127.0.0.1:${(server.address() as { port: number }).port}` });
     assert.equal(out.runtime_error, undefined);
     assert.equal(calls, 3);
+    assert.match(seen[0]![0]!.content, /combine inspect, edit, and verify in one python_eval cell instead of spending separate turns only printing lines/);
+    assert.match(seen[1]![0]!.content, /read-only analyst in an ephemeral isolated sandbox/);
+    assert.match(seen[1]![0]!.content, /cannot access the parent's \/scratch files, persist edits for the parent, or publish tools/);
+    assert.match(seen[1]![0]!.content, /self-contained using supplied context or snippets, not opening or writing parent \/scratch paths/);
     assert.equal(out.code, "return 1");
     const receipt = out.receipts[0]?.receipt;
     assert.equal(receipt.error, undefined);
@@ -322,7 +331,7 @@ test("consult rejection before any model call leaves a process-evidence record w
     // Run 1: three named consults pass the active-use offer (reviewer is live, so the default
     // inheritance offers it); the third hits the per-evolution limit. Run 2: an unnamed consult
     // hits the model-call budget gate immediately.
-    const content = payload.messages[0].content === "Check objective evidence."
+    const content = payload.messages[0].content.startsWith("Check objective evidence.\n\nYou are a read-only analyst")
       ? "From the evidence, one boundary case is unresolved."
       : (++parentCalls === 1 ? JSON.stringify({ action: { op: "consult", name: "reviewer", question: "First" } })
       : parentCalls === 2 ? JSON.stringify({ action: { op: "consult", name: "reviewer", question: "Second" } })
@@ -429,6 +438,9 @@ test("consult mounts only requested readonly tools in its isolated Python probe"
     assert.equal(out.runtime_error, undefined);
     assert.equal(out.code, "return 1");
     assert.equal(calls, 4);
+    assert.match(seen[1][0].content, /read-only analyst in an ephemeral isolated sandbox/);
+    assert.match(seen[1][0].content, /cannot access the parent's \/scratch files, persist edits for the parent, or publish tools/);
+    assert.match(seen[1][0].content, /self-contained using supplied context or snippets, not opening or writing parent \/scratch paths/);
     assert.match(seen[1][0].content, /read_count\(args\)/);
     assert.doesNotMatch(seen[1][0].content, /write_count\(args\)/);
     assert.match(seen[2].at(-1).content, /7/);
@@ -799,7 +811,7 @@ test("P2: consult omits json_object response_format and rejects hollow subagent 
     let body = "";
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(body);
-    const isConsult = payload.messages[0].content === "Analyze bottleneck and propose single-variable test.";
+    const isConsult = payload.messages[0].content.startsWith("Analyze bottleneck and propose single-variable test.\n\nYou are a read-only analyst");
     requests.push({ scope: isConsult ? "consult" : "evolve", response_format: payload.response_format });
 
     let content = '{"changes":[]}';

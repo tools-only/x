@@ -959,7 +959,7 @@ const actionExamples = [
   ...(request.op === "propose" && carrierEnabled("skill")
     ? [`Apply a published skill directly (0 extra model calls): {"action":{"op":"run_skill","name":"skill_name"}} (returns its procedure for this turn; add "input":"..." only when you want a focused subcall).`] : []),
   ...(carrierEnabled("subagent") && request.allow_consult !== false
-    ? [`Delegate a concrete block (unfamiliar spec or low-level semantics, repeated local failures, or clean isolated verification) without cluttering this loop: {"action":{"op":"consult","question":"..."}}. Omit name for a one-time investigation, or pass an existing subagent name. memories/skills/tools/readonly_verify are optional; the host supplies defaults. Use the returned conclusion to decide the next action; consult is optional.`] : []),
+    ? [`Consult a read-only isolated analyst for spec/logic review, failure diagnosis, or a self-contained check: {"action":{"op":"consult","question":"..."}}. Its ephemeral sandbox cannot read or modify your /scratch files or publish tools; put needed snippets in question (or optional memories/skills/tools slices), and make persistent edits via python_eval. Omit name for a one-time investigation, or pass an existing subagent name; readonly_verify is optional. Use its conclusion to decide the next action.`] : []),
 ].join("\n");
 const actionGuide = actionExamples
   ? `\n\nOptional intermediate actions (allowed action.op: ${allowedActionOps.join(", ")}; do NOT wrap final ${request.op === "propose" ? "candidate submission" : "changes array"} in "action"):\n${actionExamples}`
@@ -2014,9 +2014,10 @@ async function runConsultSlice(opts: {
     && t._host?.auto_scope?.readonly === true && requestedToolSet.has(t.name)
     && (selected.some(ref => ref.kind === "tool" && ref.id === t.id)
       || requestPublishedTools.get(t.name)?.hash === t.hash));
+  const consultIsolation = "You are a read-only analyst in an ephemeral isolated sandbox: you cannot access the parent's /scratch files, persist edits for the parent, or publish tools. Any Python check must be self-contained using supplied context or snippets, not opening or writing parent /scratch paths.";
   const consultSystem = probeAffordable
-    ? `${procedure}\n\nYou use a host-executed text protocol. Either answer the delegated question directly from the supplied evidence, or request ONE bounded read-only Python check by returning ONLY {"python_eval":"<python_code>"}. This JSON is an execution request, not a claim that you have already run code: the host executes it in an isolated Python workspace and returns a receipt before your final answer. Tool publication is disabled. Additional published read-only tools: ${readonlyTools.map(t => `${t.name}(args): ${t.summary ?? "JSON object -> JSON value"}`).join("; ") || "none; the Python request interface remains available"}.`
-    : procedure;
+    ? `${procedure}\n\n${consultIsolation}\n\nYou use a host-executed text protocol. Either answer the delegated question directly from the supplied evidence, or request ONE bounded read-only Python check by returning ONLY {"python_eval":"<python_code>"}. This JSON is an execution request, not a claim that you have already run code: the host executes it in an isolated Python workspace and returns a receipt before your final answer. Tool publication is disabled. Additional published read-only tools: ${readonlyTools.map(t => `${t.name}(args): ${t.summary ?? "JSON object -> JSON value"}`).join("; ") || "none; the Python request interface remains available"}.`
+    : `${procedure}\n\n${consultIsolation}`;
   const sliceBlock = slicedContext.length ? `\n\nProvided Harness slices:\n${slicedContext.join("\n\n")}` : "";
   const consultMessages: ModelMessage[] = [
     { role: "system", content: consultSystem },
