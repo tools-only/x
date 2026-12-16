@@ -78,6 +78,11 @@ export type ServeRequest = {
   /** Artifacts that already used their configured retest allowance. */
   retested_artifact_hashes?: string[];
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
+  /** Opt in to non-advisory component trials: promotions/rollbacks and dormant marking take effect.
+   *  Defaults to true (advisory-only) to preserve existing host behavior. */
+  advisory_trials?: boolean;
+  /** Bounded confirmation window for non-advisory trials (clamped 1..20); defaults to 2. */
+  trial_window?: number;
   use_workflow?: boolean;
   /** Seeds the fixed method prior (L4 skill) once per run; pass false to run without it. */
   seed_method_skill?: boolean;
@@ -383,8 +388,9 @@ const objectiveCompletion = (() => {
     return { verified: true, reason: `target_score reached (${latestFeedbackScore}>=${targetScore})` };
   return { verified: false, reason: targetScore !== undefined ? `evaluator completed=false; target_score=${targetScore} not met` : "evaluator completed=false; no target_score met" };
 })();
-const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedCarriers, trialWindow: 2,
-  advisoryTrials: true,
+const trialWindow = Math.min(20, Math.max(1, Math.trunc(Number.isFinite(Number(request.trial_window)) ? Number(request.trial_window) : 2)));
+const systemOptions = { adapter, runDir: join(request.root, "harness"), allowedCarriers, trialWindow,
+  advisoryTrials: request.advisory_trials !== false,
   enforceUsageForRevise: request.enforce_usage_for_revise ?? "off",
   trialBaselineScore: options.baselineScore?.(request),
   objectiveCompleted: () => objectiveCompletion.verified,
@@ -491,7 +497,7 @@ if (request.op === "precheck") {
       if (result?.ok !== true) error = result?.error || `precheck ${name} failed`;
     } catch (caught) { error = String(caught).slice(0, 500); }
     evolutionSystem.append([{ unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "task", kind: "bound_use",
-      payload: { component: item, proposalRequestId: request.process_request_id, ok: completed, error: completed ? undefined : error, elapsed_ms: Date.now() - checkStarted } },
+      payload: { component: item, proposalRequestId: request.process_request_id, ok: completed, error: completed ? undefined : error, elapsed_ms: Date.now() - checkStarted, via: "precheck", trigger: automatic ? "automatic" : "requested" } },
     { unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor: "system", kind: "receipt", provenance: "agent_precheck",
       payload: { component: item, valid: !error, intervention: false, changed_action: Boolean(error), error: error || undefined } }]);
     components.recordInvocation("tool", name, 0, 0, { ok: !error, witness: error || undefined });
@@ -684,6 +690,12 @@ function recordAutoAttached(kind: Kind, item: Component, trigger: string) {
   const ref = { kind, name: item.name, version: item.version, hash: item.hash };
   autoAttached.push({ ...ref, trigger, used: false });
   recordProcess({ type: "component_auto", trigger, via: trigger, component: ref, ok: true });
+  const actor = request.op === "evolve" ? "review" as const : "task" as const;
+  evolutionSystem.append([
+    { unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor, kind: "component_exposure", payload: { component: ref } },
+    { unitId: evolutionSystem.continuity.snapshot().unitId, requestId, actor, kind: "component_read",
+      payload: { component: ref, automatic: true, via: trigger, trigger } },
+  ]);
 }
 if (request.op !== "settle" && request.op !== "refresh_policy") writeFileSync(attemptPath, JSON.stringify({ model_calls: 0, usage }));
 let settlement = state.settlement;
@@ -1479,7 +1491,7 @@ const proposeSessionProgress = [
 let user = request.op === "propose"
   ? `Task:
 ${request.task}\n\nCurrent edit base ${JSON.stringify(request.candidate_evidence ?? {})} (edits apply to this source; reviewed failures may be a different version):\n${request.code}\n\nEvaluated history:\n${compactHistory}\n\n${settledContext ? `Settled evidence index:\n${settledContext}\n\n` : ""}${comparisonFactsBlock}${handoffBlock}Active harness:\n${componentText.slice(0, 5000)}\n\n${workflowHead}\n\n${actionContextStrip({ check: String((settlement as any)?.result?.facts?.join("; ") ?? "initial candidate"), focus: graph.goal ?? "improve valid score" })}\nSession progress: ${proposeSessionProgress}.\nCurrent phase: ${effectivePhase}${controlTags.length ? ` (${controlTags.join(", ")})` : ""}; bound method: ${method ? `skill/${method.name}@v${method.version}` : "none"}.`
-  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, components: (settlement as any)?.components, trials: evolutionSystem.trials.all().map(({ kind, name, version, status, remaining, baselineScore, deltas }) => ({ kind, name, version, status, remaining, baselineScore, deltas })), baseline: options.baselineScore?.(request), score: latestFeedbackScore, ...(adapter.evolutionBaseline?.() ?? {}) })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
+  : `Evolve Briefing\nTrigger and focus: ${JSON.stringify({ trigger: pendingEvolution?.trigger ?? (request.feedback?.valid === false ? "invalid" : request.model_failure ? "model_failure" : request.feedback?.score_record_improved ? "improved" : "no_progress"), focus: pendingEvolution?.focus })}\nTask: ${request.task}\nAuthoritative evaluator: ${JSON.stringify(reviewFeedback)}\nSettlement and baseline: ${JSON.stringify({ result: (settlement as any)?.result, decision: (settlement as any)?.decision, components: (settlement as any)?.components, trials: evolutionSystem.trials.all().map(({ kind, name, version, status, remaining, baselineScore, deltas }) => ({ kind, name, version, status, remaining, baselineScore, deltas })), baseline: options.baselineScore?.(request), score: latestFeedbackScore, ...(adapter.evolutionBaseline?.() ?? {}) })}${comparisonFacts ? `\nComparison facts (host-computed from evaluator history; descriptive, not causal): ${JSON.stringify(comparisonFacts).slice(0, 1400)}` : ""}\nComponent attribution (shown -> used -> subsequent evaluator score/time change; descriptive, not causal): ${JSON.stringify(request.op === "evolve" ? evolutionSystem.componentAttribution(8) : []).slice(0, 1600)}\nWorldStateSnapshot: ${JSON.stringify(worldStateSnapshot)}\nWorking trace: ${JSON.stringify(state.lastWorkingTrace ?? null)}\nComponent index (read_component for full sources):\n${componentIndex}${workflowBlock}\nDecision facts: ${decisionFacts}${attentionBlock}${state.recovery ? `\nPrevious review outcome: ${state.recovery}` : ""}`;
 if (request.op === "propose" && method) user += `\n\nBound method skill/${method.name}@v${method.version}:\n${method.body}`;
 
 if (request.op === "propose" && request.feedback)
@@ -2879,7 +2891,7 @@ if (useProposeWorkflow) {
             : args;
           const value = await runAutomaticTool(item, toolArgs);
           components.recordInvocation("tool", name, 0, Number(state.pass ?? 0), { ok: true });
-          recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: true, via: "workflow" });
+          recordProcess({ type: "bound_use", component: { kind: "tool", name, version: item.version, hash: item.hash }, ok: true, via: "workflow", trigger: "automatic" });
           used.push(`tool/${name}@v${item.version}`);
           return { ok: true, value };
         } catch (err) {

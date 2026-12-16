@@ -26,6 +26,11 @@ import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 import { seedMethodSkill } from "./method_skill.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
+export type ComponentAttribution = {
+  ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
+  outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
+  score_last: number | null; score_delta: number | null; elapsed_ms: number | null;
+};
 
 export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
@@ -57,9 +62,13 @@ export function createSelfEvolutionSystem(options: {
     && (options.allowedCarriers ?? CARRIER_KINDS).includes("skill")
     && (options.allowedLayers ?? CAPABILITY_LAYERS).includes("L4")
     ? seedMethodSkill(store) : undefined;
+  const automaticUse = (payload: Record<string, unknown>) => payload.automatic === true
+    || payload.trigger === "automatic"
+    || payload.via === "workflow" || payload.via === "workflow_step"
+    || (payload.via === "precheck" && payload.trigger !== "requested");
   const componentUsage = (kind: Kind, name: string) => {
     const head = store.current(kind, name);
-    let uses = 0, shown = 0, currentUses = 0, currentShown = 0;
+    let uses = 0, shown = 0, currentUses = 0, currentShown = 0, automaticUses = 0, currentAutomaticUses = 0;
     const refsIn = (event: KernelEvent): Array<Partial<Component>> => {
       const one = event.payload.component as Partial<Component> | undefined;
       const many = event.payload.components as Array<Partial<Component>> | undefined;
@@ -77,11 +86,21 @@ export function createSelfEvolutionSystem(options: {
         || ((kind === "tool" || kind === "subagent") && event.kind === "bound_use")
         || (!["skill", "tool", "subagent"].includes(kind) && (event.kind === "bound_use" || (event.kind === "component_read" && event.actor !== "review")))
       ) {
-        uses++;
-        if (refs.some(isCurrent)) currentUses++;
+        if (automaticUse(event.payload)) {
+          // Automatic workflow/precheck reads are visible usage, not explicit calls.
+          automaticUses++;
+          if (refs.some(isCurrent)) currentAutomaticUses++;
+          if (event.kind !== "component_read") {
+            uses++;
+            if (refs.some(isCurrent)) currentUses++;
+          }
+        } else {
+          uses++;
+          if (refs.some(isCurrent)) currentUses++;
+        }
       }
     }
-    return { uses, shown, currentUses, currentShown };
+    return { uses, shown, currentUses, currentShown, automaticUses, currentAutomaticUses };
   };
   const control = new ControlPlane({ budgets: options.controlBudgets, log });
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
@@ -323,9 +342,86 @@ export function createSelfEvolutionSystem(options: {
     return events;
   };
   const publishRaw = async (candidate: PublishCandidate) => recordPublication(await gate.publish(candidate));
+  const componentAttribution = (limit = 8): ComponentAttribution[] => {
+    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[] };
+    const rows = new Map<string, Row>();
+    const rowFor = (ref: Partial<Component>, seq: number, ts: string) => {
+      const key = `${String(ref.kind)}/${String(ref.name)}@v${String(ref.version)}`;
+      let row = rows.get(key);
+      if (!row) {
+        row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
+          outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
+          elapsed_ms: null, _lastSeq: seq, _scores: [] };
+        rows.set(key, row);
+      }
+      if (!row._hash && ref.hash) row._hash = String(ref.hash);
+      row._lastSeq = Math.max(row._lastSeq, seq);
+      if (row._anchorSeq === undefined || seq < row._anchorSeq) {
+        row._anchorSeq = seq;
+        row._anchorTs = Date.parse(ts);
+      }
+      return row;
+    };
+    const events = log.list();
+    for (const event of events) {
+      if (event.actor === "review") continue;
+      const refs = event.payload.component ? [event.payload.component as Partial<Component>]
+        : Array.isArray(event.payload.components) ? event.payload.components as Array<Partial<Component>> : [];
+      for (const ref of refs) {
+        if (!ref || typeof ref !== "object" || typeof ref.kind !== "string" || typeof ref.name !== "string" || typeof ref.version !== "number") continue;
+        if (event.kind === "component_exposure") {
+          const row = rowFor(ref, event.seq, event.ts);
+          row.shown++;
+        } else if (event.kind === "component_read" || (event.kind === "bound_use" && event.payload.ok !== false)) {
+          const row = rowFor(ref, event.seq, event.ts);
+          if (automaticUse(event.payload)) row.used_automatic++;
+          else row.used_explicit++;
+        }
+      }
+    }
+    for (const event of events) {
+      if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
+      const payload = event.payload as Record<string, unknown>;
+      const score = typeof payload.score === "number" && Number.isFinite(payload.score) ? payload.score : undefined;
+      const valid = payload.valid === true;
+      for (const row of rows.values()) {
+        if (row._anchorSeq === undefined) continue;
+        if (event.seq < row._anchorSeq) {
+          if (score !== undefined) row._baseline = score;
+        } else {
+          row.outcomes_after++;
+          if (valid) row.valid_after++;
+          if (score !== undefined) row._scores.push(score);
+        }
+      }
+    }
+    const trialByKey = new Map(trials.all().map(trial => [`${trial.kind}/${trial.name}@v${trial.version}`, trial.status]));
+    for (const [key, status] of trialByKey) {
+      const existing = rows.get(key);
+      if (existing) existing.trial_status = status;
+    }
+    const result = [...rows.values()].filter(row => row.shown > 0 || row.used_explicit > 0 || row.used_automatic > 0 || row.trial_status)
+      .sort((a, b) => b._lastSeq - a._lastSeq).slice(0, Math.max(0, Math.trunc(limit)));
+    return result.map(row => {
+      const first = row._scores[0] ?? null;
+      const last = row._scores.at(-1) ?? null;
+      const baseline = row._baseline ?? null;
+      const lastEvent = events.find(event => event.seq === row._lastSeq);
+      const lastOutcome = [...events].reverse().find(event => event.seq > (row._anchorSeq ?? 0)
+        && event.kind === "unit_outcome" && event.provenance === "evaluator");
+      const outcomeTs = lastOutcome ? Date.parse(lastOutcome.ts) : lastEvent ? Date.parse(lastEvent.ts) : undefined;
+      const elapsed = row._anchorTs !== undefined && outcomeTs !== undefined && Number.isFinite(outcomeTs - row._anchorTs)
+        ? Math.max(0, outcomeTs - row._anchorTs) : null;
+      return { ref: row.ref, hash: row._hash || undefined, ...(row.trial_status ? { trial_status: row.trial_status } : {}),
+        shown: row.shown, used_explicit: row.used_explicit, used_automatic: row.used_automatic,
+        outcomes_after: row.outcomes_after, valid_after: row.valid_after,
+        baseline_score: baseline, score_first: first, score_last: last,
+        score_delta: baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null, elapsed_ms: elapsed };
+    });
+  };
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
-    append, activate, live, componentUsage,
+    append, activate, live, componentUsage, componentAttribution,
     worldState(extra?: { noProgressStreak?: number }): WorldStateSnapshot {
       return projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak: extra?.noProgressStreak });
     },
