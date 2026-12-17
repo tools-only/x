@@ -632,6 +632,7 @@ def build_isolated_command(
         # Read-only root, clean writable scratch, devices, proc.
         bwrap_args += ["--ro-bind", "/", "/"]
         bwrap_args += ["--tmpfs", "/tmp"]
+        bwrap_args += ["--tmpfs", "/dev/shm"]
         bwrap_args += ["--dev", "/dev"]
         bwrap_args += ["--proc", "/proc"]
         # Hide host ancestors of the state dir that are outside the allowed

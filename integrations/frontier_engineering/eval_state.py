@@ -723,6 +723,75 @@ def mirror_archive(candidates_dir: Path | str, archive_dir: Path | str) -> Path:
     return target
 
 
+def _write_readonly_copy(source: Path | str, target: Path | str) -> Path:
+    """Copy ``source`` onto ``target`` and mark the copy read-only.
+
+    An existing read-only target (or a read-only parent directory, e.g. the
+    archive snapshot produced by :func:`mirror_archive`) is temporarily made
+    writable; the target file keeps its read-only bit afterwards.
+    """
+    src = Path(source)
+    dst = Path(target)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.parent.stat().st_mode & stat.S_IWUSR:
+        for parent in (dst.parent, dst.parent.parent):
+            try:
+                os.chmod(parent, parent.stat().st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+    if dst.exists():
+        try:
+            os.chmod(dst, dst.stat().st_mode | stat.S_IWUSR)
+        except OSError:
+            pass
+    elif not dst.parent.stat().st_mode & stat.S_IWUSR:
+        try:
+            os.chmod(dst.parent, dst.parent.stat().st_mode | stat.S_IWUSR)
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
+    _chmod_readonly(dst)
+    return dst
+
+
+def write_best_anchor(archive_dir: Path | str, target_name: str, candidate_path: Path | str) -> Path:
+    """Maintain ``./.archive/best<ext>``: a read-only copy of the best verified candidate."""
+    source = Path(candidate_path)
+    if not source.exists():
+        raise FileNotFoundError(f"best candidate not found: {source}")
+    target = Path(archive_dir) / ("best" + Path(target_name).suffix)
+    return _write_readonly_copy(source, target)
+
+
+def backup_workspace_draft(workspace_target: Path | str, archive_dir: Path | str,
+                           iteration: int) -> Path | None:
+    """Preserve ``workspace_target`` as ``./.archive/last_draft_iter<N><ext>`` before an overwrite."""
+    source = Path(workspace_target)
+    if not source.exists() or not source.is_file():
+        return None
+    target = Path(archive_dir) / f"last_draft_iter{int(iteration)}{source.suffix}"
+    return _write_readonly_copy(source, target)
+
+
+def reenable_archive_methods(archive_dir: Path | str) -> None:
+    """Restore write permission on archive directories (needed before adding a new anchor file)."""
+    archive = Path(archive_dir)
+    if not archive.is_dir():
+        return
+    for root, dirs, _files in os.walk(archive):
+        base = Path(root)
+        try:
+            os.chmod(base, base.stat().st_mode | stat.S_IWUSR)
+        except OSError:
+            pass
+        for name in dirs:
+            directory = base / name
+            try:
+                os.chmod(directory, directory.stat().st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # FrontierEvalTracker
 # ---------------------------------------------------------------------------
@@ -935,6 +1004,8 @@ class FrontierEvalTracker:
         self.artifact_retests = 0
         self.confirmation_evaluations = 0
         self.plateau_switches = 0
+        self.archive_dir: Path | None = None
+        self.target_name: str | None = None
         self.no_progress_streak = 0
         self.artifact_scores: dict[str, list[float]] = {}
         self.artifact_relative_scores: dict[str, list[float]] = {}
@@ -1349,6 +1420,12 @@ class FrontierEvalTracker:
             return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
                     "score": None, "no_progress_streak": self.no_progress_streak}
         requested = selection or "best"
+        if requested in ("keep_draft", "latest"):
+            # Keep the current workspace draft: no parent sync, the agent keeps
+            # building on its own unfinished multi-iteration draft.
+            return {"parent": None, "reason": "keep_draft", "applied": requested,
+                    "candidate": "workspace", "score": None,
+                    "no_progress_streak": self.no_progress_streak, "requested": requested}
         if requested in ("best", "diverse") and self.plateau_switch_after and \
                 self.no_progress_streak >= self.plateau_switch_after:
             return self._plateau_parent(requested)
@@ -1395,6 +1472,10 @@ class FrontierEvalTracker:
             return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
                     "score": None, "no_progress_streak": self.no_progress_streak}
         requested = selection or "best"
+        if requested in ("keep_draft", "latest"):
+            return {"parent": None, "reason": "keep_draft", "applied": requested,
+                    "candidate": "workspace", "score": None,
+                    "no_progress_streak": self.no_progress_streak, "requested": requested}
         if requested in ("best", "diverse") and self.plateau_switch_after and \
                 self.no_progress_streak >= self.plateau_switch_after:
             candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
@@ -1867,7 +1948,23 @@ class FrontierEvalTracker:
         self.artifact_records.setdefault(sha256, {})["score"] = aggregate
         self.artifact_records[sha256]["metrics"] = dict(sample.metrics or {})
         self.no_progress_streak = 0
+        self._publish_best_anchor(sha256)
         self._write_result()
+
+    def _publish_best_anchor(self, sha256: str) -> None:
+        """Keep ``./.archive/best<ext>`` in sync with the committed best candidate."""
+        if self.archive_dir is None or not self.target_name:
+            return
+        record = self.artifact_records.get(sha256) or {}
+        candidate_path = record.get("candidate") or self.best_candidate
+        if not candidate_path:
+            return
+        try:
+            reenable_archive_methods(self.archive_dir)
+            write_best_anchor(self.archive_dir, self.target_name, str(candidate_path))
+        except OSError:
+            # The anchor is an enabling aid; a copy failure must not abort scoring.
+            pass
 
 
 __all__ = [
@@ -1878,6 +1975,9 @@ __all__ = [
     "stage_workspace",
     "sync_parent_to_workspace",
     "mirror_archive",
+    "write_best_anchor",
+    "backup_workspace_draft",
+    "reenable_archive_methods",
     "EvaluationSample",
     "FrontierEvalTracker",
 ]

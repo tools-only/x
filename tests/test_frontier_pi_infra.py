@@ -926,3 +926,74 @@ def test_tracker_invalid_confirmations_raise(tmp_path):
         _make_tracker(tmp_path, no_progress_stop_rounds=-2)
 
 
+# ---------------------------------------------------------------------------
+# Wave 2 enabling primitives: best anchor, draft backup, keep_draft parent
+# ---------------------------------------------------------------------------
+
+def test_best_anchor_is_readonly_and_rewritten_on_commit(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    first = tmp_path / "candidate.py"
+    first.write_text("v1\n", encoding="utf-8")
+    anchor = eval_state.write_best_anchor(archive, "target.py", first)
+    assert anchor == archive / "best.py"
+    assert anchor.read_text(encoding="utf-8") == "v1\n"
+    assert not (anchor.stat().st_mode & stat.S_IWUSR)
+    second = tmp_path / "candidate2.py"
+    second.write_text("v2\n", encoding="utf-8")
+    # A read-only anchor still gets replaced by the next commit.
+    anchor2 = eval_state.write_best_anchor(archive, "target.py", second)
+    assert anchor2.read_text(encoding="utf-8") == "v2\n"
+    assert not (anchor2.stat().st_mode & stat.S_IWUSR)
+
+
+def test_backup_workspace_draft_preserves_previous_iteration_content(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    workspace_target = tmp_path / "target.py"
+    workspace_target.write_text("draft bytes\n", encoding="utf-8")
+    backup = eval_state.backup_workspace_draft(workspace_target, archive, 4)
+    assert backup == archive / "last_draft_iter4.py"
+    assert backup.read_text(encoding="utf-8") == "draft bytes\n"
+    assert not (backup.stat().st_mode & stat.S_IWUSR)
+    # Missing workspace target is a no-op, not an error.
+    assert eval_state.backup_workspace_draft(tmp_path / "absent.py", archive, 5) is None
+
+
+def test_tracker_commits_best_anchor_when_best_updates(tmp_path):
+    tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    tracker.archive_dir = archive
+    tracker.target_name = "target.py"
+    candidate = tmp_path / "c1.py"
+    candidate.write_text("best v1\n", encoding="utf-8")
+    _eval(tracker, "h1", str(candidate), 120.0)
+    assert tracker.best_candidate == str(candidate)
+    anchor = archive / "best.py"
+    assert anchor.read_text(encoding="utf-8") == "best v1\n"
+    assert not (anchor.stat().st_mode & stat.S_IWUSR)
+    # A second, better candidate replaces the anchor content.
+    candidate2 = tmp_path / "c2.py"
+    candidate2.write_text("best v2\n", encoding="utf-8")
+    _eval(tracker, "h2", str(candidate2), 140.0)
+    assert tracker.best_candidate == str(candidate2)
+    assert anchor.read_text(encoding="utf-8") == "best v2\n"
+
+
+def test_tracker_keep_draft_parent_leaves_workspace_target_alone(tmp_path):
+    tracker = _make_tracker(tmp_path)
+    _eval(tracker, "h1", "c1", 100.0)
+    selection = tracker.select_parent_for_submission(3, selection="keep_draft")
+    assert selection["applied"] == "keep_draft"
+    assert selection["reason"] == "keep_draft"
+    assert selection["parent"] is None
+    assert selection["candidate"] == "workspace"
+    # best/plateau selection still points at the committed best candidate
+    best = tracker.select_parent_for_submission(4, selection="best")
+    assert best["applied"] == "best"
+    assert best["candidate"] == "c1"
+    # keep_draft never mutates the tracker's best state
+    assert tracker.best_candidate == "c1"
+
+

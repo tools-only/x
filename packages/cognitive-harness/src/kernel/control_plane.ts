@@ -8,6 +8,7 @@ export type ControlPhase = "EXPLORE" | "VERIFY" | "EXPLOIT" | "REFRAME";
 export interface ScientificControls {
   phase?: ControlPhase;
   verifyBeforeSubmit?: boolean;
+  unitTurnBudget?: number;
   compactThresholdRatio?: number;
   diagnosticFocus?: DiagnosticLens[];
 }
@@ -77,6 +78,9 @@ export class ControlPlane {
       }
       if (typeof raw.verifyBeforeSubmit === "boolean") {
         next.verifyBeforeSubmit = raw.verifyBeforeSubmit;
+      }
+      if (typeof raw.unitTurnBudget === "number" && Number.isFinite(raw.unitTurnBudget) && raw.unitTurnBudget >= 1) {
+        next.unitTurnBudget = raw.unitTurnBudget;
       }
       if (typeof raw.compactThresholdRatio === "number" && Number.isFinite(raw.compactThresholdRatio)) {
         next.compactThresholdRatio = Math.max(0.5, Math.min(0.95, raw.compactThresholdRatio));
