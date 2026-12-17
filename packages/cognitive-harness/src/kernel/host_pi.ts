@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
@@ -22,6 +23,42 @@ import { EpisodeStore } from "../episodic_store.ts";
 
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
+const PROBE_OUTPUT_LIMIT = 8 * 1024;
+
+/** Run a standalone Python file in a real child process with its own process
+ *  group, bounded by a wall timeout and with truncated stdout/stderr. This
+ *  replaces the in-process/long-lived kernel for one-shot probes so standard
+ *  library facilities that require a real main thread (signals, subprocess,
+ *  multiprocessing) work and a runaway probe cannot leak grandchildren. */
+export function runNativePythonSubprocess(source: string, args: { cwd?: string; timeoutMs?: number; python?: string } = {}): Promise<{ stdout: string; stderr: string; exit_code: number | null; timed_out: boolean }> {
+  const python = args.python ?? process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3");
+  const timeoutMs = Math.max(1, args.timeoutMs ?? 60_000);
+  return new Promise(outerResolve => {
+    let stdout = "", stderr = "", settled = false, timedOut = false;
+    const child = spawn(python, ["-"], {
+      cwd: args.cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true, detached: process.platform !== "win32",
+    });
+    const killGroup = () => {
+      if (child.pid === undefined) return;
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    };
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      outerResolve({ stdout: stdout.slice(0, PROBE_OUTPUT_LIMIT), stderr: stderr.slice(0, PROBE_OUTPUT_LIMIT), exit_code: code, timed_out: timedOut });
+    };
+    const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+    child.stdout.on("data", chunk => { if (stdout.length < PROBE_OUTPUT_LIMIT * 2) stdout += chunk.toString(); });
+    child.stderr.on("data", chunk => { if (stderr.length < PROBE_OUTPUT_LIMIT * 2) stderr += chunk.toString(); });
+    child.on("error", error => { stderr += String(error); finish(null); });
+    child.on("close", code => finish(code));
+    child.stdin.on("error", () => { /* process may exit before reading stdin */ });
+    child.stdin.end(source);
+  });
+}
 export type PiWorkspacePolicy = {
   /** Agent 读写工作区根目录（绝对路径）。 */
   workspaceRoot: string;
@@ -41,6 +78,8 @@ export type PiWorkspacePolicy = {
   maxToolCallsPerUnit?: number;
   /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
   exportToolsDir?: string;
+  /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
+  pythonCommand?: string;
   /** 领域扩展自定义的 tool_call 拦截钩子。 */
   onBeforeToolCall?: (event: { toolName: string; input: Record<string, unknown> }) => { block: true; reason: string } | void;
 };
@@ -82,7 +121,8 @@ export type PiHostOptions = {
     everyNUnits?: number;
     onEvents?: string[];
     maxRounds?: number;
-    noProgressCooldown?: boolean;
+    noProgressCooldown?: boolean | number;
+    minNoProgressStreak?: number;
   };
   workspacePolicy?: PiWorkspacePolicy;
   earlyStop?: {
@@ -100,7 +140,7 @@ export type PiHostOptions = {
   wiredControlKeys?: readonly string[];
 };
 
-const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit"];
+const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const root = options.root;
@@ -226,6 +266,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let consultContext: any;
   let evolutionController: AbortController | undefined;
+  type PolicyControls = NonNullable<EffectivePolicy["controls"]>;
+  // Declarative orchestration bodies ("{...}" / key: value lines) may carry a `policy.controls`
+  // object (e.g. unitTurnBudget). It is parsed here so a declarative policy can steer the same
+  // controls an executable loop-policy-ts-v1 body returns through evaluatePolicy. Invalid JSON
+  // is ignored: reviewPolicy() reports it as an orchestration_error at the next boundary.
+  const declarativeControls = (body: string): PolicyControls | undefined => {
+    const trimmed = body.trim();
+    let values: Record<string, unknown>;
+    if (trimmed.startsWith("{")) {
+      try { values = JSON.parse(trimmed) as Record<string, unknown>; } catch { return undefined; }
+    } else {
+      values = Object.fromEntries(body.split(/\r?\n/)
+        .filter(line => /^adapt_\w+\s*:/.test(line))
+        .map(line => { const separator = line.indexOf(":"); return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()]; }));
+    }
+    const policy = values.policy as Record<string, unknown> | undefined;
+    const controls = values.controls ?? policy?.controls;
+    return controls && typeof controls === "object" && !Array.isArray(controls) ? controls as PolicyControls : undefined;
+  };
   let pendingEvolution: { sequence: number; task: Record<string, unknown>; receipt: unknown; components: unknown[]; recent: unknown[]; loop?: CompiledLoopGraph; policy: ReviewPolicy } | undefined;
   // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
   const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
@@ -270,6 +329,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let toolCallsThisUnit = 0;
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
+  // Enabling L5 primitive: an optional per-unit budget the agent may raise (within
+  // [default, 2 * default]) or lower for the next unit. The total wall/call budgets stay
+  // hard limits outside this knob. Without a configured maxToolCallsPerUnit it is ignored.
+  const effectiveMaxToolCalls = () => {
+    if (maxToolCallsPerUnit === undefined) return undefined;
+    const controls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+    const raw = Number(controls.unitTurnBudget);
+    if (!Number.isFinite(raw)) return maxToolCallsPerUnit;
+    const cap = Math.max(1, Math.floor(maxToolCallsPerUnit * 2));
+    return Math.min(cap, Math.max(1, Math.floor(raw)));
+  };
   const countWorkspaceFiles = (relativePath: string) => {
     const base = resolve(wsRoot!, relativePath);
     let files = 0;
@@ -386,13 +456,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             if (typeof input[key] === "string") guardWrite(input[key]);
           }
         } else if (["bash", "powershell"].includes(name)) {
-          if (commandMentionsDeny(input.command)) return { block: true as const, reason: "command references a denied path" };
+          // Wave 1 (bash-denylist-removal): a denylist over shell command text only blocks
+          // legitimate work while never stopping a determined command, so shell calls are
+          // recorded instead of refused.  read/write/edit remain guarded above.
+          writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(),
+            type: "bash_audit", tool: name, command: String(input.command ?? ""), mentions_denied_path: commandMentionsDeny(input.command) }) + "\n", { flag: "a" });
         }
       } catch (error) { return blockReasonOf(error); }
     }
     if (!isSubmit && !isStop) {
-      if (maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit) {
-        return { block: true as const, reason: `tool call limit reached (${maxToolCallsPerUnit}) for this submission cycle; submit your result` };
+      const limit = effectiveMaxToolCalls();
+      if (limit !== undefined && toolCallsThisUnit >= limit) {
+        return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; submit your result` };
       }
       toolCallsThisUnit++;
     }
@@ -466,6 +541,49 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const pythonBindings = () => prime[0] ? components.list("tool").filter(item => invokable(item) && toolSelected(item))
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
+  // Wave 1 (python-subprocess): when the persistent native python tool is not offered,
+  // L1 tool invocations (automatic checks and bound tools) run as one real subprocess each
+  // instead of in the long-lived kernel.  The bridge source is executed against a stub
+  // `_rpc` that refuses host access and prints the single `_cell` result as JSON.
+  const pythonSubprocessInvoke = async (name: string, source: string, args: Record<string, unknown>): Promise<{ value?: unknown; error?: string }> => {
+    const request = JSON.stringify({ invoke: { name, source, args } });
+    const requestB64 = Buffer.from(request, "utf8").toString("base64");
+    // `python -` consumes the whole stdin as its script, so the bridge source cannot also
+    // arrive on stdin. Embed the same workspace Python source the kernel uses (ast helpers
+    // plus the bridge) through its request-driven `_cell` entry point.
+    const bridgePy = workspacePythonSource();
+    const driver = [
+      "import base64, json",
+      "def _rpc(frame):",
+      "    raise RuntimeError(\"host access is disabled during tool invocation\")",
+      `bridge = base64.b64decode("${Buffer.from(bridgePy, "utf8").toString("base64")}").decode("utf-8")`,
+      "ns = {\"__name__\": \"__main__\", \"_rpc\": _rpc}",
+      "prefix = bridge.split(\"_request = input\")[0]",
+      "exec(compile(prefix, \"<workspace-tool-bridge>\", \"exec\"), ns)",
+      `request = json.loads(base64.b64decode("${requestB64}").decode("utf-8"))`,
+      "print(json.dumps(ns[\"_cell\"](request), ensure_ascii=True), flush=True)",
+    ].join("\n");
+    // The bridge's `while _request is not None` loop reads stdin after printing the result, so
+    // without this sentinel the driver would wait for a second request until the timeout.
+    const out = await runNativePythonSubprocess(`${driver}\nNone\n`, {
+      cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
+      timeoutMs: pythonTimeoutMs,
+      python: workspacePolicy?.pythonCommand,
+    });
+    if (out.timed_out) return { error: `python tool ${name} timed out after ${pythonTimeoutMs}ms` };
+    const lines = out.stdout.split("\n").map(line => line.trim()).filter(Boolean);
+    for (let index = lines.length - 1; index >= 0; index--) {
+      try {
+        const parsed = JSON.parse(lines[index]);
+        if (parsed && typeof parsed === "object" && ("value" in parsed || "error" in parsed)) {
+          const reply = parsed as { value?: unknown; error?: string };
+          if (reply.error && !("value" in reply)) return reply;
+          return { value: reply.value, error: reply.error ?? undefined, ...(parsed as Record<string, unknown>) };
+        }
+      } catch { /* keep scanning earlier lines */ }
+    }
+    return { error: out.stderr.trim() || (out.exit_code !== 0 ? `python exited with code ${out.exit_code}` : "no result from python tool") };
+  };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
     latestRole = undefined;
@@ -473,14 +591,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const item of components.list("tool").filter(tool => eligible(tool)
       && (wantSensor ? isSensorRole(roleOf(tool)) : (roleOf(tool) === "checker" || roleOf(tool) === "invariant"))
       && (!activePolicy || activePolicy.use.tools.componentAllow.some(ref => ref.name === tool.name && ref.version === tool.version)))) {
-      const checked = await python.run({ invoke: { name: item.name, source: item.body, args } },
-        async () => ({ error: "host access is disabled during automatic tool checks" }));
-      const output = checked.result.value;
-      const valid = !checked.result.error && (wantSensor ? output && typeof output === "object" && !Array.isArray(output)
+      const roleResult = workspacePolicy?.enablePythonTool === false
+        ? await pythonSubprocessInvoke(item.name, item.body, args)
+        : (await python.run({ invoke: { name: item.name, source: item.body, args } },
+          async () => ({ error: "host access is disabled during automatic tool checks" }))).result;
+      const output = roleResult.value;
+      const valid = !roleResult.error && (wantSensor ? output && typeof output === "object" && !Array.isArray(output)
         : output && typeof output === "object" && typeof output.done === "boolean"
           && (output.progress === undefined || typeof output.progress === "number" && Number.isFinite(output.progress))
           && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
-      const error = valid ? "" : String(checked.result.error ?? `invalid ${role} result`);
+      const error = valid ? "" : String(roleResult.error ?? `invalid ${role} result`);
       components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), witness: error });
       if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
       else if (item.status === "probation") components.markStatus("tool", item.name, "confirmed");
@@ -540,8 +660,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       })(),
     };
     const unitToolSummary = (() => {
-      const since = boundary.sequence;
-      const tools = processEvents.filter(event => event.type === "tool" && event.sequence >= since);
+      // Tool events are stamped with the input sequence (2k-1) of the unit they
+      // belong to; the receipt of that unit sits at 2k. Cutting at the previous
+      // receipt's sequence therefore captures exactly this unit's tool calls
+      // (previously `>= boundary.sequence` excluded them all).
+      const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
+      const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
+      const tools = processEvents.filter(event => event.type === "tool"
+        && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput);
       const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
       for (const event of tools) {
         const name = String(event.tool ?? "unknown");
@@ -691,7 +817,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     writeFileSync(reviewsPath, JSON.stringify({ sequence: boundary.sequence, elapsed_ms: Date.now() - started, ...review }) + "\n", { flag: "a" });
   };
   const restorePythonState = async () => {
-    if (python.alive || !syncedSequence) return false;
+    if (!kernelEnabled() || python.alive || !syncedSequence) return false;
     const restored = await python.run({ sync: { sequence: syncedSequence, task: lastTask,
       history: publicReceipts, public_events: history().filter(event => event.sequence <= syncedSequence), components: components.list() } }, async () => ({ error: "host access is disabled during restore" }));
     if (restored.result.error || restored.result.synced !== syncedSequence)
@@ -745,7 +871,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
     }
     const basePrompt = transient
-      ? "You are a clean-context isolated consultant. Answer the question below concisely and concretely. You cannot act on the main task; return only a conclusion, quantified findings/probes, and caveats."
+      ? "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful."
       : role.body;
     const slicedPrompt = sliceTexts.length ? `${basePrompt}\n\n${sliceTexts.join("\n\n")}` : basePrompt;
     const verifyEnabled = readonlyVerify === true && consultPolicy.enableReadonlyVerify === true && Boolean(workspacePolicy);
@@ -769,21 +895,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
               catch (error) { return result(String(error), true); }
             } },
-          { name: "python_probe", description: "Run a short Python probe (<= 20s, read-only) for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.",
+          { name: "python_probe", description: "Run a short Python probe (<= 60s, read-only) in a real subprocess for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.",
             parameters: Type.Object({ code: Type.String() }),
             execute: async (args: Record<string, any>) => {
               if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
               const probeRef = resolve(probeDir, `${syncedSequence}-${++probeCount}.py`);
               writeFileSync(probeRef, args.code, "utf8");
               try {
-                const out = await runEvolutionSession({
-                  model: ctx.model, modelRegistry: ctx.modelRegistry,
-                  thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
-                  systemPrompt: "You are running a single read-only Python probe for an isolated consultant.",
-                  dossier: args.code, tools: [], timeoutMs: 20000, maxRounds: 0,
-                  signal, record: item => { if (item.type === "usage") { recordChildUsage(item.usage); recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {} }); } },
+                const out = await runNativePythonSubprocess(args.code, {
+                  cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
+                  timeoutMs: 60_000,
+                  python: workspacePolicy?.pythonCommand,
                 });
-                return result({ probe_ref: probeRef, note: out.note, decision: out.decision });
+                recordProcess({ type: "probe", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+                return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
+                  out.timed_out || out.exit_code !== 0);
               } catch (error) { return result(String(error), true); }
             } },
         ];
@@ -889,13 +1015,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const item = components.current("tool", name);
           if (!invokable(item)) throw new Error("tool is not active");
           if (!toolSelected(item)) throw new Error("tool is not selected by the active policy");
-          await restorePythonState();
-          const output = await python.run({ invoke: { name, source: item.body, args: args.args } },
-            async () => ({ error: "bound tools cannot call the host" }), signal);
-          if (output.result.error) throw new Error(output.result.error);
+          const boundResult = workspacePolicy?.enablePythonTool === false
+            ? await pythonSubprocessInvoke(name, item.body, args.args)
+            : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
+              async () => ({ error: "bound tools cannot call the host" }), signal)).result);
+          if (boundResult.error) throw new Error(boundResult.error);
           components.recordInvocation("tool", name, cycle, cycle, { ok: true });
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
-          return result(output.result.value);
+          return result(boundResult.value);
         } catch (error) {
           components.recordInvocation("tool", name, cycle, cycle, { ok: false, witness: String(error).slice(0, 300) });
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: false, error: String(error) });
@@ -945,7 +1072,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return result(String(error), true); }
     },
   };
-  if (workspacePolicy?.enablePythonTool !== false) pi.registerTool(pythonTool);
+  // Wave 1 (no-agent-python-default / python-subprocess): the persistent native python
+  // tool is opt-in; with it off, L1 tools run per-invocation in real subprocesses
+  // (pythonSubprocessInvoke) and the host never starts the long-lived kernel.
+  if (workspacePolicy?.enablePythonTool === true) pi.registerTool(pythonTool);
+  if (workspacePolicy?.enablePythonTool !== true) python.close();
+  const kernelEnabled = () => workspacePolicy?.enablePythonTool === true;
 
   pi.registerCommand?.("_cognitive_sync", {
     description: "Apply a committed public task event without starting a model turn.",
@@ -985,10 +1117,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         system.receipt(event);
       }
       const publicEvents = events.filter(item => item.sequence <= sequence);
-      const sync = await python.run({ sync: { sequence, task: lastTask, history: publicReceipts,
-        public_events: publicEvents, components: components.list() } },
-        async () => ({ error: "host access is disabled during sync" }));
-      if (sync.result.error || sync.result.synced !== sequence) throw new Error(sync.result.error ?? "kernel sync failed");
+      const sync = kernelEnabled()
+        ? await python.run({ sync: { sequence, task: lastTask, history: publicReceipts,
+          public_events: publicEvents, components: components.list() } },
+          async () => ({ error: "host access is disabled during sync" }))
+        : { result: { synced: sequence, fresh: false }, fresh: false };
       if (event.type === "input") await runRole("digest", { task: lastTask, sequence }, sequence);
       if (event.type === "receipt") await runRole("digest", { task: lastTask, receipt: event.receipt ?? event, sequence }, sequence);
       if (event.type === "receipt" && prime[1]) for (const item of components.list("memory").filter(item => eligible(item))) {
@@ -997,13 +1130,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const tool = components.current("tool", binding[1]);
         let status = "error", witness = `tool/${binding[1]} is not active`;
         if (eligible(tool) && tool?.status !== "probation") {
-          const checked = await python.run({ invoke: { name: tool.name, source: tool.body,
-            args: { task: lastTask, receipt: publicReceipts[publicReceipts.length - 1], sequence } } },
-          async () => ({ error: "host access is disabled during memory check" }));
-          if (checked.result.error) witness = checked.result.error;
-          else if (["supported", "counterexample", "unknown"].includes(checked.result.value?.status)) {
-            status = checked.result.value.status;
-            witness = String(checked.result.value.witness ?? "");
+          const memoryArgs = { task: lastTask, receipt: publicReceipts[publicReceipts.length - 1], sequence };
+          const memoryResult = workspacePolicy?.enablePythonTool === false
+            ? await pythonSubprocessInvoke(tool.name, tool.body, memoryArgs)
+            : (await python.run({ invoke: { name: tool.name, source: tool.body, args: memoryArgs } },
+              async () => ({ error: "host access is disabled during memory check" }))).result;
+          if (memoryResult.error) witness = memoryResult.error;
+          else if (["supported", "counterexample", "unknown"].includes(memoryResult.value?.status)) {
+            status = memoryResult.value.status;
+            witness = String(memoryResult.value.witness ?? "");
           } else witness = "check must return supported, counterexample, or unknown";
         }
         const record = { sequence, memory: item.name, version: item.version, status, witness: witness.slice(0, 500) };
@@ -1029,11 +1164,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : !eligible(tool) || tool?.status === "probation" ? `tool/${toolName} is not active` : "";
           let output: unknown;
           if (!error && tool) {
-            const run = await python.run({ invoke: { name: tool.name, source: tool.body,
-              args: { task: lastTask, receipt, sequence } } },
-            async () => ({ error: "host access is disabled during orchestration method" }));
-            if (run.result.error) error = run.result.error;
-            else output = run.result.value;
+            const methodArgs = { task: lastTask, receipt, sequence };
+            const run = workspacePolicy?.enablePythonTool === false
+              ? await pythonSubprocessInvoke(tool.name, tool.body, methodArgs)
+              : (await python.run({ invoke: { name: tool.name, source: tool.body, args: methodArgs } },
+                async () => ({ error: "host access is disabled during orchestration method" }))).result;
+            if (run.error) error = run.error;
+            else output = run.value;
             components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !error, witness: error });
           }
           if (skillName && skill) components.recordInvocation("skill", skillName, cycle, cycle, { ok: !error, witness: error });
@@ -1049,14 +1186,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           let status = "error";
           let error = binding ? `tool/${binding[1]} is not active` : "completion_check must be tool:<name>";
           if (eligible(tool) && tool?.status !== "probation") {
-            const checked = await python.run({ invoke: { name: tool.name, source: tool.body,
-              args: { task: lastTask, receipt, sequence } } },
-            async () => ({ error: "host access is disabled during completion check" }));
-            if (checked.result.error) error = checked.result.error;
-            else if (checked.result.value && typeof checked.result.value.done === "boolean" &&
-              (checked.result.value.progress === undefined || typeof checked.result.value.progress === "number" && Number.isFinite(checked.result.value.progress))) {
-              completionDone = checked.result.value.done;
-              completionProgress = checked.result.value.progress;
+            const completionArgs = { task: lastTask, receipt, sequence };
+            const checked = workspacePolicy?.enablePythonTool === false
+              ? await pythonSubprocessInvoke(tool.name, tool.body, completionArgs)
+              : (await python.run({ invoke: { name: tool.name, source: tool.body, args: completionArgs } },
+                async () => ({ error: "host access is disabled during completion check" }))).result;
+            if (checked.error) error = checked.error;
+            else if (checked.value && typeof checked.value.done === "boolean" &&
+              (checked.value.progress === undefined || typeof checked.value.progress === "number" && Number.isFinite(checked.value.progress))) {
+              completionDone = checked.value.done;
+              completionProgress = checked.value.progress;
               status = completionDone ? "done" : "pending";
               error = "";
             } else error = "completion check must return {done: boolean, progress?: finite number}";
@@ -1131,9 +1270,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 runTool: async ({ name, args }) => {
                   const tool = components.current("tool", name);
                   if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
-                  const checked = await python.run({ invoke: { name: tool.name, source: tool.body, args } },
-                    async () => ({ error: "host access disabled during workflow check" }));
-                  return checked.result.error ? { ok: false, error: checked.result.error } : { ok: true, value: checked.result.value };
+                  const checked = workspacePolicy?.enablePythonTool === false
+                    ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                    : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                      async () => ({ error: "host access disabled during workflow check" }))).result;
+                  return checked.error ? { ok: false, error: checked.error } : { ok: true, value: checked.value };
                 },
                 runAgent: async opts => {
                   if (!prime[3]) return { ok: false, error: "consult requires P4" };
@@ -1193,33 +1334,61 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             system.control.setControls(undefined);
             recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
           }
+        } else if (orchestration) {
+          // Declarative orchestration body: reviewPolicy() parsed adapt_* fields above; carry its
+          // optional policy.controls (e.g. unitTurnBudget) into the same control surface the
+          // executable branch uses, so ADAPT-published controls take effect next iteration.
+          activePolicy = undefined;
+          const declared = declarativeControls(orchestration.body);
+          try {
+            options.validateControls?.(declared ?? {});
+            system.control.setControls(declared);
+            if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
+          } catch (error) {
+            system.control.setControls(undefined);
+            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+          }
         } else {
           activePolicy = undefined;
           system.control.setControls(undefined);
           const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-          if (defaultEvo?.mode === "on_events") {
+          if (defaultEvo?.mode === "on_events" && settled) {
             const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
             const scoreOf = (item: unknown) => {
               const value = (item as { score?: unknown } | undefined)?.score;
               return typeof value === "number" && Number.isFinite(value) ? value : undefined;
             };
+            const score = scoreOf(receipt);
             const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
             const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
-            const score = scoreOf(receipt);
-            const improved = settledStatus === "executed" && score !== undefined && (previousBest === undefined || score > previousBest);
-            const streakNow = failed || settledStatus === "rejected" || settledStatus === "environment_error" ? 0
+            // Prefer the receipt's own `improved` verdict when it carries one:
+            // a plain score comparison treats the first executed candidate as "improved" even when
+            // it only matched the baseline, which would swallow the first no_progress event.
+            const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
+              ? (receipt as { improved?: boolean }).improved === true
+              : score !== undefined && (previousBest === undefined || score > previousBest);
+            const improved = settledStatus === "executed" && verdictImproved;
+            // An executed non-improving unit is `no_progress`, never `invalid`; only a non-executed
+            // settlement (rejected / environment_error) counts as the invalid signal.
+            const invalidSignal = failed || settledStatus === "rejected" || settledStatus === "environment_error";
+            const streakNow = invalidSignal ? 0
               : improved ? 0
               : settledStatus === "executed" ? noProgressStreak + 1 : noProgressStreak;
             noProgressStreak = streakNow;
-            const signal = failed ? "invalid" : improved ? "improved" : streakNow >= 1 ? "no_progress" : undefined;
-            const cooldown = defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
-            const cooled = !Number.isFinite(lastAdaptReviewBoundary) || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
+            const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
+            const signal = improved ? "improved" : invalidSignal ? "invalid"
+              : streakNow >= minNoProgressStreak ? "no_progress" : undefined;
+            const cooldown = typeof defaultEvo.noProgressCooldown === "number"
+              ? Math.max(0, defaultEvo.noProgressCooldown)
+              : defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
+            const cooled = lastAdaptReviewBoundary < 0 || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
             defaultEvolutionEvents = signal && onEvents.includes(signal) && cooled ? [signal] : [];
             if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
           }
         }
         const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-        const eventDue = !orchestration && settled && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
+        // eventDue is computed only by the on_events default-evolution branch above; keep it here so an orchestration branch never leaves a stale flag.
+        const eventDue = !orchestration && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
         const due = settled && !receipt.run_complete && options.evolutionEnabled && (
           eventDue
             || (defaultEvo?.mode !== "on_events" && (scheduledRounds !== undefined ? scheduledRounds > 0
@@ -1243,8 +1412,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({
         sequence, ok: true, adapt_due: Boolean(pendingEvolution),
         ...(pendingEvolution ? { adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds } : {}),
-        controls: activePolicy?.controls ?? {},
+        controls: { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) },
         no_progress_streak: noProgressStreak,
+        fresh: Boolean(sync.fresh),
       }));
       } catch (error) {
         writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({ sequence, ok: false, error: String(error) }));
@@ -1268,7 +1438,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "memory — injected into context; when its body contains check:tool:<name> it is re-checked on every receipt and a counterexample marks it contradicted; "
       + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches, otherwise read_component on demand; "
       + "subagent — selected by consult via name; "
-      + "orchestration — // loop-policy-ts-v1, // workflow-ts-v1 (afterSettle only; solveStep is not wired), or declarative policy; its controls take effect on the next iteration (see the Wired L5 controls line for the live keys). "
+      + "orchestration — // loop-policy-ts-v1, // workflow-ts-v1 (afterSettle only; solveStep is not wired), or declarative policy; its controls take effect on the next iteration. "
       + "Retiring an orchestration resumes default scheduling.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
@@ -1399,7 +1569,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   pi.registerTool(readTool);
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
-    description: "Ask the selected model for a clean-context isolated perspective. `name` is optional (omit for a one-off isolated consult); pass `readonly_verify=true` so the consultant may read workspace files via read_workspace_file and run read-only `python_probe` code checks, returning a concise conclusion plus probe_ref without polluting the main context.",
+    description: "Ask the selected model for a clean-context independent review of a question about your candidate or approach. `name` is optional (omit for a one-off consult); pass `readonly_verify=true` so the reviewer can read workspace files and run read-only `python_probe` checks, returning a conclusion plus probe_ref without polluting the main context.",
     parameters: Type.Object({
       name: Type.Optional(Type.String()),
       question: Type.String(),
@@ -1419,8 +1589,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("before_agent_start", async (event, ctx) => {
     consultContext = ctx;
     const active = components.list();
-    const scheduleComponent = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-    const scheduleContext = `Current review policy: ${JSON.stringify(reviewPolicy(eligible(scheduleComponent) && !isExecutablePolicy(scheduleComponent!.body) && !isWorkflowSource(scheduleComponent!.body) ? scheduleComponent!.body : ""))}`;
     const ws = system.worldState();
     const matchedSkills = system.matchedComponents("skill", ws);
     const matchedPrompts = system.matchedComponents("prompt", ws);
@@ -1430,7 +1598,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
     const injected = [...injectedMap.values()];
-    const inline = scheduleContext + "\n" + injected
+    const inline = injected
       .map(item => {
         const tag = matchedIds.has(`${item.kind}/${item.name}`) && item.when ? ` [auto-mounted when=${item.when}]` : "";
         const body = item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body;
@@ -1476,22 +1644,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
+      controls.unitTurnBudget !== undefined ? `unitTurnBudget=${JSON.stringify(controls.unitTurnBudget)}` : "",
     ].filter(Boolean);
-    // Report the controls the domain adapter declares as wired next-iteration keys (the core
-    // kernel stays domain-neutral; the adapter/domain policy supplies the key names).
-    const wiredKeys = (options.wiredControlKeys ?? adapterDefaultEvolution().wiredControlKeys ?? WIRED_CONTROL_KEYS);
-    const wiredL5 = wiredKeys.map(name => {
-      const value = controls[name];
-      return `${name}=${value === undefined ? "unset" : (Array.isArray(value) ? value.join("|") || "(empty)" : JSON.stringify(value))}`;
-    }).join(", ");
-    const wiredL5Line = `Wired L5 controls -> next iteration: ${wiredL5}`;
     const executionSurface = executionSurfaceLines();
     const unitEconomics = executionSurface ? unitEconomicsLine() : "";
-    const activeWf = system.activeWorkflow();
-    const wfLine = `\nActive workflow: ${activeWf.name}@v${activeWf.version}${activeWf.isDefault ? " (default)" : ""}`;
-    // Say which workflow entries this host actually runs: a solveStep body is never invoked here.
-    const wiringLine = `\nWired by this Pi host: afterSettle only (solveStep is not wired, so a solveStep body never runs here)`;
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${wfLine}${wiringLine}${wiredL5Line ? `\n${wiredL5Line}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the
@@ -1619,7 +1776,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         allowDuplicateRetest: allowRetest,
       });
       if (submissionGate.action === "block") {
-        return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification via python before submission", true);
+        return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification (bash/powershell) before submission", true);
       }
       const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
         ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version))];
@@ -1628,15 +1785,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const current = components.current("tool", guard.name);
         if (!eligible(current) || current.version !== guard.version || current.hash !== guard.hash || !toolSelected(guard))
           return result("preflight tool is not available under the active policy", true);
-        const checked = await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
-          async () => ({ error: "host access is disabled during preflight" }));
-        const output = checked.result.value as { ok?: boolean; reason?: string; error?: string } | undefined;
-        const valid = !checked.result.error && output?.ok === true;
+        const guardResult = workspacePolicy?.enablePythonTool === false
+          ? await pythonSubprocessInvoke(guard.name, guard.body, preflightArgs)
+          : (await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
+            async () => ({ error: "host access is disabled during preflight" }))).result;
+        const output = guardResult.value as { ok?: boolean; reason?: string; error?: string } | undefined;
+        const valid = !guardResult.error && output?.ok === true;
+        // A preflight that crashes/times out is a preflight failure, not a candidate
+        // rejection: say so explicitly so the author knows to revise or retire it.
+        const guardFailure = guardResult.error
+          ? `preflight_error (candidate not evaluated; revise or retire preflight ${guard.name}): ${String(guardResult.error).slice(0, 300)}`
+          : String(output?.reason ?? output?.error ?? "preflight rejected");
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
-          payload: { component: guard, ok: !checked.result.error, via: "precheck", automatic: true, trigger: "automatic", output, error: checked.result.error } },
+          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, trigger: "automatic", output, error: guardResult.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
-        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: String(checked.result.error ?? output?.reason ?? output?.error ?? "") });
-        if (!valid) return result(String(checked.result.error ?? output?.reason ?? output?.error ?? "preflight rejected"), true);
+        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: guardFailure });
+        if (!valid) return result(guardFailure, true);
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };

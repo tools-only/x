@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync as mkdirSyncFs, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { advanceDomainTrial } from "../packages/cognitive-harness/src/domain_trial.ts";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 import { EpisodeStore } from "../packages/cognitive-harness/src/episodic_store.ts";
+import { FrontierPiAdapter, type FrontierPiConfig } from "../integrations/frontier_engineering/pi_extension.ts";
 
 test("shared trial settles scored, failed, and unscored domain units", () => {
   const base = { source: { kind: "orchestration" as const, name: "policy", version: 2 }, parentVersion: 1, remaining: 2, deltas: [] };
@@ -196,4 +197,154 @@ test("shared episode index remains bounded and preserves source references", () 
   assert.equal(new EpisodeStore(file, 8).list().at(-1)?.receiptSequence, 50);
   assert.match(store.render(800), /receipt@50/);
   assert.ok(readFileSync(file, "utf8").length < 3000);
+});
+
+/** The receiver emits receipts flat ({sequence, type, ...receipt}) while the
+ *  synthetic fixtures wrap them ({receipt: {...}}). The Frontier adapter must
+ *  read both shapes the same so the kernel folds each unit's real outcome. */
+test("frontier adapter reads flat and wrapped receipts identically", () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-adapter-"));
+  const config: FrontierPiConfig = { root, workspace_root: join(root, "ws"), task_files: join(root, "task_files"),
+    archive: join(root, ".archive"), harness_tools: join(root, ".harness_tools"), output_dir: join(root, "out"),
+    target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5, evolution_arm: "full",
+    export_tools_dir: join(root, ".harness_tools"), advisory_trials: false, trial_window: 3,
+    enable_python_tool: true, enable_codemode: true };
+  const adapter = new FrontierPiAdapter(config);
+  const ok = { iteration: 2, status: "executed", valid: true, score: 0.7, sha256: "abc", summary: "improved",
+    evaluation_source: "frontier_evaluator", class_name: "x" };
+  const wrapped = { iteration: 2, feedback: ok };
+  const bad = { iteration: 3, status: "rejected", valid: false, diagnostic: "ValueError: bad output",
+    evaluation_source: "frontier_evaluator" };
+  assert.equal(adapter.onInput({ iteration: 2, task: { prompt: "p" } })[0].unitId, 2);
+  for (const raw of [ok, wrapped]) {
+    const events = adapter.onReceipt(raw);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].unitId, 2);
+    assert.equal(events[0].provenance, "evaluator");
+    assert.equal(events[0].payload.status, "executed");
+    assert.equal(events[0].payload.score, 0.7);
+    assert.equal(events[0].payload.summary, "improved");
+    const outcome = adapter.closeUnit(raw);
+    assert.equal(outcome.unitId, 2);
+    assert.equal(outcome.valid, true);
+    assert.equal(outcome.provenance, "evaluator");
+    assert.equal(outcome.score, 0.7);
+    assert.equal(outcome.artifactHash, "abc");
+    assert.equal(outcome.failureSignature, undefined);
+  }
+  for (const raw of [bad, { iteration: 3, feedback: bad }]) {
+    const events = adapter.onReceipt(raw);
+    assert.equal(events[0].unitId, 3);
+    assert.equal(events[0].payload.status, "rejected");
+    const outcome = adapter.closeUnit(raw);
+    assert.equal(outcome.unitId, 3);
+    assert.equal(outcome.valid, false);
+    assert.equal(outcome.failures, 1);
+    assert.equal(outcome.provenance, "evaluator");
+    assert.match(String(outcome.failureSignature), /ValueError/);
+  }
+  // Full-chain through the kernel: events from the adapter settle unit 2,
+  // not unit 1 (which the old default-to-1 bug produced).
+  const system = core.createSelfEvolutionSystem({ adapter, runDir: root });
+  system.input({ iteration: 2, task: { prompt: "p" } });
+  system.receipt(ok);
+  system.close(ok);
+  const outcomes = system.log.list().filter(event => event.kind === "unit_outcome");
+  assert.equal(outcomes.at(-1)?.unitId, 2);
+  assert.equal(outcomes.at(-1)?.payload.valid, true);
+  assert.equal(system.continuity.snapshot().operational.latestAuthoritativeOutcome?.valid, true);
+});
+
+test("Frontier policy accepts keep_draft/latest parents and a bounded unitTurnBudget", async () => {
+  const { validateFrontierPiControls } = await import("../integrations/frontier_engineering/pi_extension.ts");
+  assert.doesNotThrow(() => validateFrontierPiControls({
+    parentSelection: "keep_draft", unitTurnBudget: 3, phase: "EXPLORE", allowConsult: true,
+  }, null, []));
+  assert.doesNotThrow(() => validateFrontierPiControls({ parentSelection: "latest", unitTurnBudget: 1 }, null, []));
+  assert.doesNotThrow(() => validateFrontierPiControls({ unitTurnBudget: 2 }, ["checker"], ["cand-a"]));
+  for (const bad of [
+    { unitTurnBudget: 0 }, { unitTurnBudget: 0.5 }, { unitTurnBudget: 1.5 },
+    { unitTurnBudget: "3" }, { unitTurnBudget: Number.NaN }, { unitTurnBudget: -1 },
+    { parentSelection: "workspace" }, { parentSelection: 3 },
+  ]) {
+    assert.throws(() => validateFrontierPiControls(bad, null, []), /invalid Frontier policy controls/, JSON.stringify(bad));
+  }
+  const adapter = new FrontierPiAdapter({ root: mkdtempSync(join(tmpdir(), "frontier-budget-")), workspace_root: "ws",
+    task_files: "task_files", archive: ".archive", harness_tools: ".harness_tools", output_dir: "out",
+    target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5, evolution_arm: "full",
+    export_tools_dir: ".harness_tools", advisory_trials: false, trial_window: 3, enable_python_tool: true,
+    enable_codemode: true });
+  assert.ok(adapter.describe().wiredControlKeys?.includes("unitTurnBudget"));
+});
+
+test("submit_candidate accepts a workspace draft path with an exact content hash and rejects protected paths", async () => {
+  const { installFrontierPi } = await import("../integrations/frontier_engineering/pi_extension.ts");
+  const { createHash } = await import("node:crypto");
+  const root = mkdtempSync(join(tmpdir(), "frontier-draft-"));
+  const workspaceRoot = join(root, "ws");
+  const archive = join(root, "archive");
+  const taskFiles = join(root, "task_files");
+  const harnessTools = join(root, "harness_tools");
+  const outputDir = join(root, "out");
+  for (const dir of [workspaceRoot, archive, taskFiles, harnessTools, outputDir]) mkdirSyncFs(dir, { recursive: true });
+  writeFileSync(join(workspaceRoot, "x.py"), "def solve():\n    return 0\n");
+  writeFileSync(join(workspaceRoot, "draft_v2.py"), "def solve():\n    return 42\n");
+  writeFileSync(join(archive, "best.py"), "def solve():\n    return 1\n");
+  writeFileSync(join(taskFiles, "spec.txt"), "spec");
+  writeFileSync(join(harnessTools, "local.py"), "print(1)");
+  writeFileSync(join(outputDir, "notes.txt"), "notes");
+  const register: Array<{ name: string; execute: any }> = [];
+  const pi: any = { registerTool: (t: any) => register.push(t), on: () => {}, registerCommand: () => {} };
+  installFrontierPi(pi, { root, workspace_root: workspaceRoot, task_files: taskFiles, archive, harness_tools: harnessTools,
+    output_dir: outputDir, target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5,
+    evolution_arm: "full", export_tools_dir: join(workspaceRoot, ".harness_tools"), advisory_trials: false,
+    trial_window: 3, enable_python_tool: true, enable_codemode: true });
+  const submit = register.find(t => t.name === "submit_candidate")!;
+  assert.ok(submit, "submit_candidate tool must be registered");
+  const draftCode = "def solve():\n    return 42\n";
+  const ok = await submit.execute("c1", { path: join(workspaceRoot, "draft_v2.py"), decision: "try 42" });
+  assert.equal(Boolean(ok.isError), false, JSON.stringify(ok));
+  assert.equal(ok.terminate, true);
+  assert.equal(ok.details.frontier_pi_candidate.path, join(workspaceRoot, "draft_v2.py"));
+  assert.equal(ok.details.frontier_pi_candidate.code, draftCode);
+  assert.equal(ok.details.frontier_pi_candidate.sha256, createHash("sha256").update(Buffer.from(draftCode, "utf8")).digest("hex"));
+
+  // Secondary host: relative workspace paths, the default target, and rejection of protected paths.
+  const register2: Array<{ name: string; execute: any }> = [];
+  const pi2: any = { registerTool: (t: any) => register2.push(t), on: () => {}, registerCommand: () => {} };
+  installFrontierPi(pi2, { root, workspace_root: workspaceRoot, task_files: taskFiles, archive, harness_tools: harnessTools,
+    output_dir: outputDir, target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5,
+    evolution_arm: "full", export_tools_dir: join(workspaceRoot, ".harness_tools"), advisory_trials: false,
+    trial_window: 3, enable_python_tool: true, enable_codemode: true });
+  const submit2 = register2.find(t => t.name === "submit_candidate")!;
+  const rel = await submit2.execute("r1", { path: "draft_v2.py" });
+  assert.equal(Boolean(rel.isError), false, JSON.stringify(rel));
+  assert.equal(rel.details.frontier_pi_candidate.path, join(workspaceRoot, "draft_v2.py"));
+  assert.equal(rel.details.frontier_pi_candidate.sha256, createHash("sha256").update(Buffer.from(draftCode, "utf8")).digest("hex"));
+  // The same relative path without a pending action would be blocked as a duplicate of an evaluated hash;
+  // here there is no evaluated hash, so a fresh host accepts it and the default path reads the workspace target.
+  const register3: Array<{ name: string; execute: any }> = [];
+  const pi3: any = { registerTool: (t: any) => register3.push(t), on: () => {}, registerCommand: () => {} };
+  installFrontierPi(pi3, { root, workspace_root: workspaceRoot, task_files: taskFiles, archive, harness_tools: harnessTools,
+    output_dir: outputDir, target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5,
+    evolution_arm: "full", export_tools_dir: join(workspaceRoot, ".harness_tools"), advisory_trials: false,
+    trial_window: 3, enable_python_tool: true, enable_codemode: true });
+  const submit3 = register3.find(t => t.name === "submit_candidate")!;
+  const target = await submit3.execute("d1", {});
+  assert.equal(Boolean(target.isError), false, JSON.stringify(target));
+  assert.equal(target.details.frontier_pi_candidate.path, join(workspaceRoot, "x.py"));
+  assert.equal(target.details.frontier_pi_candidate.sha256, createHash("sha256").update(Buffer.from("def solve():\n    return 0\n", "utf8")).digest("hex"));
+  const register4: Array<{ name: string; execute: any }> = [];
+  const pi4: any = { registerTool: (t: any) => register4.push(t), on: () => {}, registerCommand: () => {} };
+  installFrontierPi(pi4, { root, workspace_root: workspaceRoot, task_files: taskFiles, archive, harness_tools: harnessTools,
+    output_dir: outputDir, target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5,
+    evolution_arm: "full", export_tools_dir: join(workspaceRoot, ".harness_tools"), advisory_trials: false,
+    trial_window: 3, enable_python_tool: true, enable_codemode: true });
+  const submit4 = register4.find(t => t.name === "submit_candidate")!;
+  for (const blocked of ["../escape.py", join(archive, "best.py"), join(taskFiles, "spec.txt"),
+    join(harnessTools, "local.py"), join(outputDir, "notes.txt"), join(root, "public-events.jsonl")]) {
+    const r = await submit4.execute("c3", { path: blocked });
+    assert.equal(Boolean(r.isError), true, JSON.stringify(r));
+    assert.equal(r.terminate, undefined);
+  }
 });

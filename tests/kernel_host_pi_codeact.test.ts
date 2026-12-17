@@ -3,7 +3,8 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -68,10 +69,18 @@ test("workspacePolicy guards reads/writes and command mentions of denied paths",
   // denied write blocked
   const denyW = await toolCall({ toolName: "edit", input: { path: "candidates/c.py" } });
   assert.equal(denyW?.block, true);
-  // bash mentioning denied path blocked; plain bash allowed
-  const bashDeny = await toolCall({ toolName: "bash", input: { command: "cat candidates/c.py" } });
-  assert.equal(bashDeny?.block, true);
+  // bash is never regex-blocked (Wave 1): denied-path mentions are audited instead of rejected
+  const bashAudit = await toolCall({ toolName: "bash", input: { command: "cat candidates/c.py" } });
+  assert.equal(bashAudit, undefined);
   assert.equal(await toolCall({ toolName: "bash", input: { command: "echo hi > /tmp/x" } }), undefined);
+  const processPath = join(root, "process-evidence.jsonl");
+  assert.ok(existsSync(processPath), "bash commands must be audited to process-evidence.jsonl");
+  const auditLines = readFileSync(processPath, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .filter(event => event.type === "bash_audit");
+  assert.equal(auditLines.length, 2);
+  assert.equal(auditLines[0].command, "cat candidates/c.py");
+  assert.equal(auditLines[0].mentions_denied_path, true);
+  assert.equal(auditLines[1].mentions_denied_path, false);
   // outside-workspace write blocked
   const outside = await toolCall({ toolName: "write", input: { path: "../escape.txt" } });
   assert.equal(outside?.block, true);
@@ -124,7 +133,7 @@ test("prepareSubmission + preflight + duplicate/retest gate", async () => {
       },
       getEvaluatedHashes: () => ({ evaluated: { "hash-1": "e1" } }),
     },
-    workspacePolicy: { workspaceRoot, enableWorkTool: false } });
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true } });
   writeInput(root, 1);
   // prepareSubmission failure does not terminate / consume proposal
   const bad = await tools.get("submit_candidate").execute("t1", { decision: "bad" });
@@ -214,7 +223,8 @@ test("consult supports transient name and readonly_verify with python_probe", as
       if (toolsInRequest.includes("python_probe")) {
         round++;
         return { result: async () => ({ stopReason: "toolUse", usage: { input_tokens: 3, output_tokens: 4 }, content: [
-          { type: "toolCall", id: `p${round}`, name: "python_probe", arguments: { code: "print(1)" } },
+          { type: "toolCall", id: `p${round}`, name: "python_probe", arguments: { code:
+            "import os, signal, subprocess, sys\ntry:\n    r = subprocess.run([sys.executable, '-c', 'print(40+2)'], capture_output=True, text=True)\n    print(r.stdout.strip() or r.stderr.strip())\nfinally:\n    sys.stdout.flush()\n    if os.name == 'nt': sys.exit(0)\n    signal.signal(signal.SIGALRM, lambda *a: None)\n    signal.alarm(5)\nsys.stdout.flush()" } },
         ].concat(round >= 2 ? [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "verified conclusion" } }] : []) }) };
       }
       return { result: async () => ({ stopReason: "stop", usage: { input_tokens: 3, output_tokens: 4 }, content: [
@@ -237,6 +247,29 @@ test("consult supports transient name and readonly_verify with python_probe", as
   const usage = readFileSync(join(root, "child-usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.ok(usage.some(item => item.kind === "consult"));
   assert.ok(usage.some(item => item.kind === "consult_verify"));
+  // The probe ran in a real subprocess: SIGALRM contract, nested subprocess, no
+  // main-thread error, and the probe output reaches the consult model's context.
+  const probeToolResult = JSON.stringify(requests)
+    .match(/"stdout[^"]*"[^,}]*/g) ?? [];
+  assert.ok(probeToolResult.some(text => text.includes("42")), "python_probe must capture subprocess stdout 42");
+  assert.doesNotMatch(JSON.stringify(requests), /main thread/);
+  const probeEvents = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter(event => event.type === "probe");
+  assert.ok(probeEvents.length >= 1);
+  assert.equal(probeEvents.at(-1).exit_code, 0);
+  assert.equal(probeEvents.at(-1).timed_out, false);
+});
+
+test("runNativePythonSubprocess enforces the wall timeout and captures output", async () => {
+  const ok = await runNativePythonSubprocess("import sys\nprint('hello')\nprint('oops', file=sys.stderr)\nsys.exit(3)");
+  assert.equal(ok.exit_code, 3);
+  assert.equal(ok.stdout.trim(), "hello");
+  assert.match(ok.stderr, /oops/);
+  assert.equal(ok.timed_out, false);
+  const started = Date.now();
+  const slow = await runNativePythonSubprocess("import time\ntime.sleep(30)", { timeoutMs: 400 });
+  assert.equal(slow.timed_out, true);
+  assert.ok(Date.now() - started < 5000, "timeout must kill the probe promptly");
 });
 
 test("exportToolsDir mirrors active L1 tools and updates on retire", async () => {
@@ -267,7 +300,7 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   writeFileSync(join(workspaceRoot, "task_files", "b.txt"), "b");
   writeFileSync(join(workspaceRoot, ".archive", "c1.py"), "c");
   const { tools, hooks, commands } = makeHost({ root, workspaceRoot,
-    workspacePolicy: { workspaceRoot, enableWorkTool: false, maxToolCallsPerUnit: 12, exportToolsDir: join(workspaceRoot, ".harness_tools") } });
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, maxToolCallsPerUnit: 12, exportToolsDir: join(workspaceRoot, ".harness_tools"), enablePythonTool: true } });
   writeInput(root, 1);
   await commands.get("_cognitive_sync").handler("1");
   await tools.get("reflect_component").execute("p", { op: "define", kind: "tool", name: "my_tool",
@@ -281,11 +314,117 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   assert.match(prompt, /\[Unit Economics\]/);
   assert.match(prompt, /last_official_eval_s=unknown; unit_tool_calls_left=\d+\/12; model_calls_left=unbounded; wall_left_s=unbounded/);
   assert.match(prompt, /tool\/my_tool@v1 \[direct tool \+ \.harness_tools\/my_tool\.py\]/);
-  assert.match(prompt, /Wired L5 controls -> next iteration: phase=unset, verifyBeforeSubmit=unset/);
+  assert.doesNotMatch(prompt, /Wired L5 controls/);
+  assert.doesNotMatch(prompt, /Wired by this Pi host/);
+  assert.doesNotMatch(prompt, /Active workflow/);
+  assert.doesNotMatch(prompt, /Current review policy/);
+  assert.doesNotMatch(prompt, /isolated consultant/);
+  assert.doesNotMatch(prompt, /sandbox/i);
   // tool descriptions reflect CodeAct wiring
   assert.match(tools.get("python").description, /shared task workspace/);
   assert.match(tools.get("python").description, /\.harness_tools\/<name>\.py/);
-  assert.match(tools.get("reflect_component").description, /before submit_candidate/);
+  assert.match(tools.get("reflect_component").description, /its controls take effect on the next iteration/);
   assert.match(tools.get("consult").description, /readonly_verify=true/);
   assert.match(tools.get("consult").description, /python_probe/);
+});
+
+test("ADAPT dossier unit_tool_summary counts this unit's tool calls and no_progress respects streak + cooldown", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-stats-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, commands, hooks } = makeHost({ root, workspaceRoot, evolutionEnabled: true,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], maxRounds: 1,
+      minNoProgressStreak: 2, noProgressCooldown: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: join(workspaceRoot, ".harness_tools"),
+      enablePythonTool: true } });
+  // One settled unit with the same score as before (no improvement) and one bash tool call.
+  const settle = async (inputSeq: number, score: number, toolName?: string) => {
+    writeInput(root, inputSeq, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(inputSeq));
+    if (toolName) {
+      await hooks.get("tool_execution_start")({ toolCallId: `c${inputSeq}`, toolName, args: { command: "echo hi" } });
+      await hooks.get("tool_execution_end")({ toolCallId: `c${inputSeq}`, toolName, isError: false, result: { content: [{ type: "text", text: "hi" }] } });
+    }
+    const action = await tools.get("submit_candidate").execute(`s${inputSeq}`, { action: { answer: `a${inputSeq}` } });
+    assert.equal(Boolean(action.isError), false, JSON.stringify(action));
+    writeReceipt(root, inputSeq + 1, { action_id: action.details.action_id, action: { answer: `a${inputSeq}` },
+      status: "executed", episode_complete: true, run_complete: false, score });
+    await commands.get("_cognitive_sync").handler(String(inputSeq + 1));
+    return JSON.parse(readFileSync(join(root, `sync-${inputSeq + 1}.json`), "utf8"));
+  };
+  // Unit 1: first executed score counts as improved -> no ADAPT.
+  assert.equal((await settle(1, 0.5, "bash")).adapt_due, false);
+  // Unit 2: same score, streak 1 < 2 -> no ADAPT.
+  assert.equal((await settle(3, 0.5)).adapt_due, false);
+  // Unit 3: streak 2 -> no_progress -> ADAPT due; dossier reflects unit 3's tool calls.
+  assert.equal((await settle(5, 0.5, "bash")).adapt_due, true);
+  let dossierText = "";
+  await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+    streamSimple: (_model: any, request: any) => {
+      dossierText = request.messages?.[0]?.content?.[0]?.text ?? "";
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "nothing to change" } }] }) };
+    },
+  } });
+  const dossier = JSON.parse(dossierText);
+  assert.equal(dossier.unit_tool_summary.calls, 1);
+  assert.equal(dossier.unit_tool_summary.by_tool[0].tool, "bash");
+  assert.equal(dossier.unit_tool_summary.by_tool[0].calls, 1);
+  assert.equal(dossier.unit_tool_summary.by_tool[0].failures, 0);
+  // Unit 4: streak still >= 2, but review boundary advanced only 1 since ADAPT (cooldown 2) -> not due.
+  assert.equal((await settle(7, 0.5)).adapt_due, false);
+  // Unit 5: review boundary advanced 2 -> cooled -> ADAPT due again.
+  assert.equal((await settle(9, 0.5)).adapt_due, true);
+});
+
+test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-budget-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root, workspaceRoot,
+    evolutionEnabled: true, prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 2 } });
+  const toolCall = hooks.get("tool_call");
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo 1" } }), undefined);
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo 2" } }), undefined);
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
+  // A declarative orchestration published from ADAPT raises the budget; the effective value is
+  // clamped to [default, 2 * default] = [2, 4] and read from sync-*.json by the algorithm.
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const loop = JSON.parse(readFileSync(join(root, "sync-1.json"), "utf8"));
+  assert.deepEqual(loop.controls, {});
+  const published = await tools.get("reflect_component").execute("p1", { op: "define", kind: "orchestration", name: "budget4",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 4 } } }), summary: "raise the per-unit tool budget" });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  const action = await tools.get("submit_candidate").execute("s1", { action: { answer: "a" } });
+  assert.equal(Boolean(action.isError), false, JSON.stringify(action));
+  writeReceipt(root, 2, { action_id: action.details.action_id, action: { answer: "a" },
+    status: "executed", episode_complete: true, run_complete: false, score: 0.25 });
+  await commands.get("_cognitive_sync").handler("2");
+  const after = JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8"));
+  assert.equal(after.controls.unitTurnBudget, 4);
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  for (let index = 1; index <= 4; index++) {
+    assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `call ${index} allowed`);
+  }
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo 5" } }))?.reason ?? "", /tool call limit reached \(4\)/);
+  // An oversized request is clamped to 2 * default rather than lifting the soft limit.
+  const oversized = await tools.get("reflect_component").execute("p2", { op: "redefine", kind: "orchestration", name: "budget4",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 99 } } }), summary: "oversized budget" });
+  assert.equal(Boolean(oversized.isError), false, JSON.stringify(oversized));
+  const action2 = await tools.get("submit_candidate").execute("s2", { action: { answer: "b" } });
+  assert.equal(Boolean(action2.isError), false, JSON.stringify(action2));
+  writeReceipt(root, 4, { action_id: action2.details.action_id, action: { answer: "b" },
+    status: "executed", episode_complete: true, run_complete: false, score: 0.25 });
+  await commands.get("_cognitive_sync").handler("4");
+  const clamped = JSON.parse(readFileSync(join(root, "sync-4.json"), "utf8"));
+  assert.equal(clamped.controls.unitTurnBudget, 99);
+  writeInput(root, 5, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("5");
+  for (let index = 1; index <= 4; index++) {
+    assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `clamped call ${index} allowed`);
+  }
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo 5" } }))?.reason ?? "", /tool call limit reached \(4\)/);
 });

@@ -1,13 +1,15 @@
-﻿import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installPiHost, type PiSubmissionPrepResult, type PiWorkspacePolicy } from "../../packages/cognitive-harness/src/kernel/host_pi.ts";
 import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 import { isPrecheckEvidence, normalizeFailureSignature, validateFrontierCheckerCandidate } from "./frontier_adapter.ts";
 
 const MAX_CANDIDATE_BYTES = 1024 * 1024;
-const ALLOWED_CONTROL_KEYS = ["parentSelection", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus"];
+const ALLOWED_CONTROL_KEYS = ["parentSelection", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus", "unitTurnBudget"];
+/** parentSelection modes that are not candidate ids. */
+const PARENT_SELECTION_MODES = ["best", "diverse", "root", "keep_draft", "latest"];
 const DIAGNOSTIC_LENSES = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
 const PHASES = ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"];
 
@@ -51,7 +53,7 @@ export function validateFrontierPiControls(
 ): void {
   const invalid = Object.keys(controls).some(key => !ALLOWED_CONTROL_KEYS.includes(key))
     || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string"
-      || !["best", "diverse", "root", ...candidateIds].includes(controls.parentSelection))
+      || ![...PARENT_SELECTION_MODES, ...candidateIds].includes(controls.parentSelection))
     || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
     || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools) || controls.precheckTools.some(name =>
       typeof name !== "string" || (componentAllow !== null && !componentAllow.includes(name))))
@@ -60,8 +62,29 @@ export function validateFrontierPiControls(
     || controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number"
       || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95)
     || controls.diagnosticFocus !== undefined && (!Array.isArray(controls.diagnosticFocus) || controls.diagnosticFocus.some(lens =>
-      typeof lens !== "string" || !DIAGNOSTIC_LENSES.includes(lens)));
+      typeof lens !== "string" || !DIAGNOSTIC_LENSES.includes(lens)))
+    || controls.unitTurnBudget !== undefined && (typeof controls.unitTurnBudget !== "number"
+      || !Number.isFinite(controls.unitTurnBudget) || controls.unitTurnBudget < 1
+      || (controls.unitTurnBudget > 1 && !Number.isInteger(controls.unitTurnBudget)));
   if (invalid) throw Error("invalid Frontier policy controls");
+}
+
+const withinDir = (root: string, target: string) => {
+  const rel = relative(root, target);
+  return rel === "" || (!rel.startsWith(".." + sep) && rel !== ".." && !isAbsolute(rel));
+};
+
+/** Resolve a path inside the workspace, rejecting escapes (including symlink escapes). */
+function withinWorkspace(workspaceRoot: string, rawPath: string): string | null {
+  const root = resolve(workspaceRoot);
+  const target = resolve(root, rawPath);
+  if (!withinDir(root, target)) return null;
+  try {
+    const realRoot = realpathSync(root);
+    const realTarget = realpathSync(target);
+    if (!withinDir(realRoot, realTarget)) return null;
+    return target;
+  } catch { return target; }
 }
 
 function readCandidateFile(path: string, allow: string[]): { ok: true; code: string } | { ok: false; error: string } {
@@ -84,7 +107,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   private currentUnit = 0;
   private iterationOf(raw: any): number {
     const feedback = raw?.feedback ?? raw ?? {};
-    const value = raw?.iteration ?? feedback.iteration ?? raw?.task?.iteration;
+    const value = raw?.iteration ?? feedback.iteration ?? raw?.task?.iteration ?? raw?.receipt?.iteration;
     const n = Number(value);
     if (Number.isFinite(n) && n > 0) return n;
     return this.currentUnit + 1;
@@ -97,8 +120,14 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "improved", "no_progress"], maxRounds: 4, noProgressCooldown: 1 },
-      wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult"] };
+      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, maxRounds: 2 },
+      wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
+  }
+  /** The receipt may arrive as a top-level public event (pi_algorithm emits
+   *  `{...receipt, sequence, type}`) or wrapped as `{feedback: {...}}`. Normalize
+   *  once so onReceipt/closeUnit agree on status, validity, score and iteration. */
+  private feedbackOf(raw: any): Record<string, any> {
+    return (raw?.feedback ?? raw ?? {}) as Record<string, any>;
   }
   onInput(raw: any) {
     const unitId = this.iterationOf(raw);
@@ -108,31 +137,35 @@ export class FrontierPiAdapter implements DomainAdapter {
       payload: { goalSummary: String(task.prompt ?? task.goal ?? this.config.task_prompt), task, iteration: unitId } }];
   }
   onReceipt(raw: any) {
-    const feedback = raw?.feedback ?? {};
+    const feedback = this.feedbackOf(raw);
     const unitId = this.iterationOf(raw);
     this.currentUnit = unitId;
     const precheck = isPrecheckEvidence(feedback.evaluation_source);
     return [{ unitId, requestId: raw?.requestId, actor: "system" as const, kind: "receipt" as const,
       provenance: precheck ? "agent_precheck" as const : "evaluator" as const,
-      payload: { ...feedback, status: raw?.status, summary: String(feedback.validation_diagnostic ?? raw?.summary ?? ""),
-        ...(raw?.summary !== undefined ? { feedback_summary: raw.summary } : {}), ...(raw?.metrics ? { metrics: raw.metrics } : {}) } }];
+      payload: { ...feedback, status: raw?.status ?? feedback.status,
+        summary: String(feedback.validation_diagnostic ?? raw?.summary ?? feedback.summary ?? ""),
+        ...(raw?.summary !== undefined ? { feedback_summary: raw.summary } : {}),
+        ...(raw?.metrics ?? feedback.metrics ? { metrics: raw?.metrics ?? feedback.metrics } : {}) } }];
   }
   closeUnit(raw: any): UnitOutcome {
-    const feedback = raw?.feedback ?? {};
+    const feedback = this.feedbackOf(raw);
     const source = feedback.evaluation_source;
     const unitId = this.iterationOf(raw);
     this.currentUnit = unitId;
+    const status = raw?.status ?? feedback.status;
     const evaluatorVerdict = !isPrecheckEvidence(source) && typeof feedback.valid === "boolean";
-    return { unitId, valid: feedback.valid === true && raw?.status !== "rejected", done: Boolean(raw?.pass_result?.completed ?? raw?.done),
-      failures: Number(raw?.pass_result?.failures ?? (feedback.valid === false || raw?.status === "rejected" ? 1 : 0)),
+    const rejected = feedback.valid === false || status === "rejected";
+    return { unitId, valid: feedback.valid === true && status !== "rejected", done: Boolean(raw?.pass_result?.completed ?? raw?.done ?? feedback.episode_complete),
+      failures: Number(raw?.pass_result?.failures ?? (rejected ? 1 : 0)),
       noProgress: raw?.pass_result?.no_progress === true,
       provenance: isPrecheckEvidence(source) ? "agent_precheck" : evaluatorVerdict ? "evaluator" : "host",
       score: typeof feedback.relative_score === "number" ? feedback.relative_score : typeof feedback.score === "number" ? feedback.score : null,
-      summary: String(feedback.validation_diagnostic ?? raw?.summary ?? raw?.pass_result?.facts?.join("; ") ?? ""),
-      artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : undefined,
+      summary: String(feedback.validation_diagnostic ?? raw?.summary ?? feedback.summary ?? raw?.pass_result?.facts?.join("; ") ?? ""),
+      artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : typeof raw?.sha256 === "string" ? raw.sha256 : undefined,
       checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
-      failureSignature: (feedback.valid === false || raw?.status === "rejected") && !isPrecheckEvidence(source) && source !== "infra_fault"
-        ? normalizeFailureSignature(feedback.validation_diagnostic ?? raw?.diagnostic) : undefined,
+      failureSignature: rejected && !isPrecheckEvidence(source) && source !== "infra_fault"
+        ? normalizeFailureSignature(feedback.validation_diagnostic ?? feedback.diagnostic ?? raw?.diagnostic) : undefined,
       domainFacts: { proposalRequestId: feedback.process_request_id, artifactRef: typeof feedback.submission?.ref === "string" ? feedback.submission.ref : undefined } };
   }
   workspaceContext() {
@@ -157,9 +190,9 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     workspaceRoot: config.workspace_root,
     readonlyPaths: [config.task_files, config.archive, config.harness_tools].filter(Boolean),
     denyPaths: [config.root, resolve(config.output_dir, "candidates")].filter(Boolean),
-    localVerificationTools: ["bash", "powershell", "python"],
+    localVerificationTools: ["bash", "powershell"],
     enableWorkTool: false,
-    enablePythonTool: config.enable_python_tool !== false,
+    enablePythonTool: config.enable_python_tool === true,
     maxToolCallsPerUnit: config.max_turns_per_iteration,
     exportToolsDir: config.export_tools_dir,
   };
@@ -208,7 +241,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // Frontier's default cadence is event-driven (invalid / improved / no_progress)
     // rather than periodic; a review can also run immediately after a settled
     // unit when the host reports adapt_due on the sync receipt.
-    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "improved", "no_progress"], maxRounds: 4, noProgressCooldown: 1 },
+    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, maxRounds: 2 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     allowRetireAnyKind: true,
@@ -218,7 +251,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     submission: {
       name: "submit_candidate",
       detailsKey: "frontier_pi_candidate",
-      description: "Submit the complete candidate target file for the official external evaluation (slow). Preflight/invariant tools run automatically on the candidate code. Verify locally with bash/python first; pass allow_retest=true only to re-check evaluation noise.",
+      description: "Submit a workspace candidate file for the slow external evaluation. Verify locally with bash first; pass allow_retest=true only to re-check evaluation noise.",
       parameters: {
         type: "object", additionalProperties: false,
         properties: {
@@ -236,8 +269,41 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
       },
       prepareSubmission: async (args: Record<string, unknown>) => {
         const paths = adapter.candidatePaths();
-        const requested = typeof args?.path === "string" && args.path.trim() ? resolve(config.workspace_root, args.path) : paths[0];
-        const read = readCandidateFile(requested, paths);
+        let requested = paths[0];
+        if (typeof args?.path === "string" && args.path.trim()) {
+          const raw = args.path.trim();
+          // Default candidate slots keep their exact-path rule; any other path must be an
+          // existing file inside the writable workspace (e.g. a sibling draft family), and
+          // never inside the archive/task_files/harness_tools read-only areas or the
+          // denied state/output roots.
+          const resolved = withinWorkspace(config.workspace_root, raw);
+          if (resolved && paths.includes(resolved)) {
+            requested = resolved;
+          } else {
+            const inside = resolved ?? null;
+            // The run root itself must stay denied, but the writable workspace may live
+            // under the run root (the Pi launcher places it there); an op will use a
+            // relative path inside the workspace, while absolute paths stay blocked there.
+            const rootInside = resolve(String(config.root));
+            const relativeWorkspace = inside !== null && withinDir(resolve(config.workspace_root), inside)
+              && withinDir(rootInside, inside);
+            const stateEntry = (dir: string) => {
+              try {
+                const realDir = realpathSync(resolve(dir));
+                const realInside = realpathSync(resolve(String(inside)));
+                return withinDir(realDir, realInside);
+              } catch { return withinDir(resolve(dir), resolve(String(inside))); }
+            };
+            const blocked = inside === null
+              || (withinDir(rootInside, inside) && !relativeWorkspace)
+              || [config.archive, config.task_files, config.harness_tools, resolve(config.output_dir, "candidates")]
+                .filter(Boolean).some(entry => stateEntry(String(entry)));
+            if (blocked) return { ok: false, error: `candidate path must be one of: ${paths.join(", ")} or a file inside the workspace (${config.workspace_root})` };
+            requested = inside;
+          }
+        }
+        const allow = paths.includes(requested) ? paths : [requested];
+        const read = readCandidateFile(requested, allow);
         if (!read.ok) return { ok: false, error: read.error };
         const sha256 = createHash("sha256").update(Buffer.from(read.code, "utf8")).digest("hex");
         const action: Record<string, unknown> = { path: requested, code: read.code, sha256,

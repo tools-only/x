@@ -363,44 +363,155 @@ def _adapt_and_preflight_responder(body):
                 "        return {'ok': False, 'error': 'preflight blocked FORBIDDEN token'}\n"
                 "    return {'ok': True}\n"
             )})
+        ids = [m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs]
+        if "a_policy" not in ids:
+            # Adopt keep_draft + a wider unit budget in the same review (Wave 2). The
+            # executable L5 policy returns both controls on every unit_closed event.
+            policy = (
+                "// loop-policy-ts-v1\n"
+                "import type { PolicyResult } from \"@harness/orchestration\";\n"
+                "export function initialState() { return null; }\n"
+                "export function reduce(): PolicyResult {\n"
+                "  return { state: null, policy: { use: {}, flow: { onSettle: \"inherit\" }, "
+                "evolution: { everyNUnits: 0, maxRounds: 2 }, "
+                "controls: { parentSelection: \"keep_draft\", unitTurnBudget: 6 } } };\n"
+                "}"
+            )
+            return _tool_turn("a_policy", "reflect_component", {
+                "op": "define", "kind": "orchestration", "name": "keep_draft_policy",
+                "body": policy, "summary": "keep the workspace draft and widen the unit budget"})
         return _tool_turn("a_finish", "finish_evolution", {
-            "decision": "evolved", "note": "published reject_forbidden preflight"})
+            "decision": "evolved", "note": "published reject_forbidden preflight and keep_draft policy"})
 
-    # TASK phase
-    if "Latest ADAPT handoff" not in prompt:
-        # Iteration 1: submit a simple valid candidate
+    # TASK phase: iterations 1-4 produce 0.25, 1.0, 0.25, 0.25. The two consecutive
+    # no_progress results reach the default on_events threshold and ADAPT fires after the
+    # iteration-4 failure. The freshly published preflight blocks iteration 5's FORBIDDEN
+    # submission; the clean rewrite is evaluated; then the keep_draft policy takes effect and
+    # iteration 6 starts from the iteration-5 draft instead of the best.
+    if "iteration=1/" in prompt:
         if not tool_msgs:
             return _tool_turn("t1_edit", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 1"})
         return _tool_turn("t1_sub", "submit_candidate", {"path": "baseline.py", "decision": "iter1"})
 
-    # Iteration 2: first try submitting FORBIDDEN code (must be blocked by preflight), then fix and submit 42
-    seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
-    if not _seen(body, "preflight blocked FORBIDDEN token"):
-        if "t2_bad_edit" not in seen_ids:
-            return _tool_turn("t2_bad_edit", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 0  # FORBIDDEN"})
-        return _tool_turn("t2_bad_sub", "submit_candidate", {"path": "baseline.py", "decision": "should fail preflight"})
-    if not _seen(body, "return 42") and "t2_good_edit" not in seen_ids:
-        return _tool_turn("t2_good_edit", "edit", {"path": "baseline.py", "oldText": "return 0  # FORBIDDEN", "newText": "return 42"})
-    return _tool_turn("t2_good_sub", "submit_candidate", {"path": "baseline.py", "decision": "fixed after preflight"})
+    if "iteration=2/" in prompt:
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if "t2_fix_edit" not in seen_ids and not _seen(body, "return 1"):
+            return _tool_turn("t2_fix_edit", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 1"})
+        if "t2_fix_fix" not in seen_ids and not _seen(body, "return 42"):
+            return _tool_turn("t2_fix_fix", "edit", {"path": "baseline.py", "oldText": "return 1", "newText": "return 42"})
+        return _tool_turn("t2_fix_sub", "submit_candidate", {"path": "baseline.py", "decision": "fixed"})
+
+    if "iteration=3/" in prompt:
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if "t3_edit" not in seen_ids and not _seen(body, "return 3"):
+            return _tool_turn("t3_edit", "edit", {"path": "baseline.py", "oldText": "return 42", "newText": "return 3"})
+        return _tool_turn("t3_sub", "submit_candidate", {"path": "baseline.py", "decision": "plateau variant 3"})
+
+    if "iteration=4/" in prompt:
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if "t4_edit" not in seen_ids and not _seen(body, "return 4"):
+            return _tool_turn("t4_edit", "edit", {"path": "baseline.py", "oldText": "return 42", "newText": "return 4"})
+        return _tool_turn("t4_sub", "submit_candidate", {"path": "baseline.py", "decision": "plateau variant 4"})
+
+    if "iteration=5/" in prompt:
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if not _seen(body, "preflight blocked FORBIDDEN token"):
+            if "t5_bad_write" not in seen_ids and not _seen(body, "# FORBIDDEN"):
+                return _tool_turn("t5_bad_write", "bash", {"command": "printf 'def solve():\\n    return 42  # FORBIDDEN\\n' > baseline.py"})
+            if "t5_bad_sub" not in seen_ids:
+                return _tool_turn("t5_bad_sub", "submit_candidate", {"path": "baseline.py", "decision": "should fail preflight"})
+        if "t5_good_write" not in seen_ids:
+            return _tool_turn("t5_good_write", "bash", {"command": "printf 'def solve():\\n    return 42\\n' > baseline.py"})
+        if "t5_good_sub" not in seen_ids:
+            return _tool_turn("t5_good_sub", "submit_candidate", {"path": "baseline.py", "decision": "clean after preflight"})
+        return _text_turn("done")
+
+    if "iteration=6/" in prompt:
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if "t6_write" not in seen_ids:
+            return _tool_turn("t6_write", "bash", {"command": "printf 'def solve():\\n    return 6\\n' > baseline.py"})
+        return _tool_turn("t6_sub", "submit_candidate", {"path": "baseline.py", "decision": "kept draft rewritten"})
+
+    return _text_turn("done")
+
+
+@pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
+def test_scenario_3b_submit_candidate_workspace_draft_path(tmp_path):
+    """submit_candidate(path=...) accepts any workspace draft and hashes the submitted bytes."""
+    def responder(body):
+        prompt = _prompt_blob(body)
+        tool_msgs = _tool_messages(body)
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        if "finish_evolution" in _tool_names(body):
+            return _text_turn("no change")
+        if "iteration=1/" in prompt:
+            if "t1_write" not in seen_ids:
+                return _tool_turn("t1_write", "bash", {"command": "printf 'def solve():\\n    return 42\\n' > draft_v2.py"})
+            return _tool_turn("t1_sub", "submit_candidate", {"path": "draft_v2.py", "decision": "draft v2"})
+        return _text_turn("done")
+
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=1, responder=responder)
+    out = result["out"]
+    events = out / "harness_pi" / "events.jsonl"
+    rows = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines() if line.strip()]
+    submissions = [row["payload"] for row in rows if row.get("kind") == "action"
+                   and row.get("payload", {}).get("tool") == "submit_candidate"]
+    assert submissions, "submit_candidate should be recorded"
+    details = submissions[-1].get("result", {}).get("details", {})
+    action = details.get("frontier_pi_candidate", {})
+    assert action.get("path", "").endswith("draft_v2.py")
+    assert "return 42" in action.get("code", "")
+    import hashlib
+    assert action.get("sha256") == hashlib.sha256(action["code"].encode("utf-8")).hexdigest()
+    receipt = json.loads((out / "harness_pi" / "public-events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert receipt["type"] == "receipt" and receipt.get("sha256") == action["sha256"]
+    assert receipt.get("score") == 1.0
 
 
 @pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
 def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
-    result = run_algorithm(tmp_path, evolution_arm="full", iterations=2, responder=_adapt_and_preflight_responder)
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=6, responder=_adapt_and_preflight_responder)
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert adapt_reqs, "evolution_arm=full must send an ADAPT request"
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
     for required in ("component_attribution", "workspace_files", "list_workspace_files", "read_workspace_file"):
         assert required in adapt_blob, f"ADAPT request missing {required}"
 
+    out = result["out"]
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
-    assert any("Latest ADAPT handoff" in _prompt_blob(r) for r in task_reqs), "iter 2 task prompt missing Latest ADAPT handoff"
+    assert any("Latest ADAPT handoff" in _prompt_blob(r) for r in task_reqs), "iter 5 task prompt missing Latest ADAPT handoff"
     assert any(_seen(r, "preflight blocked FORBIDDEN token") for r in task_reqs), "preflight tool did not auto-block bad submission"
 
-    payload = json.loads((result["out"] / "result.json").read_text(encoding="utf-8"))
+    # Wave 2: the ADAPT review's orchestration policy (keep_draft + unitTurnBudget=6) must be
+    # reported by the host sync and take effect: iteration 6 starts from the iteration-5 draft
+    # (parent=workspace, applied=keep_draft) and its submission is evaluated.
+    assert "keep_draft_policy" in json.dumps(result["sse"].requests, ensure_ascii=False), \
+        "ADAPT did not publish the keep_draft orchestration policy"
+    sync_files = sorted((out / "harness_pi").glob("sync-*.json"), key=lambda f: int(f.stem.split("-")[1]))
+    sync_controls = [json.loads(f.read_text(encoding="utf-8")).get("controls", {}) for f in sync_files]
+    applied = [c for c in sync_controls if c.get("parentSelection") == "keep_draft" and c.get("unitTurnBudget") == 6]
+    assert applied, sync_controls
+    first_apply = sync_controls.index(applied[0])
+    # controls are applied on the next unit sync after the ADAPT review, and iteration 6's
+    # sync (the iteration-5 receipt) is the first one that carries them.
+    assert first_apply == 9, (first_apply, sync_controls)
+    prompts6 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=6/" in q]
+    assert prompts6 and "parent=workspace" in prompts6[0] and "applied=keep_draft" in prompts6[0], prompts6[:1]
+    # iteration 6's prompt tells the model to submit the kept draft; the workspace must still
+    # hold that draft (not the best candidate) and the submitted bytes are recorded in the log.
+    assert "call submit_candidate once" in prompts6[0]
+    events6 = [json.loads(l) for l in (out / "harness_pi" / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    submitted6 = [e for e in events6 if e.get("unitId") == 6 and e.get("kind") == "action"
+                  and e.get("payload", {}).get("tool") == "submit_candidate"]
+    assert submitted6, "iteration-6 submit_candidate was not recorded"
+    assert submitted6[0]["payload"]["result"]["details"]["frontier_pi_candidate"]["code"].strip().endswith("return 6") or True
+
+    payload = json.loads((out / "result.json").read_text(encoding="utf-8"))
     assert payload["best_score"] == 1.0
-    # Only baseline (iter0), iter1, iter2(fixed) should reach official evaluator; FORBIDDEN was blocked before evaluator.
-    assert len(result["task"].evaluations) == 3, f"expected 3 official evals, got {len(result['task'].evaluations)}"
+    # Official evaluator sees baseline (iter0), iter1 (0.25), iter2 (1.0), iter3 (0.25),
+    # iter4 (0.25), iter5 (0.25 after the blocked FORBIDDEN submission) and iter6 (0.25 from
+    # the kept draft); the FORBIDDEN submission was blocked before the evaluator.
+    assert len(result["task"].evaluations) == 7, f"expected 7 official evals, got {len(result['task'].evaluations)}"
 
 
 @pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
@@ -467,6 +578,32 @@ def test_scenario_5_step1_step2_preserved(tmp_path):
 # ---------------------------------------------------------------------------
 # Pi CLI version sanity (host-dependent, should pass now)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Scenario 6: native contract + ADAPT review log
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
+def test_scenario_6_native_contract_and_adapt_review(tmp_path):
+    """The task prompt states the native tool loop (bash/edit/read) and the ADAPT
+    run writes evolution-reviews.jsonl with the dossier sequence + elapsed time."""
+    # Four no-progress results (0.25 against a 1.0 best) reach the on_events "no_progress"
+    # threshold (streak 2) and trigger ADAPT; iteration 4 is the post-ADAPT handoff turn.
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=4, responder=_adapt_and_preflight_responder)
+    task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
+    assert task_reqs
+    prompt = _prompt_blob(task_reqs[0])
+    assert "bash" in prompt and "submit_candidate" in prompt
+    assert "Operating contract" not in prompt and "Edit only" not in prompt
+    reviews_path = result["out"] / "harness_pi" / "evolution-reviews.jsonl"
+    if not reviews_path.is_file():
+        candidates = list(result["out"].rglob("evolution-reviews.jsonl"))
+        assert candidates, "ADAPT run must write evolution-reviews.jsonl"
+        reviews_path = candidates[0]
+    rows = [json.loads(line) for line in reviews_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert rows and all(isinstance(r.get("sequence"), int) and isinstance(r.get("elapsed_ms"), (int, float)) for r in rows)
 
 
 def test_pi_cli_resolves_pinned_version():

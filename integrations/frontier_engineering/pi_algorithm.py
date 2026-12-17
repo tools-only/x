@@ -37,8 +37,8 @@ _TERMINAL_TYPES = frozenset({"agent_settled", "agent_end"})
 DEFAULTS: dict[str, Any] = {
     "evolution_arm": "full",
     "max_turns_per_iteration": 25,
-    "isolation_mode": "auto",
-    "enable_python_tool": True,
+    "isolation_mode": "container",
+    "enable_python_tool": False,
     "enable_codemode": False,
     "advisory_trials": True,
     "trial_window": 2,
@@ -324,11 +324,11 @@ class CognitivePiAlgorithm(Algorithm):
             QUERY_MARKER,
             task_text.strip(),
             "Facts: " + " | ".join(facts),
-            "Operating contract: use read/bash/python to inspect task_files/ and .archive/ and to compare variants "
-            "locally; call L1 tools directly or import them from .harness_tools/; on competing hypotheses or a "
-            "plateau call consult(question=..., readonly_verify=true); when the target file is ready call "
-            f"submit_candidate once. Edit only {target_name} inside the workspace; the official evaluation is "
-            "external and its receipt arrives in the host at the start of the next iteration.",
+            "You can create, edit, and run programs or local benchmarks in the workspace with bash. "
+            "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
+            + " for comparison; other workspace files persist across iterations. "
+            "When ready, call submit_candidate once (defaults to " + target_name
+            + ", or pass a workspace path; full rewrites are welcome).",
         ])
 
     # -- config consumed by pi_extension.ts ---------------------------------
@@ -410,7 +410,7 @@ class CognitivePiAlgorithm(Algorithm):
                 "metrics": {**metrics, "elapsed_s": elapsed},
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
 
-    def _receipt_for(self, entry: dict[str, Any], sha256: str) -> dict[str, Any]:
+    def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None) -> dict[str, Any]:
         valid = bool(entry.get("valid"))
         decision = str(entry.get("decision") or "")
         improved = bool(entry.get("improved")) or decision in ("accepted", "confirmed")
@@ -425,11 +425,16 @@ class CognitivePiAlgorithm(Algorithm):
         else:
             summary = f"invalid candidate ({decision or 'validation'}): {diagnostic[:300] or 'no diagnostic'}"
         elapsed = float(((entry.get("metrics") or {}).get("elapsed_s")) or 0.0)
-        return {"status": "executed" if valid else "rejected", "score": score,
+        # The iteration travels at the top level so the Pi adapter can correlate
+        # this receipt with the input of the same unit (unitId = iteration).
+        receipt: dict[str, Any] = {"status": "executed" if valid else "rejected", "score": score,
                 "improved": bool(improved and valid), "valid": valid, "decision": decision,
                 "sha256": sha256, "summary": summary, "diagnostic": diagnostic,
                 "elapsed_ms": round(elapsed * 1000.0, 1), "metrics": dict(entry.get("metrics") or {}),
                 "episode_complete": True, "run_complete": False, "final": False}
+        if iteration is not None:
+            receipt["iteration"] = iteration
+        return receipt
 
     # -- wiring helpers -----------------------------------------------------
     def _ensure_relative_package(self) -> None:
@@ -450,8 +455,9 @@ class CognitivePiAlgorithm(Algorithm):
     # -- main loop ----------------------------------------------------------
     def _run_sync(self, task: Task) -> None:
         self._ensure_relative_package()
-        from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, extract_task_bundle,
-                                 mirror_archive, stage_workspace, sync_parent_to_workspace)
+        from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, backup_workspace_draft,
+                                 extract_task_bundle, mirror_archive, stage_workspace,
+                                 sync_parent_to_workspace, write_best_anchor)
         from .pi_launcher import build_isolated_command, pi_base_command, resolve_pi_cli
 
         output = Path(self.output_dir)
@@ -509,6 +515,10 @@ class CognitivePiAlgorithm(Algorithm):
                       "enable_codemode": bool(options["enable_codemode"]),
                       "advisory_trials": bool(options["advisory_trials"]),
                       "trial_window": int(options["trial_window"]), "target": target_name})
+        # Enabling. L5 primitives: keep ./.archive/best<ext> in sync with every committed best
+        # (fresh, not restricted to mirror_archive's final snapshot).
+        tracker.archive_dir = archive_dir
+        tracker.target_name = target_name
 
         started = time.monotonic()
         proxy = StreamingBudgetProxy(
@@ -544,7 +554,8 @@ class CognitivePiAlgorithm(Algorithm):
                         base, cli_info=cli, repo_root=Path(self.repo_root), workspace_dir=workspace,
                         state_dir=state_dir, agent_dir=agent_dir, config_path=config_path,
                         task_files_dir=task_files, archive_dir=archive_dir, harness_tools_dir=harness_tools,
-                        isolation_mode=str(options["isolation_mode"]))
+                        isolation_mode=str(options["isolation_mode"]),
+                        extra_rw_binds=[state_dir])
                     metadata = getattr(isolated, "metadata", {}) or {}
                     tracker.run_meta.update({"proxy_port": proxy.url,
                                              "pi_version": metadata.get("pi_version"),
@@ -583,7 +594,7 @@ class CognitivePiAlgorithm(Algorithm):
                     selection = raw_sel.strip()
 
             def resolve_parent_path(parent_info: dict[str, Any]) -> Path:
-                if selection == "root" or parent_info.get("applied") == "root" or parent_info.get("parent") is None:
+                if parent_info.get("applied") == "root" or parent_info.get("parent") is None:
                     return initial_copy
                 if selection not in ("best", "diverse", "latest"):
                     for candidate_file in sorted(candidates_dir.glob(f"*{initial.suffix}")):
@@ -608,8 +619,15 @@ class CognitivePiAlgorithm(Algorithm):
                 sequence += 1
                 return sequence
 
-            def emit_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+            def emit_receipt(receipt: dict[str, Any], *, iteration: int | None = None) -> dict[str, Any]:
                 seq = next_sequence()
+                # A receipt for iteration N must land at sequence 2N so the Pi
+                # adapter's unitId (derived from the top-level iteration) matches
+                # the input event of the same unit.
+                if iteration is not None and seq != 2 * iteration:
+                    raise RuntimeError(
+                        f"receipt sequence {seq} does not match iteration {iteration} (expected {2 * iteration})"
+                    )
                 row = {"sequence": seq, "type": "receipt", **receipt}
                 self._append_public_events([row])
                 return self._sync_dict(kernel, seq)
@@ -628,8 +646,21 @@ class CognitivePiAlgorithm(Algorithm):
                     break
                 parent = tracker.select_parent_for_submission(iteration, selection=selection)
                 parent_path = resolve_parent_path(parent)
-                if parent_path.exists():
+                keep_draft = parent.get("applied") in ("keep_draft", "latest")
+                if not keep_draft and parent_path.exists():
+                    # Preserve an unfinished workspace draft before a parent switch overwrites it.
+                    try:
+                        if workspace_target.exists() and workspace_target.read_bytes() != parent_path.read_bytes():
+                            backup_workspace_draft(workspace_target, archive_dir, iteration)
+                    except OSError:
+                        pass
                     sync_parent_to_workspace(parent_path, workspace_target)
+                if iteration == 1 and not (archive_dir / ("best" + initial.suffix)).exists():
+                    # Before the first commit the best verified candidate is the initial copy.
+                    try:
+                        write_best_anchor(archive_dir, target_name, initial_copy)
+                    except OSError:
+                        pass
                 sync_run_meta()
                 config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows)
 
@@ -644,9 +675,15 @@ class CognitivePiAlgorithm(Algorithm):
                 sync = self._sync_dict(kernel, input_seq)
                 apply_controls(sync)
                 fresh = bool(sync.get("fresh")) or sync.get("error") == UNKNOWN_SEQUENCE
-                if pending_receipt is not None:
-                    if fresh:
-                        sync = emit_receipt(pending_receipt)
+                if fresh:
+                    # The adapter lost the session (new unit sequence unknown to it): replay the
+                    # last pending receipt at this unit's even sequence so its settlement lands.
+                    replay = pending_receipt
+                    if replay is None and history_rows:
+                        replay = self._receipt_for(history_rows[-1] or {}, "", iteration - 1)
+                    if replay is not None and iteration > 1:
+                        replay = {**replay, "iteration": iteration}
+                        sync = emit_receipt(replay, iteration=iteration)
                     pending_receipt = None
                     apply_controls(sync)
                     if sync.get("adapt_due"):
@@ -705,8 +742,8 @@ class CognitivePiAlgorithm(Algorithm):
                     none_sync = emit_receipt({
                         "status": "unknown", "summary": "turn ended without a submission",
                         "valid": False, "improved": False, "episode_complete": True,
-                        "run_complete": False, "final": False,
-                    })
+                        "run_complete": False, "final": False, "iteration": iteration,
+                    }, iteration=iteration)
                     apply_controls(none_sync)
                     if none_sync.get("adapt_due"):
                         self._complete_adapt(kernel, none_sync, iteration)
@@ -725,7 +762,7 @@ class CognitivePiAlgorithm(Algorithm):
                         while tracker.has_confirmation():
                             entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
                             history_rows.append(entry)
-                        receipt = self._receipt_for(entry or {}, current_sha)
+                        receipt = self._receipt_for(entry or {}, current_sha, iteration)
                         if action_id:
                             receipt["action_id"] = action_id
                         pending_retest = tracker.pending_retest()
@@ -739,12 +776,14 @@ class CognitivePiAlgorithm(Algorithm):
                                    "decision": entry["decision"], "valid": False,
                                    "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                                    "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
-                                   "final": False}
+                                   "final": False, "iteration": iteration}
                         if action_id:
                             receipt["action_id"] = action_id
                     # Sequence 2k: the receipt.
-                    sync = emit_receipt(receipt)
-                    pending_receipt = None
+                    sync = emit_receipt(receipt, iteration=iteration)
+                    # If the adapter reports this sequence as fresh it never saw the receipt's
+                    # unit: queue the receipt to replay at the next unit's even sequence.
+                    pending_receipt = receipt if sync.get("fresh") else None
                     apply_controls(sync)
                     evaluated_now = plan.get("action") == "evaluate"
                     if sync.get("adapt_due") and evaluated_now:
