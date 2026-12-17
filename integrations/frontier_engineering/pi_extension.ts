@@ -64,8 +64,7 @@ export function validateFrontierPiControls(
     || controls.diagnosticFocus !== undefined && (!Array.isArray(controls.diagnosticFocus) || controls.diagnosticFocus.some(lens =>
       typeof lens !== "string" || !DIAGNOSTIC_LENSES.includes(lens)))
     || controls.unitTurnBudget !== undefined && (typeof controls.unitTurnBudget !== "number"
-      || !Number.isFinite(controls.unitTurnBudget) || controls.unitTurnBudget < 1
-      || (controls.unitTurnBudget > 1 && !Number.isInteger(controls.unitTurnBudget)));
+      || !Number.isInteger(controls.unitTurnBudget) || controls.unitTurnBudget < 1);
   if (invalid) throw Error("invalid Frontier policy controls");
 }
 
@@ -105,12 +104,12 @@ export class FrontierPiAdapter implements DomainAdapter {
   readonly domainId = "frontier_engineering_pi";
   /** One unit per iteration: input and receipt of the same iteration share the unit id. */
   private currentUnit = 0;
-  private iterationOf(raw: any): number {
+  private iterationOf(raw: any, advance = false): number {
     const feedback = raw?.feedback ?? raw ?? {};
     const value = raw?.iteration ?? feedback.iteration ?? raw?.task?.iteration ?? raw?.receipt?.iteration;
     const n = Number(value);
     if (Number.isFinite(n) && n > 0) return n;
-    return this.currentUnit + 1;
+    return advance ? this.currentUnit + 1 : Math.max(1, this.currentUnit);
   }
   constructor(protected config: FrontierPiConfig) {}
   candidatePaths(): string[] {
@@ -130,7 +129,7 @@ export class FrontierPiAdapter implements DomainAdapter {
     return (raw?.feedback ?? raw ?? {}) as Record<string, any>;
   }
   onInput(raw: any) {
-    const unitId = this.iterationOf(raw);
+    const unitId = this.iterationOf(raw, true);
     this.currentUnit = unitId;
     const task = raw?.task ?? {};
     return [{ unitId, requestId: raw?.requestId, actor: "system" as const, kind: "input" as const,
@@ -138,7 +137,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   onReceipt(raw: any) {
     const feedback = this.feedbackOf(raw);
-    const unitId = this.iterationOf(raw);
+    const unitId = this.iterationOf(raw, false);
     this.currentUnit = unitId;
     const precheck = isPrecheckEvidence(feedback.evaluation_source);
     return [{ unitId, requestId: raw?.requestId, actor: "system" as const, kind: "receipt" as const,
@@ -151,7 +150,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   closeUnit(raw: any): UnitOutcome {
     const feedback = this.feedbackOf(raw);
     const source = feedback.evaluation_source;
-    const unitId = this.iterationOf(raw);
+    const unitId = this.iterationOf(raw, false);
     this.currentUnit = unitId;
     const status = raw?.status ?? feedback.status;
     const evaluatorVerdict = !isPrecheckEvidence(source) && typeof feedback.valid === "boolean";

@@ -14,10 +14,10 @@ change for the next attempt. The dossier below is objective evidence from the ru
 - `diagnostics`: failure signatures, repeated rejected candidates, stagnation streaks, and harness friction.
 - `wired_controls` / `wired_l5_controls`: the controls that are actually wired into the host (e.g.
   `parentSelection`, `phase`, `allowConsult`, `compactThresholdRatio`, `diagnosticFocus`, `unitTurnBudget`).
-  Controls that are not wired cannot take effect. A `// loop-policy-ts-v1` orchestration policy sets
-  controls through its `reduce()` result (`{ state, policy: { use, flow, evolution, controls: { ... } } }`);
-  a declarative orchestration body with control fields is rejected at publish time. Controls take effect
-  on the next iteration, and `validateControls` rejects invalid values at sync time.
+  Controls that are not wired cannot take effect. Controls can be set either by a `// loop-policy-ts-v1`
+  orchestration policy via its `reduce()` result (`{ state, policy: { use, flow, evolution, controls: { ... } } }`),
+  or by a declarative JSON orchestration body carrying `policy.controls` (or top-level `controls`).
+  Controls take effect on the next iteration, and `validateControls` rejects invalid values at sync time.
 - Use `read_process_evidence(source, offset, limit)` for prior events, reviews, checks and findings, and
   `python_inspect` for the harness overview. `review_finding` records an open finding for later reviews.
 

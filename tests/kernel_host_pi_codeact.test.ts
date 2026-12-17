@@ -427,4 +427,19 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
     assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `clamped call ${index} allowed`);
   }
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo 5" } }))?.reason ?? "", /tool call limit reached \(4\)/);
+  // Requesting a budget smaller than maxToolCallsPerUnit (e.g. 1) clamps up to default (2), never below.
+  const lower = await tools.get("reflect_component").execute("p3", { op: "redefine", kind: "orchestration", name: "budget4",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 1 } } }), summary: "lower-clamped budget" });
+  assert.equal(Boolean(lower.isError), false, JSON.stringify(lower));
+  const action3 = await tools.get("submit_candidate").execute("s3", { action: { answer: "c" } });
+  assert.equal(Boolean(action3.isError), false, JSON.stringify(action3));
+  writeReceipt(root, 6, { action_id: action3.details.action_id, action: { answer: "c" },
+    status: "executed", episode_complete: true, run_complete: false, score: 0.25 });
+  await commands.get("_cognitive_sync").handler("6");
+  writeInput(root, 7, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("7");
+  for (let index = 1; index <= 2; index++) {
+    assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `default-floor call ${index} allowed`);
+  }
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
 });

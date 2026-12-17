@@ -1128,8 +1128,9 @@ test("cross-instance probation keeps the tool, Python and harness.run_skill entr
     const throughSkill = await python.execute("", { code: "harness.run_skill('adjust')" });
     assert.equal(throughSkill.isError, false, throughSkill.content[0].text);
     assert.match(throughSkill.content[0].text, /4/);
-    // The Pi view says which workflow entries this host really runs (afterSettle only).
-    assert.match(context, /Wired by this Pi host: afterSettle only/);
+    // The denoised TASK system prompt drops host-wiring boilerplate; the authoring surface keeps `afterSettle only`.
+    assert.doesNotMatch(context, /Wired by this Pi host/);
+    assert.match(tools.get("reflect_component").description, /afterSettle only; solveStep is not wired/);
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
     await commands.get("_cognitive_sync").handler("3");
     assert.equal(store.current("tool", "convert")?.status, "probation");

@@ -202,6 +202,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     source: workspacePythonSource(),
     limits: { timeout_ms: pythonTimeoutMs }, effective_limits: pythonLimits, runtime: taskPythonRuntimeIdentity() },
     undefined, false, workspacePolicy?.pythonCwd);
+  const kernelEnabled = () => workspacePolicy?.enablePythonTool !== false;
   const projection = new SettledReasoningProjection();
   const projectionThreshold = options.projectionThreshold ?? 12000;
   if (!Number.isSafeInteger(projectionThreshold) || projectionThreshold < 1) throw new Error("invalid reasoning projection threshold");
@@ -329,16 +330,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let toolCallsThisUnit = 0;
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
-  // Enabling L5 primitive: an optional per-unit budget the agent may raise (within
-  // [default, 2 * default]) or lower for the next unit. The total wall/call budgets stay
-  // hard limits outside this knob. Without a configured maxToolCallsPerUnit it is ignored.
+  // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
+  // for the next unit. The total wall/call budgets stay hard limits outside this knob.
+  // Without a configured maxToolCallsPerUnit it is ignored.
   const effectiveMaxToolCalls = () => {
     if (maxToolCallsPerUnit === undefined) return undefined;
     const controls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const raw = Number(controls.unitTurnBudget);
     if (!Number.isFinite(raw)) return maxToolCallsPerUnit;
     const cap = Math.max(1, Math.floor(maxToolCallsPerUnit * 2));
-    return Math.min(cap, Math.max(1, Math.floor(raw)));
+    return Math.min(cap, Math.max(maxToolCallsPerUnit, Math.floor(raw)));
   };
   const countWorkspaceFiles = (relativePath: string) => {
     const base = resolve(wsRoot!, relativePath);
@@ -591,7 +592,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const item of components.list("tool").filter(tool => eligible(tool)
       && (wantSensor ? isSensorRole(roleOf(tool)) : (roleOf(tool) === "checker" || roleOf(tool) === "invariant"))
       && (!activePolicy || activePolicy.use.tools.componentAllow.some(ref => ref.name === tool.name && ref.version === tool.version)))) {
-      const roleResult = workspacePolicy?.enablePythonTool === false
+      const roleResult = !kernelEnabled()
         ? await pythonSubprocessInvoke(item.name, item.body, args)
         : (await python.run({ invoke: { name: item.name, source: item.body, args } },
           async () => ({ error: "host access is disabled during automatic tool checks" }))).result;
@@ -1015,7 +1016,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const item = components.current("tool", name);
           if (!invokable(item)) throw new Error("tool is not active");
           if (!toolSelected(item)) throw new Error("tool is not selected by the active policy");
-          const boundResult = workspacePolicy?.enablePythonTool === false
+          const boundResult = !kernelEnabled()
             ? await pythonSubprocessInvoke(name, item.body, args.args)
             : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
               async () => ({ error: "bound tools cannot call the host" }), signal)).result);
@@ -1072,12 +1073,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return result(String(error), true); }
     },
   };
-  // Wave 1 (no-agent-python-default / python-subprocess): the persistent native python
-  // tool is opt-in; with it off, L1 tools run per-invocation in real subprocesses
+  // Wave 1 (no-agent-python-default / python-subprocess): when workspacePolicy sets
+  // enablePythonTool=false, L1 tools run per-invocation in real subprocesses
   // (pythonSubprocessInvoke) and the host never starts the long-lived kernel.
-  if (workspacePolicy?.enablePythonTool === true) pi.registerTool(pythonTool);
-  if (workspacePolicy?.enablePythonTool !== true) python.close();
-  const kernelEnabled = () => workspacePolicy?.enablePythonTool === true;
+  if (kernelEnabled()) pi.registerTool(pythonTool);
+  else python.close();
 
   pi.registerCommand?.("_cognitive_sync", {
     description: "Apply a committed public task event without starting a model turn.",
@@ -1131,7 +1131,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let status = "error", witness = `tool/${binding[1]} is not active`;
         if (eligible(tool) && tool?.status !== "probation") {
           const memoryArgs = { task: lastTask, receipt: publicReceipts[publicReceipts.length - 1], sequence };
-          const memoryResult = workspacePolicy?.enablePythonTool === false
+          const memoryResult = !kernelEnabled()
             ? await pythonSubprocessInvoke(tool.name, tool.body, memoryArgs)
             : (await python.run({ invoke: { name: tool.name, source: tool.body, args: memoryArgs } },
               async () => ({ error: "host access is disabled during memory check" }))).result;
@@ -1165,7 +1165,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           let output: unknown;
           if (!error && tool) {
             const methodArgs = { task: lastTask, receipt, sequence };
-            const run = workspacePolicy?.enablePythonTool === false
+            const run = !kernelEnabled()
               ? await pythonSubprocessInvoke(tool.name, tool.body, methodArgs)
               : (await python.run({ invoke: { name: tool.name, source: tool.body, args: methodArgs } },
                 async () => ({ error: "host access is disabled during orchestration method" }))).result;
@@ -1187,7 +1187,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           let error = binding ? `tool/${binding[1]} is not active` : "completion_check must be tool:<name>";
           if (eligible(tool) && tool?.status !== "probation") {
             const completionArgs = { task: lastTask, receipt, sequence };
-            const checked = workspacePolicy?.enablePythonTool === false
+            const checked = !kernelEnabled()
               ? await pythonSubprocessInvoke(tool.name, tool.body, completionArgs)
               : (await python.run({ invoke: { name: tool.name, source: tool.body, args: completionArgs } },
                 async () => ({ error: "host access is disabled during completion check" }))).result;
@@ -1270,7 +1270,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 runTool: async ({ name, args }) => {
                   const tool = components.current("tool", name);
                   if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
-                  const checked = workspacePolicy?.enablePythonTool === false
+                  const checked = !kernelEnabled()
                     ? await pythonSubprocessInvoke(tool.name, tool.body, args)
                     : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
                       async () => ({ error: "host access disabled during workflow check" }))).result;
@@ -1785,7 +1785,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const current = components.current("tool", guard.name);
         if (!eligible(current) || current.version !== guard.version || current.hash !== guard.hash || !toolSelected(guard))
           return result("preflight tool is not available under the active policy", true);
-        const guardResult = workspacePolicy?.enablePythonTool === false
+        const guardResult = !kernelEnabled()
           ? await pythonSubprocessInvoke(guard.name, guard.body, preflightArgs)
           : (await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
             async () => ({ error: "host access is disabled during preflight" }))).result;

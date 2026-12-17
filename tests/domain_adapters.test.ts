@@ -253,6 +253,11 @@ test("frontier adapter reads flat and wrapped receipts identically", () => {
   assert.equal(outcomes.at(-1)?.unitId, 2);
   assert.equal(outcomes.at(-1)?.payload.valid, true);
   assert.equal(system.continuity.snapshot().operational.latestAuthoritativeOutcome?.valid, true);
+  // Regression guard (B1): when iteration is omitted from receipt/close, reuse currentUnit rather than incrementing.
+  const noIterAdapter = new FrontierPiAdapter(config);
+  assert.equal(noIterAdapter.onInput({ task: { prompt: "p" } })[0].unitId, 1);
+  assert.equal(noIterAdapter.onReceipt({ valid: true, score: 1 })[0].unitId, 1);
+  assert.equal(noIterAdapter.closeUnit({ valid: true, score: 1 }).unitId, 1);
 });
 
 test("Frontier policy accepts keep_draft/latest parents and a bounded unitTurnBudget", async () => {

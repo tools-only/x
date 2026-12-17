@@ -696,6 +696,7 @@ def mirror_archive(candidates_dir: Path | str, archive_dir: Path | str) -> Path:
     source = Path(candidates_dir)
     target = Path(archive_dir)
     target.mkdir(parents=True, exist_ok=True)
+    reenable_archive_methods(target)
     if source.is_dir():
         for root, dirs, files in os.walk(source):
             rel_root = Path(root).relative_to(source)
@@ -728,29 +729,32 @@ def _write_readonly_copy(source: Path | str, target: Path | str) -> Path:
 
     An existing read-only target (or a read-only parent directory, e.g. the
     archive snapshot produced by :func:`mirror_archive`) is temporarily made
-    writable; the target file keeps its read-only bit afterwards.
+    writable and restored afterwards; the target file keeps its read-only bit.
     """
     src = Path(source)
     dst = Path(target)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if not dst.parent.stat().st_mode & stat.S_IWUSR:
-        for parent in (dst.parent, dst.parent.parent):
+    parent_mode = dst.parent.stat().st_mode
+    parent_was_readonly = not (parent_mode & stat.S_IWUSR)
+    if parent_was_readonly:
+        try:
+            os.chmod(dst.parent, parent_mode | stat.S_IWUSR)
+        except OSError:
+            pass
+    try:
+        if dst.exists():
             try:
-                os.chmod(parent, parent.stat().st_mode | stat.S_IWUSR)
+                os.chmod(dst, dst.stat().st_mode | stat.S_IWUSR)
             except OSError:
                 pass
-    if dst.exists():
-        try:
-            os.chmod(dst, dst.stat().st_mode | stat.S_IWUSR)
-        except OSError:
-            pass
-    elif not dst.parent.stat().st_mode & stat.S_IWUSR:
-        try:
-            os.chmod(dst.parent, dst.parent.stat().st_mode | stat.S_IWUSR)
-        except OSError:
-            pass
-    shutil.copy2(src, dst)
-    _chmod_readonly(dst)
+        shutil.copy2(src, dst)
+        _chmod_readonly(dst)
+    finally:
+        if parent_was_readonly:
+            try:
+                os.chmod(dst.parent, parent_mode)
+            except OSError:
+                pass
     return dst
 
 

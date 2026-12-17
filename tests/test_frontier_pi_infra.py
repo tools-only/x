@@ -201,8 +201,11 @@ def test_isolation_auto_uses_bwrap_when_probe_succeeds(tmp_path):
     assert "--unshare-net" not in argv
     # RO root, tmpfs /tmp, dev /dev, proc /proc, chdir workspace
     assert argv[argv.index("--ro-bind") + 1] == "/" or "/" in argv
-    assert "--tmpfs" in argv and "/tmp" in argv
+    assert "--tmpfs" in argv and "/tmp" in argv and "/dev/shm" in argv
     assert "--dev" in argv and "--proc" in argv
+    dev_idx = argv.index("--dev")
+    shm_idx = argv.index("/dev/shm")
+    assert shm_idx > dev_idx and argv[shm_idx - 1] == "--tmpfs"
     assert argv[argv.index("--chdir") + 1] == str((tmp_path / "workspace").resolve())
     joined = " ".join(argv)
     assert str((tmp_path / "workspace" / "task_files").resolve()) in joined
@@ -995,5 +998,22 @@ def test_tracker_keep_draft_parent_leaves_workspace_target_alone(tmp_path):
     assert best["candidate"] == "c1"
     # keep_draft never mutates the tracker's best state
     assert tracker.best_candidate == "c1"
+
+
+def test_mirror_archive_twice_with_best_anchor_succeeds(tmp_path):
+    candidates = tmp_path / "candidates"
+    archive = tmp_path / "archive"
+    candidates.mkdir()
+    c1 = candidates / "candidate_001.py"
+    c1.write_text("c1\n", encoding="utf-8")
+    eval_state.mirror_archive(candidates, archive)
+    eval_state.write_best_anchor(archive, "target.py", c1)
+    assert (archive / "best.py").read_text(encoding="utf-8") == "c1\n"
+    c2 = candidates / "candidate_002.py"
+    c2.write_text("c2\n", encoding="utf-8")
+    eval_state.mirror_archive(candidates, archive)
+    assert (archive / "candidate_002.py").read_text(encoding="utf-8") == "c2\n"
+    assert (archive / "best.py").read_text(encoding="utf-8") == "c1\n"
+
 
 
