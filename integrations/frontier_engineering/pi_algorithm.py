@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -324,6 +325,8 @@ class CognitivePiAlgorithm(Algorithm):
             QUERY_MARKER,
             task_text.strip(),
             "Facts: " + " | ".join(facts),
+            "Look for staged public task files under ./task_files/ (original relative paths). "
+            "Use that directory to locate referenced inputs and verification scripts. "
             "You can create, edit, and run programs or local benchmarks in the workspace with bash. "
             "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
             + " for comparison; other workspace files persist across iterations. "
@@ -485,8 +488,9 @@ class CognitivePiAlgorithm(Algorithm):
             task_text = bundle.files.get("Task.md", b"").decode("utf-8", "replace")
             if getattr(bundle, "constraints_text", ""):
                 task_text += "\n\n" + bundle.constraints_text
-        except Exception:  # noqa: BLE001 - frontier_eval spec unavailable: fall back to the initial program
-            pass
+        except Exception as error:  # noqa: BLE001 - retain the initial-program fallback
+            task_text = "Public task bundle could not be staged for this run. Use the initial program and the files available in the workspace."
+            print(f"Frontier public task staging failed ({type(error).__name__}): {error}", file=sys.stderr)
         workspace_target = workspace / target_name
         if not workspace_target.exists():
             workspace_target.write_text(initial.read_text(encoding="utf-8"), encoding="utf-8")

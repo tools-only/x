@@ -194,6 +194,13 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     enablePythonTool: config.enable_python_tool === true,
     maxToolCallsPerUnit: config.max_turns_per_iteration,
     exportToolsDir: config.export_tools_dir,
+    onBeforeToolCall({ toolName, input }) {
+      if (toolName !== "bash" || typeof input.command !== "string") return;
+      // Catch direct whole-root searches before spawning Bash. This is an I/O safeguard.
+      if (/(?:^|[\s;&|(`])(?:\/usr\/bin\/|\/bin\/)?find\s+(?:-[HLP]\s+)*(?:\/|"\/"|'\/')(?=\s|[;&|)]|$)/.test(input.command)) {
+        return { block: true, reason: "Whole-filesystem find was skipped. Search the staged public task files with find ./task_files -name '<filename>'. If the file is absent there, it was not staged for this run." };
+      }
+    },
   };
 }
 

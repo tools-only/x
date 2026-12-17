@@ -260,6 +260,17 @@ test("frontier adapter reads flat and wrapped receipts identically", () => {
   assert.equal(noIterAdapter.closeUnit({ valid: true, score: 1 }).unitId, 1);
 });
 
+test("Frontier stops direct whole-filesystem searches and points to staged inputs", async () => {
+  const { buildWorkspacePolicy } = await import("../integrations/frontier_engineering/pi_extension.ts");
+  const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
+  const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
+  for (const command of ["find / -name benchmark_instances.json", "find / -name benchmark_instances.json", 'echo start; /usr/bin/find -L "/" -name input.json']) {
+    assert.match(check(command)?.reason ?? "", /find \.\/task_files/);
+  }
+  assert.equal(check("find ./task_files -name benchmark_instances.json"), undefined);
+  assert.equal(check("python compare.py"), undefined);
+});
+
 test("Frontier policy accepts keep_draft/latest parents and a bounded unitTurnBudget", async () => {
   const { validateFrontierPiControls } = await import("../integrations/frontier_engineering/pi_extension.ts");
   assert.doesNotThrow(() => validateFrontierPiControls({
