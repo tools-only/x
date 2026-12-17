@@ -261,14 +261,43 @@ test("frontier adapter reads flat and wrapped receipts identically", () => {
 });
 
 test("Frontier stops direct whole-filesystem searches and points to staged inputs", async () => {
-  const { buildWorkspacePolicy } = await import("../integrations/frontier_engineering/pi_extension.ts");
-  const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
-  const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
-  for (const command of ["find / -name benchmark_instances.json", "find / -name benchmark_instances.json", 'echo start; /usr/bin/find -L "/" -name input.json']) {
-    assert.match(check(command)?.reason ?? "", /find \.\/task_files/);
+  const { buildWorkspacePolicy, syncFrontierEnv } = await import("../integrations/frontier_engineering/pi_extension.ts");
+  const prevRoot = process.env.FRONTIER_ENGINEERING_ROOT;
+  delete process.env.FRONTIER_ENGINEERING_ROOT;
+  try {
+    const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
+    const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
+    for (const command of [
+      "find / -name benchmark_instances.json",
+      'echo start; /usr/bin/find -L "/" -name input.json',
+      "find .. -name benchmark_instances.json",
+      "find /home -name benchmark_instances.json",
+      "find ~ -name benchmark_instances.json",
+    ]) {
+      assert.match(check(command)?.reason ?? "", /find \.\/task_files/);
+    }
+    assert.equal(check("find ./task_files -name benchmark_instances.json"), undefined);
+    assert.equal(check("find . -name '*.py'"), undefined);
+    assert.equal(check("python compare.py"), undefined);
+    // syncFrontierEnv updates safe FRONTIER_* variables while refusing secrets and FRONTIER_PI_CONFIG.
+    syncFrontierEnv({
+      runtime_env: {
+        FRONTIER_ITERATION: "3",
+        FRONTIER_LAST_EVAL_JSON: '{"valid":true,"score":95.5}',
+        FRONTIER_API_KEY: "should-not-set",
+        FRONTIER_PI_CONFIG: "should-not-overwrite",
+        OTHER_VAR: "ignored",
+      },
+    } as FrontierPiConfig);
+    assert.equal(process.env.FRONTIER_ITERATION, "3");
+    assert.equal(process.env.FRONTIER_LAST_EVAL_JSON, '{"valid":true,"score":95.5}');
+    assert.equal(process.env.FRONTIER_API_KEY, undefined);
+    assert.equal(process.env.OTHER_VAR, undefined);
+  } finally {
+    delete process.env.FRONTIER_ITERATION;
+    delete process.env.FRONTIER_LAST_EVAL_JSON;
+    if (prevRoot !== undefined) process.env.FRONTIER_ENGINEERING_ROOT = prevRoot;
   }
-  assert.equal(check("find ./task_files -name benchmark_instances.json"), undefined);
-  assert.equal(check("python compare.py"), undefined);
 });
 
 test("Frontier policy accepts keep_draft/latest parents and a bounded unitTurnBudget", async () => {

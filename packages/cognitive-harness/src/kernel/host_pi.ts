@@ -329,6 +329,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
   };
   let toolCallsThisUnit = 0;
+  let graceWriteCalls = 0;
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
   // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
   // for the next unit. The total wall/call budgets stay hard limits outside this knob.
@@ -360,13 +361,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   const executionSurfaceLines = () => {
     if (!workspacePolicy || !wsRoot) return "";
+    const taskList = listWorkspaceFiles("task_files", 12).map(name => name.replace(/^task_files\//, ""));
     const taskFiles = countWorkspaceFiles("task_files");
     const archiveFiles = countWorkspaceFiles(".archive");
     const harnessTools = countWorkspaceFiles(".harness_tools");
+    const taskListing = taskList.length
+      ? `: ${taskList.join(", ")}${taskFiles > taskList.length ? ", ..." : ""}`
+      : "";
     return [
       "[Execution Surface]",
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
-      `task_files=./task_files (RO, ${taskFiles} authorized public files); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
+      `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
     ].join("\n");
   };
@@ -377,8 +382,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : typeof lastReceipt?.elapsed_s === "number" ? lastReceipt.elapsed_s
       : typeof lastReceipt?.metrics?.elapsed_s === "number" ? lastReceipt.metrics.elapsed_s : undefined;
     const evalSeconds = typeof rawSeconds === "number" && Number.isFinite(rawSeconds) ? rawSeconds.toFixed(1) : "unknown";
-    const remaining = maxToolCallsPerUnit === undefined ? "unbounded"
-      : `${Math.max(0, maxToolCallsPerUnit - toolCallsThisUnit)}/${maxToolCallsPerUnit}`;
+    const unitLimit = effectiveMaxToolCalls();
+    const remaining = unitLimit === undefined ? "unbounded"
+      : `${Math.max(0, unitLimit - toolCallsThisUnit)}/${unitLimit}`;
     const modelLeft = status.budgets.maxModelCalls === undefined ? "unbounded"
       : String(Math.max(0, status.budgets.maxModelCalls - status.modelCalls));
     const wallLeft = status.budgets.maxWallMs === undefined ? "unbounded"
@@ -468,9 +474,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!isSubmit && !isStop) {
       const limit = effectiveMaxToolCalls();
       if (limit !== undefined && toolCallsThisUnit >= limit) {
-        return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; submit your result` };
+        // Reserve up to 2 grace write/edit calls after exploration budget is spent
+        // so the agent can still finalize its target file and submit instead of deadlocking.
+        if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
+          graceWriteCalls++;
+        } else {
+          return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
+        }
+      } else {
+        toolCallsThisUnit++;
       }
-      toolCallsThisUnit++;
     }
     const custom = workspacePolicy?.onBeforeToolCall?.({ toolName: name, input });
     if (custom?.block) return { block: true as const, reason: custom.reason };
@@ -1092,6 +1105,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         system.input(event);
         lastTask = event.task ?? {};
         lastTaskSequence = sequence;
+        toolCallsThisUnit = 0;
+        graceWriteCalls = 0;
+        consultCallsThisUnit.count = 0;
       }
       if (event.type === "input" && prime[1]) {
         const query = String(event.task?.prompt ?? "").toLowerCase();
@@ -1806,6 +1822,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
       completedActions.set(toolCallId, pendingAction);
       toolCallsThisUnit = 0;
+      graceWriteCalls = 0;
       consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],
         details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true } },

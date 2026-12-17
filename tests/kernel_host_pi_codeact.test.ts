@@ -309,7 +309,7 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   const prompt = ctx.systemPrompt;
   assert.match(prompt, /\[Execution Surface\]/);
   assert.match(prompt, /workspace=\. \(RW, persistent across iterations; local bench\/helper\/build files survive parent switches\)/);
-  assert.match(prompt, /task_files=\.\/task_files \(RO, 2 authorized public files\); archive=\.\/\.archive \(RO, 1 evaluated candidates\)/);
+  assert.match(prompt, /task_files=\.\/task_files \(RO, 2 authorized public files: a\.txt, b\.txt\); archive=\.\/\.archive \(RO, 1 evaluated candidates\)/);
   assert.match(prompt, /harness_tools=\.\/\.harness_tools \(RO, \d+ live L1 tools importable in bash\/python\)/);
   assert.match(prompt, /\[Unit Economics\]/);
   assert.match(prompt, /last_official_eval_s=unknown; unit_tool_calls_left=\d+\/12; model_calls_left=unbounded; wall_left_s=unbounded/);
@@ -442,4 +442,15 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
     assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `default-floor call ${index} allowed`);
   }
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
+  // Even after the exploration budget is exhausted, up to 2 grace write/edit calls are allowed
+  // so the agent can finalize its target file and submit instead of deadlocking.
+  assert.equal(await toolCall({ toolName: "edit", input: { path: "x.py" } }), undefined);
+  assert.equal(await toolCall({ toolName: "write", input: { path: "x.py" } }), undefined);
+  assert.match((await toolCall({ toolName: "edit", input: { path: "x.py" } }))?.reason ?? "", /tool call limit reached \(2\)/);
+  // Syncing a new input resets toolCallsThisUnit and graceWriteCalls even if the previous unit never submitted.
+  writeReceipt(root, 8, { status: "unknown", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("8");
+  writeInput(root, 9, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("9");
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo fresh" } }), undefined);
 });

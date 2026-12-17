@@ -110,17 +110,23 @@ SECRET_ENV_VARS = frozenset({
     "VOYAGE_API_KEY",
 })
 _SECRET_PREFIXES = ("OPENAI_", "ANTHROPIC_", "COGNITIVE_MODEL_", "GEMINI_", "AZURE_OPENAI_", "AWS_", "LITELLM_")
-_SECRET_SUFFIXES = ("_API_KEY", "_API_TOKEN", "_AUTH_TOKEN", "_SECRET_KEY", "_SECRET")
+_SECRET_SUFFIXES = (
+    "_API_KEY", "_API_TOKEN", "_AUTH_TOKEN", "_SECRET_KEY", "_SECRET",
+    "_TOKEN", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS", "_PRIVATE_KEY",
+)
 
-#: Environment variables passed through to the child.  Everything else in the
-#: parent environment is dropped: the child never needs shell secrets, and
-#: opaque provider credentials are removed by allowlisting.
+#: Allowlisted environment variables used in strict ``bwrap`` mode.
 _PASSTHROUGH_ENV = frozenset({
     "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
     "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "NODE_OPTIONS", "NODE_PATH",
     "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
     "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "USER", "USERNAME",
     "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "FRONTIER_ENGINEERING_ROOT",
+    "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+    "LD_LIBRARY_PATH", "CPATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CC", "CXX",
+    "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
+    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 })
 _HOME_VARS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "USER", "USERNAME")
 _INJECTED_ENV = ("PI_CODING_AGENT_DIR", "FRONTIER_PI_CONFIG")
@@ -454,16 +460,19 @@ def build_clean_env(
     agent_dir: Path | str,
     config_path: Path | str,
     inherit_home: bool = False,
+    inherit_non_secret: bool = False,
     extra: Mapping[str, str] | None = None,
     source: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the child environment.
 
-    Allowlisted non-secret base variables (PATH, locale, Windows system vars),
-    optionally ``HOME``-family variables when ``inherit_home`` (container
-    mode needs ``HOME`` for Pi's project trust), then only
-    ``PI_CODING_AGENT_DIR`` and ``FRONTIER_PI_CONFIG`` (plus explicit
-    ``extra``).  Any secret-looking variable is rejected even if passed.
+    In strict allowlist mode (``inherit_non_secret=False``, used by ``bwrap``),
+    only non-secret allowlisted base/toolchain variables (plus optional
+    ``HOME``-family variables) are passed through.  In workspace/container mode
+    (``inherit_non_secret=True``), all non-secret runtime environment variables
+    are preserved so native bash/Python tools see the full host toolchain and
+    physical compute environment, while every secret-looking variable is still
+    strictly stripped.
     """
     parent = dict(os.environ if source is None else source)
     env: dict[str, str] = {}
@@ -471,7 +480,7 @@ def build_clean_env(
         upper = name.upper()
         if upper in _INJECTED_ENV or _is_secret_env(name):
             continue
-        if upper in _PASSTHROUGH_ENV or (inherit_home and upper in _HOME_VARS):
+        if inherit_non_secret or upper in _PASSTHROUGH_ENV or (inherit_home and upper in _HOME_VARS):
             env[name] = value
     for name, value in (extra or {}).items():
         if name.upper() in _INJECTED_ENV or _is_secret_env(name):
@@ -673,9 +682,10 @@ def build_isolated_command(
         return IsolatedCommand(argv=argv, cwd=workspace, env=env, metadata=metadata,
                                use_process_group=False, bwrap_path=bwrap)
 
-    # container / none: cwd + clean env; caller uses process groups + killpg.
+    # container / none: cwd + full non-secret runtime env; caller uses process groups + killpg.
     env = build_clean_env(agent_dir=agent, config_path=config_path,
-                          inherit_home=effective == "container", extra=extra_env)
+                          inherit_home=effective == "container",
+                          inherit_non_secret=True, extra=extra_env)
     return IsolatedCommand(argv=list(base_argv), cwd=workspace, env=env, metadata=metadata,
                            use_process_group=True, bwrap_path=None)
 

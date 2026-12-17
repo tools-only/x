@@ -305,9 +305,109 @@ class CognitivePiAlgorithm(Algorithm):
                     action = candidate
         return action
 
-    # -- prompt -------------------------------------------------------------
+    # -- dynamic workspace state & prompt -----------------------------------
+    @staticmethod
+    def _list_staged_files(task_files: Path, *, limit: int = 20) -> list[str]:
+        if not task_files.is_dir():
+            return []
+        entries: list[str] = []
+        for root, dirs, files in os.walk(task_files):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__", "node_modules"))
+            for name in sorted(files):
+                rel = (Path(root) / name).relative_to(task_files).as_posix()
+                entries.append(rel)
+                if len(entries) >= limit:
+                    return entries
+        return entries
+
+    @staticmethod
+    def _compact_eval_summary(history_row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(history_row, dict) or not history_row:
+            return None
+        metrics_raw = history_row.get("metrics")
+        metrics_compact: dict[str, Any] = {}
+        if isinstance(metrics_raw, dict):
+            for key, value in list(metrics_raw.items())[:24]:
+                if isinstance(value, (int, float, bool, str)) or value is None:
+                    metrics_compact[str(key)] = value[:200] if isinstance(value, str) else value
+        diagnostic = str(history_row.get("validation_diagnostic") or history_row.get("diagnostic") or "")[:1000]
+        return {
+            "iteration": history_row.get("iteration"),
+            "valid": history_row.get("valid"),
+            "decision": history_row.get("decision"),
+            "score": history_row.get("score"),
+            "relative_score": history_row.get("relative_score"),
+            "improved": history_row.get("improved"),
+            "metrics": metrics_compact,
+            **({"validation_diagnostic": diagnostic} if diagnostic else {}),
+        }
+
+    def _build_runtime_env(
+        self, *, workspace: Path, target_name: str, task_files: Path, archive_dir: Path,
+        state_file: Path, staged_files: list[str], tracker: Any,
+        history_row: dict[str, Any] | None, iteration: int,
+    ) -> dict[str, str]:
+        status = tracker.status()
+        best = status.get("best_score")
+        eval_summary = self._compact_eval_summary(history_row)
+        env: dict[str, str] = {
+            "FRONTIER_WORKSPACE": str(workspace.resolve()),
+            "FRONTIER_TARGET_FILE": str((workspace / target_name).resolve()),
+            "FRONTIER_TASK_FILES_DIR": str(task_files.resolve()),
+            "FRONTIER_ARCHIVE_DIR": str(archive_dir.resolve()),
+            "FRONTIER_BEST_FILE": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
+            "FRONTIER_STATE_FILE": str(state_file.resolve()),
+            "FRONTIER_STAGED_FILES": json.dumps(staged_files, ensure_ascii=False),
+            "FRONTIER_ITERATION": str(iteration),
+            "FRONTIER_BEST_SCORE": "" if best is None else str(best),
+            "FRONTIER_LAST_SCORE": "" if not eval_summary or eval_summary.get("relative_score", eval_summary.get("score")) is None
+            else str(eval_summary.get("relative_score", eval_summary.get("score"))),
+            "FRONTIER_LAST_VALID": "" if not eval_summary or eval_summary.get("valid") is None else str(bool(eval_summary.get("valid"))).lower(),
+            "FRONTIER_LAST_DECISION": "" if not eval_summary or not eval_summary.get("decision") else str(eval_summary.get("decision")),
+            "FRONTIER_LAST_EVAL_JSON": json.dumps(eval_summary or {}, ensure_ascii=False, default=str)[:4000],
+        }
+        host_root = os.environ.get("FRONTIER_ENGINEERING_ROOT")
+        if host_root:
+            env["FRONTIER_ENGINEERING_ROOT"] = host_root
+        return env
+
+    def _write_state_snapshot(
+        self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
+        staged_files: list[str], tracker: Any, parent: dict[str, Any],
+        history_row: dict[str, Any] | None, history_rows: list[dict[str, Any]] | None,
+        iteration: int, iterations: int,
+    ) -> None:
+        status = tracker.status()
+        snapshot = {
+            "iteration": iteration,
+            "iterations": iterations,
+            "workspace": str(workspace.resolve()),
+            "target_file": str((workspace / target_name).resolve()),
+            "best_file": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
+            "staged_files": staged_files,
+            "frontier_engineering_root": os.environ.get("FRONTIER_ENGINEERING_ROOT") or None,
+            "best_score": status.get("best_score"),
+            "no_progress_streak": status.get("no_progress_streak", 0),
+            "evaluated": status.get("evaluated", 0),
+            "parent": parent,
+            "last_eval": self._compact_eval_summary(history_row),
+            "history_tail": [self._compact_eval_summary(row) for row in (history_rows or [])[-8:] if row],
+        }
+        try:
+            if state_file.exists():
+                os.chmod(state_file, 0o644)
+        except OSError:
+            pass
+        state_file.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        try:
+            os.chmod(state_file, 0o444)
+        except OSError:
+            pass
+
     def _prompt_text(self, task_text: str, target_name: str, tracker: Any, parent: dict[str, Any],
-                     history_row: dict[str, Any] | None, iteration: int, iterations: int) -> str:
+                     history_row: dict[str, Any] | None, iteration: int, iterations: int,
+                     *, staged_files: list[str] | None = None,
+                     frontier_root: str | None = None) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
@@ -321,25 +421,44 @@ class CognitivePiAlgorithm(Algorithm):
             f"no_progress_streak={status.get('no_progress_streak', 0)}",
             f"evaluated={status.get('evaluated', 0)}",
         ]
-        return "\n\n".join([
+        staged = list(staged_files or [])
+        staged_desc = ", ".join(staged) if staged else "(none)"
+        has_root = bool(frontier_root if frontier_root is not None else os.environ.get("FRONTIER_ENGINEERING_ROOT"))
+        access_line = (
+            "Host benchmark root is exposed in os.environ['FRONTIER_ENGINEERING_ROOT'] "
+            "(read directly from os.environ in Python; do not scan the filesystem)."
+            if has_root else
+            "External benchmark/evaluator files outside this workspace and ./task_files/ are not accessible; "
+            "do not search the filesystem outside the workspace."
+        )
+        eval_summary = self._compact_eval_summary(history_row)
+        parts = [
             QUERY_MARKER,
             task_text.strip(),
             "Facts: " + " | ".join(facts),
-            "Look for staged public task files under ./task_files/ (original relative paths). "
-            "Use that directory to locate referenced inputs and verification scripts. "
-            "You can create, edit, and run programs or local benchmarks in the workspace with bash. "
+        ]
+        if eval_summary is not None:
+            parts.append("Previous official evaluation: " + json.dumps(eval_summary, ensure_ascii=False, default=str)[:2400])
+        parts.append(
+            f"You are working in the current directory (.). Target file: {target_name}. "
+            f"Staged public files in ./task_files/: {staged_desc}. {access_line} "
+            "Live task/eval variables in os.environ (updated every iteration): "
+            "FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON. "
             "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
             + " for comparison; other workspace files persist across iterations. "
-            "When ready, call submit_candidate once (defaults to " + target_name
-            + ", or pass a workspace path; full rewrites are welcome).",
-        ])
+            f"Focus this iteration on a concrete improvement to {target_name} (keep local bash checks concise; full rewrites are welcome), "
+            f"then call submit_candidate once (defaults to {target_name}, or pass a workspace path) before your tool budget runs out."
+        )
+        return "\n\n".join(parts)
 
     # -- config consumed by pi_extension.ts ---------------------------------
     def _write_config(self, config_path: Path, *, state_dir: Path, workspace: Path, task_files: Path,
                       archive_dir: Path, harness_tools: Path, output: Path, target_name: str,
                       task_text: str, tracker: Any, parent: dict[str, Any],
                       history_row: dict[str, Any] | None, options: dict[str, Any],
-                      history_rows: list[dict[str, Any]] | None = None) -> None:
+                      history_rows: list[dict[str, Any]] | None = None,
+                      iteration: int = 0, iterations: int = 1,
+                      staged_files: list[str] | None = None) -> dict[str, str]:
         status = tracker.status()
         feedback = dict(tracker.best_metrics or {})
         if history_row:
@@ -351,12 +470,26 @@ class CognitivePiAlgorithm(Algorithm):
             raise ValueError(f"unknown evolution_arm: {arm}")
         raw_carriers = self.cfg.algorithm.get("allowed_carriers")
         allowed_carriers = list(raw_carriers) if isinstance(raw_carriers, list) else None
+        staged = list(staged_files) if staged_files is not None else self._list_staged_files(task_files)
+        state_file = workspace / ".frontier_state.json"
+        self._write_state_snapshot(
+            state_file, workspace=workspace, target_name=target_name, archive_dir=archive_dir,
+            staged_files=staged, tracker=tracker, parent=parent, history_row=history_row,
+            history_rows=history_rows, iteration=iteration, iterations=iterations,
+        )
+        runtime_env = self._build_runtime_env(
+            workspace=workspace, target_name=target_name, task_files=task_files,
+            archive_dir=archive_dir, state_file=state_file, staged_files=staged,
+            tracker=tracker, history_row=history_row, iteration=iteration,
+        )
         payload = {
             "root": str(state_dir),
             "workspace_root": str(workspace),
             "task_files": str(task_files),
             "archive": str(archive_dir),
             "harness_tools": str(harness_tools),
+            "state_file": str(state_file),
+            "runtime_env": runtime_env,
             "output_dir": str(output),
             "target_name": target_name,
             "task_prompt": task_text[:4000],
@@ -390,6 +523,7 @@ class CognitivePiAlgorithm(Algorithm):
                                "no_progress_streak": status.get("no_progress_streak", 0)},
         }
         config_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return runtime_env
 
     # -- evaluation ---------------------------------------------------------
     def _evaluate(self, task: Task, candidate: Path) -> dict[str, Any]:
@@ -540,12 +674,19 @@ class CognitivePiAlgorithm(Algorithm):
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
                                                       encoding="utf-8")
 
+            staged_files = self._list_staged_files(task_files)
+            latest_runtime_env: dict[str, str] = {}
+
             def config_args(parent: dict[str, Any], history_row: dict[str, Any] | None,
-                            *, rows: list[dict[str, Any]] | None = None) -> None:
-                self._write_config(config_path, state_dir=state_dir, workspace=workspace, task_files=task_files,
-                                   archive_dir=archive_dir, harness_tools=harness_tools, output=output,
-                                   target_name=target_name, task_text=task_text, tracker=tracker, parent=parent,
-                                   history_row=history_row, options=options, history_rows=rows)
+                            *, rows: list[dict[str, Any]] | None = None, iteration: int = 0) -> None:
+                nonlocal latest_runtime_env
+                latest_runtime_env = self._write_config(
+                    config_path, state_dir=state_dir, workspace=workspace, task_files=task_files,
+                    archive_dir=archive_dir, harness_tools=harness_tools, output=output,
+                    target_name=target_name, task_text=task_text, tracker=tracker, parent=parent,
+                    history_row=history_row, options=options, history_rows=rows,
+                    iteration=iteration, iterations=iterations, staged_files=staged_files,
+                )
 
             def launch() -> Any:
                 nonlocal kernel, isolated
@@ -559,7 +700,8 @@ class CognitivePiAlgorithm(Algorithm):
                         state_dir=state_dir, agent_dir=agent_dir, config_path=config_path,
                         task_files_dir=task_files, archive_dir=archive_dir, harness_tools_dir=harness_tools,
                         isolation_mode=str(options["isolation_mode"]),
-                        extra_rw_binds=[state_dir])
+                        extra_rw_binds=[state_dir],
+                        extra_env=latest_runtime_env)
                     metadata = getattr(isolated, "metadata", {}) or {}
                     tracker.run_meta.update({"proxy_port": proxy.url,
                                              "pi_version": metadata.get("pi_version"),
@@ -573,7 +715,7 @@ class CognitivePiAlgorithm(Algorithm):
             def sync_run_meta() -> None:
                 tracker.run_meta["scripted_tool_calls"] = {"scheduler": True, "has_early_stop": True}
 
-            config_args(tracker.plan_parent(0, selection=selection), None)
+            config_args(tracker.plan_parent(0, selection=selection), None, iteration=0)
             launch()
 
             # Iteration 0: official baseline of the initial copy.
@@ -666,7 +808,7 @@ class CognitivePiAlgorithm(Algorithm):
                     except OSError:
                         pass
                 sync_run_meta()
-                config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows)
+                config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows, iteration=iteration)
 
                 # Sequence 2k-1: task input.
                 input_seq = next_sequence()
@@ -694,7 +836,8 @@ class CognitivePiAlgorithm(Algorithm):
                         self._complete_adapt(kernel, sync, iteration)
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
-                                           history_rows[-1] if history_rows else None, iteration, iterations)
+                                           history_rows[-1] if history_rows else None, iteration, iterations,
+                                           staged_files=staged_files)
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None

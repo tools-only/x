@@ -1016,4 +1016,44 @@ def test_mirror_archive_twice_with_best_anchor_succeeds(tmp_path):
     assert (archive / "best.py").read_text(encoding="utf-8") == "c1\n"
 
 
+def test_build_clean_env_preserves_frontier_engineering_root_and_strips_secrets(tmp_path):
+    source = {
+        "PATH": "/usr/bin",
+        "FRONTIER_ENGINEERING_ROOT": "/data/frontier-eng",
+        "PYTHONPATH": "/opt/venv/lib",
+        "LD_LIBRARY_PATH": "/usr/local/cuda/lib64",
+        "CUDA_VISIBLE_DEVICES": "0,1",
+        "CUSTOM_BENCHMARK_CACHE": "/tmp/bench-cache",
+        "OPENAI_API_KEY": "sk-secret",
+        "DEEPSEEK_API_KEY": "ds-secret",
+        "MY_SERVICE_TOKEN": "tok-secret",
+        "DB_PASSWORD": "pw-secret",
+    }
+    strict = pi_launcher.build_clean_env(
+        agent_dir=tmp_path / "agent",
+        config_path=tmp_path / "cfg.json",
+        source=source,
+    )
+    assert strict["FRONTIER_ENGINEERING_ROOT"] == "/data/frontier-eng"
+    assert strict["PYTHONPATH"] == "/opt/venv/lib"
+    assert strict["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64"
+    assert strict["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert "CUSTOM_BENCHMARK_CACHE" not in strict
+    for secret in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MY_SERVICE_TOKEN", "DB_PASSWORD"):
+        assert secret not in strict
+
+    container_env = pi_launcher.build_clean_env(
+        agent_dir=tmp_path / "agent",
+        config_path=tmp_path / "cfg.json",
+        inherit_non_secret=True,
+        source=source,
+    )
+    assert container_env["CUSTOM_BENCHMARK_CACHE"] == "/tmp/bench-cache"
+    assert container_env["FRONTIER_ENGINEERING_ROOT"] == "/data/frontier-eng"
+    for secret in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MY_SERVICE_TOKEN", "DB_PASSWORD"):
+        assert secret not in container_env
+
+
+
+
 

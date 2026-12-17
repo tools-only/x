@@ -606,6 +606,47 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
     assert rows and all(isinstance(r.get("sequence"), int) and isinstance(r.get("elapsed_ms"), (int, float)) for r in rows)
 
 
+@pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
+def test_scenario_7_dynamic_frontier_env_and_attached_eval_feedback(tmp_path):
+    """Dynamic FRONTIER_* env vars and Previous official evaluation update live between iterations."""
+    def responder(body):
+        prompt = _prompt_blob(body)
+        tool_msgs = _tool_messages(body)
+        seen_ids = {m.get("tool_call_id") for m in tool_msgs}
+        if "iteration=1/2" in prompt:
+            if "env1" not in seen_ids:
+                return _tool_turn(
+                    "env1", "bash",
+                    {"command": "python -c \"import json, os; print('ENV1', os.environ['FRONTIER_ITERATION'], os.path.isfile(os.environ['FRONTIER_STATE_FILE']), json.loads(os.environ['FRONTIER_STAGED_FILES']))\""},
+                )
+            if "edit1" not in seen_ids:
+                return _tool_turn("edit1", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 42"})
+            return _tool_turn("sub1", "submit_candidate", {"path": "baseline.py", "decision": "solve 42"})
+        if "iteration=2/2" in prompt:
+            if "env2" not in seen_ids:
+                return _tool_turn(
+                    "env2", "bash",
+                    {"command": "python -c \"import json, os; ev = json.loads(os.environ['FRONTIER_LAST_EVAL_JSON']); st = json.load(open(os.environ['FRONTIER_STATE_FILE'])); print('ENV2', os.environ['FRONTIER_ITERATION'], ev.get('valid'), ev.get('score'), st['iteration'])\""},
+                )
+            if "edit2" not in seen_ids:
+                return _tool_turn("edit2", "edit", {"path": "baseline.py", "oldText": "return 42", "newText": "return 43"})
+            return _tool_turn("sub2", "submit_candidate", {"path": "baseline.py", "decision": "variant 43"})
+        return _text_turn("done")
+
+    result = run_algorithm(tmp_path, evolution_arm="fixed", iterations=2, responder=responder)
+    reqs = result["sse"].requests
+    iter2_reqs = [r for r in reqs if "iteration=2/2" in _prompt_blob(r)]
+    assert iter2_reqs, "expected iteration 2 request"
+    prompt2 = _prompt_blob(iter2_reqs[0])
+    assert "Previous official evaluation:" in prompt2
+    assert "Staged public files in ./task_files/:" in prompt2
+    assert "FRONTIER_LAST_EVAL_JSON" in prompt2
+    tool_outputs = json.dumps([m for r in reqs for m in _tool_messages(r)], ensure_ascii=False)
+    assert "ENV1 1 True" in tool_outputs, f"missing ENV1 output: {tool_outputs[:800]}"
+    assert "ENV2 2 True 1.0 2" in tool_outputs, f"missing live updated ENV2 output: {tool_outputs[:800]}"
+
+
+
 def test_pi_cli_resolves_pinned_version():
     from integrations.frontier_engineering.pi_launcher import resolve_pi_cli
 

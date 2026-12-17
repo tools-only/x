@@ -44,7 +44,25 @@ export type FrontierPiConfig = {
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
   evaluated_hashes?: Record<string, string>;
   retested_hashes?: string[];
+  state_file?: string;
+  runtime_env?: Record<string, string>;
 };
+
+const SAFE_RUNTIME_ENV_PREFIX = "FRONTIER_";
+const BLOCKED_ENV_PATTERNS = /(_API_KEY|_API_TOKEN|_AUTH_TOKEN|_SECRET_KEY|_SECRET|PASSWORD|CREDENTIAL)$/i;
+
+/** Synchronize dynamic FRONTIER_* task/evaluation environment variables into the
+ *  live Pi Node process so every subsequent bash/python subprocess reads fresh
+ *  task paths and official evaluation feedback directly via os.environ. */
+export function syncFrontierEnv(config: FrontierPiConfig): void {
+  const entries = config.runtime_env;
+  if (!entries || typeof entries !== "object") return;
+  for (const [key, value] of Object.entries(entries)) {
+    if (!key.startsWith(SAFE_RUNTIME_ENV_PREFIX) || BLOCKED_ENV_PATTERNS.test(key)) continue;
+    if (key === "FRONTIER_PI_CONFIG") continue;
+    if (typeof value === "string") process.env[key] = value;
+  }
+}
 
 /** Shared control validation for the Frontier family: permissive on the L5 universal
  *  controls, strict on the Frontier selection controls. Pi never exposes `effort`. */
@@ -187,7 +205,7 @@ export class FrontierPiAdapter implements DomainAdapter {
 export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolicy {
   return {
     workspaceRoot: config.workspace_root,
-    readonlyPaths: [config.task_files, config.archive, config.harness_tools].filter(Boolean),
+    readonlyPaths: [config.task_files, config.archive, config.harness_tools, config.state_file].filter(Boolean) as string[],
     denyPaths: [config.root, resolve(config.output_dir, "candidates")].filter(Boolean),
     localVerificationTools: ["bash", "powershell"],
     enableWorkTool: false,
@@ -196,9 +214,14 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     exportToolsDir: config.export_tools_dir,
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
-      // Catch direct whole-root searches before spawning Bash. This is an I/O safeguard.
-      if (/(?:^|[\s;&|(`])(?:\/usr\/bin\/|\/bin\/)?find\s+(?:-[HLP]\s+)*(?:\/|"\/"|'\/')(?=\s|[;&|)]|$)/.test(input.command)) {
-        return { block: true, reason: "Whole-filesystem find was skipped. Search the staged public task files with find ./task_files -name '<filename>'. If the file is absent there, it was not staged for this run." };
+      // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
+      const broadFind = /(?:^|[\s;&|(`])(?:\/usr\/bin\/|\/bin\/)?find\s+(?:-[HLP]\s+)*(?:\/|"\/"|'\/'|\.\.(?:\/[^\s;&|)]*)?|~(?:\/[^\s;&|)]*)?|\/(?:home|root|workspace|usr|var|opt|etc|tmp)(?:\/)?)(?=\s|[;&|)]|$)/;
+      if (broadFind.test(input.command)) {
+        const hasHostRoot = Boolean(process.env.FRONTIER_ENGINEERING_ROOT);
+        const hint = hasHostRoot
+          ? "Read os.environ['FRONTIER_ENGINEERING_ROOT'] or check ./task_files/ directly (os.environ['FRONTIER_TASK_FILES_DIR']) instead of scanning the filesystem."
+          : "Search only inside ./task_files/ (find ./task_files -name '<filename>'). Files outside this workspace and ./task_files/ are not accessible; do not scan external directories.";
+        return { block: true, reason: `Out-of-workspace find was skipped. ${hint}` };
       }
     },
   };
@@ -231,6 +254,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     try { return JSON.parse(readFileSync(configPath, "utf8")) as FrontierPiConfig; }
     catch { return config; }
   };
+  syncFrontierEnv(config);
   installPiHost(wrappedPi, {
     root: config.root,
     adapter,
@@ -302,7 +326,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
             };
             const blocked = inside === null
               || (withinDir(rootInside, inside) && !relativeWorkspace)
-              || [config.archive, config.task_files, config.harness_tools, resolve(config.output_dir, "candidates")]
+              || [config.archive, config.task_files, config.harness_tools, config.state_file, resolve(config.output_dir, "candidates")]
                 .filter(Boolean).some(entry => stateEntry(String(entry)));
             if (blocked) return { ok: false, error: `candidate path must be one of: ${paths.join(", ")} or a file inside the workspace (${config.workspace_root})` };
             requested = inside;
@@ -331,6 +355,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     pi.registerCommand?.(name, {
       description: `Cognitive host command bridge for ${name}.`,
       handler: async (rawArgs: unknown, ctx: unknown) => {
+        if (name === "_cognitive_sync") syncFrontierEnv(readLatestConfig());
         const inner = commands.get(name);
         if (!inner) throw Error(`unknown cognitive command: ${name}`);
         await inner.handler(String(rawArgs ?? ""), ctx);
