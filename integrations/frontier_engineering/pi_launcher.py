@@ -392,9 +392,9 @@ def pi_command_args(
     if info.at_least(MCP_FLAGS_VERSION):
         args += ["--no-mcp", "--no-themes"]
     if enable_codemode and info.at_least(CODEMODE_VERSION):
-        # Additive modifier: keeps builtin + extension dynamic tools visible
-        # (a plain static list would restrict the tool registry).
-        args += ["--tools", "+codemode"]
+        # Under --no-extensions, built-in extensions are skipped unless explicitly
+        # loaded; pair `--extension builtin:codemode` with additive `--tools +codemode`.
+        args += ["--extension", "builtin:codemode", "--tools", "+codemode"]
     if thinking:
         args += ["--thinking", str(thinking)]
     return args

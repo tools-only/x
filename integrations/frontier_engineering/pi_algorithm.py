@@ -40,12 +40,13 @@ DEFAULTS: dict[str, Any] = {
     "max_turns_per_iteration": 25,
     "isolation_mode": "container",
     "enable_python_tool": False,
-    "enable_codemode": False,
+    "enable_codemode": True,
     "advisory_trials": True,
     "trial_window": 2,
     "best_confirmation_evaluations": 1,
     "max_artifact_retests": 1,
     "max_retests_per_artifact": 1,
+    "max_consecutive_duplicates": 3,
     "plateau_switch_after": 2,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
@@ -342,6 +343,37 @@ class CognitivePiAlgorithm(Algorithm):
             **({"validation_diagnostic": diagnostic} if diagnostic else {}),
         }
 
+    @staticmethod
+    def _host_hardware_facts() -> dict[str, Any]:
+        cpus: int | None = None
+        try:
+            if hasattr(os, "sched_getaffinity"):
+                cpus = len(os.sched_getaffinity(0))
+        except OSError:
+            cpus = None
+        if not cpus:
+            cpus = os.cpu_count()
+        ram_gb: float | None = None
+        try:
+            meminfo = Path("/proc/meminfo")
+            if meminfo.is_file():
+                for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        ram_gb = round(kb / (1024 * 1024), 1)
+                        break
+            elif hasattr(os, "sysconf"):
+                pages = os.sysconf("SC_PHYS_PAGES")
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                    ram_gb = round((pages * page_size) / (1024 ** 3), 1)
+        except (OSError, ValueError):
+            ram_gb = None
+        return {
+            **({"host_cpus": int(cpus)} if cpus else {}),
+            **({"host_ram_gb": ram_gb} if ram_gb is not None else {}),
+        }
+
     def _build_runtime_env(
         self, *, workspace: Path, target_name: str, task_files: Path, archive_dir: Path,
         state_file: Path, staged_files: list[str], tracker: Any,
@@ -350,6 +382,7 @@ class CognitivePiAlgorithm(Algorithm):
         status = tracker.status()
         best = status.get("best_score")
         eval_summary = self._compact_eval_summary(history_row)
+        hw = self._host_hardware_facts()
         env: dict[str, str] = {
             "FRONTIER_WORKSPACE": str(workspace.resolve()),
             "FRONTIER_TARGET_FILE": str((workspace / target_name).resolve()),
@@ -366,6 +399,10 @@ class CognitivePiAlgorithm(Algorithm):
             "FRONTIER_LAST_DECISION": "" if not eval_summary or not eval_summary.get("decision") else str(eval_summary.get("decision")),
             "FRONTIER_LAST_EVAL_JSON": json.dumps(eval_summary or {}, ensure_ascii=False, default=str)[:4000],
         }
+        if "host_cpus" in hw:
+            env["FRONTIER_HOST_CPUS"] = str(hw["host_cpus"])
+        if "host_ram_gb" in hw:
+            env["FRONTIER_HOST_RAM_GB"] = str(hw["host_ram_gb"])
         host_root = os.environ.get("FRONTIER_ENGINEERING_ROOT")
         if host_root:
             env["FRONTIER_ENGINEERING_ROOT"] = host_root
@@ -378,6 +415,7 @@ class CognitivePiAlgorithm(Algorithm):
         iteration: int, iterations: int,
     ) -> None:
         status = tracker.status()
+        hw = self._host_hardware_facts()
         snapshot = {
             "iteration": iteration,
             "iterations": iterations,
@@ -386,6 +424,7 @@ class CognitivePiAlgorithm(Algorithm):
             "best_file": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
             "staged_files": staged_files,
             "frontier_engineering_root": os.environ.get("FRONTIER_ENGINEERING_ROOT") or None,
+            **hw,
             "best_score": status.get("best_score"),
             "no_progress_streak": status.get("no_progress_streak", 0),
             "evaluated": status.get("evaluated", 0),
@@ -407,10 +446,12 @@ class CognitivePiAlgorithm(Algorithm):
     def _prompt_text(self, task_text: str, target_name: str, tracker: Any, parent: dict[str, Any],
                      history_row: dict[str, Any] | None, iteration: int, iterations: int,
                      *, staged_files: list[str] | None = None,
-                     frontier_root: str | None = None) -> str:
+                     frontier_root: str | None = None,
+                     codemode_active: bool = False) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
+        hw = self._host_hardware_facts()
         facts = [
             f"iteration={iteration}/{iterations}",
             f"target_file={target_name}",
@@ -421,6 +462,10 @@ class CognitivePiAlgorithm(Algorithm):
             f"no_progress_streak={status.get('no_progress_streak', 0)}",
             f"evaluated={status.get('evaluated', 0)}",
         ]
+        if "host_cpus" in hw:
+            facts.append(f"host_cpus={hw['host_cpus']}")
+        if "host_ram_gb" in hw:
+            facts.append(f"host_ram_gb={hw['host_ram_gb']}")
         staged = list(staged_files or [])
         staged_desc = ", ".join(staged) if staged else "(none)"
         has_root = bool(frontier_root if frontier_root is not None else os.environ.get("FRONTIER_ENGINEERING_ROOT"))
@@ -430,6 +475,13 @@ class CognitivePiAlgorithm(Algorithm):
             if has_root else
             "External benchmark/evaluator files outside this workspace and ./task_files/ are not accessible; "
             "do not search the filesystem outside the workspace."
+        )
+        batching_line = (
+            "Use codemode to batch multiple tool calls in one turn (e.g. Promise.allSettled over read/edit/bash/consult; "
+            "nested calls do not spend extra unit turns) or combine multi-step checks into one bash/Python script."
+            if codemode_active else
+            "Batch related inspection, multi-variant local benchmarks, or edit-and-verify steps into a single bash/Python script "
+            "rather than spending separate turns on tiny commands."
         )
         eval_summary = self._compact_eval_summary(history_row)
         parts = [
@@ -445,10 +497,11 @@ class CognitivePiAlgorithm(Algorithm):
             "Live task/eval variables in os.environ (updated every iteration): "
             "FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, "
             "FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files via json.load), "
-            "and FRONTIER_LAST_EVAL_JSON (parse via json.loads). "
+            "FRONTIER_LAST_EVAL_JSON (parse via json.loads), and FRONTIER_HOST_CPUS. "
             "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
             + " for comparison; other workspace files persist across iterations. "
-            f"Focus this iteration on a concrete improvement to {target_name} (keep local bash checks concise; full rewrites are welcome), "
+            f"{batching_line} "
+            f"Focus this iteration on a concrete improvement to {target_name} (full rewrites are welcome), "
             f"then call submit_candidate once (defaults to {target_name}, or pass a workspace path) before your tool budget runs out."
         )
         return "\n\n".join(parts)
@@ -646,6 +699,7 @@ class CognitivePiAlgorithm(Algorithm):
             best_confirmation_evaluations=int(options["best_confirmation_evaluations"]),
             max_artifact_retests=int(options["max_artifact_retests"]),
             max_retests_per_artifact=int(options["max_retests_per_artifact"]),
+            max_consecutive_duplicates=int(options["max_consecutive_duplicates"]),
             plateau_switch_after=int(options["plateau_switch_after"]),
             no_progress_stop_rounds=int(options["no_progress_stop_rounds"]),
             initial_artifact=initial_copy, model=model,
@@ -690,10 +744,15 @@ class CognitivePiAlgorithm(Algorithm):
                     iteration=iteration, iterations=iterations, staged_files=staged_files,
                 )
 
+            codemode_active = False
+
             def launch() -> Any:
-                nonlocal kernel, isolated
+                nonlocal kernel, isolated, codemode_active
                 if isolated is None:
+                    from .pi_launcher import CODEMODE_VERSION
+
                     cli = resolve_pi_cli(self.cfg, Path(self.repo_root))
+                    codemode_active = bool(options["enable_codemode"]) and cli.at_least(CODEMODE_VERSION)
                     base = pi_base_command(cli, state_dir=state_dir, extension_path=EXTENSION_PATH,
                                            provider=PROVIDER, model=model, cfg=self.cfg,
                                            enable_codemode=bool(options["enable_codemode"]))
@@ -707,6 +766,7 @@ class CognitivePiAlgorithm(Algorithm):
                     metadata = getattr(isolated, "metadata", {}) or {}
                     tracker.run_meta.update({"proxy_port": proxy.url,
                                              "pi_version": metadata.get("pi_version"),
+                                             "codemode_active": codemode_active,
                                              "isolation_mode_requested": metadata.get("isolation_mode_requested"),
                                              "isolation_mode_effective": metadata.get("isolation_mode_effective")})
                 kernel = _make_kernel_class()(isolated.argv)
@@ -784,7 +844,7 @@ class CognitivePiAlgorithm(Algorithm):
 
             watchdog = AgentLoopWatchdog(
                 read_only_tools=frozenset({"read", "grep", "find", "ls", "read_component", "search_components"}),
-                progress_tools=frozenset({"submit_candidate", "stop_search", "edit", "write", "bash", "python"}),
+                progress_tools=frozenset({"submit_candidate", "stop_search", "edit", "write", "bash", "python", "codemode"}),
             )
 
             for iteration in range(1, iterations + 1):
@@ -839,7 +899,7 @@ class CognitivePiAlgorithm(Algorithm):
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            history_rows[-1] if history_rows else None, iteration, iterations,
-                                           staged_files=staged_files)
+                                           staged_files=staged_files, codemode_active=codemode_active)
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None

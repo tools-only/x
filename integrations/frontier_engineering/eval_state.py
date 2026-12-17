@@ -977,7 +977,7 @@ class FrontierEvalTracker:
         self.block_duplicate_submissions = bool(block_duplicate_submissions)
         self.calibration_mode = bool(calibration_mode)
         explicit_limit_passed = max_consecutive_duplicates is not None
-        self.max_consecutive_duplicates = max(1, int(
+        self.max_consecutive_duplicates = max(0, int(
             max_consecutive_duplicates if max_consecutive_duplicates is not None else 1))
         if calibration_mode and "max_consecutive_duplicates" not in (run_meta or {}) \
                 and not explicit_limit_passed:

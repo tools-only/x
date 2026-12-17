@@ -212,7 +212,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     enablePythonTool: config.enable_python_tool === true,
     maxToolCallsPerUnit: config.max_turns_per_iteration,
     exportToolsDir: config.export_tools_dir,
-    runtimeEnvHint: "Live os.environ vars are available directly in Python: FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files), FRONTIER_LAST_EVAL_JSON, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Live os.environ vars are available directly in Python: FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files/host_cpus), FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.

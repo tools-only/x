@@ -332,6 +332,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let toolCallsThisUnit = 0;
   let graceWriteCalls = 0;
+  let graceVerifyCalls = 0;
+  let nestedCallsThisUnit = 0;
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
   // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
   // for the next unit. The total wall/call budgets stay hard limits outside this knob.
@@ -474,17 +476,29 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return blockReasonOf(error); }
     }
     if (!isSubmit && !isStop) {
-      const limit = effectiveMaxToolCalls();
-      if (limit !== undefined && toolCallsThisUnit >= limit) {
-        // Reserve up to 2 grace write/edit calls after exploration budget is spent
-        // so the agent can still finalize its target file and submit instead of deadlocking.
-        if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
-          graceWriteCalls++;
-        } else {
-          return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
+      const isNested = Boolean(event?.parentToolCallId);
+      if (isNested) {
+        // Nested tool calls inside codemode share the outer codemode turn's budget
+        // (path guards, bash_audit, and custom hooks still run above); cap only runaway loops.
+        if (nestedCallsThisUnit >= 64) {
+          return { block: true as const, reason: "nested tool call cap reached (64) for this submission cycle" };
         }
+        nestedCallsThisUnit++;
       } else {
-        toolCallsThisUnit++;
+        const limit = effectiveMaxToolCalls();
+        if (limit !== undefined && toolCallsThisUnit >= limit) {
+          // Reserve up to 2 grace write/edit calls plus 1 follow-up read/bash verification
+          // so the agent can finalize and verify its target file instead of deadlocking or submitting unmodified bytes.
+          if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
+            graceWriteCalls++;
+          } else if (["read", "bash", "powershell"].includes(name) && graceWriteCalls > 0 && graceVerifyCalls < 1) {
+            graceVerifyCalls++;
+          } else {
+            return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
+          }
+        } else {
+          toolCallsThisUnit++;
+        }
       }
     }
     const custom = workspacePolicy?.onBeforeToolCall?.({ toolName: name, input });
@@ -1110,6 +1124,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         lastTaskSequence = sequence;
         toolCallsThisUnit = 0;
         graceWriteCalls = 0;
+        graceVerifyCalls = 0;
+        nestedCallsThisUnit = 0;
         consultCallsThisUnit.count = 0;
       }
       if (event.type === "input" && prime[1]) {
@@ -1795,6 +1811,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         allowDuplicateRetest: allowRetest,
       });
       if (submissionGate.action === "block") {
+        if (submissionGate.reason === "duplicate_submission") {
+          return result(
+            `duplicate_submission: candidate bytes match already-evaluated artifact (${submissionGate.duplicateOf ?? "previous"}). `
+            + "Your edit did not change the target file; edit the target file first or pass allow_retest=true.",
+            true,
+          );
+        }
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification (bash/powershell) before submission", true);
       }
       const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
@@ -1826,6 +1849,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       completedActions.set(toolCallId, pendingAction);
       toolCallsThisUnit = 0;
       graceWriteCalls = 0;
+      graceVerifyCalls = 0;
+      nestedCallsThisUnit = 0;
       consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],
         details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true } },

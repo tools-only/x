@@ -677,10 +677,35 @@ def test_pi_cli_110_rpc_smoke(tmp_path):
         pytest.skip("global Pi 1.10.0 not installed")
     info = resolve_pi_cli(AttrDict(algorithm=AttrDict(pi_cli=str(global_cli))), ROOT)
     assert info.version_tuple >= (1, 0, 0)
+
+    def codemode_responder(body):
+        prompt = _prompt_blob(body)
+        tool_msgs = _tool_messages(body)
+        seen_ids = {m.get("tool_call_id") for m in tool_msgs}
+        if "cm1" not in seen_ids:
+            script = (
+                "const [src, check] = await Promise.all(["
+                "  tools.read({ path: 'baseline.py' }),"
+                "  tools.bash({ command: 'python -c \"import os; print(\\'CPUS\\', os.environ.get(\\'FRONTIER_HOST_CPUS\\'))\"' }),"
+                "]);"
+                "await tools.edit({ path: 'baseline.py', oldText: 'return 0', newText: 'return 42' });"
+                "const ver = await tools.bash({ command: 'python -c \"import baseline; print(\\'CM_VERIFY\\', baseline.solve())\"' });"
+                "return { srcLen: src.length, check, ver };"
+            )
+            return _tool_turn("cm1", "codemode", {"code": script})
+        return _tool_turn("sub1", "submit_candidate", {"path": "baseline.py", "decision": "batched via codemode"})
+
     result = run_algorithm(
-        tmp_path, evolution_arm="fixed", iterations=1, responder=_codeact_responder,
-        extra_algorithm={"pi_cli": str(global_cli)},
+        tmp_path, evolution_arm="fixed", iterations=1, responder=codemode_responder,
+        extra_algorithm={"pi_cli": str(global_cli), "enable_codemode": True, "max_turns_per_iteration": 2},
     )
     meta = json.loads((result["out"] / "run_meta.json").read_text(encoding="utf-8"))
     assert meta.get("pi_version") == info.version
+    assert meta.get("codemode_active") is True
+    reqs = result["sse"].requests
+    assert any("codemode" in _tool_names(r) for r in reqs), "Pi 1.10.0 must expose codemode tool"
+    prompt1 = _prompt_blob(reqs[0])
+    assert "host_cpus=" in prompt1 and "codemode" in prompt1
+    tool_outputs = json.dumps([m for r in reqs for m in _tool_messages(r)], ensure_ascii=False)
+    assert "CM_VERIFY 42" in tool_outputs, f"expected batched codemode verification output: {tool_outputs[:800]}"
     assert len(result["task"].evaluations) >= 2

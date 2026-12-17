@@ -444,15 +444,24 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
     assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `default-floor call ${index} allowed`);
   }
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
-  // Even after the exploration budget is exhausted, up to 2 grace write/edit calls are allowed
-  // so the agent can finalize its target file and submit instead of deadlocking.
+  // Even after the exploration budget is exhausted, up to 2 grace write/edit calls plus
+  // 1 follow-up read/bash verification are allowed so the agent can finalize and verify its edit.
   assert.equal(await toolCall({ toolName: "edit", input: { path: "x.py" } }), undefined);
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "python -m py_compile x.py" } }), undefined);
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo second verify blocked" } }))?.reason ?? "", /tool call limit reached \(2\)/);
   assert.equal(await toolCall({ toolName: "write", input: { path: "x.py" } }), undefined);
   assert.match((await toolCall({ toolName: "edit", input: { path: "x.py" } }))?.reason ?? "", /tool call limit reached \(2\)/);
-  // Syncing a new input resets toolCallsThisUnit and graceWriteCalls even if the previous unit never submitted.
+  // Syncing a new input resets toolCallsThisUnit, grace counters, and nested counters even if the previous unit never submitted.
   writeReceipt(root, 8, { status: "unknown", episode_complete: true, run_complete: false });
   await commands.get("_cognitive_sync").handler("8");
   writeInput(root, 9, { target: "x.py" });
   await commands.get("_cognitive_sync").handler("9");
-  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo fresh" } }), undefined);
+  // Nested calls inside codemode (carrying parentToolCallId) share the outer codemode turn's budget.
+  assert.equal(await toolCall({ toolName: "codemode", input: { code: "return 1" } }), undefined);
+  for (let i = 1; i <= 5; i++) {
+    assert.equal(await toolCall({ toolName: "bash", parentToolCallId: "cm1", input: { command: `echo nested ${i}` } }), undefined);
+  }
+  // Only 1 outer turn was consumed, so a second outer call is still allowed before hitting the cap of 2.
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo outer 2" } }), undefined);
+  assert.match((await toolCall({ toolName: "bash", input: { command: "echo outer 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
 });

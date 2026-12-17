@@ -1054,6 +1054,20 @@ def test_build_clean_env_preserves_frontier_engineering_root_and_strips_secrets(
         assert secret not in container_env
 
 
+def test_tracker_max_consecutive_duplicates_zero_disables_circuit_breaker(tmp_path):
+    tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
+                            max_consecutive_duplicates=0, plateau_switch_after=0,
+                            no_progress_stop_rounds=0)
+    _eval(tracker, "root", "root", 100.0)
+    record = {"sha256": "h1", "candidate": "c1"}
+    _eval(tracker, "h1", "c1", 120.0)
+    for _ in range(3):
+        plan = tracker.note_submission(dict(record))
+        assert plan["action"] == "skip"
+    assert tracker.stop_reason is None
+
+
+
 
 
 
