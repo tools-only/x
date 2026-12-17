@@ -80,6 +80,8 @@ export type PiWorkspacePolicy = {
   exportToolsDir?: string;
   /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
   pythonCommand?: string;
+  /** 可选只读环境变量契约简述，注入到 L4 consult / python_probe 入口提示中（领域无关）。 */
+  runtimeEnvHint?: string;
   /** 领域扩展自定义的 tool_call 拦截钩子。 */
   onBeforeToolCall?: (event: { toolName: string; input: Record<string, unknown> }) => { block: true; reason: string } | void;
 };
@@ -902,6 +904,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const probeDir = resolve(root, "consult_probes");
         mkdirSync(probeDir, { recursive: true });
         let probeCount = 0;
+        const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
         const verifyTools = [
           { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, start_line?, end_line?). Never writes.",
             parameters: Type.Object({ path: Type.String(), start_line: Type.Optional(Type.Number()), end_line: Type.Optional(Type.Number()) }),
@@ -909,7 +912,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
               catch (error) { return result(String(error), true); }
             } },
-          { name: "python_probe", description: "Run a short Python probe (<= 60s, read-only) in a real subprocess for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.",
+          { name: "python_probe", description: `Run a short Python probe (<= 60s, read-only) in a real subprocess for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.${envHint}`,
             parameters: Type.Object({ code: Type.String() }),
             execute: async (args: Record<string, any>) => {
               if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);

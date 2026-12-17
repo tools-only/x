@@ -213,7 +213,7 @@ test("consult supports transient name and readonly_verify with python_probe", as
   writeFileSync(join(workspaceRoot, "task_files", "spec.txt"), "spec content");
   const { tools } = makeHost({ root, workspaceRoot,
     consultPolicy: { allowTransient: true, maxPerUnit: 3, enableReadonlyVerify: true, maxVerifyRounds: 2 },
-    workspacePolicy: { workspaceRoot, enableWorkTool: false } });
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, runtimeEnvHint: "Live env: DEMO_STATE_FILE, DEMO_TARGET_FILE." } });
   const requests: any[] = [];
   let round = 0;
   const ctx = { model: { id: "fixture", provider: "fixture", name: "fixture" }, thinkingLevel: "off", modelRegistry: {
@@ -243,6 +243,8 @@ test("consult supports transient name and readonly_verify with python_probe", as
   const verifyRequest = requests.find(request => (request.tools ?? []).some((tool: any) => tool.name === "python_probe"));
   assert.ok(verifyRequest, "verify session must expose python_probe");
   assert.ok(verifyRequest.tools.some((tool: any) => tool.name === "read_workspace_file"));
+  const probeTool = verifyRequest.tools.find((tool: any) => tool.name === "python_probe");
+  assert.match(String(probeTool?.description ?? ""), /DEMO_STATE_FILE/);
   assert.ok(existsSync(join(root, "consult_probes")));
   const usage = readFileSync(join(root, "child-usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.ok(usage.some(item => item.kind === "consult"));

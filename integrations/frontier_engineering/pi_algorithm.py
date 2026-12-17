@@ -443,7 +443,9 @@ class CognitivePiAlgorithm(Algorithm):
             f"You are working in the current directory (.). Target file: {target_name}. "
             f"Staged public files in ./task_files/: {staged_desc}. {access_line} "
             "Live task/eval variables in os.environ (updated every iteration): "
-            "FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON. "
+            "FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, "
+            "FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files via json.load), "
+            "and FRONTIER_LAST_EVAL_JSON (parse via json.loads). "
             "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
             + " for comparison; other workspace files persist across iterations. "
             f"Focus this iteration on a concrete improvement to {target_name} (keep local bash checks concise; full rewrites are welcome), "

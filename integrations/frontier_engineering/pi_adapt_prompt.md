@@ -29,7 +29,10 @@ change for the next attempt. The dossier below is objective evidence from the ru
 2. **Executable instruments over prose.** When the agent keeps re-checking the same fact by hand (reading the
    same lines, re-running the same command), prefer a small executable local verification or profiling tool
    (a `tool` component importable from `.harness_tools/<name>.py` in bash/python) over bookkeeping text or
-   prompts. A tool must be self-contained and return a concise factual result.
+   prompts. A tool must be self-contained and return a concise factual result. Tools run in the task
+   workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TASK_FILES_DIR`,
+   `FRONTIER_BEST_FILE`, `FRONTIER_STATE_FILE` JSON snapshot, `FRONTIER_LAST_EVAL_JSON`, and
+   `FRONTIER_ENGINEERING_ROOT` when set on host) instead of hardcoding paths or scanning the filesystem.
 3. **Plateau response.** When the score is flat over several evaluations, prefer a structural or control-flow
    adjustment that enables exploration rather than constraining the solver: `parentSelection` set to
    `keep_draft`, `root` or `diverse` so the next attempt starts from a fresh workspace draft or a different

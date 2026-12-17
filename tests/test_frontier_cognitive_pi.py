@@ -593,7 +593,11 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
     # threshold (streak 2) and trigger ADAPT; iteration 4 is the post-ADAPT handoff turn.
     result = run_algorithm(tmp_path, evolution_arm="full", iterations=4, responder=_adapt_and_preflight_responder)
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
+    adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert task_reqs
+    assert adapt_reqs
+    adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
+    assert "FRONTIER_TARGET_FILE" in adapt_blob and "FRONTIER_STATE_FILE" in adapt_blob
     prompt = _prompt_blob(task_reqs[0])
     assert "bash" in prompt and "submit_candidate" in prompt
     assert "Operating contract" not in prompt and "Edit only" not in prompt
@@ -640,7 +644,8 @@ def test_scenario_7_dynamic_frontier_env_and_attached_eval_feedback(tmp_path):
     prompt2 = _prompt_blob(iter2_reqs[0])
     assert "Previous official evaluation:" in prompt2
     assert "Staged public files in ./task_files/:" in prompt2
-    assert "FRONTIER_LAST_EVAL_JSON" in prompt2
+    assert "FRONTIER_STATE_FILE" in prompt2 and "json.load" in prompt2
+    assert "FRONTIER_LAST_EVAL_JSON" in prompt2 and "json.loads" in prompt2
     tool_outputs = json.dumps([m for r in reqs for m in _tool_messages(r)], ensure_ascii=False)
     assert "ENV1 1 True" in tool_outputs, f"missing ENV1 output: {tool_outputs[:800]}"
     assert "ENV2 2 True 1.0 2" in tool_outputs, f"missing live updated ENV2 output: {tool_outputs[:800]}"

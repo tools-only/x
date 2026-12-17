@@ -266,6 +266,7 @@ test("Frontier stops direct whole-filesystem searches and points to staged input
   delete process.env.FRONTIER_ENGINEERING_ROOT;
   try {
     const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
+    assert.match(String(policy.runtimeEnvHint ?? ""), /FRONTIER_STATE_FILE.*FRONTIER_LAST_EVAL_JSON.*FRONTIER_ENGINEERING_ROOT/);
     const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
     for (const command of [
       "find / -name benchmark_instances.json",
