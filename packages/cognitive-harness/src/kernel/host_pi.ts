@@ -125,6 +125,7 @@ export type PiHostOptions = {
     maxRounds?: number;
     noProgressCooldown?: boolean | number;
     minNoProgressStreak?: number;
+    milestoneEveryN?: number;
   };
   workspacePolicy?: PiWorkspacePolicy;
   earlyStop?: {
@@ -503,6 +504,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     const custom = workspacePolicy?.onBeforeToolCall?.({ toolName: name, input });
     if (custom?.block) return { block: true as const, reason: custom.reason };
+    return undefined;
+  });
+  pi.on?.("tool_result", (event: any) => {
+    const name = String(event?.toolName ?? "");
+    const isStop = earlyStop?.enabled && name === earlyStopTool;
+    const isSubmit = name === options.submission.name;
+    if (isSubmit || isStop || event?.parentToolCallId) return undefined;
+    const limit = effectiveMaxToolCalls();
+    if (limit === undefined) return undefined;
+    const remaining = limit - toolCallsThisUnit;
+    if (remaining > 0 && remaining <= 3 && Array.isArray(event?.content)) {
+      return {
+        content: [
+          ...event.content,
+          { type: "text", text: `\n[budget: ${remaining}/${limit} unit turns left; wrap up edits and call ${options.submission.name}]` },
+        ],
+      };
+    }
     return undefined;
   });
   const recordProcess = (event: Record<string, unknown>) => {
@@ -1411,13 +1430,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : settledStatus === "executed" ? noProgressStreak + 1 : noProgressStreak;
             noProgressStreak = streakNow;
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
+            const milestoneEveryN = Math.max(0, Number(defaultEvo.milestoneEveryN ?? 0) || 0);
+            const milestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
             const signal = improved ? "improved" : invalidSignal ? "invalid"
               : streakNow >= minNoProgressStreak ? "no_progress" : undefined;
             const cooldown = typeof defaultEvo.noProgressCooldown === "number"
               ? Math.max(0, defaultEvo.noProgressCooldown)
               : defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
             const cooled = lastAdaptReviewBoundary < 0 || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
-            defaultEvolutionEvents = signal && onEvents.includes(signal) && cooled ? [signal] : [];
+            const matchedSignals = [
+              ...(signal && onEvents.includes(signal) ? [signal] : []),
+              ...(milestoneDue ? ["milestone"] : []),
+            ];
+            defaultEvolutionEvents = matchedSignals.length && cooled ? matchedSignals : [];
             if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
           }
         }

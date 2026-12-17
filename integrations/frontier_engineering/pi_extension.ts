@@ -137,7 +137,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, maxRounds: 2 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, milestoneEveryN: 4, maxRounds: 2 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -212,7 +212,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     enablePythonTool: config.enable_python_tool === true,
     maxToolCallsPerUnit: config.max_turns_per_iteration,
     exportToolsDir: config.export_tools_dir,
-    runtimeEnvHint: "Live os.environ vars are available directly in Python: FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files/host_cpus), FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Live os.environ vars are available directly in Python: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/ledger_lines/staged_files/host_cpus), FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
@@ -272,7 +272,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // Frontier's default cadence is event-driven (invalid / improved / no_progress)
     // rather than periodic; a review can also run immediately after a settled
     // unit when the host reports adapt_due on the sync receipt.
-    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, maxRounds: 2 },
+    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, milestoneEveryN: 4, maxRounds: 2 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     allowRetireAnyKind: true,

@@ -1067,6 +1067,30 @@ def test_tracker_max_consecutive_duplicates_zero_disables_circuit_breaker(tmp_pa
     assert tracker.stop_reason is None
 
 
+def test_collect_descendant_pids_orders_children_before_parents():
+    ppid_map = {100: 1, 200: 100, 201: 100, 300: 200, 301: 200, 400: 300, 999: 1}
+    desc = pi_launcher._collect_descendant_pids(100, ppid_map)
+    assert set(desc) == {200, 201, 300, 301, 400}
+    assert 100 not in desc and 999 not in desc
+    assert desc.index(400) < desc.index(300) < desc.index(200)
+
+
+def test_official_ledger_formats_five_objective_columns():
+    from integrations.frontier_engineering.pi_algorithm import CognitivePiAlgorithm
+
+    added, removed = CognitivePiAlgorithm._diff_line_counts("a\nb\nc\n", "a\nx\ny\nc\n")
+    assert (added, removed) == (2, 1)
+    lines = CognitivePiAlgorithm._format_official_ledger([
+        {"iteration": 0, "sha256": "aaaa1111bbbb", "relative_score": 80.5, "metrics": {"elapsed_s": 12.0}, "code_bytes": 10240},
+        {"iteration": 1, "sha256": "cccc2222dddd", "relative_score": 98.994, "metrics": {"elapsed_s": 490.2}, "code_bytes": 18432, "diff_added": 25, "diff_removed": 10},
+        {"iteration": 2, "sha256": "eeee3333ffff", "relative_score": 98.997, "metrics": {"elapsed_s": 551.5}, "code_bytes": 18944, "diff_added": 4, "diff_removed": 2},
+    ])
+    assert len(lines) == 3
+    assert "it0: sha=aaaa1111 | score=80.5 | eval=12.0s | 10.0KB" in lines[0]
+    assert "it2: sha=eeee3333 | score=98.997 (Δ+0.003) | eval=551.5s | 18.5KB (+4/-2)" in lines[2]
+
+
+
 
 
 

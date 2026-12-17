@@ -13,6 +13,7 @@ retests, plateau switching and no-progress stops are routed through
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import json
 import os
@@ -322,6 +323,20 @@ class CognitivePiAlgorithm(Algorithm):
         return entries
 
     @staticmethod
+    def _diff_line_counts(old_text: str | None, new_text: str | None) -> tuple[int, int]:
+        if old_text is None or new_text is None:
+            return (0, 0)
+        added = removed = 0
+        for line in difflib.unified_diff(old_text.splitlines(), new_text.splitlines(), n=0):
+            if line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
+                continue
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
+        return (added, removed)
+
+    @staticmethod
     def _compact_eval_summary(history_row: dict[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(history_row, dict) or not history_row:
             return None
@@ -332,7 +347,7 @@ class CognitivePiAlgorithm(Algorithm):
                 if isinstance(value, (int, float, bool, str)) or value is None:
                     metrics_compact[str(key)] = value[:200] if isinstance(value, str) else value
         diagnostic = str(history_row.get("validation_diagnostic") or history_row.get("diagnostic") or "")[:1000]
-        return {
+        out: dict[str, Any] = {
             "iteration": history_row.get("iteration"),
             "valid": history_row.get("valid"),
             "decision": history_row.get("decision"),
@@ -342,6 +357,69 @@ class CognitivePiAlgorithm(Algorithm):
             "metrics": metrics_compact,
             **({"validation_diagnostic": diagnostic} if diagnostic else {}),
         }
+        for extra_key in ("sha256", "code_bytes", "diff_added", "diff_removed"):
+            if history_row.get(extra_key) is not None:
+                out[extra_key] = history_row[extra_key]
+        return out
+
+    @staticmethod
+    def _format_official_ledger(history_rows: list[dict[str, Any]] | None, *, limit: int = 6) -> list[str]:
+        rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
+        if not rows:
+            return []
+        lines: list[str] = []
+        prev_score: float | None = None
+        for row in rows[-limit:]:
+            it = row.get("iteration", "?")
+            sha = str(row.get("sha256") or row.get("artifact_sha256") or "")[:8] or "--------"
+            raw_score = row.get("relative_score", row.get("score"))
+            score_val = float(raw_score) if isinstance(raw_score, (int, float)) else None
+            if score_val is not None:
+                delta_str = "" if prev_score is None else f" (Δ{score_val - prev_score:+.4g})"
+                score_str = f"{score_val:.6g}{delta_str}"
+                prev_score = score_val
+            else:
+                score_str = f"invalid({row.get('decision') or 'err'})"
+            elapsed = (row.get("metrics") or {}).get("elapsed_s") if isinstance(row.get("metrics"), dict) else None
+            eval_str = f"{float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) else "?"
+            size_bytes = row.get("code_bytes")
+            size_str = f"{size_bytes / 1024:.1f}KB" if isinstance(size_bytes, (int, float)) and size_bytes > 0 else "?"
+            added = row.get("diff_added")
+            removed = row.get("diff_removed")
+            diff_str = f" (+{added}/-{removed})" if isinstance(added, int) and isinstance(removed, int) else ""
+            lines.append(f"it{it}: sha={sha} | score={score_str} | eval={eval_str} | {size_str}{diff_str}")
+        return lines
+
+    def _eval_timeout_seconds(self) -> float | None:
+        cfg = getattr(self, "cfg", None)
+        containers: list[Any] = []
+        for section in ("task", "algorithm"):
+            if cfg is None:
+                continue
+            try:
+                value = cfg.get(section) if isinstance(cfg, dict) else getattr(cfg, section, None)
+            except (AttributeError, KeyError):
+                value = None
+            if value is not None:
+                containers.append(value)
+        for container in containers:
+            for key in ("eval_timeout_s", "evaluation_timeout_s", "timeout_s", "timeout", "candidate_timeout_s"):
+                try:
+                    raw = container.get(key) if isinstance(container, dict) else getattr(container, key, None)
+                except (AttributeError, KeyError):
+                    raw = None
+                if isinstance(raw, (int, float)) and raw > 0:
+                    return float(raw)
+        for env_key in ("FRONTIER_EVAL_TIMEOUT_S", "EVAL_TIMEOUT_S"):
+            raw_env = os.environ.get(env_key)
+            if raw_env:
+                try:
+                    val = float(raw_env)
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+        return None
 
     @staticmethod
     def _host_hardware_facts() -> dict[str, Any]:
@@ -383,9 +461,17 @@ class CognitivePiAlgorithm(Algorithm):
         best = status.get("best_score")
         eval_summary = self._compact_eval_summary(history_row)
         hw = self._host_hardware_facts()
+        target_path = workspace / target_name
+        target_sha = ""
+        try:
+            if target_path.is_file():
+                target_sha = _sha256_text(target_path.read_text(encoding="utf-8", errors="replace"))[:12]
+        except OSError:
+            target_sha = ""
         env: dict[str, str] = {
             "FRONTIER_WORKSPACE": str(workspace.resolve()),
-            "FRONTIER_TARGET_FILE": str((workspace / target_name).resolve()),
+            "FRONTIER_TARGET_FILE": str(target_path.resolve()),
+            "FRONTIER_TARGET_SHA": target_sha,
             "FRONTIER_TASK_FILES_DIR": str(task_files.resolve()),
             "FRONTIER_ARCHIVE_DIR": str(archive_dir.resolve()),
             "FRONTIER_BEST_FILE": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
@@ -403,6 +489,9 @@ class CognitivePiAlgorithm(Algorithm):
             env["FRONTIER_HOST_CPUS"] = str(hw["host_cpus"])
         if "host_ram_gb" in hw:
             env["FRONTIER_HOST_RAM_GB"] = str(hw["host_ram_gb"])
+        eval_timeout = self._eval_timeout_seconds()
+        if eval_timeout is not None:
+            env["FRONTIER_EVAL_TIMEOUT_S"] = str(eval_timeout)
         host_root = os.environ.get("FRONTIER_ENGINEERING_ROOT")
         if host_root:
             env["FRONTIER_ENGINEERING_ROOT"] = host_root
@@ -416,20 +505,31 @@ class CognitivePiAlgorithm(Algorithm):
     ) -> None:
         status = tracker.status()
         hw = self._host_hardware_facts()
+        target_path = workspace / target_name
+        target_sha = ""
+        try:
+            if target_path.is_file():
+                target_sha = _sha256_text(target_path.read_text(encoding="utf-8", errors="replace"))[:12]
+        except OSError:
+            target_sha = ""
+        eval_timeout = self._eval_timeout_seconds()
         snapshot = {
             "iteration": iteration,
             "iterations": iterations,
             "workspace": str(workspace.resolve()),
-            "target_file": str((workspace / target_name).resolve()),
+            "target_file": str(target_path.resolve()),
+            "target_sha": target_sha,
             "best_file": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
             "staged_files": staged_files,
             "frontier_engineering_root": os.environ.get("FRONTIER_ENGINEERING_ROOT") or None,
             **hw,
+            **({"eval_timeout_s": eval_timeout} if eval_timeout is not None else {}),
             "best_score": status.get("best_score"),
             "no_progress_streak": status.get("no_progress_streak", 0),
             "evaluated": status.get("evaluated", 0),
             "parent": parent,
             "last_eval": self._compact_eval_summary(history_row),
+            "ledger_lines": self._format_official_ledger(history_rows, limit=8),
             "history_tail": [self._compact_eval_summary(row) for row in (history_rows or [])[-8:] if row],
         }
         try:
@@ -447,11 +547,13 @@ class CognitivePiAlgorithm(Algorithm):
                      history_row: dict[str, Any] | None, iteration: int, iterations: int,
                      *, staged_files: list[str] | None = None,
                      frontier_root: str | None = None,
-                     codemode_active: bool = False) -> str:
+                     codemode_active: bool = False,
+                     history_rows: list[dict[str, Any]] | None = None) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
         hw = self._host_hardware_facts()
+        eval_timeout = self._eval_timeout_seconds()
         facts = [
             f"iteration={iteration}/{iterations}",
             f"target_file={target_name}",
@@ -466,6 +568,8 @@ class CognitivePiAlgorithm(Algorithm):
             facts.append(f"host_cpus={hw['host_cpus']}")
         if "host_ram_gb" in hw:
             facts.append(f"host_ram_gb={hw['host_ram_gb']}")
+        if eval_timeout is not None:
+            facts.append(f"eval_timeout_s={eval_timeout:g}")
         staged = list(staged_files or [])
         staged_desc = ", ".join(staged) if staged else "(none)"
         has_root = bool(frontier_root if frontier_root is not None else os.environ.get("FRONTIER_ENGINEERING_ROOT"))
@@ -484,19 +588,22 @@ class CognitivePiAlgorithm(Algorithm):
             "rather than spending separate turns on tiny commands."
         )
         eval_summary = self._compact_eval_summary(history_row)
+        ledger_lines = self._format_official_ledger(history_rows, limit=6)
         parts = [
             QUERY_MARKER,
             task_text.strip(),
             "Facts: " + " | ".join(facts),
         ]
+        if ledger_lines:
+            parts.append("Recent official ledger:\n" + "\n".join(ledger_lines))
         if eval_summary is not None:
             parts.append("Previous official evaluation: " + json.dumps(eval_summary, ensure_ascii=False, default=str)[:2400])
         parts.append(
             f"You are working in the current directory (.). Target file: {target_name}. "
             f"Staged public files in ./task_files/: {staged_desc}. {access_line} "
             "Live task/eval variables in os.environ (updated every iteration): "
-            "FRONTIER_TARGET_FILE, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, "
-            "FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/staged_files via json.load), "
+            "FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, "
+            "FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/ledger_lines/staged_files via json.load), "
             "FRONTIER_LAST_EVAL_JSON (parse via json.loads), and FRONTIER_HOST_CPUS. "
             "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
             + " for comparison; other workspace files persist across iterations. "
@@ -626,6 +733,9 @@ class CognitivePiAlgorithm(Algorithm):
                 "episode_complete": True, "run_complete": False, "final": False}
         if iteration is not None:
             receipt["iteration"] = iteration
+        for extra_key in ("code_bytes", "diff_added", "diff_removed"):
+            if entry.get(extra_key) is not None:
+                receipt[extra_key] = entry[extra_key]
         return receipt
 
     # -- wiring helpers -----------------------------------------------------
@@ -650,7 +760,8 @@ class CognitivePiAlgorithm(Algorithm):
         from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, backup_workspace_draft,
                                  extract_task_bundle, mirror_archive, stage_workspace,
                                  sync_parent_to_workspace, write_best_anchor)
-        from .pi_launcher import build_isolated_command, pi_base_command, resolve_pi_cli
+        from .pi_launcher import (build_isolated_command, cleanup_descendant_processes,
+                                  pi_base_command, resolve_pi_cli)
 
         output = Path(self.output_dir)
         output.mkdir(parents=True, exist_ok=True)
@@ -781,11 +892,13 @@ class CognitivePiAlgorithm(Algorithm):
             launch()
 
             # Iteration 0: official baseline of the initial copy.
-            root_sha = _sha256_text(initial_copy.read_text(encoding="utf-8"))
+            root_text = initial_copy.read_text(encoding="utf-8")
+            root_sha = _sha256_text(root_text)
             root_record = {"sha256": root_sha, "candidate_path": str(initial_copy),
                            "candidate": str(initial_copy)}
             tracker.note_submission(root_record)
             baseline_row = tracker.record_evaluation(root_record, self._evaluate(task, initial_copy))
+            baseline_row["code_bytes"] = len(root_text.encode("utf-8"))
             history_rows: list[dict[str, Any]] = [baseline_row]
             self._adapt_history_rows = history_rows
             self._adapt_tracker = tracker
@@ -899,7 +1012,8 @@ class CognitivePiAlgorithm(Algorithm):
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            history_rows[-1] if history_rows else None, iteration, iterations,
-                                           staged_files=staged_files, codemode_active=codemode_active)
+                                           staged_files=staged_files, codemode_active=codemode_active,
+                                           history_rows=history_rows)
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None
@@ -941,6 +1055,11 @@ class CognitivePiAlgorithm(Algorithm):
                         kernel = None
                 if kernel is None:
                     break
+                # Reap any lingering background/orphaned child processes spawned by bash
+                # before official evaluation starts so CPUs are uncontested.
+                cleaned = cleanup_descendant_processes(getattr(getattr(kernel, "process", None), "pid", None))
+                if cleaned:
+                    tracker.run_meta["orphan_processes_cleaned"] = int(tracker.run_meta.get("orphan_processes_cleaned", 0)) + cleaned
 
                 evaluated_before = int(getattr(tracker, "evaluated_candidates", 0) or 0)
                 entry: dict[str, Any] | None = None
@@ -960,6 +1079,9 @@ class CognitivePiAlgorithm(Algorithm):
                     current_sha = _sha256_text(action["code"])
                     candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
                     candidate_path.write_text(action["code"], encoding="utf-8")
+                    parent_text = parent_path.read_text(encoding="utf-8", errors="replace") if parent_path.exists() else None
+                    diff_added, diff_removed = self._diff_line_counts(parent_text, action["code"])
+                    code_bytes = len(action["code"].encode("utf-8"))
                     record = {"sha256": current_sha, "candidate_path": str(candidate_path),
                               "candidate": str(candidate_path), "parent": parent.get("parent")}
                     if action.get("allow_retest") is True:
@@ -967,9 +1089,15 @@ class CognitivePiAlgorithm(Algorithm):
                     plan = tracker.note_submission(record)
                     if plan.get("action") == "evaluate":
                         entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
+                        entry["code_bytes"] = code_bytes
+                        entry["diff_added"] = diff_added
+                        entry["diff_removed"] = diff_removed
                         history_rows.append(entry)
                         while tracker.has_confirmation():
                             entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
+                            entry["code_bytes"] = code_bytes
+                            entry["diff_added"] = diff_added
+                            entry["diff_removed"] = diff_removed
                             history_rows.append(entry)
                         receipt = self._receipt_for(entry or {}, current_sha, iteration)
                         if action_id:

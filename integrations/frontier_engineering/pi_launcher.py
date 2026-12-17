@@ -751,3 +751,98 @@ def kill_process_group(process: Any, *, grace_seconds: float = 2.0) -> None:
 
 #: Alias with a descriptive name for async callers (interrupt a timed-out run).
 terminate_process_tree = kill_process_group
+
+
+def _collect_descendant_pids(root_pid: int, ppid_map: Mapping[int, int]) -> list[int]:
+    """Return all descendant PIDs of ``root_pid`` (excluding ``root_pid``), children before parents."""
+    children: dict[int, list[int]] = {}
+    for pid, ppid in ppid_map.items():
+        if pid != ppid:
+            children.setdefault(ppid, []).append(pid)
+    ordered: list[int] = []
+    seen: set[int] = {root_pid}
+    stack = [root_pid]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                ordered.append(child)
+                stack.append(child)
+    ordered.reverse()
+    return ordered
+
+
+def _linux_proc_ppid_map() -> dict[int, int]:
+    ppids: dict[int, int] = {}
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return ppids
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_text[rparen + 2:].split()
+            if len(fields) >= 2:
+                ppids[int(entry.name)] = int(fields[1])
+        except (OSError, ValueError):
+            continue
+    return ppids
+
+
+def cleanup_descendant_processes(root_pid: int | None, *, grace_seconds: float = 0.5) -> int:
+    """Terminate lingering descendant processes of ``root_pid`` without harming ``root_pid``.
+
+    Used right after a task turn completes (before official evaluation starts) so
+    stray background/orphaned local benchmark workers cannot contend for CPUs.
+    """
+    if not root_pid or root_pid <= 0 or not sys.platform.startswith("linux"):
+        return 0
+    descendants = _collect_descendant_pids(root_pid, _linux_proc_ppid_map())
+    if not descendants:
+        return 0
+    try:
+        root_pgid = os.getpgid(root_pid)
+    except OSError:
+        root_pgid = None
+    pgids_to_kill: set[int] = set()
+    for pid in descendants:
+        try:
+            pgid = os.getpgid(pid)
+            if root_pgid is None or pgid != root_pgid:
+                pgids_to_kill.add(pgid)
+        except OSError:
+            pass
+    for pgid in pgids_to_kill:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if grace_seconds > 0:
+        import time as _time
+        deadline = _time.monotonic() + grace_seconds
+        while _time.monotonic() < deadline:
+            alive = [pid for pid in descendants if Path(f"/proc/{pid}").exists()]
+            if not alive:
+                return len(descendants)
+            _time.sleep(0.05)
+    for pgid in pgids_to_kill:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return len(descendants)

@@ -643,9 +643,13 @@ def test_scenario_7_dynamic_frontier_env_and_attached_eval_feedback(tmp_path):
     assert iter2_reqs, "expected iteration 2 request"
     prompt2 = _prompt_blob(iter2_reqs[0])
     assert "Previous official evaluation:" in prompt2
+    assert "Recent official ledger:" in prompt2
     assert "Staged public files in ./task_files/:" in prompt2
+    assert "FRONTIER_TARGET_SHA" in prompt2
     assert "FRONTIER_STATE_FILE" in prompt2 and "json.load" in prompt2
     assert "FRONTIER_LAST_EVAL_JSON" in prompt2 and "json.loads" in prompt2
+    state_snapshot = json.loads((result["out"] / "workspace" / ".frontier_state.json").read_text(encoding="utf-8"))
+    assert state_snapshot.get("target_sha") and state_snapshot.get("ledger_lines")
     tool_outputs = json.dumps([m for r in reqs for m in _tool_messages(r)], ensure_ascii=False)
     assert "ENV1 1 True" in tool_outputs, f"missing ENV1 output: {tool_outputs[:800]}"
     assert "ENV2 2 True 1.0 2" in tool_outputs, f"missing live updated ENV2 output: {tool_outputs[:800]}"

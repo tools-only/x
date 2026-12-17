@@ -465,3 +465,41 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
   assert.equal(await toolCall({ toolName: "bash", input: { command: "echo outer 2" } }), undefined);
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo outer 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
 });
+
+test("milestoneEveryN triggers periodic review on tiny continuous gains and tool_result warns when <= 3 turns remain", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-milestone-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, milestoneEveryN: 4, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 5 },
+  });
+  const toolCall = hooks.get("tool_call");
+  const toolResult = hooks.get("tool_result");
+  // First call leaves 4/5 turns -> no warning yet.
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo 1" } }), undefined);
+  assert.equal(await toolResult({ toolName: "bash", content: [{ type: "text", text: "ok1" }] }), undefined);
+  // Second call leaves 3/5 turns -> lightweight wrap-up warning appended.
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo 2" } }), undefined);
+  const warned = await toolResult({ toolName: "bash", content: [{ type: "text", text: "ok2" }] });
+  assert.match(warned?.content?.at(-1)?.text ?? "", /\[budget: 3\/5 unit turns left; wrap up edits and call submit_candidate\]/);
+  // Nested codemode tool results do not receive outer turn warnings.
+  assert.equal(await toolResult({ toolName: "bash", parentToolCallId: "cm1", content: [{ type: "text", text: "nested" }] }), undefined);
+  // Four consecutive strictly-improving units (noProgressStreak stays 0) still wake ADAPT on milestone 4.
+  for (let u = 1; u <= 4; u++) {
+    const inSeq = 2 * u - 1;
+    const rcSeq = 2 * u;
+    writeInput(root, inSeq, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await tools.get("submit_candidate").execute(`s${u}`, { action: { answer: `v${u}` } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, rcSeq, {
+      action_id: sub.details.action_id, action: { answer: `v${u}` },
+      status: "executed", improved: true, episode_complete: true, run_complete: false, score: 90 + u * 0.001,
+    });
+    await commands.get("_cognitive_sync").handler(String(rcSeq));
+    const synced = JSON.parse(readFileSync(join(root, `sync-${rcSeq}.json`), "utf8"));
+    assert.equal(synced.adapt_due, u === 4, `unit ${u} adapt_due expected ${u === 4}`);
+  }
+});

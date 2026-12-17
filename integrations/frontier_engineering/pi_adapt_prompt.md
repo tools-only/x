@@ -27,18 +27,22 @@ change for the next attempt. The dossier below is objective evidence from the ru
    unused for a long stretch should be revised or retired (`reflect_component` with `op: "retire"`). Do not
    keep components that only restate facts the agent already sees in its native view.
 2. **Executable instruments over prose.** When the agent keeps re-checking the same fact by hand (reading the
-   same lines, re-running the same command), prefer a small executable local verification or profiling tool
-   (a `tool` component importable from `.harness_tools/<name>.py` in bash/python) over bookkeeping text or
-   prompts. A tool must be self-contained and return a concise factual result. Tools run in the task
-   workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TASK_FILES_DIR`,
-   `FRONTIER_BEST_FILE`, `FRONTIER_STATE_FILE` JSON snapshot, `FRONTIER_LAST_EVAL_JSON`, and
-   `FRONTIER_ENGINEERING_ROOT` when set on host) instead of hardcoding paths or scanning the filesystem.
-3. **Plateau response.** When the score is flat over several evaluations, prefer a structural or control-flow
-   adjustment that enables exploration rather than constraining the solver: `parentSelection` set to
-   `keep_draft`, `root` or `diverse` so the next attempt starts from a fresh workspace draft or a different
-   ancestor; a larger `unitTurnBudget`; a local benchmark tool under `.harness_tools/`; or a clean-context
-   consult so an independent opinion can empirically challenge the current direction. Do not merely reword
-   prose prompts on a plateau.
+   same lines, re-running the same command), or relies on unversioned scratch output files / slow full-scale local
+   reruns, prefer a small executable local verification or profiling tool (a `tool` component importable from
+   `.harness_tools/<name>.py` in bash/python) over bookkeeping text or prompts. Stamp local benchmark records with
+   `os.environ['FRONTIER_TARGET_SHA']` so stale outputs cannot mislead later turns. Tools run in the task
+   workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TARGET_SHA`,
+   `FRONTIER_TASK_FILES_DIR`, `FRONTIER_BEST_FILE`, `FRONTIER_STATE_FILE` JSON snapshot,
+   `FRONTIER_LAST_EVAL_JSON`, `FRONTIER_HOST_CPUS`, and `FRONTIER_ENGINEERING_ROOT` when set on host) instead of
+   hardcoding paths or scanning the filesystem.
+3. **Plateau & milestone response.** Reviews also trigger on periodic milestones (even when tiny score ticks reset
+   strict `no_progress`). Inspect the objective trajectory (`score`, `Δscore`, `elapsed_s`, `code_bytes`, `diff +/-`
+   lines): if progress is healthy, exit immediately with `no_change`. If gains are shrinking while runtime nears
+   limits or edits remain small parameter tweaks, prefer structural/enabling adjustments: `parentSelection` set to
+   `keep_draft`, `root` or `diverse` so the next attempt can evolve a new architecture across turns without
+   overwriting `./.archive/best`; a larger `unitTurnBudget`; a fast version-stamped local benchmark tool under
+   `.harness_tools/`; or a clean-context `consult(readonly_verify=true)` to empirically challenge the current
+   search structure. Do not merely reword prose prompts on a plateau.
 4. **Budget awareness.** Each review and each added tool costs turns and model calls. Add at most what the
    evidence justifies; one well-targeted change outperforms several speculative ones.
 
