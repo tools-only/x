@@ -995,6 +995,9 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   assert.equal(lr.sha8, "abcdef01", JSON.stringify(lr));
   assert.ok(String(lr.diff).includes("7/-3"), `latest_receipt.diff must come from receipt diff counts: ${JSON.stringify(lr)}`);
   assert.equal(lr.parent, "best", JSON.stringify(lr));
+  // Strategy dossier with a very long ledger: the budget guard must yield valid JSON (never a sliced string)
+  // and the accepted boundary dossier is parsed as JSON, which all these checks already do.
+  for (const c of captured) JSON.parse(c.text);
   assert.ok(String(json.cadence_and_budget.tokens_by_actor ?? "").includes("task:"),
     `tokens_by_actor must aggregate process-evidence usage events: ${JSON.stringify(json.cadence_and_budget)}`);
   assert.equal(captured.some(c => /python_inspect/.test(c.system)), false, "python_inspect must not be offered when enable_python_tool=false");
