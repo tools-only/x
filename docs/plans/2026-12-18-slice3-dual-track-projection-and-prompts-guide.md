@@ -1,6 +1,6 @@
 # Slice 3（P1-B）开发指南：双轨分视角精简 Dossier、全层信用分配、帕累托锚点与 Prompt 替换稿
 
-日期：2026-12-18（Asia/Shanghai）。状态：实现（前置依赖 Slice 1 与 Slice 2）。
+日期：2026-12-18（Asia/Shanghai）。状态：设计（前置依赖 Slice 1 与 Slice 2）。
 基准分支：`tools-only/frontier-evolution-fixes @ 0f769a5`（当前 `strategy_l4_l5_dossier` 分支已 fast-forward 至 `0f769a5`）。
 所属系列：ADAPT / L1–L5 自进化系统收敛优化（Slice 3 of 3）。依据：[development-workflow.md](../development-workflow.md)、[2026-12-13-online-evolution-minimal-design.md](2026-12-13-online-evolution-minimal-design.md) 及 5 条自进化上下文工程原则（External Grounding、Credit Assignment、Epistemic Delta / ACE、Executable + Pareto Frontier、Scale-Matched Compilation）。
 
@@ -389,35 +389,25 @@ python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infr
 
 ## 实现与验证（实施后填写）
 
-- 改动入口及实际行为：
-  - `integrations/frontier_engineering/pi_adapt_prompt_engineering.md`、`pi_adapt_prompt_strategy.md`（新增）与 `pi_adapt_prompt.md`（改写为 2.3KB 兜底）：`FrontierPiAdapter` 的 `installFrontierPi` 传入 `dossierMode: "compact_dual_track"` 与分轨 `reviewPrompts`；runOnePass 按 `passTrack` 选择 system prompt。
-  - `packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts`（新增）：工程轨（≤8000 字符）仅含 `latest_receipt`/`unit_friction`/`recent_failures_and_checks`/`workspace_delta` 等；策略轨（≤6000 字符）含 `trajectory_ledger`（首 2 行 + 锚点 + 末 12 行折叠）、`search_topology`（`pareto_anchors` 等）、`control_surface`（`wired_keys`/`valid_domains`/`prior_strategy_trials`）；`omitEmpty` 省略空值/零计数键；`reflect_track` 为当前 pass 轨道。
-  - `packages/cognitive-harness/src/kernel/host_pi.ts`：`dossierMode`/`reviewPrompts` 选项、`buildCompactDossier` 接线与模块级 `brief`（`reviewBrief` 经 `adapter` 透传并在 try/catch 中容错）；`localOkOfficialFailedCount` + `unitHadCleanLocalVerify`；`unitMetaByIndex`/`unitMetaByUnit` 记录每单元控件与 consult 次数；`reflectTool` 概要描述与 `MINIMAL_TOOL_TEMPLATE`/`MINIMAL_ORCHESTRATION_TEMPLATES` 渐进式模板；`adaptHandoff` note 240 字符 + `[layer, mode]` 标签（如 `tool/parse_receipt@v1[L1, auto on eval receipt]`）；`effectiveMaxToolCalls` 合并声明式控件。
-  - `packages/cognitive-harness/src/kernel/kernel_runtime.ts`：`ComponentAttribution.used_units`（单位/valid/score/score_delta，按使用过的事件 unitId 归因，最多 6 条）；兼容 `host` provenance。
-  - `packages/cognitive-harness/src/kernel/domain_adapter.ts`：新增可选 `reviewBrief(track)`。
-  - `integrations/frontier_engineering/pi_algorithm.py` + `eval_state.py`：`submit_candidate.decision` → `hypothesis` 随 `record` 写入 `history.jsonl` 评估行与回执（修掉 `record_evaluation` 内部先写历史再回填的断链）；状态快照新增 `remaining_units`/`remaining_model_calls`/`remaining_wall_s`/`trajectory_rows`/`pareto_anchors`/`branches_explored`/`workspace_draft_differs_from_best`/`candidate_ids`。
-  - `integrations/frontier_engineering/pi_extension.ts`：`FrontierPiAdapter.reviewBrief(track)` 从状态快照构造 `budget_facts`、`trajectory_ledger`、`search_topology`、`control_valid_domains`（8 位 sha 前缀与 `matchesCandidateSelection` ≥7 位前缀规则对齐）。
-- 功能/相关回归检查（Windows；在目标工作树 `frontier-evolution-fixes` 上重跑验证：TS 94 pass/0 fail、pytest 62 passed/2 skipped；下为独立工作树记录）：工作树 `C:\\Users\\qi\\orca\\workspaces\\layered-harness\\frontier-evolution-fixes-slice3`，分支 `tools-only/slice3-dual-track-dossier`，基线 `0f769a5`）：
-  - `node tools/check_core_boundaries.mjs` → `Boundary check passed: 64 core files, 2 integrations ... 3 single-source artifacts verified`。
-  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts tests/kernel_diagnostic_snapshot.test.ts tests/kernel_component_lifecycle.test.ts tests/kernel_trial_controller.test.ts tests/clbench_extension.test.ts tests/domain_adapters.test.ts tests/kernel_control_plane.test.ts` → `tests 92 / pass 92 / fail 0`。
-  - `PYTHONPATH=src python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infra.py -q` → `62 passed, 2 skipped`。
-  - 新增断言：`tests/kernel_host_pi_codeact.test.ts` 体积硬门禁、omit-when-empty（空 `open_findings`/`failures`/`repeated_ops` 与 0 值 `local_ok_official_failed` 不出现）、`used_units` 仅含 unit 2/4、`local_ok_official_failed >= 1`、两种渐进式模板、`adaptHandoff` 240 字符与 layer/mode；`tests/test_frontier_cognitive_pi.py` 的 `hypothesis` 进入 `history.jsonl`、公开回执与策略轨 `trajectory_ledger`（`hyp:` 前缀）；scenario 3/6 更新为 `strategy_l4_l5`、`components`/`trajectory_ledger`/`control_surface` 且不含 `unit_friction`；`test_declarative_controls_parent_selection_sha_prefix` 保持通过。
-- 机会漏斗与断点（离线）：`submit_candidate` → 评估回执 → `history.jsonl`（含 hypothesis）→ 状态快照 → `reviewBrief` → 策略/双轨 ADAPT dossier（`trajectory_ledger` 含 `hyp:`、`pareto_anchors`、`control_surface.valid_domains`）→ ADAPT 工具调用（`reflect_component`、`read_process_evidence` 等）。未验证：真实模型是否采纳控件/锚点（自主采用）及收益。
-- 语义与连续性：压缩前后（24 行轨迹、>16 行）首行 `it1`、末行 `it24` 与锚点仍保留；中段折叠行不携带 `hyp:`（需通过 `control_surface`/`read_process_evidence` 回查），未完成实验：真实 provider 下模型是否回查折叠行。
-- 成本与任务结果：未执行真实 run；仅有离线字符与门禁结果（策略 ≤6000、工程 ≤8000；`cadence_and_budget.remaining_units` 等预算事实可见）。
-- 协议偏离：无真实 provider 预算，未执行对照；`MockTask` 缺 `task` 字段导致的 stderr `Frontier public task staging failed (KeyError): 'task'` 为既有噪声；`tests/kernel_host_pi_codeact.test.ts` 工程轨测试只验证 dossier 字段与门禁，system prompt 真实文本（`FRONTIER_TARGET_FILE`/`FRONTIER_STATE_FILE`）由 `tests/test_frontier_cognitive_pi.py` scenario 6 覆盖（mock host 不提供 `reviewPrompts`）；`git diff -w` 核对：`kernel_runtime.ts` 1371 行 diff 中有效改动约 25 行，其余为既有 CRLF 文件换行规范化；`pi_algorithm.py` 同类规范化存在，有效改动集中在本切片字段与 hypothesis 传递。
+实现提交（分支 `tools-only/frontier-evolution-fixes`）：`6f35795`（Slice 1–3 主体与共享改动合并）、`0713fd7`（评审 6 项修补）、`4cec73f`（dossier JSON 解析断言）。冲突记录见 `docs/plans/2026-12-18-slice3-conflict-resolution.md`。
+
+- 功能/相关回归检查（均在 worktree `frontier-evolution-fixes` 运行，2026-12-18）：
+  - `node tools/check_core_boundaries.mjs` → `Boundary check passed: 64 core files, 2 integrations (continual_learning_bench, frontier_engineering), 3 single-source artifacts verified.`
+  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts` → 17/17 pass（含新增 compact_dual_track 用例：eng≤8000 / strategy≤6000 硬上限、omit-when-empty、`used_units` 仅计 unit 2/4、`local_ok_official_failed`、无 `trajectory_ledger` 于 eng、`latest_receipt` iter/hypothesis/sha8/diff/parent、`tokens_by_actor` 非空、`python_inspect` 在 `enable_python_tool=false` 时缺席、每份捕获 dossier 为合法 JSON）。
+  - 其余 TS 套件（kernel_diagnostic_snapshot / kernel_component_lifecycle / kernel_trial_controller / clbench_extension / domain_adapters / kernel_control_plane）→ 77/77 pass。
+  - `PYTHONPATH=src;. python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infra.py -q` → 62 passed, 2 skipped（94.5s），含 scenario 3/6 策略轨断言、新 hypothesis 端到端用例（history.jsonl 行、ADAPT 策略轨 `hyp:` 行、`budget_facts` 不入任务请求）、以及每个 ADAPT 边界 dossier 的 `trajectory_ledger` 含当前第 k 轮（无 1 轮滞后断言）。
+  - 离线场景（`_adapt_and_preflight_responder`，6 轮 full arm）实测每轮首包：TASK 首轮 `system` 6609 / `user` 2032 字符（后续轮因任务提示/历史累积逐步到 ~9000）；ADAPT 首包 `system` 3791 / `user` 2626 字符（后续 ADAPT ~3800–4000 user），较旧版 ~8.2KB 单轨提示 + 全量 dossier 显著下降。此为 mock provider 离线测量，仅证明功能与接线，不代表真实 provider 的首包 token。
+- 真实 run 对照：未授权（仅离线功能与接线验证）。
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | 已验证（离线） | Node 22 `--experimental-transform-types` + Python 3 / pytest，mock `streamSimple` 与 scripted responder | 92 TS + 62 Python 通过；核心边界通过；证明压缩、归因、prompt/模板接线与门禁生效 |
-| 全链路可达 | 离线已验证 | `tests/test_frontier_cognitive_pi.py` scripted responder（`run_algorithm` 全链路）与 host `_cognitive_sync`/`_cognitive_adapt` | `submit_candidate(decision)` → `history.jsonl` → `trajectory_ledger(hyp:)` → ADAPT 请求 dossier 可达；真实 provider 调用未执行 |
-| 自主采用 | 未验证 | — | 需真实 provider 对照运行（模型是否实际采用 L4/L5 控件与 pareto 锚点） |
-| 净收益 | 未验证 | — | 需真实 provider 对照运行（token/时延/最优分/总成本） |
+| 功能正确 | 已通过（离线） | mock SSE provider，pytest + node:test，离线 | 6 项评审修补后的全部 kernel/TS/Python 套件通过；断言覆盖 size 门、token 汇总、当前轮快照、hypothesis 进入 history/receipt/ledger、JSON 合法性与 `used_units` 归因。仅证明函数与接线。 |
+| 全链路可达 | 已通过（离线） | 同上 | 从 `submit_candidate` → history.jsonl → `.frontier_state.json` 快照 → `FrontierPiAdapter.reviewBrief` → `buildCompactDossier` → `runEvolutionSession` 的 ADAPT 请求均看到当前轮数据；`tokens_by_actor`、`early_vs_late_gain`、`delta_best` 端到端非空。provider 行为未验证。 |
+| 自主采用 | 未验证 | — | 需真实 provider 对照运行（观察模型是否按新提示书写的工具/编排被激活、ADAPT 是否采纳）。 |
+| 净收益 | 未验证 | — | 需真实 provider 对照运行（父子+ADAPT 总成本、最优分、no_change 保留率）。 |
 
 ## 交付决定（实施后填写）
 
-- 已支持的声明：Slice 3 离线功能与接线完整（双轨精简 dossier、全层 `used_units` 信用归因、帕累托锚点、分轨 prompt、渐进式模板、`hypothesis` 回填与 `local_ok_official_failed` 计数）；92 TS + 62 Python 测试通过，核心边界门禁通过。
-- 未支持的声明：真实 provider 自主采用率与净收益；真实 ADAPT 首包字符/token 降幅（仅有离线构造状态数据）。
-- 决定与依据：实现已合入目标工作树 `tools-only/frontier-evolution-fixes`（未提交，见 [2026-12-18-slice3-conflict-resolution.md](2026-12-18-slice3-conflict-resolution.md)）；按本文件“后续真实 Provider 对照实验协议”在用户授权预算后做真实对照，再判定是否保留/修订。合并冲突（与其他会话 `eval_state.py` 的 `skip_host=True` 改动在 `record_evaluation` 上下文中不重叠；其余工作树文件无并行改动）单独记录于 [2026-12-18-slice3-conflict-resolution.md](2026-12-18-slice3-conflict-resolution.md)。
-- 剩余验证与下一可证伪检查：在同一任务集/模型/迭代与调用预算下比较 Slice 0 基线与 Slice 1–3；判定指标见上节；未完成前不宣称自主采用或净收益。
-- 关联 backlog：`docs/deferred-research-todos.md` 中上下文工程与自进化观测相关条目（如适用），本次未修改。
+- 维护者审阅 `0713fd7` / `4cec73f` 后，可授权在 `tools-only/frontier-evolution-fixes` 分支启动付费的真实 provider 对照运行（同任务、同预算、新旧提示/紧凑度对照），验证「自主采用」与「净收益」两层证据。
+- 未授权真实运行前，本变更只声明离线功能与接线通过，不声明任何 Provider 行为或收益结论。
+- 遗留：`kernel_runtime.ts` 在 base→HEAD 的整文件 CRLF→LF 换行噪声（建议后续统一 `.gitattributes`）；`local_ok_official_failed` / `used_units` 目前按 evaluator provenance 计数（host-stamped 未评分回执不计入）。
