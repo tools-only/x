@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -63,31 +63,31 @@ export function runNativePythonSubprocess(source: string, args: { cwd?: string; 
   });
 }
 export type PiWorkspacePolicy = {
-  /** Agent 璇诲啓宸ヤ綔鍖烘牴鐩綍锛堢粷瀵硅矾寰勶級銆?*/
+  /** Agent 读写工作区根目录（绝对路径）。 */
   workspaceRoot: string;
-  /** 鍏佽鍙浣嗙姝㈠啓鍏?缂栬緫鐨勮矾寰勫垪琛紙缁濆璺緞锛夈€?*/
+  /** 允许只读但禁止写入/编辑的路径列表（绝对路径）。 */
   readonlyPaths?: string[];
-  /** 绂佹璇诲啓涓?shell 寮曠敤鐨勮矾寰勫垪琛紙缁濆璺緞锛屽鐘舵€佺洰褰曚笌澶栭儴鍊欓€夌洰褰曪級銆?*/
+  /** 禁止读写与 shell 引用的路径列表（绝对路径，如状态目录与外部候选目录）。 */
   denyPaths?: string[];
-  /** 鎴愬姛鎵ц鍚庤鍏?localVerificationsThisUnit 鐨勫伐鍏峰悕锛岄粯璁?["python"]銆?*/
+  /** 成功执行后计入 localVerificationsThisUnit 的工具名，默认 ["python"]。 */
   localVerificationTools?: string[];
-  /** 鏄惁娉ㄥ唽鍐呯疆 python 鎸佷箙宸ュ叿锛岄粯璁?true銆?*/
+  /** 是否注册内置 python 持久工具，默认 true。 */
   enablePythonTool?: boolean;
-  /** 鏄惁鍦ㄦ湰娆′細璇濆惎鐢ㄤ簡 Pi codemode 鎵瑰鐞嗗伐鍏枫€?*/
+  /** 是否在本次会话启用了 Pi codemode 批处理工具。 */
   codemodeActive?: boolean;
   pythonCwd?: string;
   pythonTimeoutMs?: number;
-  /** 鏄惁娉ㄥ唽鍘熸湁浠呴檺 .md 鐨?work 宸ュ叿锛岄粯璁?true锛涘惎鐢ㄥ師鐢?read/write/edit 鏃惰涓?false銆?*/
+  /** 是否注册原有仅限 .md 的 work 工具，默认 true；启用原生 read/write/edit 时设为 false。 */
   enableWorkTool?: boolean;
-  /** 鍗曟鎻愪氦鍛ㄦ湡鍐呯殑鏈€澶ч潪鎻愪氦宸ュ叿璋冪敤杞笂闄愶紙涓嶈鍒欎笉闄愶級銆?*/
+  /** 单次提交周期内的最大非提交工具调用软上限（不设则不限）。 */
   maxToolCallsPerUnit?: number;
-  /** 鍙€夊彧璇婚暅鍍忕洰褰曪細鑷姩鍚屾娲昏穬 L1 tool 婧愮爜涓?__init__.py 渚涚粓绔剼鏈?import銆?*/
+  /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
   exportToolsDir?: string;
-  /** 鐪熷疄瀛愯繘绋嬫墽琛屽櫒锛坧ython_probe 绛夛級浣跨敤鐨?Python 瑙ｉ噴鍣ㄥ懡浠わ紝榛樿 PYTHON 鐜鍙橀噺鎴栧涓绘満 python3/python銆?*/
+  /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
   pythonCommand?: string;
-  /** 鍙€夊彧璇荤幆澧冨彉閲忓绾︾畝杩帮紝娉ㄥ叆鍒?L4 consult / python_probe 鍏ュ彛鎻愮ず涓紙棰嗗煙鏃犲叧锛夈€?*/
+  /** 可选只读环境变量契约简述，注入到 L4 consult / python_probe 入口提示中（领域无关）。 */
   runtimeEnvHint?: string;
-  /** 棰嗗煙鎵╁睍鑷畾涔夌殑 tool_call 鎷︽埅閽╁瓙銆?*/
+  /** 领域扩展自定义的 tool_call 拦截钩子。 */
   onBeforeToolCall?: (event: { toolName: string; input: Record<string, unknown> }) => { block: true; reason: string } | void;
 };
 export type PiSubmissionPrepResult =
@@ -644,9 +644,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       actor: evolutionController ? "review" : "task", kind: "bound_use",
       payload: { component, ok, ...extra } }]);
   };
-  // Automatic role runs (sensor/digest/checker/invariant) run on the receipt/input sync
-  // itself, so `recordBoundUse` inside runRole records them against the live unitId and
-  // actor "task"; no separate event payload fold is needed.
   const usageTokens = (usage: unknown) => {
     if (!usage || typeof usage !== "object") return 0;
     const raw = usage as Record<string, unknown>;
@@ -842,6 +839,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
       const error = valid ? "" : String(roleResult.error ?? `invalid ${role} result`);
       components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), witness: error });
+      // Automatic role runs happen on the input/receipt sync itself, so this records against
+      // the live unitId and actor "task"; no separate event payload fold is needed.
       recordBoundUse(item, Boolean(valid), { via: role, automatic: true, ...(valid ? {} : { error: error.slice(0, 300) }) });
       if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
       else if (item.status === "probation") components.markStatus("tool", item.name, "confirmed");

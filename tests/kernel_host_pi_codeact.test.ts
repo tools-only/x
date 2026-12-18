@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1073,6 +1073,8 @@ test("bound_use recorded for direct mounted tool calls and automatic sensor role
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({ root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    dossierMode: "compact_dual_track",
+    defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 0, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true },
   });
   const reflect = host.tools.get("reflect_component");
@@ -1115,5 +1117,29 @@ test("bound_use recorded for direct mounted tool calls and automatic sensor role
   assert.equal(sensorUses.at(-1).payload.ok, true);
   const syncFile = JSON.parse(readFileSync(join(root, `sync-${seqRc}.json`), "utf8"));
   assert.equal(syncFile.ok, true, JSON.stringify(syncFile));
+  // 3) The ADAPT dossier must show both tools as used: an end-to-end check that the events
+  // recorded above reach the components table the strategy pass reads (not just events.jsonl).
+  const dossiers: Array<{ track: string; text: string }> = [];
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const text = req.messages?.[0]?.content?.[0]?.text ?? "{}";
+        dossiers.push({ track: JSON.parse(text).reflect_track, text });
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin-bounduse", name: "finish_evolution", arguments: { decision: "no_change", note: "bound_use coverage" } },
+        ] }) };
+      },
+    },
+  });
+  assert.equal(dossiers.length, 1, JSON.stringify(dossiers.map(d => d.track)));
+  const dossier = JSON.parse(dossiers[0].text);
+  const rows = (dossier.components ?? []) as Array<Record<string, any>>;
+  const directRow = rows.find(row => String(row.id).includes("tool/direct_probe@"));
+  const sensorRow = rows.find(row => String(row.id).includes("tool/sensor_probe@"));
+  assert.ok(directRow, `direct_probe missing from dossier components: ${JSON.stringify(rows.map(r => r.id))}`);
+  assert.ok((directRow!.used ?? 0) >= 1, `direct_probe must show used>=1: ${JSON.stringify(directRow)}`);
+  assert.ok((directRow!.used_units?.length ?? 0) >= 1, `direct_probe must carry used_units: ${JSON.stringify(directRow)}`);
+  assert.ok(sensorRow, `sensor_probe missing from dossier components: ${JSON.stringify(rows.map(r => r.id))}`);
+  assert.ok((sensorRow!.used ?? 0) >= 1, `sensor_probe must show used>=1: ${JSON.stringify(sensorRow)}`);
 });
-
