@@ -410,5 +410,6 @@ python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infr
 
 - 维护者审阅 `0713fd7` / `4cec73f` 后，可授权在 `tools-only/frontier-evolution-fixes` 分支启动付费的真实 provider 对照运行（同任务、同预算、新旧提示/紧凑度对照），验证「自主采用」与「净收益」两层证据。
 - 未授权真实运行前，本变更只声明离线功能与接线通过，不声明任何 Provider 行为或收益结论。
-- 遗留：`kernel_runtime.ts` 在 base→HEAD 的整文件 CRLF→LF 换行噪声（建议后续统一 `.gitattributes`）；`local_ok_official_failed` / `used_units` 目前按 evaluator provenance 计数（host-stamped 未评分回执不计入）。
+- 换行噪声（已处理）：`828fd1a` 把 `kernel_runtime.ts` 统一回 LF（与 `0f769a5` 及树内其余文件一致，顺带清掉两处 `\r\r\n` 的孤立 CR），base→HEAD 该文件从 694/678 行噪声降到 21/5 行真实改动，全分支 diff 从 2928/904 降到 2255/231。仓库级 `.gitattributes` 仍未加（会牵动全树重规范化，未授权，留作后续）。
+- 遗留：`local_ok_official_failed` / `used_units` 目前按 evaluator provenance 计数（host-stamped 未评分回执不计入）。
 - 编码事故与防护（2026-12-19）：`d0e3d89` 用 PowerShell `Set-Content -Encoding utf8` 重写 `host_pi.ts` 与其测试，在 Windows PowerShell 5.1 下写出 UTF-8 **带 BOM**，并把已有的 UTF-8 中文注释按 GBK 误读重写为 mojibake（36 个私用区字符），等于丢掉了该提交声称的两处 `recordBoundUse` 调用点。`09ada25` 已从 `2abafff` 取回干净基线重新施加改动（无 BOM、CRLF、230 个中文字符完好）。教训：改这些文件只能用 `open(path,'wb')` 写显式 UTF-8 字节，提交前用 `bom/cjk/mojibake` 三项检查核对。`d0e3d89` 提交信息里的 "onSystem test hook" 在代码树与历史中都不存在，属虚假描述，需要时另开任务实现。
