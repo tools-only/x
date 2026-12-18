@@ -1090,6 +1090,85 @@ def test_official_ledger_formats_five_objective_columns():
     assert "it2: sha=eeee3333 | score=98.997 (Δ+0.003) | eval=551.5s | 18.5KB (+4/-2)" in lines[2]
 
 
+def test_extract_task_bundle_case_insensitive_task_doc(tmp_path, monkeypatch):
+    import types
+
+    for idx, variant in enumerate(("TASK.md", "task.md")):
+        case_dir = tmp_path / f"case_{idx}_{variant}"
+        bench = case_dir / "bench"
+        bench.mkdir(parents=True)
+        (bench / variant).write_text(f"# {variant} spec\n", encoding="utf-8")
+        (bench / "notes.txt").write_text("note\n", encoding="utf-8")
+        spec = types.SimpleNamespace(
+            benchmark_dir=bench,
+            agent_files=["notes.txt"],
+            constraints_text="stay inside workspace",
+            summarize_task_md=lambda text: text.splitlines()[0],
+        )
+        root = types.ModuleType("frontier_eval")
+        tasks = types.ModuleType("frontier_eval.tasks")
+        unified = types.ModuleType("frontier_eval.tasks.unified")
+        spec_mod = types.ModuleType("frontier_eval.tasks.unified.spec")
+        spec_mod.load_unified_task_spec = lambda task_cfg=None, repo_root=None, _s=spec: _s
+        root.tasks = tasks
+        tasks.unified = unified
+        unified.spec = spec_mod
+        for name, mod in zip(
+            ("frontier_eval", "frontier_eval.tasks", "frontier_eval.tasks.unified", "frontier_eval.tasks.unified.spec"),
+            (root, tasks, unified, spec_mod),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
+        bundle = eval_state.extract_task_bundle(AttrDict(task=AttrDict(name="demo")), case_dir, workspace_target_name="init.py")
+        assert bundle.task_doc_name == variant
+        assert bundle.task_doc_bytes.decode("utf-8").startswith(f"# {variant}")
+        ws = case_dir / "ws"
+        eval_state.stage_workspace(bundle, ws, target_name="init.py")
+        assert (ws / "task_files" / variant).is_file()
+        assert (ws / "init.py").read_text(encoding="utf-8").startswith(f"# {variant}")
+
+
+def test_resolve_pi_cli_prefer_codemode_prefers_global_110_when_local_is_087(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    global_base = tmp_path / "global"
+    make_pi_package(repo, "0.87.0")
+    global_pkg = make_pi_package(global_base, "1.10.0")
+    monkeypatch.setenv("NPM_GLOBAL_ROOT", str(global_pkg.parents[1]))
+
+    default_info = pi_launcher.resolve_pi_cli(AttrDict(algorithm=AttrDict(), llm=AttrDict()), repo)
+    assert default_info.version == "0.87.0"
+
+    codemode_info = pi_launcher.resolve_pi_cli(
+        AttrDict(algorithm=AttrDict(), llm=AttrDict()), repo, prefer_codemode=True,
+    )
+    assert codemode_info.version == "1.10.0"
+
+    explicit_info = pi_launcher.resolve_pi_cli(
+        make_cfg(pi_cli=str(repo / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")),
+        repo,
+        prefer_codemode=True,
+    )
+    assert explicit_info.version == "0.87.0"
+
+
+def test_tracker_duplicate_increments_no_progress_and_triggers_plateau_switch(tmp_path):
+    tracker = _make_tracker(
+        tmp_path, best_confirmation_evaluations=1,
+        max_consecutive_duplicates=4, plateau_switch_after=2, no_progress_stop_rounds=0,
+    )
+    _eval(tracker, "root", "root", 100.0)
+    _eval(tracker, "h1", "c1", 120.0)
+    _eval(tracker, "h2", "c2", 90.0)
+    assert tracker.no_progress_streak == 1
+    dup = tracker.note_submission({"sha256": "h2", "candidate": "c2"})
+    assert dup["action"] == "skip"
+    assert tracker.no_progress_streak == 2
+    assert dup["record"]["no_progress_streak"] == 2
+    selection = tracker.select_parent_for_submission(4, selection="best")
+    assert selection["reason"] == "plateau_exploration"
+    assert selection["applied"] == "root"
+
+
+
 
 
 

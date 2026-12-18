@@ -309,12 +309,21 @@ def _npm_global_roots() -> list[tuple[Path, str]]:
     return roots
 
 
-def resolve_pi_cli(cfg: Any, repo_root: Path | str, *, check_version: bool = True) -> PiCliInfo:
+def resolve_pi_cli(
+    cfg: Any,
+    repo_root: Path | str,
+    *,
+    check_version: bool = True,
+    prefer_codemode: bool = False,
+) -> PiCliInfo:
     """Resolve the Pi CLI following the plan's priority order.
 
     ``cfg.algorithm["pi_cli"]`` (explicit path) and ``FRONTIER_PI_CLI`` env
     override everything.  An explicit path that does not exist or is too old
-    raises ``PiCliError`` (no silent fallback to a different Pi build).
+    raises ``PiCliError`` (no silent fallback to a different Pi build).  When
+    ``prefer_codemode`` is true and no explicit path was set, a global install
+    at ``>= CODEMODE_VERSION`` (1.10.0) takes precedence over an older repo
+    ``node_modules`` pin so built-in codemode can activate.
     """
     repo_root = Path(repo_root)
     explicit = _cfg_value(cfg, ("algorithm", "pi_cli"), _MISSING)
@@ -331,13 +340,12 @@ def resolve_pi_cli(cfg: Any, repo_root: Path | str, *, check_version: bool = Tru
         search.append((f"{label} ({root})", root / PACKAGE_NAME))
 
     too_old: PiCliError | None = None
+    first_valid: PiCliInfo | None = None
     for index, (source, candidate) in enumerate(search):
         is_explicit = index < explicit_count and not source.startswith("repo node_modules")
         try:
             info = _candidate_from_path(candidate, source)
         except PiCliError:
-            if is_explicit:
-                raise
             raise
         if info is None:
             if is_explicit:
@@ -351,7 +359,12 @@ def resolve_pi_cli(cfg: Any, repo_root: Path | str, *, check_version: bool = Tru
             if too_old is None:
                 too_old = error
             continue
-        return info
+        if not prefer_codemode or is_explicit or info.at_least(CODEMODE_VERSION):
+            return info
+        if first_valid is None:
+            first_valid = info
+    if first_valid is not None:
+        return first_valid
     if too_old is not None:
         raise too_old
     raise PiCliError(

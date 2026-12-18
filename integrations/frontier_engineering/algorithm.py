@@ -152,10 +152,11 @@ class CognitiveHarnessAlgorithm(Algorithm):
         context_parts: list[str] = []
         if task.NAME == "unified":
             from frontier_eval.tasks.unified.spec import load_unified_task_spec
+            from .eval_state import find_task_doc
 
             spec = load_unified_task_spec(task_cfg=self.cfg.task, repo_root=self.repo_root)
-            task_doc = spec.benchmark_dir / "Task.md"
-            if task_doc.is_file():
+            task_doc = find_task_doc(spec.benchmark_dir)
+            if task_doc is not None and task_doc.is_file():
                 context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
             if spec.constraints_text:
                 context_parts.append(spec.constraints_text[:3000])
@@ -164,8 +165,10 @@ class CognitiveHarnessAlgorithm(Algorithm):
                 if allowed.is_file() and allowed != initial and allowed.suffix.lower() in {".md", ".txt"}:
                     context_parts.append(f"[{relative}]\n{allowed.read_text(encoding='utf-8')[:4000]}")
         else:
-            task_doc = initial.parent.parent / "Task.md"
-            if task_doc.is_file():
+            from .eval_state import find_task_doc
+
+            task_doc = find_task_doc(initial.parent.parent)
+            if task_doc is not None and task_doc.is_file():
                 context_parts.append(task_doc.read_text(encoding="utf-8")[:12000])
         context = "\n\n".join(context_parts)[:24000]
         iterations = max(0, int(self.cfg.algorithm.iterations))

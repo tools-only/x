@@ -16,6 +16,7 @@ import asyncio
 import difflib
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -51,6 +52,7 @@ DEFAULTS: dict[str, Any] = {
     "plateau_switch_after": 2,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
+    "max_wall_seconds": None,
 }
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
@@ -84,6 +86,23 @@ def _extract_rpc_outcome(events: list[dict[str, Any]]) -> tuple[dict[str, Any] |
             if isinstance(stop_info, dict):
                 early_stop = stop_info
     return action, action_id, early_stop
+
+
+def _extract_blocked_duplicate_path(events: list[dict[str, Any]]) -> str | None:
+    """If the turn aborted/ended after submit_candidate was blocked as duplicate_submission, return its path."""
+    for event in reversed(events):
+        if event.get("type") != "tool_execution_end" or event.get("toolName") != "submit_candidate":
+            continue
+        if not event.get("isError"):
+            continue
+        result = event.get("result") if isinstance(event.get("result"), dict) else {}
+        content = result.get("content") if isinstance(result.get("content"), list) else []
+        text = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        if "duplicate_submission" in text:
+            args = event.get("args") if isinstance(event.get("args"), dict) else {}
+            raw_path = args.get("path")
+            return str(raw_path).strip() if isinstance(raw_path, str) and raw_path.strip() else ""
+    return None
 
 
 def _sha256_text(text: str) -> str:
@@ -581,8 +600,10 @@ class CognitivePiAlgorithm(Algorithm):
             "do not search the filesystem outside the workspace."
         )
         batching_line = (
-            "Use codemode to batch multiple tool calls in one turn (e.g. Promise.allSettled over read/edit/bash/consult; "
-            "nested calls do not spend extra unit turns) or combine multi-step checks into one bash/Python script."
+            "Use `codemode` to batch multiple tools in one turn (JS async body, e.g. "
+            "`const [a, b] = await Promise.all([tools.read({path: '" + target_name + "'}), tools.bash({command: '...'})]); return {a, b}`; "
+            "nested calls do not spend extra unit turns), then call `submit_candidate` separately as the final tool call; "
+            "or combine multi-step checks into one bash/Python script."
             if codemode_active else
             "Batch related inspection, multi-variant local benchmarks, or edit-and-verify steps into a single bash/Python script "
             "rather than spending separate turns on tiny commands."
@@ -620,7 +641,8 @@ class CognitivePiAlgorithm(Algorithm):
                       history_row: dict[str, Any] | None, options: dict[str, Any],
                       history_rows: list[dict[str, Any]] | None = None,
                       iteration: int = 0, iterations: int = 1,
-                      staged_files: list[str] | None = None) -> dict[str, str]:
+                      staged_files: list[str] | None = None,
+                      codemode_active: bool | None = None) -> dict[str, str]:
         status = tracker.status()
         feedback = dict(tracker.best_metrics or {})
         if history_row:
@@ -675,7 +697,7 @@ class CognitivePiAlgorithm(Algorithm):
             "advisory_trials": bool(options["advisory_trials"]),
             "trial_window": int(options["trial_window"]),
             "enable_python_tool": bool(options["enable_python_tool"]),
-            "enable_codemode": bool(options["enable_codemode"]),
+            "enable_codemode": bool(options["enable_codemode"]) if codemode_active is None else bool(codemode_active),
             "enable_consult": True,
             "public_metrics": dict(tracker.best_metrics or {}),
             "evaluated_history": "",
@@ -703,13 +725,14 @@ class CognitivePiAlgorithm(Algorithm):
         return {"valid": valid,
                 "score": score, "baseline": metrics.get("baseline_score", metrics.get("baseline")),
                 "evaluation_source": "frontier_evaluator",
-                "outcome": None if valid else "validation",
+                "outcome": None if valid else "evaluator",
                 "decision": "evaluated" if valid else "invalid_candidate",
                 "diagnostic": metrics.get("validation_diagnostic") or metrics.get("diagnostic") or "",
                 "metrics": {**metrics, "elapsed_s": elapsed},
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
 
-    def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None) -> dict[str, Any]:
+    def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None,
+                     *, no_progress_streak: int | None = None) -> dict[str, Any]:
         valid = bool(entry.get("valid"))
         decision = str(entry.get("decision") or "")
         improved = bool(entry.get("improved")) or decision in ("accepted", "confirmed")
@@ -731,6 +754,8 @@ class CognitivePiAlgorithm(Algorithm):
                 "sha256": sha256, "summary": summary, "diagnostic": diagnostic,
                 "elapsed_ms": round(elapsed * 1000.0, 1), "metrics": dict(entry.get("metrics") or {}),
                 "episode_complete": True, "run_complete": False, "final": False}
+        if no_progress_streak is not None:
+            receipt["no_progress_streak"] = int(no_progress_streak)
         if iteration is not None:
             receipt["iteration"] = iteration
         for extra_key in ("code_bytes", "diff_added", "diff_removed"):
@@ -785,7 +810,7 @@ class CognitivePiAlgorithm(Algorithm):
         try:
             bundle = extract_task_bundle(self.cfg, Path(self.repo_root), workspace_target_name=target_name)
             stage_workspace(bundle, workspace, target_name=target_name)
-            task_text = bundle.files.get("Task.md", b"").decode("utf-8", "replace")
+            task_text = bundle.task_doc_bytes.decode("utf-8", "replace")
             if getattr(bundle, "constraints_text", ""):
                 task_text += "\n\n" + bundle.constraints_text
         except Exception as error:  # noqa: BLE001 - retain the initial-program fallback
@@ -799,7 +824,8 @@ class CognitivePiAlgorithm(Algorithm):
 
         options = {key: self._option(key) for key in DEFAULTS}
         iterations = max(1, int(self.cfg.algorithm.get("iterations") or 3))
-        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds") or 3600)
+        configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
+        wall_limit = math.inf if configured_wall is None else float(configured_wall)
         call_limit = int(self.cfg.algorithm.get("max_model_calls") or 500)
         model = str(self.cfg.llm.model)
         selection = "best"
@@ -828,7 +854,8 @@ class CognitivePiAlgorithm(Algorithm):
         started = time.monotonic()
         proxy = StreamingBudgetProxy(
             upstream_base=str(self.cfg.llm.api_base), api_key=str(self.cfg.llm.api_key),
-            max_model_calls=call_limit, deadline=started + wall_limit)
+            max_model_calls=call_limit,
+            deadline=(started + wall_limit) if math.isfinite(wall_limit) else None)
         proxy.start()
         kernel: Any = None
         isolated: Any = None
@@ -841,6 +868,12 @@ class CognitivePiAlgorithm(Algorithm):
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
                                                       encoding="utf-8")
 
+            from .pi_launcher import CODEMODE_VERSION
+
+            cli = resolve_pi_cli(
+                self.cfg, Path(self.repo_root), prefer_codemode=bool(options["enable_codemode"]),
+            )
+            codemode_active = bool(options["enable_codemode"]) and cli.at_least(CODEMODE_VERSION)
             staged_files = self._list_staged_files(task_files)
             latest_runtime_env: dict[str, str] = {}
 
@@ -853,20 +886,15 @@ class CognitivePiAlgorithm(Algorithm):
                     target_name=target_name, task_text=task_text, tracker=tracker, parent=parent,
                     history_row=history_row, options=options, history_rows=rows,
                     iteration=iteration, iterations=iterations, staged_files=staged_files,
+                    codemode_active=codemode_active,
                 )
 
-            codemode_active = False
-
             def launch() -> Any:
-                nonlocal kernel, isolated, codemode_active
+                nonlocal kernel, isolated
                 if isolated is None:
-                    from .pi_launcher import CODEMODE_VERSION
-
-                    cli = resolve_pi_cli(self.cfg, Path(self.repo_root))
-                    codemode_active = bool(options["enable_codemode"]) and cli.at_least(CODEMODE_VERSION)
                     base = pi_base_command(cli, state_dir=state_dir, extension_path=EXTENSION_PATH,
                                            provider=PROVIDER, model=model, cfg=self.cfg,
-                                           enable_codemode=bool(options["enable_codemode"]))
+                                           enable_codemode=codemode_active)
                     isolated = build_isolated_command(
                         base, cli_info=cli, repo_root=Path(self.repo_root), workspace_dir=workspace,
                         state_dir=state_dir, agent_dir=agent_dir, config_path=config_path,
@@ -1001,7 +1029,10 @@ class CognitivePiAlgorithm(Algorithm):
                     # last pending receipt at this unit's even sequence so its settlement lands.
                     replay = pending_receipt
                     if replay is None and history_rows:
-                        replay = self._receipt_for(history_rows[-1] or {}, "", iteration - 1)
+                        replay = self._receipt_for(
+                            history_rows[-1] or {}, "", iteration - 1,
+                            no_progress_streak=tracker.no_progress_streak,
+                        )
                     if replay is not None and iteration > 1:
                         replay = {**replay, "iteration": iteration}
                         sync = emit_receipt(replay, iteration=iteration)
@@ -1017,10 +1048,13 @@ class CognitivePiAlgorithm(Algorithm):
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None
+                turn_events: list[dict[str, Any]] = []
+                retry_events: list[dict[str, Any]] = []
                 try:
                     kernel.send("prompt", message=prompt, response_timeout=60.0)
+                    wait_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
                     turn_events = kernel.wait_for_agent_events(
-                        timeout=max(30.0, wall_limit - (time.monotonic() - started)),
+                        timeout=wait_budget,
                         watchdog=watchdog,
                         stop_after_progress_tools={"submit_candidate", "stop_search"},
                     )
@@ -1032,8 +1066,9 @@ class CognitivePiAlgorithm(Algorithm):
                                     + (" or call stop_search." if options["allow_agent_stop"] else "."),
                             response_timeout=60.0,
                         )
+                        retry_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
                         retry_events = kernel.wait_for_agent_events(
-                            timeout=max(30.0, wall_limit - (time.monotonic() - started)),
+                            timeout=retry_budget,
                             watchdog=watchdog,
                             stop_after_progress_tools={"submit_candidate", "stop_search"},
                         )
@@ -1067,14 +1102,40 @@ class CognitivePiAlgorithm(Algorithm):
                     tracker.finish("stop_search", str(early_stop.get("reason") or "agent_stopped"), completed=True)
                     break
                 if action is None:
-                    none_sync = emit_receipt({
-                        "status": "unknown", "summary": "turn ended without a submission",
-                        "valid": False, "improved": False, "episode_complete": True,
-                        "run_complete": False, "final": False, "iteration": iteration,
-                    }, iteration=iteration)
-                    apply_controls(none_sync)
-                    if none_sync.get("adapt_due"):
-                        self._complete_adapt(kernel, none_sync, iteration)
+                    blocked_dup_rel = _extract_blocked_duplicate_path([*turn_events, *retry_events])
+                    dup_file = (workspace / blocked_dup_rel) if blocked_dup_rel else workspace_target
+                    if blocked_dup_rel is not None and dup_file.is_file():
+                        dup_code = dup_file.read_text(encoding="utf-8", errors="replace")
+                        dup_sha = _sha256_text(dup_code)
+                        candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
+                        candidate_path.write_text(dup_code, encoding="utf-8")
+                        record = {"sha256": dup_sha, "candidate_path": str(candidate_path),
+                                  "candidate": str(candidate_path), "parent": parent.get("parent")}
+                        plan = tracker.note_submission(record)
+                        entry = self._skip_entry(iteration, plan, record, candidate_path)
+                        history_rows.append(entry)
+                        dup_sync = emit_receipt({
+                            "status": "rejected", "duplicate": True,
+                            "no_progress_streak": tracker.no_progress_streak,
+                            "summary": str(plan.get("reason") or "duplicate_submission"),
+                            "decision": entry["decision"], "valid": False,
+                            "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
+                            "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
+                            "final": False, "iteration": iteration,
+                        }, iteration=iteration)
+                        pending_receipt = None
+                        apply_controls(dup_sync)
+                        if dup_sync.get("adapt_due") and not tracker.stop_reason:
+                            self._complete_adapt(kernel, dup_sync, iteration)
+                    else:
+                        none_sync = emit_receipt({
+                            "status": "unknown", "summary": "turn ended without a submission",
+                            "valid": False, "improved": False, "episode_complete": True,
+                            "run_complete": False, "final": False, "iteration": iteration,
+                        }, iteration=iteration)
+                        apply_controls(none_sync)
+                        if none_sync.get("adapt_due"):
+                            self._complete_adapt(kernel, none_sync, iteration)
                 else:
                     current_sha = _sha256_text(action["code"])
                     candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
@@ -1099,7 +1160,10 @@ class CognitivePiAlgorithm(Algorithm):
                             entry["diff_added"] = diff_added
                             entry["diff_removed"] = diff_removed
                             history_rows.append(entry)
-                        receipt = self._receipt_for(entry or {}, current_sha, iteration)
+                        receipt = self._receipt_for(
+                            entry or {}, current_sha, iteration,
+                            no_progress_streak=tracker.no_progress_streak,
+                        )
                         if action_id:
                             receipt["action_id"] = action_id
                         pending_retest = tracker.pending_retest()
@@ -1109,7 +1173,9 @@ class CognitivePiAlgorithm(Algorithm):
                     else:
                         entry = self._skip_entry(iteration, plan, record, candidate_path)
                         history_rows.append(entry)
-                        receipt = {"status": "unknown", "summary": str(plan.get("reason") or "duplicate"),
+                        receipt = {"status": "rejected", "duplicate": True,
+                                   "no_progress_streak": tracker.no_progress_streak,
+                                   "summary": str(plan.get("reason") or "duplicate"),
                                    "decision": entry["decision"], "valid": False,
                                    "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                                    "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
@@ -1122,8 +1188,7 @@ class CognitivePiAlgorithm(Algorithm):
                     # unit: queue the receipt to replay at the next unit's even sequence.
                     pending_receipt = receipt if sync.get("fresh") else None
                     apply_controls(sync)
-                    evaluated_now = plan.get("action") == "evaluate"
-                    if sync.get("adapt_due") and evaluated_now:
+                    if sync.get("adapt_due") and not tracker.stop_reason:
                         self._complete_adapt(kernel, sync, iteration)
                 calls_now = int(getattr(proxy, "calls", 0))
                 proxy_usages = list(getattr(proxy, "usage", []))
@@ -1179,6 +1244,7 @@ class CognitivePiAlgorithm(Algorithm):
             "score": None,
             "relative_score": None,
             "improved": False,
+            "no_progress_streak": (plan.get("record") or {}).get("no_progress_streak"),
         }
 
 

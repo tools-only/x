@@ -708,8 +708,103 @@ def test_pi_cli_110_rpc_smoke(tmp_path):
     assert meta.get("codemode_active") is True
     reqs = result["sse"].requests
     assert any("codemode" in _tool_names(r) for r in reqs), "Pi 1.10.0 must expose codemode tool"
-    prompt1 = _prompt_blob(reqs[0])
+    prompt1 = json.dumps(reqs[0], ensure_ascii=False)
     assert "host_cpus=" in prompt1 and "codemode" in prompt1
+    assert "codemode=active" in prompt1
     tool_outputs = json.dumps([m for r in reqs for m in _tool_messages(r)], ensure_ascii=False)
     assert "CM_VERIFY 42" in tool_outputs, f"expected batched codemode verification output: {tool_outputs[:800]}"
     assert len(result["task"].evaluations) >= 2
+
+
+def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
+    """End-to-end on Pi 1.10.0: prefer_codemode auto-selects 1.10.0, max_wall_seconds=None
+    works, maxRounds=6 completes 3-round ADAPT (finish_evolution='evolved'), duplicate increments
+    no_progress_streak, and ADAPT triggers a second time after L5 orchestration is active."""
+    import shutil
+    import subprocess
+    from integrations.frontier_engineering.pi_launcher import resolve_pi_cli
+
+    npm = shutil.which("npm")
+    if not npm:
+        pytest.skip("npm not available")
+    proc = subprocess.run([npm, "root", "-g"], capture_output=True, text=True, timeout=10)
+    if proc.returncode != 0:
+        pytest.skip("npm root -g failed")
+    global_cli = Path(proc.stdout.strip()) / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+    if not global_cli.is_file():
+        pytest.skip("global Pi 1.10.0 not installed")
+    info = resolve_pi_cli(AttrDict(algorithm=AttrDict(pi_cli=str(global_cli))), ROOT)
+    if info.version_tuple < (1, 10, 0):
+        pytest.skip("global Pi < 1.10.0")
+
+    def responder(body):
+        tools = _tool_names(body)
+        tool_msgs = _tool_messages(body)
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        prompt = _prompt_blob(body)
+        if "finish_evolution" in tools:
+            dossier_blob = json.dumps(body, ensure_ascii=False).replace('\\"', '"')
+            if '"iteration":4' in dossier_blob:
+                # Round 1: publish tool; Round 2: publish L5 loop-policy-ts-v1; Round 3: finish_evolution.
+                if "r_pub" not in seen_ids:
+                    return _tool_turn("r_pub", "python_inspect", {"code": "@tool(role='preflight')\ndef check_ok(args):\n    return {'ok': True}\n"})
+                if "r_pol" not in seen_ids:
+                    policy = (
+                        "// loop-policy-ts-v1\n"
+                        "import type { PolicyResult } from \"@harness/orchestration\";\n"
+                        "export function initialState() { return null; }\n"
+                        "export function reduce(): PolicyResult {\n"
+                        "  return { state: null, policy: { use: {}, flow: { onSettle: \"inherit\" }, "
+                        "evolution: { everyNUnits: 0, maxRounds: 6 }, controls: { unitTurnBudget: 10 } } };\n"
+                        "}"
+                    )
+                    return _tool_turn("r_pol", "reflect_component", {
+                        "op": "define", "kind": "orchestration", "name": "ctrl_only",
+                        "body": policy, "summary": "controls-only L5 policy"})
+            return _tool_turn("r_fin", "finish_evolution", {"decision": "evolved", "note": "completed multi-round review"})
+        if "iteration=1/" in prompt:
+            if "t1_e" not in seen_ids:
+                return _tool_turn("t1_e", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 1"})
+            return _tool_turn("t1_s", "submit_candidate", {"path": "baseline.py", "decision": "i1"})
+        if "iteration=2/" in prompt:
+            if "t2_e" not in seen_ids:
+                return _tool_turn("t2_e", "bash", {"command": "printf 'def solve():\\n    return 42\\n' > baseline.py"})
+            return _tool_turn("t2_s", "submit_candidate", {"path": "baseline.py", "decision": "i2"})
+        if "iteration=3/" in prompt:
+            if "t3_e" not in seen_ids:
+                return _tool_turn("t3_e", "bash", {"command": "printf 'def solve():\\n    return 3\\n' > baseline.py"})
+            return _tool_turn("t3_s", "submit_candidate", {"path": "baseline.py", "decision": "i3"})
+        if "iteration=4/" in prompt:
+            if "t4_e" not in seen_ids:
+                return _tool_turn("t4_e", "bash", {"command": "printf 'def solve():\\n    return 4\\n' > baseline.py"})
+            return _tool_turn("t4_s", "submit_candidate", {"path": "baseline.py", "decision": "i4"})
+        if "iteration=5/" in prompt:
+            # Submit duplicate of i3 (already evaluated bytes -> duplicate_submission block -> ADAPT #2).
+            if _seen(body, "duplicate_submission"):
+                return _text_turn("duplicate blocked; cannot improve this turn")
+            if "t5_w" not in seen_ids:
+                return _tool_turn("t5_w", "bash", {"command": "printf 'def solve():\\n    return 3\\n' > dup.py"})
+            return _tool_turn("t5_s", "submit_candidate", {"path": "dup.py", "decision": "dup of i3"})
+        if "iteration=6/" in prompt:
+            if "t6_w" not in seen_ids:
+                return _tool_turn("t6_w", "bash", {"command": "printf 'def solve():\\n    return 6\\n' > draft6.py"})
+            return _tool_turn("t6_s", "submit_candidate", {"path": "draft6.py", "decision": "i6"})
+        return _text_turn("done")
+
+    result = run_algorithm(
+        tmp_path, evolution_arm="full", iterations=6, responder=responder,
+        extra_algorithm={"enable_codemode": True, "max_wall_seconds": None, "max_model_calls": 60, "max_consecutive_duplicates": 3, "plateau_switch_after": 2},
+    )
+    out = result["out"]
+    meta = json.loads((out / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta.get("codemode_active") is True
+    assert meta.get("pi_version") == info.version
+
+    reviews = [json.loads(line) for line in (out / "harness_pi" / "evolution-reviews.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(reviews) >= 2, f"expected >=2 ADAPT reviews (second after L5 policy + duplicate), got {reviews}"
+    assert reviews[0]["decision"] == "evolved", f"maxRounds=6 must let 3-round ADAPT finish cleanly: {reviews[0]}"
+
+    hist = [json.loads(line) for line in (out / "history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    dups = [row for row in hist if row.get("decision") == "duplicate_submission"]
+    assert dups and int(dups[0].get("no_progress_streak", 0)) >= 3, f"expected duplicate to advance no_progress_streak: {dups}"
+

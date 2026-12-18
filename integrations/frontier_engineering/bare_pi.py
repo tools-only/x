@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -37,18 +38,19 @@ class BarePiAlgorithm(Algorithm):
         initial_hash = hashlib.sha256(target.read_bytes()).hexdigest()
         paired_evaluation = bool(self.cfg.algorithm.get("paired_evaluation", False))
         task_text = ""
+        from .eval_state import find_task_doc
         if task.NAME == "unified":
             from frontier_eval.tasks.unified.spec import load_unified_task_spec
 
             spec = load_unified_task_spec(task_cfg=self.cfg.task, repo_root=self.repo_root)
-            source = spec.benchmark_dir / "Task.md"
-            if source.is_file():
+            source = find_task_doc(spec.benchmark_dir)
+            if source is not None and source.is_file():
                 task_text = source.read_text(encoding="utf-8")[:12000]
             if spec.constraints_text:
                 task_text += "\n" + spec.constraints_text[:3000]
         else:
-            source = initial.parent.parent / "Task.md"
-            if source.is_file():
+            source = find_task_doc(initial.parent.parent)
+            if source is not None and source.is_file():
                 task_text = source.read_text(encoding="utf-8")[:12000]
 
         key = str(self.cfg.llm.api_key or "")
@@ -61,12 +63,13 @@ class BarePiAlgorithm(Algorithm):
         if iterations and (not package.is_file() or json.loads(package.read_text())["version"] != "0.87.0"):
             raise RuntimeError("bare Pi requires the pinned 0.87.0 CLI; set algorithm.pi_cli to the local installation")
         call_limit = int(self.cfg.algorithm.get("max_model_calls", iterations * 2))
-        wall_limit = float(self.cfg.algorithm.get("max_wall_seconds", 240))
+        raw_wall = self.cfg.algorithm.get("max_wall_seconds", 240) if "max_wall_seconds" in self.cfg.algorithm else 240
+        wall_limit = math.inf if raw_wall is None else float(raw_wall)
         if wall_limit <= 0 or call_limit < 0:
             raise ValueError("invalid bare Pi budget")
         gateway = str(self.cfg.llm.api_base).rstrip("/")
         counters: dict[str, object] = {"calls": 0, "usage": [], "rejected": 0, "failures": 0}
-        deadline = time.monotonic() + wall_limit
+        deadline = time.monotonic() + wall_limit if math.isfinite(wall_limit) else math.inf
         lock = threading.Lock()
 
         class Proxy(BaseHTTPRequestHandler):

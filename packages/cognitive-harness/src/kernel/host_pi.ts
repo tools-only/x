@@ -70,6 +70,8 @@ export type PiWorkspacePolicy = {
   localVerificationTools?: string[];
   /** 是否注册内置 python 持久工具，默认 true。 */
   enablePythonTool?: boolean;
+  /** 是否在本次会话启用了 Pi codemode 批处理工具。 */
+  codemodeActive?: boolean;
   pythonCwd?: string;
   pythonTimeoutMs?: number;
   /** 是否注册原有仅限 .md 的 work 工具，默认 true；启用原生 read/write/edit 时设为 false。 */
@@ -289,6 +291,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const controls = values.controls ?? policy?.controls;
     return controls && typeof controls === "object" && !Array.isArray(controls) ? controls as PolicyControls : undefined;
   };
+  const hasDeclarativeAdaptSchedule = (body: string): boolean => {
+    const trimmed = body.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const values = JSON.parse(trimmed) as Record<string, unknown>;
+        return Object.hasOwn(values, "adapt_every") || Object.hasOwn(values, "adapt_on_failure");
+      } catch {
+        return false;
+      }
+    }
+    return body.split(/\r?\n/).some(line => /^adapt_(?:every|on_failure)\s*:/.test(line));
+  };
   let pendingEvolution: { sequence: number; task: Record<string, unknown>; receipt: unknown; components: unknown[]; recent: unknown[]; loop?: CompiledLoopGraph; policy: ReviewPolicy } | undefined;
   // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
   const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
@@ -378,6 +392,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
+      ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
   const unitEconomicsLine = () => {
@@ -663,10 +678,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(latestRole) + "\n", { flag: "a" });
     }
   };
-  const runPendingEvolution = async (ctx: any) => {
+  const runPendingEvolution = async (ctx: any): Promise<{ ok: boolean; error?: string }> => {
     const boundary = pendingEvolution;
     pendingEvolution = undefined;
-    if (!boundary || !ctx?.modelRegistry?.streamSimple || !ctx?.model) return;
+    if (!boundary) return { ok: false, error: "no pending evolution boundary" };
+    if (!ctx?.modelRegistry?.streamSimple || !ctx?.model) {
+      const error = "missing model or modelRegistry.streamSimple for ADAPT";
+      writeFileSync(resolve(root, "evolution.jsonl"), JSON.stringify({ boundary_sequence: boundary.sequence, type: "error", error }) + "\n", { flag: "a" });
+      writeFileSync(reviewsPath, JSON.stringify({ sequence: boundary.sequence, decision: "error", error }) + "\n", { flag: "a" });
+      return { ok: false, error };
+    }
     const auditModel = ctx.model;
     const trace = resolve(root, "evolution.jsonl");
     const record = (item: Record<string, unknown>) => {
@@ -864,6 +885,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
     writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({ sequence: boundary.sequence, ...review, changed_components: changedComponents }));
     writeFileSync(reviewsPath, JSON.stringify({ sequence: boundary.sequence, elapsed_ms: Date.now() - started, ...review }) + "\n", { flag: "a" });
+    return { ok: true };
   };
   const restorePythonState = async () => {
     if (!kernelEnabled() || python.alive || !syncedSequence) return false;
@@ -1155,8 +1177,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       if (event.type === "receipt") {
         const receipt = event.receipt ?? event;
+        const isUncommittedDuplicate = Boolean((receipt as { duplicate?: unknown }).duplicate) && !receipt.action_id && !pendingAction;
         const proposal = [...completedActions.values()].find(item => item.id === receipt.action_id);
-        if (!proposal && (pendingAction || receipt.status !== "unknown")) throw new Error("receipt does not match a submitted proposal");
+        if (!proposal && (pendingAction || (receipt.status !== "unknown" && !isUncommittedDuplicate))) throw new Error("receipt does not match a submitted proposal");
         if (pendingAction && receipt.action_id !== pendingAction.id) throw new Error("receipt does not match the pending proposal");
         if (!["executed", "rejected", "environment_error", "unknown"].includes(receipt.status)) throw new Error("unknown receipt status");
         if (receipt.status === "executed" && proposal) {
@@ -1306,153 +1329,177 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (settledTrial && settledTrial.status !== "trial") recordProcess({ type: "orchestration_trial", verdict: settledTrial.status,
           kind: settledTrial.kind, name: settledTrial.name, version: settledTrial.version });
         const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
+        const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
         let scheduledRounds: number | undefined;
-        reviewBoundary++;
+        let due = false;
         if (!settled) {
           recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
-        } else if (orchestration && isWorkflowSource(orchestration.body)) {
-          try {
-            let wfEvolve = false;
-            await system.runWorkflow("afterSettle", {
-              outcome: {
-                unitId: system.continuity.snapshot().unitId,
-                valid: !failed && !contradicted,
-                score: typeof receipt.score === "number" ? receipt.score : null,
-                summary: String(receipt.status ?? ""),
-              },
-              handlers: {
-                runTool: async ({ name, args }) => {
-                  const tool = components.current("tool", name);
-                  if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
-                  const checked = !kernelEnabled()
-                    ? await pythonSubprocessInvoke(tool.name, tool.body, args)
-                    : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
-                      async () => ({ error: "host access disabled during workflow check" }))).result;
-                  return checked.error ? { ok: false, error: checked.error } : { ok: true, value: checked.value };
-                },
-                runAgent: async opts => {
-                  if (!prime[3]) return { ok: false, error: "consult requires P4" };
-                  try {
-                    const ans = await consult(opts.name, opts.question, undefined, consultContext, {
-                      memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                    });
-                    return { ok: true, value: { answer: ans } };
-                  } catch (err) {
-                    return { ok: false, error: String(err) };
-                  }
-                },
-                evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
-              },
-            });
-            scheduledRounds = wfEvolve ? 1 : 0;
-          } catch (error) {
-            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
-          }
-        } else if (orchestration && isExecutablePolicy(orchestration.body)) {
-          try {
-            const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
-              kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
-            const reviews = records(reviewsPath);
-            const checks = records(resolve(root, "memory-checks.jsonl"));
-            const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
-            const view: LoopView = { level: 0, pass: reviewBoundary, unitIndex: reviewBoundary,
-              lastPass: { failures: Number(failed), no_progress: false, new_states: 0, completed: Boolean(receipt.run_complete) },
-              budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 }, components: refs, outputs: {},
-              cadenceFacts: { reviewsCompleted: reviews.length,
-                consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0 ? reviews.length : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
-                consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
-                openUncheckedFindings: 0, noProgressStreak },
-              domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
-                digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))) } };
-            const evaluated = await system.evaluatePolicy({ kind: "unit_closed", id: sequence,
-              signals: [...(failed ? ["invalid" as const] : []), ...(contradicted ? ["contradiction" as const] : [])] },
-              { source: orchestration, view, bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
-                maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
-            activePolicy = evaluated.effective;
-            scheduledRounds = evaluated.reviewRounds;
-            system.control.setControls(activePolicy.controls);
-            const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
-            options.validateControls?.(activePolicy.controls ?? {});
-            const evolution = activePolicy.evolution;
-            if (evolution) {
-              policy.adapt_every = evolution.everyNUnits ?? policy.adapt_every;
-              policy.adapt_rounds = evolution.maxRounds ?? scheduledRounds ?? policy.adapt_rounds;
-              policy.adapt_on_failure = evolution.onEvents?.includes("invalid") ?? policy.adapt_on_failure;
-            }
-            if (mode === "EXPLORE" || mode === "VERIFY" || mode === "EXPLOIT" || mode === "REFRAME") {
-              if (loop?.phases.includes(mode)) loop = { ...loop, phase: mode };
-              recordProcess({ type: "domain_mode", mode, component: orchestration.name });
-            }
-          } catch (error) {
-            activePolicy = undefined;
-            system.control.setControls(undefined);
-            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
-          }
-        } else if (orchestration) {
-          // Declarative orchestration body: reviewPolicy() parsed adapt_* fields above; carry its
-          // optional policy.controls (e.g. unitTurnBudget) into the same control surface the
-          // executable branch uses, so ADAPT-published controls take effect next iteration.
-          activePolicy = undefined;
-          const declared = declarativeControls(orchestration.body);
-          try {
-            options.validateControls?.(declared ?? {});
-            system.control.setControls(declared);
-            if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
-          } catch (error) {
-            system.control.setControls(undefined);
-            recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
-          }
         } else {
-          activePolicy = undefined;
-          system.control.setControls(undefined);
-          const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-          if (defaultEvo?.mode === "on_events" && settled) {
+          reviewBoundary++;
+          const receiptStreak = (receipt as { no_progress_streak?: unknown }).no_progress_streak;
+          const isDuplicate = Boolean((receipt as { duplicate?: unknown }).duplicate || (receipt as { decision?: unknown }).decision === "duplicate_submission");
+          const invalidSignal = !isDuplicate && (failed || settledStatus === "rejected" || settledStatus === "environment_error");
+          const scoreOf = (item: unknown) => {
+            const value = (item as { score?: unknown } | undefined)?.score;
+            return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+          };
+          const score = scoreOf(receipt);
+          const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
+          const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
+          // Prefer the receipt's own `improved` verdict when it carries one:
+          // a plain score comparison treats the first executed candidate as "improved" even when
+          // it only matched the baseline, which would swallow the first no_progress event.
+          const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
+            ? (receipt as { improved?: boolean }).improved === true
+            : score !== undefined && (previousBest === undefined || score > previousBest);
+          const improved = settledStatus === "executed" && verdictImproved;
+          noProgressStreak = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
+            ? Math.floor(receiptStreak)
+            : improved ? 0 : noProgressStreak + 1;
+          if (defaultEvo?.mode === "on_events") {
             const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
-            const scoreOf = (item: unknown) => {
-              const value = (item as { score?: unknown } | undefined)?.score;
-              return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-            };
-            const score = scoreOf(receipt);
-            const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
-            const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
-            // Prefer the receipt's own `improved` verdict when it carries one:
-            // a plain score comparison treats the first executed candidate as "improved" even when
-            // it only matched the baseline, which would swallow the first no_progress event.
-            const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
-              ? (receipt as { improved?: boolean }).improved === true
-              : score !== undefined && (previousBest === undefined || score > previousBest);
-            const improved = settledStatus === "executed" && verdictImproved;
-            // An executed non-improving unit is `no_progress`, never `invalid`; only a non-executed
-            // settlement (rejected / environment_error) counts as the invalid signal.
-            const invalidSignal = failed || settledStatus === "rejected" || settledStatus === "environment_error";
-            const streakNow = invalidSignal ? 0
-              : improved ? 0
-              : settledStatus === "executed" ? noProgressStreak + 1 : noProgressStreak;
-            noProgressStreak = streakNow;
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
             const milestoneEveryN = Math.max(0, Number(defaultEvo.milestoneEveryN ?? 0) || 0);
             const milestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
-            const signal = improved ? "improved" : invalidSignal ? "invalid"
-              : streakNow >= minNoProgressStreak ? "no_progress" : undefined;
             const cooldown = typeof defaultEvo.noProgressCooldown === "number"
               ? Math.max(0, defaultEvo.noProgressCooldown)
               : defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
             const cooled = lastAdaptReviewBoundary < 0 || reviewBoundary - lastAdaptReviewBoundary >= cooldown;
-            const matchedSignals = [
-              ...(signal && onEvents.includes(signal) ? [signal] : []),
+            const immediateSignals = [
+              ...(invalidSignal && onEvents.includes("invalid") ? ["invalid"] : []),
+              ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
+              ...(improved && onEvents.includes("improved") ? ["improved"] : []),
               ...(milestoneDue ? ["milestone"] : []),
             ];
-            defaultEvolutionEvents = matchedSignals.length && cooled ? matchedSignals : [];
-            if (defaultEvolutionEvents.length && defaultEvo.maxRounds !== undefined) policy.adapt_rounds = defaultEvo.maxRounds;
+            const noProgressSignal = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
+              && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
+            defaultEvolutionEvents = [...immediateSignals, ...(noProgressSignal ? ["no_progress"] : [])];
+          } else {
+            defaultEvolutionEvents = [];
+          }
+          if (orchestration && isWorkflowSource(orchestration.body)) {
+            try {
+              let wfEvolve = false;
+              await system.runWorkflow("afterSettle", {
+                outcome: {
+                  unitId: system.continuity.snapshot().unitId,
+                  valid: !failed && !contradicted,
+                  score: typeof receipt.score === "number" ? receipt.score : null,
+                  summary: String(receipt.status ?? ""),
+                },
+                handlers: {
+                  runTool: async ({ name, args }) => {
+                    const tool = components.current("tool", name);
+                    if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
+                    const checked = !kernelEnabled()
+                      ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                      : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                        async () => ({ error: "host access disabled during workflow check" }))).result;
+                    return checked.error ? { ok: false, error: checked.error } : { ok: true, value: checked.value };
+                  },
+                  runAgent: async opts => {
+                    if (!prime[3]) return { ok: false, error: "consult requires P4" };
+                    try {
+                      const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                        memories: opts.memories, skills: opts.skills, tools: opts.tools,
+                      });
+                      return { ok: true, value: { answer: ans } };
+                    } catch (err) {
+                      return { ok: false, error: String(err) };
+                    }
+                  },
+                  evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
+                },
+              });
+              scheduledRounds = wfEvolve ? 1 : 0;
+            } catch (error) {
+              recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+            }
+          } else if (orchestration && isExecutablePolicy(orchestration.body)) {
+            try {
+              const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
+                kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
+              const reviews = records(reviewsPath);
+              const checks = records(resolve(root, "memory-checks.jsonl"));
+              const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
+              const view: LoopView = { level: 0, pass: reviewBoundary, unitIndex: reviewBoundary,
+                lastPass: { failures: Number(failed), no_progress: false, new_states: 0, completed: Boolean(receipt.run_complete) },
+                budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 }, components: refs, outputs: {},
+                cadenceFacts: { reviewsCompleted: reviews.length,
+                  consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0 ? reviews.length : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
+                  consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
+                  openUncheckedFindings: 0, noProgressStreak },
+                domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
+                  digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))) } };
+              const evaluated = await system.evaluatePolicy({ kind: "unit_closed", id: sequence,
+                signals: [...(failed ? ["invalid" as const] : []), ...(contradicted ? ["contradiction" as const] : [])] },
+                { source: orchestration, view, bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+                  maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
+              activePolicy = evaluated.effective;
+              scheduledRounds = evaluated.reviewRounds;
+              system.control.setControls(activePolicy.controls);
+              const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
+              options.validateControls?.(activePolicy.controls ?? {});
+              const evolution = activePolicy.evolution;
+              if (evolution) {
+                policy.adapt_every = evolution.everyNUnits ?? policy.adapt_every;
+                policy.adapt_rounds = evolution.maxRounds ?? scheduledRounds ?? policy.adapt_rounds;
+                policy.adapt_on_failure = evolution.onEvents?.includes("invalid") ?? policy.adapt_on_failure;
+              }
+              if (mode === "EXPLORE" || mode === "VERIFY" || mode === "EXPLOIT" || mode === "REFRAME") {
+                if (loop?.phases.includes(mode)) loop = { ...loop, phase: mode };
+                recordProcess({ type: "domain_mode", mode, component: orchestration.name });
+              }
+            } catch (error) {
+              activePolicy = undefined;
+              system.control.setControls(undefined);
+              recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+            }
+          } else if (orchestration) {
+            // Declarative orchestration body: reviewPolicy() parsed adapt_* fields above; carry its
+            // optional policy.controls (e.g. unitTurnBudget) into the same control surface the
+            // executable branch uses, so ADAPT-published controls take effect next iteration.
+            activePolicy = undefined;
+            const declared = declarativeControls(orchestration.body);
+            try {
+              options.validateControls?.(declared ?? {});
+              system.control.setControls(declared);
+              if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
+            } catch (error) {
+              system.control.setControls(undefined);
+              recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
+            }
+          } else {
+            activePolicy = undefined;
+            system.control.setControls(undefined);
+          }
+          if (!receipt.run_complete && options.evolutionEnabled) {
+            if (orchestration && isWorkflowSource(orchestration.body)) {
+              due = (scheduledRounds ?? 0) > 0;
+              if (due && (!policy.adapt_rounds || policy.adapt_rounds < 1)) policy.adapt_rounds = defaultEvo?.maxRounds ?? 6;
+            } else if (orchestration && isExecutablePolicy(orchestration.body)) {
+              if ((scheduledRounds ?? 0) > 0) due = true;
+              else if (activePolicy?.evolution?.everyNUnits === 0 && !activePolicy?.evolution?.onEvents?.length && defaultEvo?.mode === "on_events") {
+                due = defaultEvolutionEvents.length > 0;
+              }
+            } else if (orchestration) {
+              if (hasDeclarativeAdaptSchedule(orchestration.body)) {
+                due = (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0) || (policy.adapt_on_failure && failed);
+              } else if (defaultEvo?.mode === "on_events") {
+                due = defaultEvolutionEvents.length > 0;
+              } else {
+                due = (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0) || (policy.adapt_on_failure && failed);
+              }
+            } else if (defaultEvo?.mode === "on_events") {
+              due = defaultEvolutionEvents.length > 0;
+            } else {
+              due = (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0) || (policy.adapt_on_failure && failed);
+            }
+          }
+          if (due && policy.adapt_rounds <= 0 && defaultEvo?.maxRounds !== undefined) {
+            policy.adapt_rounds = defaultEvo.maxRounds;
           }
         }
-        const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
-        // eventDue is computed only by the on_events default-evolution branch above; keep it here so an orchestration branch never leaves a stale flag.
-        const eventDue = !orchestration && defaultEvo?.mode === "on_events" && defaultEvolutionEvents.length > 0;
-        const due = settled && !receipt.run_complete && options.evolutionEnabled && (
-          eventDue
-            || (defaultEvo?.mode !== "on_events" && (scheduledRounds !== undefined ? scheduledRounds > 0
-              : policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0 || policy.adapt_on_failure && failed)));
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due, settlement: settled ? settledStatus : `skipped:${settledStatus}`,
         };
@@ -1486,9 +1533,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.registerCommand?.("_cognitive_adapt", {
     description: "Review a completed public episode before the next task input.",
     handler: async (_args: string, ctx: any) => {
-      try { await runPendingEvolution(ctx);
-        writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: true })); }
-      catch (error) { writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: false, error: String(error) })); }
+      try {
+        const outcome = await runPendingEvolution(ctx);
+        writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify(outcome));
+      } catch (error) {
+        writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: false, error: String(error) }));
+      }
     },
   });
 

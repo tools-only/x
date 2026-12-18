@@ -552,6 +552,21 @@ def _safe_resolve_relative(benchmark_dir: Path, relative: str, authorized: list[
     return candidate
 
 
+def find_task_doc(directory: Path | str) -> Path | None:
+    """Return ``Task.md`` / ``TASK.md`` / ``task.md`` inside *directory* with its real filename."""
+    base = Path(directory)
+    if not base.is_dir():
+        return None
+    by_name = {entry.name: entry for entry in base.iterdir() if entry.is_file()}
+    for name in ("Task.md", "TASK.md", "task.md"):
+        if name in by_name:
+            return by_name[name]
+    for name in sorted(by_name):
+        if name.lower() == "task.md":
+            return by_name[name]
+    return None
+
+
 @dataclass
 class TaskBundle:
     benchmark_dir: Path
@@ -559,6 +574,16 @@ class TaskBundle:
     constraints_text: str
     summarize_task_md: str
     target_name: str
+    task_doc_name: str = "Task.md"
+
+    @property
+    def task_doc_bytes(self) -> bytes:
+        if self.task_doc_name in self.files:
+            return self.files[self.task_doc_name]
+        for rel, data in self.files.items():
+            if Path(rel).name.lower() == "task.md":
+                return data
+        return b""
 
     @property
     def manifest(self) -> list[dict[str, Any]]:
@@ -581,34 +606,49 @@ def extract_task_bundle(cfg: Any, repo_root: Path | str, *, workspace_target_nam
         raise TaskBundleError(f"benchmark_dir is not a directory: {benchmark_dir}")
     agent_files = [str(item) for item in (getattr(spec, "agent_files", None) or [])]
     relative_files = list(agent_files)
-    if "Task.md" not in [item.replace("\\", "/") for item in relative_files]:
-        relative_files.insert(0, "Task.md")
-    # Task.md is always the root entry; other files must be authorized.
+    existing_doc = next(
+        (item.replace("\\", "/").lstrip("./")
+         for item in relative_files
+         if "/" not in item.replace("\\", "/").lstrip("./") and item.replace("\\", "/").lstrip("./").lower() == "task.md"),
+        None,
+    )
+    if existing_doc is not None and (benchmark_dir / existing_doc).is_file():
+        task_doc_name = existing_doc
+    else:
+        found_doc = find_task_doc(benchmark_dir)
+        task_doc_name = found_doc.name if found_doc is not None else "Task.md"
+        if existing_doc is None:
+            relative_files.insert(0, task_doc_name)
+        elif existing_doc != task_doc_name:
+            relative_files = [task_doc_name if item.replace("\\", "/").lstrip("./") == existing_doc else item for item in relative_files]
+    # Task.md (case-insensitive) is always the root entry; other files must be authorized.
     files: dict[str, bytes] = {}
     for relative in relative_files:
         normalized = relative.replace("\\", "/")
-        authorized = [] if normalized == "Task.md" else agent_files
-        if normalized == "Task.md":
-            # A traversal in the authorized list itself is rejected too.
-            if ".." in Path(normalized).parts:
-                raise TaskBundleError(f"invalid task file path: {relative!r}")
+        if normalized.startswith("./"):
+            normalized = normalized[2:]
+        is_task_doc = normalized == task_doc_name
+        authorized = [] if is_task_doc else agent_files
+        if is_task_doc and ".." in Path(normalized).parts:
+            raise TaskBundleError(f"invalid task file path: {relative!r}")
         source = _safe_resolve_relative(benchmark_dir, normalized, authorized)
         if not source.is_file():
             raise TaskBundleError(f"task file does not exist: {normalized} ({source})")
         files[normalized] = source.read_bytes()
-    if "Task.md" not in files:
-        raise TaskBundleError("Task.md missing from the task bundle")
+    if task_doc_name not in files:
+        raise TaskBundleError("Task.md (or TASK.md/task.md) missing from the task bundle")
     constraints_text = str(getattr(spec, "constraints_text", "") or "")
     summarize = getattr(spec, "summarize_task_md", None)
     summarize_text = ""
     if callable(summarize):
         try:
-            summarize_text = str(summarize(files["Task.md"].decode("utf-8", "replace")) or "")
+            summarize_text = str(summarize(files[task_doc_name].decode("utf-8", "replace")) or "")
         except Exception:  # noqa: BLE001 - optional helper
             summarize_text = ""
-    target_name = workspace_target_name or "Task.md"
+    target_name = workspace_target_name or task_doc_name
     return TaskBundle(benchmark_dir=benchmark_dir, files=files, constraints_text=constraints_text,
-                      summarize_task_md=summarize_text, target_name=target_name)
+                      summarize_task_md=summarize_text, target_name=target_name,
+                      task_doc_name=task_doc_name)
 
 
 def _chmod_readonly(path: Path) -> None:
@@ -655,7 +695,7 @@ def stage_workspace(bundle: TaskBundle, workspace_dir: Path | str,
         _chmod_readonly(directory)
     root_target = workspace / bundle.target_name
     if not root_target.exists():
-        root_target.write_bytes(bundle.files["Task.md"])
+        root_target.write_bytes(bundle.task_doc_bytes)
     return task_files
 
 
@@ -1331,6 +1371,8 @@ class FrontierEvalTracker:
                 retest_allowed = True
                 retest_reason_out = retest_reason
                 self._reserve_retest(sha256, retest_reason, _cfg_get(record, "parent", None))
+            else:
+                self.no_progress_streak += 1
             duplicate = {
                 "iteration": self.attempted_iterations,
                 "candidate": _cfg_get(record, "candidate_path", None) or _cfg_get(record, "candidate", None),
@@ -1975,6 +2017,7 @@ __all__ = [
     "StreamingBudgetProxy",
     "TaskBundle",
     "TaskBundleError",
+    "find_task_doc",
     "extract_task_bundle",
     "stage_workspace",
     "sync_parent_to_workspace",

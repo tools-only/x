@@ -503,3 +503,85 @@ test("milestoneEveryN triggers periodic review on tiny continuous gains and tool
     assert.equal(synced.adapt_due, u === 4, `unit ${u} adapt_due expected ${u === 4}`);
   }
 });
+
+test("ADAPT stays alive after orchestration publication, unsubmitted turns preserve milestones, and cooldown only throttles no_progress", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-adapt-alive-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 3, milestoneEveryN: 3, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, codemodeActive: true },
+  });
+  const beforeStart = hooks.get("before_agent_start");
+  const startPrompt = await beforeStart({ systemPrompt: "BASE" }, { model: { id: "m", provider: "p" }, thinkingLevel: "off" });
+  assert.match(startPrompt.systemPrompt, /codemode=active \(JS async body via await tools\.<name>\(args\)/);
+
+  // Publish an executable L5 policy with evolution: { everyNUnits: 0 } (controls-only use case).
+  const policyBody = [
+    "// loop-policy-ts-v1",
+    'import type { PolicyResult } from "@harness/orchestration";',
+    "export function initialState() { return null; }",
+    "export function reduce(): PolicyResult {",
+    '  return { state: null, policy: { use: {}, flow: { onSettle: "inherit" }, evolution: { everyNUnits: 0, maxRounds: 6 }, controls: { unitTurnBudget: 12 } } };',
+    "}",
+  ].join("\n");
+  const pub = await tools.get("reflect_component").execute("pub-pol", {
+    op: "define", kind: "orchestration", name: "budget_only", body: policyBody, summary: "keep unitTurnBudget=12",
+  });
+  assert.equal(Boolean(pub.isError), false, JSON.stringify(pub));
+
+  const settle = async (seqIn: number, receipt: Record<string, unknown>) => {
+    writeInput(root, seqIn, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(seqIn));
+    let actionId: string | undefined;
+    if (receipt.status !== "unknown") {
+      const sub = await tools.get("submit_candidate").execute(`s-${seqIn}`, { action: { answer: `a-${seqIn}` } });
+      assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+      actionId = sub.details.action_id;
+    }
+    writeReceipt(root, seqIn + 1, { ...(actionId ? { action_id: actionId } : {}), episode_complete: true, run_complete: false, ...receipt });
+    await commands.get("_cognitive_sync").handler(String(seqIn + 1));
+    return JSON.parse(readFileSync(join(root, `sync-${seqIn + 1}.json`), "utf8"));
+  };
+
+  // Boundary 1: valid improvement sets streak=0 -> no ADAPT.
+  const s1 = await settle(1, { status: "executed", improved: true, score: 1.0 });
+  assert.equal(s1.adapt_due, false);
+  assert.equal(s1.no_progress_streak, 0);
+
+  // Unsubmitted unknown turn must NOT advance reviewBoundary onto milestone=3 later.
+  const unk = await settle(3, { status: "unknown" });
+  assert.equal(unk.adapt_due, false);
+
+  // Boundary 2: duplicate submission increments no_progress_streak and immediately fires ADAPT despite active orchestration.
+  const dup = await settle(5, { status: "rejected", duplicate: true, decision: "duplicate_submission" });
+  assert.equal(dup.adapt_due, true);
+  assert.equal(dup.no_progress_streak, 1);
+
+  // Missing model in _cognitive_adapt must report ok=false (not silent ok=true).
+  await commands.get("_cognitive_adapt").handler("", {});
+  const badAck = JSON.parse(readFileSync(join(root, "adapt-ack.json"), "utf8"));
+  assert.equal(badAck.ok, false);
+
+  // Boundary 3 (distance 1 < cooldown 3): invalid does NOT reset no_progress_streak and is NOT suppressed by noProgressCooldown,
+  // and milestoneEveryN=3 still lands cleanly on boundary 3 despite earlier unknown turn.
+  const inv = await settle(7, { status: "rejected", improved: false });
+  assert.equal(inv.no_progress_streak, 2);
+  assert.equal(inv.adapt_due, true);
+
+  // Declarative policy carrying only policy.controls must also stay on on_events fallback (boundary 4 -> cooldown blocks no_progress only).
+  const decl = await tools.get("reflect_component").execute("pub-decl", {
+    op: "define", kind: "orchestration", name: "decl_only",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 10 } } }),
+    summary: "declarative budget control",
+  });
+  assert.equal(Boolean(decl.isError), false, JSON.stringify(decl));
+  const s4 = await settle(9, { status: "executed", improved: false, score: 0.9 });
+  assert.equal(s4.no_progress_streak, 3);
+  assert.equal(s4.adapt_due, false, "distance 1 < cooldown 3 throttles plain no_progress");
+  // Boundary 6 (2 more non-improving steps -> boundary 6 = milestoneEveryN*2 and distance 3) fires ADAPT!
+  await settle(11, { status: "executed", improved: false, score: 0.9 });
+  const s6 = await settle(13, { status: "executed", improved: false, score: 0.9 });
+  assert.equal(s6.adapt_due, true);
+});
