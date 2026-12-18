@@ -389,11 +389,11 @@ python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infr
 
 ## 实现与验证（实施后填写）
 
-实现提交（分支 `tools-only/frontier-evolution-fixes`）：`6f35795`（Slice 1–3 主体与共享改动合并）、`0713fd7`（评审 6 项修补）、`4cec73f`（dossier JSON 解析断言）。冲突记录见 `docs/plans/2026-12-18-slice3-conflict-resolution.md`。
+实现提交（分支 `tools-only/frontier-evolution-fixes`）：`6f35795`（Slice 1–3 主体与共享改动合并）、`0713fd7`（评审 6 项修补）、`4cec73f`（dossier JSON 解析断言）、`09ada25`（修复 `d0e3d89` 的编码损坏并补齐 bound_use 端到端断言）。冲突记录见 `docs/plans/2026-12-18-slice3-conflict-resolution.md`。
 
 - 功能/相关回归检查（均在 worktree `frontier-evolution-fixes` 运行，2026-12-18）：
   - `node tools/check_core_boundaries.mjs` → `Boundary check passed: 64 core files, 2 integrations (continual_learning_bench, frontier_engineering), 3 single-source artifacts verified.`
-  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts` → 17/17 pass（含新增 compact_dual_track 用例：eng≤8000 / strategy≤6000 硬上限、omit-when-empty、`used_units` 仅计 unit 2/4、`local_ok_official_failed`、无 `trajectory_ledger` 于 eng、`latest_receipt` iter/hypothesis/sha8/diff/parent、`tokens_by_actor` 非空、`python_inspect` 在 `enable_python_tool=false` 时缺席、每份捕获 dossier 为合法 JSON）。
+  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts` → 18/18 pass（含新增 compact_dual_track 用例：eng≤8000 / strategy≤6000 硬上限、omit-when-empty、`used_units` 仅计 unit 2/4、`local_ok_official_failed`、无 `trajectory_ledger` 于 eng、`latest_receipt` iter/hypothesis/sha8/diff/parent、`tokens_by_actor` 非空、`python_inspect` 在 `enable_python_tool=false` 时缺席、每份捕获 dossier 为合法 JSON）；另含 `09ada25` 的 bound_use 用例：直接调用 mounted tool 与 sensor 角色自动运行都留下 `bound_use`，且 ADAPT dossier 的 `components` 表对应行 `used>=1`、`used_units` 非空（引用真实事件流，不只断言 `events.jsonl`）。
   - 其余 TS 套件（kernel_diagnostic_snapshot / kernel_component_lifecycle / kernel_trial_controller / clbench_extension / domain_adapters / kernel_control_plane）→ 77/77 pass。
   - `PYTHONPATH=src;. python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infra.py -q` → 62 passed, 2 skipped（94.5s），含 scenario 3/6 策略轨断言、新 hypothesis 端到端用例（history.jsonl 行、ADAPT 策略轨 `hyp:` 行、`budget_facts` 不入任务请求）、以及每个 ADAPT 边界 dossier 的 `trajectory_ledger` 含当前第 k 轮（无 1 轮滞后断言）。
   - 离线场景（`_adapt_and_preflight_responder`，6 轮 full arm）实测每轮首包：TASK 首轮 `system` 6609 / `user` 2032 字符（后续轮因任务提示/历史累积逐步到 ~9000）；ADAPT 首包 `system` 3791 / `user` 2626 字符（后续 ADAPT ~3800–4000 user），较旧版 ~8.2KB 单轨提示 + 全量 dossier 显著下降。此为 mock provider 离线测量，仅证明功能与接线，不代表真实 provider 的首包 token。
@@ -402,7 +402,7 @@ python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infr
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
 | 功能正确 | 已通过（离线） | mock SSE provider，pytest + node:test，离线 | 6 项评审修补后的全部 kernel/TS/Python 套件通过；断言覆盖 size 门、token 汇总、当前轮快照、hypothesis 进入 history/receipt/ledger、JSON 合法性与 `used_units` 归因。仅证明函数与接线。 |
-| 全链路可达 | 已通过（离线） | 同上 | 从 `submit_candidate` → history.jsonl → `.frontier_state.json` 快照 → `FrontierPiAdapter.reviewBrief` → `buildCompactDossier` → `runEvolutionSession` 的 ADAPT 请求均看到当前轮数据；`tokens_by_actor`、`early_vs_late_gain`、`delta_best` 端到端非空。provider 行为未验证。 |
+| 全链路可达 | 已通过（离线） | 同上 | 从 `submit_candidate` → history.jsonl → `.frontier_state.json` 快照 → `FrontierPiAdapter.reviewBrief` → `buildCompactDossier` → `runEvolutionSession` 的 ADAPT 请求均看到当前轮数据；`tokens_by_actor`、`early_vs_late_gain`、`delta_best` 端到端非空；`09ada25` 追加 bound_use 端到端断言（直接调用与 sensor 自动运行 → `events.jsonl` → ADAPT dossier `components.used/used_units`）。provider 行为未验证。 |
 | 自主采用 | 未验证 | — | 需真实 provider 对照运行（观察模型是否按新提示书写的工具/编排被激活、ADAPT 是否采纳）。 |
 | 净收益 | 未验证 | — | 需真实 provider 对照运行（父子+ADAPT 总成本、最优分、no_change 保留率）。 |
 
@@ -411,3 +411,4 @@ python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infr
 - 维护者审阅 `0713fd7` / `4cec73f` 后，可授权在 `tools-only/frontier-evolution-fixes` 分支启动付费的真实 provider 对照运行（同任务、同预算、新旧提示/紧凑度对照），验证「自主采用」与「净收益」两层证据。
 - 未授权真实运行前，本变更只声明离线功能与接线通过，不声明任何 Provider 行为或收益结论。
 - 遗留：`kernel_runtime.ts` 在 base→HEAD 的整文件 CRLF→LF 换行噪声（建议后续统一 `.gitattributes`）；`local_ok_official_failed` / `used_units` 目前按 evaluator provenance 计数（host-stamped 未评分回执不计入）。
+- 编码事故与防护（2026-12-19）：`d0e3d89` 用 PowerShell `Set-Content -Encoding utf8` 重写 `host_pi.ts` 与其测试，在 Windows PowerShell 5.1 下写出 UTF-8 **带 BOM**，并把已有的 UTF-8 中文注释按 GBK 误读重写为 mojibake（36 个私用区字符），等于丢掉了该提交声称的两处 `recordBoundUse` 调用点。`09ada25` 已从 `2abafff` 取回干净基线重新施加改动（无 BOM、CRLF、230 个中文字符完好）。教训：改这些文件只能用 `open(path,'wb')` 写显式 UTF-8 字节，提交前用 `bom/cjk/mojibake` 三项检查核对。`d0e3d89` 提交信息里的 "onSystem test hook" 在代码树与历史中都不存在，属虚假描述，需要时另开任务实现。
