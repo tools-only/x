@@ -384,6 +384,13 @@ class CognitivePiAlgorithm(Algorithm):
         return out
 
     @staticmethod
+    def _last_eval_row(history_rows: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        for row in reversed(history_rows or []):
+            if isinstance(row, dict) and row.get("kind") != "adapt_review":
+                return row
+        return None
+
+    @staticmethod
     def _format_official_ledger(history_rows: list[dict[str, Any]] | None, *, limit: int = 6) -> list[str]:
         rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
         if not rows:
@@ -518,13 +525,107 @@ class CognitivePiAlgorithm(Algorithm):
             env["FRONTIER_ENGINEERING_ROOT"] = host_root
         return env
 
+    @staticmethod
+    def _trajectory_rows(history_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Compact per-iteration trajectory rows for the strategy-l4-l5 review brief."""
+        rows: list[dict[str, Any]] = []
+        best: float | None = None
+        for row in history_rows or []:
+            if not isinstance(row, dict) or row.get("kind") == "adapt_review" or row.get("iteration") is None:
+                continue
+            sha = str(row.get("sha256") or "")
+            score = row.get("relative_score", row.get("score"))
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                score = None
+            delta: float | None = None
+            if row.get("valid") and score is not None:
+                delta = None if best is None else round(float(score) - best, 6)
+                if best is None or float(score) > best:
+                    best = float(score)
+            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+            eval_s = metrics.get("elapsed_s")
+            rows.append({
+                "iter": row.get("iteration"),
+                "parent": row.get("parent"),
+                "sha8": sha[:8],
+                "valid": bool(row.get("valid")),
+                "score": score,
+                "delta_best": delta,
+                "eval_s": round(float(eval_s), 2) if isinstance(eval_s, (int, float)) else None,
+                "code_bytes": row.get("code_bytes"),
+                "diff_added": row.get("diff_added"),
+                "diff_removed": row.get("diff_removed"),
+                "hypothesis": row.get("hypothesis") or None,
+                "decision": row.get("decision"),
+            })
+        return rows
+
+    @staticmethod
+    def _pareto_anchors(history_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Up to three anchors: best score, fastest high score, smallest high score."""
+        valid: list[dict[str, Any]] = []
+        for row in history_rows or []:
+            if not isinstance(row, dict) or row.get("kind") == "adapt_review":
+                continue
+            score = row.get("relative_score", row.get("score"))
+            if row.get("valid") is not True or not isinstance(score, (int, float)) or isinstance(score, bool):
+                continue
+            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+            eval_s = metrics.get("elapsed_s")
+            valid.append({"iter": row.get("iteration"), "sha": str(row.get("sha256") or "")[:8],
+                          "score": float(score),
+                          "eval_s": float(eval_s) if isinstance(eval_s, (int, float)) else None,
+                          "code_kb": round(float(row.get("code_bytes") or 0) / 1024.0, 1)
+                          if isinstance(row.get("code_bytes"), (int, float)) else None})
+        if not valid:
+            return []
+        anchors: list[dict[str, Any]] = []
+
+        def add(anchor: dict[str, Any], label: str) -> None:
+            if any(a["iter"] == anchor["iter"] for a in anchors):
+                return
+            anchors.append({**anchor, "label": label})
+
+        best = max(valid, key=lambda item: (item["score"], -(item["eval_s"] or 10**9)))
+        add(best, "best_score")
+        if best["eval_s"] is not None:
+            fast = [item for item in valid if item["eval_s"] is not None
+                    and item["eval_s"] <= 0.6 * best["eval_s"]]
+            if fast:
+                add(max(fast, key=lambda item: (item["score"], -(item["eval_s"] or 0))), "fast_high_score")
+        if best["code_kb"] is not None:
+            compact = [item for item in valid if item["code_kb"] is not None
+                       and item["code_kb"] <= 0.85 * best["code_kb"]]
+            if compact:
+                add(max(compact, key=lambda item: (item["score"], -(item["code_kb"] or 0))), "compact_high_score")
+        return anchors
+
+    @staticmethod
+    def _branches_explored(rows: list[dict[str, Any]]) -> int:
+        parents = {str(row.get("parent")) for row in rows if row.get("parent") not in (None, "")}
+        return len(parents)
+
+    @staticmethod
+    def _workspace_differs_from_best(target_path: Path, best_path: Path) -> bool:
+        try:
+            if not target_path.is_file() or not best_path.is_file():
+                return False
+            return _sha256_text(target_path.read_text(encoding="utf-8", errors="replace")) != \
+                _sha256_text(best_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return False
+
     def _write_state_snapshot(
         self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
         staged_files: list[str], tracker: Any, parent: dict[str, Any],
         history_row: dict[str, Any] | None, history_rows: list[dict[str, Any]] | None,
         iteration: int, iterations: int,
+        remaining_model_calls: int | None = None,
+        remaining_wall_s: float | None = None,
     ) -> None:
         status = tracker.status()
+        eval_rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
+        latest_eval = eval_rows[-1] if eval_rows else history_row
         hw = self._host_hardware_facts()
         target_path = workspace / target_name
         target_sha = ""
@@ -549,10 +650,21 @@ class CognitivePiAlgorithm(Algorithm):
             "no_progress_streak": status.get("no_progress_streak", 0),
             "evaluated": status.get("evaluated", 0),
             "parent": parent,
-            "last_eval": self._compact_eval_summary(history_row),
-            "ledger_lines": self._format_official_ledger(history_rows, limit=8),
-            "history_tail": [self._compact_eval_summary(row) for row in (history_rows or [])[-8:] if row],
+            "last_eval": self._compact_eval_summary(latest_eval),
+            "ledger_lines": self._format_official_ledger(eval_rows, limit=8),
+            "history_tail": [self._compact_eval_summary(row) for row in eval_rows[-8:]],
+            "remaining_units": max(0, int(iterations) - int(iteration)),
+            **({"remaining_model_calls": max(0, int(remaining_model_calls))} if remaining_model_calls is not None else {}),
+            **({"remaining_wall_s": max(0, int(remaining_wall_s))} if remaining_wall_s is not None else {}),
         }
+        rows = self._trajectory_rows(history_rows)
+        snapshot["trajectory_rows"] = rows
+        snapshot["pareto_anchors"] = self._pareto_anchors(history_rows)
+        snapshot["branches_explored"] = self._branches_explored(rows)
+        snapshot["workspace_draft_differs_from_best"] = self._workspace_differs_from_best(
+            workspace / target_name, archive_dir / ("best" + Path(target_name).suffix))
+        snapshot["candidate_ids"] = sorted({str(entry.get("sha256")) for entry in (history_rows or [])
+                                            if entry and entry.get("sha256") and entry.get("kind") != "adapt_review"})[:32]
         try:
             if state_file.exists():
                 os.chmod(state_file, 0o644)
@@ -644,7 +756,9 @@ class CognitivePiAlgorithm(Algorithm):
                       history_rows: list[dict[str, Any]] | None = None,
                       iteration: int = 0, iterations: int = 1,
                       staged_files: list[str] | None = None,
-                      codemode_active: bool | None = None) -> dict[str, str]:
+                      codemode_active: bool | None = None,
+                      remaining_model_calls: int | None = None,
+                      remaining_wall_s: float | None = None) -> dict[str, str]:
         status = tracker.status()
         feedback = dict(tracker.best_metrics or {})
         if history_row:
@@ -662,6 +776,7 @@ class CognitivePiAlgorithm(Algorithm):
             state_file, workspace=workspace, target_name=target_name, archive_dir=archive_dir,
             staged_files=staged, tracker=tracker, parent=parent, history_row=history_row,
             history_rows=history_rows, iteration=iteration, iterations=iterations,
+            remaining_model_calls=remaining_model_calls, remaining_wall_s=remaining_wall_s,
         )
         runtime_env = self._build_runtime_env(
             workspace=workspace, target_name=target_name, task_files=task_files,
@@ -889,6 +1004,9 @@ class CognitivePiAlgorithm(Algorithm):
                     history_row=history_row, options=options, history_rows=rows,
                     iteration=iteration, iterations=iterations, staged_files=staged_files,
                     codemode_active=codemode_active,
+                    remaining_model_calls=max(0, call_limit - int(getattr(proxy, "calls", 0))),
+                    remaining_wall_s=(max(0.0, wall_limit - (time.monotonic() - started))
+                                      if math.isfinite(wall_limit) else None),
                 )
 
             def launch() -> Any:
@@ -939,10 +1057,14 @@ class CognitivePiAlgorithm(Algorithm):
 
             def apply_controls(sync_out: dict[str, Any]) -> None:
                 nonlocal selection
-                controls = sync_out.get("controls") if isinstance(sync_out.get("controls"), dict) else {}
+                if not isinstance(sync_out, dict) or not isinstance(sync_out.get("controls"), dict):
+                    return
+                controls = sync_out["controls"]
                 raw_sel = controls.get("parentSelection")
                 if isinstance(raw_sel, str) and raw_sel.strip():
                     selection = raw_sel.strip()
+                else:
+                    selection = "best"
 
             def select_parent_for_control(iteration_idx: int) -> dict[str, Any]:
                 if iteration_idx > 1 and selection == "root":
@@ -1046,7 +1168,7 @@ class CognitivePiAlgorithm(Algorithm):
                     except OSError:
                         pass
                 sync_run_meta()
-                config_args(parent, history_rows[-1] if history_rows else None, rows=history_rows, iteration=iteration)
+                config_args(parent, self._last_eval_row(history_rows), rows=history_rows, iteration=iteration)
 
                 # Sequence 2k-1: task input.
                 input_seq = next_sequence()
@@ -1063,9 +1185,10 @@ class CognitivePiAlgorithm(Algorithm):
                     # The adapter lost the session (new unit sequence unknown to it): replay the
                     # last pending receipt at this unit's even sequence so its settlement lands.
                     replay = pending_receipt
-                    if replay is None and history_rows:
+                    last_eval_row = self._last_eval_row(history_rows)
+                    if replay is None and last_eval_row:
                         replay = self._receipt_for(
-                            history_rows[-1] or {}, "", iteration - 1,
+                            last_eval_row, "", iteration - 1,
                             no_progress_streak=tracker.no_progress_streak,
                         )
                     if replay is not None and iteration > 1:
@@ -1077,7 +1200,7 @@ class CognitivePiAlgorithm(Algorithm):
                         apply_controls(self._complete_adapt(kernel, sync, iteration))
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
-                                           history_rows[-1] if history_rows else None, iteration, iterations,
+                                           self._last_eval_row(history_rows), iteration, iterations,
                                            staged_files=staged_files, codemode_active=codemode_active,
                                            history_rows=history_rows)
                 action: dict[str, Any] | None = None
@@ -1178,8 +1301,11 @@ class CognitivePiAlgorithm(Algorithm):
                     parent_text = parent_path.read_text(encoding="utf-8", errors="replace") if parent_path.exists() else None
                     diff_added, diff_removed = self._diff_line_counts(parent_text, action["code"])
                     code_bytes = len(action["code"].encode("utf-8"))
+                    hypothesis = str(action.get("decision") or "").strip()[:120]
                     record = {"sha256": current_sha, "candidate_path": str(candidate_path),
                               "candidate": str(candidate_path), "parent": parent.get("parent")}
+                    if hypothesis:
+                        record["hypothesis"] = hypothesis
                     if action.get("allow_retest") is True:
                         record["retest_reason"] = str(action.get("decision") or "allow_retest")
                     plan = tracker.note_submission(record)
@@ -1195,10 +1321,17 @@ class CognitivePiAlgorithm(Algorithm):
                             entry["diff_added"] = diff_added
                             entry["diff_removed"] = diff_removed
                             history_rows.append(entry)
+                        if hypothesis:
+                            if isinstance(entry, dict) and entry.get("kind") != "adapt_review":
+                                entry["hypothesis"] = hypothesis
+                            if history_rows and history_rows[-1] is not entry and isinstance(history_rows[-1], dict):
+                                history_rows[-1]["hypothesis"] = hypothesis
                         receipt = self._receipt_for(
                             entry or {}, current_sha, iteration,
                             no_progress_streak=tracker.no_progress_streak,
                         )
+                        if hypothesis:
+                            receipt["hypothesis"] = hypothesis
                         if action_id:
                             receipt["action_id"] = action_id
                         pending_retest = tracker.pending_retest()
@@ -1208,13 +1341,19 @@ class CognitivePiAlgorithm(Algorithm):
                     else:
                         entry = self._skip_entry(iteration, plan, record, candidate_path)
                         history_rows.append(entry)
+                        dup_hypothesis = str(action.get("decision") or "").strip()[:120]
+                        if dup_hypothesis and isinstance(entry, dict) and entry.get("kind") != "adapt_review":
+                            entry["hypothesis"] = dup_hypothesis
                         receipt = {"status": "rejected", "duplicate": True,
+                                   "sha256": current_sha,
                                    "no_progress_streak": tracker.no_progress_streak,
                                    "summary": str(plan.get("reason") or "duplicate"),
                                    "decision": entry["decision"], "valid": False,
                                    "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                                    "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
                                    "final": False, "iteration": iteration}
+                        if dup_hypothesis:
+                            receipt["hypothesis"] = dup_hypothesis
                         if action_id:
                             receipt["action_id"] = action_id
                     # Sequence 2k: the receipt.

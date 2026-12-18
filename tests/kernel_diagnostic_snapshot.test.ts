@@ -70,6 +70,23 @@ test("diagnostics normalize object actions and provider usage without losing rec
   assert.equal(resources.task_child.cached_input_tokens, 1);
 });
 
+test("Pi-host tool actions carry their tool name, args, and distinct fingerprints", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-diag-pi-tool-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { type: "tool", tool: "bash", args: { command: "ls" } } });
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { type: "tool", tool: "bash", args: { command: "pytest" } } });
+  log.append({ unitId: 1, actor: "task", kind: "action", payload: { type: "tool", tool: "bash", args: { command: "ls" } } });
+  const result = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
+  assert.equal(result.repetition.recentActions.length, 3);
+  assert.equal(result.repetition.recentActions[0].action, "bash");
+  assert.ok(result.repetition.recentActions[0].seq !== result.repetition.recentActions[1].seq);
+  assert.equal(result.repetition.repeatedActionFingerprints.length, 1);
+  assert.equal(result.repetition.repeatedActionFingerprints[0].count, 2);
+  assert.deepEqual(result.repetition.repeatedActionFingerprints[0].sampleSeqs, [1, 3]);
+});
+
 test("successful outcomes reset streaks and prechecks do not become external failures", () => {
   assert.equal(typeof core.diagnosticSnapshot, "function");
   const root = mkdtempSync(join(tmpdir(), "kernel-diag-clean-"));

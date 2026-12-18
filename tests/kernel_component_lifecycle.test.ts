@@ -133,3 +133,24 @@ test("Step 3: evolve context receives compact component attribution summary", as
     assert.equal(processEvents.filter(event => event.type === "component_auto").every(event => !event.used), true);
   } finally { server.close(); }
 });
+
+test("scope transition never launders contradicted, quarantined or variant_broken components back to probation", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "lifecycle-launder-")), "components"));
+  const statuses: Array<[string, "contradicted" | "quarantined" | "variant_broken"]> = [
+    ["contradicted_one", "contradicted"], ["quarantined_one", "quarantined"], ["broken_one", "variant_broken"],
+  ];
+  for (const [name, status] of statuses) {
+    store.reflect("add", "tool", name, `def ${name}(args):\n    return {}`, name, undefined, undefined,
+      { scope: "game", status: "probation" });
+    store.markStatus("tool", name, status);
+  }
+  store.reflect("add", "tool", "live_one", "def live_one(args):\n    return {}", "live", undefined, undefined,
+    { scope: "game", status: "active" });
+  store.onScopeTransition(1, 2);
+  for (const [name, status] of statuses) assert.equal(store.current("tool", name)?.status, status);
+  assert.equal(store.current("tool", "live_one")?.status, "probation");
+  store.markStatus("tool", "live_one", "active");
+  store.onScopeTransition(2, 3, { sameScopeLocalOnly: true });
+  assert.equal(store.current("tool", "live_one")?.status, "active");
+  for (const [name, status] of statuses) assert.equal(store.current("tool", name)?.status, status);
+});

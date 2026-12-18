@@ -1080,7 +1080,7 @@ test("ADAPT handoff and automatic role annotations surface in the next TASK syst
     const baseTaskPrompt = readFileSync(join("integrations", "continual_learning_bench", "qwen_cognitive", "system_prompt.md"), "utf8");
     const prompt = (await hooks.get("before_agent_start")({ systemPrompt: baseTaskPrompt }, {})).systemPrompt;
     assert.match(prompt, /work together with the self-evolution review \(ADAPT\)/);
-    assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=Added digest for episode receipts; tool\/parse_receipt@v1\[role=digest\]/);
+    assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=Added digest for episode receipts; tool\/parse_receipt@v1\[L1, auto on eval receipt\]/);
     // Route A: automatic L1 sensors/digests are labelled as auto-running on eval receipts.
     assert.match(prompt, /tool\/parse_receipt@v1 \[auto on eval receipt\]/);
   } finally {
@@ -1130,16 +1130,18 @@ test("cross-instance probation keeps the tool, Python and harness.run_skill entr
     assert.match(throughSkill.content[0].text, /4/);
     // The denoised TASK system prompt drops host-wiring boilerplate; the authoring surface keeps `afterSettle only`.
     assert.doesNotMatch(context, /Wired by this Pi host/);
-    assert.match(tools.get("reflect_component").description, /afterSettle only; solveStep is not wired/);
+    assert.match(tools.get("reflect_component").description, /\/\/ loop-policy-ts-v1 \(<=12KB\)/);
+    assert.match(tools.get("reflect_component").description, /effective next iteration/);
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "second" } }) + "\n");
     await commands.get("_cognitive_sync").handler("3");
     assert.equal(store.current("tool", "convert")?.status, "probation");
     assert.equal((await tools.get("convert").execute("", { args: {} })).isError, false);
-    // Pi declares no success predicate, so the trial keeps the outcome as provisional evidence.
+    // The official executed receipts keep evaluator provenance (authoritative), and with no success
+    // predicate the trial stays advisory: watched, never rolled back.
     const trial = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
     const tracked = trial.trials.find((entry: any) => entry.name === "outline");
     assert.ok(tracked, "the digest component is tracked as a trial");
-    assert.equal(tracked.deltas.every((delta: any) => delta.authoritative === false), true);
+    assert.equal(tracked.deltas.every((delta: any) => delta.authoritative === true), true);
     assert.equal(tracked.invalidStreak, 0);
     // Explicit invocation does not widen the refusal rules: absent and out-of-scope names still fail.
     for (const missing of ["convert_missing", "adjust_missing"]) {
@@ -1185,9 +1187,11 @@ test("rejected public instances no longer roll back a probation digest component
     const tracked = trial.trials.find((entry: any) => entry.name === "outline");
     assert.ok(tracked, "the digest component is tracked as a trial");
     assert.notEqual(tracked.status, "rolled_back");
-    assert.equal(tracked.invalidStreak, 0);
+    // Rejected receipts are authoritative failures: the streak advances, but the advisory trial
+    // never auto-disposes the component.
+    assert.equal(tracked.invalidStreak, 2);
     assert.deepEqual(tracked.deltas.map((delta: any) => [delta.valid, delta.authoritative, delta.interventions]),
-      [[false, false, 0], [false, false, 0]]);
+      [[false, true, 0], [false, true, 0]]);
     assert.equal(trial.trial?.status, "trial");
     assert.doesNotMatch(readFileSync(join(root, "events.jsonl"), "utf8"), /"verdict":"rolled_back"/);
     const store = new LayeredComponents(join(root, "components"));

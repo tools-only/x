@@ -1,0 +1,432 @@
+// Slice 3: dual-track compact ADAPT dossier projection (engineering_l1_l3 <= 8 KB, strategy_l4_l5 <= 6 KB).
+// Pure projection helpers; no host state is mutated here. All facts come from the host snapshot.
+import { readFileSync, statSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { defaultLayerForCarrier, type CarrierKind } from "../capability_model.ts";
+import type { ComponentAttribution } from "./kernel_runtime.ts";
+
+export type Track = "engineering_l1_l3" | "strategy_l4_l5";
+export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000 };
+
+const ZERO_OMIT_KEYS = new Set(["repeated_ops", "failures", "failure_signatures", "local_ok_official_failed",
+  "open_findings", "prior_strategy_trials", "refuted_directions"]);
+
+/** Drop undefined/null/""/[]/{} (and zero values of known zero-omit counters). */
+export function omitEmpty<T = unknown>(value: T, key?: string): T | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "number") return key && ZERO_OMIT_KEYS.has(key) && value === 0 ? undefined : value;
+  if (typeof value !== "object") return (value === "" ? undefined : value) as T | undefined;
+  if (Array.isArray(value)) {
+    const cleaned = value.map(item => omitEmpty(item)).filter(item => item !== undefined) as unknown[];
+    return (cleaned.length ? cleaned : undefined) as T | undefined;
+  }
+  const cleaned: Record<string, unknown> = {};
+  for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
+    const next = omitEmpty(childValue, childKey);
+    if (next !== undefined) cleaned[childKey] = next;
+  }
+  return (Object.keys(cleaned).length ? cleaned : undefined) as T | undefined;
+}
+
+const clip = (value: unknown, max: number) => {
+  const text = typeof value === "string" ? value : value === undefined || value === null ? "" : (() => { try { return JSON.stringify(value); } catch { return String(value); } })();
+  return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
+};
+
+export function buildComponentRegistry(input: {
+  live: Array<Record<string, any>>;
+  attribution: ComponentAttribution[];
+  componentVersions: Array<Record<string, any>> | undefined;
+  roleOf: (item: Record<string, any>) => unknown;
+}): { components: Array<Record<string, unknown>>; attrById: Map<string, ComponentAttribution> } {
+  const versions = new Map<string, Record<string, any>>();
+  for (const version of input.componentVersions ?? []) {
+    const raw = String(version.component ?? "");
+    const versionNo = Number(version.version);
+    versions.set(`${raw}@v${versionNo}`, version);
+  }
+  const attrById = new Map<string, ComponentAttribution>();
+  for (const attr of input.attribution) attrById.set(attr.ref, attr);
+  const seen = new Set<string>();
+  const anyActivity = (attr: ComponentAttribution | undefined) =>
+    Boolean(attr && (attr.shown > 0 || attr.used_explicit > 0 || attr.used_automatic > 0 || attr.trial_status));
+  const build = (item: Record<string, any>): Record<string, unknown> => {
+    const id = `${item.kind}/${item.name}@v${item.version}`;
+    const attr = attrById.get(id);
+    const ver = versions.get(id);
+    const role = input.roleOf(item);
+    return omitEmpty({
+      id,
+      layer: item.layer ?? defaultLayerForCarrier(item.kind as CarrierKind),
+      role: role ? String(role) : undefined,
+      when: item.when,
+      scope: item.scope,
+      status: item.status,
+      verification: item.kind === "memory" ? (item._host?.proof?.outcome ?? "unverified") : undefined,
+      trial_status: attr?.trial_status,
+      shown: attr?.shown ?? 0,
+      used: (attr?.used_explicit ?? 0) + (attr?.used_automatic ?? 0),
+      errors: ver?.task_invocation_errors ?? 0,
+      used_units: attr?.used_units?.length ? attr.used_units : undefined,
+      summary: clip(item.summary, 110),
+    }) as Record<string, unknown>;
+  };
+  const components: Array<Record<string, unknown>> = [];
+  for (const item of input.live) {
+    const id = `${item.kind}/${item.name}@v${item.version}`;
+    if (seen.has(id)) continue;
+    if (item.retired) {
+      // Retired historical versions only take space in the first package when they carry activity/errors.
+      const attr = attrById.get(id);
+      const ver = versions.get(id);
+      if (!anyActivity(attr) && !(ver?.task_invocation_errors > 0)) continue;
+    }
+    seen.add(id);
+    components.push(build(item));
+  }
+  // Attributed/errored historical versions absent from the live list (bounded).
+  for (const attr of input.attribution) {
+    if (seen.has(attr.ref) || !anyActivity(attr)) continue;
+    const ver = versions.get(attr.ref);
+    const [kindName, versionPart] = attr.ref.split("@v");
+    const slash = kindName.lastIndexOf("/");
+    if (slash < 0) continue;
+    seen.add(attr.ref);
+    components.push(omitEmpty({
+      id: attr.ref, layer: defaultLayerForCarrier(kindName.slice(0, slash) as CarrierKind), status: "historical",
+      trial_status: attr.trial_status, shown: attr.shown, used: attr.used_explicit + attr.used_automatic,
+      errors: ver?.task_invocation_errors ?? 0, used_units: attr.used_units?.length ? attr.used_units.slice(-1) : undefined,
+      v: Number(versionPart),
+    }) as Record<string, unknown>);
+  }
+  return { components, attrById };
+}
+
+/** Rebuild per-unit tool friction from the process evidence stream. */
+export function unitFrictionFrom(events: Array<Record<string, any>>) {
+  const totals = new Map<string, number>();
+  const argCounts = new Map<string, { tool: string; arg_key: string; count: number; elapsed: number; failure?: string; firstSeq: number }>();
+  const calls: Array<{ seq: number; tool: string; elapsed: number; ok: boolean; error?: string }> = [];
+  for (const event of events) {
+    if (event.type !== "tool" || event.actor !== "task") continue;
+    const tool = String(event.tool ?? "unknown");
+    totals.set(tool, (totals.get(tool) ?? 0) + 1);
+    const elapsed = typeof event.elapsed_ms === "number" ? event.elapsed_ms : 0;
+    const ok = event.ok !== false;
+    const key = `${tool}|${event.arg_key ?? ""}`;
+    if (event.arg_key) {
+      const entry = argCounts.get(key) ?? { tool, arg_key: String(event.arg_key), count: 0, elapsed: 0, firstSeq: Number(event.sequence ?? 0) };
+      entry.count++;
+      entry.elapsed += elapsed;
+      if (!ok && !entry.failure) entry.failure = clip(event.error_text ?? "", 160);
+      argCounts.set(key, entry);
+    }
+    calls.push({ seq: Number(event.sequence ?? 0), tool, elapsed, ok, error: ok ? undefined : clip(event.error_text ?? "", 160) });
+  }
+  const repeated_ops = [...argCounts.values()].filter(entry => entry.count > 1)
+    .sort((a, b) => b.count - a.count || b.elapsed - a.elapsed).slice(0, 3)
+    .map(entry => ({ tool: entry.tool, arg: entry.arg_key, count: entry.count, elapsed_ms: entry.elapsed }));
+  const failures = calls.filter(call => !call.ok).sort((a, b) => b.seq - a.seq).slice(0, 5)
+    .map(call => ({ seq: call.seq, tool: call.tool, error: call.error }));
+  const slow = calls.slice().sort((a, b) => b.elapsed - a.elapsed).slice(0, 5)
+    .filter(call => call.elapsed > 0).map(call => ({ seq: call.seq, tool: call.tool, elapsed_ms: call.elapsed }));
+  const tool_totals = [...totals.entries()].sort((a, b) => b[1] - a[1]).map(([tool, count]) => `${tool}:${count}`).join(" ");
+  return { tool_totals, repeated_ops, failures, slow_calls: slow };
+}
+
+/** Compact listing of the workspace: .harness_tools + scripts (<=12) + directory counts. */
+export function workspaceDelta(wsRoot: string | undefined, list: (subdir: string, limit: number) => string[]) {
+  if (!wsRoot) return undefined;
+  const files = list("", 400);
+  const byDir = new Map<string, number>();
+  for (const rel of files) {
+    const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ".";
+    byDir.set(dir, (byDir.get(dir) ?? 0) + 1);
+  }
+  const scripts = files.filter(rel => /\.(py|sh|ps1|js|ts)$/.test(rel) && !rel.startsWith(".harness_tools/")).slice(0, 12);
+  const harnessTools = existsSync(resolve(wsRoot, ".harness_tools"))
+    ? (list(".harness_tools", 40)).filter(rel => rel.endsWith(".py")).map(rel => rel.replace(/^\.harness_tools\//, "").replace(/\.py$/, "")) : [];
+  let total_bytes = 0;
+  for (const rel of files) { try { total_bytes += statSync(resolve(wsRoot, rel)).size; } catch { /* deleted */ } }
+  return {
+    total_files: files.length,
+    by_directory: [...byDir.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([dir, count]) => `${dir}:${count}`).join(" "),
+    scripts,
+    harness_tools: harnessTools,
+  };
+}
+
+function formatLedgerRow(row: Record<string, any>, meta?: { controls: Record<string, unknown>; consults: number }): string {
+  const status = row.valid === true ? "valid" : row.valid === false ? "inv" : row.duplicate ? "dup" : "other";
+  const score = typeof row.score === "number" ? row.score.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") : "n/a";
+  const delta = typeof row.delta_best === "number" ? ` (${row.delta_best >= 0 ? "+" : ""}${row.delta_best.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")})` : "";
+  const evalS = typeof row.eval_s === "number" ? `${Math.round(row.eval_s)}s` : "?s";
+  const kb = typeof row.code_bytes === "number" ? `${(row.code_bytes / 1024).toFixed(1)}KB` : "?KB";
+  const diff = (row.diff_added !== undefined || row.diff_removed !== undefined) ? ` +${row.diff_added ?? 0}/-${row.diff_removed ?? 0}` : "";
+  const hyp = row.hypothesis ? ` | hyp:${clip(row.hypothesis, 48)}` : "";
+  const decision = row.decision ? ` | dec:${clip(row.decision, 32)}` : "";
+  const ctrlKeys = meta ? Object.keys(meta.controls ?? {}).filter(key => meta.controls[key] !== undefined) : [];
+  const ctrl = ctrlKeys.length ? ` ctrl=${ctrlKeys.map(key => `${key}=${clip(meta.controls[key], 24)}`).join(",")}` : "";
+  const consults = meta && meta.consults > 0 ? ` c=${meta.consults}` : "";
+  return `it${row.iter} | ${row.parent ?? "?"} | ${row.sha8 ?? "?"} | ${status} | ${score}${delta} | ${evalS} | ${kb}${diff}${hyp}${decision}${ctrl}${consults}`;
+}
+
+export function buildCompactDossier(input: Record<string, any>): string {
+  const passTrack: Track = input.passTrack;
+  const limit = COMPACT_DOSSIER_LIMITS[passTrack];
+  const { boundary, brief, system, evidence, reviews, checks, processEvents, findings, activePolicy, activeDeclaredControls,
+    unitMetaByIndex, unitMetaByUnit, unitToolSummary, lastEvalElapsed, diagnostics, evidence_ } = input;
+  const effectiveControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+  const { components, attrById } = buildComponentRegistry({
+    live: system.store.list(),
+    attribution: system.componentAttribution(20),
+    componentVersions: evidence?.component_versions,
+    roleOf: input.roleOf,
+  });
+  // Recent per-unit metadata aligned by unit index (itN).
+  const metaForIter = (iter: number) => unitMetaByIndex.get(iter) ?? unitMetaByUnit?.get(iter);
+  // ---- shared base ----
+  const budget = brief?.budget_facts ?? {};
+  const unit_turn_budget = input.maxToolCallsPerUnit !== undefined
+    ? { default: input.maxToolCallsPerUnit, effective: input.effectiveMaxToolCalls(), range: [input.maxToolCallsPerUnit, input.maxToolCallsPerUnit * 2] }
+    : undefined;
+  const tokensByActor = (() => {
+    const byActor = new Map<string, { tokens: number; elapsed_s: number }>();
+    for (const event of input.historyEvents) {
+      const actor = event.actor === "task_child" ? "child" : event.actor === "review" ? "review" : "task";
+      const entry = byActor.get(actor) ?? { tokens: 0, elapsed_s: 0 };
+      if (event.type === "usage" || event.type === "usage_summary") {
+        const usage = event.usage ?? event;
+        const total = Number(usage.total_tokens ?? usage.totalTokens ?? usage.total ?? 0);
+        const inputT = Number(usage.input ?? usage.input_tokens ?? 0);
+        const outputT = Number(usage.output ?? usage.output_tokens ?? 0);
+        entry.tokens += Number.isFinite(total) && total > 0 ? total : inputT + outputT;
+      }
+      if (typeof event.elapsed_ms === "number" && Number.isFinite(event.elapsed_ms)) entry.elapsed_s += event.elapsed_ms / 1000;
+      byActor.set(actor, entry);
+    }
+    return [...byActor.entries()].map(([actor, stat]) => `${actor}:${stat.tokens}tok`).join(" ");
+  })();
+  const openFindings = (findings ?? []).filter((finding: Record<string, any>) => finding.status !== "closed")
+    .slice(-4).map((finding: Record<string, any>) => ({ id: finding.id, statement: clip(finding.statement, 110),
+      ...(finding.next_check ? { next_check: clip(finding.next_check, 60) } : {}) }));
+  const latestReview = (reviews ?? []).slice(-1).map((review: Record<string, any>) => ({
+    sequence: review.sequence, reflect_track: review.reflect_track, decision: review.decision, note: clip(review.note, 160),
+  }))[0];
+  const shared: Record<string, unknown> = {
+    reflect_track: passTrack,
+    trigger_signals: input.passSignals,
+    kernel_cadence: boundary.cadenceSnapshot,
+    cadence_and_budget: omitEmpty({
+      ...budget,
+      unit_turn_budget,
+      last_official_eval_s: lastEvalElapsed,
+      tokens_by_actor: tokensByActor,
+    }),
+    task_anchor: clip(boundary.task?.prompt ?? "", 300),
+    components,
+    open_findings: openFindings,
+    pass1_handoff: input.pass1Handoff,
+    last_review: latestReview,
+  };
+  let dossier: Record<string, unknown> = shared;
+  const diagnosticsSnapshot = diagnostics;
+  if (passTrack === "engineering_l1_l3") {
+    const latestTaskEvents = processEvents.filter((event: Record<string, any>) => event.sequence >= input.lastTaskSequence && event.sequence < input.boundary.sequence);
+    const friction = unitFrictionFrom(latestTaskEvents.length ? latestTaskEvents : processEvents.slice(-40));
+    const latestReceipt = (() => {
+      const receipt = boundary.receipt as Record<string, any> | undefined;
+      const task = boundary.task as Record<string, any> | undefined;
+      if (!receipt) return undefined;
+      const metrics = (receipt.metrics ?? receipt.result ?? {}) as Record<string, any>;
+      return omitEmpty({
+        iter: boundary.cadenceSnapshot?.review_boundary !== undefined ? Number(boundary.cadenceSnapshot.review_boundary) + 1 : undefined,
+        parent: receipt.parent ?? boundary.cadenceSnapshot?.parent,
+        valid: receipt.valid, score: receipt.score ?? metrics.score ?? receipt.official_score,
+        decision: receipt.decision, eval_s: lastEvalElapsed,
+        code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
+        code_base64_len: undefined,
+        diff: undefined, hypothesis: task?.hypothesis,
+        diagnostic: clip(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error, 400),
+      });
+    })();
+    const repeatedFailureSignatures = (diagnosticsSnapshot?.stagnation?.repeatedFailureSignatures ?? []).map((item: Record<string, any>) =>
+      ({ signature: clip(item.signature, 80), count: item.count })).slice(0, 5);
+    const recentChecks = (checks ?? []).filter((check: Record<string, any>) => check.status !== "supported" && check.status !== "ok");
+    const flaggedChecks = recentChecks.slice(-5);
+    dossier = {
+      ...shared,
+      latest_receipt: latestReceipt,
+      unit_friction: omitEmpty({
+        tool_totals: unitToolSummary && unitToolSummary.calls ? unitToolSummary.by_tool.map((entry: Record<string, any>) => `${entry.tool}:${entry.calls}${entry.failures ? `(${entry.failures}fail)` : ""}`).join(" ") : friction.tool_totals,
+        repeated_ops: friction.repeated_ops,
+        failures: friction.failures,
+        slow_calls: friction.slow_calls,
+      }),
+      recent_failures_and_checks: omitEmpty({
+        failure_signatures: repeatedFailureSignatures,
+        recent_checks: flaggedChecks.length ? flaggedChecks.slice(-5).map((check: Record<string, any>) => ({ sequence: check.sequence, memory: check.memory, status: check.status, witness: clip(check.witness, 80) })) : undefined,
+        local_ok_official_failed: input.localOkOfficialFailedCount,
+      }),
+      workspace_delta: input.workspacePolicy ? workspaceDelta(input.workspaceRoot, input.listWorkspaceFiles) : undefined,
+    };
+  } else {
+    const strategyBrief = brief ?? {};
+    const rawRows: Array<Record<string, any>> = Array.isArray(strategyBrief.trajectory_ledger) ? strategyBrief.trajectory_ledger as Array<Record<string, any>>
+      : Array.isArray(strategyBrief.trajectory_rows) ? strategyBrief.trajectory_rows as Array<Record<string, any>> : [];
+    // reviewBrief returns formatted single-line entries (string or object); normalize to row objects for the ledger formatter.
+    const rows: Array<Record<string, any>> = rawRows.map(entry => {
+      if (typeof entry !== "string") return entry;
+      // "it<N> | <parent> | <sha8> | <status> | <score> | <eval>s | <kb>KB <+a/-r> | hyp:<...>"
+      const parts = entry.split("|").map(part => part.trim());
+      const iter = Number(String(parts[0] ?? "").replace(/^it/, ""));
+      const status = String(parts[3] ?? "");
+      const score = Number.parseFloat(String(parts[4] ?? ""));
+      const evalS = Number.parseFloat(String(parts[5] ?? ""));
+      const size = String(parts[6] ?? "");
+      const sizeMatch = /([0-9.]+)KB(?:\s*\+(\d+)\/-(\d+))?/.exec(size);
+      const hyp = parts.slice(7).join(" | ").replace(/^hyp:/, "").trim();
+      return {
+        iter, parent: parts[1], sha8: parts[2],
+        valid: status === "valid" || status === "ok" || status === "valid*",
+        score: Number.isFinite(score) ? score : null,
+        eval_s: Number.isFinite(evalS) ? evalS : null,
+        code_bytes: sizeMatch ? Math.round(Number(sizeMatch[1]) * 1024) : null,
+        diff_added: sizeMatch?.[2] != null ? Number(sizeMatch[2]) : null,
+        diff_removed: sizeMatch?.[3] != null ? Number(sizeMatch[3]) : null,
+        hypothesis: hyp || null,
+        decision: status,
+      };
+    });
+    const topology = strategyBrief.search_topology ?? {};
+    const anchors: Array<Record<string, any>> = Array.isArray(topology.pareto_anchors) ? topology.pareto_anchors : [];
+    const anchorIters = new Set(anchors.map(anchor => Number(anchor.iter)));
+    const fullLedger = rows.map(row => formatLedgerRow(row, metaForIter(Number(row.iter))));
+    const allLedger = fullLedger.join("\n");
+    // Fold middle non-anchor rows when the ledger is large: keep first 2 + anchor rows + last 12.
+    let ledger = fullLedger;
+    if (allLedger.length > 1600 && rows.length > 16) {
+      const keep = new Set<number>();
+      rows.slice(0, 2).forEach((_, index) => keep.add(index));
+      rows.forEach((row, index) => { if (anchorIters.has(Number(row.iter))) keep.add(index); });
+      rows.slice(-12).forEach((_, index) => keep.add(rows.length - 12 + index));
+      ledger = rows.map((row, index) => keep.has(index) ? fullLedger[index] : `it${row.iter} | (folded; read_process_evidence or trajectory via control_surface)`);
+    }
+    const l4Components = components.filter(component => component.layer === "L4" || component.layer === "L5");
+    const continuity = system.continuity.snapshot();
+    const facts = system.facts?.list?.({}) ?? [];
+    const confirmed = facts.filter((fact: Record<string, any>) => fact.kind === "confirmed").slice(-4).map((fact: Record<string, any>) => clip(fact.text, 120));
+    const refuted = facts.filter((fact: Record<string, any>) => fact.kind === "refuted").slice(-4).map((fact: Record<string, any>) => clip(fact.text, 120));
+    const consultsTotal = [...unitMetaByIndex.values()].reduce((sum, meta) => sum + (meta.consults ?? 0), 0);
+    const orchestrationSummary = (() => {
+      const active = system.store.list("orchestration").filter((item: Record<string, any>) => !item.retired && (item.status === "active" || item.status === "probation"));
+      return active.map((item: Record<string, any>) => ({ id: `${item.kind}/${item.name}@v${item.version}`, status: item.status, summary: clip(item.summary, 100) }));
+    })();
+    const priorStrategyTrials = priorTrials(input);
+    dossier = {
+      ...shared,
+      trajectory_ledger: ledger,
+      search_topology: omitEmpty({
+        pareto_anchors: anchors.map((anchor: Record<string, any>) => anchor.label ?? anchor),
+        branches_explored: topology.branches_explored,
+        recent_4_outcomes: topology.recent_4_outcomes,
+        early_vs_late_gain: topology.early_vs_late_gain,
+        workspace_draft_differs_from_best: topology.workspace_draft_differs_from_best,
+      }),
+      control_surface: omitEmpty({
+        wired_keys: input.wiredControlKeys,
+        effective: effectiveControls,
+        valid_domains: strategyBrief.control_valid_domains,
+        active_orchestration: orchestrationSummary,
+        prior_strategy_trials: priorStrategyTrials,
+        review_policy: boundary.policy,
+      }),
+      l4_and_continuity: omitEmpty({
+        consults_total: consultsTotal,
+        l4_components: l4Components.map(component => ({ id: component.id, layer: component.layer, status: component.status, used: component.used, errors: component.errors })),
+        confirmed_facts: confirmed,
+        refuted_directions: refuted,
+        active_trial_summary: continuity?.capability?.activeTrialSummary,
+      }),
+    };
+  }
+  // Drop keys whose value is entirely empty (e.g. an all-empty recent_failures_and_checks or search_topology).
+  for (const key of Object.keys(dossier)) {
+    const value = dossier[key];
+    if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0
+      && Object.values(value).every(child => child === undefined || child === null || child === "")) {
+      delete dossier[key];
+    }
+  }
+  // ---- hard budget guard: trim in order diagnostic -> fold non-anchor ledger -> truncate used_units ----
+  const clean = () => omitEmpty(dossier) ?? {};
+  const serialize = (value: unknown) => JSON.stringify(value);
+  let output = serialize(clean());
+  if (output.length <= limit) return output;
+  // 1. trim the latest_receipt diagnostic to 120 chars
+  if (dossier.latest_receipt && typeof (dossier.latest_receipt as Record<string, unknown>).diagnostic === "string") {
+    (dossier.latest_receipt as Record<string, unknown>).diagnostic = clip((dossier.latest_receipt as Record<string, unknown>).diagnostic, 120);
+    output = serialize(clean());
+  }
+  // 2. fold the middle non-anchor ledger lines of the strategy track
+  if (output.length > limit && typeof dossier.trajectory_ledger === "string") {
+    const lines = String(dossier.trajectory_ledger).split("\n");
+    const keep = new Set<number>([0, lines.length - 1]);
+    const anchorIters = new Set<number>(((dossier.search_topology as any)?.pareto_anchors ?? [])
+      .map((label: unknown) => Number(/(?:^|[\s,(])it(\d+)/.exec(String(label))?.[1] ?? NaN)).filter(Number.isFinite));
+    for (const line of lines) { const match = /^it(\d+)/.exec(line); if (match && anchorIters.has(Number(match[1]))) keep.add(lines.indexOf(line)); }
+    const folded = lines.map((line, index) => keep.has(index) || index >= lines.length - 14 ? line : `it${/^it(\d+)/.exec(line)?.[1] ?? "?"} | (folded)`);
+    dossier.trajectory_ledger = folded.join("\n");
+    output = serialize(clean());
+  }
+  // 3. truncate used_units in components (keep the last 2 per component)
+  if (output.length > limit) {
+    for (const component of (dossier.components as Array<Record<string, any>>) ?? []) {
+      if (Array.isArray(component.used_units) && component.used_units.length > 2) component.used_units = component.used_units.slice(-2);
+    }
+    output = serialize(clean());
+  }
+  // 4. last resort: drop summaries / task_anchor tail so the invariant can never be exceeded
+  if (output.length > limit) {
+    for (const component of (dossier.components as Array<Record<string, any>>) ?? []) delete component.summary;
+    dossier.task_anchor = clip(dossier.task_anchor, 160);
+    output = serialize(clean());
+  }
+  if (output.length > limit) {
+    (dossier as Record<string, unknown>).components = ((dossier.components as Array<Record<string, any>>) ?? []).slice(0, 10);
+    output = serialize(clean());
+  }
+  if (output.length > limit) {
+    output = clip(output, limit - 2) + "}"; // shouldn't happen; keep hard cap
+  }
+  return output;
+}
+
+/** Strategy attempts already settled/retired: trial controller state + orchestration decision history. */
+export function priorTrials(input: { system: any; root: string; records: (path: string) => any[]; boundary: any }): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  const trials = input.system.trials?.all?.() ?? [];
+  for (const trial of trials) {
+    if (trial.kind !== "orchestration") continue;
+    const deltas = Array.isArray(trial.deltas) ? trial.deltas : [];
+    const lastScore = [...deltas].reverse().find((delta: any) => typeof delta.score === "number")?.score;
+    out.push(omitEmpty({ ref: `orchestration/${trial.name}@v${trial.version}`, status: trial.status, deltas_count: deltas.length,
+      note: lastScore !== undefined ? `last_score=${lastScore}` : undefined }) as Record<string, unknown>);
+  }
+  // Orchestration decisions reference the orchestration component version; collapsed to the latest switch per ref.
+  try {
+    const decisions = input.records(resolve(input.root, "orchestration-decisions.jsonl"))
+      .filter(event => event.sequence <= input.boundary.sequence && event.component)
+      .slice(-6);
+    const latestByRef = new Map<string, Record<string, any>>();
+    for (const decision of decisions) {
+      const ref = `orchestration/${decision.component}@v${decision.version}`;
+      if (!out.some(item => item.ref === ref)) latestByRef.set(ref, decision);
+    }
+    for (const [ref, decision] of latestByRef) {
+      out.push(omitEmpty({ ref, status: "seen", deltas_count: 0,
+        note: clip(decision.policy?.adapt_every !== undefined ? `adapt_every=${decision.policy.adapt_every}` : decision.settlement, 40) }) as Record<string, unknown>);
+    }
+  } catch { /* decision history is best-effort */ }
+  return out.slice(-3);
+}

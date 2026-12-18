@@ -243,7 +243,7 @@ class StreamingBudgetProxy:
         connection = connection_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
                                     timeout=self.timeout)
         prefix = parsed.path.rstrip("/")
-        connection.putrequest(method, f"{prefix}{path}")
+        connection.putrequest(method, f"{prefix}{path}", skip_host=True)
         forward_headers = {
             "Host": parsed.netloc,
             "Content-Length": str(len(body)),
@@ -1611,6 +1611,7 @@ class FrontierEvalTracker:
             **({"duplicate_of": duplicate_of} if duplicate_of is not None else {}),
             "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
             "parent": self._parent_text(_cfg_get(record, "parent", None)),
+            "hypothesis": _cfg_get(record, "hypothesis", None),
             "model_calls": _cfg_get(record, "model_calls", None),
             "proposal_usage": _cfg_get(record, "proposal_usage", None),
             "metrics": dict(sample.metrics or {}),
@@ -1877,6 +1878,7 @@ class FrontierEvalTracker:
             "sha256": sha256 or None,
             "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
             "parent": self._parent_text(_cfg_get(record, "parent", None)),
+            "hypothesis": _cfg_get(record, "hypothesis", None),
             "model_calls": _cfg_get(record, "model_calls", None),
             "proposal_usage": _cfg_get(record, "proposal_usage", None),
             "metrics": {},

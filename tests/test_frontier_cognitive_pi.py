@@ -222,6 +222,10 @@ def run_algorithm(root: Path, *, evolution_arm="full", iterations=1, responder=N
                     "max_wall_seconds": 180,
                     "evolution_arm": evolution_arm,
                     "isolation_mode": "auto",
+                    # Scenario 3 publishes a preflight tool through python_inspect during ADAPT; the
+                    # native python tool is the path that does the publication and the current
+                    # default leaves it off (see pi_algorithm.DEFAULTS["enable_python_tool"]).
+                    "enable_python_tool": True,
                     **(extra_algorithm or {}),
                 }
             ),
@@ -474,8 +478,10 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert adapt_reqs, "evolution_arm=full must send an ADAPT request"
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
-    for required in ("component_attribution", "workspace_files", "list_workspace_files", "read_workspace_file"):
-        assert required in adapt_blob, f"ADAPT request missing {required}"
+    assert "strategy_l4_l5" in adapt_blob, "scenario 3 ADAPT must run on the strategy track"
+    for required in ("components", "trajectory_ledger", "control_surface"):
+        assert required in adapt_blob, f"strategy ADAPT request missing {required}"
+    assert "unit_friction" not in adapt_blob, "strategy track must not carry engineering-only unit_friction"
 
     out = result["out"]
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
@@ -596,9 +602,27 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert task_reqs
     assert adapt_reqs
+    # The dossier is the user message (system prompt only mentions field names in prose).
+    def adapt_dossier(req):
+        content = req["messages"][1]["content"]
+        text = content if isinstance(content, str) else "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        return json.loads(text[text.find("{"):])
+    dossiers = [adapt_dossier(r) for r in adapt_reqs]
+    assert any(d.get("reflect_track") == "strategy_l4_l5" for d in dossiers), [d.get("reflect_track") for d in dossiers]
+    strategy_dossiers = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
+    for dossier in strategy_dossiers:
+        assert "control_surface" in dossier
+        assert "trajectory_ledger" in dossier, list(dossier)
+        assert "search_topology" in dossier, list(dossier)
+        assert "valid_domains" in dossier["control_surface"], list(dossier["control_surface"])
+        assert "unit_friction" not in dossier, "strategy pass must not carry engineering-only unit_friction"
+        cadence = dossier.get("cadence_and_budget") or {}
+        assert "remaining_units" in cadence, cadence
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
-    assert "FRONTIER_TARGET_FILE" in adapt_blob and "FRONTIER_STATE_FILE" in adapt_blob
+    assert "strategy_l4_l5" in adapt_blob
+
     prompt = _prompt_blob(task_reqs[0])
+    assert "FRONTIER_TARGET_FILE" in prompt and "FRONTIER_STATE_FILE" in prompt
     assert "bash" in prompt and "submit_candidate" in prompt
     assert "Operating contract" not in prompt and "Edit only" not in prompt
     reviews_path = result["out"] / "harness_pi" / "evolution-reviews.jsonl"
@@ -744,7 +768,8 @@ def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
         prompt = _prompt_blob(body)
         if "finish_evolution" in tools:
             dossier_blob = json.dumps(body, ensure_ascii=False).replace('\\"', '"')
-            if '"iteration":4' in dossier_blob:
+            last_prompt = next((str(m.get('content') or '') for m in reversed(body.get('messages') or []) if m.get('role') in ('user', 'system')), '')
+            if '"trigger_signals"' in last_prompt and 'ADAPT' not in last_prompt[:400]:
                 # Round 1: publish tool; Round 2: publish L5 loop-policy-ts-v1; Round 3: finish_evolution.
                 if "r_pub" not in seen_ids:
                     return _tool_turn("r_pub", "python_inspect", {"code": "@tool(role='preflight')\ndef check_ok(args):\n    return {'ok': True}\n"})
@@ -867,3 +892,53 @@ def test_declarative_controls_parent_selection_sha_prefix(tmp_path):
     assert "return 15" in (out / "candidates" / "candidate_005.py").read_text(encoding="utf-8")
 
 
+
+def test_hypothesis_from_submit_reaches_evaluated_history_row(tmp_path):
+    """Slice 3: submit_candidate's decision is recorded on the evaluated history row,
+    crossing into the strategy trajectory ledger (hyp:...) and the ADAPT envelope."""
+    def responder(body):
+        prompt = _prompt_blob(body)
+        tool_msgs = _tool_messages(body)
+        if "finish_evolution" in _tool_names(body):
+            if not tool_msgs:
+                return _tool_turn("a_pub", "python_inspect", {"code": "def check_ok(args):\n    return {'ok': True}\n"})
+            ids = [m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs]
+            if "a_policy" not in ids:
+                return _tool_turn("a_policy", "reflect_component", {
+                    "op": "define", "kind": "orchestration", "name": "select_iter1",
+                    "body": json.dumps({"policy": {"controls": {"parentSelection": "best", "unitTurnBudget": 7}}}),
+                    "summary": "keep best parent",
+                })
+            return _tool_turn("f1", "finish_evolution", {"decision": "evolved", "note": "reviewed"})
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+
+        # Each iteration writes a distinct candidate value so every evaluation is fresh
+        # (no duplicate short-circuit) and the trajectory ledger grows with hypotheses.
+        for idx, (marker, value, decision) in enumerate((
+            ("iteration=1/4", "1", "constant 1 should raise relative score"),
+            ("iteration=2/4", "2", "constant 2 should raise relative score"),
+            ("iteration=3/4", "0", "revert to zero scores 0.25"),
+            ("iteration=4/4", "3", "constant 3 should raise relative score"),
+        ), start=1):
+            if marker not in prompt:
+                continue
+            write_id = f"h{idx}_w"
+            submit_id = f"h{idx}_s"
+            if write_id not in seen_ids and not _seen(body, f"return {value}"):
+                return _tool_turn(write_id, "bash", {"command": f"printf 'def solve():\\n    return {value}\\n' > baseline.py"})
+            if submit_id not in seen_ids:
+                return _tool_turn(submit_id, "submit_candidate", {"path": "baseline.py", "decision": decision})
+        return _text_turn("done")
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=4, responder=responder)
+    hist = [json.loads(l) for l in (result["out"] / "history.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    evaluated = [row for row in hist if row.get("decision") not in ("evolved", "adapt_review") and row.get("iteration") is not None]
+    assert evaluated, hist
+    hyps = {row.get("hypothesis") for row in evaluated}
+    assert "constant 1 should raise relative score" in hyps, hyps
+    ad_blobs = [json.dumps(q, ensure_ascii=False) for q in result["sse"].requests if "finish_evolution" in _tool_names(q)]
+    assert ad_blobs and any("hyp:" in blob for blob in ad_blobs), "the strategy ledger should surface the hypothesis"
+    strategy_blob = ad_blobs[-1]
+    assert "trajectory_ledger" in strategy_blob and "pareto_anchors" in strategy_blob
+    assert "budget_facts" not in strategy_blob or "remaining_units" in strategy_blob
+    pub = [json.loads(l) for l in next(result["out"].rglob("public-events.jsonl")).read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert any(e.get("hypothesis") == "constant 1 should raise relative score" for e in pub if e.get("type") == "receipt"), pub[:2]

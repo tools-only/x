@@ -3,7 +3,7 @@ import type { Component, LayeredComponents } from "../arc_layered_components.ts"
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
 export type TrialTrack = "tool" | "orchestration" | "prompt" | "other";
 export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number };
-export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[] };
+export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[]; advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention" };
 
 export function trialTrackOf(kind: Component["kind"]): TrialTrack {
   if (kind === "tool") return "tool";
@@ -80,7 +80,15 @@ export class TrialController {
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
         && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
-    const updated: TrialState = verdict ? { ...trial, status: verdict } : trial;
+    const advisoryObservation: TrialState["advisoryObservation"] = this.options.advisoryOnly && verdict === "inconclusive"
+      ? (valid.every(delta => (delta.interventions ?? 0) <= 0)
+        ? "no_intervention"
+        : trial.baselineScore !== undefined && scores.length > 0
+          ? Math.max(...scores) > trial.baselineScore ? "observed_improved"
+            : Math.max(...scores) < trial.baselineScore ? "observed_regressed" : "observed_neutral"
+          : valid.length > 0 ? "observed_neutral" : undefined)
+      : undefined;
+    const updated: TrialState = verdict ? { ...trial, status: verdict, ...(advisoryObservation ? { advisoryObservation } : {}) } : trial;
     this.slots.set(targetTrack, updated);
     if (verdict && this.options.store) {
       this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, verdict);

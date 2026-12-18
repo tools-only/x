@@ -48,8 +48,12 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
   for (const event of actions) {
     const payload = event.payload;
     const action = payload.action && typeof payload.action === "object" ? payload.action as Record<string, unknown> : undefined;
+    // Support both structured action payloads (op/code/args) and Pi host tool payloads (tool/args).
+    const opName = action?.op ?? (typeof payload.action === "string" ? payload.action : undefined) ?? payload.tool;
+    const opCode = action?.code ?? payload.code;
+    const opArgs = action?.args ?? payload.arguments ?? payload.args;
     const fingerprint = typeof payload.fingerprint === "string" ? payload.fingerprint : createHash("sha256")
-      .update(JSON.stringify([action?.op ?? payload.action, action?.code ?? payload.code, action?.args ?? payload.arguments],
+      .update(JSON.stringify([opName, opCode, opArgs],
         (_key, value) => value && typeof value === "object" && !Array.isArray(value)
           ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)).digest("hex");
     const group = groups.get(fingerprint) ?? { fingerprint, count: 0, totalElapsedMs: 0, sampleSeqs: [] };
@@ -121,7 +125,7 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
         const error = payload.error ?? receipt.error;
         const output = payload.output ?? receipt.text;
         const published = payload.published ?? receipt.published;
-        return { seq: event.seq, action: String(action?.op ?? payload.action ?? ""),
+        return { seq: event.seq, action: String(action?.op ?? (typeof payload.action === "string" ? payload.action : undefined) ?? payload.tool ?? ""),
           elapsedMs: typeof payload.elapsed_ms === "number" ? payload.elapsed_ms : undefined,
           errorPreview: typeof error === "string" ? error.slice(0, 160) : undefined,
           outputPreview: typeof output === "string" ? output.slice(0, 160) : undefined,

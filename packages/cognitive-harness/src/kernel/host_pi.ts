@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, dirname, relative, resolve, sep } from "node:path";
@@ -145,11 +147,45 @@ export type PiHostOptions = {
   };
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
+  /** Optional dossier projection mode: legacy (default) or compact_dual_track. */
+  dossierMode?: "legacy" | "compact_dual_track";
+  /** Optional per-track review prompts keyed by reflect track. */
+  reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
+  scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
   /** Optional per-kind body length caps for this Pi host. */
   componentLimits?: Partial<Record<Kind, number | null>>;
 };
 
+// Slice 3: on-demand minimal templates for invalid reflect_component bodies (progressive disclosure).
+const MINIMAL_TOOL_TEMPLATE = `
+
+[Minimal valid tool template]
+def <name>(args):
+    # args is a dict; for role="preflight" or "invariant", return {"ok": True} or {"ok": False, "error": "..."}
+    return {"ok": True}`;
+const MINIMAL_ORCHESTRATION_TEMPLATES = `
+
+[Minimal valid orchestration templates]
+1) Declarative controls-only JSON (keeps default cadence):
+{"policy":{"controls":{"phase":"REFRAME","unitTurnBudget":24}}}
+2) Executable // loop-policy-ts-v1:
+// loop-policy-ts-v1
+export function initialState(){return null;}
+export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}`;
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
+
+/** Slice 3 (compact dossier): flatten a pi tool result into bounded plain text. */
+function toolText(result: unknown): string {
+  if (result == null) return "";
+  if (typeof result === "string") return result;
+  if (Array.isArray(result)) return result.map(item => (typeof item === "string" ? item : (item as { text?: unknown })?.text != null ? String((item as { text?: unknown }).text) : "")).filter(Boolean).join(" ");
+  if (typeof result === "object") {
+    const content = (result as { content?: unknown }).content;
+    if (content !== undefined) return toolText(content);
+    try { return JSON.stringify(result); } catch { return String(result); }
+  }
+  return String(result);
+}
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const root = options.root;
@@ -165,21 +201,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return { evolution: described.defaultEvolution, wiredControlKeys: described.wiredControlKeys };
   };
   const verifiedOutcome = () => options.successPredicate?.() === true;
-  // Pi has no success predicate unless the domain supplies one, so the default is advisory: the
-  // outcome keeps its original status but is attributed to the host (unverified) instead of the
-  // evaluator, which keeps the trial controller from disposing of a component over a failure the
-  // agent never adopted as its own target.
+  // Objective provenance stays on the outcome (an evaluator receipt keeps `provenance: "evaluator"`);
+  // whether the host may auto-dispose of components is gated separately by `advisoryTrials`. When
+  // no success predicate is supplied, `!verifiedOutcome()` keeps trials advisory: the outcome keeps
+  // its original status, and the trial controller never rolls a component back over a failure the
+  // agent never adopted as its own target (audit #02).
   const baseAdapter = options.adapter;
   const adapter: typeof baseAdapter = {
     domainId: baseAdapter.domainId,
     describe: () => baseAdapter.describe(),
     onInput: raw => baseAdapter.onInput(raw),
     onReceipt: raw => baseAdapter.onReceipt(raw),
-    closeUnit: raw => {
-      const outcome = baseAdapter.closeUnit(raw);
-      return verifiedOutcome() ? outcome : { ...outcome, provenance: "host" as const };
-    },
+    closeUnit: raw => baseAdapter.closeUnit(raw),
     ...(baseAdapter.workspaceContext ? { workspaceContext: () => baseAdapter.workspaceContext!() } : {}),
+    ...(baseAdapter.objectiveContext ? { objectiveContext: () => baseAdapter.objectiveContext!() } : {}),
+    ...(baseAdapter.reviewBrief
+      ? { reviewBrief: (track: "engineering_l1_l3" | "strategy_l4_l5") => baseAdapter.reviewBrief!(track) }
+      : {}),
     ...(baseAdapter.validateCandidate
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
       : {}),
@@ -190,7 +228,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }),
     allowedLayers: options.allowedLayers as CapabilityLayer[] | undefined,
     allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
-    advisoryTrials: options.advisoryTrials, trialWindow: options.trialWindow,
+    advisoryTrials: options.advisoryTrials === true || !verifiedOutcome(), trialWindow: options.trialWindow,
     enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.seedMethodSkill });
   const components = system.store;
   const historyPath = resolve(root, "public-events.jsonl");
@@ -244,6 +282,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let defaultEvolutionEvents: string[] = [];
   let lastAdaptReviewBoundary = -Infinity;
   let noProgressStreak = 0;
+  // Slice 3: hypothesis-grade statistic. A unit whose local verification commands all
+  // succeeded before settlement but whose official eval receipt still rejected it.
+  let unitHadCleanLocalVerify = false;
+  let localOkOfficialFailedCount = 0;
+  const unitMetaByIndex = new Map<number, { controls: Record<string, unknown>; consults: number }>();
+  const unitMetaByUnit = new Map<number, { controls: Record<string, unknown>; consults: number }>();
   let latestCheck: { sequence: number; memory: string; version: number; status: string; witness: string } | undefined;
   let latestCompletion: { sequence: number; tool: string; status: string; progress?: number; error?: string } | undefined;
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
@@ -327,6 +371,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     triggerSignals: string[];
     reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5";
     extraStrategyPass: boolean;
+    /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
+    trackLabel?: string;
     cadenceSnapshot: {
       review_boundary: number;
       units_since_strategy_review: number;
@@ -335,8 +381,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       strategy_every_n: number;
       no_progress_streak: number;
     };
-  } | undefined;
-  // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
+  } | undefined
+    // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
   const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
   const readonlyPaths = (workspacePolicy?.readonlyPaths ?? []).map(p => resolve(p));
   const denyPaths = (workspacePolicy?.denyPaths ?? []).map(p => resolve(p));
@@ -610,12 +656,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("tool_execution_end", event => {
     const started = runningTools.get(event.toolCallId);
     runningTools.delete(event.toolCallId);
+    const toolOk = !event.isError && !event.result?.isError;
     recordProcess({ type: "tool", tool: event.toolName, call_id: event.toolCallId,
-      args: started?.args, result: event.result, ok: !event.isError && !event.result?.isError,
+      args: started?.args, result: event.result, ok: toolOk,
       component_version: started?.version,
-      elapsed_ms: started ? Date.now() - started.started : null });
-    if (localVerificationTools.includes(event.toolName) && !event.isError && !event.result?.isError) {
-      system.control.afterToolCall({ name: event.toolName, op: event.toolName, isLocalVerification: true }, { ok: true });
+      elapsed_ms: started ? Date.now() - started.started : null,
+      // Slice 3 (compact dossier): bounded arg hash + error text so unit_friction can be
+      // rebuilt without retaining full tool args/results in the process stream read.
+      arg_key: started
+        ? createHash("sha256").update(JSON.stringify([event.toolName, started.args ?? null])).digest("hex").slice(0, 16)
+        : null,
+      ...(toolOk ? {} : { error_text: toolText(event.result).slice(0, 200) }) });
+    // Slice 3: "clean" means every local verification command in the unit succeeded, so a
+    // failing verification resets the flag rather than leaving an earlier success standing.
+    if (localVerificationTools.includes(event.toolName)) {
+      unitHadCleanLocalVerify = !event.isError && !event.result?.isError;
+      if (unitHadCleanLocalVerify)
+        system.control.afterToolCall({ name: event.toolName, op: event.toolName, isLocalVerification: true }, { ok: true });
     }
   });
   pi.on("message_end", event => {
@@ -637,6 +694,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const pythonBindings = () => prime[0] ? components.list("tool").filter(item => invokable(item) && toolSelected(item))
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
+  // Slice 3: shared brief mode label for a tool component (used by the component index and ADAPT handoff).
+  const toolModeLabel = (item: { name: string }, role: unknown): string =>
+    isSensorRole(role) || role === "digest" ? "auto on eval receipt"
+      : isInvariantRole(role) || role === "preflight" ? `auto before ${options.submission.name}`
+      : role === "probe" ? "callable in python"
+      : `direct tool + .harness_tools/${item.name}.py`;
   const buildExecutablePolicyView = (failedFlag: boolean, completedFlag: boolean): { refs: ExactRef[]; view: LoopView } => {
     const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
       kind: item.kind, name: item.name, version: item.version, hash: item.hash,
@@ -644,12 +707,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const reviews = records(reviewsPath);
     const checks = records(resolve(root, "memory-checks.jsonl"));
     const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
+    const controlStatus = system.control.scientificControlStatus();
+    const unitCap = effectiveMaxToolCalls();
+    const remainingUnitActions = unitCap === undefined ? 0 : Math.max(0, unitCap - toolCallsThisUnit);
+    const wallLeftMs = controlStatus.budgets.maxWallMs === undefined
+      ? 0
+      : Math.max(0, controlStatus.budgets.maxWallMs - controlStatus.elapsedMs);
+    const boundarySeq = Math.max(syncedSequence, 0);
+    const openFindings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundarySeq).map(item => [item.id, item])).values()]
+      .filter(item => item.status === "open");
+    const evidenceSnap = reviewEvidence(records(processPath).filter(event => event.sequence <= boundarySeq), checks, reviews, openFindings, boundarySeq);
     const view: LoopView = {
       level: 0,
       pass: reviewBoundary,
       unitIndex: reviewBoundary,
-      lastPass: { failures: Number(failedFlag), no_progress: false, new_states: 0, completed: completedFlag },
-      budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 },
+      lastPass: { failures: Number(failedFlag), no_progress: noProgressStreak > 0, new_states: 0, completed: completedFlag },
+      budget: { actionsLeft: remainingUnitActions, passActionsLeft: remainingUnitActions, timeLeftMs: wallLeftMs },
       components: refs,
       outputs: {},
       cadenceFacts: {
@@ -658,7 +731,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? reviews.length
           : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
         consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
-        openUncheckedFindings: 0,
+        openUncheckedFindings: evidenceSnap.open_findings.filter(item => item.followup_check_count === 0).length,
         noProgressStreak,
       },
       domainFacts: {
@@ -787,78 +860,177 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (item.type === "usage") writeFileSync(resolve(root, "child-usage.jsonl"),
         JSON.stringify({ model: auditModel.id, provider: auditModel.provider, usage: item.usage ?? {} }) + "\n", { flag: "a" });
     };
-    const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
-    const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence);
-    const checks = ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
-      .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
-      .sort((left, right) => left.sequence - right.sequence);
-    let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
-    const evidence = reviewEvidence(processEvents, checks, reviews, findings, boundary.sequence);
-    let reviewNoChangeStreak = 0;
-    for (let index = reviews.length - 1; index >= 0 && reviews[index].decision !== "evolved"; index--) reviewNoChangeStreak++;
-    const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
-    let failedReceiptStreak = 0;
-    for (let index = pastReceipts.length - 1; index >= 0; index--) {
-      const status = (pastReceipts[index].receipt ?? pastReceipts[index]).status;
-      if (status === "rejected" || status === "environment_error") failedReceiptStreak++;
-      else break;
-    }
-    const decisionFacts = {
-      reviews_completed: reviews.length,
-      reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
-      consecutive_reviews_without_change: reviewNoChangeStreak,
-      consecutive_failed_public_receipts: failedReceiptStreak,
-      open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
-      ...(() => {
-        const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
-        const last = changes.at(-1);
-        if (!last) return {};
-        const revisions = changes.slice().reverse().findIndex(event => event.name !== last.name);
-        const consecutive = revisions < 0 ? changes.length : revisions;
-        const otherMechanisms = processEvents.some(event => event.sequence >= (changes.at(-consecutive)?.sequence ?? 0)
-          && event.type === "component_change" && event.kind !== "memory");
-        return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
-      })(),
+    const compactPreview = (value: unknown, limit = 160): string | undefined => {
+      if (value === undefined || value === null) return undefined;
+      const raw = typeof value === "string" ? value : JSON.stringify(value);
+      if (!raw) return undefined;
+      return raw.length <= limit ? raw : `${raw.slice(0, limit)}...(${raw.length} chars)`;
     };
-    const unitToolSummary = (() => {
-      // Tool events are stamped with the input sequence (2k-1) of the unit they
-      // belong to; the receipt of that unit sits at 2k. Cutting at the previous
-      // receipt's sequence therefore captures exactly this unit's tool calls
-      // (previously `>= boundary.sequence` excluded them all).
-      const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
-      const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
-      const tools = processEvents.filter(event => event.type === "tool"
-        && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput);
-      const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
-      for (const event of tools) {
-        const name = String(event.tool ?? "unknown");
-        const entry = byTool.get(name) ?? { calls: 0, elapsed_ms: 0, failures: 0 };
-        entry.calls++;
-        entry.elapsed_ms += Number(event.elapsed_ms ?? 0);
-        if (!event.ok) entry.failures++;
-        byTool.set(name, entry);
+    const compactProcessEvent = (event: Record<string, any>) => {
+      const { args, arguments: arguments_, result: rawResult, ...rest } = event;
+      if (event.type !== "tool") return rest;
+      const resObj = rawResult && typeof rawResult === "object" ? rawResult as Record<string, any> : undefined;
+      const contentText = Array.isArray(resObj?.content)
+        ? resObj.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).filter(Boolean).join("\n")
+        : typeof rawResult === "string" ? rawResult : undefined;
+      // Omit large args/code bodies and duplicate structuredContent; keep compact previews & byte size.
+      const argsCompact = (() => {
+        if (!args || typeof args !== "object") return compactPreview(args, 120);
+        const slim: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
+          if (k === "content" || k === "code" || k === "oldText" || k === "newText") {
+            const s = typeof v === "string" ? v : JSON.stringify(v ?? "");
+            slim[`${k}_bytes`] = Buffer.byteLength(s, "utf8");
+          } else {
+            slim[k] = typeof v === "string" && v.length > 140 ? compactPreview(v, 140) : v;
+          }
+        }
+        return slim;
+      })();
+      const rawResultBytes = rawResult !== undefined ? Buffer.byteLength(JSON.stringify(rawResult), "utf8") : 0;
+      return {
+        ...rest,
+        ...(argsCompact !== undefined ? { args_summary: argsCompact } : {}),
+        ...(contentText ? { result_preview: compactPreview(contentText, 180) } : {}),
+        ...(rawResultBytes > 0 ? { result_bytes: rawResultBytes } : {}),
+      };
+    };
+    // Re-read synchronized telemetry at the start of each pass so Pass 2 sees
+    // Pass 1's reviews, findings, component changes and evidence.
+    let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
+    const loadBoundarySnapshot = (passIndex: number, includeSameBoundaryPass1 = false) => {
+      const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
+      const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence
+        || (includeSameBoundaryPass1 && event.sequence === boundary.sequence && event.pass === 1));
+      const checks = ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
+        .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
+        .sort((left, right) => left.sequence - right.sequence);
+      const findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
+      const evidence = reviewEvidence(processEvents, checks, reviews, findings, boundary.sequence);
+      let reviewNoChangeStreak = 0;
+      for (let index = reviews.length - 1; index >= 0 && reviews[index].decision !== "evolved"; index--) reviewNoChangeStreak++;
+      const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
+      let failedReceiptStreak = 0;
+      for (let index = pastReceipts.length - 1; index >= 0; index--) {
+        const status = (pastReceipts[index].receipt ?? pastReceipts[index]).status;
+        if (status === "rejected" || status === "environment_error") failedReceiptStreak++;
+        else break;
       }
-      return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })) };
-    })();
-    const lastEvalElapsed = (() => {
-      const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
-      if (typeof receipt?.elapsed_ms === "number") return receipt.elapsed_ms / 1000;
-      if (typeof receipt?.elapsed_s === "number") return receipt.elapsed_s;
-      const metrics = (receipt?.metrics ?? receipt?.result) as Record<string, unknown> | undefined;
-      if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
-      return null;
-    })();
-    const buildDossier = (passTrack: "engineering_l1_l3" | "strategy_l4_l5", passSignals: string[]) => {
-      const wiredControls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) };
+      const decisionFacts = {
+        reviews_completed: reviews.length,
+        reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
+        consecutive_reviews_without_change: reviewNoChangeStreak,
+        consecutive_failed_public_receipts: failedReceiptStreak,
+        open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
+        ...(() => {
+          const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
+          const last = changes.at(-1);
+          if (!last) return {};
+          const revisions = changes.slice().reverse().findIndex(event => event.name !== last.name);
+          const consecutive = revisions < 0 ? changes.length : revisions;
+          const otherMechanisms = processEvents.some(event => event.sequence >= (changes.at(-consecutive)?.sequence ?? 0)
+            && event.type === "component_change" && event.kind !== "memory");
+          return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
+        })(),
+      };
+      const unitToolSummary = (() => {
+        // Tool events are stamped with the input sequence (2k-1) of the unit they
+        // belong to; the receipt of that unit sits at 2k. Cutting at the previous
+        // receipt's sequence therefore captures exactly this unit's tool calls
+        // (previously `>= boundary.sequence` excluded them all).
+        const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
+        const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
+        const tools = processEvents.filter(event => event.type === "tool"
+          && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput);
+        const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
+        for (const event of tools) {
+          const name = String(event.tool ?? "unknown");
+          const entry = byTool.get(name) ?? { calls: 0, elapsed_ms: 0, failures: 0 };
+          entry.calls++;
+          entry.elapsed_ms += Number(event.elapsed_ms ?? 0);
+          if (!event.ok) entry.failures++;
+          byTool.set(name, entry);
+        }
+        return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })) };
+      })();
+      const lastEvalElapsed = (() => {
+        const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
+        if (typeof receipt?.elapsed_ms === "number") return receipt.elapsed_ms / 1000;
+        if (typeof receipt?.elapsed_s === "number") return receipt.elapsed_s;
+        const metrics = (receipt?.metrics ?? receipt?.result) as Record<string, unknown> | undefined;
+        if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
+        return null;
+      })();
+      return { processEvents, reviews, checks, findings, evidence, decisionFacts, unitToolSummary, lastEvalElapsed };
+    };
+    type PassHandoff = {
+      pass: number;
+      reflect_track: string;
+      decision: string;
+      note: string;
+      changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
+    };
+    const buildDossier = (
+      passTrack: "engineering_l1_l3" | "strategy_l4_l5",
+      passSignals: string[],
+      passIndex: number,
+      pass1Handoff?: PassHandoff,
+    ) => {
+      const snapshot = loadBoundarySnapshot(passIndex, Boolean(pass1Handoff));
+      let { processEvents, reviews, checks, findings, evidence, decisionFacts, unitToolSummary, lastEvalElapsed } = snapshot;
+      const wiredControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) };
+      if (options.dossierMode === "compact_dual_track") {
+        const brief = (() => {
+          try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
+          catch { return {}; }
+        })();
+        const described = adapterDefaultEvolution();
+        return buildCompactDossier({
+          passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
+          reviews, checks, processEvents, findings,
+          activePolicy, activeDeclaredControls,
+          unitMetaByIndex,
+          unitMetaByUnit,
+          unitToolSummary, lastEvalElapsed,
+          diagnostics: system.diagnostics(),
+          historyEvents: history(),
+          lastTaskSequence,
+          roleOf,
+          maxToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
+          localOkOfficialFailedCount,
+          workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
+          wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
+          records, root,
+        });
+      }
       const liveComponents = components.list().map(item => ({
         kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
       }));
       const trackGuidance = passTrack === "strategy_l4_l5"
         ? "Focus this pass on general methodology and search topology (L4-L5): inspect the multi-iteration trajectory and kernel_cadence; adjust wired L5 orchestration controls, L4 subagents/consult, or L4 method priors to escape local optima rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
         : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
+      const taskRecent = processEvents
+        .filter(event => event.sequence >= lastTaskSequence && event.type !== "bash_audit")
+        .map(compactProcessEvent);
+      const recentEvents = processEvents
+        .filter(event => event.sequence < lastTaskSequence && event.type !== "bash_audit")
+        .slice(-24)
+        .map(({ args, arguments: arguments_, result, ...facts }) => facts);
+      const currentPromptText = typeof (boundary.task as any)?.prompt === "string" ? String((boundary.task as any).prompt) : "";
+      const compactPublicEvents = boundary.recent.map((ev: any) => {
+        if (ev?.type === "input" && ev?.task && typeof ev.task.prompt === "string") {
+          const p = ev.task.prompt as string;
+          if (p.length > 300 && p === currentPromptText) {
+            const { prompt: _omitted, ...restTask } = ev.task;
+            return { ...ev, task: { ...restTask, prompt_omitted: "same_as_completed_task" } };
+          }
+        }
+        return ev;
+      });
       return JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
         trigger_signals: passSignals,
         reflect_track: passTrack,
+        pass_index: passIndex,
         reflect_track_guidance: trackGuidance,
         kernel_cadence: boundary.cadenceSnapshot,
         component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
@@ -867,13 +1039,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         unit_tool_summary: unitToolSummary,
         wired_controls: wiredControls, wired_l5_controls: wiredControls,
         active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
-        decision_facts: decisionFacts, recent_public_events: boundary.recent,
-        process_evidence: { task_recent: processEvents.filter(event => event.sequence >= lastTaskSequence),
+        decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
+        ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
+        process_evidence: { task_recent: taskRecent,
           ...evidence,
-          recent_events: processEvents.filter(event => event.sequence < lastTaskSequence).slice(-24)
-            .map(({ args, arguments: arguments_, result, ...facts }) => facts), recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
+          recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
           totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-          history_access: "read_process_evidence(source, offset, limit); full records, not semantic correctness judgments",
+          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
           limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
         previous_review: existsSync(resolve(root, "evolution-latest.json"))
           ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
@@ -896,17 +1068,62 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read complete process, review, check, or synchronized public records by offset. No evaluation files or future inputs.",
-        parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]), offset: Type.Number(), limit: Type.Number() }),
+      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records (~6000 chars).",
+        parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
+          offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
+          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()) }),
         execute: async (args: Record<string, any>) => {
-          if (!Number.isSafeInteger(args.offset) || args.offset < 0 || !Number.isSafeInteger(args.limit) || args.limit < 1)
+          const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
+          const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;
+          if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1)
             return result("offset must be nonnegative and limit positive integers", true);
-          const source = args.source === "process" ? processEvents : args.source === "reviews" ? reviews : args.source === "checks" ? checks
+          // Re-read from disk on every call so records written by an earlier pass of
+          // the same evolution run are visible, still capped at this boundary.
+          const rawSource = args.source === "process" ? records(processPath).filter(event => event.sequence <= boundary.sequence)
+            : args.source === "reviews" ? records(reviewsPath).filter(event => event.sequence < boundary.sequence
+                || (event.sequence === boundary.sequence && (event.pass === 1 || event.pass === 2)))
+            : args.source === "checks" ? ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
+                .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
+                .sort((left, right) => left.sequence - right.sequence)
             : args.source === "findings" ? records(findingsPath).filter(item => item.sequence <= boundary.sequence)
-            : args.source === "public" ? history().filter(event => event.sequence <= boundary.sequence) : undefined;
-          const end = args.offset + Math.min(args.limit, 20);
-          return source ? result({ total: source.length, next_offset: end < source.length ? end : null,
-            records: source.slice(args.offset, end) }) : result("unknown evidence source", true);
+            : args.source === "public" ? history().filter(event => event.sequence <= boundary.sequence)
+            : undefined;
+          if (!rawSource) return result("unknown evidence source", true);
+          const filtered = rawSource.filter((item: any) => {
+            if (typeof args.event_type === "string" && args.event_type && String(item?.type ?? "") !== args.event_type) return false;
+            if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
+            return true;
+          });
+          const cappedLimit = Math.min(limit, 50);
+          const sliceStart = args.from_tail === true
+            ? Math.max(0, filtered.length - offset - cappedLimit)
+            : offset;
+          const sliceEnd = args.from_tail === true
+            ? Math.max(0, filtered.length - offset)
+            : offset + cappedLimit;
+          const picked: any[] = [];
+          let chars = 0;
+          const MAX_CHARS = 6000;
+          const MAX_RECORD_CHARS = 1200;
+          for (const rec of filtered.slice(sliceStart, sliceEnd)) {
+            let view = args.raw === true ? rec : args.source === "process" ? compactProcessEvent(rec) : rec;
+            let serialized = JSON.stringify(view);
+            if (serialized.length > MAX_RECORD_CHARS) {
+              const capped: any = { ...view, truncated: true };
+              if (typeof capped.task?.prompt === "string") capped.task = { ...capped.task, prompt: capped.task.prompt.slice(0, MAX_RECORD_CHARS) };
+              if (typeof capped.receipt?.observation === "string") capped.receipt = { ...capped.receipt, observation: capped.receipt.observation.slice(0, MAX_RECORD_CHARS) };
+              if (typeof capped.text === "string") capped.text = capped.text.slice(0, MAX_RECORD_CHARS);
+              view = capped;
+              serialized = JSON.stringify(view);
+            }
+            if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
+            picked.push(view);
+            chars += serialized.length;
+          }
+          const nextOffset = args.from_tail === true
+            ? (sliceStart > 0 ? offset + picked.length : null)
+            : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
+          return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
         } },
       { name: "read_component", description: readTool.description, parameters: readTool.parameters,
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
@@ -973,16 +1190,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       passSignals: string[],
       passIndex: number,
       totalPasses: number,
+      pass1Handoff?: PassHandoff,
     ) => {
       const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
-      const passDossier = buildDossier(passTrack, passSignals);
+      const passDossier = buildDossier(passTrack, passSignals, passIndex, pass1Handoff);
+      const passPrompt = options.reviewPrompts?.[passTrack] ?? ADAPT_PROMPT;
+      const passTools = tools;
       evolutionController = new AbortController();
       const started = Date.now();
       let review: { decision: string; mutations: string[]; note: string };
       try {
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
-          systemPrompt: ADAPT_PROMPT, dossier: passDossier, tools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       const changedComponents = components.list().flatMap(item => {
         const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
@@ -998,12 +1218,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         reflect_track: passTrack, trigger_signals: passSignals,
         elapsed_ms: Date.now() - started, ...review,
       }) + "\n", { flag: "a" });
+      system.append([{
+        unitId: system.continuity.snapshot().unitId,
+        actor: "review",
+        kind: "review",
+        payload: {
+          completed: true,
+          sequence: boundary.sequence,
+          pass: passIndex,
+          total_passes: totalPasses,
+          reflect_track: passTrack,
+          decision: changedComponents.length > 0 ? "evolved" : review.decision,
+          changes: changedComponents.length,
+        },
+      }]);
       return { review, changedComponents };
     };
     if (boundary.extraStrategyPass) {
       const pass1Signals = boundary.triggerSignals.filter(sig => sig !== "strategy_l4_l5_overdue");
       const pass1 = await runOnePass("engineering_l1_l3", pass1Signals.length ? pass1Signals : ["milestone"], 1, 2);
-      const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2);
+      const pass1Handoff: PassHandoff = {
+        pass: 1,
+        reflect_track: "engineering_l1_l3",
+        decision: pass1.changedComponents.length > 0 ? "evolved" : pass1.review.decision,
+        note: pass1.review.note,
+        changed_components: pass1.changedComponents,
+      };
+      const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
       const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
       const mergedMutations = [...pass1.review.mutations, ...pass2.review.mutations];
       const mergedNote = [pass1.review.note, pass2.review.note].filter(Boolean).join(" | ");
@@ -1341,6 +1582,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
         nestedCallsThisUnit = 0;
+        unitHadCleanLocalVerify = false;
         consultCallsThisUnit.count = 0;
       }
       if (event.type === "input" && prime[1]) {
@@ -1476,7 +1718,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         // Only a receipt that reports a verdict settles a unit. `proposed` and `unknown` still end
         // the instance, but report no success, no failure and no unit verification (audit #05).
         const settled = ["executed", "rejected", "environment_error"].includes(settledStatus);
+        const hadCleanLocalVerify = unitHadCleanLocalVerify;
+        const validUnit = settledStatus === "executed";
+        const duplicateReceipt = Boolean((settledReceipt as { duplicate?: unknown }).duplicate);
+        // consultCallsThisUnit is reset per unit; the consult cap would already stop the agent,
+        // so the count at receipt time equals consults made in this unit.
+        const receiptConsults = consultCallsThisUnit.count;
         system.close(event);
+        if (settled) {
+          const settledControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+          unitMetaByIndex.set(reviewBoundary + 1, { controls: settledControls, consults: Math.max(0, receiptConsults) });
+          unitMetaByUnit.set(system.continuity.snapshot().unitId, { controls: settledControls, consults: Math.max(0, receiptConsults) });
+          if (hadCleanLocalVerify && !validUnit && !duplicateReceipt) localOkOfficialFailedCount++;
+          unitHadCleanLocalVerify = false;
+        }
         if (settled) system.control.onUnitSettle({
           unitId: system.continuity.snapshot().unitId,
           valid: settledStatus === "executed",
@@ -1486,7 +1741,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           input: JSON.stringify(lastTask).slice(0, 180), receipt: JSON.stringify(settledReceipt).slice(0, 240),
           outcome: String(settledReceipt.status ?? "unknown"),
           important: ["rejected", "environment_error"].includes(String(settledReceipt.status)) || latestCheck?.status === "counterexample" });
-        components.onScopeTransition(cycle, cycle + 1);
+        components.onScopeTransition(
+          cycle,
+          cycle + 1,
+          options.scopeTransitionMode === "same_scope_local_only" ? { sameScopeLocalOnly: true } : undefined,
+        );
         latestRole = undefined;
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
           loop = undefined;
@@ -1730,6 +1989,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             policy,
             triggerSignals,
             reflectTrack,
+            trackLabel: reflectTrack,
             extraStrategyPass,
             cadenceSnapshot,
             recent: publicEvents.slice(-8).filter(item => item.sequence !== lastTaskSequence && item.sequence !== sequence), loop,
@@ -1772,14 +2032,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, restore, or retire a versioned component. All component names must be lowercase snake_case (`^[a-z][a-z0-9_]{0,40}$`). Where each kind takes effect in this host: "
-      + "tool — body must define a top-level synchronous function with the exact same name taking one dict argument: def <name>(args): ... returning a JSON-serializable value (pack optional parameters inside args or give them defaults); role='preflight'|'invariant' runs automatically before submit_candidate and must return {'ok': True} or {'ok': False, 'error': '...'}; role='checker' runs after preflight and must return {'done': bool, 'progress'?: float, 'violations'?: [str]}; role='sensor'|'digest' runs automatically on BOTH task input ({'task', 'sequence'}, no 'receipt' key — use args.get('receipt')) and eval receipt ({'task', 'receipt', 'sequence'}) and must return a JSON dict; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
-      + "memory — injected into context (up to 2000 chars); when its body contains check:tool:<name> it is re-checked on every receipt with {'task', 'receipt', 'sequence'} and the tool must return {'status': 'supported'|'counterexample'|'unknown', 'witness': '...'} (counterexample marks the memory contradicted); "
-      + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches (allowed metrics: invalid_streak, no_progress, no_progress_streak, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never; combinators: &&/|| or and/or), otherwise read_component on demand; "
-      + "subagent — selected by consult via name (up to 4000 chars); "
-      + "orchestration — declarative '{\"policy\": {\"controls\": {...}}}' (up to 2400 bytes) or // loop-policy-ts-v1 (up to 12KB; // workflow-ts-v1 is afterSettle only; solveStep is not wired); controls are validated immediately and take effect on the next iteration. "
-      + "Retiring an orchestration resumes default scheduling.",
-    parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
+    description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case). "
+      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "memory: <=2000 chars; check:tool:<name> returns {'status': 'supported'|'counterexample'|'unknown', 'witness'}. "
+      + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
+      + "subagent: <=4000 chars via consult. "
+      + "orchestration: {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -1794,7 +2052,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     async execute(_id, args) {
       try {
         if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
-          throw new Error("invalid tool role");
+          throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);
         if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
         if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
         if (args.kind === "tool" && reserved.includes(args.name))
@@ -1903,8 +2161,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (item.kind === "tool") syncExportTools();
         return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}`);
       } catch (error) {
-        if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, String(error));
-        return result(String(error), true);
+        const failure = String(error);
+        if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
+        const hint = failure.includes("[Minimal valid") ? "" : args.kind === "tool" ? MINIMAL_TOOL_TEMPLATE : args.kind === "orchestration" ? MINIMAL_ORCHESTRATION_TEMPLATES : "";
+        return result(failure + hint, true);
       }
     },
   };
@@ -1980,7 +2240,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const matchedSkills = system.matchedComponents("skill", ws);
     const matchedPrompts = system.matchedComponents("prompt", ws);
     const matchedIds = new Set([...matchedSkills, ...matchedPrompts].map(item => `${item.kind}/${item.name}`));
-    const baseInjected = active.filter(item => (item.kind === "prompt" || prime[1] && item.kind === "memory") && eligible(item) && item.status !== "probation"
+    const baseInjected = active.filter(item =>
+      (item.kind === "prompt" || prime[1] && item.kind === "memory")
+      && eligible(item)
+      && item.status !== "probation"
+      && !item.when
       && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
@@ -1998,10 +2262,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const role = roleOf(item);
         const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
         const mode = item.kind === "tool"
-          ? (isSensorRole(role) || role === "digest" ? " [auto on eval receipt]"
-            : isInvariantRole(role) || role === "preflight" ? ` [auto before ${options.submission.name}]`
-            : role === "probe" ? " [callable in python]"
-            : " [direct tool + .harness_tools/" + item.name + ".py]")
+          ? ` [${toolModeLabel(item, role)}]`
           : item.kind === "skill"
             ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]")
             : "";
@@ -2014,10 +2275,35 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     } : undefined;
     const adaptChanges = (latestAdapt?.changed_components ?? []).filter(change => change.retired
       || active.some(item => item.kind === change.kind && item.name === change.name && item.version === change.version && eligible(item)));
+    // Slice 3: each changed component carries its layer and trigger/control mode, so the TASK
+    // agent sees how a new component is wired (auto-before-submit, eval receipt, controls=...).
+    type HandoffChange = { kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean };
+    const handoffChangeLabel = (change: HandoffChange) => {
+      const liveItem = active.find(item => item.kind === change.kind && item.name === change.name && item.version === change.version);
+      const layer = (liveItem as { layer?: string } | undefined)?.layer ?? defaultLayerForCarrier(change.kind as CarrierKind);
+      const role = change.role ?? roleOf(liveItem ?? {});
+      const parts: string[] = [layer];
+      if (change.kind === "tool") parts.push(toolModeLabel(change, role));
+      else if (change.kind === "orchestration") {
+        const declared = liveItem && !isExecutablePolicy(liveItem.body) && !isWorkflowSource(liveItem.body) ? declarativeControls(liveItem.body) : undefined;
+        const effective = liveItem && liveItem.version === change.version
+          ? (() => {
+            const executable = isExecutablePolicy(liveItem.body) && activePolicy && loopComponentName === change.name
+              && components.current("orchestration", loopComponentName)?.version === change.version ? activePolicy.controls : undefined;
+            const merged = { ...(declared ?? {}), ...(executable ?? {}) };
+            return Object.keys(merged).length ? merged : undefined;
+          })() : undefined;
+        if (effective) parts.push(`controls=${JSON.stringify(effective).slice(0, 120)}`);
+        else if (declared === undefined && liveItem && isExecutablePolicy(liveItem.body)) parts.push("executable policy, validated on activation");
+        else parts.push("default cadence");
+      }
+      if (role && change.kind !== "tool") parts.push(`role=${role}`);
+      return `${change.kind}/${change.name}@v${change.version}[${parts.join(", ")}]${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`;
+    };
     const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0)
       ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
-        latestAdapt.note ? `note=${latestAdapt.note.slice(0, 120)}` : "",
-        ...adaptChanges.map(change => `${change.kind}/${change.name}@v${change.version}${change.role ? `[role=${change.role}]` : ""}${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`),
+        latestAdapt.note ? `note=${latestAdapt.note.slice(0, 240)}` : "",
+        ...adaptChanges.map(handoffChangeLabel),
       ].filter(Boolean).join("; ")}`
       : "";
     const review = active.filter(item => item.status === "probation" || item.status === "contradicted" || item.status === "semantic_suspect")

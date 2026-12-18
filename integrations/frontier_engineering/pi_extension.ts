@@ -13,6 +13,14 @@ const PARENT_SELECTION_MODES = ["best", "diverse", "root", "keep_draft", "latest
 const DIAGNOSTIC_LENSES = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
 const PHASES = ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"];
 
+/** Read the latest frontier-pi config from FRONTIER_PI_CONFIG (falling back to the given config). */
+function readLatestFrontierConfig(fallback: FrontierPiConfig): FrontierPiConfig {
+  const configPath = process.env.FRONTIER_PI_CONFIG;
+  if (!configPath || !existsSync(configPath)) return fallback;
+  try { return JSON.parse(readFileSync(configPath, "utf8")) as FrontierPiConfig; }
+  catch { return fallback; }
+}
+
 export type FrontierPiConfig = {
   root: string;
   workspace_root: string;
@@ -231,6 +239,68 @@ export class FrontierPiAdapter implements DomainAdapter {
     const feedback = this.config.feedback ?? {};
     return { relative_score: feedback.relative_score, measurement_interval: feedback.measurement_interval ?? "unreported" };
   }
+  /** Slice 3: compact, domain-specific briefing facts for ADAPT tracks (read live from the state snapshot). */
+  reviewBrief(track: "engineering_l1_l3" | "strategy_l4_l5"): Record<string, unknown> {
+    const readJson = (path: string | undefined): Record<string, any> | undefined => {
+      if (!path || !existsSync(path)) return undefined;
+      try { return JSON.parse(readFileSync(path, "utf8")) as Record<string, any>; } catch { return undefined; }
+    };
+    const latest = readLatestFrontierConfig(this.config);
+    const state = readJson(this.config.state_file) ?? {};
+    const candidateIds: string[] = Array.isArray(latest.candidate_ids) ? latest.candidate_ids.map(String)
+      : Array.isArray(state.candidate_ids) ? state.candidate_ids.map(String) : [];
+    const maxToolCalls = Number(latest.max_turns_per_iteration ?? this.config.max_turns_per_iteration ?? 8);
+    const brief: Record<string, unknown> = {
+      budget_facts: {
+        iteration: state.iteration, iterations: state.iterations,
+        remaining_units: state.remaining_units, remaining_model_calls: state.remaining_model_calls,
+        remaining_wall_s: state.remaining_wall_s, eval_timeout_s: state.eval_timeout_s ?? latest.eval_timeout_s,
+      },
+    };
+    if (track !== "strategy_l4_l5") return brief;
+    const rows: Array<Record<string, any>> = Array.isArray(state.trajectory_rows) ? state.trajectory_rows : [];
+    const anchors: Array<Record<string, any>> = Array.isArray(state.pareto_anchors) ? state.pareto_anchors : [];
+    const fmtAnchor = (anchor: Record<string, any>) => ({
+      ...anchor,
+      label: `it${anchor.iter}(sha=${anchor.sha}, score=${anchor.score}, eval=${anchor.eval_s}s, ${anchor.code_kb}KB)`,
+    });
+    const anchorShas = anchors.map(anchor => String(anchor.sha ?? "")).filter(sha => sha.length >= 7);
+    const recentPrefixes = candidateIds.slice(-8).map(id => id.slice(0, 8));
+    const shaPrefixes = [...new Set([...anchorShas, ...recentPrefixes])].filter(prefix => /^[0-9a-f]{7,8}$/.test(prefix));
+    const valid = rows.filter(row => row.valid === true && typeof row.score === "number");
+    const earlyGain = valid.length >= 2 ? Number((valid[0].score - (rows[0]?.score ?? valid[0].score)).toFixed(4)) : null;
+    const lateRows = valid.slice(-4);
+    const lateGain = lateRows.length >= 2 ? Number((lateRows.at(-1)!.score - lateRows[0].score).toFixed(4)) : null;
+    const fmtNum = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+    brief.trajectory_ledger = rows.map(row => {
+      const validFlag = row.valid === true;
+      const status = validFlag ? "valid" : (row.decision === "duplicate_submission" ? "dup" : "inv");
+      const score = fmtNum(row.score);
+      const delta = fmtNum(row.delta_best);
+      const evalS = fmtNum(row.eval_s);
+      const codeKb = typeof row.code_bytes === "number" ? (row.code_bytes / 1024).toFixed(1) : null;
+      const diff = row.diff_added !== undefined || row.diff_removed !== undefined
+        ? ` +${Number(row.diff_added ?? 0)}/-${Number(row.diff_removed ?? 0)}` : "";
+      const hyp = row.hypothesis ? ` | hyp:${String(row.hypothesis).slice(0, 80)}` : "";
+      return `it${row.iter} | ${row.parent ?? "-"} | ${row.sha8 ?? "-"} | ${status} | `
+        + `${score === null ? "-" : score}${delta === null ? "" : ` (${delta >= 0 ? "+" : ""}${delta})`} | `
+        + `${evalS === null ? "-" : `${evalS}s`} | ${codeKb === null ? "-" : `${codeKb}KB`}${diff}${hyp}`;
+    });
+    brief.search_topology = {
+      pareto_anchors: anchors.map(fmtAnchor),
+      branches_explored: state.branches_explored,
+      recent_4_outcomes: rows.slice(-4).map(row => ({ iter: row.iter, valid: row.valid, score: row.score })),
+      early_vs_late_gain: { early: earlyGain, late: lateGain },
+      workspace_draft_differs_from_best: state.workspace_draft_differs_from_best,
+    };
+    brief.control_valid_domains = {
+      parentSelection: ["best", "diverse", "root", "keep_draft", "latest", ...shaPrefixes],
+      phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"],
+      unitTurnBudget: [maxToolCalls, 2 * maxToolCalls],
+      allowConsult: (latest.enable_consult ?? this.config.enable_consult) !== false,
+    };
+    return brief;
+  }
   validateCandidate(candidate: PublishCandidate) { return validateFrontierCheckerCandidate(candidate); }
   private readWorkspaceTarget(): string {
     const target = resolve(this.config.workspace_root, this.config.target_name);
@@ -297,6 +367,11 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     root: config.root,
     adapter,
     reviewPrompt: readFileSync(new URL("./pi_adapt_prompt.md", import.meta.url), "utf8"),
+    dossierMode: "compact_dual_track",
+    reviewPrompts: {
+      engineering_l1_l3: readFileSync(new URL("./pi_adapt_prompt_engineering.md", import.meta.url), "utf8"),
+      strategy_l4_l5: readFileSync(new URL("./pi_adapt_prompt_strategy.md", import.meta.url), "utf8"),
+    },
     prime: [1, 2, 3, 4].map(() => full),
     projectionThreshold: 12000,
     projectionEnabled: config.reasoning_projection === true,
@@ -312,6 +387,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
+    scopeTransitionMode: "same_scope_local_only",
     allowRetireAnyKind: true,
     earlyStop: config.allow_agent_stop
       ? { enabled: true, toolName: "stop_search", minNoProgressStreak: config.no_progress_stop_rounds ?? 0 }

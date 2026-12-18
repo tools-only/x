@@ -12,7 +12,7 @@ export type VerifyRuleInput = string | { when: string; assert: string } | { kind
 export type ProofResult = { outcome: "supported" | "counterexample" | "unknown"; evidenceRefs: string[]; witness?: string };
 export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "probation" | "semantic_suspect" | "quarantined" | "review_due" | "variant_broken" | "dormant";
 export interface SkillAdmissionResult { admissible: boolean; surface: "active_panel" | "index_only" | "suppressed"; reason: string; conflictsWith?: string }
-export interface ScopeTransitionPolicy { keepActiveOnTransfer?: (item: Component) => boolean }
+export interface ScopeTransitionPolicy { keepActiveOnTransfer?: (item: Component) => boolean; sameScopeLocalOnly?: boolean }
 export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: CapabilityLayer; scope?: "level" | "game" | "library"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
 export type HostBindingMeta = {
@@ -511,12 +511,17 @@ export class LayeredComponents {
   }
   onScopeTransition(fromScope: number, toScope: number, policy?: ScopeTransitionPolicy) {
     if (fromScope === toScope) return;
+    // Falsified/quarantined/broken components are terminal for scope transitions: a scope change
+    // must never launder them back into `probation` (and so back into injection).
+    const terminalOrBlocked = new Set<LifecycleStatus>(["dormant", "contradicted", "quarantined", "variant_broken"]);
     for (const item of this.list()) {
-      if (item.status === "dormant") continue;
-      if ((item.scope ?? "level") === "level") {
+      if (item.status && terminalOrBlocked.has(item.status)) continue;
+      if ((item.scope ?? "level") === "level" || item.scope === "local") {
         this.markStatus(item.kind, item.name, "dormant");
         continue;
       }
+      // Same-scope unit iteration (one frozen evaluator): keep run/game components in place.
+      if (policy?.sameScopeLocalOnly) continue;
       if (policy?.keepActiveOnTransfer?.(item)) {
         const nextStatus: LifecycleStatus = item.kind === "memory" && item.status === "confirmed" ? "confirmed" : "active";
         this.markStatus(item.kind, item.name, nextStatus, { cross_level_watch: toScope, probation_level: undefined });

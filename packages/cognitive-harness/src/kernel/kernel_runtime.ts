@@ -30,6 +30,7 @@ export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
   outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
   score_last: number | null; score_delta: number | null; elapsed_ms: number | null;
+  used_units?: Array<{ unit: number; valid: boolean; score: number | null; score_delta: number | null }>;
 };
 
 export function createSelfEvolutionSystem(options: {
@@ -349,7 +350,8 @@ export function createSelfEvolutionSystem(options: {
   };
   const publishRaw = async (candidate: PublishCandidate) => recordPublication(await gate.publish(candidate));
   const componentAttribution = (limit = 8): ComponentAttribution[] => {
-    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[] };
+    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[];
+      _usedUnitIds: Set<number>; _usedUnits: NonNullable<ComponentAttribution["used_units"]> };
     const rows = new Map<string, Row>();
     const rowFor = (ref: Partial<Component>, seq: number, ts: string) => {
       const key = `${String(ref.kind)}/${String(ref.name)}@v${String(ref.version)}`;
@@ -357,7 +359,7 @@ export function createSelfEvolutionSystem(options: {
       if (!row) {
         row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
           outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
-          elapsed_ms: null, _lastSeq: seq, _scores: [] };
+          elapsed_ms: null, _lastSeq: seq, _scores: [], _usedUnitIds: new Set(), _usedUnits: [] };
         rows.set(key, row);
       }
       if (!row._hash && ref.hash) row._hash = String(ref.hash);
@@ -368,8 +370,8 @@ export function createSelfEvolutionSystem(options: {
       }
       return row;
     };
-    const events = log.list();
-    for (const event of events) {
+    const events = log.list();
+    for (const event of events) {
       if (event.actor === "review") continue;
       const refs = event.payload.component ? [event.payload.component as Partial<Component>]
         : Array.isArray(event.payload.components) ? event.payload.components as Array<Partial<Component>> : [];
@@ -382,14 +384,26 @@ export function createSelfEvolutionSystem(options: {
           const row = rowFor(ref, event.seq, event.ts);
           if (automaticUse(event.payload)) row.used_automatic++;
           else row.used_explicit++;
+          if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
         }
       }
     }
+    let latestValidScore: number | undefined;
+    // Slice 3: the host adapter stamps closeUnit() outcomes with provenance "host" (no evaluator
+    // verification run is configured). Accept both so a used unit's outcome still lands in
+    // used_units instead of silently dropping out of the attribution ledger.
     for (const event of events) {
-      if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
+      if (event.kind !== "unit_outcome" || (event.provenance !== "evaluator" && event.provenance !== "host")) continue;
       const payload = event.payload as Record<string, unknown>;
       const score = typeof payload.score === "number" && Number.isFinite(payload.score) ? payload.score : undefined;
       const valid = payload.valid === true;
+      const delta = valid && score !== undefined && latestValidScore !== undefined ? Number((score - latestValidScore).toFixed(6)) : null;
+      for (const row of rows.values()) {
+        if (row._usedUnitIds.has(event.unitId)) {
+          row._usedUnits.push({ unit: event.unitId, valid, score: score ?? null, score_delta: delta });
+        }
+      }
+      if (valid && score !== undefined) latestValidScore = score;
       for (const row of rows.values()) {
         if (row._anchorSeq === undefined) continue;
         if (event.seq < row._anchorSeq) {
@@ -422,11 +436,12 @@ export function createSelfEvolutionSystem(options: {
         shown: row.shown, used_explicit: row.used_explicit, used_automatic: row.used_automatic,
         outcomes_after: row.outcomes_after, valid_after: row.valid_after,
         baseline_score: baseline, score_first: first, score_last: last,
-        score_delta: baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null, elapsed_ms: elapsed };
+        score_delta: baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null, elapsed_ms: elapsed,
+        ...(row._usedUnits.length ? { used_units: row._usedUnits.slice(-6) } : {}) };
     });
   };
   const system = {
-    adapter: options.adapter, log, continuity, store, trials, policies, gate, control,
+    adapter: options.adapter, log, continuity, store, trials, policies, gate, control, facts,
     append, activate, live, componentUsage, componentAttribution,
     worldState(extra?: { noProgressStreak?: number }): WorldStateSnapshot {
       return projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak: extra?.noProgressStreak });
