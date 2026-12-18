@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1067,3 +1067,53 @@ test("reflect_component Python tool validation accepts 1-dict-callable signature
   assert.equal(Boolean(twoReq.isError), true);
   assert.match(twoReq.content[0].text, /def two_fn\(args\):/);
 });
+
+test("bound_use recorded for direct mounted tool calls and automatic sensor role", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-bounduse-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({ root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true },
+  });
+  const reflect = host.tools.get("reflect_component");
+  const readEvents = () => readFileSync(join(root, "events.jsonl"), "utf8").trim().split(/\r?\n/).filter(Boolean)
+    .map((line: string) => JSON.parse(line));
+  const boundUses = () => readEvents().filter((e: any) => e.kind === "bound_use");
+
+  writeInput(root, 1, { target: "x.py" });
+  await host.commands.get("_cognitive_sync").handler("1");
+
+  // 1) Direct native call of a mounted agent-authored tool must leave bound_use.
+  const def = await reflect.execute("t1", { op: "define", kind: "tool", name: "direct_probe", layer: "L3",
+    body: "def direct_probe(args):\n    return {'ok': True}\n", summary: "direct probe" });
+  assert.equal(Boolean(def.isError), false, JSON.stringify(def));
+  const before = boundUses().length;
+  const direct = await host.tools.get("direct_probe").execute("d1", { args: {} });
+  assert.equal(Boolean(direct.isError), false, JSON.stringify(direct));
+  const afterDirect = boundUses();
+  assert.equal(afterDirect.length, before + 1, JSON.stringify(afterDirect.slice(-2)));
+  assert.equal(afterDirect.at(-1).payload.component.name, "direct_probe");
+  assert.equal(afterDirect.at(-1).payload.ok, true);
+
+  // 2) A sensor-role tool run automatically on a receipt must leave bound_use with via="sensor".
+  const sensor = await reflect.execute("t2", { op: "define", kind: "tool", name: "sensor_probe", layer: "L3",
+    role: "sensor", body: "def sensor_probe(args):\n    return {'note': 'observed'}\n", summary: "sensor probe" });
+  assert.equal(Boolean(sensor.isError), false, JSON.stringify(sensor));
+  const beforeSensor = boundUses().filter((e: any) => e.payload.component?.name === "sensor_probe").length;
+  // runRole is triggered from the input/receipt sync paths, so feed the next public events.
+  const seqIn = 2, seqRc = 3;
+  writeInput(root, seqIn, { target: "x.py" });
+  await host.commands.get("_cognitive_sync").handler(String(seqIn));
+  const sub = await host.tools.get("submit_candidate").execute("s-sensor", { action: { answer: "x" } });
+  assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+  writeReceipt(root, seqRc, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler(String(seqRc));
+  const sensorUses = boundUses().filter((e: any) => e.payload.component?.name === "sensor_probe");
+  assert.ok(sensorUses.length > beforeSensor, "sensor role run must record bound_use");
+  assert.ok(["sensor", "digest"].includes(sensorUses.at(-1).payload.via), "sensor role run must carry an automatic role via");
+  assert.equal(sensorUses.at(-1).payload.automatic, true);
+  assert.equal(sensorUses.at(-1).payload.ok, true);
+  const syncFile = JSON.parse(readFileSync(join(root, `sync-${seqRc}.json`), "utf8"));
+  assert.equal(syncFile.ok, true, JSON.stringify(syncFile));
+});
+

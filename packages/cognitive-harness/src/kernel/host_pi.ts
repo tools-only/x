@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+﻿import { createHash } from "node:crypto";
 import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -63,31 +63,31 @@ export function runNativePythonSubprocess(source: string, args: { cwd?: string; 
   });
 }
 export type PiWorkspacePolicy = {
-  /** Agent 读写工作区根目录（绝对路径）。 */
+  /** Agent 璇诲啓宸ヤ綔鍖烘牴鐩綍锛堢粷瀵硅矾寰勶級銆?*/
   workspaceRoot: string;
-  /** 允许只读但禁止写入/编辑的路径列表（绝对路径）。 */
+  /** 鍏佽鍙浣嗙姝㈠啓鍏?缂栬緫鐨勮矾寰勫垪琛紙缁濆璺緞锛夈€?*/
   readonlyPaths?: string[];
-  /** 禁止读写与 shell 引用的路径列表（绝对路径，如状态目录与外部候选目录）。 */
+  /** 绂佹璇诲啓涓?shell 寮曠敤鐨勮矾寰勫垪琛紙缁濆璺緞锛屽鐘舵€佺洰褰曚笌澶栭儴鍊欓€夌洰褰曪級銆?*/
   denyPaths?: string[];
-  /** 成功执行后计入 localVerificationsThisUnit 的工具名，默认 ["python"]。 */
+  /** 鎴愬姛鎵ц鍚庤鍏?localVerificationsThisUnit 鐨勫伐鍏峰悕锛岄粯璁?["python"]銆?*/
   localVerificationTools?: string[];
-  /** 是否注册内置 python 持久工具，默认 true。 */
+  /** 鏄惁娉ㄥ唽鍐呯疆 python 鎸佷箙宸ュ叿锛岄粯璁?true銆?*/
   enablePythonTool?: boolean;
-  /** 是否在本次会话启用了 Pi codemode 批处理工具。 */
+  /** 鏄惁鍦ㄦ湰娆′細璇濆惎鐢ㄤ簡 Pi codemode 鎵瑰鐞嗗伐鍏枫€?*/
   codemodeActive?: boolean;
   pythonCwd?: string;
   pythonTimeoutMs?: number;
-  /** 是否注册原有仅限 .md 的 work 工具，默认 true；启用原生 read/write/edit 时设为 false。 */
+  /** 鏄惁娉ㄥ唽鍘熸湁浠呴檺 .md 鐨?work 宸ュ叿锛岄粯璁?true锛涘惎鐢ㄥ師鐢?read/write/edit 鏃惰涓?false銆?*/
   enableWorkTool?: boolean;
-  /** 单次提交周期内的最大非提交工具调用软上限（不设则不限）。 */
+  /** 鍗曟鎻愪氦鍛ㄦ湡鍐呯殑鏈€澶ч潪鎻愪氦宸ュ叿璋冪敤杞笂闄愶紙涓嶈鍒欎笉闄愶級銆?*/
   maxToolCallsPerUnit?: number;
-  /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
+  /** 鍙€夊彧璇婚暅鍍忕洰褰曪細鑷姩鍚屾娲昏穬 L1 tool 婧愮爜涓?__init__.py 渚涚粓绔剼鏈?import銆?*/
   exportToolsDir?: string;
-  /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
+  /** 鐪熷疄瀛愯繘绋嬫墽琛屽櫒锛坧ython_probe 绛夛級浣跨敤鐨?Python 瑙ｉ噴鍣ㄥ懡浠わ紝榛樿 PYTHON 鐜鍙橀噺鎴栧涓绘満 python3/python銆?*/
   pythonCommand?: string;
-  /** 可选只读环境变量契约简述，注入到 L4 consult / python_probe 入口提示中（领域无关）。 */
+  /** 鍙€夊彧璇荤幆澧冨彉閲忓绾︾畝杩帮紝娉ㄥ叆鍒?L4 consult / python_probe 鍏ュ彛鎻愮ず涓紙棰嗗煙鏃犲叧锛夈€?*/
   runtimeEnvHint?: string;
-  /** 领域扩展自定义的 tool_call 拦截钩子。 */
+  /** 棰嗗煙鎵╁睍鑷畾涔夌殑 tool_call 鎷︽埅閽╁瓙銆?*/
   onBeforeToolCall?: (event: { toolName: string; input: Record<string, unknown> }) => { block: true; reason: string } | void;
 };
 export type PiSubmissionPrepResult =
@@ -635,6 +635,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use", payload: { component, ok: call.ok } }]);
     }
   };
+  // A bound Python tool invoked directly (native tool call) or automatically (sensor/checker
+  // role) must leave a bound_use event: otherwise the ADAPT dossier's components table shows
+  // used=0 / no used_units for a tool that actually ran, and can retire it as unused.
+  const recordBoundUse = (component: unknown, ok: boolean, extra: Record<string, unknown> = {}) => {
+    if (!component || typeof component !== "object") return;
+    system.append([{ unitId: system.continuity.snapshot().unitId,
+      actor: evolutionController ? "review" : "task", kind: "bound_use",
+      payload: { component, ok, ...extra } }]);
+  };
+  // Automatic role runs (sensor/digest/checker/invariant) run on the receipt/input sync
+  // itself, so `recordBoundUse` inside runRole records them against the live unitId and
+  // actor "task"; no separate event payload fold is needed.
   const usageTokens = (usage: unknown) => {
     if (!usage || typeof usage !== "object") return 0;
     const raw = usage as Record<string, unknown>;
@@ -830,6 +842,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
       const error = valid ? "" : String(roleResult.error ?? `invalid ${role} result`);
       components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), witness: error });
+      recordBoundUse(item, Boolean(valid), { via: role, automatic: true, ...(valid ? {} : { error: error.slice(0, 300) }) });
       if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
       else if (item.status === "probation") components.markStatus("tool", item.name, "confirmed");
       if (valid && wantSensor) {
@@ -1499,9 +1512,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       description: `Agent-authored Python tool ${name}(args). Takes one JSON object and returns a JSON-compatible value.`,
       parameters: Type.Object({ args: Type.Record(Type.String(), Type.Any()) }),
       async execute(_id, args, signal) {
+        let item: ReturnType<typeof components.current> | undefined;
         try {
           if (!prime[0]) throw new Error("bound Python tools require P1");
-          const item = components.current("tool", name);
+          item = components.current("tool", name);
           if (!invokable(item)) throw new Error("tool is not active");
           if (!toolSelected(item)) throw new Error("tool is not selected by the active policy");
           const boundResult = !kernelEnabled()
@@ -1510,10 +1524,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               async () => ({ error: "bound tools cannot call the host" }), signal)).result);
           if (boundResult.error) throw new Error(boundResult.error);
           components.recordInvocation("tool", name, cycle, cycle, { ok: true });
+          recordBoundUse(item, true);
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
           return result(boundResult.value);
         } catch (error) {
           components.recordInvocation("tool", name, cycle, cycle, { ok: false, witness: String(error).slice(0, 300) });
+          recordBoundUse(item, false, { error: String(error).slice(0, 300) });
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: false, error: String(error) });
           return result(String(error), true);
         }
