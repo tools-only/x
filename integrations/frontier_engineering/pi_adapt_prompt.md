@@ -14,10 +14,13 @@ change for the next attempt. The dossier below is objective evidence from the ru
 - `diagnostics`: failure signatures, repeated rejected candidates, stagnation streaks, and harness friction.
 - `wired_controls` / `wired_l5_controls`: the controls that are actually wired into the host (e.g.
   `parentSelection`, `phase`, `allowConsult`, `compactThresholdRatio`, `diagnosticFocus`, `unitTurnBudget`).
-  Controls that are not wired cannot take effect. Controls can be set either by a `// loop-policy-ts-v1`
-  orchestration policy via its `reduce()` result (for example, returning `{ state: null, policy: { use: {}, flow: { onSettle: "inherit" }, evolution: { everyNUnits: 0, maxRounds: 6 }, controls: { ... } } }` from `initialState()`/`reduce()`),
-  or by a declarative JSON orchestration body wrapped under `policy`: `{"policy": {"controls": {...}}}` (top-level `controls` is rejected by the gate). Controls-only orchestrations continue to receive default milestone/event reviews unless explicitly overridden.
-  Controls take effect on the next iteration, and `validateControls` rejects invalid values at sync time.
+  Controls that are not wired cannot take effect. The simplest way to update wired controls is a declarative
+  JSON orchestration body wrapped under `policy`: `{"policy": {"controls": {...}}}` (up to 2400 bytes; top-level
+  `controls` is rejected by the gate). Controls-only orchestrations continue to receive default milestone/event
+  reviews unless explicitly overridden. You can also write a `// loop-policy-ts-v1` orchestration returning
+  `{ state: null, policy: { use: {}, flow: { onSettle: "inherit" }, evolution: { everyNUnits: 0, maxRounds: 6 }, controls: { ... } } }`
+  from `initialState()`/`reduce()`. Controls are validated immediately on publish and take effect on the very next iteration.
+  `parentSelection` accepts `"best"`, `"diverse"`, `"root"`, `"keep_draft"`, `"latest"`, or an 8-char sha prefix (or full sha256) from the official ledger.
 - `trigger_signals`, `reflect_track`, `reflect_track_guidance`, and `kernel_cadence`: why this pass fired (`engineering_l1_l3` vs `strategy_l4_l5`) and how many settled units have elapsed since the last L4/L5 review/action.
 - Use `read_process_evidence(source, offset, limit)` for prior events, reviews, checks and findings, and
   `python_inspect` for the harness overview. `review_finding` records an open finding for later reviews.
@@ -25,7 +28,7 @@ change for the next attempt. The dossier below is objective evidence from the ru
 ## Reflect Tracks
 
 - `engineering_l1_l3` (triggered on routine milestones every 4 settled units or `invalid` failures): focus on task-specific L1–L3 reuse and verification tools (version-stamped `.harness_tools/` scripts, falsifiable `check:tool` memories, targeted skills, retiring unused components).
-- `strategy_l4_l5` (triggered by `no_progress` / `duplicate` stagnation or overdue `strategy_l4_l5_overdue` cadence): focus on L4/L5 search topology and methodology (`parentSelection` = `keep_draft`/`root`/`diverse`, `unitTurnBudget`, L4 `subagent` / `consult(readonly_verify=true)` structural probes) instead of mere L2 bookkeeping prose; exit immediately with `no_change` if macro progress is healthy.
+- `strategy_l4_l5` (triggered by `no_progress` / `duplicate` stagnation or overdue `strategy_l4_l5_overdue` cadence): focus on L4/L5 search topology and methodology (`parentSelection` = `keep_draft`/`root`/`diverse`/sha-prefix, `unitTurnBudget`, L4 `subagent` / `consult(readonly_verify=true)` structural probes) instead of mere L2 bookkeeping prose; exit immediately with `no_change` if macro progress is healthy.
 
 ## What to Review
 
@@ -35,13 +38,17 @@ change for the next attempt. The dossier below is objective evidence from the ru
 2. **Executable instruments over prose.** When the agent keeps re-checking the same fact by hand (reading the
    same lines, re-running the same command), or relies on unversioned scratch output files / slow full-scale local
    reruns, prefer a small executable local verification or profiling tool (a `tool` component importable from
-   `.harness_tools/<name>.py` in bash/python) over bookkeeping text or prompts. Every `kind="tool"` body must define
+   `.harness_tools/<name>.py` in bash/python) over bookkeeping text or prompts. All component `name` values must be
+   lowercase `snake_case` (`^[a-z][a-z0-9_]{0,40}$`). Every `kind="tool"` body must define
    a top-level synchronous function with the exact same name as `name` taking one dict argument (`def <name>(args): ...`,
-   reading optional settings from `args` or giving extra parameters defaults) and returning a JSON-serializable value;
-   for `role="preflight"` / `role="invariant"`, the host calls `<name>({'code': <candidate_source>})` and requires a
-   dict containing boolean `'ok'` (`{'ok': True}` or `{'ok': False, 'error': '...'}`). Stamp local benchmark records
-   with `os.environ['FRONTIER_TARGET_SHA']` so stale outputs cannot mislead later turns. Tools run in the task
-   workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TARGET_SHA`,
+   reading optional settings from `args` or giving extra parameters defaults) and returning a JSON-serializable value.
+   Role contracts:
+   - `role="preflight"` / `"invariant"`: runs before `submit_candidate` with `{'code': <candidate_source>}` and must return `{'ok': True}` or `{'ok': False, 'error': '...'}`;
+   - `role="checker"`: runs after preflight and must return `{'done': bool, 'progress'?: float, 'violations'?: [str]}`;
+   - `role="sensor"` / `"digest"`: runs automatically on BOTH task input (`{'task', 'sequence'}` — no `'receipt'` key, use `args.get('receipt')`) and eval receipt (`{'task', 'receipt', 'sequence'}`), returning a JSON dict;
+   - `memory` with `check:tool:<name>`: re-checked on every receipt via `<name>({'task', 'receipt', 'sequence'})` and must return `{'status': 'supported'|'counterexample'|'unknown', 'witness': '...'}`;
+   - `skill` / `prompt` `when=` conditions accept `invalid_streak`, `no_progress` (or `no_progress_streak`), `contradictions`, `unit`, `hypotheses`, `supported_laws`, `phase==<NAME>`, `always`, `never` combined with `&&`/`||` or `and`/`or`.
+   Stamp local benchmark records with `os.environ['FRONTIER_TARGET_SHA']` so stale outputs cannot mislead later turns. Tools run in the task workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TARGET_SHA`,
    `FRONTIER_TASK_FILES_DIR`, `FRONTIER_BEST_FILE`, `FRONTIER_STATE_FILE` JSON snapshot,
    `FRONTIER_LAST_EVAL_JSON`, `FRONTIER_HOST_CPUS`, and `FRONTIER_ENGINEERING_ROOT` when set on host) instead of
    hardcoding paths or scanning the filesystem.

@@ -64,26 +64,62 @@ export function syncFrontierEnv(config: FrontierPiConfig): void {
   }
 }
 
+function matchesCandidateSelection(value: string, candidateIds: readonly string[]): boolean {
+  if (PARENT_SELECTION_MODES.includes(value) || candidateIds.includes(value)) return true;
+  if (value.length >= 7 && /^[0-9a-zA-Z_-]+$/.test(value)) {
+    const prefixMatches = candidateIds.filter(id => id.startsWith(value));
+    if (prefixMatches.length === 1) return true;
+  }
+  return false;
+}
+
 /** Shared control validation for the Frontier family: permissive on the L5 universal
  *  controls, strict on the Frontier selection controls. Pi never exposes `effort`. */
 export function validateFrontierPiControls(
   controls: Record<string, unknown>, componentAllow: readonly string[] | null, candidateIds: readonly string[],
 ): void {
-  const invalid = Object.keys(controls).some(key => !ALLOWED_CONTROL_KEYS.includes(key))
-    || controls.parentSelection !== undefined && (typeof controls.parentSelection !== "string"
-      || ![...PARENT_SELECTION_MODES, ...candidateIds].includes(controls.parentSelection))
-    || controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean"
-    || controls.precheckTools !== undefined && (!Array.isArray(controls.precheckTools) || controls.precheckTools.some(name =>
-      typeof name !== "string" || (componentAllow !== null && !componentAllow.includes(name))))
-    || controls.phase !== undefined && !PHASES.includes(String(controls.phase))
-    || controls.verifyBeforeSubmit !== undefined && typeof controls.verifyBeforeSubmit !== "boolean"
-    || controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number"
-      || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95)
-    || controls.diagnosticFocus !== undefined && (!Array.isArray(controls.diagnosticFocus) || controls.diagnosticFocus.some(lens =>
-      typeof lens !== "string" || !DIAGNOSTIC_LENSES.includes(lens)))
-    || controls.unitTurnBudget !== undefined && (typeof controls.unitTurnBudget !== "number"
-      || !Number.isInteger(controls.unitTurnBudget) || controls.unitTurnBudget < 1);
-  if (invalid) throw Error("invalid Frontier policy controls");
+  const unknown = Object.keys(controls).filter(key => !ALLOWED_CONTROL_KEYS.includes(key));
+  if (unknown.length) {
+    throw Error(`invalid Frontier policy controls: unknown key(s) ${unknown.join(", ")} (allowed: ${ALLOWED_CONTROL_KEYS.join(", ")})`);
+  }
+  if (controls.parentSelection !== undefined) {
+    if (typeof controls.parentSelection !== "string" || !matchesCandidateSelection(controls.parentSelection, candidateIds)) {
+      const idsHint = candidateIds.length ? `, or sha prefix (>=7 chars) of [${candidateIds.slice(0, 6).map(id => id.slice(0, 8)).join(", ")}]` : "";
+      throw Error(`invalid Frontier policy controls: invalid parentSelection ${JSON.stringify(controls.parentSelection)} (expected one of ${PARENT_SELECTION_MODES.join(", ")}${idsHint})`);
+    }
+  }
+  if (controls.allowConsult !== undefined && typeof controls.allowConsult !== "boolean") {
+    throw Error("invalid Frontier policy controls: allowConsult must be a boolean");
+  }
+  if (controls.precheckTools !== undefined) {
+    const badTool = !Array.isArray(controls.precheckTools) || controls.precheckTools.find(name =>
+      typeof name !== "string" || (componentAllow !== null && !componentAllow.includes(name)));
+    if (badTool !== undefined || !Array.isArray(controls.precheckTools)) {
+      throw Error(`invalid Frontier policy controls: invalid precheckTools ${JSON.stringify(controls.precheckTools)}`);
+    }
+  }
+  if (controls.phase !== undefined && !PHASES.includes(String(controls.phase))) {
+    throw Error(`invalid Frontier policy controls: invalid phase ${JSON.stringify(controls.phase)} (allowed: ${PHASES.join(", ")})`);
+  }
+  if (controls.verifyBeforeSubmit !== undefined && typeof controls.verifyBeforeSubmit !== "boolean") {
+    throw Error("invalid Frontier policy controls: verifyBeforeSubmit must be a boolean");
+  }
+  if (controls.compactThresholdRatio !== undefined && (typeof controls.compactThresholdRatio !== "number"
+    || !Number.isFinite(controls.compactThresholdRatio)
+    || controls.compactThresholdRatio < 0.5 || controls.compactThresholdRatio > 0.95)) {
+    throw Error("invalid Frontier policy controls: compactThresholdRatio must be a number in [0.5, 0.95]");
+  }
+  if (controls.diagnosticFocus !== undefined) {
+    const validFocus = Array.isArray(controls.diagnosticFocus) && controls.diagnosticFocus.every(lens =>
+      typeof lens === "string" && DIAGNOSTIC_LENSES.includes(lens));
+    if (!validFocus) {
+      throw Error(`invalid Frontier policy controls: diagnosticFocus must be an array from [${DIAGNOSTIC_LENSES.join(", ")}]`);
+    }
+  }
+  if (controls.unitTurnBudget !== undefined && (typeof controls.unitTurnBudget !== "number"
+    || !Number.isInteger(controls.unitTurnBudget) || controls.unitTurnBudget < 1)) {
+    throw Error("invalid Frontier policy controls: unitTurnBudget must be an integer >= 1");
+  }
 }
 
 const withinDir = (root: string, target: string) => {
@@ -347,8 +383,12 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     },
     queryMarker: "## Current task query",
     validateControls(controls) {
-      validateFrontierPiControls(controls, null, config.candidate_ids ?? []);
-      if (config.enable_consult === false && controls.allowConsult === true) throw Error("invalid Frontier policy controls");
+      const latest = readLatestConfig();
+      validateFrontierPiControls(controls, null, latest.candidate_ids ?? config.candidate_ids ?? []);
+      const consultEnabled = latest.enable_consult ?? config.enable_consult;
+      if (consultEnabled === false && controls.allowConsult === true) {
+        throw Error("invalid Frontier policy controls: allowConsult=true is unavailable when enable_consult=false");
+      }
     },
     workspacePolicy: buildWorkspacePolicy(config),
     consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 4 },

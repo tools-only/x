@@ -203,13 +203,33 @@ export function projectWorldState(input: {
   };
 }
 
-const METRICS = new Set(["invalid_streak", "no_progress", "contradictions", "unit", "hypotheses", "supported_laws"]);
-const NUMERIC_CLAUSE = /^(invalid_streak|no_progress|contradictions|unit|hypotheses|supported_laws)\s*(>=|<=|!=|==|=|>|<)\s*(\d+)$/i;
+const METRICS = new Set(["invalid_streak", "no_progress", "no_progress_streak", "contradictions", "unit", "hypotheses", "supported_laws"]);
+const NUMERIC_CLAUSE = /^(invalid_streak|no_progress_streak|no_progress|contradictions|unit|hypotheses|supported_laws)\s*(>=|<=|!=|==|=|>|<)\s*(\d+)$/i;
 const PHASE_CLAUSE = /^phase\s*(!=|==|=)\s*([A-Za-z0-9_-]{1,32})$/i;
+const WHEN_HINT = "allowed: always | never | phase==<NAME> | <metric> <op> <int> combined with &&/|| or and/or (metrics: invalid_streak, no_progress, no_progress_streak, contradictions, unit, hypotheses, supported_laws)";
+
+function unwrapClauseParens(raw: string): string {
+  let text = raw.trim();
+  while (text.startsWith("(") && text.endsWith(")")) {
+    let depth = 0;
+    let balanced = true;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "(") depth++;
+      else if (text[i] === ")") depth--;
+      if (depth === 0 && i < text.length - 1) {
+        balanced = false;
+        break;
+      }
+    }
+    if (!balanced || depth !== 0) break;
+    text = text.slice(1, -1).trim();
+  }
+  return text;
+}
 
 function evaluateClause(clause: string, state?: WorldStateSnapshot): { valid: boolean; matched: boolean; error?: string } {
-  const trimmed = clause.trim();
-  if (!trimmed) return { valid: false, matched: false, error: "empty when clause" };
+  const trimmed = unwrapClauseParens(clause);
+  if (!trimmed) return { valid: false, matched: false, error: `empty when clause (${WHEN_HINT})` };
   const lower = trimmed.toLowerCase();
   if (lower === "always") return { valid: true, matched: true };
   if (lower === "never") return { valid: true, matched: false };
@@ -226,12 +246,12 @@ function evaluateClause(clause: string, state?: WorldStateSnapshot): { valid: bo
   const numMatch = NUMERIC_CLAUSE.exec(trimmed);
   if (numMatch) {
     const metric = numMatch[1].toLowerCase();
-    if (!METRICS.has(metric)) return { valid: false, matched: false, error: `unsupported metric "${metric}"` };
+    if (!METRICS.has(metric)) return { valid: false, matched: false, error: `unsupported metric "${metric}" (${WHEN_HINT})` };
     if (!state) return { valid: true, matched: false };
     const op = numMatch[2];
     const rhs = Number(numMatch[3]);
     const lhs = metric === "invalid_streak" ? state.invalidStreak
-      : metric === "no_progress" ? state.noProgressStreak
+      : (metric === "no_progress" || metric === "no_progress_streak") ? state.noProgressStreak
       : metric === "contradictions" ? state.contradictions
       : metric === "unit" ? state.unitId
       : metric === "hypotheses" ? state.hypotheses.length
@@ -245,7 +265,7 @@ function evaluateClause(clause: string, state?: WorldStateSnapshot): { valid: bo
     return { valid: true, matched };
   }
 
-  return { valid: false, matched: false, error: `unsupported when clause "${trimmed}"` };
+  return { valid: false, matched: false, error: `unsupported when clause "${trimmed}"; ${WHEN_HINT}` };
 }
 
 export function validateWhenExpr(expr: string): { ok: boolean; reason?: string } {
@@ -253,10 +273,10 @@ export function validateWhenExpr(expr: string): { ok: boolean; reason?: string }
   if (!trimmed || trimmed.length > 120) {
     return { ok: false, reason: "when expression must be 1-120 characters" };
   }
-  const orGroups = trimmed.split("||");
+  const orGroups = trimmed.split(/\s*\|\|\s*|\s+\bor\b\s+/i);
   let clauseCount = 0;
   for (const group of orGroups) {
-    const andClauses = group.split("&&");
+    const andClauses = group.split(/\s*&&\s*|\s+\band\b\s+/i);
     for (const clause of andClauses) {
       clauseCount++;
       if (clauseCount > 8) return { ok: false, reason: "when expression cannot exceed 8 clauses" };
@@ -270,8 +290,8 @@ export function validateWhenExpr(expr: string): { ok: boolean; reason?: string }
 export function matchesWhen(whenExpr: string | undefined, state: WorldStateSnapshot): boolean {
   if (!whenExpr || !whenExpr.trim()) return false;
   if (!validateWhenExpr(whenExpr).ok) return false;
-  for (const orGroup of whenExpr.split("||")) {
-    const allTrue = orGroup.split("&&").every(clause => evaluateClause(clause, state).matched);
+  for (const orGroup of whenExpr.split(/\s*\|\|\s*|\s+\bor\b\s+/i)) {
+    const allTrue = orGroup.split(/\s*&&\s*|\s+\band\b\s+/i).every(clause => evaluateClause(clause, state).matched);
     if (allTrue) return true;
   }
   return false;

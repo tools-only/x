@@ -265,8 +265,10 @@ class CognitivePiAlgorithm(Algorithm):
             except (OSError, json.JSONDecodeError):
                 review = {}
         changed = review.get("changed_components") or []
+        controls = ack.get("controls") if isinstance(ack, dict) and isinstance(ack.get("controls"), dict) else {}
         out = {"decision": "evolved" if changed else (review.get("decision") or "no_change"),
                "note": str(review.get("note") or ""), "mutations": [], "changed_components": changed,
+               "controls": controls,
                "iteration": iteration, "sequence": review.get("sequence"), "ack": ack}
         try:
             (self._state_dir() / "adapt-handoff.json").write_text(json.dumps(out, ensure_ascii=False, default=str), encoding="utf-8")
@@ -942,10 +944,43 @@ class CognitivePiAlgorithm(Algorithm):
                 if isinstance(raw_sel, str) and raw_sel.strip():
                     selection = raw_sel.strip()
 
+            def select_parent_for_control(iteration_idx: int) -> dict[str, Any]:
+                if iteration_idx > 1 and selection == "root":
+                    return {
+                        "parent": None, "reason": "root", "applied": "root",
+                        "candidate": None, "score": None,
+                        "no_progress_streak": tracker.no_progress_streak, "requested": "root",
+                    }
+                if iteration_idx > 1 and selection not in ("best", "diverse", "root", "keep_draft", "latest"):
+                    matched_sha: str | None = None
+                    if selection in tracker.artifact_records:
+                        matched_sha = selection
+                    elif len(selection) >= 7:
+                        hits = [sha for sha in tracker.artifact_records if sha.startswith(selection)]
+                        if len(hits) == 1:
+                            matched_sha = hits[0]
+                    if matched_sha is not None:
+                        record = tracker.artifact_records.get(matched_sha) or {}
+                        return {
+                            "parent": matched_sha, "reason": "selected", "applied": "archive",
+                            "candidate": record.get("candidate") or matched_sha,
+                            "score": record.get("score"),
+                            "no_progress_streak": tracker.no_progress_streak,
+                            "requested": selection,
+                        }
+                return tracker.select_parent_for_submission(iteration_idx, selection=selection)
+
             def resolve_parent_path(parent_info: dict[str, Any]) -> Path:
                 if parent_info.get("applied") == "root" or parent_info.get("parent") is None:
                     return initial_copy
-                if selection not in ("best", "diverse", "latest"):
+                if selection not in ("best", "diverse", "root", "keep_draft", "latest"):
+                    if len(selection) >= 7:
+                        hits = [sha for sha in tracker.artifact_records if sha.startswith(selection)]
+                        if len(hits) == 1:
+                            rec = tracker.artifact_records.get(hits[0]) or {}
+                            cand = rec.get("candidate")
+                            if cand and Path(str(cand)).exists():
+                                return Path(str(cand))
                     for candidate_file in sorted(candidates_dir.glob(f"*{initial.suffix}")):
                         if candidate_file.stem == selection:
                             return candidate_file
@@ -993,7 +1028,7 @@ class CognitivePiAlgorithm(Algorithm):
                     break
                 if tracker.stop_reason:
                     break
-                parent = tracker.select_parent_for_submission(iteration, selection=selection)
+                parent = select_parent_for_control(iteration)
                 parent_path = resolve_parent_path(parent)
                 keep_draft = parent.get("applied") in ("keep_draft", "latest")
                 if not keep_draft and parent_path.exists():
@@ -1039,7 +1074,7 @@ class CognitivePiAlgorithm(Algorithm):
                     pending_receipt = None
                     apply_controls(sync)
                     if sync.get("adapt_due"):
-                        self._complete_adapt(kernel, sync, iteration)
+                        apply_controls(self._complete_adapt(kernel, sync, iteration))
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            history_rows[-1] if history_rows else None, iteration, iterations,
@@ -1126,7 +1161,7 @@ class CognitivePiAlgorithm(Algorithm):
                         pending_receipt = None
                         apply_controls(dup_sync)
                         if dup_sync.get("adapt_due") and not tracker.stop_reason:
-                            self._complete_adapt(kernel, dup_sync, iteration)
+                            apply_controls(self._complete_adapt(kernel, dup_sync, iteration))
                     else:
                         none_sync = emit_receipt({
                             "status": "unknown", "summary": "turn ended without a submission",
@@ -1135,7 +1170,7 @@ class CognitivePiAlgorithm(Algorithm):
                         }, iteration=iteration)
                         apply_controls(none_sync)
                         if none_sync.get("adapt_due"):
-                            self._complete_adapt(kernel, none_sync, iteration)
+                            apply_controls(self._complete_adapt(kernel, none_sync, iteration))
                 else:
                     current_sha = _sha256_text(action["code"])
                     candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
@@ -1189,7 +1224,7 @@ class CognitivePiAlgorithm(Algorithm):
                     pending_receipt = receipt if sync.get("fresh") else None
                     apply_controls(sync)
                     if sync.get("adapt_due") and not tracker.stop_reason:
-                        self._complete_adapt(kernel, sync, iteration)
+                        apply_controls(self._complete_adapt(kernel, sync, iteration))
                 calls_now = int(getattr(proxy, "calls", 0))
                 proxy_usages = list(getattr(proxy, "usage", []))
                 new_usages = proxy_usages[usage_before:]

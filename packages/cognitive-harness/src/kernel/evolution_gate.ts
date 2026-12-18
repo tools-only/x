@@ -307,7 +307,7 @@ export class EvolutionGate {
     }
     if (candidate.kind === "orchestration" && candidate.legacyOrchestration) {
       if (candidate.body.trimStart().startsWith("{") && ["controls", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(JSON.parse(candidate.body), key)))
-        throw new Error("legacy orchestration controls/guards/use/flow/evolution are unsupported; use // loop-policy-ts-v1 or // workflow-ts-v1 executable orchestration");
+        throw new Error('legacy orchestration top-level controls/guards/use/flow/evolution are unsupported; wrap declarative controls under {"policy": {"controls": {...}}} or use // loop-policy-ts-v1 or // workflow-ts-v1 executable orchestration');
       reviewPolicy(candidate.body); parseLoopSpec(candidate.body);
     }
     if (format === WORKFLOW_FORMAT) {

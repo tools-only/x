@@ -75,3 +75,19 @@ test("resolves optional ActionGuards and rejects invalid guard fields", () => {
   assert.throws(() => resolvePolicy({ use: {}, flow, guards: { preflightTools: ["missing_tool"] } }, [tool], bounds), /tool.*missing_tool/);
   assert.throws(() => validateResult({ state: null, policy: { use: {}, flow, guards: { minUntriedBeforeReset: 99 } as any } }));
 });
+
+test("evolution.onEvents accepts duplicate and milestone and errors list unexpected keys", () => {
+  const valid = validateResult({
+    state: null,
+    policy: {
+      use: {},
+      flow,
+      evolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "milestone", "no_progress"], maxRounds: 4 },
+    },
+  });
+  assert.deepEqual(valid.policy.evolution?.onEvents, ["invalid", "duplicate", "milestone", "no_progress"]);
+  assert.throws(
+    () => validateResult({ state: null, policy: { use: {}, flow, note: "extra" } as any }),
+    /Invalid orchestration policy \(unexpected: note; allowed: use, flow, guards, evolution, controls\)/,
+  );
+});

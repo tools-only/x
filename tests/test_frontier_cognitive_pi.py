@@ -492,9 +492,9 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     applied = [c for c in sync_controls if c.get("parentSelection") == "keep_draft" and c.get("unitTurnBudget") == 6]
     assert applied, sync_controls
     first_apply = sync_controls.index(applied[0])
-    # controls are applied on the next unit sync after the ADAPT review, and iteration 6's
-    # sync (the iteration-5 receipt) is the first one that carries them.
-    assert first_apply == 9, (first_apply, sync_controls)
+    # Controls are activated immediately at the end of ADAPT, so iteration 5's sync (index 8,
+    # sync-9.json) is already carrying them instead of lagging by one iteration.
+    assert first_apply == 8, (first_apply, sync_controls)
     prompts6 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=6/" in q]
     assert prompts6 and "parent=workspace" in prompts6[0] and "applied=keep_draft" in prompts6[0], prompts6[:1]
     # iteration 6's prompt tells the model to submit the kept draft; the workspace must still
@@ -812,4 +812,58 @@ def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
     hist = [json.loads(line) for line in (out / "history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     dups = [row for row in hist if row.get("decision") == "duplicate_submission"]
     assert dups and int(dups[0].get("no_progress_streak", 0)) >= 3, f"expected duplicate to advance no_progress_streak: {dups}"
+
+
+@pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
+def test_declarative_controls_parent_selection_sha_prefix(tmp_path):
+    """ADAPT declarative controls with an 8-char sha prefix take effect immediately on the next iteration."""
+    import hashlib
+    iter1_code = "def solve():\n    return 11\n"
+    iter1_prefix = hashlib.sha256(iter1_code.encode("utf-8")).hexdigest()[:8]
+
+    def responder(body):
+        tools = _tool_names(body)
+        tool_msgs = _tool_messages(body)
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+        prompt = _prompt_blob(body)
+        if "finish_evolution" in tools:
+            if "p_decl" not in seen_ids:
+                return _tool_turn("p_decl", "reflect_component", {
+                    "op": "define", "kind": "orchestration", "name": "select_iter1",
+                    "body": json.dumps({"policy": {"controls": {"parentSelection": iter1_prefix, "unitTurnBudget": 7}}}),
+                    "summary": "select iter1 candidate by sha prefix",
+                })
+            return _tool_turn("p_fin", "finish_evolution", {"decision": "evolved", "note": "selected iter1 by sha prefix"})
+        if "iteration=1/" in prompt:
+            if "w1" not in seen_ids:
+                return _tool_turn("w1", "bash", {"command": "printf 'def solve():\\n    return 11\\n' > baseline.py"})
+            return _tool_turn("s1", "submit_candidate", {"path": "baseline.py", "decision": "c1"})
+        if "iteration=2/" in prompt:
+            if "w2" not in seen_ids:
+                return _tool_turn("w2", "bash", {"command": "printf 'def solve():\\n    return 42\\n' > baseline.py"})
+            return _tool_turn("s2", "submit_candidate", {"path": "baseline.py", "decision": "c2 best"})
+        if "iteration=3/" in prompt:
+            if "w3" not in seen_ids:
+                return _tool_turn("w3", "bash", {"command": "printf 'def solve():\\n    return 13\\n' > baseline.py"})
+            return _tool_turn("s3", "submit_candidate", {"path": "baseline.py", "decision": "c3"})
+        if "iteration=4/" in prompt:
+            if "w4" not in seen_ids:
+                return _tool_turn("w4", "bash", {"command": "printf 'def solve():\\n    return 14\\n' > baseline.py"})
+            return _tool_turn("s4", "submit_candidate", {"path": "baseline.py", "decision": "c4 triggers adapt"})
+        if "iteration=5/" in prompt:
+            if "e5" not in seen_ids:
+                return _tool_turn("e5", "edit", {"path": "baseline.py", "oldText": "return 11", "newText": "return 15"})
+            return _tool_turn("s5", "submit_candidate", {"path": "baseline.py", "decision": "branch from iter1 parent"})
+        return _text_turn("done")
+
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=5, responder=responder)
+    out = result["out"]
+    adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
+    assert adapt_reqs, "expected ADAPT to run after iteration 4"
+    tool_errors = [json.dumps(m) for req in adapt_reqs for m in _tool_messages(req) if m.get("isError") or "invalid" in str(m.get("content", "")).lower()]
+    assert not [e for e in tool_errors if "parentSelection" in e], tool_errors
+    prompts5 = [_prompt_blob(r) for r in result["sse"].requests if "iteration=5/" in _prompt_blob(r)]
+    assert prompts5 and "applied=archive" in prompts5[0], prompts5[:1]
+    assert "return 15" in (out / "candidates" / "candidate_005.py").read_text(encoding="utf-8")
+
 

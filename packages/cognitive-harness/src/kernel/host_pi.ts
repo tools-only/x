@@ -17,8 +17,9 @@ import { reviewPolicy, type ReviewPolicy } from "./legacy_review_policy.ts";
 import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
-import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView } from "../layered_orchestration_contract.ts";
+import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView, type Policy } from "../layered_orchestration_contract.ts";
 import { renderWorldState } from "./world_state.ts";
+import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 
 const WORK_LIMIT = 128 * 1024;
@@ -144,6 +145,8 @@ export type PiHostOptions = {
   };
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
+  /** Optional per-kind body length caps for this Pi host. */
+  componentLimits?: Partial<Record<Kind, number | null>>;
 };
 
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
@@ -182,6 +185,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : {}),
   };
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
+    components: new LayeredComponents(resolve(root, "components"), {
+      limits: { prompt: 2000, subagent: 4000, orchestration: 2400, ...options.componentLimits },
+    }),
     allowedLayers: options.allowedLayers as CapabilityLayer[] | undefined,
     allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
     advisoryTrials: options.advisoryTrials, trialWindow: options.trialWindow,
@@ -233,6 +239,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const l4L5Enabled = () => Boolean((prime[2] || prime[3])
     && (!options.allowedLayers || options.allowedLayers.includes("L4") || options.allowedLayers.includes("L5")));
   let activePolicy: EffectivePolicy | undefined;
+  let activeRawPolicy: Policy | undefined;
+  let activeDeclaredControls: Record<string, unknown> | undefined;
   let defaultEvolutionEvents: string[] = [];
   let lastAdaptReviewBoundary = -Infinity;
   let noProgressStreak = 0;
@@ -629,6 +637,65 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const pythonBindings = () => prime[0] ? components.list("tool").filter(item => invokable(item) && toolSelected(item))
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
+  const buildExecutablePolicyView = (failedFlag: boolean, completedFlag: boolean): { refs: ExactRef[]; view: LoopView } => {
+    const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
+      kind: item.kind, name: item.name, version: item.version, hash: item.hash,
+    }));
+    const reviews = records(reviewsPath);
+    const checks = records(resolve(root, "memory-checks.jsonl"));
+    const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
+    const view: LoopView = {
+      level: 0,
+      pass: reviewBoundary,
+      unitIndex: reviewBoundary,
+      lastPass: { failures: Number(failedFlag), no_progress: false, new_states: 0, completed: completedFlag },
+      budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 },
+      components: refs,
+      outputs: {},
+      cadenceFacts: {
+        reviewsCompleted: reviews.length,
+        consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0
+          ? reviews.length
+          : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
+        consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
+        openUncheckedFindings: 0,
+        noProgressStreak,
+      },
+      domainFacts: {
+        contradictionCount: checks.filter(item => item.status === "counterexample").length,
+        digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))),
+      },
+    };
+    return { refs, view };
+  };
+  const refreshActivePolicyRef = (item: { kind: Kind; name: string; version: number; hash: string }, retired: boolean) => {
+    if (!activePolicy) return;
+    const nextRef: ExactRef = { kind: item.kind, name: item.name, version: item.version, hash: item.hash };
+    const upsertOrRemove = (list: ExactRef[], allowAdd: boolean): ExactRef[] => {
+      const without = list.filter(ref => ref.name !== item.name);
+      if (!retired && (list.some(ref => ref.name === item.name) || allowAdd)) {
+        return [...without, nextRef];
+      }
+      return without;
+    };
+    if (item.kind === "prompt") {
+      activePolicy.use.prompt = upsertOrRemove(activePolicy.use.prompt, activeRawPolicy?.use.prompt === undefined);
+    } else if (item.kind === "memory") {
+      activePolicy.use.memory = upsertOrRemove(activePolicy.use.memory, activeRawPolicy?.use.memory === undefined);
+    } else if (item.kind === "skill") {
+      activePolicy.use.skill = upsertOrRemove(activePolicy.use.skill, activeRawPolicy?.use.skill === undefined);
+    } else if (item.kind === "subagent") {
+      activePolicy.use.subagent.offer = upsertOrRemove(activePolicy.use.subagent.offer, activeRawPolicy?.use.subagent?.offer === undefined);
+    } else if (item.kind === "tool") {
+      const exists = activePolicy.use.tools.componentAllow.some(ref => ref.name === item.name);
+      if (retired) {
+        activePolicy.use.tools.componentAllow = activePolicy.use.tools.componentAllow.filter(ref => ref.name !== item.name);
+        activePolicy.use.tools.prefer = activePolicy.use.tools.prefer.filter(ref => ref.name !== item.name);
+      } else if (!exists && activeRawPolicy?.use.tools?.componentAllow === undefined) {
+        activePolicy.use.tools.componentAllow = [...activePolicy.use.tools.componentAllow, nextRef];
+      }
+    }
+  };
   // Wave 1 (python-subprocess): when the persistent native python tool is not offered,
   // L1 tool invocations (automatic checks and bound tools) run as one real subprocess each
   // instead of in the long-lived kernel.  The bridge source is executed against a stub
@@ -677,7 +744,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     latestRole = undefined;
     const wantSensor = isSensorRole(role);
     for (const item of components.list("tool").filter(tool => eligible(tool)
-      && (wantSensor ? isSensorRole(roleOf(tool)) : (roleOf(tool) === "checker" || roleOf(tool) === "invariant"))
+      && (wantSensor ? isSensorRole(roleOf(tool)) : roleOf(tool) === "checker")
       && (!activePolicy || activePolicy.use.tools.componentAllow.some(ref => ref.name === tool.name && ref.version === tool.version)))) {
       const roleResult = !kernelEnabled()
         ? await pythonSubprocessInvoke(item.name, item.body, args)
@@ -702,7 +769,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(latestRole) + "\n", { flag: "a" });
     }
   };
-  const runPendingEvolution = async (ctx: any): Promise<{ ok: boolean; error?: string }> => {
+  const runPendingEvolution = async (ctx: any): Promise<{ ok: boolean; error?: string; controls?: Record<string, unknown> }> => {
     const boundary = pendingEvolution;
     pendingEvolution = undefined;
     if (!boundary) return { ok: false, error: "no pending evolution boundary" };
@@ -965,7 +1032,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         changed_components: pass.changedComponents,
       }));
     }
-    return { ok: true };
+    if (prime[2] && loopComponentName) {
+      const currentOrch = components.current("orchestration", loopComponentName);
+      if (currentOrch && eligible(currentOrch)) {
+        if (isExecutablePolicy(currentOrch.body)) {
+          const { refs, view } = buildExecutablePolicyView(false, false);
+          const evaluated = await system.evaluatePolicy({ kind: "activated", id: 0 }, {
+            source: currentOrch,
+            view,
+            bounds: {
+              nativeAllowed: [], nativeRequired: [],
+              componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+              maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
+            },
+          });
+          activePolicy = evaluated.effective;
+          activeRawPolicy = evaluated.policy;
+          activeDeclaredControls = undefined;
+          system.control.setControls(activePolicy.controls);
+        } else if (!isWorkflowSource(currentOrch.body)) {
+          activePolicy = undefined;
+          activeRawPolicy = undefined;
+          activeDeclaredControls = declarativeControls(currentOrch.body);
+          system.control.setControls(activeDeclaredControls);
+        }
+      }
+    }
+    return { ok: true, controls: { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } };
   };
   const restorePythonState = async () => {
     if (!kernelEnabled() || python.alive || !syncedSequence) return false;
@@ -1283,7 +1376,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "input") await runRole("digest", { task: lastTask, sequence }, sequence);
       if (event.type === "receipt") await runRole("digest", { task: lastTask, receipt: event.receipt ?? event, sequence }, sequence);
       if (event.type === "receipt" && prime[1]) for (const item of components.list("memory").filter(item => eligible(item))) {
-        const binding = /(?:^|\n)check:tool:([a-z][a-z0-9_]*)\b/.exec(item.body);
+        const binding = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.exec(item.body);
         if (!binding) continue;
         const tool = components.current("tool", binding[1]);
         let status = "error", witness = `tool/${binding[1]} is not active`;
@@ -1511,25 +1604,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             }
           } else if (orchestration && isExecutablePolicy(orchestration.body)) {
             try {
-              const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
-                kind: item.kind, name: item.name, version: item.version, hash: item.hash }));
-              const reviews = records(reviewsPath);
-              const checks = records(resolve(root, "memory-checks.jsonl"));
-              const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
-              const view: LoopView = { level: 0, pass: reviewBoundary, unitIndex: reviewBoundary,
-                lastPass: { failures: Number(failed), no_progress: false, new_states: 0, completed: Boolean(receipt.run_complete) },
-                budget: { actionsLeft: 0, passActionsLeft: 0, timeLeftMs: 0 }, components: refs, outputs: {},
-                cadenceFacts: { reviewsCompleted: reviews.length,
-                  consecutiveReviewsWithoutChange: reviews.slice().reverse().findIndex(item => item.decision === "evolved") < 0 ? reviews.length : reviews.slice().reverse().findIndex(item => item.decision === "evolved"),
-                  consecutiveFailures: failures < 0 ? publicReceipts.length : failures,
-                  openUncheckedFindings: 0, noProgressStreak },
-                domainFacts: { contradictionCount: checks.filter(item => item.status === "counterexample").length,
-                  digestActive: components.list("tool").some(item => eligible(item) && isSensorRole(roleOf(item))) } };
+              const { refs, view } = buildExecutablePolicyView(failed, Boolean(receipt.run_complete));
               const evaluated = await system.evaluatePolicy({ kind: "unit_closed", id: sequence,
                 signals: [...(failed ? ["invalid" as const] : []), ...(contradicted ? ["contradiction" as const] : [])] },
                 { source: orchestration, view, bounds: { nativeAllowed: [], nativeRequired: [], componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
                   maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
               activePolicy = evaluated.effective;
+              activeRawPolicy = evaluated.policy;
+              activeDeclaredControls = undefined;
               scheduledRounds = evaluated.reviewRounds;
               system.control.setControls(activePolicy.controls);
               const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
@@ -1546,6 +1628,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               }
             } catch (error) {
               activePolicy = undefined;
+              activeRawPolicy = undefined;
+              activeDeclaredControls = undefined;
               system.control.setControls(undefined);
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
@@ -1554,17 +1638,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             // optional policy.controls (e.g. unitTurnBudget) into the same control surface the
             // executable branch uses, so ADAPT-published controls take effect next iteration.
             activePolicy = undefined;
+            activeRawPolicy = undefined;
             const declared = declarativeControls(orchestration.body);
             try {
               options.validateControls?.(declared ?? {});
+              activeDeclaredControls = declared;
               system.control.setControls(declared);
               if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
             } catch (error) {
+              activeDeclaredControls = undefined;
               system.control.setControls(undefined);
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
           } else {
             activePolicy = undefined;
+            activeRawPolicy = undefined;
+            activeDeclaredControls = undefined;
             system.control.setControls(undefined);
           }
           if (!receipt.run_complete && options.evolutionEnabled) {
@@ -1657,7 +1746,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           reflect_track: pendingEvolution.reflectTrack,
           extra_strategy_pass: pendingEvolution.extraStrategyPass,
         } : {}),
-        controls: { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) },
+        controls: { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) },
         no_progress_streak: noProgressStreak,
         units_since_strategy_review: unitsSinceStrategyReview,
         units_since_l4_l5_action: unitsSinceL4L5Action,
@@ -1683,12 +1772,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, restore, or retire a versioned component. Where each kind takes effect in this host: "
-      + "tool — body must define a top-level synchronous function with the exact same name taking one dict argument: def <name>(args): ... returning a JSON-serializable value (pack optional parameters inside args or give them defaults); role='preflight'|'invariant' runs automatically before submit_candidate and must return {'ok': True} or {'ok': False, 'error': '...'}; role='sensor'|'digest' runs automatically on each eval receipt; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
-      + "memory — injected into context; when its body contains check:tool:<name> it is re-checked on every receipt and a counterexample marks it contradicted; "
-      + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches, otherwise read_component on demand; "
-      + "subagent — selected by consult via name; "
-      + "orchestration — // loop-policy-ts-v1, // workflow-ts-v1 (afterSettle only; solveStep is not wired), or declarative policy; its controls take effect on the next iteration. "
+    description: "Define, revise, restore, or retire a versioned component. All component names must be lowercase snake_case (`^[a-z][a-z0-9_]{0,40}$`). Where each kind takes effect in this host: "
+      + "tool — body must define a top-level synchronous function with the exact same name taking one dict argument: def <name>(args): ... returning a JSON-serializable value (pack optional parameters inside args or give them defaults); role='preflight'|'invariant' runs automatically before submit_candidate and must return {'ok': True} or {'ok': False, 'error': '...'}; role='checker' runs after preflight and must return {'done': bool, 'progress'?: float, 'violations'?: [str]}; role='sensor'|'digest' runs automatically on BOTH task input ({'task', 'sequence'}, no 'receipt' key — use args.get('receipt')) and eval receipt ({'task', 'receipt', 'sequence'}) and must return a JSON dict; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
+      + "memory — injected into context (up to 2000 chars); when its body contains check:tool:<name> it is re-checked on every receipt with {'task', 'receipt', 'sequence'} and the tool must return {'status': 'supported'|'counterexample'|'unknown', 'witness': '...'} (counterexample marks the memory contradicted); "
+      + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches (allowed metrics: invalid_streak, no_progress, no_progress_streak, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never; combinators: &&/|| or and/or), otherwise read_component on demand; "
+      + "subagent — selected by consult via name (up to 4000 chars); "
+      + "orchestration — declarative '{\"policy\": {\"controls\": {...}}}' (up to 2400 bytes) or // loop-policy-ts-v1 (up to 12KB; // workflow-ts-v1 is afterSettle only; solveStep is not wired); controls are validated immediately and take effect on the next iteration. "
       + "Retiring an orchestration resumes default scheduling.",
     parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
@@ -1713,17 +1802,35 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (args.kind === "orchestration") {
           if (!prime[2]) throw new Error("orchestration requires P3");
           if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
-          const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
-          if (isWorkflowSource(body)) {
-            await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
-          } else if (isExecutablePolicy(body)) {
-            await compilePolicy(body);
-          } else {
-            reviewPolicy(body);
+          if (args.op !== "retire") {
+            const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
+            if (isWorkflowSource(body)) {
+              await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
+            } else if (isExecutablePolicy(body)) {
+              await compilePolicy(body);
+              const { refs } = buildExecutablePolicyView(false, false);
+              const policyBounds = {
+                nativeAllowed: [], nativeRequired: [],
+                componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+                maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
+              };
+              const dryRun = await dryRunPolicyCandidate({
+                candidate: { kind: "orchestration", name: args.name, body, scope: args.scope ?? "run" },
+                log: system.log,
+                eligible: refs,
+                bounds: policyBounds,
+                tempDir: root,
+                validateEffective: effective => options.validateControls?.(effective.controls ?? {}),
+              });
+              if (!dryRun.ok) throw new Error(dryRun.reason ?? "invalid orchestration policy");
+            } else {
+              reviewPolicy(body);
+              options.validateControls?.(declarativeControls(body) ?? {});
+            }
+            const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
+            if (args.op !== "restore" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
+              throw new Error("orchestration candidate previously rolled back");
           }
-          const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
-          if (args.op !== "restore" && args.op !== "retire" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
-            throw new Error("orchestration candidate previously rolled back");
         }
         if (args.kind === "tool") {
           const body = args.op === "restore" ? components.read("tool", args.name, args.version!).body : args.body ?? "";
@@ -1736,6 +1843,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? components.read("tool", args.name, args.version!) : undefined;
         const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
         const rawOrchBody = restored?.body ?? args.body ?? "";
+        let cleanSummary = String(restored?.summary ?? args.summary ?? "").replace(/\s+/g, " ").trim();
+        if (args.kind === "skill" && !cleanSummary) {
+          cleanSummary = rawOrchBody.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 120) || args.name;
+        }
         const toolPreviousHost = args.kind === "tool" ? (restoredTool ?? previousTool)?._host : undefined;
         const toolRole = args.kind === "tool"
           ? (Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {}))
@@ -1749,7 +1860,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           : restored?._host;
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
-            summary: restored?.summary ?? args.summary ?? "", layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
+            summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
             scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
             legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
         system.activate();
@@ -1774,7 +1885,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           latestMethod = undefined;
           loop = item.retired ? undefined : (isExecutablePolicy(item.body) || isWorkflowSource(item.body)) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
           loopComponentName = item.retired ? undefined : item.name;
-          if (item.retired) activePolicy = undefined;
+          if (item.retired) {
+            activePolicy = undefined;
+            activeRawPolicy = undefined;
+            activeDeclaredControls = undefined;
+            system.control.setControls(undefined);
+          } else if (!isExecutablePolicy(item.body) && !isWorkflowSource(item.body)) {
+            activePolicy = undefined;
+            activeRawPolicy = undefined;
+            activeDeclaredControls = declarativeControls(item.body);
+            system.control.setControls(activeDeclaredControls);
+          }
+        } else if (item.kind !== "orchestration") {
+          refreshActivePolicyRef(item, Boolean(item.retired));
         }
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
@@ -1904,7 +2027,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
       recordProcess({ type: "component_injection", kind: item.kind, name: item.name, version: item.version, injected: true, intervention: true });
     }
-    const controls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+    const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",

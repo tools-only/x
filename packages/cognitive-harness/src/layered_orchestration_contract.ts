@@ -43,7 +43,9 @@ function json(value: unknown, seen = new Set<object>(), depth = 0): Json {
 }
 
 function fields(value: Json | undefined, label: string, keys: string[]): Record<string, Json> {
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) return invalid(label);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid(label);
+  const extra = Object.keys(value).filter(key => !keys.includes(key));
+  if (extra.length) return invalid(`${label} (unexpected: ${extra.join(", ")}; allowed: ${keys.join(", ")})`);
   return value;
 }
 
@@ -92,7 +94,7 @@ export function validateResult(raw: unknown): PolicyResult {
       const value = evolution[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 10000)) return invalid(`evolution.${key}`);
     }
-    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|stage_shift|budget_low|improved|model_failure)$/);
+    names(evolution.onEvents, "evolution.onEvents", /^(invalid|contradiction|no_progress|duplicate|milestone|stage_shift|budget_low|improved|model_failure)$/);
   }
   if (policy.controls !== undefined) fields(policy.controls, "controls", Object.keys(policy.controls as object));
   return { state: result.state, policy: policy as unknown as Policy };

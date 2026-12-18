@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync as mkdirSyncFs, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync as mkdirSyncFs, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { advanceDomainTrial } from "../packages/cognitive-harness/src/domain_trial.ts";
 import * as core from "../packages/cognitive-harness/src/index.ts";
 import { EpisodeStore } from "../packages/cognitive-harness/src/episodic_store.ts";
-import { FrontierPiAdapter, type FrontierPiConfig } from "../integrations/frontier_engineering/pi_extension.ts";
+import { FrontierPiAdapter, installFrontierPi, validateFrontierPiControls, type FrontierPiConfig } from "../integrations/frontier_engineering/pi_extension.ts";
+import { validateWhenExpr } from "../packages/cognitive-harness/src/kernel/world_state.ts";
 
 test("shared trial settles scored, failed, and unscored domain units", () => {
   const base = { source: { kind: "orchestration" as const, name: "policy", version: 2 }, parentVersion: 1, remaining: 2, deltas: [] };
@@ -392,5 +393,157 @@ test("submit_candidate accepts a workspace draft path with an exact content hash
     const r = await submit4.execute("c3", { path: blocked });
     assert.equal(Boolean(r.isError), true, JSON.stringify(r));
     assert.equal(r.terminate, undefined);
+  }
+});
+
+test("validateFrontierPiControls reports specific diagnostics and accepts unique candidate sha prefixes", () => {
+  const sha1 = "abcdef12" + "0".repeat(56);
+  const sha2 = "bcdefa99" + "1".repeat(56);
+  assert.doesNotThrow(() => validateFrontierPiControls({ parentSelection: "abcdef12" }, null, [sha1, sha2]));
+  assert.throws(
+    () => validateFrontierPiControls({ unknownKey: 1 }, null, []),
+    /invalid Frontier policy controls: unknown key\(s\) unknownKey/,
+  );
+  assert.throws(
+    () => validateFrontierPiControls({ compactThresholdRatio: 0.2 }, null, []),
+    /invalid Frontier policy controls: compactThresholdRatio must be a number in \[0\.5, 0\.95\]/,
+  );
+  assert.throws(
+    () => validateFrontierPiControls({ parentSelection: "bad_ref" }, null, [sha1]),
+    /invalid Frontier policy controls: invalid parentSelection "bad_ref"/,
+  );
+});
+
+test("world_state validateWhenExpr accepts no_progress_streak, and/or, parens and reports valid metrics", () => {
+  assert.equal(validateWhenExpr("no_progress_streak>=2").ok, true);
+  assert.equal(validateWhenExpr("no_progress >= 1 and invalid_streak == 0").ok, true);
+  assert.equal(validateWhenExpr("(unit >= 4) or (contradictions > 0)").ok, true);
+  const bad = validateWhenExpr("unknown_metric >= 1");
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason ?? "", /no_progress_streak/);
+});
+
+test("Frontier Pi host enforces immediate control validation, wider limits, invariant separation, bulleted check:tool and summary normalization", async () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-fixes-host-"));
+  const workspaceRoot = join(root, "ws");
+  const archive = join(root, "archive");
+  const taskFiles = join(root, "task_files");
+  const harnessTools = join(root, "harness_tools");
+  const outputDir = join(root, "out");
+  for (const dir of [workspaceRoot, archive, taskFiles, harnessTools, outputDir]) mkdirSyncFs(dir, { recursive: true });
+  writeFileSync(join(workspaceRoot, "x.py"), "def solve():\n    return 1\n");
+
+  const register = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const pi: any = {
+    registerTool: (t: any) => register.set(t.name, t),
+    registerCommand: (name: string, cmd: any) => commands.set(name, cmd),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+  };
+  const cfgPath = join(root, "cfg.json");
+  const baseCfg: FrontierPiConfig = {
+    root, workspace_root: workspaceRoot, task_files: taskFiles, archive, harness_tools: harnessTools,
+    output_dir: outputDir, target_name: "x.py", task_prompt: "task", candidate_ids: [], max_turns_per_iteration: 5,
+    evolution_arm: "full", export_tools_dir: harnessTools, advisory_trials: false, trial_window: 3,
+    enable_python_tool: false, enable_codemode: false,
+  };
+  writeFileSync(cfgPath, JSON.stringify(baseCfg));
+  const prevCfg = process.env.FRONTIER_PI_CONFIG;
+  process.env.FRONTIER_PI_CONFIG = cfgPath;
+  try {
+    installFrontierPi(pi, baseCfg);
+    const reflect = register.get("reflect_component");
+    const submit = register.get("submit_candidate");
+
+    // 1. Wider limits for prompt (<=2000), subagent (<=4000), declarative orchestration (<=2400).
+    assert.equal((await reflect.execute("p1", { op: "define", kind: "prompt", name: "long_prompt", body: "a".repeat(1200) })).isError, false);
+    assert.equal((await reflect.execute("sa1", { op: "define", kind: "subagent", name: "arch_reviewer", body: "b".repeat(2500) })).isError, false);
+    assert.equal((await reflect.execute("o_big", {
+      op: "define", kind: "orchestration", name: "big_decl",
+      body: JSON.stringify({ policy: { controls: { unitTurnBudget: 8 } }, note: "c".repeat(1000) }),
+    })).isError, false);
+
+    // 2. Skill missing summary + multiline summary normalize cleanly.
+    const sk = await reflect.execute("sk1", {
+      op: "define", kind: "skill", name: "auto_skill",
+      body: "First line summary\nUse check", when: "no_progress_streak>=1 and unit>=1",
+    });
+    assert.equal(sk.isError, false, sk.content[0].text);
+    const sk2 = await reflect.execute("sk2", {
+      op: "define", kind: "skill", name: "multi_sum", body: "body", summary: "line 1\nline 2",
+    });
+    assert.equal(sk2.isError, false, sk2.content[0].text);
+
+    // 3. Invalid Frontier controls fail immediately at reflect_component publish time (declarative & loop-policy-ts-v1).
+    const badDecl = await reflect.execute("o_bad_decl", {
+      op: "define", kind: "orchestration", name: "bad_decl",
+      body: JSON.stringify({ policy: { controls: { bogusControl: 1 } } }),
+    });
+    assert.equal(badDecl.isError, true);
+    assert.match(badDecl.content[0].text, /invalid Frontier policy controls: unknown key\(s\) bogusControl/);
+
+    const badExec = await reflect.execute("o_bad_exec", {
+      op: "define", kind: "orchestration", name: "bad_exec",
+      body: [
+        "// loop-policy-ts-v1",
+        "import type { PolicyResult } from '@harness/orchestration';",
+        "export function initialState() { return null; }",
+        "export function reduce(): PolicyResult { return { state: null, policy: { use: {}, flow: { onSettle: 'inherit' }, controls: { bogusKey: true } } }; }",
+      ].join("\n"),
+    });
+    assert.equal(badExec.isError, true);
+    assert.match(badExec.content[0].text, /unknown key\(s\) bogusKey/);
+
+    // 4. Live candidate_ids read from FRONTIER_PI_CONFIG allows sha prefix added after startup.
+    const candSha = "deadbeef" + "a".repeat(56);
+    writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, candidate_ids: [candSha] }));
+    const goodPrefix = await reflect.execute("o_good", {
+      op: "define", kind: "orchestration", name: "sel_prefix",
+      body: JSON.stringify({ policy: { controls: { parentSelection: "deadbeef", unitTurnBudget: 12 } } }),
+    });
+    assert.equal(goodPrefix.isError, false, goodPrefix.content[0].text);
+
+    // 5. role="invariant" runs in submit_candidate preflight ({ok: true}) without failing in runRole("checker").
+    const inv = await reflect.execute("inv1", {
+      op: "define", kind: "tool", name: "check_solve", role: "invariant",
+      body: "def check_solve(args):\n    return {'ok': 'def solve' in args.get('code', '')}",
+    });
+    assert.equal(inv.isError, false, inv.content[0].text);
+
+    // 6. Bulleted check:tool:<name> in memory triggers on receipt.
+    const chkTool = await reflect.execute("chk1", {
+      op: "define", kind: "tool", name: "verify_mem",
+      body: "def verify_mem(args):\n    return {'status': 'supported', 'witness': 'seen'}",
+    });
+    assert.equal(chkTool.isError, false, chkTool.content[0].text);
+    const mem = await reflect.execute("mem1", {
+      op: "define", kind: "memory", name: "mem_bullet",
+      body: "Law:\n- check:tool:verify_mem",
+    });
+    assert.equal(mem.isError, false, mem.content[0].text);
+
+    writeFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "go" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await submit.execute("sub1", {});
+    assert.equal(Boolean(sub.isError), false, sub.content[0].text);
+    const actionId = sub.details.action_id;
+    writeFileSync(join(root, "public-events.jsonl"),
+      JSON.stringify({ sequence: 1, type: "input", task: { prompt: "go" } }) + "\n"
+      + JSON.stringify({ sequence: 2, type: "receipt", action_id: actionId, status: "executed", valid: true, score: 2 }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+
+    // Verify role-checks.jsonl did NOT record a checker error for role="invariant", and memory-checks.jsonl recorded supported!
+    const roleChecksPath = join(root, "role-checks.jsonl");
+    const roleErrors = existsSync(roleChecksPath)
+      ? readFileSync(roleChecksPath, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)).filter((r: any) => r.tool === "check_solve" && r.status === "error")
+      : [];
+    assert.equal(roleErrors.length, 0);
+    const memChecks = readFileSync(join(root, "memory-checks.jsonl"), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
+    assert.ok(memChecks.some((m: any) => m.memory === "mem_bullet" && m.status === "supported"), JSON.stringify(memChecks));
+  } finally {
+    hooks.get("session_shutdown")?.();
+    if (prevCfg === undefined) delete process.env.FRONTIER_PI_CONFIG;
+    else process.env.FRONTIER_PI_CONFIG = prevCfg;
   }
 });
