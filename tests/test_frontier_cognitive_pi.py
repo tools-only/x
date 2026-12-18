@@ -803,6 +803,11 @@ def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
     reviews = [json.loads(line) for line in (out / "harness_pi" / "evolution-reviews.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(reviews) >= 2, f"expected >=2 ADAPT reviews (second after L5 policy + duplicate), got {reviews}"
     assert reviews[0]["decision"] == "evolved", f"maxRounds=6 must let 3-round ADAPT finish cleanly: {reviews[0]}"
+    assert all(r.get("reflect_track") in ("engineering_l1_l3", "strategy_l4_l5") and isinstance(r.get("trigger_signals"), list) for r in reviews)
+    adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
+    adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
+    for field in ("trigger_signals", "reflect_track", "kernel_cadence"):
+        assert field in adapt_blob, f"ADAPT request missing {field}"
 
     hist = [json.loads(line) for line in (out / "history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     dups = [row for row in hist if row.get("decision") == "duplicate_submission"]

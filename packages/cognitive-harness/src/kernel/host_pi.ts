@@ -128,6 +128,7 @@ export type PiHostOptions = {
     noProgressCooldown?: boolean | number;
     minNoProgressStreak?: number;
     milestoneEveryN?: number;
+    strategyEveryN?: number;
   };
   workspacePolicy?: PiWorkspacePolicy;
   earlyStop?: {
@@ -227,6 +228,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let loop: CompiledLoopGraph | undefined;
   let loopComponentName: string | undefined;
   let reviewBoundary = 0;
+  let unitsSinceStrategyReview = 0;
+  let unitsSinceL4L5Action = 0;
+  const l4L5Enabled = () => Boolean((prime[2] || prime[3])
+    && (!options.allowedLayers || options.allowedLayers.includes("L4") || options.allowedLayers.includes("L5")));
   let activePolicy: EffectivePolicy | undefined;
   let defaultEvolutionEvents: string[] = [];
   let lastAdaptReviewBoundary = -Infinity;
@@ -303,7 +308,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return body.split(/\r?\n/).some(line => /^adapt_(?:every|on_failure)\s*:/.test(line));
   };
-  let pendingEvolution: { sequence: number; task: Record<string, unknown>; receipt: unknown; components: unknown[]; recent: unknown[]; loop?: CompiledLoopGraph; policy: ReviewPolicy } | undefined;
+  let pendingEvolution: {
+    sequence: number;
+    task: Record<string, unknown>;
+    receipt: unknown;
+    components: unknown[];
+    recent: unknown[];
+    loop?: CompiledLoopGraph;
+    policy: ReviewPolicy;
+    triggerSignals: string[];
+    reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5";
+    extraStrategyPass: boolean;
+    cadenceSnapshot: {
+      review_boundary: number;
+      units_since_strategy_review: number;
+      units_since_l4_l5_action: number;
+      milestone_every_n: number;
+      strategy_every_n: number;
+      no_progress_streak: number;
+    };
+  } | undefined;
   // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
   const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
   const readonlyPaths = (workspacePolicy?.readonlyPaths ?? []).map(p => resolve(p));
@@ -757,24 +781,36 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
       return null;
     })();
-    const wiredControls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) };
-    const dossier = JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
-      component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
-      ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
-      last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
-      unit_tool_summary: unitToolSummary,
-      wired_controls: wiredControls, wired_l5_controls: wiredControls,
-      active_components: boundary.components, current_loop: boundary.loop, review_policy: boundary.policy,
-      decision_facts: decisionFacts, recent_public_events: boundary.recent,
-      process_evidence: { task_recent: processEvents.filter(event => event.sequence >= lastTaskSequence),
-        ...evidence,
-        recent_events: processEvents.filter(event => event.sequence < lastTaskSequence).slice(-24)
-          .map(({ args, arguments: arguments_, result, ...facts }) => facts), recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
-        totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-        history_access: "read_process_evidence(source, offset, limit); full records, not semantic correctness judgments",
-        limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
-      previous_review: existsSync(resolve(root, "evolution-latest.json"))
-        ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
+    const buildDossier = (passTrack: "engineering_l1_l3" | "strategy_l4_l5", passSignals: string[]) => {
+      const wiredControls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) };
+      const liveComponents = components.list().map(item => ({
+        kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
+      }));
+      const trackGuidance = passTrack === "strategy_l4_l5"
+        ? "Focus this pass on general methodology and search topology (L4-L5): inspect the multi-iteration trajectory and kernel_cadence; adjust wired L5 orchestration controls, L4 subagents/consult, or L4 method priors to escape local optima rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
+        : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
+      return JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
+        trigger_signals: passSignals,
+        reflect_track: passTrack,
+        reflect_track_guidance: trackGuidance,
+        kernel_cadence: boundary.cadenceSnapshot,
+        component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
+        ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
+        last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
+        unit_tool_summary: unitToolSummary,
+        wired_controls: wiredControls, wired_l5_controls: wiredControls,
+        active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
+        decision_facts: decisionFacts, recent_public_events: boundary.recent,
+        process_evidence: { task_recent: processEvents.filter(event => event.sequence >= lastTaskSequence),
+          ...evidence,
+          recent_events: processEvents.filter(event => event.sequence < lastTaskSequence).slice(-24)
+            .map(({ args, arguments: arguments_, result, ...facts }) => facts), recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
+          totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
+          history_access: "read_process_evidence(source, offset, limit); full records, not semantic correctness judgments",
+          limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
+        previous_review: existsSync(resolve(root, "evolution-latest.json"))
+          ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
+    };
     const tools = [
       { name: "review_finding", description: "Create or revise your own unresolved finding, or explicitly close it with a reason. Open findings persist across reviews; observations never automatically close them.",
         parameters: Type.Object({ id: Type.String(), statement: Type.Optional(Type.String()),
@@ -865,26 +901,70 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           return output;
         } },
     ];
-    const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
-    evolutionController = new AbortController();
-    const started = Date.now();
-    let review;
-    try {
-      review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
-        thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
-        systemPrompt: ADAPT_PROMPT, dossier, tools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
-    } finally { evolutionController = undefined; }
-    const changedComponents = components.list().flatMap(item => {
-      const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
-      if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
-      const role = roleOf(item);
-      return [{ kind: item.kind, name: item.name, version: item.version,
-        ...(role ? { role: String(role) } : {}),
-        summary: (item.summary ?? "").slice(0, 120),
-        ...(item.retired ? { retired: true } : {}) }];
-    });
-    writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({ sequence: boundary.sequence, ...review, changed_components: changedComponents }));
-    writeFileSync(reviewsPath, JSON.stringify({ sequence: boundary.sequence, elapsed_ms: Date.now() - started, ...review }) + "\n", { flag: "a" });
+    const runOnePass = async (
+      passTrack: "engineering_l1_l3" | "strategy_l4_l5",
+      passSignals: string[],
+      passIndex: number,
+      totalPasses: number,
+    ) => {
+      const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
+      const passDossier = buildDossier(passTrack, passSignals);
+      evolutionController = new AbortController();
+      const started = Date.now();
+      let review: { decision: string; mutations: string[]; note: string };
+      try {
+        review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
+          thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
+          systemPrompt: ADAPT_PROMPT, dossier: passDossier, tools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+      } finally { evolutionController = undefined; }
+      const changedComponents = components.list().flatMap(item => {
+        const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
+        if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
+        const role = roleOf(item);
+        return [{ kind: item.kind, name: item.name, version: item.version,
+          ...(role ? { role: String(role) } : {}),
+          summary: (item.summary ?? "").slice(0, 120),
+          ...(item.retired ? { retired: true } : {}) }];
+      });
+      writeFileSync(reviewsPath, JSON.stringify({
+        sequence: boundary.sequence, pass: passIndex, total_passes: totalPasses,
+        reflect_track: passTrack, trigger_signals: passSignals,
+        elapsed_ms: Date.now() - started, ...review,
+      }) + "\n", { flag: "a" });
+      return { review, changedComponents };
+    };
+    if (boundary.extraStrategyPass) {
+      const pass1Signals = boundary.triggerSignals.filter(sig => sig !== "strategy_l4_l5_overdue");
+      const pass1 = await runOnePass("engineering_l1_l3", pass1Signals.length ? pass1Signals : ["milestone"], 1, 2);
+      const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2);
+      const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
+      const mergedMutations = [...pass1.review.mutations, ...pass2.review.mutations];
+      const mergedNote = [pass1.review.note, pass2.review.note].filter(Boolean).join(" | ");
+      const mergedDecision = mergedChanged.length > 0
+        ? "evolved"
+        : (pass1.review.decision === "evolved" || pass2.review.decision === "evolved"
+          ? "evolved" : (pass2.review.decision || pass1.review.decision || "no_change"));
+      writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({
+        sequence: boundary.sequence,
+        decision: mergedDecision,
+        mutations: mergedMutations,
+        note: mergedNote,
+        reflect_track: boundary.reflectTrack,
+        tracks_run: ["engineering_l1_l3", "strategy_l4_l5"],
+        trigger_signals: boundary.triggerSignals,
+        changed_components: mergedChanged,
+      }));
+    } else {
+      const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" = boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
+      const pass = await runOnePass(singleTrack, boundary.triggerSignals, 1, 1);
+      writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({
+        sequence: boundary.sequence,
+        ...pass.review,
+        reflect_track: singleTrack,
+        trigger_signals: boundary.triggerSignals,
+        changed_components: pass.changedComponents,
+      }));
+    }
     return { ok: true };
   };
   const restorePythonState = async () => {
@@ -1011,6 +1091,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         usageRecorded = true;
         if (!ok) throw new Error(reply.errorMessage ?? "consult returned no answer");
       }
+      unitsSinceL4L5Action = 0;
       if (!transient && name) components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
       return answer;
     } catch (error) {
@@ -1332,10 +1413,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
         let scheduledRounds: number | undefined;
         let due = false;
+        let triggerSignals: string[] = [];
+        let reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5" = "engineering_l1_l3";
+        let extraStrategyPass = false;
+        let cadenceSnapshot = {
+          review_boundary: reviewBoundary,
+          units_since_strategy_review: unitsSinceStrategyReview,
+          units_since_l4_l5_action: unitsSinceL4L5Action,
+          milestone_every_n: 0,
+          strategy_every_n: 0,
+          no_progress_streak: noProgressStreak,
+        };
         if (!settled) {
           recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
         } else {
           reviewBoundary++;
+          unitsSinceStrategyReview++;
+          unitsSinceL4L5Action++;
           const receiptStreak = (receipt as { no_progress_streak?: unknown }).no_progress_streak;
           const isDuplicate = Boolean((receipt as { duplicate?: unknown }).duplicate || (receipt as { decision?: unknown }).decision === "duplicate_submission");
           const invalidSignal = !isDuplicate && (failed || settledStatus === "rejected" || settledStatus === "environment_error");
@@ -1499,9 +1593,44 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (due && policy.adapt_rounds <= 0 && defaultEvo?.maxRounds !== undefined) {
             policy.adapt_rounds = defaultEvo.maxRounds;
           }
+          const milestoneEveryN = Math.max(0, Number(defaultEvo?.milestoneEveryN ?? 0) || 0);
+          const strategyEveryN = Math.max(0, Number(defaultEvo?.strategyEveryN ?? 0) || 0);
+          if (due) {
+            triggerSignals = defaultEvolutionEvents.length
+              ? [...defaultEvolutionEvents]
+              : orchestration ? ["orchestration_scheduled"]
+              : (policy.adapt_on_failure && failed ? ["invalid"] : ["periodic"]);
+            const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate");
+            const hasRoutineOrEngSignal = triggerSignals.some(sig =>
+              sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled");
+            const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN
+              && !hasStrategySignal && hasRoutineOrEngSignal;
+            if (strategyOverdue) {
+              reflectTrack = "dual_l1_l3_and_l4_l5";
+              extraStrategyPass = true;
+              if (!triggerSignals.includes("strategy_l4_l5_overdue")) triggerSignals.push("strategy_l4_l5_overdue");
+            } else if (hasStrategySignal && l4L5Enabled()) {
+              reflectTrack = "strategy_l4_l5";
+            } else {
+              reflectTrack = "engineering_l1_l3";
+            }
+          }
+          cadenceSnapshot = {
+            review_boundary: reviewBoundary,
+            units_since_strategy_review: unitsSinceStrategyReview,
+            units_since_l4_l5_action: unitsSinceL4L5Action,
+            milestone_every_n: milestoneEveryN,
+            strategy_every_n: strategyEveryN,
+            no_progress_streak: noProgressStreak,
+          };
+          if (due && (reflectTrack === "strategy_l4_l5" || extraStrategyPass)) {
+            unitsSinceStrategyReview = 0;
+          }
         }
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due, settlement: settled ? settledStatus : `skipped:${settledStatus}`,
+          ...(due ? { trigger_signals: triggerSignals, reflect_track: reflectTrack, extra_strategy_pass: extraStrategyPass } : {}),
+          units_since_strategy_review: unitsSinceStrategyReview,
         };
         writeFileSync(resolve(root, "orchestration-decisions.jsonl"), JSON.stringify(decision) + "\n", { flag: "a" });
         if (orchestration) components.recordInvocation("orchestration", orchestration.name, cycle, cycle, { ok: true, witness: JSON.stringify(decision) });
@@ -1510,6 +1639,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           lastAdaptReviewBoundary = reviewBoundary;
           pendingEvolution = { sequence, task: lastTask, receipt: event.receipt ?? event,
             policy,
+            triggerSignals,
+            reflectTrack,
+            extraStrategyPass,
+            cadenceSnapshot,
             recent: publicEvents.slice(-8).filter(item => item.sequence !== lastTaskSequence && item.sequence !== sequence), loop,
             components: components.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status })) };
         }
@@ -1518,9 +1651,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       syncedSequence = sequence;
       writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({
         sequence, ok: true, adapt_due: Boolean(pendingEvolution),
-        ...(pendingEvolution ? { adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds } : {}),
+        ...(pendingEvolution ? {
+          adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds,
+          trigger_signals: pendingEvolution.triggerSignals,
+          reflect_track: pendingEvolution.reflectTrack,
+          extra_strategy_pass: pendingEvolution.extraStrategyPass,
+        } : {}),
         controls: { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) },
         no_progress_streak: noProgressStreak,
+        units_since_strategy_review: unitsSinceStrategyReview,
+        units_since_l4_l5_action: unitsSinceL4L5Action,
         fresh: Boolean(sync.fresh),
       }));
       } catch (error) {
@@ -1613,6 +1753,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             auto_scope: { ...previousHost?.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } });
         }
         components.recordChange(item.kind, item.name, cycle, cycle);
+        if (args.op !== "retire" && (item.layer === "L4" || item.layer === "L5" || item.kind === "orchestration" || item.kind === "subagent")) {
+          unitsSinceL4L5Action = 0;
+        }
         recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
         if (item.kind === "memory" && latestCheck?.memory === item.name) latestCheck = undefined;
         if (item.kind === "orchestration" && (!item.retired || loopComponentName === item.name)) {

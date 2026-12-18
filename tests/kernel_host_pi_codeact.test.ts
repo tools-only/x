@@ -585,3 +585,154 @@ test("ADAPT stays alive after orchestration publication, unsubmitted turns prese
   const s6 = await settle(13, { status: "executed", improved: false, score: 0.9 });
   assert.equal(s6.adapt_due, true);
 });
+
+test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 appends extra L4-L5 pass, and earlier strategy review resets counter", async () => {
+  // Part A: 8 strictly-improving units (no no_progress/duplicate) -> unit 4 runs 1 L1-L3 pass, unit 8 runs 2 passes (L1-L3 then L4-L5).
+  const rootA = mkdtempSync(join(tmpdir(), "codeact-dual-a-"));
+  const wsA = join(rootA, "workspace");
+  mkdirSync(wsA, { recursive: true });
+  const hostA = makeHost({
+    root: rootA, workspaceRoot: wsA, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot: wsA, enableWorkTool: false, enablePythonTool: false },
+  });
+  const settleHost = async (host: ReturnType<typeof makeHost>, rootDir: string, unit: number, receipt: Record<string, unknown>) => {
+    const seqIn = 2 * unit - 1;
+    const seqRc = 2 * unit;
+    writeInput(rootDir, seqIn, { target: "x.py" });
+    await host.commands.get("_cognitive_sync").handler(String(seqIn));
+    const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(rootDir, seqRc, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(seqRc));
+    return JSON.parse(readFileSync(join(rootDir, `sync-${seqRc}.json`), "utf8"));
+  };
+  for (let u = 1; u <= 3; u++) {
+    const s = await settleHost(hostA, rootA, u, { status: "executed", improved: true, score: 10 + u });
+    assert.equal(s.adapt_due, false);
+    assert.equal(s.units_since_strategy_review, u);
+  }
+  const s4 = await settleHost(hostA, rootA, 4, { status: "executed", improved: true, score: 14 });
+  assert.equal(s4.adapt_due, true);
+  assert.equal(s4.reflect_track, "engineering_l1_l3");
+  assert.equal(s4.extra_strategy_pass, false);
+  assert.deepEqual(s4.trigger_signals, ["milestone"]);
+  assert.equal(s4.units_since_strategy_review, 4);
+
+  const adaptCalls4: Array<Record<string, any>> = [];
+  await hostA.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const dossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        adaptCalls4.push(dossier);
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin4", name: "finish_evolution", arguments: { decision: "no_change", note: "healthy milestone 4" } },
+        ] }) };
+      },
+    },
+  });
+  assert.equal(adaptCalls4.length, 1);
+  assert.equal(adaptCalls4[0].reflect_track, "engineering_l1_l3");
+  assert.deepEqual(adaptCalls4[0].trigger_signals, ["milestone"]);
+  assert.equal(adaptCalls4[0].kernel_cadence.units_since_strategy_review, 4);
+
+  for (let u = 5; u <= 7; u++) {
+    const s = await settleHost(hostA, rootA, u, { status: "executed", improved: true, score: 10 + u });
+    assert.equal(s.adapt_due, false);
+  }
+  const s8 = await settleHost(hostA, rootA, 8, { status: "executed", improved: true, score: 18 });
+  assert.equal(s8.adapt_due, true);
+  assert.equal(s8.reflect_track, "dual_l1_l3_and_l4_l5");
+  assert.equal(s8.extra_strategy_pass, true);
+  assert.deepEqual(s8.trigger_signals, ["milestone", "strategy_l4_l5_overdue"]);
+  assert.equal(s8.units_since_strategy_review, 0, "counter must reset when overdue dual strategy pass schedules");
+
+  const adaptCalls8: Array<Record<string, any>> = [];
+  await hostA.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const dossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        adaptCalls8.push(dossier);
+        const toolCalls = req.messages.filter((m: any) => m.role === "toolResult").length;
+        if (dossier.reflect_track === "engineering_l1_l3") {
+          if (toolCalls === 0) {
+            return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+              { type: "toolCall", id: "p1-skill", name: "reflect_component", arguments: {
+                op: "define", kind: "skill", name: "quick_probe_skill", body: "Run fast probe", summary: "L3 quick probe",
+              } },
+            ] }) };
+          }
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p1-fin", name: "finish_evolution", arguments: { decision: "evolved", note: "pass1 L3 skill" } },
+          ] }) };
+        }
+        if (toolCalls === 0) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p2-pol", name: "reflect_component", arguments: {
+              op: "define", kind: "orchestration", name: "budget_up",
+              body: JSON.stringify({ policy: { controls: { unitTurnBudget: 12 } } }), summary: "L5 budget bump",
+            } },
+          ] }) };
+        }
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "p2-fin", name: "finish_evolution", arguments: { decision: "evolved", note: "pass2 L5 budget" } },
+        ] }) };
+      },
+    },
+  });
+  assert.equal(adaptCalls8.length, 4);
+  const passDossiers = [adaptCalls8[0], adaptCalls8[2]];
+  assert.equal(passDossiers[0].reflect_track, "engineering_l1_l3");
+  assert.deepEqual(passDossiers[0].trigger_signals, ["milestone"]);
+  assert.equal(passDossiers[0].kernel_cadence.units_since_strategy_review, 8);
+  assert.equal(passDossiers[1].reflect_track, "strategy_l4_l5");
+  assert.deepEqual(passDossiers[1].trigger_signals, ["strategy_l4_l5_overdue"]);
+  const latestDual = JSON.parse(readFileSync(join(rootA, "evolution-latest.json"), "utf8"));
+  assert.equal(latestDual.decision, "evolved");
+  assert.deepEqual(latestDual.tracks_run, ["engineering_l1_l3", "strategy_l4_l5"]);
+  assert.equal(latestDual.changed_components.some((c: any) => c.name === "quick_probe_skill"), true);
+  assert.equal(latestDual.changed_components.some((c: any) => c.name === "budget_up"), true);
+  const reviewsA = readFileSync(join(rootA, "evolution-reviews.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(reviewsA.length, 3);
+  assert.equal(reviewsA[1].pass, 1);
+  assert.equal(reviewsA[2].pass, 2);
+
+  // Part B: earlier strategy review (duplicate at unit 5) resets counter so unit 8 does NOT run extra pass.
+  const rootB = mkdtempSync(join(tmpdir(), "codeact-dual-b-"));
+  const wsB = join(rootB, "workspace");
+  mkdirSync(wsB, { recursive: true });
+  const hostB = makeHost({
+    root: rootB, workspaceRoot: wsB, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot: wsB, enableWorkTool: false, enablePythonTool: false },
+  });
+  for (let u = 1; u <= 4; u++) await settleHost(hostB, rootB, u, { status: "executed", improved: true, score: 10 + u });
+  const dup5 = await settleHost(hostB, rootB, 5, { status: "rejected", duplicate: true, decision: "duplicate_submission" });
+  assert.equal(dup5.adapt_due, true);
+  assert.equal(dup5.reflect_track, "strategy_l4_l5");
+  assert.equal(dup5.units_since_strategy_review, 0);
+  await settleHost(hostB, rootB, 6, { status: "executed", improved: true, score: 16 });
+  await settleHost(hostB, rootB, 7, { status: "executed", improved: true, score: 17 });
+  const b8 = await settleHost(hostB, rootB, 8, { status: "executed", improved: true, score: 18 });
+  assert.equal(b8.adapt_due, true);
+  assert.equal(b8.reflect_track, "engineering_l1_l3");
+  assert.equal(b8.extra_strategy_pass, false);
+
+  // Part C: when allowedLayers restricts to L1-L3, strategyEveryN does NOT append extra L4-L5 pass.
+  const rootC = mkdtempSync(join(tmpdir(), "codeact-dual-c-"));
+  const wsC = join(rootC, "workspace");
+  mkdirSync(wsC, { recursive: true });
+  const hostC = makeHost({
+    root: rootC, workspaceRoot: wsC, evolutionEnabled: true, prime: [true, true, true, true],
+    allowedLayers: ["L1", "L2", "L3"],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot: wsC, enableWorkTool: false, enablePythonTool: false },
+  });
+  for (let u = 1; u <= 7; u++) await settleHost(hostC, rootC, u, { status: "executed", improved: true, score: 10 + u });
+  const c8 = await settleHost(hostC, rootC, 8, { status: "executed", improved: true, score: 18 });
+  assert.equal(c8.adapt_due, true);
+  assert.equal(c8.reflect_track, "engineering_l1_l3");
+  assert.equal(c8.extra_strategy_pass, false);
+});

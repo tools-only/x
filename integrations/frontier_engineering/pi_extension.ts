@@ -137,7 +137,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, maxRounds: 6 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -273,7 +273,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // Frontier's default cadence is event-driven (invalid / improved / no_progress)
     // rather than periodic; a review can also run immediately after a settled
     // unit when the host reports adapt_due on the sync receipt.
-    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, maxRounds: 6 },
+    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     allowRetireAnyKind: true,

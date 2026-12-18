@@ -18,8 +18,14 @@ change for the next attempt. The dossier below is objective evidence from the ru
   orchestration policy via its `reduce()` result (for example, returning `{ state: null, policy: { use: {}, flow: { onSettle: "inherit" }, evolution: { everyNUnits: 0, maxRounds: 6 }, controls: { ... } } }` from `initialState()`/`reduce()`),
   or by a declarative JSON orchestration body wrapped under `policy`: `{"policy": {"controls": {...}}}` (top-level `controls` is rejected by the gate). Controls-only orchestrations continue to receive default milestone/event reviews unless explicitly overridden.
   Controls take effect on the next iteration, and `validateControls` rejects invalid values at sync time.
+- `trigger_signals`, `reflect_track`, `reflect_track_guidance`, and `kernel_cadence`: why this pass fired (`engineering_l1_l3` vs `strategy_l4_l5`) and how many settled units have elapsed since the last L4/L5 review/action.
 - Use `read_process_evidence(source, offset, limit)` for prior events, reviews, checks and findings, and
   `python_inspect` for the harness overview. `review_finding` records an open finding for later reviews.
+
+## Reflect Tracks
+
+- `engineering_l1_l3` (triggered on routine milestones every 4 settled units or `invalid` failures): focus on task-specific L1–L3 reuse and verification tools (version-stamped `.harness_tools/` scripts, falsifiable `check:tool` memories, targeted skills, retiring unused components).
+- `strategy_l4_l5` (triggered by `no_progress` / `duplicate` stagnation or overdue `strategy_l4_l5_overdue` cadence): focus on L4/L5 search topology and methodology (`parentSelection` = `keep_draft`/`root`/`diverse`, `unitTurnBudget`, L4 `subagent` / `consult(readonly_verify=true)` structural probes) instead of mere L2 bookkeeping prose; exit immediately with `no_change` if macro progress is healthy.
 
 ## What to Review
 
