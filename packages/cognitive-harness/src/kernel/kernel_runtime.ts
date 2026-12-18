@@ -370,8 +370,8 @@ export function createSelfEvolutionSystem(options: {
       }
       return row;
     };
-    const events = log.list();
-    for (const event of events) {
+    const events = log.list();
+    for (const event of events) {
       if (event.actor === "review") continue;
       const refs = event.payload.component ? [event.payload.component as Partial<Component>]
         : Array.isArray(event.payload.components) ? event.payload.components as Array<Partial<Component>> : [];
