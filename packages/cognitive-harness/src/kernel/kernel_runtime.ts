@@ -26,6 +26,36 @@ import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 import { seedMethodSkill } from "./method_skill.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
+export type CheckVerdict = { status: "supported" | "counterexample" | "unknown"; witness?: string; explicit: boolean; note?: string };
+const VERDICT_SYNONYMS: Record<string, "supported" | "counterexample" | "unknown"> = {
+  supported: "supported", support: "supported", pass: "supported", passed: "supported", ok: "supported", true: "supported", holds: "supported", confirmed: "supported",
+  counterexample: "counterexample", counter_example: "counterexample", fail: "counterexample", failed: "counterexample", false: "counterexample",
+  refuted: "counterexample", contradicted: "counterexample", violated: "counterexample", broken: "counterexample",
+  unknown: "unknown", inconclusive: "unknown", error: "unknown", indeterminate: "unknown", pending: "unknown",
+};
+/**
+ * Postel normalization for checker verdicts: a checker answering `{status: "pass"}`,
+ * `{result: "failed", reason: ...}` or `{ok: true, witness: ...}` states the same conclusion under
+ * another spelling, so the host folds it onto the three-word vocabulary the world state records.
+ * A bare `ok` without a witness stays a local signal rather than a conclusion: a verdict has to say
+ * what was observed, otherwise the falsifiability of the bound memory would depend on the tool
+ * deciding to say "true".
+ */
+export function normalizeCheckVerdict(value: unknown): CheckVerdict {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { status: "unknown", explicit: false };
+  const record = value as Record<string, unknown>;
+  const witness = typeof record.witness === "string" && record.witness.trim() ? record.witness
+    : typeof record.reason === "string" && record.reason.trim() ? record.reason
+      : typeof record.error === "string" && record.error.trim() ? record.error : undefined;
+  const raw = record.status ?? record.verdict ?? record.result ?? record.outcome;
+  const declared = typeof raw === "string" ? VERDICT_SYNONYMS[raw.trim().toLowerCase()] : undefined;
+  if (declared) return { status: declared, witness, explicit: true, ...(typeof raw === "string" && raw.trim().toLowerCase() !== declared ? { note: `normalized from ${JSON.stringify(raw)}` } : {}) };
+  if (typeof record.ok === "boolean" && witness)
+    return { status: record.ok ? "supported" : "counterexample", witness, explicit: true, note: `normalized from ok=${record.ok}` };
+  if (typeof record.ok === "boolean")
+    return { status: "unknown", witness: `checker returned only a local boolean (${record.ok ? "true" : "false"})`, explicit: false };
+  return { status: "unknown", witness, explicit: false };
+}
 export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
   outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
@@ -286,8 +316,11 @@ export function createSelfEvolutionSystem(options: {
     if (!options.runTool) return events;
     const requestId = raw && typeof raw === "object" && "requestId" in raw && typeof raw.requestId === "string"
       ? raw.requestId : undefined;
+    // `receipt` is always present in the call arguments: null on the input phase, the last event
+    // payload on the receipt phase. A component that reads args["receipt"] should not have to know
+    // which phase it is running in, and `args.get("receipt")` never KeyErrors.
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
-      ...(verify ? { receipt: events.at(-1)?.payload ?? raw } : {}) };
+      receipt: verify ? (events.at(-1)?.payload ?? raw) : null };
     for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
       const result = await invoke(item, args, requestId);
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
@@ -314,15 +347,19 @@ export function createSelfEvolutionSystem(options: {
             continue;
           }
           const result = await invoke(tool, args, requestId);
-          const value = result.output as { status?: string; witness?: unknown; ok?: boolean; error?: string; reason?: string } | undefined;
           const ref = `events.jsonl#${result.event.seq}`;
           evidenceRefs.push(ref);
-          // Only an explicit conclusion from the checker counts. A bare boolean `ok` is a local
-          // signal, not a verdict, so it is recorded as `unknown` with its witness preserved.
-          const declared = Boolean(!result.error && value && ["supported", "counterexample", "unknown"].includes(String(value.status)));
-          const status: WorldStateCheck["result"] = declared ? value!.status as WorldStateCheck["result"] : "unknown";
-          const witness = String(result.error ?? value?.witness ?? value?.error ?? value?.reason
-            ?? (typeof value?.ok === "boolean" ? `checker ${tool.name} returned only a local boolean (${value.ok ? "true" : "false"})` : "check returned no conclusion"));
+          // Only an explicit conclusion from the checker counts, under whatever spelling it used
+          // (`pass`/`failed`/`holds` are the same three-word verdict the world state records). A bare
+          // boolean `ok` is a local signal, not a verdict, so it stays `unknown` with its witness.
+          const verdict = result.error ? { status: "unknown" as const, witness: String(result.error), explicit: false }
+            : normalizeCheckVerdict(result.output);
+          const declared = verdict.explicit;
+          const status: WorldStateCheck["result"] = verdict.status;
+          const witness = String(verdict.witness
+            ?? (typeof (result.output as { ok?: boolean } | undefined)?.ok === "boolean"
+              ? `checker ${tool.name} returned only a local boolean (${(result.output as { ok: boolean }).ok ? "true" : "false"})`
+              : `${tool.name} returned no conclusion`));
           witnesses.push(witness);
           checks.push({ checker, target, result: status, witness,
             coverage: { evidenceRefs: [ref], complete: Boolean(!result.error && declared) } });

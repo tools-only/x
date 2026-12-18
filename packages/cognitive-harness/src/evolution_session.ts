@@ -34,7 +34,7 @@ export type EvolutionTool = {
   name: string;
   description: string;
   parameters: unknown;
-  execute: (arguments_: Record<string, any>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean }>;
+  execute: (arguments_: Record<string, any>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean }>;
 };
 
 export async function runEvolutionSession(options: {
@@ -47,16 +47,23 @@ export async function runEvolutionSession(options: {
   signal?: AbortSignal;
   timeoutMs: number;
   maxRounds: number;
+  /** Rounds whose tool calls only hit protocol/format rejections do not consume maxRounds,
+   *  at most this many times (default 2). A spelling or envelope slip must not cost the
+   *  meta-thinking rounds; a semantic rejection still does. */
+  formatGraceRounds?: number;
   record: (event: Record<string, unknown>) => void;
 }): Promise<{ decision: string; mutations: string[]; note: string }> {
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
   const mutations: string[] = [];
+  const grace = Math.max(0, options.formatGraceRounds ?? 2);
+  let graced = 0;
+  let spent = 0;
   let decision = "incomplete";
   let note = "";
   try {
-    for (let round = 1; options.maxRounds === 0 || round <= options.maxRounds; round++) {
+    for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
       const reply: any = await deadline.run(() => options.modelRegistry.streamSimple(options.model, {
         systemPrompt: options.systemPrompt,
         messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
@@ -72,28 +79,38 @@ export async function runEvolutionSession(options: {
       messages.push(reply);
       const calls = (reply.content ?? []).filter((part: any) => part.type === "toolCall");
       if (!calls.length) { note = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join(" "); break; }
+      let formatOnly = calls.length > 0;
       for (const call of calls) {
         if (controller.signal.aborted) throw new Error("ADAPT timed out");
-        let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean };
+        let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean };
         if (call.name === "finish_evolution") {
+          formatOnly = false;
           decision = mutations.length ? "evolved" : "no_change";
           note = String(call.arguments?.note ?? "");
           result = { content: [{ type: "text", text: `review finished: ${decision}` }] };
         } else {
           const tool = options.tools.find(item => item.name === call.name);
-          if (!tool) result = { content: [{ type: "text", text: "tool unavailable in ADAPT" }], isError: true };
+          if (!tool) result = { content: [{ type: "text", text: "tool unavailable in ADAPT" }], isError: true, format_error: true };
           else {
             try { result = await tool.execute(call.arguments ?? {}); }
-            catch (error) { result = { content: [{ type: "text", text: String(error) }], isError: true }; }
+            catch (error) { result = { content: [{ type: "text", text: String(error) }], isError: true, format_error: true }; }
             if (result.mutated || !result.isError && call.name === "reflect_component") mutations.push(call.name);
           }
         }
+        if (!result.format_error) formatOnly = false;
         options.record({ type: "tool", round, name: call.name, arguments: call.arguments ?? {},
           ...(call.name === "read_process_evidence" ? {} : { result, preview: result.content[0]?.text?.slice(0, 300) }),
+          ...(result.format_error ? { format_error: true } : {}),
           ok: !result.isError });
         messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError: Boolean(result.isError), timestamp: Date.now() });
       }
-      if (decision !== "incomplete") break;
+      // A round that only produced protocol/format rejections is free, up to the grace count;
+      // after that it is an ordinary round so repeated slips still cost the budget.
+      if (decision !== "incomplete") { break; }
+      if (formatOnly && graced < grace) {
+        graced++;
+        options.record({ type: "format_grace", round, graced, limit: grace, spent, max_rounds: options.maxRounds });
+      } else spent++;
     }
   } catch (error) {
     options.record({ type: "error", error: String(error), timed_out: controller.signal.aborted });

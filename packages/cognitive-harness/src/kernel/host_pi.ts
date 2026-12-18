@@ -5,8 +5,8 @@ import { spawn } from "node:child_process";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
-import { LayeredComponents, type Kind } from "../arc_layered_components.ts";
-import { createSelfEvolutionSystem } from "./kernel_runtime.ts";
+import { LayeredComponents, normalizeComponentName, type Kind } from "../arc_layered_components.ts";
+import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
 import { workspacePythonSource } from "../workspace_tool_bridge.ts";
 import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
@@ -173,6 +173,15 @@ const MINIMAL_ORCHESTRATION_TEMPLATES = `
 export function initialState(){return null;}
 export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}`;
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
+/**
+ * Slice 4 (format grace): a rejection is a *format* slip when it is about how the request was
+ * spelled or enveloped — the name, the role word, the required fields — rather than about what the
+ * component would do. Those are the cases the host itself could have normalized, so they cost no
+ * thinking round (bounded by formatGraceRounds). Semantic rejections (policy invalid, candidate
+ * rolled back, wrong phase) still cost a round: they are real information about the design.
+ */
+const FORMAT_FAILURE = /^(?:error:\s*)?(invalid tool role|reserved tool name|component name is required|invalid component name|component name must be|body is required|missing (op|kind|name)|unknown op|invalid op)\b/i;
+const isFormatFailure = (failure: string) => FORMAT_FAILURE.test(failure.trim());
 
 /** Slice 3 (compact dossier): flatten a pi tool result into bounded plain text. */
 function toolText(result: unknown): string {
@@ -294,6 +303,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let latestRole: { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string } | undefined;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
   const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
+  /** A rejection about how a request was spelled or enveloped, not about what it meant:
+   *  ADAPT does not pay a thinking round for these (see runEvolutionSession formatGraceRounds). */
+  const formatRejection = (value: unknown) => ({ ...result(value, true), format_error: true });
   const mounted = new Set<string>();
   const exportToolsDir = workspacePolicy?.exportToolsDir ? resolve(workspacePolicy.exportToolsDir) : undefined;
   const syncExportTools = () => {
@@ -345,8 +357,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         .map(line => { const separator = line.indexOf(":"); return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()]; }));
     }
     const policy = values.policy as Record<string, unknown> | undefined;
-    const controls = values.controls ?? policy?.controls;
+    const controls = (values.controls ?? policy?.controls) as Record<string, unknown> | undefined;
     return controls && typeof controls === "object" && !Array.isArray(controls) ? controls as PolicyControls : undefined;
+  };
+  // Postel (Slice 4): `{"controls": {...}}` and `{"policy": {"controls": {...}}}` say the same thing,
+  // so the tool surface rewrites the shallow spelling into the canonical one instead of rejecting the
+  // caller for host bookkeeping. Only a controls-only object is rewritten; anything carrying
+  // guards/use/flow/evolution keeps the explicit legacy rejection the gate still enforces.
+  const canonicalDeclarativeBody = (body: unknown): unknown => {
+    if (typeof body !== "string") return body;
+    const trimmed = body.trimStart();
+    if (!trimmed.startsWith("{")) return body;
+    let values: Record<string, unknown>;
+    try { values = JSON.parse(trimmed) as Record<string, unknown>; } catch { return body; }
+    const controls = values.controls;
+    if (!controls || typeof controls !== "object" || Array.isArray(controls)) return body;
+    if (["policy", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(values, key))) return body;
+    return JSON.stringify({ policy: { controls } });
   };
   const hasDeclarativeAdaptSchedule = (body: string): boolean => {
     const trimmed = body.trim();
@@ -2049,13 +2076,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
-    description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case). "
+    description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
+      + "op may be upsert: the host picks define or redefine from whether the component exists. "
       + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
-      + "memory: <=2000 chars; check:tool:<name> returns {'status': 'supported'|'counterexample'|'unknown', 'witness'}. "
+      + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("restore"), Type.Literal("retire")]),
-      kind: componentKinds, name: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
         Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"),
@@ -2066,8 +2094,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       when: Type.Optional(Type.String()),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
-    async execute(_id, args) {
+    async execute(_id, rawArgs) {
+      // Postel (Slice 4): the host knows what is bookkeeping. `upsert` (and either of define/redefine
+      // used on the wrong side of existence) routes to the real operation; a body given as an object
+      // is serialized here instead of forcing the caller to escape JSON by hand; the name is folded
+      // to the canonical spelling before any lookup so a lookup and a publish agree.
+      const exists = (kind: string, name: string) => Boolean(components.current(kind as Kind, normalizeComponentName(name)));
+      const args: any = { ...rawArgs };
+      args.name = normalizeComponentName(rawArgs.name);
+      if (args.op === "upsert") args.op = exists(args.kind, args.name) ? "redefine" : "define";
+      else if (args.op === "define" && exists(args.kind, args.name)) args.op = "redefine";
+      else if (args.op === "redefine" && !exists(args.kind, args.name)) args.op = "define";
+      if (args.body !== undefined && typeof args.body !== "string") args.body = JSON.stringify(args.body);
+      if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
       try {
+        if (!args.name) throw new Error("component name is required");
         if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
           throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);
         if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
@@ -2181,7 +2222,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const failure = String(error);
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
         const hint = failure.includes("[Minimal valid") ? "" : args.kind === "tool" ? MINIMAL_TOOL_TEMPLATE : args.kind === "orchestration" ? MINIMAL_ORCHESTRATION_TEMPLATES : "";
-        return result(failure + hint, true);
+        return isFormatFailure(failure) ? formatRejection(failure + hint) : result(failure + hint, true);
       }
     },
   };

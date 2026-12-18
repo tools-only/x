@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,4 +95,32 @@ test("kernel inner failure is recorded next to the outer receipt, not as a local
   // The outer receipt stays untouched: only the classification says the cell failed.
   assert.equal(core.classifyKernelRun({ error: null, value: 49, published: [], invocations: [] }).outcome, "ok");
   assert.ok(root.length > 0);
+});
+
+test("checker verdicts spelled pass/failed/holds settle a belief without a new vocabulary", async () => {
+  for (const [verdict, expected, bucket] of [
+    [{ status: "pass", witness: "invariant held" }, "supported", "laws"],
+    [{ result: "failed", reason: "counterexample at row 3" }, "counterexample", "refuted"],
+    [{ verdict: "holds", witness: "checked 12 rows" }, "supported", "laws"],
+    [{ ok: true, witness: "local gate passed" }, "supported", "laws"],
+  ] as const) {
+    const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), `kernel-evidence-synonym-${expected}-`)),
+      runTool: async item => item.name === "guard" ? { ...verdict } : { summary: "folded" } });
+    await memoryWithCheck(run);
+    await run.receipt({});
+    const state = run.worldState();
+    const belief = bucket === "refuted" ? state.refuted[0] : bucket === "laws" ? state.supportedLaws[0] : state.hypotheses[0];
+    assert.ok(belief, `${bucket} missing for ${JSON.stringify(verdict)}`);
+    assert.equal(belief.checks?.[0]?.result, expected, JSON.stringify(verdict));
+    assert.equal(belief.coverage?.complete, true, JSON.stringify(verdict));
+  }
+});
+test("a bare ok without a witness stays a local signal rather than a verdict", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "kernel-evidence-oknowitness-")) ,
+    runTool: async item => item.name === "guard" ? { ok: true } : { summary: "folded" } });
+  await memoryWithCheck(run);
+  await run.receipt({});
+  const belief = run.worldState().hypotheses[0]!;
+  assert.equal(belief.checks?.[0]?.result, "unknown");
+  assert.equal(belief.coverage?.complete, false);
 });

@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1142,4 +1142,60 @@ test("bound_use recorded for direct mounted tool calls and automatic sensor role
   assert.ok((directRow!.used_units?.length ?? 0) >= 1, `direct_probe must carry used_units: ${JSON.stringify(directRow)}`);
   assert.ok(sensorRow, `sensor_probe missing from dossier components: ${JSON.stringify(rows.map(r => r.id))}`);
   assert.ok((sensorRow!.used ?? 0) >= 1, `sensor_probe must show used>=1: ${JSON.stringify(sensorRow)}`);
+});
+
+test("cross-track alert shows one factual line from the other layer and nothing otherwise", async () => {
+  const { crossTrackAlert } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
+  // Strategy pass: engineering trouble is the only thing it can see.
+  assert.equal(crossTrackAlert({ passTrack: "strategy_l4_l5" }), undefined);
+  assert.equal(crossTrackAlert({ passTrack: "strategy_l4_l5", localOkOfficialFailedCount: 2 }), "local_ok_official_failed=2");
+  assert.equal(crossTrackAlert({ passTrack: "strategy_l4_l5", diagnostics: { stagnation: { consecutiveInvalidUnits: 3 } } }),
+    "consecutive_invalid_units=3");
+  assert.equal(crossTrackAlert({ passTrack: "strategy_l4_l5", localOkOfficialFailedCount: 1,
+    diagnostics: { stagnation: { consecutiveInvalidUnits: 2 } } }), "local_ok_official_failed=1 consecutive_invalid_units=2");
+  // A single invalid unit is ordinary friction, not an alarm.
+  assert.equal(crossTrackAlert({ passTrack: "strategy_l4_l5", diagnostics: { stagnation: { consecutiveInvalidUnits: 1 } } }), undefined);
+  // Engineering pass: strategy-side plateau or a nearly spent ADAPT budget.
+  assert.equal(crossTrackAlert({ passTrack: "engineering_l1_l3" }), undefined);
+  assert.equal(crossTrackAlert({ passTrack: "engineering_l1_l3", diagnostics: { stagnation: { noProgressStreak: 3 } } }),
+    "no_progress_streak=3");
+  assert.equal(crossTrackAlert({ passTrack: "engineering_l1_l3", diagnostics: { stagnation: { noProgressStreak: 2 } } }), undefined);
+  assert.equal(crossTrackAlert({ passTrack: "engineering_l1_l3", boundary: { policy: { adapt_rounds: 1 } } }), "adapt_rounds_left<=1");
+  // The alert is a fact, not advice: it never says what to do.
+  const line = crossTrackAlert({ passTrack: "strategy_l4_l5", localOkOfficialFailedCount: 2 })!;
+  assert.doesNotMatch(line, /should|try|consider|recommend/i);
+});
+
+test("reflect_component folds names, routes upsert, and accepts an object body", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-postel-"));
+  const { tools } = makeHost({ root, allowRetireAnyKind: true });
+  const reflect = tools.get("reflect_component");
+  // A name a model would naturally write is folded, not rejected.
+  const first = await reflect.execute("p1", { op: "define", kind: "orchestration", name: "My-Tool",
+    body: { controls: { phase: "VERIFY" } } });
+  assert.equal(Boolean(first.isError), false, JSON.stringify(first));
+  // define on an existing component routes to redefine instead of failing on bookkeeping.
+  const second = await reflect.execute("p2", { op: "define", kind: "orchestration", name: "my_tool",
+    body: { controls: { phase: "EXPLOIT" } } });
+  assert.equal(Boolean(second.isError), false, JSON.stringify(second));
+  // upsert picks the operation from existence; the folded name addresses the same component.
+  const third = await reflect.execute("p3", { op: "upsert", kind: "orchestration", name: "MY TOOL",
+    body: { controls: { phase: "EXPLORE" } } });
+  assert.equal(Boolean(third.isError), false, JSON.stringify(third));
+  const retired = await reflect.execute("p4", { op: "retire", kind: "orchestration", name: "my-tool" });
+  assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
+});
+
+test("a protocol-only failure is tagged so the review loop can forgive it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-format-"));
+  const { tools } = makeHost({ root });
+  const reflect = tools.get("reflect_component");
+  // Missing name is a host protocol detail, not a semantic rejection.
+  const missing = await reflect.execute("f1", { op: "define", kind: "orchestration", body: { controls: {} } });
+  assert.equal(Boolean(missing.isError), true);
+  assert.equal((missing as any).format_error, true, JSON.stringify(missing));
+  // A reserved tool name is likewise pure host bookkeeping.
+  const reserved = await reflect.execute("f2", { op: "define", kind: "tool", name: "bash", body: "def bash(args):\n    return args" });
+  assert.equal(Boolean(reserved.isError), true);
+  assert.equal((reserved as any).format_error, true, JSON.stringify(reserved));
 });

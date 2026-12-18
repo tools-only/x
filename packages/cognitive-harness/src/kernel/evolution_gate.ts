@@ -2,7 +2,7 @@ import { resolveEvolutionLayer, type CapabilityLayer, type CarrierKind, type Sco
 import { validatePythonTool, workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import { taskPythonRuntimeIdentity, type TaskPythonRuntime } from "../pi_task_python.ts";
 import { toCanonicalScope } from "../capability_model.ts";
-import { LayeredComponents, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, type ProofResult, normalizeVerifyExpr } from "../arc_layered_components.ts";
+import { LayeredComponents, normalizeComponentName, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, type ProofResult, normalizeVerifyExpr } from "../arc_layered_components.ts";
 import { componentBodyHash } from "../arc_layered_components.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isWorkflowSource } from "../layered_orchestration_contract.ts";
@@ -160,6 +160,11 @@ export class EvolutionGate {
     if (!resolved.ok) throw Error("error" in resolved ? resolved.error : "invalid evolution candidate");
     const { kind, layer } = resolved;
     if (typeof change.name !== "string") throw Error("component name is required");
+    // Host-side normalization (Postel): a name that differs only in case or separators expresses the
+    // same intent, so it is folded here instead of costing the caller a round.
+    const name = normalizeComponentName(change.name);
+    if (!name) throw Error("component name is required");
+    if (name !== change.name) change.name = name;
     if (Object.hasOwn(change, "role") && (kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(change.role as string | null)))
       throw Error("invalid tool role");
     if (change.op === "retire") {

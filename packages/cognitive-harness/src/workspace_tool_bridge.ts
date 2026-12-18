@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { taskPythonRuntimeIdentity, type TaskPythonRuntime } from "./pi_task_python.ts";
 import { defaultLayerForCarrier, isCapabilityLayer, toCanonicalScope } from "./capability_model.ts";
 import { TOOL_ROLES } from "./layered_orchestration_contract.ts";
-import { LayeredComponents, type Component } from "./arc_layered_components.ts";
+import { LayeredComponents, normalizeComponentName, type Component } from "./arc_layered_components.ts";
 export type WorkspaceToolRequest = { t: string; name?: unknown; source?: unknown; scope?: unknown; layer?: unknown; role?: unknown; readonly?: unknown };
 const PYTHON_TOOL_AST_CHECK = [
   "import ast, sys",
@@ -65,8 +65,10 @@ export function workspaceToolBindings(items: Component[]): Array<{ name: string;
 
 export function workspaceToolCandidate(request: WorkspaceToolRequest, options: { runtime?: TaskPythonRuntime } = {}) {
   if (request.t !== "publish_tool") throw new Error("unsupported workspace request");
-  const name = String(request.name ?? ""), source = String(request.source ?? "");
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error("invalid tool name");
+  // A model that names a tool "Parse-Sample" is expressing intent; the separator is a serialization
+  // detail of the host, so it is normalized instead of rejected.
+  const name = normalizeComponentName(request.name), source = String(request.source ?? "");
+  if (!/^[a-z][a-z0-9_]{0,40}$/.test(name)) throw new Error("invalid tool name");
   const scope: "local" | "run" | undefined = request.scope === "episode" ? "local" : request.scope === "local" || request.scope === "run" ? request.scope : undefined;
   if (!scope) throw new Error("invalid tool scope");
   const layer = request.layer ?? defaultLayerForCarrier("tool");

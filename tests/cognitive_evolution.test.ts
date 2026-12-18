@@ -65,3 +65,43 @@ test("ADAPT zero round limit permits evidence retrieval beyond three rounds", as
   assert.equal(rounds, 5);
   assert.equal(review.decision, "no_change");
 });
+
+test("a protocol-only round costs no review round, but a semantic rejection does", async () => {
+  const events: any[] = [];
+  let rounds = 0;
+  const review = await runEvolutionSession({ model: { id: "fixture" }, modelRegistry: {
+    streamSimple: () => ({ result: async () => {
+      rounds++;
+      if (rounds === 1) return { stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fmt", name: "reflect_component", arguments: { op: "define" } },
+      ] };
+      if (rounds === 2) return { stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "after a format slip" } },
+      ] };
+      return { stopReason: "toolUse", usage: {}, content: [] };
+    } }),
+  }, systemPrompt: "Review", dossier: "public", tools: [{ name: "reflect_component", description: "change", parameters: {},
+    execute: async () => ({ content: [{ type: "text", text: "component name is required" }], isError: true, format_error: true }) }],
+  timeoutMs: 1000, maxRounds: 1, record: event => events.push(event) });
+  // max_rounds is 1: the format-only round is free, so the second round still runs.
+  assert.equal(rounds, 2);
+  assert.equal(review.decision, "no_change");
+  assert.equal(events.filter(event => event.type === "format_grace").length, 1);
+});
+
+test("exhausting the grace budget makes a repeated format slip an ordinary round", async () => {
+  let rounds = 0;
+  const review = await runEvolutionSession({ model: { id: "fixture" }, modelRegistry: {
+    streamSimple: () => ({ result: async () => {
+      rounds++;
+      return { stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: `fmt-${rounds}`, name: "reflect_component", arguments: {} },
+      ] };
+    } }),
+  }, systemPrompt: "Review", dossier: "public", tools: [{ name: "reflect_component", description: "change", parameters: {},
+    execute: async () => ({ content: [{ type: "text", text: "component name is required" }], isError: true, format_error: true }) }],
+  timeoutMs: 1000, maxRounds: 1, record: () => undefined });
+  // Two free format rounds (the default grace) plus one charged round, then the budget is spent.
+  assert.equal(rounds, 3);
+  assert.equal(review.decision, "incomplete");
+});

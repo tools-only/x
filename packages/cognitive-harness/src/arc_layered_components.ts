@@ -80,6 +80,17 @@ export type ComponentStats = {
 const DEFAULT_LIMITS: Partial<Record<Kind, number>> = { skill: 4000, prompt: 600, subagent: 1500, tool: 10000, orchestration: 800 };
 export type LayeredComponentsOptions = { limits?: Partial<Record<Kind, number | null>> };
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
+/**
+ * Postel normalization for component names: a model that names a component "My-Tool" or
+ * "  guard.check " is expressing intent, not a serialization detail. Lowercase, map every run of
+ * non-alphanumeric characters to `_`, collapse and trim underscores, prefix `c_` when the result
+ * does not start with a letter, and clamp to the 41-character limit. Idempotent.
+ */
+export function normalizeComponentName(name: unknown): string {
+  const folded = String(name ?? "").trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+  if (!folded) return "";
+  return (/^[a-z]/.test(folded) ? folded : `c_${folded}`).slice(0, 41).replace(/_+$/, "");
+}
 const emptyBucket = (): StatsBucket => ({ invocations: 0, ok: 0, action_producing: 0, reads: 0, failures: 0 });
 const nowIso = () => new Date().toISOString();
 export const componentBodyHash = (body: string, verify?: Record<string, string>, format?: SourceFormat) => {

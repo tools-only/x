@@ -215,6 +215,32 @@ function formatLedgerRow(row: Record<string, any>, meta?: { controls: Record<str
   return `it${row.iter} | ${row.parent ?? "?"} | ${row.sha8 ?? "?"} | ${status} | ${score}${delta} | ${evalS} | ${kb}${diff}${hyp}${decision}${ctrl}${consults}`;
 }
 
+/**
+ * One cross-track alarm line (Slice 4). Each pass keeps its own scale, but a cause in the other
+ * layer is often the real one: a plateau can come from a local checker that no longer matches the
+ * official evaluator, and repeated invalid edits can mean the current best needs an ancestor from
+ * the L4/L5 surface. One factual line — no advice, no interpretation — keeps the other layer
+ * visible without giving up the focus that splitting the tracks bought.
+ */
+export function crossTrackAlert(input: Record<string, any>): string | undefined {
+  const stagnation = input.diagnostics?.stagnation ?? {};
+  const noProgress = Number(stagnation.noProgressStreak ?? 0);
+  const invalid = Number(stagnation.consecutiveInvalidUnits ?? 0);
+  const localOfficialGap = Number(input.localOkOfficialFailedCount ?? 0);
+  if (input.passTrack === "strategy_l4_l5") {
+    const facts: string[] = [];
+    if (localOfficialGap > 0) facts.push(`local_ok_official_failed=${localOfficialGap}`);
+    if (invalid >= 2) facts.push(`consecutive_invalid_units=${invalid}`);
+    return facts.length ? facts.join(" ") : undefined;
+  }
+  const policy = input.boundary?.policy ?? {};
+  const rounds = Number(policy.adapt_rounds ?? 0);
+  const facts: string[] = [];
+  if (noProgress >= 3) facts.push(`no_progress_streak=${noProgress}`);
+  if (rounds > 0 && rounds <= 2) facts.push(`adapt_rounds_left<=${rounds}`);
+  return facts.length ? facts.join(" ") : undefined;
+}
+
 export function buildCompactDossier(input: Record<string, any>): string {
   const passTrack: Track = input.passTrack;
   const limit = COMPACT_DOSSIER_LIMITS[passTrack];
@@ -268,6 +294,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       tokens_by_actor: tokensByActor,
     }),
     task_anchor: clip(boundary.task?.prompt ?? "", 300),
+    cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,
     pass1_handoff: input.pass1Handoff,
