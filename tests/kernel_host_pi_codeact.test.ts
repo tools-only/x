@@ -736,3 +736,67 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   assert.equal(c8.reflect_track, "engineering_l1_l3");
   assert.equal(c8.extra_strategy_pass, false);
 });
+
+test("reflect_component Python tool validation accepts 1-dict-callable signatures and returns clear diagnostics on mismatch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-pytool-sig-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const reflect = tools.get("reflect_component");
+  assert.match(reflect.description, /def <name>\(args\):/);
+  assert.match(reflect.description, /\{'ok': True\}/);
+
+  // Default/optional trailing args work when called as fn(args).
+  const okDefault = await reflect.execute("t1", {
+    op: "define", kind: "tool", name: "quick_probe", layer: "L3",
+    body: "def quick_probe(args=None, timeout=10):\n    return {'ok': True, 'timeout': timeout, 'args': args}\n",
+    summary: "optional default + trailing default arg",
+  });
+  assert.equal(Boolean(okDefault.isError), false, JSON.stringify(okDefault));
+  const mounted1 = tools.get("quick_probe");
+  assert.ok(mounted1, "quick_probe should mount as native callable tool");
+  const inv1 = await mounted1.execute("call-1", { args: { x: 1 } });
+  assert.equal(Boolean(inv1.isError), false, JSON.stringify(inv1));
+  assert.deepEqual(JSON.parse(inv1.content[0].text), { ok: true, timeout: 10, args: { x: 1 } });
+
+  // Keyword-only with defaults also passes and invokes cleanly.
+  const okKw = await reflect.execute("t2", {
+    op: "define", kind: "tool", name: "kw_probe", layer: "L3",
+    body: "def kw_probe(args, *, limit=5):\n    return {'limit': limit}\n",
+    summary: "kwonly with default",
+  });
+  assert.equal(Boolean(okKw.isError), false, JSON.stringify(okKw));
+  const inv2 = await tools.get("kw_probe").execute("call-2", { args: {} });
+  assert.deepEqual(JSON.parse(inv2.content[0].text), { limit: 5 });
+
+  // Wrong function name gives an actionable message (no raw AssertionError traceback).
+  const badName = await reflect.execute("t3", {
+    op: "define", kind: "tool", name: "my_bad_name", layer: "L3",
+    body: "def run(args):\n    return {'ok': True}\n",
+    summary: "wrong function name",
+  });
+  assert.equal(Boolean(badName.isError), true);
+  assert.match(badName.content[0].text, /named 'my_bad_name'/);
+  assert.match(badName.content[0].text, /found top-level functions: \['run'\]/);
+  assert.doesNotMatch(badName.content[0].text, /AssertionError/);
+
+  // 0-arg or 2-required-arg signatures fail with def <name>(args): guidance.
+  const zeroArg = await reflect.execute("t4", {
+    op: "define", kind: "tool", name: "zero_fn", layer: "L3",
+    body: "def zero_fn():\n    return {'ok': True}\n",
+    summary: "zero args",
+  });
+  assert.equal(Boolean(zeroArg.isError), true);
+  assert.match(zeroArg.content[0].text, /def zero_fn\(args\):/);
+
+  const twoReq = await reflect.execute("t5", {
+    op: "define", kind: "tool", name: "two_fn", layer: "L3",
+    body: "def two_fn(a, b):\n    return {'a': a, 'b': b}\n",
+    summary: "two required args",
+  });
+  assert.equal(Boolean(twoReq.isError), true);
+  assert.match(twoReq.content[0].text, /def two_fn\(args\):/);
+});

@@ -1684,7 +1684,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component. Where each kind takes effect in this host: "
-      + "tool — role='preflight'|'invariant' runs automatically before submit_candidate; role='sensor'|'digest' runs automatically on each eval receipt; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
+      + "tool — body must define a top-level synchronous function with the exact same name taking one dict argument: def <name>(args): ... returning a JSON-serializable value (pack optional parameters inside args or give them defaults); role='preflight'|'invariant' runs automatically before submit_candidate and must return {'ok': True} or {'ok': False, 'error': '...'}; role='sensor'|'digest' runs automatically on each eval receipt; a no-role tool is callable directly as a native tool and importable from .harness_tools/<name>.py in bash/python; "
       + "memory — injected into context; when its body contains check:tool:<name> it is re-checked on every receipt and a counterexample marks it contradicted; "
       + "skill — when='invalid_streak>=1'|'no_progress>=2'|'always' auto-mounts its body when the condition matches, otherwise read_component on demand; "
       + "subagent — selected by consult via name; "
@@ -1736,10 +1736,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? components.read("tool", args.name, args.version!) : undefined;
         const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
         const rawOrchBody = restored?.body ?? args.body ?? "";
+        const toolPreviousHost = args.kind === "tool" ? (restoredTool ?? previousTool)?._host : undefined;
+        const toolRole = args.kind === "tool"
+          ? (Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {}))
+          : undefined;
+        const toolReadonly = args.kind === "tool"
+          ? (Object.hasOwn(args, "readonly") ? (args.readonly === true ? true : undefined) : toolPreviousHost?.auto_scope?.readonly)
+          : undefined;
+        const { role: _prevRole, readonly: _prevReadonly, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
+        const publishHost = args.kind === "tool"
+          ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
+          : restored?._host;
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: restored?.summary ?? args.summary ?? "", layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
-            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: restored?._host,
+            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
             legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
         system.activate();
         if (item.kind === "tool") {

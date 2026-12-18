@@ -6,10 +6,47 @@ import { defaultLayerForCarrier, isCapabilityLayer, toCanonicalScope } from "./c
 import { TOOL_ROLES } from "./layered_orchestration_contract.ts";
 import { LayeredComponents, type Component } from "./arc_layered_components.ts";
 export type WorkspaceToolRequest = { t: string; name?: unknown; source?: unknown; scope?: unknown; layer?: unknown; role?: unknown; readonly?: unknown };
+const PYTHON_TOOL_AST_CHECK = [
+  "import ast, sys",
+  "name = sys.argv[1]",
+  "try:",
+  "    tree = ast.parse(sys.stdin.read())",
+  "except SyntaxError as exc:",
+  "    sys.stderr.write(f'invalid Python tool {name!r}: SyntaxError at line {exc.lineno}: {exc.msg}\\n')",
+  "    sys.exit(1)",
+  "top_fns = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]",
+  "entries = [node for node in top_fns if node.name == name]",
+  "if not entries:",
+  "    found = [node.name for node in top_fns]",
+  "    sys.stderr.write(f'invalid Python tool {name!r}: body must define a top-level synchronous function named {name!r} taking one dict argument (def {name}(args): ...); found top-level functions: {found}\\n')",
+  "    sys.exit(1)",
+  "if len(entries) != 1:",
+  "    sys.stderr.write(f'invalid Python tool {name!r}: expected exactly one top-level function named {name!r} (found {len(entries)})\\n')",
+  "    sys.exit(1)",
+  "fn = entries[0]",
+  "if isinstance(fn, ast.AsyncFunctionDef):",
+  "    sys.stderr.write(f'invalid Python tool {name!r}: must be synchronous (use def {name}(args):, not async def)\\n')",
+  "    sys.exit(1)",
+  "pos = list(fn.args.posonlyargs) + list(fn.args.args)",
+  "min_pos = len(pos) - len(fn.args.defaults)",
+  "max_pos = float('inf') if fn.args.vararg is not None else len(pos)",
+  "req_kw = [a.arg for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if d is None]",
+  "if not (min_pos <= 1 <= max_pos) or req_kw:",
+  "    sys.stderr.write(f\"invalid Python tool {name!r}: function must be callable with one dict argument as 'def {name}(args): ...' (got min_positional={min_pos}, max_positional={max_pos}, required_kwonly={req_kw}; pack extra options into the single args dict)\\n\")",
+  "    sys.exit(1)",
+].join("\n");
+
 export function validatePythonTool(name: string, source: string): void {
-  const checked = spawnSync("python", ["-I", "-c", "import ast,sys; tree=ast.parse(sys.stdin.read()); entries=[node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name==sys.argv[1]]; assert len(entries)==1 and isinstance(entries[0],ast.FunctionDef) and len(entries[0].args.args)+len(entries[0].args.posonlyargs)==1 and not entries[0].args.kwonlyargs and not entries[0].args.vararg and not entries[0].args.kwarg, 'expected one synchronous Python function with one input argument'", name],
-    { input: source, encoding: "utf8", timeout: 5000, windowsHide: true });
-  if (checked.status !== 0) throw Error((checked.stderr || checked.error?.message || "invalid Python tool").slice(0, 400));
+  for (const bin of ["python", "python3"]) {
+    const checked = spawnSync(bin, ["-I", "-c", PYTHON_TOOL_AST_CHECK, name],
+      { input: source, encoding: "utf8", timeout: 5000, windowsHide: true });
+    if ((checked.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+    if (checked.status !== 0) {
+      throw Error((checked.stderr || checked.error?.message || "invalid Python tool").trim().slice(0, 500));
+    }
+    return;
+  }
+  throw Error("invalid Python tool: python interpreter not found");
 }
 
 export function workspaceToolAstSource(): string {

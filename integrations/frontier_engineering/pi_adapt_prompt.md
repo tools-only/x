@@ -35,8 +35,12 @@ change for the next attempt. The dossier below is objective evidence from the ru
 2. **Executable instruments over prose.** When the agent keeps re-checking the same fact by hand (reading the
    same lines, re-running the same command), or relies on unversioned scratch output files / slow full-scale local
    reruns, prefer a small executable local verification or profiling tool (a `tool` component importable from
-   `.harness_tools/<name>.py` in bash/python) over bookkeeping text or prompts. Stamp local benchmark records with
-   `os.environ['FRONTIER_TARGET_SHA']` so stale outputs cannot mislead later turns. Tools run in the task
+   `.harness_tools/<name>.py` in bash/python) over bookkeeping text or prompts. Every `kind="tool"` body must define
+   a top-level synchronous function with the exact same name as `name` taking one dict argument (`def <name>(args): ...`,
+   reading optional settings from `args` or giving extra parameters defaults) and returning a JSON-serializable value;
+   for `role="preflight"` / `role="invariant"`, the host calls `<name>({'code': <candidate_source>})` and requires a
+   dict containing boolean `'ok'` (`{'ok': True}` or `{'ok': False, 'error': '...'}`). Stamp local benchmark records
+   with `os.environ['FRONTIER_TARGET_SHA']` so stale outputs cannot mislead later turns. Tools run in the task
    workspace and can read live `os.environ` variables (`FRONTIER_TARGET_FILE`, `FRONTIER_TARGET_SHA`,
    `FRONTIER_TASK_FILES_DIR`, `FRONTIER_BEST_FILE`, `FRONTIER_STATE_FILE` JSON snapshot,
    `FRONTIER_LAST_EVAL_JSON`, `FRONTIER_HOST_CPUS`, and `FRONTIER_ENGINEERING_ROOT` when set on host) instead of

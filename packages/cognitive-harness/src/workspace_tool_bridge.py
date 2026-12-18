@@ -112,8 +112,14 @@ def _cell(request):
         tree = ast.parse(code, "<python>")
         candidates = []
         for node, decorators, imports in _workspace_decorated_functions(tree, code):
-            if len(decorators) != 1 or len(node.args.args) != 1 or node.args.vararg or node.args.kwarg or node.args.kwonlyargs:
-                raise ValueError("@tool expects a synchronous function taking one argument")
+            pos = list(node.args.posonlyargs) + list(node.args.args)
+            min_pos = len(pos) - len(node.args.defaults)
+            max_pos = float("inf") if node.args.vararg is not None else len(pos)
+            req_kw = [a.arg for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults) if d is None]
+            if len(decorators) != 1 or isinstance(node, ast.AsyncFunctionDef) or not (min_pos <= 1 <= max_pos) or req_kw:
+                raise ValueError(
+                    f"@tool {node.name!r} must be a synchronous function callable with one dict argument: def {node.name}(args): ..."
+                )
             scope = "run"
             role = None
             layer = None
