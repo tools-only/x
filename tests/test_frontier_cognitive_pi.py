@@ -618,6 +618,15 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
         assert "unit_friction" not in dossier, "strategy pass must not carry engineering-only unit_friction"
         cadence = dossier.get("cadence_and_budget") or {}
         assert "remaining_units" in cadence, cadence
+        ledger_text = dossier.get("trajectory_ledger") if isinstance(dossier.get("trajectory_ledger"), str) else "\n".join(dossier.get("trajectory_ledger") or [])
+        # The snapshot must be refreshed when ADAPT is triggered: the boundary's own settled iteration
+        # has to already appear in the strategy ledger/anchors (no one-iteration lag).
+        boundary_iter = int((dossier.get("kernel_cadence") or {}).get("review_boundary") or 0)
+        assert boundary_iter >= 1, dossier.get("kernel_cadence")
+        assert f"it{boundary_iter} " in ledger_text, f"ledger missing the current settled iteration it{boundary_iter}: {ledger_text[:400]}"
+        anchors_text = json.dumps(dossier.get("search_topology", {}).get("pareto_anchors", []), ensure_ascii=False)
+        anchor_iters = {int(x) for x in __import__("re").findall(r"it(\d+)\(", anchors_text)}
+        assert anchor_iters and max(anchor_iters) >= boundary_iter - 1, anchors_text
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
     assert "strategy_l4_l5" in adapt_blob
 
@@ -935,10 +944,47 @@ def test_hypothesis_from_submit_reaches_evaluated_history_row(tmp_path):
     assert evaluated, hist
     hyps = {row.get("hypothesis") for row in evaluated}
     assert "constant 1 should raise relative score" in hyps, hyps
-    ad_blobs = [json.dumps(q, ensure_ascii=False) for q in result["sse"].requests if "finish_evolution" in _tool_names(q)]
-    assert ad_blobs and any("hyp:" in blob for blob in ad_blobs), "the strategy ledger should surface the hypothesis"
-    strategy_blob = ad_blobs[-1]
-    assert "trajectory_ledger" in strategy_blob and "pareto_anchors" in strategy_blob
-    assert "budget_facts" not in strategy_blob or "remaining_units" in strategy_blob
+    # The documented prompt schema is "budget_facts", but the compact dossier emits it under
+    # "cadence_and_budget"; no dossier may still carry the raw "budget_facts" key.
+    assert "budget_facts" not in json.dumps(result["sse"].requests)
     pub = [json.loads(l) for l in next(result["out"].rglob("public-events.jsonl")).read_text(encoding="utf-8").splitlines() if l.strip()]
     assert any(e.get("hypothesis") == "constant 1 should raise relative score" for e in pub if e.get("type") == "receipt"), pub[:2]
+
+    # Independent strategy dossier run: ADAPT must receive the strategy ledger with hyp: lines,
+    # pareto anchors, the unfiltered token totals and the current settled iteration in the ledger.
+    tmp2 = tmp_path / "strategy"
+    tmp2.mkdir()
+
+    def strategy_responder(body):
+        prompt = _prompt_blob(body)
+        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in _tool_messages(body)}
+        if "finish_evolution" in _tool_names(body):
+            if "r_pub" not in seen_ids:
+                return _tool_turn("r_pub", "reflect_component", {"op": "define", "kind": "orchestration", "name": "keep_draft_policy",
+                    "body": json.dumps({"policy": {"controls": {"parentSelection": "keep_draft", "unitTurnBudget": 4}}}),
+                    "summary": "keep draft"})
+            return _tool_turn("finish_evolution", "finish_evolution", {"decision": "no_change", "note": "ok"})
+        for idx, (marker, value, decision) in enumerate((
+            ("iteration=1/6", "1", "constant 1 should raise relative score"),
+            ("iteration=2/6", "0", "revert to zero"),
+            ("iteration=3/6", "2", "constant 2 should raise relative score"),
+            ("iteration=4/6", "0", "revert to zero"),
+            ("iteration=5/6", "3", "constant 3 should raise relative score"),
+            ("iteration=6/6", "0", "revert to zero"),
+        ), start=1):
+            if marker not in prompt:
+                continue
+            write_id = f"sr{idx}_w"
+            submit_id = f"sr{idx}_s"
+            if write_id not in seen_ids and not _seen(body, f"return {value}"):
+                return _tool_turn(write_id, "bash", {"command": f"printf 'def solve():\\n    return {value}\\n' > baseline.py"})
+            if submit_id not in seen_ids:
+                return _tool_turn(submit_id, "submit_candidate", {"path": "baseline.py", "decision": decision})
+        return _text_turn("done")
+
+    result2 = run_algorithm(tmp2, evolution_arm="full", iterations=6, responder=strategy_responder)
+    ad_blobs = [json.dumps(q, ensure_ascii=False) for q in result2["sse"].requests if "finish_evolution" in _tool_names(q)]
+    assert ad_blobs, "full arm must send ADAPT requests"
+    hyp_blob = next((blob for blob in ad_blobs if "hyp:" in blob), None)
+    assert hyp_blob is not None, "the strategy ledger should surface the hypothesis: " + str([b[:200] for b in ad_blobs])
+    assert "early" in hyp_blob and "late" in hyp_blob, "search_topology early/late gain must reach the strategy dossier"

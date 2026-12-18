@@ -268,10 +268,12 @@ export class FrontierPiAdapter implements DomainAdapter {
     const recentPrefixes = candidateIds.slice(-8).map(id => id.slice(0, 8));
     const shaPrefixes = [...new Set([...anchorShas, ...recentPrefixes])].filter(prefix => /^[0-9a-f]{7,8}$/.test(prefix));
     const valid = rows.filter(row => row.valid === true && typeof row.score === "number");
-    const earlyGain = valid.length >= 2 ? Number((valid[0].score - (rows[0]?.score ?? valid[0].score)).toFixed(4)) : null;
+    const earlyRows = valid.slice(0, 4);
+    const earlyGain = earlyRows.length >= 2 ? Number((earlyRows.at(-1)!.score - earlyRows[0].score).toFixed(4)) : null;
     const lateRows = valid.slice(-4);
     const lateGain = lateRows.length >= 2 ? Number((lateRows.at(-1)!.score - lateRows[0].score).toFixed(4)) : null;
     const fmtNum = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+    brief.trajectory_rows = rows;
     brief.trajectory_ledger = rows.map(row => {
       const validFlag = row.valid === true;
       const status = validFlag ? "valid" : (row.decision === "duplicate_submission" ? "dup" : "inv");

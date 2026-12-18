@@ -389,11 +389,10 @@ export function createSelfEvolutionSystem(options: {
       }
     }
     let latestValidScore: number | undefined;
-    // Slice 3: the host adapter stamps closeUnit() outcomes with provenance "host" (no evaluator
-    // verification run is configured). Accept both so a used unit's outcome still lands in
-    // used_units instead of silently dropping out of the attribution ledger.
+    // Only evaluator-provenance outcomes count: host-stamped receipts include ungraded
+    // proposals, which would otherwise enter used_units/outcomes as valid:false.
     for (const event of events) {
-      if (event.kind !== "unit_outcome" || (event.provenance !== "evaluator" && event.provenance !== "host")) continue;
+      if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
       const payload = event.payload as Record<string, unknown>;
       const score = typeof payload.score === "number" && Number.isFinite(payload.score) ? payload.score : undefined;
       const valid = payload.valid === true;

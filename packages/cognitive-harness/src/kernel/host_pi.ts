@@ -1145,6 +1145,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             catch (error) { return result(String(error), true); }
           } },
       ] : []),
+      ...(kernelEnabled() ? [
       { name: "python_inspect", description: "Analyze synchronized inputs and receipts in persistent Python via public_events. Define @tool to publish reusable computation when justified. Environment actions are disabled.",
         parameters: Type.Object({ code: Type.String() }),
         execute: async (args: Record<string, any>) => {
@@ -1184,6 +1185,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           return output;
         } },
+      ] : []),
     ];
     const runOnePass = async (
       passTrack: "engineering_l1_l3" | "strategy_l4_l5",

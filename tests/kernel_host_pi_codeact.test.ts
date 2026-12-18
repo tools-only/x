@@ -855,6 +855,7 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
       closeUnit: (raw: any) => { const id = unitSeq.n; unitSeq.n++; return { unitId: id, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }; },
       reviewBrief: (track: string) => track === "strategy_l4_l5" ? {
         budget_facts: { iteration: 24, iterations: 30, remaining_units: 6, remaining_model_calls: 12, remaining_wall_s: 300, eval_timeout_s: 60 },
+        trajectory_rows: rows,
         trajectory_ledger: rows.map(r => `it${r.iter} | ${r.parent} | ${r.sha8} | valid | ${r.score}${r.delta_best ? ` (+${r.delta_best})` : ""} | ${r.eval_s}s | ${(r.code_bytes / 1000).toFixed(1)}KB +${r.diff_added}/-${r.diff_removed} | hyp:${r.hypothesis}`),
         search_topology: {
           pareto_anchors: [
@@ -862,7 +863,7 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
             "it12(sha=abcd0011, score=0.71, eval=8s, 6.1KB)",
           ],
           branches_explored: 3, recent_4_outcomes: [{ iter: 24, valid: true, score: 0.73 }],
-          early_vs_late_gain: 0.1, workspace_draft_differs_from_best: true,
+          early_vs_late_gain: { early: 0.08, late: 0.05 }, workspace_draft_differs_from_best: true,
         },
         control_valid_domains: {
           parentSelection: ["best", "diverse", "root", "keep_draft", "latest", "abcd0023", "abcd0011"],
@@ -906,8 +907,11 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
   const ledgerText = Array.isArray(json.trajectory_ledger) ? json.trajectory_ledger.join("\n") : String(json.trajectory_ledger);
   assert.ok(ledgerText.split("\n").length >= 3, ledgerText.slice(0, 300));
   assert.ok(ledgerText.includes("it1") && ledgerText.includes("it24"), "first and last ledger rows survive compression");
+  assert.ok(ledgerText.includes("(+0.01)"), `delta_best must survive ledger formatting: ${ledgerText.slice(0, 400)}`);
   assert.ok(json.search_topology.pareto_anchors.some((a: any) => String(a).includes("it24")), JSON.stringify(json.search_topology));
   assert.ok(json.search_topology.pareto_anchors.some((a: any) => String(a).includes("it12")), JSON.stringify(json.search_topology));
+  assert.ok(json.search_topology.early_vs_late_gain && json.search_topology.early_vs_late_gain.early > 0,
+    `early gain must be non-zero when early valid scores improve: ${JSON.stringify(json.search_topology.early_vs_late_gain)}`);
   assert.equal(json.search_topology.branches_explored, 3);
   assert.equal(json.search_topology.workspace_draft_differs_from_best, true);
   assert.ok(json.control_surface.valid_domains.parentSelection.includes("abcd0023"));
@@ -955,9 +959,11 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   for (let unit = 1; unit <= 4; unit++) {
     writeInput(root, 2 * unit - 1, { target: "x.py" });
     await host.commands.get("_cognitive_sync").handler(String(2 * unit - 1));
+    await host.hooks.get("message_end")?.({ message: { role: "assistant", usage: { totalTokens: 100 + unit } } });
     const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
     assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
-    writeReceipt(root, 2 * unit, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, status: "executed", valid: true, improved: improve(unit), score: improve(unit) ? 10 + unit : 5, test: true });
+    writeReceipt(root, 2 * unit, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, status: "executed", valid: true, improved: improve(unit), score: improve(unit) ? 10 + unit : 5,
+      ...(unit === 4 ? { hypothesis: "unit four hypothesis", sha256: "abcdef0123456789", diff_added: 7, diff_removed: 3, iteration: 4, parent: "best" } : {}), test: true });
     await host.commands.get("_cognitive_sync").handler(String(2 * unit));
     await adaptIfDue(unit);
   }
@@ -982,6 +988,16 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   const json = JSON.parse(eng.text);
   assert.ok("latest_receipt" in json, JSON.stringify(Object.keys(json)));
   assert.ok("recent_failures_and_checks" in json && "workspace_delta" in json, JSON.stringify(Object.keys(json)));
+  const unit4Eng = captured.map(c => JSON.parse(c.text)).find(c => c.reflect_track === "engineering_l1_l3" && c.latest_receipt?.hypothesis === "unit four hypothesis");
+  assert.ok(unit4Eng, `engineering milestone dossier must carry the receipt's hypothesis: ${JSON.stringify(captured.map(c => JSON.parse(c.text).latest_receipt))}`);
+  const lr = unit4Eng.latest_receipt;
+  assert.equal(lr.iter, 4, `latest_receipt.iter must be the settled unit index without an extra +1: ${JSON.stringify(lr)}`);
+  assert.equal(lr.sha8, "abcdef01", JSON.stringify(lr));
+  assert.ok(String(lr.diff).includes("7/-3"), `latest_receipt.diff must come from receipt diff counts: ${JSON.stringify(lr)}`);
+  assert.equal(lr.parent, "best", JSON.stringify(lr));
+  assert.ok(String(json.cadence_and_budget.tokens_by_actor ?? "").includes("task:"),
+    `tokens_by_actor must aggregate process-evidence usage events: ${JSON.stringify(json.cadence_and_budget)}`);
+  assert.equal(captured.some(c => /python_inspect/.test(c.system)), false, "python_inspect must not be offered when enable_python_tool=false");
   for (const key of ["trajectory_ledger", "search_topology", "control_surface"]) assert.equal(key in json, false, `${key} must be absent in engineering dossier`);
   assert.ok((json.workspace_delta.harness_tools ?? []).some((entry: any) => String(entry).includes("score_helper")), JSON.stringify(json.workspace_delta));
 });

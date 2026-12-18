@@ -1009,6 +1009,15 @@ class CognitivePiAlgorithm(Algorithm):
                                       if math.isfinite(wall_limit) else None),
                 )
 
+            def refresh_snapshot() -> None:
+                # Refresh FRONTIER_STATE_FILE before the ADAPT pass so reviewBrief sees the
+                # settled unit that triggered it (the per-iteration write happens before the unit).
+                config_args(parent, self._last_eval_row(history_rows), rows=history_rows, iteration=iteration)
+
+            def complete_adapt(sync_out: dict[str, Any]) -> None:
+                refresh_snapshot()
+                apply_controls(self._complete_adapt(kernel, sync_out, iteration))
+
             def launch() -> Any:
                 nonlocal kernel, isolated
                 if isolated is None:
@@ -1197,7 +1206,7 @@ class CognitivePiAlgorithm(Algorithm):
                     pending_receipt = None
                     apply_controls(sync)
                     if sync.get("adapt_due"):
-                        apply_controls(self._complete_adapt(kernel, sync, iteration))
+                        complete_adapt(sync)
 
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            self._last_eval_row(history_rows), iteration, iterations,
@@ -1284,7 +1293,7 @@ class CognitivePiAlgorithm(Algorithm):
                         pending_receipt = None
                         apply_controls(dup_sync)
                         if dup_sync.get("adapt_due") and not tracker.stop_reason:
-                            apply_controls(self._complete_adapt(kernel, dup_sync, iteration))
+                            complete_adapt(dup_sync)
                     else:
                         none_sync = emit_receipt({
                             "status": "unknown", "summary": "turn ended without a submission",
@@ -1293,7 +1302,7 @@ class CognitivePiAlgorithm(Algorithm):
                         }, iteration=iteration)
                         apply_controls(none_sync)
                         if none_sync.get("adapt_due"):
-                            apply_controls(self._complete_adapt(kernel, none_sync, iteration))
+                            complete_adapt(none_sync)
                 else:
                     current_sha = _sha256_text(action["code"])
                     candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
@@ -1363,7 +1372,7 @@ class CognitivePiAlgorithm(Algorithm):
                     pending_receipt = receipt if sync.get("fresh") else None
                     apply_controls(sync)
                     if sync.get("adapt_due") and not tracker.stop_reason:
-                        apply_controls(self._complete_adapt(kernel, sync, iteration))
+                        complete_adapt(sync)
                 calls_now = int(getattr(proxy, "calls", 0))
                 proxy_usages = list(getattr(proxy, "usage", []))
                 new_usages = proxy_usages[usage_before:]

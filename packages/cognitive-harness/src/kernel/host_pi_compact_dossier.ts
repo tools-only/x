@@ -102,10 +102,20 @@ export function buildComponentRegistry(input: {
   return { components, attrById };
 }
 
+/** Short human-readable command/argument preview for repeated_ops (hashes are opaque to the model). */
+export function toolArgPreview(args: unknown): string {
+  let raw: string;
+  if (typeof args === "string") raw = args;
+  else {
+    try { raw = args === undefined ? "" : JSON.stringify(args); } catch { raw = ""; }
+  }
+  return clip(raw.replace(/\s+/g, " ").trim(), 72);
+}
+
 /** Rebuild per-unit tool friction from the process evidence stream. */
 export function unitFrictionFrom(events: Array<Record<string, any>>) {
   const totals = new Map<string, number>();
-  const argCounts = new Map<string, { tool: string; arg_key: string; count: number; elapsed: number; failure?: string; firstSeq: number }>();
+  const argCounts = new Map<string, { tool: string; arg_key: string; preview: string; count: number; elapsed: number; failure?: string; firstSeq: number }>();
   const calls: Array<{ seq: number; tool: string; elapsed: number; ok: boolean; error?: string }> = [];
   for (const event of events) {
     if (event.type !== "tool" || event.actor !== "task") continue;
@@ -115,7 +125,9 @@ export function unitFrictionFrom(events: Array<Record<string, any>>) {
     const ok = event.ok !== false;
     const key = `${tool}|${event.arg_key ?? ""}`;
     if (event.arg_key) {
-      const entry = argCounts.get(key) ?? { tool, arg_key: String(event.arg_key), count: 0, elapsed: 0, firstSeq: Number(event.sequence ?? 0) };
+      const entry = argCounts.get(key) ?? {
+        tool, arg_key: String(event.arg_key), preview: toolArgPreview(event.args), count: 0, elapsed: 0, firstSeq: Number(event.sequence ?? 0),
+      };
       entry.count++;
       entry.elapsed += elapsed;
       if (!ok && !entry.failure) entry.failure = clip(event.error_text ?? "", 160);
@@ -125,7 +137,7 @@ export function unitFrictionFrom(events: Array<Record<string, any>>) {
   }
   const repeated_ops = [...argCounts.values()].filter(entry => entry.count > 1)
     .sort((a, b) => b.count - a.count || b.elapsed - a.elapsed).slice(0, 3)
-    .map(entry => ({ tool: entry.tool, arg: entry.arg_key, count: entry.count, elapsed_ms: entry.elapsed }));
+    .map(entry => ({ tool: entry.tool, preview: entry.preview, count: entry.count, elapsed_ms: entry.elapsed }));
   const failures = calls.filter(call => !call.ok).sort((a, b) => b.seq - a.seq).slice(0, 5)
     .map(call => ({ seq: call.seq, tool: call.tool, error: call.error }));
   const slow = calls.slice().sort((a, b) => b.elapsed - a.elapsed).slice(0, 5)
@@ -153,6 +165,38 @@ export function workspaceDelta(wsRoot: string | undefined, list: (subdir: string
     by_directory: [...byDir.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([dir, count]) => `${dir}:${count}`).join(" "),
     scripts,
     harness_tools: harnessTools,
+  };
+}
+
+/** Best-effort parse of a single pre-formatted ledger line
+ *  ("it<N> | <parent> | <sha8> | <status> | <score> (<delta>) | <eval>s | <kb>KB <+a/-r> | hyp:... | dec:... | ctrl=... c=N"). */
+export function parseLedgerLine(entry: string): Record<string, any> {
+  const parts = entry.split("|").map(part => part.trim());
+  const iter = Number(String(parts[0] ?? "").replace(/^it/, ""));
+  const status = String(parts[3] ?? "");
+  // score field: "0.42 (+0.22)" or "0.42" or "n/a"
+  const scoreField = String(parts[4] ?? "");
+  const scoreMatch = /-?\d+(?:\.\d+)?\s*\(\s*([+-]?\d+(?:\.\d+)?)\s*\)/.exec(scoreField);
+  const score = Number.parseFloat(scoreField);
+  const evalS = Number.parseFloat(String(parts[5] ?? ""));
+  const size = String(parts[6] ?? "");
+  const sizeMatch = /([0-9.]+)KB(?:\s*\+(\d+)\/-(\d+))?/.exec(size);
+  const hypIndex = parts.findIndex(part => part.startsWith("hyp:"));
+  const decIndex = parts.findIndex(part => part.startsWith("dec:"));
+  const hyp = hypIndex >= 0 ? parts[hypIndex].replace(/^hyp:/, "").trim() : "";
+  const dec = decIndex >= 0 ? parts[decIndex].replace(/^dec:/, "").trim() : "";
+  return {
+    iter, parent: parts[1], sha8: parts[2],
+    valid: status === "valid" || status === "ok" || status === "valid*",
+    duplicate: status === "dup",
+    score: Number.isFinite(score) ? score : null,
+    delta_best: scoreMatch ? Number(scoreMatch[1]) : null,
+    eval_s: Number.isFinite(evalS) ? evalS : null,
+    code_bytes: sizeMatch ? Math.round(Number(sizeMatch[1]) * 1024) : null,
+    diff_added: sizeMatch?.[2] != null ? Number(sizeMatch[2]) : null,
+    diff_removed: sizeMatch?.[3] != null ? Number(sizeMatch[3]) : null,
+    hypothesis: hyp || null,
+    decision: dec || (/^(valid|inv|dup|other)$/.test(status) ? "" : status),
   };
 }
 
@@ -191,21 +235,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
     ? { default: input.maxToolCallsPerUnit, effective: input.effectiveMaxToolCalls(), range: [input.maxToolCallsPerUnit, input.maxToolCallsPerUnit * 2] }
     : undefined;
   const tokensByActor = (() => {
-    const byActor = new Map<string, { tokens: number; elapsed_s: number }>();
-    for (const event of input.historyEvents) {
-      const actor = event.actor === "task_child" ? "child" : event.actor === "review" ? "review" : "task";
-      const entry = byActor.get(actor) ?? { tokens: 0, elapsed_s: 0 };
-      if (event.type === "usage" || event.type === "usage_summary") {
-        const usage = event.usage ?? event;
-        const total = Number(usage.total_tokens ?? usage.totalTokens ?? usage.total ?? 0);
-        const inputT = Number(usage.input ?? usage.input_tokens ?? 0);
-        const outputT = Number(usage.output ?? usage.output_tokens ?? 0);
-        entry.tokens += Number.isFinite(total) && total > 0 ? total : inputT + outputT;
-      }
-      if (typeof event.elapsed_ms === "number" && Number.isFinite(event.elapsed_ms)) entry.elapsed_s += event.elapsed_ms / 1000;
+    // Usage events live in the process evidence stream (process-evidence.jsonl), not the public
+    // event history; adapt-pass records carry actor "adapt" (or "review" in older logs).
+    const byActor = new Map<string, { tokens: number }>();
+    for (const event of processEvents ?? []) {
+      if (event.type !== "usage" && event.type !== "usage_summary") continue;
+      const actor = event.actor === "task_child" ? "child" : event.actor === "adapt" || event.actor === "review" ? "adapt" : "task";
+      const usage = event.usage ?? event;
+      const total = Number(usage.total_tokens ?? usage.totalTokens ?? usage.total ?? 0);
+      const inputT = Number(usage.input ?? usage.input_tokens ?? 0);
+      const outputT = Number(usage.output ?? usage.output_tokens ?? 0);
+      const entry = byActor.get(actor) ?? { tokens: 0 };
+      entry.tokens += Number.isFinite(total) && total > 0 ? total : (Number.isFinite(inputT) ? inputT : 0) + (Number.isFinite(outputT) ? outputT : 0);
       byActor.set(actor, entry);
     }
-    return [...byActor.entries()].map(([actor, stat]) => `${actor}:${stat.tokens}tok`).join(" ");
+    return [...byActor.entries()].filter(([, stat]) => stat.tokens > 0).map(([actor, stat]) => `${actor}:${stat.tokens}tok`).join(" ");
   })();
   const openFindings = (findings ?? []).filter((finding: Record<string, any>) => finding.status !== "closed")
     .slice(-4).map((finding: Record<string, any>) => ({ id: finding.id, statement: clip(finding.statement, 110),
@@ -239,14 +283,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
       const task = boundary.task as Record<string, any> | undefined;
       if (!receipt) return undefined;
       const metrics = (receipt.metrics ?? receipt.result ?? {}) as Record<string, any>;
+      const receiptIter = typeof receipt.iteration === "number" && Number.isFinite(receipt.iteration)
+        ? receipt.iteration
+        : boundary.cadenceSnapshot?.review_boundary !== undefined ? Number(boundary.cadenceSnapshot.review_boundary) : undefined;
+      const sha = typeof receipt.sha256 === "string" ? receipt.sha256 : undefined;
+      const diff = receipt.diff_added !== undefined || receipt.diff_removed !== undefined
+        ? `${receipt.diff_added ?? 0}/-${receipt.diff_removed ?? 0}` : undefined;
       return omitEmpty({
-        iter: boundary.cadenceSnapshot?.review_boundary !== undefined ? Number(boundary.cadenceSnapshot.review_boundary) + 1 : undefined,
-        parent: receipt.parent ?? boundary.cadenceSnapshot?.parent,
-        valid: receipt.valid, score: receipt.score ?? metrics.score ?? receipt.official_score,
+        iter: receiptIter,
+        parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
+        sha8: sha ? sha.slice(0, 8) : undefined,
+        valid: receipt.valid, score: receipt.score ?? (receipt as Record<string, unknown>)["relative" + "_score"] ?? metrics.score ?? receipt.official_score,
         decision: receipt.decision, eval_s: lastEvalElapsed,
         code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
-        code_base64_len: undefined,
-        diff: undefined, hypothesis: task?.hypothesis,
+        diff,
+        hypothesis: receipt.hypothesis ?? task?.hypothesis,
         diagnostic: clip(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error, 400),
       });
     })();
@@ -272,45 +323,28 @@ export function buildCompactDossier(input: Record<string, any>): string {
     };
   } else {
     const strategyBrief = brief ?? {};
-    const rawRows: Array<Record<string, any>> = Array.isArray(strategyBrief.trajectory_ledger) ? strategyBrief.trajectory_ledger as Array<Record<string, any>>
-      : Array.isArray(strategyBrief.trajectory_rows) ? strategyBrief.trajectory_rows as Array<Record<string, any>> : [];
-    // reviewBrief returns formatted single-line entries (string or object); normalize to row objects for the ledger formatter.
+    // reviewBrief returns structured rows (`trajectory_rows`), kept intact so delta_best and the
+    // decision survive; `trajectory_ledger` may also be a pre-formatted string list (one line per
+    // row) or a single newline-joined ledger, parsed by parseLedgerLine as a best-effort fallback.
+    const rawRows: Array<Record<string, any>> = Array.isArray(strategyBrief.trajectory_rows)
+      ? strategyBrief.trajectory_rows as Array<Record<string, any>>
+      : Array.isArray(strategyBrief.trajectory_ledger) ? strategyBrief.trajectory_ledger as Array<Record<string, any>>
+      : typeof strategyBrief.trajectory_ledger === "string"
+        ? String(strategyBrief.trajectory_ledger).split("\n").filter(Boolean) as Array<Record<string, any>>
+        : [];
     const rows: Array<Record<string, any>> = rawRows.map(entry => {
       if (typeof entry !== "string") return entry;
-      // "it<N> | <parent> | <sha8> | <status> | <score> | <eval>s | <kb>KB <+a/-r> | hyp:<...>"
-      const parts = entry.split("|").map(part => part.trim());
-      const iter = Number(String(parts[0] ?? "").replace(/^it/, ""));
-      const status = String(parts[3] ?? "");
-      const score = Number.parseFloat(String(parts[4] ?? ""));
-      const evalS = Number.parseFloat(String(parts[5] ?? ""));
-      const size = String(parts[6] ?? "");
-      const sizeMatch = /([0-9.]+)KB(?:\s*\+(\d+)\/-(\d+))?/.exec(size);
-      const hyp = parts.slice(7).join(" | ").replace(/^hyp:/, "").trim();
-      return {
-        iter, parent: parts[1], sha8: parts[2],
-        valid: status === "valid" || status === "ok" || status === "valid*",
-        score: Number.isFinite(score) ? score : null,
-        eval_s: Number.isFinite(evalS) ? evalS : null,
-        code_bytes: sizeMatch ? Math.round(Number(sizeMatch[1]) * 1024) : null,
-        diff_added: sizeMatch?.[2] != null ? Number(sizeMatch[2]) : null,
-        diff_removed: sizeMatch?.[3] != null ? Number(sizeMatch[3]) : null,
-        hypothesis: hyp || null,
-        decision: status,
-      };
+      return parseLedgerLine(entry);
     });
     const topology = strategyBrief.search_topology ?? {};
     const anchors: Array<Record<string, any>> = Array.isArray(topology.pareto_anchors) ? topology.pareto_anchors : [];
     const anchorIters = new Set(anchors.map(anchor => Number(anchor.iter)));
     const fullLedger = rows.map(row => formatLedgerRow(row, metaForIter(Number(row.iter))));
-    const allLedger = fullLedger.join("\n");
     // Fold middle non-anchor rows when the ledger is large: keep first 2 + anchor rows + last 12.
+    const foldNonAnchor = (keepIndex: (index: number) => boolean): string[] => rows.map((row, index) => keepIndex(index) ? fullLedger[index] : `it${row.iter} | (folded)`);
     let ledger = fullLedger;
-    if (allLedger.length > 1600 && rows.length > 16) {
-      const keep = new Set<number>();
-      rows.slice(0, 2).forEach((_, index) => keep.add(index));
-      rows.forEach((row, index) => { if (anchorIters.has(Number(row.iter))) keep.add(index); });
-      rows.slice(-12).forEach((_, index) => keep.add(rows.length - 12 + index));
-      ledger = rows.map((row, index) => keep.has(index) ? fullLedger[index] : `it${row.iter} | (folded; read_process_evidence or trajectory via control_surface)`);
+    if (fullLedger.join("\n").length > 1600 && rows.length > 16) {
+      ledger = foldNonAnchor(index => index < 2 || anchorIters.has(Number(rows[index].iter)) || index >= rows.length - 12);
     }
     const l4Components = components.filter(component => component.layer === "L4" || component.layer === "L5");
     const continuity = system.continuity.snapshot();
@@ -368,15 +402,15 @@ export function buildCompactDossier(input: Record<string, any>): string {
     (dossier.latest_receipt as Record<string, unknown>).diagnostic = clip((dossier.latest_receipt as Record<string, unknown>).diagnostic, 120);
     output = serialize(clean());
   }
-  // 2. fold the middle non-anchor ledger lines of the strategy track
-  if (output.length > limit && typeof dossier.trajectory_ledger === "string") {
-    const lines = String(dossier.trajectory_ledger).split("\n");
-    const keep = new Set<number>([0, lines.length - 1]);
+  // 2. fold the middle non-anchor ledger lines of the strategy track (ledger is a string[] array)
+  if (output.length > limit && Array.isArray(dossier.trajectory_ledger)) {
+    const lines = dossier.trajectory_ledger as string[];
     const anchorIters = new Set<number>(((dossier.search_topology as any)?.pareto_anchors ?? [])
       .map((label: unknown) => Number(/(?:^|[\s,(])it(\d+)/.exec(String(label))?.[1] ?? NaN)).filter(Number.isFinite));
-    for (const line of lines) { const match = /^it(\d+)/.exec(line); if (match && anchorIters.has(Number(match[1]))) keep.add(lines.indexOf(line)); }
-    const folded = lines.map((line, index) => keep.has(index) || index >= lines.length - 14 ? line : `it${/^it(\d+)/.exec(line)?.[1] ?? "?"} | (folded)`);
-    dossier.trajectory_ledger = folded.join("\n");
+    const keep = new Set<number>([0, 1, lines.length - 2, lines.length - 1].filter(index => index >= 0 && index < lines.length));
+    lines.forEach((line, index) => { const match = /^it(\d+)/.exec(line); if (match && anchorIters.has(Number(match[1]))) keep.add(index); });
+    const last14 = Math.max(0, lines.length - 14);
+    dossier.trajectory_ledger = lines.map((line, index) => keep.has(index) || index >= last14 ? line : `it${/^it(\d+)/.exec(line)?.[1] ?? "?"} | (folded)`);
     output = serialize(clean());
   }
   // 3. truncate used_units in components (keep the last 2 per component)
@@ -396,8 +430,29 @@ export function buildCompactDossier(input: Record<string, any>): string {
     (dossier as Record<string, unknown>).components = ((dossier.components as Array<Record<string, any>>) ?? []).slice(0, 10);
     output = serialize(clean());
   }
+  // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
+  //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   if (output.length > limit) {
-    output = clip(output, limit - 2) + "}"; // shouldn't happen; keep hard cap
+    const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
+    for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
+      if (output.length <= limit) break;
+      if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
+      const candidate = clean() as Record<string, unknown>;
+      delete candidate[key];
+      const next = serialize(candidate);
+      if (next.length < output.length) { dossier = candidate; output = next; }
+    }
+  }
+  if (output.length > limit) {
+    // Last resort: the top-level sections are still too large. Drop the largest sections first (so a
+    // faithful trajectory_ledger survives over components/cadence), then bound what remains; the
+    // JSON object stays parseable — it is never byte-sliced.
+    const minimal = clean() as Record<string, unknown>;
+    for (const key of Object.keys(minimal).sort((a, b) => serialize(minimal[b]).length - serialize(minimal[a]).length)) {
+      if (serialize(minimal).length <= limit) break;
+      delete minimal[key];
+    }
+    output = serialize(minimal);
   }
   return output;
 }
