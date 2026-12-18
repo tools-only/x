@@ -603,7 +603,9 @@ export function createSelfEvolutionSystem(options: {
         const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
         facts.shown ||= event.kind === "component_exposure";
         if (event.kind === "component_read"
-            || event.kind === "bound_use" && event.payload.ok === true
+            // An automatic role run (sensor/digest/checker) is an observation the host makes on its own,
+            // not a change the agent chose: it counts as use for attribution but not as an intervention.
+            || event.kind === "bound_use" && event.payload.ok === true && event.payload.automatic !== true
             || event.kind === "receipt" && event.payload.intervention === true) facts.interventions++;
         facts.changed_action ||= event.payload.changed_action === true;
         components.set(key, facts);

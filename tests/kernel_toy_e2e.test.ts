@@ -234,6 +234,25 @@ test("settlement reports exact component facts and excludes review reads and fai
   assert.deepEqual(run.log.list().find(event => event.kind === "unit_outcome")?.payload.domainFacts, outcome.domainFacts);
 });
 
+test("automatic role runs count as use but not as interventions", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter, runDir: mkdtempSync(join(tmpdir(), "toy-automatic-interventions-")) });
+  const component = await run.publish({ kind: "tool", name: "digest", body: "def digest(args):\n    return {}", scope: "run" });
+  run.append([
+    { unitId: 1, actor: "task", kind: "component_exposure", payload: { component } },
+    { unitId: 1, actor: "task", kind: "bound_use", payload: { component, ok: true, automatic: true, via: "digest" } },
+    { unitId: 1, actor: "task", kind: "bound_use", payload: { component, ok: true } },
+  ]);
+  const outcome = run.close(1);
+  const facts = (outcome.domainFacts?.components as Array<Record<string, unknown>>).find(ref => ref.hash === component.hash);
+  assert.ok(facts);
+  // The automatic role run is still attribution usage, so the component is seen as used...
+  assert.equal(run.componentUsage("tool", "digest").uses, 2);
+  assert.equal(run.componentUsage("tool", "digest").automaticUses, 1);
+  // ...but only the agent's own call is an intervention that counts toward a trial verdict.
+  assert.equal(facts!.interventions, 1);
+  assert.equal(facts!.shown, true);
+});
+
 test("settlement attributes repeated-unit component use to the proposal and precheck requests", async () => {
   const run = core.createSelfEvolutionSystem({ adapter: {
     ...adapter,
