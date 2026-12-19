@@ -23,9 +23,10 @@ export const isReceiptStatus = (value: unknown): value is ReceiptStatus =>
  * `tests/kernel_unit_settlement.test.ts` fails if the copies diverge. */
 export const UNIT_SIGNALS = ["invalid", "improved", "no_progress", "duplicate", "model_failure"] as const;
 export type UnitSignal = (typeof UNIT_SIGNALS)[number];
-/** The default event-driven subscription: a failed unit, an accepted candidate and a stalled
- * streak are each worth a review, and a repeated submission is not progress. */
-export const DEFAULT_ON_EVENTS: readonly UnitSignal[] = ["invalid", "improved", "no_progress", "duplicate", "model_failure"];
+/** The default event-driven subscription: a failed unit, a stalled streak, a repeated
+ * submission, or a model failure are each worth a review; score improvements keep running
+ * until milestone or stall rather than interrupting momentum. */
+export const DEFAULT_ON_EVENTS: readonly UnitSignal[] = ["invalid", "no_progress", "duplicate", "model_failure"];
 
 export type Settlement = {
   /** Receipt status, with unrecognized spellings folded to `unknown`. */

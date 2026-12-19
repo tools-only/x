@@ -264,7 +264,7 @@ class CognitiveHarnessAlgorithm(Algorithm):
         guards: dict[str, Any] = {}
         # Mirrors DEFAULT_ON_EVENTS in packages/cognitive-harness/src/kernel/unit_settlement.ts;
         # tests/kernel_unit_settlement.test.ts fails if the two lists drift apart.
-        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "improved", "no_progress", "duplicate", "model_failure"], "maxRounds": 2} if evolution_schedule == "events" else {
+        default_evolution = {"mode": "on_events", "everyNUnits": 0, "onEvents": ["invalid", "no_progress", "duplicate", "model_failure"], "maxRounds": 2} if evolution_schedule == "events" else {
             "mode": "in_task", "everyNUnits": 0, "maxRounds": 0} if evolution_schedule == "in_task" else {
             "mode": "periodic", "everyNUnits": 1, "maxRounds": 10000}
         latest_failure = None

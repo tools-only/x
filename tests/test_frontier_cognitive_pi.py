@@ -404,11 +404,12 @@ def _adapt_and_preflight_responder(body):
             "decision": "evolved", "note": "published reject_forbidden preflight and keep_draft policy"})
 
     # TASK phase: iterations 1-6 produce 1, 42, 3, 4, (blocked FORBIDDEN then 42), 6, i.e. the
-    # scores 0.25, 1.0, 0.25, 0.25, duplicate, 0.25. The first review fires on the iteration-2
-    # breakthrough (`improved`) and lands on the engineering track; the story then stalls, so the
-    # reviews at boundaries 4-6 run on the strategy track. Iteration 5's FORBIDDEN submission is
-    # stopped by the freshly published preflight and its clean rewrite repeats iteration 2's bytes,
-    # so it is recorded as a duplicate instead of being evaluated twice.
+    # scores 0.25, 1.0, 0.25, 0.25, duplicate, 0.25. `improved` is not in DEFAULT_ON_EVENTS, so
+    # iteration 2's breakthrough does not interrupt momentum; the two consecutive no_progress
+    # results after it reach the threshold at boundary 4 and fire ADAPT on the strategy track.
+    # Iteration 5's FORBIDDEN submission is stopped by the freshly published preflight and its
+    # clean rewrite repeats iteration 2's bytes, so it is recorded as a duplicate instead of
+    # being evaluated twice.
     m = _re.search(r"iteration=(\d+)/", prompt)
     iteration = m.group(1) if m else ""
     seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
@@ -491,20 +492,18 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     assert adapt_reqs, "evolution_arm=full must send an ADAPT request"
     dossiers = [_adapt_dossier(r) for r in adapt_reqs]
     tracks = [d.get("reflect_track") for d in dossiers]
-    # One subscription (kernel/unit_settlement.ts DEFAULT_ON_EVENTS) drives every boundary, so a
-    # breakthrough is a review trigger just like a failure or a stall: the boundary-2 review after
-    # iteration 2 improved 0.25 -> 1.0 runs on the engineering track, and the later stalled
-    # boundaries run on the strategy track.
-    assert tracks[0] == "engineering_l1_l3", tracks
-    assert "improved" in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
-    assert tracks[0:3] == ["engineering_l1_l3"] * 3, "the boundary-2 review is one three-round review"
+    # One subscription (kernel/unit_settlement.ts DEFAULT_ON_EVENTS) drives every boundary, and
+    # `improved` is excluded so gains keep running until stall or milestone: the first review
+    # fires at boundary 4 on `no_progress` (strategy track) after iterations 3-4 stall.
+    assert tracks[0] == "strategy_l4_l5", tracks
+    assert "no_progress" in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
+    assert "improved" not in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
     strategy = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
     assert strategy, tracks
     for dossier in strategy:
         for required in ("components", "trajectory_ledger", "control_surface"):
             assert required in dossier, f"strategy ADAPT dossier missing {required}"
         assert "unit_friction" not in dossier, "strategy track must not carry engineering-only unit_friction"
-    assert "unit_friction" in dossiers[0], "the engineering track is the one that carries unit_friction"
 
     out = result["out"]
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
@@ -521,11 +520,11 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     applied = [c for c in sync_controls if c.get("parentSelection") == "keep_draft" and c.get("unitTurnBudget") == 6]
     assert applied, sync_controls
     first_apply = sync_controls.index(applied[0])
-    # The boundary-2 review closes with iteration 2's receipt (sync-4), so the controls are already
-    # reported by sync-5 (index 4) and iteration 3 starts from the kept draft.
-    assert first_apply == 4, (first_apply, sync_controls)
-    prompts3 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=3/" in q]
-    assert prompts3 and "parent=workspace" in prompts3[0] and "applied=keep_draft" in prompts3[0], prompts3[:1]
+    # The boundary-4 review closes with iteration 4's receipt (sync-8), so the controls are already
+    # reported by sync-9 (index 8) and iteration 5 starts from the kept draft.
+    assert first_apply == 8, (first_apply, sync_controls)
+    prompts5 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=5/" in q]
+    assert prompts5 and "parent=workspace" in prompts5[0] and "applied=keep_draft" in prompts5[0], prompts5[:1]
     prompts6 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=6/" in q]
     assert prompts6 and "parent=workspace" in prompts6[0] and "applied=keep_draft" in prompts6[0], prompts6[:1]
     # iteration 6's prompt tells the model to submit the kept draft; the workspace must still

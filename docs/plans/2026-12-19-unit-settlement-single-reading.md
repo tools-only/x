@@ -100,3 +100,4 @@
   - 在含本次改动的 worktree 上跑一次真实 provider 的 JobShop/abz 对照 run，检查 (a) `orchestration-decisions.jsonl` 里 `settlement: "skipped:unknown"` 是否消失为 `unknown` + `trigger_signals: ["invalid"]`，(b) `no_progress_streak` 是否随失败轮次上升，(c) ADAPT 次数与 `components/stats.json` 的 `invocations/action_producing`。
   - 该 run 需要付费预算授权；且需先修 WSL evaluator 的 `ModuleNotFoundError: No module named 'crypto_reference'` 与 localhost 代理镜像（`runs/sha256-20` 的 infra_fault 记录）。
 - 关联 backlog：`docs/plans/2026-12-19-slice4-postel-protocol-relief.md`（同一轮的协议减负改动）；第 2 项（收口 invariant/digest/checker/sensor 重叠角色）仍开放，需真实 run 证明语义重叠在消耗注意力。
+- 2026-12-19 后续单点回退：从 `DEFAULT_ON_EVENTS`（及 `algorithm.py` 字面镜像）中移除 `"improved"`，保留 `UNIT_SIGNALS` 不变，避免在连续涨分时打断求解节奏；显式订阅 `"improved"` 仍受支持。
