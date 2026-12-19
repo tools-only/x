@@ -292,10 +292,19 @@ export function buildCompactDossier(input: Record<string, any>): string {
     if (!steps.length) return undefined;
     const step = steps[steps.length - 1];
     const hash = typeof step.hash === "string" ? step.hash.slice(0, 8) : undefined;
+    // A component hash is stable across units: do not attach a prior receipt to a later
+    // preparation of the same version. Legacy records without an input identity stay unknown.
+    const samePreparation = (event: Record<string, any>) => event.component === step.component
+      && event.version === step.version && event.hash === step.hash
+      && step.input_sequence !== undefined && event.input_sequence === step.input_sequence
+      && step.workflow_call !== undefined && event.workflow_call === step.workflow_call;
     const outcome = [...events].reverse().find(event => event.type === "workflow_unit_outcome"
-      && event.component === step.component && event.hash === step.hash);
-    const schedule = [...events].reverse().find(event => event.type === "workflow_schedule"
-      && event.component === step.component);
+      && samePreparation(event));
+    // The settlement hook may run a different version from the unit's preparation.
+    // Match by the closed boundary and report the hook's own identity, never assign it
+    // to the prepared component merely because names or hashes happen to agree.
+    const schedule = outcome?.settled && [...events].reverse().find(event => event.type === "workflow_schedule"
+      && event.sequence === outcome.sequence && event.boundary === outcome.boundary);
     const tools = Array.isArray(step.tools) ? step.tools as Array<Record<string, any>> : [];
     const materials = Array.isArray(step.materials) ? step.materials as Array<Record<string, any>> : [];
     const mounted = materials.filter(material => material.status === "mounted")
@@ -317,7 +326,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         : undefined,
       experiment: outcome?.experiment_id ?? step.pin_id,
       last_boundary: outcome ? outcome.input_sequence ?? step.input_sequence : step.input_sequence,
-      schedule: schedule ? `due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}` : undefined,
+      schedule: schedule ? `${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}` : undefined,
     });
   })();
   const shared: Record<string, unknown> = {

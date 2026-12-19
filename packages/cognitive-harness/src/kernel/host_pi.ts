@@ -2104,6 +2104,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             hash: plan.hash,
             input_sequence: plan.inputSequence,
             workflow_call: plan.workflowCall,
+            boundary: settled ? reviewBoundary + 1 : reviewBoundary,
             executed: plan.submissionCallId ? "submitted" : "unknown",
             submission_call_id: plan.submissionCallId,
             experiment_id: plan.pinId,

@@ -310,6 +310,7 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.match(dossier.workflow_use.prepared, /tools b_probe/);
   assert.equal(dossier.workflow_use.executed, "submitted");
   assert.match(dossier.workflow_use.settlement, /settled rejected/);
+  assert.match(dossier.workflow_use.schedule, /^unit_prep_wf@v1#[0-9a-f]{8} due=true after_settle=missing$/);
 
   // Exit: the version had no later review opportunity, so it is archived unverified.
   await hooks.get("session_shutdown")({});
@@ -320,4 +321,29 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.equal(archived.hash, prepared.hash);
   // Guard against a runtime that never ran the workflow: the tool really executed.
   assert.ok(tools.has("submit_candidate"));
+});
+
+test("workflow feedback does not borrow a prior unit's outcome for the same version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workflow-attribution-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, commands } = makeHost({ root, workspaceRoot: ws });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false });
+  await publishWorkflow(commands, solveOnly);
+  await unit(tools, commands, root, 3, 2, { status: "rejected", valid: false });
+  // Diagnostic replay at the dossier boundary: simulate a newer preparation with the same
+  // version but no submission/receipt yet, while the previous unit's review is still due.
+  const first = processEvents(root).find(event => event.type === "workflow_solve_step");
+  assert.ok(first);
+  appendFileSync(join(root, "process-evidence.jsonl"), JSON.stringify({ ...first, input_sequence: 5, sequence: 4 }) + "\n");
+  let dossier: any;
+  await commands.get("_cognitive_adapt").handler("", makeAdaptCtx(input => {
+    dossier = JSON.parse(input.messages[0].content[0].text);
+    return { role: "assistant", stopReason: "toolUse", usage: { input: 10, output: 5 },
+      content: [{ type: "toolCall", id: "fin3", name: "finish_evolution", arguments: { decision: "no_change", note: "continue" } }] };
+  }));
+  assert.equal(dossier.workflow_use.last_boundary, 5);
+  assert.equal(dossier.workflow_use.executed, "unknown", "no submission or receipt exists for unit 3");
+  assert.equal(dossier.workflow_use.settlement, undefined, "unit 2's receipt must not describe unit 3");
+  assert.equal(dossier.workflow_use.schedule, undefined, "unit 2's scheduling decision must not describe unit 3");
 });
