@@ -1,0 +1,68 @@
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+import pytest
+from integrations.v015.isolation import python_command, write_python_wrapper, probe_python_isolation, build_allowlist_command
+
+@pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
+def test_python_allowlist_real_boundary(tmp_path):
+    workspace=tmp_path/'workspace'; workspace.mkdir(); public=workspace/'public'; public.mkdir(); (public/'train.csv').write_text('x,y\n1,2')
+    kernel=tmp_path/'kernel.py'; kernel.write_text('print(42)')
+    forbidden=[]
+    for name in ('truth','manifest','credentials','source-generator','request-log'):
+        p=tmp_path/name; p.write_text('private'); forbidden.append(p)
+    (workspace/'escape-link').symlink_to(forbidden[0])
+    forbidden.append(workspace/'escape-link')
+    result=probe_python_isolation(workspace=workspace,public=public,kernel=kernel,forbidden=forbidden)
+    assert all(result['denied'].values()) and result['public_readonly']
+    assert (workspace/'workspace-write-probe').read_text()=='ok'
+    wrapper=write_python_wrapper(tmp_path/'wrapper',workspace=workspace,public=public,kernel=kernel)
+    import socket
+    server=socket.socket(); server.bind(('127.0.0.1',0)); server.listen()
+    port=server.getsockname()[1]
+    script=f'import os,numpy,scipy,socket; assert not os.path.exists("/mnt/d"); assert "TEST_SECRET" not in os.environ; s=socket.socket(); assert s.connect_ex(("127.0.0.1",{port})) != 0; print("ok")'
+    out=subprocess.run([str(wrapper),'-c',script],env={**os.environ,'TEST_SECRET':'secret'},capture_output=True,text=True,timeout=20)
+    server.close()
+    assert out.returncode==0,out.stderr
+    assert out.stdout.strip()=='ok'
+    out=subprocess.run([str(wrapper),'-I',str(kernel)],capture_output=True,text=True,timeout=20)
+    assert out.returncode==0,out.stderr
+    assert out.stdout.strip()=='42'
+
+def test_formal_builder_refuses_native_tools_before_launch():
+    with pytest.raises(RuntimeError,match='builtin'):
+        build_allowlist_command([],runtime=Path('.'),workspace=Path('.'),public=Path('.'),state=Path('.'),agent=Path('.'),config=Path('.'),wrapper_dir=Path('.'),builtin_tools_disabled=False)
+
+@pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
+def test_nested_outer_host_and_inner_agent_boundary(tmp_path):
+    dirs={n:tmp_path/n for n in ('runtime','workspace','state','agent','wrappers')}
+    for p in dirs.values(): p.mkdir()
+    public=dirs['workspace']/'public'; public.mkdir(); (public/'train.csv').write_text('public')
+    kernel=dirs['runtime']/'kernel.py'; kernel.write_text('print(42)')
+    config=tmp_path/'config.json'; config.write_text('{}')
+    secret=dirs['state']/'task-requests.jsonl'; secret.write_text('sensitive request')
+    wrapper=write_python_wrapper(dirs['wrappers'],workspace=dirs['workspace'],public=public,kernel=kernel)
+    code='import pathlib,subprocess; assert pathlib.Path('+repr(str(secret))+').read_text(); p=subprocess.run(["python","-c","import pathlib; assert not pathlib.Path('+repr(str(secret))+').exists(); print(42)"],capture_output=True,text=True); assert p.returncode==0,p.stderr; print(p.stdout.strip())'
+    cmd=build_allowlist_command(['/usr/bin/python3','-c',code],runtime=dirs['runtime'],workspace=dirs['workspace'],public=public,state=dirs['state'],agent=dirs['agent'],config=config,wrapper_dir=dirs['wrappers'],builtin_tools_disabled=True)
+    out=subprocess.run(cmd.argv,env=cmd.env,capture_output=True,text=True,timeout=20)
+    assert out.returncode==0,out.stderr
+    assert out.stdout.strip()=='42'
+
+@pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
+def test_real_kernel_and_runtime_check_inside_inner_namespace(tmp_path):
+    import hashlib, platform
+    root=Path(__file__).resolve().parents[1]
+    kernel=root/'packages/cognitive-harness/src/pi_task_python_kernel.py'
+    runtime=kernel.with_name('pi_task_python_runtime.py')
+    workspace=tmp_path/'workspace'; workspace.mkdir(); public=workspace/'public'; public.mkdir(); (public/'data').write_text('public')
+    wrapper=write_python_wrapper(tmp_path/'wrapper',workspace=workspace,public=public,kernel=kernel)
+    check=subprocess.run([str(wrapper),'-I',str(runtime),'--check'],capture_output=True,text=True,timeout=10)
+    assert check.returncode==0,check.stderr
+    identity=json.loads(check.stdout)['runtime']
+    program={'runtime':identity,'limits':{'timeout_ms':1000},'source':'while True: input = _rpc({"t":"done","result": {"ok": True}})'}
+    child=subprocess.Popen([str(wrapper),'-I',str(kernel)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    child.stdin.write(json.dumps(program)+'\n'); child.stdin.flush()
+    ready=json.loads(child.stdout.readline()); assert ready['event']=='ready'
+    child.stdin.write(json.dumps({'type':'cell','request':{}})+'\n'); child.stdin.flush()
+    done=json.loads(child.stdout.readline()); assert done['event']=='done'
+    child.stdin.write(json.dumps({'type':'shutdown'})+'\n'); child.stdin.flush()
+    child.communicate(timeout=5)

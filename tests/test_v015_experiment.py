@@ -1,0 +1,123 @@
+import json
+from decimal import Decimal
+import pytest
+import os
+import sys
+from integrations.v015.budget import validate_pricing, AmountBudgetProxy
+from tools.v015_experiment import prepare, verify_manifest, paid_admission
+from tools.v015_audit import audit
+
+def pricing():
+    return dict(currency='USD',verified_source='offline-fixture',complete_upper_bound_verified=True,billing_group="offline",model_limits_source="offline-fixture",cache_read_usd_per_million=1,cache_write_usd_per_million=1,input_usd_per_million=1,output_usd_per_million=2,context_limit=1000,max_output=100)
+
+def test_pricing_conservative():
+    assert validate_pricing(pricing(),200)==Decimal('0.0012')
+    for cap in (0,201,float('nan')):
+        with pytest.raises(ValueError): validate_pricing(pricing(),cap)
+    with pytest.raises((ValueError,KeyError)): validate_pricing({k:v for k,v in pricing().items() if k != "cache_write_usd_per_million"},200)
+    with pytest.raises(ValueError): validate_pricing({k:v for k,v in pricing().items() if k != "complete_upper_bound_verified"},200)
+
+def test_prepare_frozen_assets_and_no_paid_authorization(tmp_path):
+    spec=tmp_path/'spec.json'; spec.write_text(json.dumps(dict(mode='S',model='glm-5.3-flash',seed=3,units=2,spend_cap=200,pricing=pricing())))
+    out=tmp_path/'out'; manifest=prepare(spec,out)
+    assert len(manifest['assets']['instances'])==2
+    verify_manifest(out/'manifest.json')
+    with pytest.raises(ValueError,match='authorized'): paid_admission(manifest)
+    manifest['real_run_authorized']=True
+    with pytest.raises(ValueError,match='isolation'): paid_admission(manifest)
+    (out/'assets/public/extra.txt').write_text('changed')
+    with pytest.raises(ValueError,match='assets changed'): verify_manifest(out/'manifest.json')
+
+def test_amount_reservations_not_released_on_failure():
+    import threading
+    proxy=AmountBudgetProxy('http://localhost:1','',pricing=pricing(),cap_usd=.002,max_model_calls=10)
+    proxy._amount_lock=threading.Lock()
+    assert proxy._try_acquire()[0]
+    proxy._release()
+    assert proxy._try_acquire()==(False,'amount_budget_exhausted')
+    assert proxy.reserved_usd==Decimal('.0012')
+
+def test_pricing_rejects_unknown_or_multi_completion_fields():
+    proxy=AmountBudgetProxy("http://localhost:1","",pricing=pricing(),cap_usd=1)
+    for payload in ({"n":2},{"unknown_field":1}):
+        with pytest.raises(ValueError): proxy._open_upstream("POST","/chat/completions",{},json.dumps(payload).encode())
+
+def test_audit_never_keyword_adoption(tmp_path):
+    (tmp_path/'manifest.json').write_text(json.dumps({'batch_id':'test'}))
+    state=tmp_path/'runs/U/harness_pi'; state.mkdir(parents=True)
+    (state/'public-events.jsonl').write_text(json.dumps({'type':'input','sequence':1})+'\n')
+    (state/'process-evidence.jsonl').write_text(json.dumps({'input_sequence':1,'type':'tool','summary':'autonomously discovered revised and used V2 successfully'})+'\n')
+    rows=audit(tmp_path/'manifest.json',tmp_path/'audit')
+    assert len(rows)==1
+    assert set(rows[0]['verdict'].values())=={'unknown'}
+
+@pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
+def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
+    import importlib.util
+    from experiments.v015.symbolic_regression.task import prepare_assets
+    from integrations.frontier_engineering.pi_launcher import resolve_pi_cli
+    from integrations.v015.runner import run_session
+    from pathlib import Path
+    repo=Path(__file__).resolve().parents[1]
+    module_spec=importlib.util.spec_from_file_location('v015_mock',repo/'tests/test_frontier_cognitive_pi.py')
+    mock=importlib.util.module_from_spec(module_spec); module_spec.loader.exec_module(mock)
+    with mock.MockSSEServer(lambda body: mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0'})) as server:
+        monkeypatch.setenv('V015_OFFLINE_KEY','offline')
+        runtime=Path(os.environ["V015_RUNTIME_ROOT"])
+        cli=resolve_pi_cli({"algorithm":{"pi_cli":str(runtime/"node_modules/@earendil-works/pi-coding-agent/dist/cli.js")}},runtime); assets=prepare_assets(tmp_path/'assets',seed=3,count=2)
+        m={'batch_id':'offline-smoke','mode':'S','order':['S'],'source_root':str(repo),'source_tree_digest':'offline','assets':assets,'model':'mock','endpoint':server.base,'credential_env':'V015_OFFLINE_KEY','pricing':pricing(),'spend_cap':1,'stop_rules':{'max_model_calls':4,'max_wall_seconds':90},'sampling':{},'isolation_claim':'offline scripted smoke','isolation_mode':'none','pi_cli':{'path':str(cli.cli_path)}}
+        m["runtime_root"]=str(runtime)
+        (tmp_path/'manifest.json').write_text(json.dumps(m))
+        output=run_session(tmp_path/'manifest.json',m)
+        history=[json.loads(line) for line in (output/'history.jsonl').read_text().splitlines()]
+        assert len(history)==2
+        assert len(server.requests)==2
+        assert history[0]['action_id']!=history[1]['action_id']
+        names={tool["function"]["name"] for tool in server.requests[0]["tools"]}
+        assert {"read","write","edit","bash"}.isdisjoint(names)
+        assert {"python","reflect_component","submit_candidate","sr_evaluate"} <= names
+
+@pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
+def test_controlled_workflow_and_native_evaluator_equivalent(tmp_path,monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from experiments.v015.symbolic_regression.task import prepare_assets
+    from integrations.frontier_engineering.pi_launcher import resolve_pi_cli
+    from integrations.v015.runner import run_session
+    repo=Path(__file__).resolve().parents[1]
+    spec=importlib.util.spec_from_file_location("v015_mock_equivalence",repo/"tests/test_frontier_cognitive_pi.py")
+    mock=importlib.util.module_from_spec(spec); spec.loader.exec_module(mock)
+    runtime=Path(os.environ["V015_RUNTIME_ROOT"])
+    cli=resolve_pi_cli({"algorithm":{"pi_cli":str(runtime/"node_modules/@earendil-works/pi-coding-agent/dist/cli.js")}},runtime); monkeypatch.setenv("V015_OFFLINE_KEY","offline")
+    args={"expression":"x0","split":"train"}
+    raw_outputs=[]
+    for arm in ("native","workflow"):
+        root=tmp_path/arm; root.mkdir(); assets=prepare_assets(root/"assets",seed=3,count=1)
+        def respond(body):
+            if arm=="native" and not any(m.get("role")=="tool" for m in body["messages"]):
+                return mock._tool_turn("probe","sr_evaluate",{"args":args})
+            return mock._tool_turn("submit","submit_candidate",{"expression":"x0"})
+        with mock.MockSSEServer(respond) as server:
+            workflow = "// workflow-ts-v1\nexport async function solveStep(ctx) { const result = await ctx.runTool('sr_evaluate', "+json.dumps(args)+"); await ctx.step({instruction:JSON.stringify(result)}); return {ok:true}; }"
+            initial=[] if arm=="native" else [{"op":"define","kind":"orchestration","name":"diagnostic","summary":"Scripted dual-path diagnostic; not autonomous evidence","body":workflow}]
+            m={"batch_id":arm,"mode":"S","order":["S"],"source_root":str(repo),"source_tree_digest":"offline","assets":assets,"model":"mock","endpoint":server.base,"credential_env":"V015_OFFLINE_KEY","pricing":pricing(),"spend_cap":1,"initial_components":initial,"method_source":"scripted_diagnostic","stop_rules":{"max_model_calls":5,"max_wall_seconds":90},"sampling":{},"isolation_claim":"offline scripted smoke","isolation_mode":"none","pi_cli":{"path":str(cli.cli_path)}}
+            m["runtime_root"]=str(runtime)
+            (root/"manifest.json").write_text(json.dumps(m)); output=run_session(root/"manifest.json",m)
+            processes=[json.loads(s) for s in (output/"harness_pi/process-evidence.jsonl").read_text().splitlines()]
+            if arm=="native":
+                events=[json.loads(s) for s in (output/"rpc-events.jsonl").read_text().splitlines()]
+                matching=[e for e in events if e.get("type")=="tool_execution_end" and e.get("toolName")=="sr_evaluate"]
+                assert matching
+                result=matching[0]["result"]
+                assert result.get("isError") is not True, result
+                raw_outputs.append(json.loads(result["content"][0]["text"]))
+            else:
+                matching=[e for e in processes if e.get("type")=="workflow_tool_call" and e.get("phase")=="complete"]
+                assert matching, processes
+                assert matching[0]["ok"] is True
+                raw_outputs.append(json.loads(matching[0]["summary"]))
+    # Both paths really invoked the same versioned reflected component; semantic
+    # autonomy and downstream benefit are deliberately outside this scripted gate.
+    assert len(raw_outputs)==2
+    for key in ("valid","nmse","mse","complexity","points","split"):
+        assert raw_outputs[0][key]==raw_outputs[1][key]
