@@ -79,6 +79,8 @@ export async function runEvolutionSession(options: {
    *  meta-thinking rounds; a semantic rejection still does. */
   formatGraceRounds?: number;
   record: (event: Record<string, unknown>) => void;
+  /** Local audit sink only; never re-injected into model context. */
+  captureRequest?: (snapshot: Record<string, unknown>) => void;
 }): Promise<EvolutionSessionResult> {
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
@@ -93,7 +95,8 @@ export async function runEvolutionSession(options: {
   let nextExperiment: PinnedExperimentInput | undefined;
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
-      const reply: any = await deadline.run(() => options.modelRegistry.streamSimple(options.model, {
+      const reply: any = await deadline.run(() => {
+        const request = {
         systemPrompt: options.systemPrompt,
         messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
           name: "finish_evolution", description: "End this review and return to the task.",
@@ -108,7 +111,12 @@ export async function runEvolutionSession(options: {
               ttl: Type.Optional(Type.Number()),
             })) }),
         }],
-      }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result());
+        };
+        options.captureRequest?.(JSON.parse(JSON.stringify({ round, model: options.model.id,
+          provider: options.model.provider, reasoning: options.thinking ?? null, request })));
+        return options.modelRegistry.streamSimple(options.model, request,
+          { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result();
+      });
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
       if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted") {
         terminationReason = deadline.terminationReason ?? (reply.stopReason === "aborted" ? "abort" : "error");

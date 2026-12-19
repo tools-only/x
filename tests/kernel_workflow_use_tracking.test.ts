@@ -366,6 +366,12 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.match(dossier.workflow_use.settlement, /settled rejected/);
   assert.match(dossier.workflow_use.schedule, /^unit_prep_wf@v1#[0-9a-f]{8} due=true after_settle=missing$/);
 
+  const captures = readFileSync(join(root, "adapt-requests.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const captured = captures.filter(item => item.boundary_sequence === 4).at(-1);
+  assert.deepEqual(JSON.parse(captured.request.messages[0].content[0].text).workflow_use, dossier.workflow_use);
+  assert.ok(captured.request.tools.some((tool: any) => tool.name === "finish_evolution"));
+  assert.equal(captured.model, "mock-model");
+
   // Exit: the version had no later review opportunity, so it is archived unverified.
   await hooks.get("session_shutdown")({});
   const archived = processEvents(root).find(event => event.type === "workflow_use_archived");

@@ -1395,6 +1395,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
+          captureRequest: snapshot => {
+            // Audit only the public conversation; omit provider reasoning/signature blocks.
+            const captured = snapshot as any;
+            for (const message of captured.request.messages) {
+              if (Array.isArray(message.content)) message.content = message.content.filter((part: any) =>
+                ["text", "toolCall", "image"].includes(part.type));
+            }
+            writeFileSync(resolve(root, "adapt-requests.jsonl"), JSON.stringify({
+              boundary_sequence: boundary.sequence, pass: passIndex, reflect_track: passTrack,
+              capture_scope: "modelRegistry input; reasoning blocks omitted; not HTTP wire capture",
+              ...captured,
+            }) + "\n", { flag: "a", mode: 0o600 });
+          },
           systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
