@@ -1,0 +1,341 @@
+# 04　变更记录与验收协议 · 在线自进化是否真正影响任务
+
+[目录](README.md) · [第一阶段设计](01-minimum-loop.md) · [完整路径](02-online-evolution.md)
+
+2026-12-19，Asia/Shanghai。状态为设计与局部接口诊断。本文是该设计包唯一变更记录，依据 `5cd671c8` 的开发流程和变更模板。实验参数是待执行建议，本次没有运行经费授权。
+
+## 1. 问题与命题
+
+**历史观察。** 同提交的 `docs/plans/2026-12-13-online-evolution-minimal-design.md` 第 2 节记载，旧路径 r7b 在 10 次评估中有 6 个唯一候选和 4 次复测，存在组件调用和方法修改，没有 consult。定向诊断能完成隔离计算和回流。旧记录也提到方法要求检查、实际未检查即提交的情形。这些记录说明要分开观察可达性和实际行动，不能充当本次 Pi 对照组。未重新审计旧 run 原始文件。
+
+**当前代码事实。** B1 能把一个检验意图传给 TASK，但 `resolved` 只取决于回执条件。B2 在本轮 input 执行可用的准备 Workflow，`step` 返回 staged，实际推理与提交仍由 TASK 执行。缺失 `afterSettle` 时，Host 调度可能截断下一次审阅。父版本选择与 Policy 的默认调度兼容性是独立问题。
+
+**第一阶段的可证伪命题。** 当 Agent 已创建版本化准备方法，后续仍有适用机会时，把实际运行的版本、工具结果、后续 TASK 证据与回执共同投回原有策略审阅，能减少重复取证，让 Agent 根据真实反例修订、维持或撤下该方法。以实际调用与下一动作判断，不要求每次都 pin 实验。若仅有实验交接而无可复用方法改变，单列为任务推进。
+
+若只增加组件发布、审阅说明或调用量，未出现可归属的后续行动，该行为命题不获支持。若实际使用增加但任务质量或总成本未满足比较标准，收益命题不获支持。若两臂均无适用机会，不得断言反馈无效，应检查机会来源与样本。
+
+**适用范围。** 只覆盖单一任务 Session 中 Frontier 的单元准备方法。没有复用价值、剩余预算不足、证据不足或原有方法仍有优势均可合理不改。缺少说明时标为未知。单次成功不能外推至 ARC、其他模型、跨 Session 迁移或递归进化。
+
+## 2. 设计与成本
+
+- 复用 `reflect_component`、`workflow_solve_step`、`bound_use`、`component_injection`、现有实验历史、任务输入事实和官方回执。改动位置见 [01 第 2、5 节](01-minimum-loop.md)。
+- 第一次实际受益最短路径为一次已有 ADAPT 选择修改，随后 Runtime 完成校验、激活、工具调用与材料装载，下一次正常 TASK 直接使用。反馈在下一次适用的审阅中消费。无需再次询问是否应用。
+- 新增代价为版本与单元关联、证据引用及替换式摘要。两臂使用同一后台采集。前台不增加必填字段、工具、常驻提醒、硬性动作门槛、评审者或专门的确认轮。
+- 不更改模型、预算上限及反射权限。恢复只改变未来版本。当前单元遇到不可确认的外部提交，不自动重试。无后续机会时封存，未验证不自动升级默认。
+
+## 3. 运行前实验协议
+
+### 3.1 先把依赖性修复固定到两臂
+
+先以仅含 `solveStep` 的真实可执行样例检查 Host 默认事件继承、跳过误计与重复计数，再核对版本来源、回执重放和收尾状态。Kernel 已能跳过缺失的可选入口，不重复开发。父版本 Policy 的字段冲突单独检查，若不影响此路径，不作为首批阻塞项。将必要修复形成独立快照 B0，保留原始 `5cd671c8` 的诊断结果。每个实验目录固定加载代码、依赖版本、任务资产、配置和模型。脏树需归档实际 diff、未跟踪依赖和内容哈希，不在运行中读取其他会话可能改写的代码。
+
+| 比较项 | A · B0 | B · B0 + 反馈 |
+| --- | --- | --- |
+| 基础执行、权限、触发、工具集、策略提示 | 相同 | 相同 |
+| 后台采集准备操作、TASK 行动和回执 | 开 | 开 |
+| ADAPT 的策略历史 | 原有 B1、B2 摘要 | 用同等预算替换成含实际方法版本、执行结果、下游证据和回执的行 |
+| 指定 Agent 写 Workflow、pin 实验或调用工具 | 否 | 否 |
+
+本对照只能估计“执行反馈回流”的增量。若后续要测试策略能力整体收益，另设同预算、同模型的策略关闭对照。健康即退出文案、主动交权、Workflow 接管和 Trial 规则各自单独比较。
+
+### 3.2 有界探索
+
+- **任务与初态。** 建议选 Frontier Job Shop 的同一 ABZ 实例，先冻结一个可重复评测的实例 ID、输入、初始源码、评测器及其方向、基准评分、容器与 CPU 限额。每个独立 Session 从同一份初始源码开始，不互读其他运行产物。
+- **模型。** 建议 `az` 与 `glm-5.3-flash`，仅作候选实验配置。开跑前核对可用模型 ID 和真实解析结果，固定推理档、采样、缓存、Pi 版本及权限。TASK、ADAPT、consult 同模型。无法确认时不混用其他 provider 结果。
+- **重复与顺序。** 3 对普通运行，顺序 AB、BA、AB。可设种子时各对同种子，不同对独立。不可控时标记非确定性。每对完整保留，没有 Workflow 发布的运行也进入总结果。
+- **预算建议。** 每次最多 20 个任务迭代，初始基准评测另列但计时计费。每次累计 120 个模型请求、3,600 秒墙钟时间，含父、ADAPT、子研究、重试和失败。六次合计上限 120 个任务迭代、720 个请求、6 小时串行墙钟时间。付费金额必须另有已授权的总上限，先到者停止。无法统一计量时先补计量。
+- **收尾保护。** 两臂使用同一 `_remaining_turn_budget`。3,600 秒方案在剩余不超过 45 秒时不再开新轮。记录最后一次已完成的输入、动作、官方结算、未完成的审阅和未使用版本。预留时间不能保证已完成评测，也不能据此重置预算。
+- **停止与异常。** 官方完成、Agent 合法停止、预算到达或环境失效均停止。截断续写计入总量，取消、超时和挂起保留真实开销。基础设施中断预先标为不完整配对，保留原记录与已发生成本，不因成绩差补跑。
+- **引导诊断。** 另用脚本强制给出 V1 与 V2，检验两次应用与恢复，无真实模型结论。若另做真实定向探针，单独授权，单独报告，不计入 3 对普通运行。
+
+### 3.3 预先声明判断规则
+
+| 观察项 | 如何判定 | 不能由此推断 |
+| --- | --- | --- |
+| 可达性 | 定向诊断中版本、真实加载、回执、下一审阅均可关联，失败与重放断言通过 | 普通模型会主动使用 |
+| 首次自主采用 | 普通任务中自主提出并发布方法，后续真实执行且有独立行为差异证据 | 反复进化和效果稳定 |
+| 持续调整 | V1 的真实效果被下一次审阅引用，Agent 据此生成 V2 或恢复旧方法，随后实际生效 | 一定提高成绩 |
+| 合理维持 | 真实反馈被审视后，Agent 有依据地继续使用现有版本 | 发生了第二次修改 |
+| 任务收益 | 同预算下官方最佳有效成绩与父子全成本共同改善或满足下述容差 | 跨任务普遍有效 |
+
+主指标为同一预算内最佳有效官方成绩。以冻结的评分方向计算每对差值，越优为正。若评测有噪声，开跑前由独立基准复测固定容差 ε，确定性评测取零。无法确定容差时只报告原始结果。无有效解按任务官方失败规则处理，不删除该样本。
+
+**本轮仅筛选下一步是否值得验证。** 若三对中至少两对 B 优于 A 超过 ε，剩余一对不低于负 ε，且配对的父子总费用与墙钟比值中位数分别不超过 1.05，可进入新的留出任务确认。若两臂质量均在容差内，另报节省成本的探索信号，不据此改判主假设。成本缺失、对照不完整或没有可归属的闭环时均不升级。3 对结果只用于探索，确认需独立预注册样本与预算。
+
+上面是开发者评估版本是否值得继续的标准，不进入 Agent 的策略或成功谓词。每次运行仍由 Agent 自主判断是否修改。
+
+## 4. 实现与验证
+
+### 已做的文档与接口诊断
+
+2026-12-19，Windows、Node.js 25.5.0、TypeScript 5.9.3、CPython 3.12.7。目标工作树为 `tools-only/frontier-evolution-fixes`，HEAD 为 `5cd671c8f7fac5619b57ce51f544f09dc43a4558`，初始无未提交差异。未使用真实 provider。
+
+| 新基线复核 | 实际结果 | 证据范围 |
+| --- | --- | --- |
+| [01](01-minimum-loop.md) 主例送入 `compileWorkflow` | `solveStep=true`、`afterSettle=false` | 入口识别通过，未执行假想依赖 |
+| 附录的无样板 Policy 送入 `compilePolicy` 和 `evaluatePolicy`，停滞数取 0、2、3、4 | Worker 实际返回 best、best、root、root | 编译和求值通过，未证明实际装载 |
+| 基线 `PolicyEngine.evaluate` 单独对比三组调度对象 | 完整默认配置返回 fallback，丢失 root。只保留合法字段时保留 root 并触发审阅 | 独立接口冲突仍在，不能据此断言普通 Session 一定触发 |
+| 两个 Node 测试文件，`--test-isolation=none` | 29 项中 20 通过、9 失败。编译器严格检查、缺失可选入口、注释和热更新测试通过 | 5 项 B1/B2 在 Python 身份检测失败，另 4 项发生 spawn 或 spawnSync EPERM。原生套件未全通过 |
+| 仅对 B1/B2 做本地 I/O 诊断 | 修正诊断转接的标准输入传递后，2 项 B1 和 3 项 B2 均通过 | 临时在测试进程将 Python 管道改为文件输入输出，实际调用 CPython，未修改仓库。脚本模型与替代传输仅证局部接线 |
+| `tests/test_frontier_pi_recovery.py -k remaining_turn_budget` | 1 通过，8 未选中 | 覆盖无穷、长短预算及等待下限，未实测真实超时收尾 |
+
+原生失败可用 Node 直接对照 `spawnSync("python", ["--version"])` 与继承标准流的结果。此环境下前者返回 EPERM，后者可正常找到 CPython。替代传输无法验证原生并发、取消与超时，后续需在支持子进程管道的环境复跑。以上诊断只针对指定提交，不代表拟议反馈改动已经实现。
+
+### Host 调度对照 · 同一个失败回执能否再次触发 ADAPT
+
+使用 `tests/kernel_l3_l5_synergy.test.ts` 的 makeHost 测试环境和上述文件式 Python I/O。四组均先同步同一单元输入，提交一个候选，再同步 `status=rejected, valid=false, episode_complete=true` 的合成回执。仅改变自定义 Workflow。读取 `sync-2.json` 的 `adapt_due` 和 Kernel 入口回执。
+
+| 组别 | 入口回执 | adapt_due |
+| --- | --- | --- |
+| 原生默认 | 无 | true |
+| 只有 solveStep，准备一条指令 | solveStep | false |
+| solveStep 内另调用 ctx.evolve | solveStep | false |
+| 由 afterSettle 调用 ctx.evolve | solveStep、afterSettle | true |
+
+这组结果支持把“缺失钩子时的默认调度继承”列为首批修订，将“入口识别”移出待开发项。它也说明准备阶段返回 scheduled 不保证后续审阅到期。此处仅验证 Host 对定向输入的调度决定，未运行真实模型，未证明 ADAPT 已完成。
+
+### 附录路径 · Policy 配置兼容性
+
+**可复查的最小探针。** 在固定的 `5cd671c8` 快照根目录用 Git Bash 运行。使用与上表相同的单元事件和默认调度值。这里的 `invalid` 是用于触发事件匹配的合成输入，不是一次真实评测。第三组只用于隔离字段冲突，生产实现还须保留 Host 的里程碑、冷却和策略审阅周期。
+
+```bash
+node --experimental-transform-types --input-type=module <<'JS'
+import { PolicyEngine } from "./packages/cognitive-harness/src/kernel/policy_engine.ts";
+import { DEFAULT_ON_EVENTS } from "./packages/cognitive-harness/src/kernel/unit_settlement.ts";
+const common = { mode: "on_events", onEvents: [...DEFAULT_ON_EVENTS], maxRounds: 6 };
+const full = { ...common, minNoProgressStreak: 2, noProgressCooldown: 1,
+  milestoneEveryN: 4, strategyEveryN: 8 };
+const policy = { use: {}, flow: { onSettle: "inherit" }, controls: { parentSelection: "root" } };
+for (const evolution of [undefined, full, common]) {
+  const engine = new PolicyEngine(undefined, async () => evolution ? { ...policy, evolution } : policy);
+  const r = await engine.evaluate({ kind: "unit_closed", id: 6, signals: ["invalid"] });
+  console.log(r.fallback ?? false, r.policy.controls?.parentSelection, r.due, r.reviewRounds);
+}
+JS
+```
+
+预期三行结果依次为 `false root false 0`、`true undefined false 0` 和 `false root true 6`。
+
+复查路径为 `pi_extension.ts` 185–188 的默认值、`kernel_runtime.ts` 269–285 的合入、`policy_engine.ts` 10–28 的校验与捕获、`layered_orchestration_contract.ts` 45–49 和 90–98 的字段白名单。下一步首先测试一个省略 `evolution` 的可执行 Policy 能否既保留控制值又正常进入下一次策略审阅。
+
+### 待实施的负例与回归
+
+| 场景 | 必须看到的证据 |
+| --- | --- |
+| 省略自定义调度，只有 `solveStep`，或只有 `afterSettle` | 保留相应可用行为，跳过不算成功，默认审阅不被意外切断 |
+| 入口正常返回但无实际操作、入口抛错、内部调用报错 | 已进入、成功完成、操作成功、改变行动分别记账 |
+| 同时存在 pin 与 Workflow，TASK 选择另做实验 | 即使 pin 已 resolved 也不记作该实验已执行，给出不使用或未知证据 |
+| 只产生 staged、延后提交、请求进化标志 | 未实际发生的模型轮、提交、审阅均不能计数 |
+| 最后一次 input 在收尾前，回执迟到 | 已发起、未裁决、无后续机会分别记录 |
+| 旧策略与新策略同时可见，同名 V2 覆盖 V1 | 选择时的来源与实际执行一致，旧回调不能覆盖新版本 |
+| 默认也会选同一分支 | 同一起点不计差异，预览不会推进轮换计数 |
+| 无效档案、歧义前缀、保留草稿、同步失败 | 实际工作区与请求分列，实际来源无法确认时标记未知 |
+| 未提交、重复、无裁决、迟到或重放回执 | 不虚构评分，不重复结算，不错误归给新版本 |
+| 压缩后再次审阅 | 真实请求包含相应版本与反证，能追溯原始证据，检查下一行动 |
+| 正常进展且无需改动、最后一轮刚发布、预算耗尽 | 合理不使用、无后续机会、机械终止分别呈现 |
+
+以下是实施后应在支持子进程管道的固定快照中运行的回归命令。本次仅做了上表所列的部分诊断。
+
+```bash
+node --experimental-transform-types --test --test-concurrency=1 tests/kernel_l3_l5_synergy.test.ts tests/kernel_host_pi_codeact.test.ts tests/kernel_workflow_runtime.test.ts tests/kernel_unit_settlement.test.ts
+PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infra.py tests/test_frontier_pi_recovery.py -q
+node tools/check_core_boundaries.mjs
+```
+
+### 真实运行取证
+
+每个 run 先报真实工作单元与审阅机会分母，再追踪可见、识别、选择、发布、激活、实际调用、改变行动、结果返回和下一步决定。区分合理不使用、未看到、调用失败、未等到机会与证据缺失。用不同分母报告全体结果与出现机会后的诊断，不能只挑成功轨迹。
+
+复用 `run_meta.json`、`history.jsonl`、`result.json`，以及 `harness_pi/` 中的 `public-events.jsonl`、`process-evidence.jsonl`、`orchestration-decisions.jsonl`、`evolution.jsonl`、`sync-*.json` 和实际可用的模型请求记录。文件存在不证明信息已到达模型。缺乏实际请求证据时不得声称看见。核对同一请求在代理计费与子调用日志中的重复记录，墙钟按真实起止区间计算。
+
+结果逐对列出官方成绩、有效与唯一候选、无提交、重复取证、首个有效行动延迟、管理轮、模型请求、输入输出与独立可得的推理用量、总费用、墙钟和失败成本。再列中位数与离散程度。未测量项不填零，已含推理量的输出不重复相加。
+
+| 证据层级 | 当前状态 | Provider / 环境 | 结论边界 |
+| --- | --- | --- | --- |
+| 功能正确 | 整体未验证，样例通过，默认配置存在接口冲突 | 无，Windows 本地直接诊断 | 见本节，未实施拟议修复 |
+| 全链路可达 | 局部脚本接线通过，拟议闭环未验证 | B1/B2 测试使用脚本模型与替代 I/O | 尚无真实 Pi 普通运行的完整 V1→V2 轨迹 |
+| 自主采用 | 未验证 | 无真实 provider | 尚无普通任务证据 |
+| 净收益 | 未验证 | 未运行配对实验 | 无质量与成本对照 |
+
+## 5. 交付决定
+
+本次保留设计，未升级默认（2026-12-19 收口：`dossierMode` 默认已升级为 `compact_dual_track`，见 6.6；其余判断不变）。先确认 Host 在缺失结算钩子时的调度与计数，再固定 B0，最后只比较反馈呈现。若 Agent 未创建方法，先核对当时是否有机会及实际可见接口。若已创建却未执行，先修分发。若执行但行为相同，查实际适用条件。若改变了行为却无收益，检查方法本身与机会成本。每次只改一个主因素。
+
+待办 A–D 的关联和下一项检查见 [03 第 6 节](03-runtime-contracts.md)。当前不关闭任何待办。后续实际 run、不可变快照、协议偏离和升级决定均追加到本文。
+
+## 6. 实施记录：01 最小闭环的 A1–A4 与 B 五时点
+
+2026-12-19，Asia/Shanghai。状态：实现完成、功能级验证通过；自主采用与净收益未验证。代码树 `C:/Users/qi/orca/workspaces/layered-harness/frontier-evolution-fixes`，分支 `tools-only/frontier-evolution-fixes`，基线 `5cd671c8`（"Fix frontier evolution workflow integration"）。按 [开发流程](../../development-workflow.md) 与 [变更模板](../../templates/meta-harness-change.md) 记入本文件。
+
+### 6.1 问题与命题
+
+- 真实失败：同一回执（`status=rejected, valid=false, episode_complete=true`）下，只有 `solveStep` 的 Workflow 令 `adapt_due=false`，原生默认为 `true`。根因是 `host_pi.ts` 的 `afterSettle` 调用未读 `runWorkflow` 的 `skipped` 返回值，把"入口不存在"当成"入口执行且未请求"。第 4 节的四组对照就是复现材料。
+- 窄命题：把"本次准备实际做了什么、下一步用了什么、后果如何结算"冻结到产生它的单元版本上并投回原有策略审阅后，缺失入口不再截断默认审阅；请求进化标志不再被记作已执行审阅；Workflow 的调度不再被 Host 重复计数；Agent 下一次审阅能看到版本、材料、工具、提交与回执的对应关系，并按同一份证据维持或修订。
+- 减少的负担：截图式反复取证（原需重读 `process-evidence.jsonl` 与多个 `sync-*.json` 才能拼出"版本→材料→提交→回执"）压缩为一行替换式摘要；不再需要为核对版本来源而增加审阅轮。
+- 适用与合理不使用：无自定义 Workflow、入口正常执行且未请求、版本在结算后发布、无后续审阅机会时均可合理不使用；此时记为未知或无后续机会，不虚构证据。
+- 范围与非目标：只改 Host 记录与投影；不改 Kernel 的入口跳过语义、权限、预算、策略校验。第 4 节附录的 `parentSelection` 校验冲突明确不在首批。
+
+### 6.2 设计与成本
+
+- 复用 `reflect_component`、`workflow_solve_step`、`bound_use`、`component_injection` 与 `process-evidence.jsonl`；新增的只是事件字段与一行摘要。
+- 版本来源冻结在单元开始：`ActiveWorkflowPlan` 增加 `hash`、`inputSequence`、`workflowCall`、`pinId`、`materials`、`tools`、`submissionCallId`；experiment id 取单元开始时已 pin 的条目，不回读结算后的文件。
+- 新增与移除：无新增常驻提示、必填字段、工具、硬性动作门槛、worker 或管理轮。新增成本是每个非默认 Workflow 单元在 `process-evidence.jsonl` 上的若干事件，以及紧凑 dossier 中一行 `workflow_use`；两臂后台采集相同，仅反馈可见性不同。
+- 权限/版本/环境边界：保持既有权限与预算检查；Kernel 仍拥有入口是否存在的判断；Host 只记录调度决定。
+- 放弃与恢复：无后续机会的版本在退出时封存为未验证；已完成的实验仍由现有 pin 清理覆盖。
+
+### 6.3 实现与验证
+
+- `packages/cognitive-harness/src/kernel/host_pi.ts`
+  - A1/A2：`afterSettleState: "missing" | "error" | "executed"`（2163–2167）；`runWorkflow` 结果按 `wfRes.skipped` 记 `missing`、正常返回记 `executed` 并设 `scheduledRounds`、抛错记 `error` 并写 `orchestration_error`（2260–2272）；调度判定改为 `due = afterSettleState === "executed" ? (scheduledRounds ?? 0) > 0 : defaultDue()`，其中 `defaultDue()` 复制原默认事件/冷却语义（2327–2333）。
+  - A3：Workflow 只写 `workflow_schedule`（`component/version/hash/boundary/after_settle/due`），不再 `recordInvocation`；可执行 Policy 分支保留原调用记录（2397–2404）。
+  - A4：`solveStep` 的 `evolve` 只记 `workflow_evolve_request{consumed:false}`（1876–1888），结算时记 `workflow_unit_outcome` 与 `workflow_evolve_unconsumed`，两者都不参与 `due`（2090–2123）。
+  - B 准备：`workflow_solve_step` 记录增加 `hash/input_sequence/workflow_call/boundary/pin_id/materials/tools`；`materials` 在同一边界用 `materialStatus` 解析为 `mounted | missing | ineligible`（含 memory 截断标记），`bound_use` 与 `component_injection` 附带 `workflow{component,version,hash,workflow_call}`（1894–1918、1852–1856、2798–2804）。
+  - B 执行：`tool_execution_end` 附 `workflow{component,version,hash,input_sequence}`，提交工具附 `submission:true` 与冻结的 `experiment_id`（775–797）。
+  - B 结算：`system.close(event)` 前写 `workflow_unit_outcome{executed:"submitted"|"unknown", submission_call_id, experiment_id, settled, verdict, duplicate, evolve_requested, evolve_request_consumed, tools}`（2090–2123）。
+  - B 退出：`session_shutdown` 为未获后续机会的版本写 `workflow_use_archived{verified:false, reason:"no_followup_opportunity"}`（2442–2462）。
+- `packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts`：`buildCompactDossier` 增加 `workflow_use` 一行（`component@vN#hash8`、`prepared`、`executed`、`settlement`、`experiment`、`last_boundary`、`schedule`），替换而非重复 `pinned_experiment`/`recent_experiments` 已表达的内容（284–321）。准备材料的解析从 `before_agent_start` 移到同步边界，避免"记录说缺失、提示却已装载"的自相矛盾。
+- 新增 `tests/kernel_workflow_use_tracking.test.ts`（5 例）：A1/A2 三态、A3 不重复计数、A4 请求未消费、B 五时点（准备材料、工具归属、提交身份、结算版本、dossier 行、退出封存）。测试助手按"先 `submit_candidate` 再写回执"构造，回执需带 `action_id`，否则 `public events must sync in sequence` 会连锁失败。
+- 回归（本机 Windows，免费用检查）：
+  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_l3_l5_synergy.test.ts tests/kernel_host_pi_codeact.test.ts tests/kernel_workflow_runtime.test.ts tests/kernel_unit_settlement.test.ts tests/kernel_workflow_use_tracking.test.ts` → tests 60 / pass 60 / fail 0（67.2s）。
+  - `PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests/test_frontier_cognitive_pi.py tests/test_frontier_pi_infra.py tests/test_frontier_pi_recovery.py -q` → 71 passed, 2 skipped（144.7s）。
+  - `node tools/check_core_boundaries.mjs` → Boundary check passed：65 core files、2 integrations、3 single-source artifacts。
+  - 全量 kernel 回归 `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_*.test.ts`（24 个文件）→ tests 302 / pass 299 / fail 3。三个失败与本次改动无关，在基线 `5cd671c8` 上以 `git stash` 移除本次两文件 diff 后原样复现（同一三例、同一断言）：`tests/kernel_review_schedule.test.ts:105`（`review_schedule.due` 期望 true 实为 false，走 `integrations/frontier_engineering/runtime.ts` 的 `host_serve` 调度解析）、`tests/kernel_host_serve_resilience.test.ts` 的 "P3: evolve repairs malformed batch changes…" 与 "Cut 1: evolve partial batch applies…"。这些测试只导入 `host_serve.ts`/`index.ts`，不导入本次改动的 `host_pi.ts` 与 `host_pi_compact_dossier.ts`，故属路径外的既有失败，不计入本层证据，也不在此处顺手修（一次只改一个主因素）。
+  - 第 4 节负例表覆盖：调度三态与四组对照、入口抛错、只产生请求标志、提交/重复/未知结算、压缩后 dossier 行；未覆盖：真实模型请求中的可见性、pin 与 Workflow 并存的另做实验、同名 V2 覆盖、迟到/重放回执的端到端。
+- 机会漏斗与断点：本层只证明事件产生与投影正确；"Agent 是否在真实单元里读并据此行动"未测。语义与连续性：dossier 行在压缩后仍由 `process-events` 重算，不依赖被压缩的对话。
+
+### 6.4 四层证据
+
+| 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
+| --- | --- | --- | --- |
+| 功能正确 | 首批通过 | 无模型；Windows 本地直跑 | 60 项定向 kernel + 全量 302 项 kernel（3 例为基线既有失败，路径外）+ 71 项 Python + 边界检查；只覆盖 01 第 5 节的 A/B 行为 |
+| 全链路可达 | 局部接线通过 | 脚本 Workflow 与 fixture | 事件从准备到退出可关联；未在真实 Pi 会话中验证 |
+| 自主采用 | 未验证 | 无真实 provider | 无 Agent 读取并改变行动的轨迹 |
+| 净收益 | 未验证 | 未运行配对实验 | 无质量与成本对照；第 3.3 节判定规则未触发 |
+
+### 6.5 交付决定
+
+- 已支持：A1–A4 与 B 五时点的功能行为；缺失 `afterSettle` 不再截断默认审阅；请求不等于审阅；Host 不再重复计数 Workflow。
+- 未支持：真实模型是否会使用该行、使用后是否产生净收益。第 4 节表格是实施前快照，仍以本节的四层结论为准。
+- 下一可证伪检查：在固定快照中跑第 3.3 节的 3 对 AB/BA/AB 普通运行，先报真实单元与审阅机会分母，再看 `workflow_use` 行是否出现在真实请求中，以及是否出现"版本→材料→提交→回执"的独立行为差异。预算与停止规则见 3.2；未获经费前不得声称采用。
+- 关联待办：`docs/deferred-research-todos.md` 中 A（ARC 适配边界）与 D（上下文压缩连续性）与本节的版本冻结、替换式摘要相关；本次不改变其状态。
+
+### 6.6 默认打开（2026-12-19 收口）
+
+- 用户指示（2026-12-19）：核心特性若有配置开关则默认打开，然后提交。A1–A4 与 B 五时点本身无开关；唯一决定"反馈是否可见"的既有开关是 `PiHostOptions.dossierMode`，原先默认 `legacy`，使 `workflow_use` 行只在显式 compact 时出现。本次把默认翻为 `compact_dual_track`。
+- 改动：
+  - `packages/cognitive-harness/src/kernel/host_pi.ts:151-152` 注释、`1112-1113` 分派条件改为 `options.dossierMode !== "legacy"`；`legacy` 保留为显式回滚值（一个词）。
+  - `integrations/continual_learning_bench/extension.ts:44-47` 显式固定 `dossierMode: "legacy"`，其 `adapt_prompt.md` 与既有断言保持不变；Frontier 继续显式 `compact_dual_track`。
+  - `tests/kernel_host_pi_codeact.test.ts` 两处断言 legacy 投影的用例显式传 `dossierMode: "legacy"`（其余四处本已 compact）。
+  - `docs/plans/2026-12-18-slice3-dual-track-projection-and-prompts-guide.md` 第 2 条红线与"放弃与恢复"按新默认更新。
+- 回归（本机 Windows，免费用检查）：
+  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts` → 22/22 通过（18.4s）。
+  - `... tests/clbench_extension.test.ts tests/kernel_l3_l5_synergy.test.ts tests/kernel_workflow_use_tracking.test.ts tests/kernel_slice_a_diagnostics.test.ts` → 43/43 通过（36.7s）。
+  - `PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests/test_frontier_cognitive_pi.py -q` → 14 passed（106.3s）。
+  - `node tools/check_core_boundaries.mjs` → 通过（65 core files、2 integrations、3 single-source artifacts）。
+  - 全量 kernel 套件（24 文件）结果见下一条；`tests/test_frontier_cognitive_adapter.py` 14 例失败在翻转前基线 `764a5ed` 上原样复现（该文件经 `runtime.ts → host_serve.ts` 调用，不导入 `host_pi.ts`），属路径外既有失败。
+- 结论：默认配置即携带 `workflow_use` 反馈；CL-Bench 以显式 `legacy` 保持其文档化契约，回滚成本仍是一个词。四层证据等级不变（功能正确通过，采用与净收益未验证）。
+
+### 6.8 V0.1 收口：控制消费边界（2026-12-19，实施前协议）
+
+- 授权范围：本地代码核对、最小修复、免费诊断和文档同步。不干预远端 bc02df0 运行，不启动付费实验，不强制创建 Workflow/V2，不修改 cadence 或 ADAPT 轮数。
+- 确定性问题：在 e9f4f45 上通过普通 `reflect_component` 发布声明式 `policy.controls.allowConsult=false`，随后原生 `consult` 仍调用脚本 provider。新增负例在修复前失败：`explicit false must reject consult`，actual false / expected true。远端报告中的 allowConsult=true 并不复现此错误；本地反例是独立权限契约证据，不是远端收益解释。
+- 窄命题：在共享 consult 执行入口读取现有有效 controls，显式 false 在 provider 调用和单元次数消耗之前拒绝；撤下策略恢复原有许可；P4、carrier 和总预算约束不得被 true 绕过。
+- 选择与生命周期：复用既有控制状态与工具错误回执，不加 schema、worker、常驻提示或模型轮。拒绝结果直接返回当次调用，Agent 决定后续动作；策略撤下清除控制。执行守卫替代 Agent 自觉遵守布尔限制，不引入新的语义审批。最小一次修复仅此主因素；ADAPT 请求持久化另留诊断缺口，不同时扩建遥测。
+- 运行前协议：Windows / 本地 Node / 脚本 provider，基线 e9f4f45 加未提交测试；先负例红灯，再守卫修复，再 workflow tracking、Pi CodeAct、L3–L5 synergy、diagnostics 免费回归及 core boundaries。主要断言是被禁调用零 provider 请求、零额度消费、撤下后可调用；失败即修订。真实 provider、自主采用与净收益不在本次预算内，全部未验证。
+- 控制路径核对：`host_pi.ts` 的 effectiveMaxToolCalls 把 unitTurnBudget 限定在配置基数至两倍；单位是工具调用而非原生模型轮。`pi_algorithm.py` 的 apply_controls → select_parent_for_control → resolve_parent_path → sync_parent_to_workspace 消费父选择；输入同步发生在该次父选择之后，必须核对具体生效单元，不由绑定记录推断。phase 进入 before_agent_start 提示/WorldState，不等于执行强制验证。
+- 请求可见性：现有五时点测试在 modelRegistry.streamSimple 边界直接断言 workflow_use；这是脚本请求接线，不是远端 HTTP 输入证据。evolution_session.ts 记录 usage/tool 而未持久化完整请求，不能重建远端每轮实际上下文。两次 incomplete 的原因需完整调用序列、预算和结束记录；不预先归咎于六轮上限。
+- 远端待取证：实际源码快照及代理 timeout 补丁、Pi 版本和启动配置；V1 全文/哈希含 cadence；发布后的 public sequence、unit 与 review boundary 对照；父文件和工具限额实际生效证据；ADAPT 请求/结束原因及去重后的父子 usage。报告摘要不可替代原始日志，不要求为本次检查重启运行。
+- 关联 backlog：A 的执行边界、B/C 的子调用权限/父子成本、D 的反馈可见性相关；本地守卫与脚本请求断言均不能关闭其真实采用和连续性质量问题。
+
+- 实现结果：共享 consult 入口直接读取 `activePolicy?.controls ?? activeDeclaredControls`，显式 false 在计数与 provider 调用前拒绝。最初读取 ControlPlane 的方案未通过负例：其 ScientificControls 白名单不含 allowConsult；因此复用已保留的原始有效控制，不扩展通用状态协议。修复只增一个执行检查，撤下恢复沿用现有逻辑。
+- 免费回归结果：四文件 `kernel_workflow_use_tracking`、`kernel_host_pi_codeact`、`kernel_l3_l5_synergy`、`kernel_slice_a_diagnostics` 共 39/39 通过（42.6s）；core boundaries 通过（65 core files、2 integrations、3 artifacts）；git diff --check 通过。日志位于代码工作树 `closeout-tests.log`。新增负例先红后绿，覆盖拒绝零请求及撤下后首个调用仍有额度。未跑全量套件或新增真实 provider。
+- 四层交付：功能正确通过（限定上述诊断）；全链路仅本地脚本接线通过、远端未验证；自主采用未验证；净收益未验证。提交 `53a232479a299116dd5d5f145424a1da2684538d` 已与前序归属修复 `e9f4f45` 一起位于远端 `tools-only/workflow-unit-attribution`，并核对远端 HEAD；不回写远端运行，也不声称第一阶段真实 Workflow 再修改验收已完成。
+
+### 6.9 机制事实与瘦身兼容修复（2026-12-19）
+
+- 授权与命题：用户根据 bc02df0 远端阶段报告要求修复机制问题；保留运行快照，不新增付费请求、不强制创建 Workflow、不增加 ADAPT 轮数。确定性预测：已提交修改与审阅结束分开记录；真实控制消费进入本单元归因；反馈不重复、不越过 8000/6000 字符预算且关键身份可恢复。反例包括只绑定未消费、同名版本替换、未正常结束、压力下反馈消失。
+- ADAPT：明确发布后在同一回复最后调用 finish；首个 finish 封闭后续工具调用。返回与记录增加 termination_reason、committed_mutations，区分正常结束、纯文本退出、轮数耗尽、错误、超时、取消；不把已发生修改抹掉，也不把 incomplete 标为 completed。没有额外收尾轮。
+- 控制：仅在实际工具额度扩展被使用、allowConsult=false 拒绝真实咨询时记控制消费；冻结控制来源，关闭单元时按适配器实际 proposalRequestId 关联 receipt，防止新版本认领旧消费。绑定/显示不算干预；write/edit 与已有验证宽限不凭超过基数即记为改变。此修复不宣称覆盖父候选选择、所有领域控制或语义因果收益。
+- Workflow：Kernel 返回实际执行 source，Host 结算记录使用该身份；准备材料只标 resolved，真实注入重建 mounted/version，结算携带实际材料。工具开始冻结 plan，失败提交不标 submitted。solveStep evolve 标志保持未消费。反馈进入已有审阅后区分 delivered/completed，退出不再一律称无机会；不会强制额外审阅。
+- 瘦身：prepared 局部限制 480 字符、删除 skill 重复；保留版本/结算/边界及 read_process_evidence 的过滤后位置参数，压力下先减细节而非删除反馈骨架。工程/策略总量仍为 8000/6000 字符。恢复仍是按需，未新增模型手续。
+- 验证：新增 closeout 8 组、双轨预算 12 组；八文件整合回归 87/87，通过冻结控制版本进入结算的新增验证；最终小范围重测 42/42 通过，日志 mechanism-final-tests.log。边界检查通过。仅 session 两文件独立类型检查通过，项目类型检查仍存在其他错误，不能声明全项目类型检查通过。脚本模型和合成压力测试只证明功能/局部接线，真实采用、认知连续性和净收益仍未验证。
+- 尚未完成及后续冲突边界：本轮未新增“试用结果必定触发审阅”调度；复用下一次既有审阅。跨新输入保存所有待复核版本、从未运行的新版本完整退出分类、父选择的消费者证据、迟到外部回执的端到端关联仍需独立测试/实现。02–05 不应重造终止状态、控制消费事件或反馈账本；以上未验收部分不得由局部通过推断完成。B/C/D 待办仍开放。
+
+### 6.7 单元归属与版本边界加固（2026-12-19，独立后续提交）
+
+- **真实机会与窄命题。** §6.3 的摘要原先取最后一次 `workflow_solve_step`，却只用组件名与 hash 找 `workflow_unit_outcome`、只用组件名找 `workflow_schedule`。同一个版本跨单元复用时，可能把旧回执当成新单元结果；热更新同名组件时可能把结算钩子版本写成准备版本。只加固事件关联，不改审阅时机或 Agent 调用路径；推翻条件是精确关联仍错配、现有五时点回归失败或引入常驻模型轮/提示。
+- **设计、职责与成本。** 在 `packages/cognitive-harness/src/kernel/host_pi.ts` 关账前为 `workflow_unit_outcome` 记本次结算 `boundary`；在 `packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts` 用 `component/version/hash/input_sequence/workflow_call` 匹配单元结算，若未结算则 `executed=unknown` 且不展示旧回执。调度只在同一已结算的 `sequence/boundary` 上关联，显示 `afterSettle` 实际组件版本而不冒充 `solveStep` 准备版本。沿用既有事件文件与单行摘要，不增工具、开关、模型请求或 Agent 手工字段；旧事件缺少身份时保守地显示未知，不从最近版本猜测。
+- **测试与边界。** `tests/kernel_workflow_use_tracking.test.ts` 增加同版本前一单元已结算、后一准备尚无结果的合成事件反例（先红后绿），并断言常规结算行显示结算钩子身份；定向五文件回归 61/61，`node tools/check_core_boundaries.mjs` 通过。测试基于脚本模型/合成事件，仅能说明功能正确和局部接线；真实热更新期间的跨版本调用、provider 请求可见性、自主采用、持续修订、任务收益均未验证。无结算和迟到/重放回执的生产端到端去重、Runner 下一父版本应用及旧回调 CAS 均不在本切片，不得由本次断言推论它们完成。
+- **版本隔离与后续去重。** 用户远端运行冻结在 `bc02df0`，此补丁另开 `tools-only/workflow-unit-attribution`，不回写运行快照；该运行按旧逻辑分析，多单元同版本时须手工核对事件。02 的 V0.2–V0.4 仍按出现真实限制再启动；03 §3 后续只需处理上述尚未接通的 Runner/回调/重放边界，别再造另一份准备→回执关联账本。实验反馈投影的收益需真实 provider/对照数据，不能拿本次功能回归替代。
+
+<a id="v015"></a>
+
+## 7. V0.1.5　执行方式对照与自主修订（2026-12-20）
+
+**状态与快照。** [06 设计](06-v015-method-evolution.md) 已落盘，M1–M3 和正式实验待实施。评估对象为 `tools-only/frontier-evolution-fixes@fcfef53b4c70f5d035280cfd3c66dbbef973d413`。原第 3 节的 A/B 检验反馈可见性。本节的 execution/B、execution/C 检验选择下一项检查的执行方式，两者独立。
+
+**问题与命题。** 01 的工作流使用摘要可以把准备与回执对齐。工具执行后主任务是否真的采纳、执行者变化是否节省了模型决策、模型能否自主纠正过时的取证位置仍缺证据。既有脚本探针显示，当初始和最终覆盖跨过判断阈值时，只换取证字段就能改变下一项检查。尚无此类普通模型行为的真实发生率。固定方法和输入后，预期 C 比 B 减少做出有效下游行动前的请求且不损害完成率。若只提前了工具调用、模型依然重复检查或质量退化，不支持对应收益主张。
+
+**设计与成本。** 两臂共用计划与提交说明修复及有界采集，复用版本、原生提交和既有审阅。先做 3 对 B/C，再单独做 3 次普通 U。V1/V2 短分叉另计。依据 06 第 4、7 节锁定请求、墙钟、金额、停止条件和留出评分。没有新增强制模型轮次。计入工具、请求审计、创建、复盘和失败开销。没有真实运行或付费授权。
+
+| 证据层级 | 截至本记录 | 环境、证据与限制 |
+|---|---|---|
+| 功能正确 | 已有路径的选定诊断通过，新增设计未验证 | Windows、Node v25.5.0。06 第 8 节列出的四个仓库测试文件加独立 `retrieval.test.ts` 共 39/39，其中 5 个检索场景由脚本指定 V1/V2。Python 指定两项 2/2，12 项未选。日志随本次设计交付包提供 |
+| 全链路可达 | 局部脚本可达，V0.1.5 真实链路未验证 | 模拟 Pi Host、合成数据和本地 SSE。验证了绑定工具、结果投递及已有回执路径，未在真实外部模型上验证新实验驱动 |
+| 自主采用 | 未验证 | U 组待执行。按 06 第 5、6 节登记全部机会、无引导来源、实际动作、反证、版本差异和新输入复用。核查压缩后反证是否保留 |
+| 净收益 | 未验证 | 无实际费用和任务对照。B/C、修订短分叉及端到端随机对照分开报告 |
+
+**交付决定。** 保持现有默认值。先完成 M1 与 M2 的负例和双路径权限预检，再用 M3 检验同一证据下两组能否进行可比行动。后续在此追加真实快照、协议偏离、逐对结果、未知项及是否继续的依据。子研究回传和压缩后连续性仍属[延后事项](../../deferred-research-todos.md)，本批未改变其状态。
+
+### 7.1 Goal 启动与工程协议（2026-12-20）
+
+- 用户授权：管理 Agents，以最新可核实 frontier-evolution-fixes 创建独立 codex 分支；真实 S、B/C、U 和条件 R，每次独立任务运行合计 USD 200，父子/ADAPT/失败/预热/在途全部计入。授权不是正结果保证；负结果和合理不使用保留。Goal 已创建且保持 active。
+- 基线：远端 fetch 的 FETCH_HEAD 与本地分支均为 `fcfef53b4c70f5d035280cfd3c66dbbef973d413`。实现目录 `D:/agent/.codex/worktrees/v015-acl-demo`，分支 `codex/v015-acl-demo`。复用其他工作树已有 M1/M2 修改，原工作树保留。
+- 唯一动态验收记录：本文件 §7；完整设计包迁入本分支，旧目录仅作历史来源，不能并行追加新批验收。06 附录是历史快照。
+- 主命题维持执行方式差异及自主方法修订；任务改为八实例低维符号回归流，理由和迁移边界见 06 实施修订。当前实现自产结构模板和系数，不是下载的 SRBench。公式或常数修订不计 L4。任务是否适合仍须普通 S 实测。
+- 最小生命周期：公开数据进入当前 input；Agent 自选评估和方法；反射发布使用现有版本存储；Workflow/runTool 和原生调用读取同一工具；公开回执进入下一 input/既有 ADAPT；方法由 Agent 保留/修订/撤下。运行结束清理进程但保留证据，不增加强制审阅或强制创建。公开求值工具替代手工编写白名单表达式求值，不能提供诊断分支答案。
+- 先导协议：S 一次，八实例/40请求/1200秒；符合机会条件后 B/C 三对 BC、CB、BC，每臂八单元/40请求/900秒；U 三次各八实例/60请求/1800秒；实际自主修订满足条件才 R 两臂各四单元/12请求/300秒。45秒收尾，模型统一 AZ / glm-5.3-flash，设置在真实运行前冻结。S 方法不泄漏给独立 U。
+- 科学否定条件：只有公式求解无方法机会则不支持任务适用性；有方法但不执行/不采用则沿最早断点诊断；C 提前检查但重复决策不减少、质量退化或总成本上升则不支持净收益。人工方法仅标接线诊断，不能代替 S 发现。
+- 工程确定性缺口：Windows workspacePolicy 不能阻止任意 Python 读取宿主文件；改用 Linux bwrap 两层边界，可信 Pi 与 Agent Python 分开，关闭 Pi 原生任意 shell/file 工具，保留受限 harness 工具。该隔离是评测完整性前提，不计自进化贡献。
+- 费用缺口：只读核验已确认模型存在及公开 ratio，但实际凭据 group、svip/vip 倍率、cache-write 和模型限额未公开。条件计算 group1 输入0.4/M、输出1.4/M、缓存读取0.115/M，不能当作已核实价格。详见 [价格报告](../../reports/v015-provider-pricing.md)。真实付费暂未启动；不能把未知费率填成0或把公开最大 group ratio 当总上界。
+- 预算机制：所有请求共用代理，按完整上下文及最大输出冻结价格做每请求最坏预留；失败/未知不释放预留，实际 usage 与预留分开报告。该机制在价格和模型上界未核实前不构成可接受的真实 USD 停止器。
+
+持续清单：
+
+- [x] 核实基线、新分支、保留其他工作并分配开发职责。
+- [x] M1 共用事实投影与 M2a 逐次 Workflow 工具尝试；公开请求钩子离线检查。
+- [x] 快速任务生成/公开求值与拟合/外部隐藏评分；公共模块与生成器单源拆分。
+- [x] AZ 只读价格/模型/凭据可用性核验，明确无法核实的费用边界。
+- [ ] M3 冻结快照实际加载、受控发布回读、双路径预检、实际 Pi 隔离接线验收。
+- [ ] 真实 provider 请求身份和金额停止器验收。
+- [ ] S、符合条件的 B/C、独立 U、条件 R；语义独立复核和四层结论。
+- [ ] 最终提交、推送及交付记录。
+
+### 7.2 首批工程验收与保留断点
+
+代码切片：`ada625c` 为 M1/M2；`c10e925` 为合成任务、Linux 隔离、冻结 S/U driver 和机械 audit。全部为独立开发分支提交，未合并默认。
+
+| 检查 | 实际结果 | 证据边界 |
+|---|---|---|
+| Node M1/M2 定向四文件 | 17/17，通过，22.77 秒 | 计划/提交者/客观回执分开；真实安装 Pi 的发送前钩子；逐次工具身份/失败/截断；独立 Host 参数与结果对齐。无外部 provider |
+| Windows SR 与隔离套件 | 29 passed、3 skipped，3.02 秒 | 28 项任务/评分及1项隔离拒绝；真正 Linux 边界在 Windows 跳过 |
+| Windows driver 离线子集 | 5 passed、2 deselected，67.38 秒 | 源码副本/冻结资产、未授权拒绝、预算保留、机械审计及不支持字段 |
+| WSL Linux 隔离 | 4/4 | 真实 bwrap、活跃网络/越界 symlink/隐藏文件/环境/只读公开数据、persistent Python 真实协议 |
+| WSL 实际 Pi 两题 | 1 passed、5 deselected，4.92 秒（后续预算字段适配后再次通过） | 本地脚本 SSE；禁用内建 shell/file，保留反射及提交；同一 Session 两题，不证明自主行为 |
+| WSL 原生/Workflow 双路径 | 1 passed，10.00 秒；`/opt/v015/driver-tests5/` | 两侧真实调用成功，比较 valid/nmse/mse/complexity/points/split。未完成所有政策与额度条件的通用等价证明 |
+| 核心边界检查 | 通过，66 core files、3 integrations、3 artifacts | 架构边界，不代表方法采用 |
+
+真实断点与单因素修复：首次外层只读 agent 配置无法创建 Pi settings 锁→只允许可信配置目录写，inner 仍不可见；inner 只挂 kernel 导致运行时 `--check` 失败→精确增加同级可信 runtime.py；runtime 缺 `type:module`→保留根 package.json；缺 TypeScript→安装锁定 5.9.3；原生动态工具需 `{args:...}` 包装→预检使用真实包装，不把工具报错当成功。失败轨迹保留在 `/opt/v015/pytest-closeout-01/02/03/` 和 `/opt/v015/driver-tests*/`，不是删除失败再报通过。
+
+工程审查另修：未知缓存价格不再默认当输入价；拒绝多输出 n>1 和未计价字段；runtime 实际源码须与 snapshot 匹配；未支持温度/种子不能静默写成固定参数；future 实例逐次公开；异常/未提交/隐藏评分未完成不标 finished。Pi 实际正常发送的 reasoning_effort/store 作为明确允许字段保留，隐藏推理正文不作研究证据。
+
+目前未验证：外部 provider hook→转发→响应唯一关联；AZ 费用上界和实际账单；真实普通运行中的 O/D/P/X/T/F/R/X2；完整 B/C 调度与条件 R；内外 Python 依赖冻结和所有权限/额度的实验预检。脚本双路径仅覆盖共同工具参数与输出，不能代替这些条件。
+
+| 四层 | 当前结论 |
+|---|---|
+| 功能正确 | 已述离线与 Linux 检查通过；剩余范围单列 |
+| 全链路可达 | 本地脚本 SSE / 实际 Pi 局部通过；真实 AZ 链路未验证 |
+| 自主采用 | 未验证，无真实模型任务运行，不从脚本发现倒推自主发现 |
+| 净收益 | 未验证，无真实 B/C、U 或 R 对照。评分CPU快不代表模型总延迟快 |
+
+模型付费请求数为 0；模型支出为 USD 0（没有请求）；未来真实运行费用仍未知，不把“预留上界”称作账单。工程安装与管理 Agent 开销未由该实验代理计费，不能称测得全项目开发成本。决定：保留实验分支，继续可独立完成的工程，真实付费等待完整 AZ 费率/限额证据，不提升默认、不制造 V2。B/C/D 延后事项仍开放。

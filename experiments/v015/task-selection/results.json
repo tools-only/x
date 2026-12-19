@@ -1,0 +1,81 @@
+{
+  "scope": "CPU evaluator only; known formulas/templates; no agent; no search or provider timing",
+  "source": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python/main/generate/src/FeynmanEquations.csv",
+  "environment": {
+    "os": "Windows-11-10.0.22631-SP0",
+    "python": "3.12.7",
+    "numpy": "1.26.4",
+    "scipy": "1.13.1"
+  },
+  "formula_scores": [
+    {
+      "id": "I.6.2a",
+      "formula": "exp(-theta**2/2)/sqrt(2*pi)",
+      "points": 4096,
+      "median_ms": 0.040899998566601425,
+      "p95_ms": 0.06702000082441371
+    },
+    {
+      "id": "I.12.1",
+      "formula": "mu*Nn",
+      "points": 4096,
+      "median_ms": 0.013900000340072438,
+      "p95_ms": 0.017799997476686258
+    },
+    {
+      "id": "I.14.3",
+      "formula": "m*g*z",
+      "points": 4096,
+      "median_ms": 0.017700000171316788,
+      "p95_ms": 0.02853999885701338
+    },
+    {
+      "id": "I.14.4",
+      "formula": "1/2*k_spring*x**2",
+      "points": 4096,
+      "median_ms": 0.019800001609837636,
+      "p95_ms": 0.02519999925425509
+    },
+    {
+      "id": "I.18.12",
+      "formula": "r*F*sin(theta)",
+      "points": 4096,
+      "median_ms": 0.03989999822806567,
+      "p95_ms": 0.0479100008305977
+    },
+    {
+      "id": "I.25.13",
+      "formula": "q/C",
+      "points": 4096,
+      "median_ms": 0.018999999156221747,
+      "p95_ms": 0.02570999931776895
+    }
+  ],
+  "fixed_template_fit": {
+    "points": 512,
+    "parameters": 3,
+    "repeats": 30,
+    "median_ms": 1.4489999994111713,
+    "p95_ms": 1.9685200006279044,
+    "nfev": 6
+  },
+  "method_counterexamples": {
+    "diagonal_mse": 0.0,
+    "independent_mse": 5.551709272423587,
+    "positive_log_coefficients": [
+      1.9626155733547193e-17,
+      1.0000000000000009,
+      1.0000000000000002
+    ],
+    "signed_log_eligible_fraction": 0.2578125
+  },
+  "subprocess_start_import_fit_seconds": [
+    0.8133662000000186,
+    0.7739844000025187,
+    0.680517199998576,
+    0.6588273999986995,
+    0.6426730999992287,
+    0.7093524000010802,
+    0.6190729000009014
+  ]
+}
