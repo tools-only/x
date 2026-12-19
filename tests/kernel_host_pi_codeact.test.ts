@@ -1,10 +1,11 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
+import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/host_pi_tool_time.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -293,6 +294,44 @@ test("exportToolsDir mirrors active L1 tools and updates on retire", async () =>
   // retire removes the mirror (allowRetireAnyKind)
   const { tools: tools2 } = tools ? { tools } : { tools };
   void tools2;
+});
+
+test("tool waits use interval union and preserve missing durations", () => {
+  assert.deepEqual(summarizeToolWaits([
+    { tool: "bash", start_ms: 1000, end_ms: 41000 },
+    { tool: "python", start_ms: 11000, end_ms: 31000 },
+    { tool: "bash", start_ms: 50000, end_ms: 60000 },
+    { tool: "bash", elapsed_ms: 5000 },
+  ], 1), { task_tool_wall_s: 50, last_tool: { tool: "bash", elapsed_s: 10 },
+    pending_tools: 1, unknown_duration_tools: 1 });
+});
+
+test("tool wait facts reach the next TASK prompt and reset at the next input", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-waits-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, commands } = makeHost({ root, workspaceRoot });
+  writeInput(root, 1);
+  await commands.get("_cognitive_sync").handler("1");
+  await hooks.get("tool_execution_start")({ toolCallId: "wait1", toolName: "bash", args: { command: "true" } });
+  const pendingPrompt = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(pendingPrompt.systemPrompt, /pending_tools=1/);
+  await hooks.get("tool_execution_end")({ toolCallId: "wait1", toolName: "bash", isError: false, result: {} });
+  const nextPrompt = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(nextPrompt.systemPrompt, /task_tool_wall_s=\d+; last_tool_s=bash:\d+; pending_tools=0; unknown_duration_tools=0/);
+  const event = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+    .find((entry: any) => entry.type === "tool" && entry.call_id === "wait1");
+  assert.equal(event.input_sequence, 1);
+  assert.ok(Number.isFinite(event.start_ms) && event.end_ms >= event.start_ms);
+  await hooks.get("tool_execution_end")({ toolCallId: "missing", toolName: "bash", isError: true, result: {} });
+  const missingPrompt = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(missingPrompt.systemPrompt, /unknown_duration_tools=1/);
+  await hooks.get("tool_execution_start")({ toolCallId: "old", toolName: "bash", args: {} });
+  writeInput(root, 2);
+  await commands.get("_cognitive_sync").handler("2");
+  await hooks.get("tool_execution_end")({ toolCallId: "old", toolName: "bash", isError: false, result: {} });
+  const resetPrompt = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(resetPrompt.systemPrompt, /task_tool_wall_s=0; last_tool_s=unknown; pending_tools=0; unknown_duration_tools=0/);
 });
 
 test("before_agent_start self-view and updated tool descriptions", async () => {
@@ -964,6 +1003,10 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
     writeInput(root, 2 * unit - 1, { target: "x.py" });
     await host.commands.get("_cognitive_sync").handler(String(2 * unit - 1));
     await host.hooks.get("message_end")?.({ message: { role: "assistant", usage: { totalTokens: 100 + unit } } });
+    if (unit === 4) {
+      await host.hooks.get("tool_execution_start")({ toolCallId: "unit4-bash", toolName: "bash", args: { command: "true" } });
+      await host.hooks.get("tool_execution_end")({ toolCallId: "unit4-bash", toolName: "bash", isError: false, result: {} });
+    }
     const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
     assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
     writeReceipt(root, 2 * unit, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, status: "executed", valid: true, improved: improve(unit), score: improve(unit) ? 10 + unit : 5,
@@ -994,6 +1037,9 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   assert.ok("recent_failures_and_checks" in json && "workspace_delta" in json, JSON.stringify(Object.keys(json)));
   const unit4Eng = captured.map(c => JSON.parse(c.text)).find(c => c.reflect_track === "engineering_l1_l3" && c.latest_receipt?.hypothesis === "unit four hypothesis");
   assert.ok(unit4Eng, `engineering milestone dossier must carry the receipt's hypothesis: ${JSON.stringify(captured.map(c => JSON.parse(c.text).latest_receipt))}`);
+  assert.equal(unit4Eng.cadence_and_budget.last_task_tool_calls, 1);
+  assert.equal(unit4Eng.cadence_and_budget.last_task_tool_wall_s, 0);
+  assert.equal(unit4Eng.cadence_and_budget.unknown_duration_tools, 0);
   const lr = unit4Eng.latest_receipt;
   assert.equal(lr.iter, 4, `latest_receipt.iter must be the settled unit index without an extra +1: ${JSON.stringify(lr)}`);
   assert.equal(lr.sha8, "abcdef01", JSON.stringify(lr));

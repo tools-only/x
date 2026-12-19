@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
+import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, dirname, relative, resolve, sep } from "node:path";
@@ -519,6 +520,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
   };
   let toolCallsThisUnit = 0;
+  let unitToolWaits: ToolWait[] = [];
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
   let nestedCallsThisUnit = 0;
@@ -587,8 +589,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : String(Math.max(0, status.budgets.maxModelCalls - status.modelCalls));
     const wallLeft = status.budgets.maxWallMs === undefined ? "unbounded"
       : String(Math.max(0, Math.ceil((status.budgets.maxWallMs - status.elapsedMs) / 1000)));
+    const pending = [...runningTools.values()].filter(call => call.task && call.inputSequence === lastTaskSequence).length;
+    const waits = summarizeToolWaits(unitToolWaits, pending);
+    const lastTool = waits.last_tool ? `${waits.last_tool.tool}:${waits.last_tool.elapsed_s}` : "unknown";
     return ["[Unit Economics]",
-      `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`].join("\n");
+      `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`,
+      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`].join("\n");
   };
   const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
     const target = guardRead(rawPath);
@@ -765,14 +771,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (total !== undefined) return total;
     return (pick("input", "input_tokens", "prompt_tokens") ?? 0) + (pick("output", "output_tokens", "completion_tokens") ?? 0);
   };
-  const runningTools = new Map<string, { started: number; args: unknown; version?: number }>();
+  const runningTools = new Map<string, { started: number; args: unknown; version?: number; inputSequence: number; task: boolean }>();
   pi.on("tool_execution_start", event => {
-    runningTools.set(event.toolCallId, { started: Date.now(), args: event.args, version: components.current("tool", event.toolName)?.version });
+    runningTools.set(event.toolCallId, { started: Date.now(), args: event.args,
+      version: components.current("tool", event.toolName)?.version,
+      inputSequence: lastTaskSequence, task: !evolutionController });
   });
   pi.on("tool_execution_end", event => {
     const started = runningTools.get(event.toolCallId);
     runningTools.delete(event.toolCallId);
+    const endedAt = Date.now();
     const toolOk = !event.isError && !event.result?.isError;
+    if (!evolutionController && event.toolName !== options.submission.name
+      && (!started || (started.task && started.inputSequence === lastTaskSequence))) {
+      unitToolWaits.push({ tool: event.toolName, start_ms: started?.started ?? null, end_ms: endedAt });
+    }
     // B (execution): a tool call made in a unit a non-default workflow prepared is attributable to
     // that frozen workflow identity. The experiment id is the one pinned when the unit started,
     // never one inferred from a later file read.
@@ -785,7 +798,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     recordProcess({ type: "tool", tool: event.toolName, call_id: event.toolCallId,
       args: started?.args, result: event.result, ok: toolOk,
       component_version: started?.version,
-      elapsed_ms: started ? Date.now() - started.started : null,
+      elapsed_ms: started ? Math.max(0, endedAt - started.started) : null,
+      start_ms: started?.started ?? null, end_ms: started ? endedAt : null,
+      input_sequence: started?.inputSequence ?? lastTaskSequence,
       // Slice 3 (compact dossier): bounded arg hash + error text so unit_friction can be
       // rebuilt without retaining full tool args/results in the process stream read.
       arg_key: started
@@ -1070,8 +1085,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         // (previously `>= boundary.sequence` excluded them all).
         const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
         const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
-        const tools = processEvents.filter(event => event.type === "tool"
-          && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput);
+        const tools = processEvents.filter(event => event.type === "tool" && event.actor === "task"
+          && event.tool !== options.submission.name
+          && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput
+          && (event.input_sequence === undefined || event.input_sequence === receiptInput));
+        const toolTime = summarizeToolWaits(tools);
         const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
         for (const event of tools) {
           const name = String(event.tool ?? "unknown");
@@ -1081,7 +1099,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (!event.ok) entry.failures++;
           byTool.set(name, entry);
         }
-        return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })) };
+        return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })), ...toolTime };
       })();
       const lastEvalElapsed = (() => {
         const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
@@ -1749,6 +1767,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         lastTask = event.task ?? {};
         lastTaskSequence = sequence;
         toolCallsThisUnit = 0;
+        unitToolWaits = [];
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
         nestedCallsThisUnit = 0;
