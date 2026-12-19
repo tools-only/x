@@ -101,7 +101,7 @@ L4 的判据是 Agent 如何组织证据与检验。如果只创建了一个负�
 
 ## 4. Workflow 入口契约
 
-现有编译与执行位于 `packages/cognitive-harness/src/layered_orchestration_worker.ts`、`kernel/workflow_runtime.ts` 和 `kernel/kernel_runtime.ts`。下表为目标语义。编译入口与 Kernel 跳过逻辑已有实现，Host 对缺失钩子的继承和重复计数仍需修订。
+现有编译与执行位于 `packages/cognitive-harness/src/layered_orchestration_worker.ts`、`kernel/workflow_runtime.ts` 和 `kernel/kernel_runtime.ts`。下表为目标语义。编译入口与 Kernel 跳过逻辑已有实现；Host 对缺失钩子的继承和重复计数已在 `764a5ed` 修订，版本与单元摘要关联在 `e9f4f45` 加固；完整热更新调用契约仍待端到端验证。
 
 | 编译结果或运行结果 | TASK 行为 | 结算与计数 |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ L4 的判据是 Agent 如何组织证据与检验。如果只创建了一个负�
 
 **已实现的入口识别。** Worker 识别函数声明、变量绑定的箭头函数和函数表达式。类型检查使用全局 ABI 声明与补齐的参数类型，显式类型仍可保留。未知字段、非法枚举和错误的状态访问仍应报错。Kernel 调用 `compileWorkflow`，复用编译元数据。`optional: true` 的 `solveStep` 或缺失的 `afterSettle` 会提前返回 skipped，不产生 Kernel 成功调用。显式请求缺失的必需 `solveStep` 仍报错。热更新后复核源码身份与入口，Host 无需自行解析源码。
 
-**尚存的 Host 差异。** `host_pi.ts` 2120–2157 只读结算回调里的 `wfEvolve`，没有使用 Kernel 的 skipped 返回。2212–2215 据此计算 due，2278 仍会按组件存在记成功。缺失和异常应回到默认事件，正常执行后无请求则尊重自定义调度。Kernel 入口完成由 Kernel 计一次，Host 另记调度决定。不要用同一词描述调用成功、内部操作成功和任务行为改变。
+**Host 差异的实施状态。** 原始 `5cd671c8` 存在未消费 skipped、按组件存在重复计成功的问题；`764a5ed` 已改为 missing/error 回默认事件、正常执行但无请求则尊重自定义调度，Kernel 入口计数与 Host 调度记录分离。现有定向测试覆盖这些路径，不等于普通模型会自主使用。`e9f4f45` 进一步避免跨单元借用旧回执；完整热更新、外部提交去重及远端实际请求仍未验证。
 
 ### B2 当前实际执行了什么
 

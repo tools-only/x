@@ -235,6 +235,22 @@ node tools/check_core_boundaries.mjs
   - 全量 kernel 套件（24 文件）结果见下一条；`tests/test_frontier_cognitive_adapter.py` 14 例失败在翻转前基线 `764a5ed` 上原样复现（该文件经 `runtime.ts → host_serve.ts` 调用，不导入 `host_pi.ts`），属路径外既有失败。
 - 结论：默认配置即携带 `workflow_use` 反馈；CL-Bench 以显式 `legacy` 保持其文档化契约，回滚成本仍是一个词。四层证据等级不变（功能正确通过，采用与净收益未验证）。
 
+### 6.8 V0.1 收口：控制消费边界（2026-12-19，实施前协议）
+
+- 授权范围：本地代码核对、最小修复、免费诊断和文档同步。不干预远端 bc02df0 运行，不启动付费实验，不强制创建 Workflow/V2，不修改 cadence 或 ADAPT 轮数。
+- 确定性问题：在 e9f4f45 上通过普通 `reflect_component` 发布声明式 `policy.controls.allowConsult=false`，随后原生 `consult` 仍调用脚本 provider。新增负例在修复前失败：`explicit false must reject consult`，actual false / expected true。远端报告中的 allowConsult=true 并不复现此错误；本地反例是独立权限契约证据，不是远端收益解释。
+- 窄命题：在共享 consult 执行入口读取现有有效 controls，显式 false 在 provider 调用和单元次数消耗之前拒绝；撤下策略恢复原有许可；P4、carrier 和总预算约束不得被 true 绕过。
+- 选择与生命周期：复用既有控制状态与工具错误回执，不加 schema、worker、常驻提示或模型轮。拒绝结果直接返回当次调用，Agent 决定后续动作；策略撤下清除控制。执行守卫替代 Agent 自觉遵守布尔限制，不引入新的语义审批。最小一次修复仅此主因素；ADAPT 请求持久化另留诊断缺口，不同时扩建遥测。
+- 运行前协议：Windows / 本地 Node / 脚本 provider，基线 e9f4f45 加未提交测试；先负例红灯，再守卫修复，再 workflow tracking、Pi CodeAct、L3–L5 synergy、diagnostics 免费回归及 core boundaries。主要断言是被禁调用零 provider 请求、零额度消费、撤下后可调用；失败即修订。真实 provider、自主采用与净收益不在本次预算内，全部未验证。
+- 控制路径核对：`host_pi.ts` 的 effectiveMaxToolCalls 把 unitTurnBudget 限定在配置基数至两倍；单位是工具调用而非原生模型轮。`pi_algorithm.py` 的 apply_controls → select_parent_for_control → resolve_parent_path → sync_parent_to_workspace 消费父选择；输入同步发生在该次父选择之后，必须核对具体生效单元，不由绑定记录推断。phase 进入 before_agent_start 提示/WorldState，不等于执行强制验证。
+- 请求可见性：现有五时点测试在 modelRegistry.streamSimple 边界直接断言 workflow_use；这是脚本请求接线，不是远端 HTTP 输入证据。evolution_session.ts 记录 usage/tool 而未持久化完整请求，不能重建远端每轮实际上下文。两次 incomplete 的原因需完整调用序列、预算和结束记录；不预先归咎于六轮上限。
+- 远端待取证：实际源码快照及代理 timeout 补丁、Pi 版本和启动配置；V1 全文/哈希含 cadence；发布后的 public sequence、unit 与 review boundary 对照；父文件和工具限额实际生效证据；ADAPT 请求/结束原因及去重后的父子 usage。报告摘要不可替代原始日志，不要求为本次检查重启运行。
+- 关联 backlog：A 的执行边界、B/C 的子调用权限/父子成本、D 的反馈可见性相关；本地守卫与脚本请求断言均不能关闭其真实采用和连续性质量问题。
+
+- 实现结果：共享 consult 入口直接读取 `activePolicy?.controls ?? activeDeclaredControls`，显式 false 在计数与 provider 调用前拒绝。最初读取 ControlPlane 的方案未通过负例：其 ScientificControls 白名单不含 allowConsult；因此复用已保留的原始有效控制，不扩展通用状态协议。修复只增一个执行检查，撤下恢复沿用现有逻辑。
+- 免费回归结果：四文件 `kernel_workflow_use_tracking`、`kernel_host_pi_codeact`、`kernel_l3_l5_synergy`、`kernel_slice_a_diagnostics` 共 39/39 通过（42.6s）；core boundaries 通过（65 core files、2 integrations、3 artifacts）；git diff --check 通过。日志位于代码工作树 `closeout-tests.log`。新增负例先红后绿，覆盖拒绝零请求及撤下后首个调用仍有额度。未跑全量套件或新增真实 provider。
+- 四层交付：功能正确通过（限定上述诊断）；全链路仅本地脚本接线通过、远端未验证；自主采用未验证；净收益未验证。提交 `53a232479a299116dd5d5f145424a1da2684538d` 已与前序归属修复 `e9f4f45` 一起位于远端 `tools-only/workflow-unit-attribution`，并核对远端 HEAD；不回写远端运行，也不声称第一阶段真实 Workflow 再修改验收已完成。
+
 ### 6.7 单元归属与版本边界加固（2026-12-19，独立后续提交）
 
 - **真实机会与窄命题。** §6.3 的摘要原先取最后一次 `workflow_solve_step`，却只用组件名与 hash 找 `workflow_unit_outcome`、只用组件名找 `workflow_schedule`。同一个版本跨单元复用时，可能把旧回执当成新单元结果；热更新同名组件时可能把结算钩子版本写成准备版本。只加固事件关联，不改审阅时机或 Agent 调用路径；推翻条件是精确关联仍错配、现有五时点回归失败或引入常驻模型轮/提示。
