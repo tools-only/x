@@ -159,7 +159,7 @@ node tools/check_core_boundaries.mjs
 
 ## 5. 交付决定
 
-本次保留设计，未升级默认。先确认 Host 在缺失结算钩子时的调度与计数，再固定 B0，最后只比较反馈呈现。若 Agent 未创建方法，先核对当时是否有机会及实际可见接口。若已创建却未执行，先修分发。若执行但行为相同，查实际适用条件。若改变了行为却无收益，检查方法本身与机会成本。每次只改一个主因素。
+本次保留设计，未升级默认（2026-12-19 收口：`dossierMode` 默认已升级为 `compact_dual_track`，见 6.6；其余判断不变）。先确认 Host 在缺失结算钩子时的调度与计数，再固定 B0，最后只比较反馈呈现。若 Agent 未创建方法，先核对当时是否有机会及实际可见接口。若已创建却未执行，先修分发。若执行但行为相同，查实际适用条件。若改变了行为却无收益，检查方法本身与机会成本。每次只改一个主因素。
 
 待办 A–D 的关联和下一项检查见 [03 第 6 节](03-runtime-contracts.md)。当前不关闭任何待办。后续实际 run、不可变快照、协议偏离和升级决定均追加到本文。
 
@@ -218,3 +218,19 @@ node tools/check_core_boundaries.mjs
 - 未支持：真实模型是否会使用该行、使用后是否产生净收益。第 4 节表格是实施前快照，仍以本节的四层结论为准。
 - 下一可证伪检查：在固定快照中跑第 3.3 节的 3 对 AB/BA/AB 普通运行，先报真实单元与审阅机会分母，再看 `workflow_use` 行是否出现在真实请求中，以及是否出现"版本→材料→提交→回执"的独立行为差异。预算与停止规则见 3.2；未获经费前不得声称采用。
 - 关联待办：`docs/deferred-research-todos.md` 中 A（ARC 适配边界）与 D（上下文压缩连续性）与本节的版本冻结、替换式摘要相关；本次不改变其状态。
+
+### 6.6 默认打开（2026-12-19 收口）
+
+- 用户指示（2026-12-19）：核心特性若有配置开关则默认打开，然后提交。A1–A4 与 B 五时点本身无开关；唯一决定"反馈是否可见"的既有开关是 `PiHostOptions.dossierMode`，原先默认 `legacy`，使 `workflow_use` 行只在显式 compact 时出现。本次把默认翻为 `compact_dual_track`。
+- 改动：
+  - `packages/cognitive-harness/src/kernel/host_pi.ts:151-152` 注释、`1112-1113` 分派条件改为 `options.dossierMode !== "legacy"`；`legacy` 保留为显式回滚值（一个词）。
+  - `integrations/continual_learning_bench/extension.ts:44-47` 显式固定 `dossierMode: "legacy"`，其 `adapt_prompt.md` 与既有断言保持不变；Frontier 继续显式 `compact_dual_track`。
+  - `tests/kernel_host_pi_codeact.test.ts` 两处断言 legacy 投影的用例显式传 `dossierMode: "legacy"`（其余四处本已 compact）。
+  - `docs/plans/2026-12-18-slice3-dual-track-projection-and-prompts-guide.md` 第 2 条红线与"放弃与恢复"按新默认更新。
+- 回归（本机 Windows，免费用检查）：
+  - `node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts` → 22/22 通过（18.4s）。
+  - `... tests/clbench_extension.test.ts tests/kernel_l3_l5_synergy.test.ts tests/kernel_workflow_use_tracking.test.ts tests/kernel_slice_a_diagnostics.test.ts` → 43/43 通过（36.7s）。
+  - `PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests/test_frontier_cognitive_pi.py -q` → 14 passed（106.3s）。
+  - `node tools/check_core_boundaries.mjs` → 通过（65 core files、2 integrations、3 single-source artifacts）。
+  - 全量 kernel 套件（24 文件）结果见下一条；`tests/test_frontier_cognitive_adapter.py` 14 例失败在翻转前基线 `764a5ed` 上原样复现（该文件经 `runtime.ts → host_serve.ts` 调用，不导入 `host_pi.ts`），属路径外既有失败。
+- 结论：默认配置即携带 `workflow_use` 反馈；CL-Bench 以显式 `legacy` 保持其文档化契约，回滚成本仍是一个词。四层证据等级不变（功能正确通过，采用与净收益未验证）。
