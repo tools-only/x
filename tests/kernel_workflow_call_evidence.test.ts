@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { installPiHost } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+
+// Public Host seam, real Python subprocess + workflow worker; no provider calls.
+function host() {
+  const root = mkdtempSync(join(tmpdir(), "workflow-call-evidence-"));
+  const tools = new Map<string, any>(), hooks = new Map<string, any>(), commands = new Map<string, any>();
+  installPiHost({ registerTool: (x: any) => tools.set(x.name, x), on: (n: string, f: any) => hooks.set(n, f),
+    registerCommand: (n: string, x: any) => commands.set(n, x) } as any, {
+    root, adapter: {
+      domainId: "call_evidence_test", describe: () => ({ taskPrompt: "inspect public input", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {},
+        defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 8 } }),
+      onInput: (raw: any) => [{ unitId: raw.iteration, actor: "system", kind: "input", payload: raw }],
+      onReceipt: (raw: any) => [{ unitId: raw.iteration, actor: "system", kind: "receipt", payload: raw }],
+      closeUnit: (raw: any) => ({ unitId: raw.iteration, valid: false, done: false, failures: 1, provenance: "evaluator", summary: "settled" }),
+    } as any,
+    prime: [true, true, true, true], evolutionEnabled: true,
+    workspacePolicy: { workspaceRoot: root, enableWorkTool: false, enablePythonTool: false },
+    submission: { name: "submit_candidate", detailsKey: "candidate" },
+  });
+  const events = (file = "process-evidence.jsonl") => readFileSync(join(root, file), "utf8").trim().split(/\r?\n/).filter(Boolean).map(x => JSON.parse(x));
+  const sync = async (event: any) => {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify(event) + "\n");
+    await commands.get("_cognitive_sync").handler(String(event.sequence));
+  };
+  const define = async (kind: string, name: string, body: string, op = "define") => {
+    const r = await tools.get("reflect_component").execute(`define-${name}`, { op, kind, name, body });
+    assert.equal(Boolean(r.isError), false, JSON.stringify(r));
+  };
+  return { root, tools, hooks, commands, events, sync, define };
+}
+const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+const workflow = (calls: string, after = "") => `// workflow-ts-v1\nexport async function solveStep(ctx) { ${calls}; return {ok:true}; }\n${after}`;
+
+// Publication of executable orchestration is restricted to ADAPT, as in production.
+async function publish(h: ReturnType<typeof host>, body: string) {
+  await h.sync({ sequence: 1, type: "input", task: { iteration: 1 } });
+  const sub = await h.tools.get("submit_candidate").execute("sub", { action: { answer: "v" } });
+  await h.sync({ sequence: 2, type: "receipt", receipt: { iteration: 1, action_id: sub.details.action_id, status: "rejected", valid: false, episode_complete: true } });
+  let step = 0;
+  await h.commands.get("_cognitive_adapt").handler("", { model: { id: "scripted", provider: "mock" }, thinkingLevel: "off",
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "toolUse", usage: {}, content: [{ type: "toolCall", id: `publish-${++step}`,
+      name: step === 1 ? "reflect_component" : "finish_evolution", arguments: step === 1
+        ? { op: "define", kind: "orchestration", name: "evidence_workflow", body }
+        : { decision: "evolved", note: "published" } }] }) }) } });
+  assert.ok(h.events("evolution.jsonl").some(e => e.name === "reflect_component" && e.ok), "ADAPT must successfully publish");
+}
+
+test("per-attempt identity, normalized canonical args, errors, bounds and single bound-use accounting", async () => {
+  const h = host();
+  await h.define("tool", "echo_probe", "def echo_probe(args):\n    return args\n");
+  await h.define("tool", "fail_probe", "def fail_probe(args):\n    raise ValueError('expected failure')\n");
+  await publish(h, workflow(`
+    await ctx.runTool('echo_probe', {z:[{b:2,a:1},3],a:0});
+    await ctx.runTool('echo_probe', {a:0,z:[{a:1,b:2},3]});
+    await ctx.runTool('echo_probe', [1,2] as unknown as Record<string, unknown>);
+    await ctx.runTool('echo_probe', {long:'x'.repeat(700)});
+    await ctx.runTool('missing_probe', {});
+    await ctx.runTool('fail_probe', {})`, "export async function afterSettle(outcome, ctx) { return await ctx.runTool('echo_probe', {settled:true}); }"));
+  await h.sync({ sequence: 3, type: "input", task: { iteration: 2 } });
+  const calls = h.events().filter(e => e.type === "workflow_tool_call");
+  assert.equal(calls.length, 12);
+  const ends = calls.filter(e => e.phase === "complete");
+  assert.deepEqual(ends.map(e => e.op_index), [1,2,3,4,5,6]);
+  for (const end of ends) {
+    const start = calls.find(e => e.op_index === end.op_index && e.phase === "start");
+    for (const key of ["run_id","process_instance","component","version","hash","input_sequence","workflow_call","tool","tool_version","tool_hash","args_sha256","start_ms"]) assert.deepEqual(end[key], start[key]);
+    assert.match(end.process_instance, /^[0-9a-f-]{36}$/);
+    assert.equal(start.ok, null); assert.equal(start.end_ms, null); assert.equal(start.result_sha256, null);
+    assert.equal(end.input_sequence, 3); assert.equal(end.workflow_call, 1);
+    assert.ok(end.end_ms >= end.start_ms); assert.match(end.hash, /^[a-f0-9]{64}$/);
+    assert.match(end.result_sha256, /^[a-f0-9]{64}$/);
+    assert.ok(end.summary.length <= 300); assert.ok(end.args_summary.length <= 300);
+  }
+  assert.equal(ends[0].args_sha256, digest('{"a":0,"z":[{"a":1,"b":2},3]}'));
+  assert.equal(ends[0].args_sha256, ends[1].args_sha256);
+  assert.equal(ends[0].result_sha256, ends[1].result_sha256);
+  assert.equal(ends[2].args_summary, "{}"); assert.equal(ends[2].result_sha256, digest("{}"));
+  assert.equal(ends[3].args_truncated, true); assert.equal(ends[3].result_truncated, true);
+  assert.equal(ends[4].ok, false); assert.equal(ends[4].tool_hash, null); assert.match(ends[4].error, /unavailable/);
+  assert.equal(ends[5].ok, false); assert.match(ends[5].error, /expected failure/);
+  const uses = h.events("events.jsonl").filter(e => e.kind === "bound_use" && e.payload.via === "workflow_step");
+  assert.equal(uses.length, 5); assert.equal(uses.filter(e => e.payload.ok).length, 4);
+  const sub = await h.tools.get("submit_candidate").execute("sub-two", { action: { answer: "v" } });
+  await h.sync({ sequence: 4, type: "receipt", receipt: { iteration: 2, action_id: sub.details.action_id, status: "rejected", valid: false, episode_complete: true } });
+  assert.equal(h.events().filter(e => e.type === "workflow_tool_call").length, 12, "afterSettle calls do not enter preparation evidence");
+  assert.ok(h.events().some(e => e.type === "workflow_schedule" && e.after_settle === "executed"));
+  await h.define("tool", "echo_probe", "def echo_probe(args):\n    return {'new': True}\n", "redefine");
+  await h.sync({ sequence: 5, type: "input", task: { iteration: 3 } });
+  const next = h.events().find(e => e.type === "workflow_tool_call" && e.input_sequence === 5 && e.phase === "complete");
+  assert.equal(next.op_index, 1); assert.equal(next.tool_version, ends[0].tool_version + 1);
+  assert.notEqual(next.tool_hash, ends[0].tool_hash);
+  assert.equal(h.events().find(e => e.type === "workflow_tool_call" && e.phase === "complete").tool_hash, ends[0].tool_hash);
+  await h.hooks.get("session_shutdown")({});
+});
+
+test("dual-path preflight: independent hosts yield identical read-only arguments and results", async () => {
+  const automatic = host(), native = host();
+  for (const h of [automatic, native]) await h.define("tool", "echo_probe", "def echo_probe(args):\n    return args\n");
+  await publish(automatic, workflow("await ctx.runTool('echo_probe', {nested:{z:2,a:1},list:[2,1]})"));
+  await automatic.sync({ sequence: 3, type: "input", task: { iteration: 2 } });
+  const event = automatic.events().find(e => e.type === "workflow_tool_call" && e.phase === "complete");
+  const reply = await native.tools.get("echo_probe").execute("native", { args: { nested: { z:2, a:1 }, list:[2,1] } });
+  assert.equal(Boolean(reply.isError), false, JSON.stringify(reply));
+  const value = JSON.parse(reply.content[0].text);
+  assert.deepEqual(value, JSON.parse(event.args_summary));
+  assert.deepEqual(value, JSON.parse(event.summary));
+  assert.equal(event.result_sha256, event.args_sha256);
+  const denyPolicy = '// loop-policy-ts-v1\nexport function initialState(){return null;}\nexport function reduce(_event,state,_view){return {state,policy:{use:{tools:{componentAllow:[]}},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:1},controls:{}}};}';
+  await publish(native, denyPolicy);
+  const denied = await native.tools.get("echo_probe").execute("denied", { args: { nested: { z:2, a:1 }, list:[2,1] } });
+  assert.equal(Boolean(denied.isError), true, "policy-denied native path makes this pair non-comparable");
+  assert.match(denied.content[0].text, /not selected by the active policy/);
+  assert.equal(event.ok, true, "workflow evidence must not conceal the path-policy mismatch");
+  // The existing verification guard exposes a genuine path difference: native calls
+  // consume local-verification accounting, automatic preparation does not.
+  await automatic.define("orchestration", "evidence_workflow", "", "retire");
+  for (const h of [automatic, native]) await h.define("orchestration", "verify_policy", JSON.stringify({ policy: { controls: { verifyBeforeSubmit: true } } }));
+  const verification = await native.tools.get("echo_probe").execute("native-verify", { args: { nested: { z:2, a:1 }, list:[2,1] } });
+  assert.equal(Boolean(verification.isError), false);
+  const automaticSubmit = await automatic.tools.get("submit_candidate").execute("auto-submit", { action: { answer: "v" } });
+  const nativeSubmit = await native.tools.get("submit_candidate").execute("native-submit", { action: { answer: "v" } });
+  assert.equal(Boolean(automaticSubmit.isError), true, "preparation does not bypass submission verification");
+  assert.equal(Boolean(nativeSubmit.isError), false, "native verification keeps its existing accounting");
+  for (const h of [automatic, native]) await h.define("orchestration", "verify_policy", JSON.stringify({ policy: { controls: {} } }), "redefine");
+  for (const h of [automatic, native]) await h.hooks.get("session_shutdown")({});
+});

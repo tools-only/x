@@ -157,7 +157,7 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
   await commands.get("_cognitive_sync").handler("5");
   const start3 = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
   assert.match(start3.systemPrompt, /\[Recent Experiment Outcomes\]/);
-  assert.match(start3.systemPrompt, /exp@2 \[resolved valid score=96\.5 eval=15s\]/);
+  assert.match(start3.systemPrompt, /exp@2 \[resolved\] plan:.*; submitter:.*; receipt:executed valid score=96\.5 eval=15s/);
 
   // Trigger strategy ADAPT via duplicate receipts and verify dossier carries recent_experiments
   const sub3 = await tools.get("submit_candidate").execute("s3", { action: { answer: "v2" } });
@@ -180,7 +180,7 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
   }));
   assert.equal(capturedDossier.reflect_track, "strategy_l4_l5");
   assert.ok(Array.isArray(capturedDossier.l4_and_continuity?.recent_experiments));
-  assert.match(capturedDossier.l4_and_continuity.recent_experiments[0], /exp@2 \[resolved valid score=96\.5/);
+  assert.match(capturedDossier.l4_and_continuity.recent_experiments[0], /exp@2 \[resolved\] plan:.*; submitter:.*; receipt:executed valid score=96\.5/);
 });
 
 test("B1: Pinned Next Experiment expires after ttl unsubmitted unknown receipts", async () => {

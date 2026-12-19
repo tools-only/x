@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -151,6 +151,9 @@ export type PiHostOptions = {
   wiredControlKeys?: readonly string[];
   /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
   dossierMode?: "legacy" | "compact_dual_track";
+  /** Local public-request evidence only. Does not alter provider payloads or agent inputs. */
+  experimentAudit?: boolean;
+  experimentRunId?: string;
   /** Optional per-track review prompts keyed by reflect track. */
   reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
   scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
@@ -212,6 +215,8 @@ function toolText(result: unknown): string {
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const root = options.root;
+  const processInstance = randomUUID();
+  const experimentRunId = options.experimentRunId ?? createHash("sha256").update(resolve(root)).digest("hex");
   const ADAPT_PROMPT = options.reviewPrompt;
   const workRoot = resolve(root, "work");
   mkdirSync(workRoot, { recursive: true });
@@ -760,6 +765,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
+  if (options.experimentAudit) {
+    let requestSequence = 0;
+    pi.on("before_provider_request", event => {
+      // Provider payloads are JSON values. Retain the public request surface, not
+      // opaque thought/signature blocks or transport credentials. Never mutate it.
+      const publicValue = (value: any): any => {
+        if (Array.isArray(value)) return value.filter(part => !part || typeof part !== "object"
+          || !["thinking", "redacted_thinking", "reasoning", "reasoning_content", "analysis"].includes(part.type)).map(publicValue);
+        if (value !== null && typeof value === "object") return Object.fromEntries(
+          Object.entries(value).filter(([key]) => !/^(authorization|headers|api[_-]?key|access[_-]?token|signature|thought_?signature|thinking_?signature|encrypted_content|encrypted_reasoning|thinking|reasoning|reasoning_content|reasoning_details|analysis)$/i.test(key))
+            .map(([key, item]) => [key, publicValue(item)]));
+        return value;
+      };
+      const payload = event.payload as Record<string, unknown>;
+      const request = Object.fromEntries(["model", "messages", "system", "input", "instructions", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens", "stream"]
+        .filter(key => payload?.[key] !== undefined).map(key => [key, publicValue(payload[key])]));
+      writeFileSync(resolve(root, "task-requests.jsonl"), JSON.stringify({
+        run_id: experimentRunId, process_instance: processInstance, input_sequence: lastTaskSequence,
+        request_sequence: ++requestSequence, timestamp: Date.now(),
+        capture_scope: "Pi before_provider_request public payload; not proof of proxy forwarding",
+        request,
+      }) + "\n", { flag: "a", mode: 0o600 });
+      // undefined means Pi forwards the original payload unchanged.
+    });
+  }
   let controlSource: ReturnType<typeof components.current>;
   let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
   const consumedControlKeys = new Set<string>();
@@ -1909,6 +1939,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 if (name && !list.includes(name)) list.push(name);
               }
             };
+            let toolOpIndex = 0;
             try {
               const wfRes = await system.runWorkflow("solveStep", {
                 optional: true,
@@ -1928,15 +1959,56 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     return { ok: true, value: { staged: true } };
                   },
                   runTool: async ({ name, args }) => {
+                    // This counter belongs only to this solveStep preparation, not afterSettle.
+                    const opIndex = ++toolOpIndex;
                     const tool = components.current("tool", name);
+                    // RPC already normalizes args to the object actually sent to Python. Canonicalize
+                    // JSON values recursively without changing array order or retaining the TASK wrapper.
+                    const canonical = (value: any): string => Array.isArray(value)
+                      ? `[${value.map(canonical).join(",")}]`
+                      : value !== null && typeof value === "object"
+                        ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+                        : JSON.stringify(value);
+                    const argsJson = canonical(args);
+                    const identity = {
+                      type: "workflow_tool_call", entrypoint: "solveStep",
+                      run_id: experimentRunId, process_instance: processInstance,
+                      input_sequence: plan.inputSequence, workflow_call: plan.workflowCall,
+                      component: plan.component, version: plan.version, hash: plan.hash,
+                      op_index: opIndex, tool: name, tool_version: tool?.version ?? null,
+                      tool_hash: tool?.hash ?? null, start_ms: Date.now(),
+                      args_sha256: createHash("sha256").update(argsJson).digest("hex"),
+                      args_summary: argsJson.slice(0, 300), args_truncated: argsJson.length > 300,
+                    };
+                    // Append-only start/completion pair: an unmatched start means unknown, never success.
+                    recordProcess({ ...identity, phase: "start", end_ms: null, ok: null,
+                      result_sha256: null, truncated: argsJson.length > 300 });
+                    const complete = (reply: { ok: boolean; value?: unknown; error?: string }) => {
+                      const resultJson = canonical(reply.ok ? reply.value ?? null : { error: reply.error });
+                      const rendered = reply.ok ? JSON.stringify(reply.value ?? null) : `error: ${reply.error}`;
+                      recordProcess({ ...identity, phase: "complete", end_ms: Date.now(), ok: reply.ok,
+                        result_sha256: createHash("sha256").update(resultJson).digest("hex"),
+                        summary: rendered.slice(0, 300), result_truncated: rendered.length > 300,
+                        truncated: argsJson.length > 300 || rendered.length > 300,
+                        ...(reply.error ? { error: reply.error.slice(0, 300) } : {}) });
+                    };
                     if (!eligible(tool) || !tool) {
-                      plan.tools.push({ tool: name, ok: false, error: `tool unavailable: ${name}` });
-                      return { ok: false, error: `tool unavailable: ${name}` };
+                      const error = `tool unavailable: ${name}`;
+                      plan.tools.push({ tool: name, ok: false, error });
+                      complete({ ok: false, error });
+                      return { ok: false, error };
                     }
-                    const checked = !kernelEnabled()
-                      ? await pythonSubprocessInvoke(tool.name, tool.body, args)
-                      : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
-                        async () => ({ error: "host access disabled during workflow step" }))).result;
+                    let checked: { value?: unknown; error?: string };
+                    try {
+                      checked = !kernelEnabled()
+                        ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                        : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                          async () => ({ error: "host access disabled during workflow step" }))).result;
+                    } catch (error) {
+                      complete({ ok: false, error: error instanceof Error ? error.message : String(error) });
+                      throw error;
+                    }
+                    complete(checked.error ? { ok: false, error: String(checked.error) } : { ok: true, value: checked.value });
                     const errText = checked.error ? String(checked.error) : "";
                     components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
                     system.append([{
@@ -2942,9 +3014,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const recentExperimentsBlock = recentExpOutcomes.length
       ? [
           "[Recent Experiment Outcomes]",
-          ...recentExpOutcomes.map((o: Record<string, any>) =>
-            `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${String(o.test ?? "").slice(0, 90)}`
-          ),
+          ...recentExpOutcomes.map(formatExperimentOutcome),
         ].join("\n")
       : "";
     const workflowPlanBlock = activeWorkflowPlan && (

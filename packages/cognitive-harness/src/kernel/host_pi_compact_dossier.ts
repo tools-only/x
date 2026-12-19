@@ -241,6 +241,19 @@ export function crossTrackAlert(input: Record<string, any>): string | undefined 
   return facts.length ? facts.join(" ") : undefined;
 }
 
+export function formatExperimentOutcome(outcome: Record<string, any>): string {
+  const text = (value: unknown, size: number) => clip(String(value ?? "").replace(/\s+/g, " ").trim(), size) || "?";
+  const receipt = [outcome.receipt_status ?? "unknown",
+    outcome.valid === true ? "valid" : outcome.valid === false ? "invalid" : "validity unknown",
+    typeof outcome.score === "number" && Number.isFinite(outcome.score) ? `score=${outcome.score}` : "",
+    typeof outcome.eval_s === "number" && Number.isFinite(outcome.eval_s) ? `eval=${Math.round(outcome.eval_s)}s` : ""].filter(Boolean).join(" ");
+  const submitted = typeof outcome.submitted_hypothesis === "string" && outcome.submitted_hypothesis.trim()
+    ? outcome.submitted_hypothesis : "execution unconfirmed";
+  // Partition the budget: a long plan must never erase the submitter's contrary statement.
+  return `${text(outcome.id ?? "exp", 20)} [${text(outcome.status, 12)}] plan:${text(outcome.test, 25)}; submitter:${text(submitted, 25)}; receipt:${text(receipt, 45)}`;
+}
+
+
 export function buildCompactDossier(input: Record<string, any>): string {
   const passTrack: Track = input.passTrack;
   const limit = COMPACT_DOSSIER_LIMITS[passTrack];
@@ -465,9 +478,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         })
       : undefined;
     const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
-      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) =>
-          `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${clip(o.test ?? "", 90)}`
-        )
+      ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
       : undefined;
     dossier = {
       ...shared,
