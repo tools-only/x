@@ -7,7 +7,7 @@
 - prepare 复制源码快照、生成静态合成资产和 manifest，不调用模型。
 - run 在校验及付费准入后启动冻结源码 runner。当前 AZ 完整费用上界未知，真实付费仍阻断。
 - audit 只读重建日志，不调用模型、不自动裁定自主采用或因果收益。零运行输出不等于完成实验。
-- BC/R 付费入口明确拒绝：受控初始化和双路径预检尚未完成付费验收，不能换成 S 标签绕过。
+- BC 三对调度已实现；B/C 子臂须有 S 的实际公开方法包、独立资格审阅、冻结来源和双路径预检。当前无真实 S，故不具备正式启动条件。R 入口仍拒绝，不能换成 S 标签绕过。
 - 当前任务是有限模板及随机系数的合成先导，不是 SRBench 排名复现，不保证出现 L4/L5。
 
 ## 2. 无费用复现
@@ -118,7 +118,15 @@ python tools/v015_audit.py --manifest /path/to/new-batch/manifest.json --out /pa
 
 凭据仅由宿主环境变量 V015_AZ_API_KEY 提供，不写 spec、manifest、命令行、文档或日志。目前 AZ blocker 未解决，上述不是付费执行记录。
 
-U 必须 initial_components 为空，独立 Session，无受控方法、答案或组别提示。runner 仅执行 order[0]，一个 order 数组不代表三对 B/C或三次 U；独立运行使用新目录和独立预算。BC/R 在协议及入口验收完善前保持拒绝。
+U 必须 initial_components 为空，独立 Session，无受控方法、答案或组别提示。单运行 runner 仅执行 order[0]；三次 U 使用三个新目录和独立预算。正式 B/C 用批次入口，固定 BC、CB、BC，每臂独立运行与预算；方法包必须有 method_source=S、S_run_id、实际 active_versions 正文及 body_sha256、公开 evidence_refs、dual_path_precheck_refs 和独立 external_review。机制只校验引用与明确审阅，不自动裁定语义资格。
+
+~~~sh
+python tools/v015_batch.py prepare --spec /path/to/reviewed-bc-spec.json --out /path/to/new-bc-batch
+python tools/v015_batch.py run --batch /path/to/new-bc-batch/batch.json
+python tools/v015_batch.py audit --batch /path/to/new-bc-batch/batch.json --out /path/to/new-bc-batch/pairs.csv
+~~~
+
+批次 spec 需 mode=BC、method_package 路径、三个独立 pair_seeds 及共用 provider/runtime/价格/预算字段；方法来源包和两臂内容会复制并冻结。当前没有真实 S 方法包，以上不是可直接授权执行的样本。R 继续拒绝，等待真实自主修订和局部对照起点。
 
 ## 5. 输出和四层结论
 

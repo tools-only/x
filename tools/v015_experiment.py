@@ -17,6 +17,7 @@ def digest_files(root: Path, paths=None):
 
 def prepare(spec_path: Path, out: Path):
     from experiments.v015.symbolic_regression.task import prepare_assets
+    from integrations.v015.environment import collect_environment
     from integrations.frontier_engineering.pi_launcher import resolve_pi_cli
     spec = json.loads(spec_path.read_text(encoding='utf-8'))
     if out.exists() and any(out.iterdir()):
@@ -54,6 +55,7 @@ def prepare(spec_path: Path, out: Path):
         'worktree_diff':subprocess.check_output(['git','diff','--binary','HEAD'],cwd=REPO,text=True),
         'assets':assets, 'assets_files':digest_files(out/'assets'),
         "runtime_files":runtime_files,
+        "environment":collect_environment() if spec.get('runtime_root') else None,
         "prompt_digest":hashlib.sha256((snapshot/"integrations/v015/pi_extension.ts").read_bytes()).hexdigest(),
         "tool_hashes":{"sr_evaluate_factory":hashlib.sha256((snapshot/"integrations/v015/scorer.py").read_bytes()).hexdigest()},
         "scorer_digest":hashlib.sha256((snapshot/"experiments/v015/symbolic_regression/public_eval.py").read_bytes()).hexdigest(),
@@ -86,6 +88,10 @@ def paid_admission(manifest):
         raise ValueError('real provider execution is not authorized')
     if manifest.get('isolation_verified') is not True:
         raise ValueError('task/source/private isolation has not been verified')
+    if not manifest.get('environment'):
+        raise ValueError('selected outer/inner runtime environment was not frozen')
+    from integrations.v015.environment import verify_environment
+    verify_environment(manifest['environment'])
     validate_pricing(manifest.get('pricing') or {}, float(manifest.get('spend_cap',0)))
     pricing = manifest.get('pricing') or {}
     if pricing.get('model') != manifest.get('model'):

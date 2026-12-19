@@ -8,6 +8,9 @@ import shutil
 import time
 
 def run_session(manifest_path:Path, manifest:dict):
+    from integrations.v015.environment import verify_environment
+    if manifest.get('environment'):
+        verify_environment(manifest['environment'])
     from autoresearch_pi.pi_kernel import PiKernel
     from integrations.frontier_engineering.pi_launcher import resolve_pi_cli, pi_base_command, kill_process_group
     from integrations.v015.isolation import build_allowlist_command, write_python_wrapper, probe_python_isolation
@@ -118,6 +121,10 @@ def run_session(manifest_path:Path, manifest:dict):
             kill_process_group(kernel.process); kernel.close()
             (output/"pi-stderr.txt").write_text(kernel._stderr_tail,encoding="utf-8")
         proxy.stop()
+        hook_path=state/"task-requests.jsonl"
+        hooks=[json.loads(line) for line in hook_path.read_text(encoding="utf-8").splitlines() if line.strip()] if hook_path.exists() else []
+        for link in proxy.correlate_hook_requests(hooks):
+            append(output/"request-links.jsonl",{**link,"snapshot_scope":"closeout transport snapshot; in-flight response/stream completion and billed cost may remain unknown"})
         write(output/'cost.json',{'calls':proxy.calls,'reserved_upper_bound_usd':str(proxy.reserved_usd),'actual_billed_usd':None,'usage':proxy.usage,"usage_reconciliation":"unknown; usage may omit failed, cancelled or in-flight calls; reservations are never released",'pricing':pricing,'rejected':proxy.rejected})
         for request in proxy.forwarded_requests: append(output/'forwarded-requests.jsonl',request)
         try:

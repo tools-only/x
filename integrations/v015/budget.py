@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import threading
 from decimal import Decimal
 from typing import Any
 
 from integrations.frontier_engineering.eval_state import StreamingBudgetProxy
 from integrations.v015.public_evidence import public_evidence
+from integrations.v015.request_correlation import request_digest, CorrelatedConnection, correlate_requests
 
 
 def validate_pricing(pricing: dict[str, Any], cap_usd: float) -> Decimal:
@@ -45,6 +47,7 @@ class AmountBudgetProxy(StreamingBudgetProxy):
         self.reserved_usd = Decimal(0)
         self.pricing = pricing
         self.forwarded_requests: list[dict[str, Any]] = []
+        self._transport_lock=threading.Lock()
         super().__init__(*args, **kwargs)
 
     def _try_acquire(self) -> tuple[bool, str | None]:
@@ -81,6 +84,7 @@ class AmountBudgetProxy(StreamingBudgetProxy):
         if unsupported:
             raise ValueError('unpriced provider request fields: ' + ','.join(sorted(unsupported)))
         limit = int(self.pricing["max_output"])
+        hook_digest=request_digest(payload)
         for key in ("max_tokens", "max_completion_tokens"):
             if key in payload and int(payload[key]) > limit:
                 raise ValueError("request exceeds frozen output maximum")
@@ -88,8 +92,16 @@ class AmountBudgetProxy(StreamingBudgetProxy):
         payload["max_tokens"] = min(int(payload.get("max_tokens", limit)), limit)
         body = json.dumps(payload, ensure_ascii=False).encode()
         # Save public payload only; authorization headers never enter evidence.
-        import threading
-        self.forwarded_requests.append({"request_index": len(self.forwarded_requests) + 1,
-                                        "connection_thread":threading.get_ident(), "path": path, "payload": public_evidence(payload),
-                                        "response_link":'unknown; no unique provider response ID captured'})
-        return super()._open_upstream(method, path, headers, body)
+        with self._transport_lock:
+            index=len(self.forwarded_requests)+1
+            row={"request_index":index,"local_request_id":f"transport-{index}","connection_thread":threading.get_ident(),"path":path,"payload":public_evidence(payload),"hook_payload_sha256":hook_digest,"forwarded_payload_sha256":request_digest(payload),"response_state":"not_received","response_stream_completion":"unknown; body is not inspected by correlation"}
+            self.forwarded_requests.append(row)
+        try:
+            connection=super()._open_upstream(method,path,headers,body)
+        except BaseException as error:
+            with self._transport_lock: row.update(response_state="transport_open_error",response_error_type=type(error).__name__)
+            raise
+        return CorrelatedConnection(connection,row,self._transport_lock)
+
+    def correlate_hook_requests(self,hooks):
+        with self._transport_lock: return correlate_requests(hooks,list(self.forwarded_requests))

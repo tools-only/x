@@ -68,3 +68,13 @@ Pi also creates settings lock files, so the agent configuration directory is wri
 A review found that the runner's Pi RPC sink saved raw streaming events and the proxy's local payload filter did not cover all reasoning/signature variants. New `integrations/v015/public_evidence.py` is shared by the RPC sink and proxy evidence. It removes entire thought/reasoning/analysis/signature blocks (including Pi thinking deltas and Responses reasoning events), analysis channels, nested private fields and transport credentials. It retains public text/tool arguments, usage, transport identity and `reasoning_effort` configuration. It returns a JSON copy and does not change the provider's actual request. Authored free text is outside field-based secret detection.
 
 `PYTHONPATH=.:src python -m pytest tests/test_v015_public_evidence.py -q`: 3/3 passed using only synthetic private sentinels. No existing raw hidden-reasoning logs were opened or used for analysis. Historical raw artifacts are not retrospectively certified as sanitized; future batches must use the repaired sink and proxy evidence.
+
+### Selected environment freeze and null-event repair
+
+The RPC sink now skips private root events instead of appending JSON null; a synthetic test executes the actual sink function and verifies raw input is unchanged and emitted records remain dictionaries.
+
+`integrations/v015/environment.py` provides `collect_environment()` and `verify_environment(frozen)`. It records external `sys.executable` and actual inner `/usr/bin/python3` version/path/hash, numpy/scipy package version/path/entrypoint hash, the selected numpy core and scipy BLAS native-module hashes, and bubblewrap version. Preparation freezes this when a runtime root is supplied. Paid admission requires it and verifies equality, and the runner verifies again before execution. Non-Linux/offline preparation without runtime remains possible without claiming a fingerprint or paid readiness.
+
+This deliberately bounded fingerprint does **not** freeze all `/usr`, libc/BLAS transitive dependencies, every package file or the kernel. Changes outside the selected files may remain undetected. Runtime copied files are covered separately by the existing manifest digest. No `/usr` tree traversal was added.
+
+Real WSL checks: `PYTHONPATH=.:src python3 -m pytest tests/test_v015_environment.py tests/test_v015_public_evidence.py -q`: 6/6 passed in 1.27 seconds. These include repeatable outer/inner collection, selected-file change rejection, sentinel filtering and null-free sink output. No provider request was made.

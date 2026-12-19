@@ -76,6 +76,10 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         names={tool["function"]["name"] for tool in server.requests[0]["tools"]}
         assert {"read","write","edit","bash"}.isdisjoint(names)
         assert {"python","reflect_component","submit_candidate","sr_evaluate"} <= names
+        links=[json.loads(line) for line in (output/"request-links.jsonl").read_text().splitlines()]
+        assert any(link["status"]=="unique" for link in links)
+        forwarded=[json.loads(line) for line in (output/"forwarded-requests.jsonl").read_text().splitlines()]
+        assert all(row["response_status"]==200 and row["response_state"]=="headers_received" for row in forwarded)
 
 @pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
 def test_controlled_workflow_and_native_evaluator_equivalent(tmp_path,monkeypatch):

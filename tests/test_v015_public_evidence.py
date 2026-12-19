@@ -50,6 +50,8 @@ def test_budget_records_only_sanitized_copy(monkeypatch):
     proxy = object.__new__(AmountBudgetProxy)
     proxy.pricing = {'max_output': 50}
     proxy.forwarded_requests = []
+    import threading
+    proxy._transport_lock = threading.Lock()
     sent = []
     monkeypatch.setattr(StreamingBudgetProxy, '_open_upstream',
         lambda self, method, path, headers, body: sent.append(json.loads(body)))
@@ -61,3 +63,23 @@ def test_budget_records_only_sanitized_copy(monkeypatch):
     evidence = proxy.forwarded_requests[0]
     assert 'PRIVATE_SENTINEL' not in json.dumps(evidence)
     assert evidence['payload']['reasoning_effort'] == 'low'
+
+
+def test_runner_sink_skips_private_root_without_writing_null():
+    import ast
+    from pathlib import Path
+    # Execute the actual sink without constructing a provider session.
+    source=Path(__file__).resolve().parents[1]/'integrations/v015/runner.py'
+    tree=ast.parse(source.read_text(encoding='utf-8-sig'))
+    sink=next(node for node in ast.walk(tree) if isinstance(node,ast.FunctionDef) and node.name=='public_event')
+    records=[]
+    scope={'public_evidence':public_evidence,'output':Path('/synthetic'),
+           'append':lambda path,event:records.append(event)}
+    exec(compile(ast.Module(body=[sink],type_ignores=[]),str(source),'exec'),scope)
+    raw={'type':'thinking_delta','delta':'PRIVATE_SENTINEL'}
+    before=copy.deepcopy(raw)
+    scope['public_event'](raw)
+    scope['public_event']({'type':'tool_execution_end','toolName':'fit','result':{'text':'ok'}})
+    assert raw==before
+    assert len(records)==1 and records[0].get('toolName')=='fit'
+    assert all(isinstance(row,dict) for row in records)
