@@ -22,8 +22,8 @@ def prepare(spec_path: Path, out: Path):
     if out.exists() and any(out.iterdir()):
         raise ValueError('prepare output must be empty')
     out.mkdir(parents=True, exist_ok=True)
-    if spec.get('mode') not in ('S','U','BC','R'):
-        raise ValueError('mode must be S/U/BC/R')
+    if spec.get('mode') not in ('S','U','B','C','BC','R'):
+        raise ValueError('mode must be S/U/B/C/BC/R')
     if spec['mode'] == 'U' and spec.get('initial_components'):
         raise ValueError('U cannot load controlled initial components')
     unsupported=set(spec.get("sampling",{})) - {"thinking"}
@@ -94,6 +94,19 @@ def paid_admission(manifest):
         raise ValueError('pricing is not frozen for the requested endpoint')
     if manifest.get('mode') in ('BC','R'):
         raise ValueError('controlled initialization and dual-path precheck not yet verified; refuse paid BC/R')
+    if manifest.get("mode") in ("B","C"):
+        protocol=manifest.get("controlled_protocol",{})
+        from tools.v015_batch import validate_package
+        package_path=Path(protocol.get("package_path",""))
+        if not package_path.is_file() or hashlib.sha256(package_path.read_bytes()).hexdigest()!=protocol.get("package_sha256"):
+            raise ValueError("controlled method package missing or changed")
+        package=json.loads(package_path.read_text(encoding="utf-8")); validate_package(package)
+        if manifest.get("initial_components")!=package["arms"][manifest["mode"]] or manifest.get("method_text")!=package["method_text"]:
+            raise ValueError("controlled arm differs from reviewed package")
+        if protocol.get("method_source")!="S" or not protocol.get("S_run_id") or protocol.get("external_review",{}).get("qualified") is not True:
+            raise ValueError("formal controlled arm requires reviewed S method provenance")
+        if manifest.get("dual_path_precheck_verified") is not True or not manifest.get("dual_path_precheck_refs"):
+            raise ValueError("formal controlled arm requires frozen dual-path precheck evidence")
 
 def main():
     parser=argparse.ArgumentParser(); commands=parser.add_subparsers(dest='command',required=True)

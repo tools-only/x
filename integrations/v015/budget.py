@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from integrations.frontier_engineering.eval_state import StreamingBudgetProxy
+from integrations.v015.public_evidence import public_evidence
 
 
 def validate_pricing(pricing: dict[str, Any], cap_usd: float) -> Decimal:
@@ -87,14 +88,8 @@ class AmountBudgetProxy(StreamingBudgetProxy):
         payload["max_tokens"] = min(int(payload.get("max_tokens", limit)), limit)
         body = json.dumps(payload, ensure_ascii=False).encode()
         # Save public payload only; authorization headers never enter evidence.
-        def public(value):
-            if isinstance(value,list):
-                return [public(v) for v in value if not isinstance(v,dict) or v.get('type') not in ('thinking','redacted_thinking','reasoning','signature')]
-            if isinstance(value,dict):
-                return {k:public(v) for k,v in value.items() if k not in ('thinking','reasoning_content','signature','sig','authorization','api_key')}
-            return value
         import threading
         self.forwarded_requests.append({"request_index": len(self.forwarded_requests) + 1,
-                                        "connection_thread":threading.get_ident(), "path": path, "payload": public(payload),
+                                        "connection_thread":threading.get_ident(), "path": path, "payload": public_evidence(payload),
                                         "response_link":'unknown; no unique provider response ID captured'})
         return super()._open_upstream(method, path, headers, body)

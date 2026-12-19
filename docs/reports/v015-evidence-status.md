@@ -62,3 +62,9 @@ The runner now requires `runtime_root`, selects the extension and CLI from that 
 Actual Pi smoke exposed a missing dependency: the persistent kernel loads its sibling `pi_task_python_runtime.py`, and the host also executes that runner with `--check`. The wrapper now mounts exactly these two trusted files without exposing their directory. A new test executes the real runtime `--check` and a ready/cell/done/shutdown exchange with the actual persistent kernel inside the namespace. WSL isolation tests now pass 4/4 (0.79 s).
 
 Pi also creates settings lock files, so the agent configuration directory is writable to the trusted outer host; it contains only local-proxy placeholders and remains absent from inner Agent Python. These integration fixes do not constitute a successful actual-provider run.
+
+### Public evidence filtering repair
+
+A review found that the runner's Pi RPC sink saved raw streaming events and the proxy's local payload filter did not cover all reasoning/signature variants. New `integrations/v015/public_evidence.py` is shared by the RPC sink and proxy evidence. It removes entire thought/reasoning/analysis/signature blocks (including Pi thinking deltas and Responses reasoning events), analysis channels, nested private fields and transport credentials. It retains public text/tool arguments, usage, transport identity and `reasoning_effort` configuration. It returns a JSON copy and does not change the provider's actual request. Authored free text is outside field-based secret detection.
+
+`PYTHONPATH=.:src python -m pytest tests/test_v015_public_evidence.py -q`: 3/3 passed using only synthetic private sentinels. No existing raw hidden-reasoning logs were opened or used for analysis. Historical raw artifacts are not retrospectively certified as sanitized; future batches must use the repaired sink and proxy evidence.

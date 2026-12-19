@@ -12,6 +12,7 @@ def run_session(manifest_path:Path, manifest:dict):
     from integrations.frontier_engineering.pi_launcher import resolve_pi_cli, pi_base_command, kill_process_group
     from integrations.v015.isolation import build_allowlist_command, write_python_wrapper, probe_python_isolation
     from integrations.v015.budget import AmountBudgetProxy
+    from integrations.v015.public_evidence import public_evidence
     from integrations.v015.scorer import local_component
     from experiments.v015.symbolic_regression.task import score_public, final_score
     root=manifest_path.parent; output=root/'runs'/manifest['order'][0]
@@ -39,6 +40,10 @@ def run_session(manifest_path:Path, manifest:dict):
     def write(path,data): path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
     def append(path,data):
         with path.open('a',encoding='utf-8') as stream: stream.write(json.dumps(data,ensure_ascii=False)+'\n')
+    def public_event(event):
+        cleaned=public_evidence(event)
+        if cleaned is not None:
+            append(output/'rpc-events.jsonl',cleaned)
     def command(name,arg):
         response=kernel.send('prompt',message=f'/{name} {arg}'.rstrip(),response_timeout=max(.1,deadline-time.monotonic()))
         return response
@@ -56,6 +61,8 @@ def run_session(manifest_path:Path, manifest:dict):
             'initialization_record':str(state/'initialization.json'),
             'python_command':str(python_wrapper),
             'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
+        if manifest.get("mode") in ("B","C"):
+            config["task_prompt"] += "\nCommon frozen method:\n"+manifest["method_text"]
         write(config_path,config)
         write(agent/'models.json',{'providers':{'v015-pi':{'baseUrl':proxy.url,'api':'openai-completions','apiKey':'local-proxy','models':[{'id':manifest['model'],'name':manifest['model'],'reasoning':True,'contextWindow':pricing['context_limit'],'maxTokens':pricing['max_output']}]}}})
         write(agent/'settings.json',{'compaction':{'enabled':False}})
@@ -79,7 +86,7 @@ def run_session(manifest_path:Path, manifest:dict):
                 self._reader_thread=threading.Thread(target=self._read_stdout,daemon=True); self._reader_thread.start()
                 self._stderr_thread=threading.Thread(target=self._read_stderr,daemon=True); self._stderr_thread.start()
                 return self
-        kernel=IsolatedPiKernel(isolated.argv,cwd=isolated.cwd,env=isolated.env,deadline=deadline,event_sink=lambda e:append(output/'rpc-events.jsonl',e))
+        kernel=IsolatedPiKernel(isolated.argv,cwd=isolated.cwd,env=isolated.env,deadline=deadline,event_sink=public_event)
         kernel.start()
         command('_v015_initialize','')
         if not (state/'initialization.json').exists(): raise RuntimeError('initial component publication/readback did not complete')
