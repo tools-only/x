@@ -1495,6 +1495,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     readonlyVerify?: boolean,
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
+    if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) throw new Error("consult disabled by active controls");
     if (consultPolicy.maxPerUnit !== undefined && consultCallsThisUnit.count >= consultPolicy.maxPerUnit)
       throw new Error(`consult limit reached (${consultPolicy.maxPerUnit}) for this unit`);
     consultCallsThisUnit.count++;

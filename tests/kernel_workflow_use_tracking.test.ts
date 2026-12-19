@@ -128,6 +128,29 @@ async function publishWorkflow(commands: Map<string, any>, body: string, extraDe
   }));
 }
 
+test("declarative allowConsult=false blocks provider calls and retirement restores consult", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-control-"));
+  const { tools } = makeHost({ root, consultPolicy: { allowTransient: true, maxPerUnit: 1 } });
+  const published = await tools.get("reflect_component").execute("policy", {
+    op: "define", kind: "orchestration", name: "consult_policy",
+    body: JSON.stringify({ goal: "work", policy: { controls: { allowConsult: false } } }),
+  });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  let calls = 0;
+  const ctx = makeAdaptCtx(() => {
+    calls++;
+    return { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "answer" }], usage: {} };
+  });
+  const denied = await tools.get("consult").execute("denied", { question: "check" }, undefined, undefined, ctx);
+  assert.equal(Boolean(denied.isError), true, "explicit false must reject consult");
+  assert.equal(calls, 0, "rejection must happen before provider dispatch");
+  const retired = await tools.get("reflect_component").execute("retire", { op: "retire", kind: "orchestration", name: "consult_policy" });
+  assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
+  const allowed = await tools.get("consult").execute("allowed", { question: "check" }, undefined, undefined, ctx);
+  assert.equal(Boolean(allowed.isError), false, JSON.stringify(allowed));
+  assert.equal(calls, 1, "denied calls must not consume the unit allowance");
+});
+
 const solveOnly = [
   "// workflow-ts-v1",
   "export async function solveStep(ctx) {",
