@@ -251,6 +251,16 @@ node tools/check_core_boundaries.mjs
 - 免费回归结果：四文件 `kernel_workflow_use_tracking`、`kernel_host_pi_codeact`、`kernel_l3_l5_synergy`、`kernel_slice_a_diagnostics` 共 39/39 通过（42.6s）；core boundaries 通过（65 core files、2 integrations、3 artifacts）；git diff --check 通过。日志位于代码工作树 `closeout-tests.log`。新增负例先红后绿，覆盖拒绝零请求及撤下后首个调用仍有额度。未跑全量套件或新增真实 provider。
 - 四层交付：功能正确通过（限定上述诊断）；全链路仅本地脚本接线通过、远端未验证；自主采用未验证；净收益未验证。提交 `53a232479a299116dd5d5f145424a1da2684538d` 已与前序归属修复 `e9f4f45` 一起位于远端 `tools-only/workflow-unit-attribution`，并核对远端 HEAD；不回写远端运行，也不声称第一阶段真实 Workflow 再修改验收已完成。
 
+### 6.9 机制事实与瘦身兼容修复（2026-12-19）
+
+- 授权与命题：用户根据 bc02df0 远端阶段报告要求修复机制问题；保留运行快照，不新增付费请求、不强制创建 Workflow、不增加 ADAPT 轮数。确定性预测：已提交修改与审阅结束分开记录；真实控制消费进入本单元归因；反馈不重复、不越过 8000/6000 字符预算且关键身份可恢复。反例包括只绑定未消费、同名版本替换、未正常结束、压力下反馈消失。
+- ADAPT：明确发布后在同一回复最后调用 finish；首个 finish 封闭后续工具调用。返回与记录增加 termination_reason、committed_mutations，区分正常结束、纯文本退出、轮数耗尽、错误、超时、取消；不把已发生修改抹掉，也不把 incomplete 标为 completed。没有额外收尾轮。
+- 控制：仅在实际工具额度扩展被使用、allowConsult=false 拒绝真实咨询时记控制消费；冻结控制来源，关闭单元时按适配器实际 proposalRequestId 关联 receipt，防止新版本认领旧消费。绑定/显示不算干预；write/edit 与已有验证宽限不凭超过基数即记为改变。此修复不宣称覆盖父候选选择、所有领域控制或语义因果收益。
+- Workflow：Kernel 返回实际执行 source，Host 结算记录使用该身份；准备材料只标 resolved，真实注入重建 mounted/version，结算携带实际材料。工具开始冻结 plan，失败提交不标 submitted。solveStep evolve 标志保持未消费。反馈进入已有审阅后区分 delivered/completed，退出不再一律称无机会；不会强制额外审阅。
+- 瘦身：prepared 局部限制 480 字符、删除 skill 重复；保留版本/结算/边界及 read_process_evidence 的过滤后位置参数，压力下先减细节而非删除反馈骨架。工程/策略总量仍为 8000/6000 字符。恢复仍是按需，未新增模型手续。
+- 验证：新增 closeout 8 组、双轨预算 12 组；八文件整合回归 87/87，通过冻结控制版本进入结算的新增验证；最终小范围重测 42/42 通过，日志 mechanism-final-tests.log。边界检查通过。仅 session 两文件独立类型检查通过，项目类型检查仍存在其他错误，不能声明全项目类型检查通过。脚本模型和合成压力测试只证明功能/局部接线，真实采用、认知连续性和净收益仍未验证。
+- 尚未完成及后续冲突边界：本轮未新增“试用结果必定触发审阅”调度；复用下一次既有审阅。跨新输入保存所有待复核版本、从未运行的新版本完整退出分类、父选择的消费者证据、迟到外部回执的端到端关联仍需独立测试/实现。02–05 不应重造终止状态、控制消费事件或反馈账本；以上未验收部分不得由局部通过推断完成。B/C/D 待办仍开放。
+
 ### 6.7 单元归属与版本边界加固（2026-12-19，独立后续提交）
 
 - **真实机会与窄命题。** §6.3 的摘要原先取最后一次 `workflow_solve_step`，却只用组件名与 hash 找 `workflow_unit_outcome`、只用组件名找 `workflow_schedule`。同一个版本跨单元复用时，可能把旧回执当成新单元结果；热更新同名组件时可能把结算钩子版本写成准备版本。只加固事件关联，不改审阅时机或 Agent 调用路径；推翻条件是精确关联仍错配、现有五时点回归失败或引入常驻模型轮/提示。
