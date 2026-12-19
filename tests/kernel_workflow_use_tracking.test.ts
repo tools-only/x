@@ -144,11 +144,40 @@ test("declarative allowConsult=false blocks provider calls and retirement restor
   const denied = await tools.get("consult").execute("denied", { question: "check" }, undefined, undefined, ctx);
   assert.equal(Boolean(denied.isError), true, "explicit false must reject consult");
   assert.equal(calls, 0, "rejection must happen before provider dispatch");
+  const consumed = processEvents(root).find(event => event.type === "control_consumption");
+  assert.equal(consumed.control, "allowConsult");
+  assert.equal(consumed.component.name, "consult_policy");
+  assert.equal(consumed.component.version, 1);
   const retired = await tools.get("reflect_component").execute("retire", { op: "retire", kind: "orchestration", name: "consult_policy" });
   assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
   const allowed = await tools.get("consult").execute("allowed", { question: "check" }, undefined, undefined, ctx);
   assert.equal(Boolean(allowed.isError), false, JSON.stringify(allowed));
   assert.equal(calls, 1, "denied calls must not consume the unit allowance");
+});
+
+test("consumed declarative control reaches settlement with frozen version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "control-outcome-"));
+  const { tools, hooks, commands } = makeHost({ root, workspacePolicy: { workspaceRoot: root, maxToolCallsPerUnit: 1 } });
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { iteration: 1 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+  const change = async (op: string, cap: number) => tools.get("reflect_component").execute(op, {
+    op, kind: "orchestration", name: "budget_owner", body: JSON.stringify({ policy: { controls: { unitTurnBudget: cap } } }),
+  });
+  assert.equal(Boolean((await change("define", 2)).isError), false);
+  await hooks.get("tool_call")({ toolName: "bash", input: { command: "echo one" } });
+  await hooks.get("tool_call")({ toolName: "bash", input: { command: "echo two" } });
+  assert.equal(Boolean((await change("redefine", 1)).isError), false);
+  const actionId = await submitAction(tools, "sub");
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+    iteration: 1, action_id: actionId, status: "executed", valid: true, episode_complete: true,
+  } }) + "\n");
+  await commands.get("_cognitive_sync").handler("2");
+  const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
+  const outcome = events.find(event => event.kind === "unit_outcome");
+  const attributed = outcome.payload.domainFacts.components.find((item: any) => item.name === "budget_owner");
+  assert.equal(attributed.version, 1);
+  assert.equal(attributed.interventions, 1);
+  assert.equal(attributed.changed_action, true);
 });
 
 const solveOnly = [
@@ -258,6 +287,7 @@ test("A3/A4: a workflow's schedule is not double-credited and a solveStep evolve
   const request = events.find(event => event.type === "workflow_evolve_request");
   assert.ok(request, "the request is recorded on its own");
   assert.equal(request.consumed, false);
+  assert.equal(events.find(event => event.type === "workflow_unit_outcome").evolve_request_consumed, false);
   const unconsumed = events.find(event => event.type === "workflow_evolve_unconsumed");
   assert.ok(unconsumed, "the unconsumed request is closed at settlement");
 });
@@ -296,7 +326,7 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.equal(prepared.workflow_call, 1);
   assert.equal(prepared.tools[0].tool, "b_probe");
   const materials = prepared.materials as Array<Record<string, any>>;
-  assert.ok(materials.some(material => material.kind === "skill" && material.name === "b_skill" && material.status === "mounted"));
+  assert.ok(materials.some(material => material.kind === "skill" && material.name === "b_skill" && material.status === "resolved"));
   assert.ok(materials.some(material => material.kind === "prompt" && material.name === "b_missing_prompt" && material.status === "missing"));
 
   // Execution: the native submission call carries the frozen workflow identity.
@@ -320,6 +350,7 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.equal(outcome.executed, "submitted");
   assert.equal(outcome.submission_call_id, "call_sub");
   assert.equal(outcome.verdict, "rejected");
+  assert.ok(outcome.materials.some((material: any) => material.name === "b_skill" && material.status === "mounted"));
 
   // Feedback: the review dossier carries exactly one replace-in-place line.
   let dossier: any = null;
@@ -340,7 +371,7 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   const archived = processEvents(root).find(event => event.type === "workflow_use_archived");
   assert.ok(archived, "exit archives the version");
   assert.equal(archived.verified, false);
-  assert.equal(archived.reason, "no_followup_opportunity");
+  assert.equal(archived.reason, "review_completed");
   assert.equal(archived.hash, prepared.hash);
   // Guard against a runtime that never ran the workflow: the tool really executed.
   assert.ok(tools.has("submit_candidate"));

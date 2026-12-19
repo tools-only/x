@@ -90,7 +90,7 @@ test("runEvolutionSession appends adapt_budget warnings on the last 2 rounds", a
   };
   assert.doesNotMatch(lastText(capturedMessages[1]), /adapt_budget:/);
   assert.match(lastText(capturedMessages[2]), /\[adapt_budget: 2\/4 rounds left; wrap up evidence reads and act or call finish_evolution\]/);
-  assert.match(lastText(capturedMessages[3]), /\[adapt_budget: FINAL round \(4\/4\) next; publish via reflect_component or call finish_evolution now\]/);
+  assert.match(lastText(capturedMessages[3]), /\[adapt_budget: FINAL round \(4\/4\) next; publish via reflect_component if needed, then call finish_evolution after all other tool calls in the same reply; publishing alone leaves the review incomplete\]/);
 });
 
 test("tool_result warns proportionally at 5/25, preserves 3/5, and warns when wall clock is tight", async () => {

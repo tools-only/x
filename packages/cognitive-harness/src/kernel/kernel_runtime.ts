@@ -529,7 +529,7 @@ export function createSelfEvolutionSystem(options: {
       const active = system.activeWorkflow();
       const compiled = await compileWorkflow(active.body, 15000, opts.signal);
       if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle")) {
-        return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true };
+        return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true, source: active.component };
       }
       const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
       const res = await executeWorkflow({
@@ -547,7 +547,7 @@ export function createSelfEvolutionSystem(options: {
           payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
         store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
       }
-      return { ...res, skipped: false };
+      return { ...res, skipped: false, source: active.component };
     },
     async invokeTool(kind: "tool", name: string, args: unknown) {
       const item = live().find(candidate => candidate.kind === kind && candidate.name === name);
