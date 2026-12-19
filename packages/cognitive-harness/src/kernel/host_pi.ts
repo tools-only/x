@@ -235,7 +235,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     describe: () => baseAdapter.describe(),
     onInput: raw => baseAdapter.onInput(raw),
     onReceipt: raw => baseAdapter.onReceipt(raw),
-    closeUnit: raw => baseAdapter.closeUnit(raw),
+    closeUnit: raw => {
+      const outcome = baseAdapter.closeUnit(raw);
+      if (!system.log.list().some(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId)) {
+        const requestId = outcome.domainFacts?.proposalRequestId;
+        for (const fact of pendingControlConsumption.filter(fact => fact.unitId === outcome.unitId)) {
+          system.append([{ unitId: outcome.unitId, ...(typeof requestId === "string" ? { requestId } : {}),
+            actor: "task", kind: "receipt", provenance: "host", payload: fact.payload }]);
+        }
+      }
+      pendingControlConsumption = pendingControlConsumption.filter(fact => fact.unitId !== outcome.unitId);
+      return outcome;
+    },
     ...(baseAdapter.workspaceContext ? { workspaceContext: () => baseAdapter.workspaceContext!() } : {}),
     ...(baseAdapter.objectiveContext ? { objectiveContext: () => baseAdapter.objectiveContext!() } : {}),
     ...(baseAdapter.reviewBrief
@@ -347,7 +358,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Everything a workflow preparation did is frozen here at the boundary that produced it:
   // component version/hash and input sequence are copied, never re-read later, so a settlement or a
   // dossier line cannot credit a version the agent published afterwards (01-minimum-loop B).
-  type WorkflowMaterial = { kind: string; name: string; version: number; status: "mounted" | "missing" | "ineligible"; truncated?: boolean };
+  type WorkflowMaterial = { kind: string; name: string; version: number; status: "resolved" | "mounted" | "missing" | "ineligible"; truncated?: boolean };
   type ActiveWorkflowPlan = {
     component: string;
     version: number;
@@ -366,8 +377,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     materials: WorkflowMaterial[];
     tools: Array<{ tool: string; version?: number; hash?: string; ok: boolean; error?: string; truncated?: boolean }>;
     submissionCallId?: string;
+    reviewState?: "delivered" | "completed";
   };
   let activeWorkflowPlan: ActiveWorkflowPlan | undefined;
+  const workflowPlans = new Map<number, ActiveWorkflowPlan>();
   // Distinguishes several workflow preparations inside one unit by call identity, not by recency.
   let workflowCallsThisUnit = 0;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
@@ -675,6 +688,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
       } catch (error) { return blockReasonOf(error); }
     }
+    let consumedExtendedBudget: number | undefined;
     if (!isSubmit && !isStop) {
       const isNested = Boolean(event?.parentToolCallId);
       if (isNested) {
@@ -686,6 +700,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         nestedCallsThisUnit++;
       } else {
         const limit = effectiveMaxToolCalls();
+        if (limit !== undefined && maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit
+            && toolCallsThisUnit < limit && !["write", "edit"].includes(name)
+            && !(graceWriteCalls > 0 && graceVerifyCalls < 1 && ["read", "bash", "powershell"].includes(name)))
+          consumedExtendedBudget = limit;
         if (limit !== undefined && toolCallsThisUnit >= limit) {
           // Reserve up to 2 grace write/edit calls plus 1 follow-up read/bash verification
           // so the agent can finalize and verify its target file instead of deadlocking or submitting unmodified bytes.
@@ -703,6 +721,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     const custom = workspacePolicy?.onBeforeToolCall?.({ toolName: name, input });
     if (custom?.block) return { block: true as const, reason: custom.reason };
+    if (consumedExtendedBudget !== undefined) recordControlConsumption("unitTurnBudget", consumedExtendedBudget, true);
     return undefined;
   });
   pi.on?.("tool_result", (event: any) => {
@@ -741,6 +760,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
+  let controlSource: ReturnType<typeof components.current>;
+  let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
+  const consumedControlKeys = new Set<string>();
+  const recordControlConsumption = (key: string, value: unknown, changed: boolean) => {
+    if (evolutionController || !loopComponentName) return;
+    const source = controlSource;
+    if (!source || !eligible(source) || isWorkflowSource(source.body)) return;
+    const identity = `${syncedSequence}:${source.name}:${source.version}:${source.hash}:${key}:${JSON.stringify(value)}`;
+    if (consumedControlKeys.has(identity)) return;
+    consumedControlKeys.add(identity);
+    const payload = { component: source, control_consumption: true, control: key, effective_value: value,
+      intervention: changed, changed_action: changed };
+    payload.component = { kind: source.kind, name: source.name, version: source.version, hash: source.hash } as typeof source;
+    pendingControlConsumption.push({ unitId: system.continuity.snapshot().unitId, payload });
+    recordProcess({ type: "control_consumption", ...payload,
+      component: { kind: source.kind, name: source.name, version: source.version, hash: source.hash } });
+  };
   const recordBoundUses = (output: { invocations?: Array<{ name: string; source_sha256?: string; ok: boolean }> }) => {
     for (const call of output.invocations ?? []) {
       const entry = components.lineageFor("tool", call.name).find(item => item.body_hash === call.source_sha256);
@@ -771,10 +807,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (total !== undefined) return total;
     return (pick("input", "input_tokens", "prompt_tokens") ?? 0) + (pick("output", "output_tokens", "completion_tokens") ?? 0);
   };
-  const runningTools = new Map<string, { started: number; args: unknown; version?: number; inputSequence: number; task: boolean }>();
+  const runningTools = new Map<string, { started: number; args: unknown; version?: number; inputSequence: number; task: boolean; plan?: ActiveWorkflowPlan }>();
   pi.on("tool_execution_start", event => {
     runningTools.set(event.toolCallId, { started: Date.now(), args: event.args,
-      version: components.current("tool", event.toolName)?.version,
+      version: components.current("tool", event.toolName)?.version, plan: activeWorkflowPlan,
       inputSequence: lastTaskSequence, task: !evolutionController });
   });
   pi.on("tool_execution_end", event => {
@@ -789,12 +825,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     // B (execution): a tool call made in a unit a non-default workflow prepared is attributable to
     // that frozen workflow identity. The experiment id is the one pinned when the unit started,
     // never one inferred from a later file read.
-    const workflow = activeWorkflowPlan
-      ? { component: activeWorkflowPlan.component, version: activeWorkflowPlan.version, hash: activeWorkflowPlan.hash,
-          input_sequence: activeWorkflowPlan.inputSequence }
+    const callPlan = started?.plan;
+    const workflow = callPlan
+      ? { component: callPlan.component, version: callPlan.version, hash: callPlan.hash,
+          input_sequence: callPlan.inputSequence, workflow_call: callPlan.workflowCall }
       : undefined;
     const isSubmission = Boolean(options.submission?.name) && event.toolName === options.submission.name;
-    if (isSubmission && activeWorkflowPlan) activeWorkflowPlan.submissionCallId = event.toolCallId;
+    if (isSubmission && toolOk && callPlan) callPlan.submissionCallId = event.toolCallId;
     recordProcess({ type: "tool", tool: event.toolName, call_id: event.toolCallId,
       args: started?.args, result: event.result, ok: toolOk,
       component_version: started?.version,
@@ -807,7 +844,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ? createHash("sha256").update(JSON.stringify([event.toolName, started.args ?? null])).digest("hex").slice(0, 16)
         : null,
       ...(workflow ? { workflow } : {}),
-      ...(isSubmission ? { submission: true, ...(activeWorkflowPlan?.pinId ? { experiment_id: activeWorkflowPlan.pinId } : {}) } : {}),
+      ...(isSubmission ? { submission: true, ...(callPlan?.pinId ? { experiment_id: callPlan.pinId } : {}) } : {}),
       ...(toolOk ? {} : { error_text: toolText(event.result).slice(0, 200) }) });
     // Slice 3: "clean" means every local verification command in the unit succeeded, so a
     // failing verification resets the flag rather than leaving an earlier success standing.
@@ -1062,7 +1099,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         else break;
       }
       const decisionFacts = {
-        reviews_completed: reviews.length,
+        reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
         reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
         consecutive_reviews_without_change: reviewNoChangeStreak,
         consecutive_failed_public_receipts: failedReceiptStreak,
@@ -1351,12 +1388,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const passTools = tools;
       evolutionController = new AbortController();
       const started = Date.now();
-      let review: { decision: string; mutations: string[]; note: string; next_experiment?: PinnedExperimentInput };
+      let review: Awaited<ReturnType<typeof runEvolutionSession>>;
+      const feedback = (() => { try { return JSON.parse(passDossier).workflow_use; } catch { return undefined; } })();
+      const reviewedPlan = workflowPlans.get(feedback?.last_boundary);
+      const includesPlan = reviewedPlan && feedback?.last_boundary === reviewedPlan.inputSequence;
       try {
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
+      if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
+        reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
+        recordProcess({ type: "workflow_feedback_review", component: reviewedPlan.component,
+          version: reviewedPlan.version, hash: reviewedPlan.hash, input_sequence: reviewedPlan.inputSequence,
+          workflow_call: reviewedPlan.workflowCall, review_state: reviewedPlan.reviewState,
+          decision: review.decision });
+      }
       const changedComponents = components.list().flatMap(item => {
         const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
         if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
@@ -1376,12 +1423,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         actor: "review",
         kind: "review",
         payload: {
-          completed: true,
+          completed: review.decision !== "incomplete",
           sequence: boundary.sequence,
           pass: passIndex,
           total_passes: totalPasses,
           reflect_track: passTrack,
-          decision: changedComponents.length > 0 ? "evolved" : review.decision,
+          decision: review.decision,
+          mutations_committed: changedComponents.length > 0,
           changes: changedComponents.length,
         },
       }]);
@@ -1476,11 +1524,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           activeRawPolicy = evaluated.policy;
           activeDeclaredControls = undefined;
           system.control.setControls(activePolicy.controls);
+          controlSource = undefined;
         } else if (!isWorkflowSource(currentOrch.body)) {
           activePolicy = undefined;
           activeRawPolicy = undefined;
           activeDeclaredControls = declarativeControls(currentOrch.body);
           system.control.setControls(activeDeclaredControls);
+          controlSource = currentOrch;
         }
       }
     }
@@ -1513,6 +1563,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     readonlyVerify?: boolean,
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
+    if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) {
+      recordControlConsumption("allowConsult", false, true);
+      throw new Error("consult disabled by active controls");
+    }
     if (consultPolicy.maxPerUnit !== undefined && consultCallsThisUnit.count >= consultPolicy.maxPerUnit)
       throw new Error(`consult limit reached (${consultPolicy.maxPerUnit}) for this unit`);
     consultCallsThisUnit.count++;
@@ -1611,14 +1665,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (!ok) throw new Error(reply.errorMessage ?? "consult returned no answer");
       }
       unitsSinceL4L5Action = 0;
-      if (!transient && name) components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
+      if (!transient && name) {
+        components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
+        if (role) recordBoundUse(role, true);
+      }
       return answer;
     } catch (error) {
       if (!usageRecorded) {
         recordChildUsage({}, true);
         recordProcess({ type: "usage", actor: "task_child", usage: {}, incomplete: true });
       }
-      if (!transient && name) components.recordInvocation("subagent", name, cycle, cycle, { ok: false, witness: String(error) });
+      if (!transient && name) {
+        components.recordInvocation("subagent", name, cycle, cycle, { ok: false, witness: String(error) });
+        if (role) recordBoundUse(role, false);
+      }
       throw error;
     }
   };
@@ -1916,6 +1976,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               });
               if (!wfRes.skipped) {
                 activeWorkflowPlan = plan;
+                workflowPlans.set(sequence, plan);
                 // B (prepare): resolve every material the workflow named against the version live at
                 // this boundary, so "the preparation asked for it" never silently becomes "the unit
                 // used it". Missing and ineligible materials are recorded, not dropped.
@@ -1924,7 +1985,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   if (!item) return { kind, name, version: 0, status: "missing" };
                   const truncated = item.kind === "memory" && item.body.length > 1800;
                   if (!eligible(item)) return { kind, name, version: item.version, status: "ineligible", ...(truncated ? { truncated } : {}) };
-                  return { kind, name, version: item.version, status: "mounted", ...(truncated ? { truncated } : {}) };
+                  return { kind, name, version: item.version, status: "resolved", ...(truncated ? { truncated } : {}) };
                 };
                 plan.materials = [
                   ...plan.skills.map(name => materialStatus("skill", name)),
@@ -2123,6 +2184,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             hash: plan.hash,
             input_sequence: plan.inputSequence,
             workflow_call: plan.workflowCall,
+            boundary: settled ? reviewBoundary + 1 : reviewBoundary,
             executed: plan.submissionCallId ? "submitted" : "unknown",
             submission_call_id: plan.submissionCallId,
             experiment_id: plan.pinId,
@@ -2130,8 +2192,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             verdict: settledStatus,
             duplicate: duplicateReceipt,
             evolve_requested: plan.evolveRequested,
-            evolve_request_consumed: Boolean(plan.evolveRequested && settled),
+            evolve_request_consumed: false,
             tools: plan.tools,
+            materials: plan.materials,
           });
           if (plan.evolveRequested) {
             recordProcess({
@@ -2176,6 +2239,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         const candidate = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
         let orchestration = candidate && eligible(candidate) ? candidate : undefined;
+        // Workflow dispatch and its evidence must select the same live object.
+        const selectedWorkflow = prime[2] ? system.activeWorkflow() : undefined;
+        if (orchestration && isWorkflowSource(orchestration.body) && selectedWorkflow?.component)
+          orchestration = selectedWorkflow.component;
         const receipt = event.receipt ?? event;
         const failed = settlement.failed;
         const contradicted = latestCheck?.sequence === sequence && latestCheck.status === "counterexample";
@@ -2282,6 +2349,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
                 },
               });
+              if (wfRes.source) orchestration = wfRes.source;
               if (wfRes.skipped) {
                 // The component has no afterSettle entrypoint: the default event/cooldown path
                 // still owns the review decision (01-minimum-loop A1/A2).
@@ -2306,6 +2374,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               activeDeclaredControls = undefined;
               scheduledRounds = evaluated.reviewRounds;
               system.control.setControls(activePolicy.controls);
+          controlSource = undefined;
               const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
               options.validateControls?.(activePolicy.controls ?? {});
               const evolution = activePolicy.evolution;
@@ -2323,6 +2392,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               activeRawPolicy = undefined;
               activeDeclaredControls = undefined;
               system.control.setControls(undefined);
+              controlSource = undefined;
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
           } else if (orchestration) {
@@ -2336,10 +2406,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               options.validateControls?.(declared ?? {});
               activeDeclaredControls = declared;
               system.control.setControls(declared);
+              controlSource = orchestration;
               if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
             } catch (error) {
               activeDeclaredControls = undefined;
               system.control.setControls(undefined);
+              controlSource = undefined;
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
           } else {
@@ -2347,6 +2419,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             activeRawPolicy = undefined;
             activeDeclaredControls = undefined;
             system.control.setControls(undefined);
+              controlSource = undefined;
           }
           if (!receipt.run_complete && options.evolutionEnabled) {
             const defaultDue = () => defaultEvo?.mode === "on_events"
@@ -2467,8 +2540,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("session_shutdown", () => {
     // B (exit): a version whose units had no later review opportunity is recorded as unverified
     // rather than silently credited. Completed experiments already left the pin.
-    if (activeWorkflowPlan) {
-      const plan = activeWorkflowPlan;
+    for (const plan of workflowPlans.values()) {
       recordProcess({
         type: "workflow_use_archived",
         component: plan.component,
@@ -2478,10 +2550,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         workflow_call: plan.workflowCall,
         experiment_id: plan.pinId,
         verified: false,
-        reason: "no_followup_opportunity",
+        reason: plan.reviewState === "completed" ? "review_completed"
+          : plan.reviewState === "delivered" ? "review_incomplete" : "no_followup_opportunity",
       });
       activeWorkflowPlan = undefined;
     }
+    workflowPlans.clear();
     evolutionController?.abort();
     python.close();
   });
@@ -2628,11 +2702,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             activeRawPolicy = undefined;
             activeDeclaredControls = undefined;
             system.control.setControls(undefined);
+              controlSource = undefined;
           } else if (!isExecutablePolicy(item.body) && !isWorkflowSource(item.body)) {
             activePolicy = undefined;
             activeRawPolicy = undefined;
             activeDeclaredControls = declarativeControls(item.body);
             system.control.setControls(activeDeclaredControls);
+            controlSource = item;
           }
         } else if (item.kind !== "orchestration") {
           refreshActivePolicyRef(item, Boolean(item.retired));
@@ -2730,13 +2806,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
     const workflowMountedIds = new Set<string>();
     if (activeWorkflowPlan) {
-      // B (prepare) records the resolved materials at the sync boundary; mounting here only decides
-      // what enters the prompt, so the record and the prompt cannot disagree.
+      // Resolve at actual injection time; preparation only establishes requested materials.
       const plan = activeWorkflowPlan;
+      plan.materials = [];
       const mountPlanned = (kind: "skill" | "prompt" | "memory", names: string[]) => {
         for (const name of names) {
           const item = components.current(kind, name);
-          if (!item || !eligible(item)) continue;
+          if (!item || !eligible(item)) {
+            plan.materials.push({ kind, name, version: item?.version ?? 0, status: item ? "ineligible" : "missing" });
+            continue;
+          }
+          plan.materials.push({ kind, name, version: item.version, status: "mounted",
+            ...(kind === "memory" && item.body.length > 1800 ? { truncated: true } : {}) });
           const key = `${item.kind}/${item.name}`;
           injectedMap.set(key, item);
           workflowMountedIds.add(key);

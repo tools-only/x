@@ -25,7 +25,8 @@ test("ADAPT uses the selected model, changes multiple components, and finishes w
     calls.push(args); return { content: [{ type: "text", text: "saved" }] };
   } }], });
   assert.deepEqual(calls, [{ name: "finding" }, { name: "second" }]);
-  assert.deepEqual(review, { decision: "evolved", mutations: ["reflect_component", "reflect_component"], note: "saved" });
+  assert.deepEqual(review, { decision: "evolved", mutations: ["reflect_component", "reflect_component"], note: "saved",
+    termination_reason: "explicit_finish", committed_mutations: ["reflect_component", "reflect_component"] });
   assert.equal(events.filter(event => event.type === "usage").length, 2);
   assert.equal(events.filter(event => event.type === "tool" && event.name === "reflect_component" && event.ok).length, 2);
 });

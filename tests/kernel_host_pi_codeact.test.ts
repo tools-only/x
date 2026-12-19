@@ -455,6 +455,11 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
     assert.equal(await toolCall({ toolName: "bash", input: { command: `echo ${index}` } }), undefined, `call ${index} allowed`);
   }
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo 5" } }))?.reason ?? "", /tool call limit reached \(4\)/);
+  const consumption = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line))
+    .filter(event => event.type === "control_consumption");
+  assert.equal(consumption.length, 1, "one actual extended-budget consumption, not binding/display credit");
+  assert.equal(consumption[0].component.version, 1);
+  assert.equal(consumption[0].effective_value, 4);
   // An oversized request is clamped to 2 * default rather than lifting the soft limit.
   const oversized = await tools.get("reflect_component").execute("p2", { op: "redefine", kind: "orchestration", name: "budget4",
     body: JSON.stringify({ policy: { controls: { unitTurnBudget: 99 } } }), summary: "oversized budget" });

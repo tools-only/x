@@ -292,32 +292,50 @@ export function buildCompactDossier(input: Record<string, any>): string {
     if (!steps.length) return undefined;
     const step = steps[steps.length - 1];
     const hash = typeof step.hash === "string" ? step.hash.slice(0, 8) : undefined;
+    // A component hash is stable across units: do not attach a prior receipt to a later
+    // preparation of the same version. Legacy records without an input identity stay unknown.
+    const samePreparation = (event: Record<string, any>) => event.component === step.component
+      && event.version === step.version && event.hash === step.hash
+      && step.input_sequence !== undefined && event.input_sequence === step.input_sequence
+      && step.workflow_call !== undefined && event.workflow_call === step.workflow_call;
     const outcome = [...events].reverse().find(event => event.type === "workflow_unit_outcome"
-      && event.component === step.component && event.hash === step.hash);
-    const schedule = [...events].reverse().find(event => event.type === "workflow_schedule"
-      && event.component === step.component);
+      && samePreparation(event));
+    // The settlement hook may run a different version from the unit's preparation.
+    // Match by the closed boundary and report the hook's own identity, never assign it
+    // to the prepared component merely because names or hashes happen to agree.
+    const schedule = outcome?.settled && [...events].reverse().find(event => event.type === "workflow_schedule"
+      && event.sequence === outcome.sequence && event.boundary === outcome.boundary);
     const tools = Array.isArray(step.tools) ? step.tools as Array<Record<string, any>> : [];
-    const materials = Array.isArray(step.materials) ? step.materials as Array<Record<string, any>> : [];
+    const materials = Array.isArray(outcome?.materials) ? outcome.materials as Array<Record<string, any>>
+      : Array.isArray(step.materials) ? step.materials as Array<Record<string, any>> : [];
     const mounted = materials.filter(material => material.status === "mounted")
       .map(material => `${material.kind}/${material.name}@v${material.version}`);
     const unavailable = materials.filter(material => material.status !== "mounted")
       .map(material => `${material.kind}/${material.name}:${material.status}`);
-    const prepared = [
+    // Material status is the richer skill fact; do not repeat its name in a skills list.
+    const materialSkills = new Set(materials.filter(material => material.kind === "skill").map(material => material.name));
+    const skills = [...new Set(Array.isArray(step.skills) ? step.skills as string[] : [])]
+      .filter(skill => !materialSkills.has(skill));
+    const prepared = clip([
       tools.length ? `tools ${tools.map(tool => `${tool.tool}${tool.ok === false ? "(err)" : ""}`).join(",")}` : "",
       mounted.length ? `mounted ${mounted.join(",")}` : "",
       unavailable.length ? `unavailable ${unavailable.join(",")}` : "",
-      Array.isArray(step.skills) && step.skills.length ? `skills ${(step.skills as string[]).join(",")}` : "",
-    ].filter(Boolean).join("; ");
+      skills.length ? `skills ${skills.join(",")}` : "",
+    ].filter(Boolean).join("; "), 480);
     return omitEmpty({
-      component: `${step.component}@v${step.version}${hash ? `#${hash}` : ""}`,
+      component: `${clip(step.component, 200)}@v${clip(step.version, 24)}${hash ? `#${hash}` : ""}`,
       prepared: prepared || undefined,
-      executed: outcome ? String(outcome.executed ?? "unknown") : "unknown",
+      executed: outcome ? clip(outcome.executed ?? "unknown", 80) : "unknown",
       settlement: outcome
-        ? `${outcome.settled ? "settled" : "unsettled"} ${outcome.verdict ?? "?"}${outcome.duplicate ? " duplicate" : ""}`
+        ? clip(`${outcome.settled ? "settled" : "unsettled"} ${outcome.verdict ?? "?"}${outcome.duplicate ? " duplicate" : ""}`, 120)
         : undefined,
-      experiment: outcome?.experiment_id ?? step.pin_id,
-      last_boundary: outcome ? outcome.input_sequence ?? step.input_sequence : step.input_sequence,
-      schedule: schedule ? `due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}` : undefined,
+      experiment: clip(outcome?.experiment_id ?? step.pin_id, 120),
+      last_boundary: Number.isSafeInteger(step.input_sequence) ? step.input_sequence : undefined,
+      // read_process_evidence filters before paging; this is the actual step's position
+      // in the boundary-capped process stream, not a sequence number used as an offset.
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "workflow_solve_step",
+        offset: steps.length - 1, limit: 1, raw: true },
+      schedule: schedule ? clip(`${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}`, 240) : undefined,
     });
   })();
   const shared: Record<string, unknown> = {
@@ -526,12 +544,20 @@ export function buildCompactDossier(input: Record<string, any>): string {
     (dossier as Record<string, unknown>).components = ((dossier.components as Array<Record<string, any>>) ?? []).slice(0, 10);
     output = serialize(clean());
   }
+  // Keep the factual feedback spine recoverable even when optional sections swamp the
+  // global budget. Its strings are locally bounded above; no global allowance is added.
+  if (output.length > limit && workflowUse) {
+    const { component, executed, settlement, last_boundary, recovery } = workflowUse;
+    dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery });
+    output = serialize(clean());
+  }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
       if (output.length <= limit) break;
+      if (key === "workflow_use") continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
       const candidate = clean() as Record<string, unknown>;
       delete candidate[key];
@@ -546,6 +572,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const minimal = clean() as Record<string, unknown>;
     for (const key of Object.keys(minimal).sort((a, b) => serialize(minimal[b]).length - serialize(minimal[a]).length)) {
       if (serialize(minimal).length <= limit) break;
+      if (key === "workflow_use") continue;
       delete minimal[key];
     }
     output = serialize(minimal);

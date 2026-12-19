@@ -14,13 +14,20 @@ export function createSessionDeadline(options: {
   timeoutError?: () => Error;
 }) {
   const controller = new AbortController();
-  const error = () => options.timeoutError?.() ?? new Error("ADAPT timed out");
-  const abort = () => controller.abort();
+  let terminationReason: "timeout" | "abort" | undefined;
+  const error = () => options.timeoutError?.() ?? new Error(terminationReason === "abort" ? "ADAPT aborted" : "ADAPT timed out");
+  const cancel = (reason: "timeout" | "abort") => {
+    if (controller.signal.aborted) return;
+    terminationReason = reason;
+    controller.abort();
+  };
+  const abort = () => cancel("abort");
   options.signal?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
-  const timer = setTimeout(abort, options.timeoutMs);
+  const timer = setTimeout(() => cancel("timeout"), options.timeoutMs);
   return {
     signal: controller.signal,
+    get terminationReason() { return terminationReason; },
     async run<T>(dispatch: () => Promise<T>): Promise<T> {
       if (controller.signal.aborted) throw error();
       let rejectOnAbort: () => void = () => {};
@@ -45,6 +52,18 @@ export type EvolutionTool = {
   execute: (arguments_: Record<string, any>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean }>;
 };
 
+export type EvolutionTerminationReason = "explicit_finish" | "text_exit" | "round_budget" | "error" | "timeout" | "abort";
+
+export type EvolutionSessionResult = {
+  decision: string;
+  mutations: string[];
+  note: string;
+  next_experiment?: PinnedExperimentInput;
+  termination_reason: EvolutionTerminationReason;
+  /** Executed mutation tool names, not the model's claimed changes. May be nonempty for incomplete reviews. */
+  committed_mutations: string[];
+};
+
 export async function runEvolutionSession(options: {
   model: any;
   modelRegistry: any;
@@ -60,7 +79,7 @@ export async function runEvolutionSession(options: {
    *  meta-thinking rounds; a semantic rejection still does. */
   formatGraceRounds?: number;
   record: (event: Record<string, unknown>) => void;
-}): Promise<{ decision: string; mutations: string[]; note: string; next_experiment?: PinnedExperimentInput }> {
+}): Promise<EvolutionSessionResult> {
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
@@ -69,6 +88,7 @@ export async function runEvolutionSession(options: {
   let graced = 0;
   let spent = 0;
   let decision = "incomplete";
+  let terminationReason: EvolutionTerminationReason = "round_budget";
   let note = "";
   let nextExperiment: PinnedExperimentInput | undefined;
   try {
@@ -90,17 +110,22 @@ export async function runEvolutionSession(options: {
         }],
       }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result());
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
-      if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted")
-        throw new Error(reply.errorMessage ?? `ADAPT ${controller.signal.aborted ? "timed out" : reply.stopReason}`);
+      if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted") {
+        terminationReason = deadline.terminationReason ?? (reply.stopReason === "aborted" ? "abort" : "error");
+        throw new Error(reply.errorMessage ?? `ADAPT ${terminationReason}`);
+      }
       messages.push(reply);
       const calls = (reply.content ?? []).filter((part: any) => part.type === "toolCall");
-      if (!calls.length) { note = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join(" "); break; }
+      if (!calls.length) { terminationReason = "text_exit"; note = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join(" "); break; }
       let formatOnly = calls.length > 0;
       for (const call of calls) {
-        if (controller.signal.aborted) throw new Error("ADAPT timed out");
+        if (controller.signal.aborted && terminationReason !== "explicit_finish") throw new Error(`ADAPT ${deadline.terminationReason === "abort" ? "aborted" : "timed out"}`);
         let result: { content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean };
-        if (call.name === "finish_evolution") {
+        if (terminationReason === "explicit_finish") {
+          result = { content: [{ type: "text", text: "not executed: finish_evolution already ended this review" }], isError: true };
+        } else if (call.name === "finish_evolution") {
           formatOnly = false;
+          terminationReason = "explicit_finish";
           decision = mutations.length ? "evolved" : "no_change";
           note = String(call.arguments?.note ?? "");
           const rawExp = call.arguments?.next_experiment;
@@ -138,6 +163,7 @@ export async function runEvolutionSession(options: {
           ok: !result.isError });
         messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError: Boolean(result.isError), timestamp: Date.now() });
       }
+      if (decision === "incomplete" && controller.signal.aborted) throw new Error(`ADAPT ${deadline.terminationReason}`);
       // A round that only produced protocol/format rejections is free, up to the grace count;
       // after that it is an ordinary round so repeated slips still cost the budget.
       if (decision !== "incomplete") { break; }
@@ -151,7 +177,7 @@ export async function runEvolutionSession(options: {
             {
               type: "text",
               text: remaining === 1
-                ? `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; publish via reflect_component or call finish_evolution now]`
+                ? `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; publish via reflect_component if needed, then call finish_evolution after all other tool calls in the same reply; publishing alone leaves the review incomplete]`
                 : `\n[adapt_budget: ${remaining}/${options.maxRounds} rounds left; wrap up evidence reads and act or call finish_evolution]`,
             },
           ];
@@ -163,11 +189,14 @@ export async function runEvolutionSession(options: {
       } else spent++;
     }
   } catch (error) {
-    options.record({ type: "error", error: String(error), timed_out: controller.signal.aborted });
+    terminationReason = deadline.terminationReason ?? (terminationReason === "abort" ? "abort" : "error");
+    options.record({ type: "error", error: String(error), timed_out: terminationReason === "timeout", termination_reason: terminationReason });
     options.record({ type: "usage", model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
   } finally {
     deadline.dispose();
   }
-  options.record({ type: "finish", decision, mutations, note, ...(nextExperiment ? { next_experiment: nextExperiment } : {}) });
-  return { decision, mutations, note, ...(nextExperiment ? { next_experiment: nextExperiment } : {}) };
+  const result: EvolutionSessionResult = { decision, mutations, note, termination_reason: terminationReason,
+    committed_mutations: [...mutations], ...(nextExperiment ? { next_experiment: nextExperiment } : {}) };
+  options.record({ type: "finish", ...result });
+  return result;
 }
