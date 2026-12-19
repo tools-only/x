@@ -8,7 +8,7 @@
 > **给实施模型（DeepSeek）的红线与陷阱提醒**
 > 1. **Core 边界门禁（必须通过 `node tools/check_core_boundaries.mjs`）**：`packages/cognitive-harness/src/kernel/` 下所有文件（含注释和错误提示字符串）**严禁出现**以下任意词：`frontier_engineering`、`continual_learning_bench`、`CLBENCH`、`Frontier`、`candidate_code`、`failed_candidate_code`、`public_metrics`、`evaluated_history`、`parentSelection`、`editMode`、`pairedRatioDelta`、`relative_score`、`best_score`、`candidate_ids`。
 >    - **特别陷阱**：在 `host_pi.ts` 的 `reflectTool` 校验报错模板里，**绝对不要**写 `"parentSelection"` 示例，请使用域中性控件 `"phase": "REFRAME", "unitTurnBudget": 24`！所有 Frontier 专属字段（`pareto_anchors`、`candidate_ids`、`parentSelection`、`FRONTIER_*`）只能出现在 `integrations/frontier_engineering/` 中。
-> 2. **CL-Bench 兼容**：CL-Bench 保持 `dossierMode: "legacy"`，[tests/clbench_extension.test.ts](../../tests/clbench_extension.test.ts) 不受影响；只有 Frontier（`pi_extension.ts`）开启 `dossierMode: "compact_dual_track"`。
+> 2. **CL-Bench 兼容**：CL-Bench 显式固定 `dossierMode: "legacy"`（[integrations/continual_learning_bench/extension.ts](../../integrations/continual_learning_bench/extension.ts)），[tests/clbench_extension.test.ts](../../tests/clbench_extension.test.ts) 保持原断言；Host 默认已改为 `compact_dual_track`（2026-12-19 起，见 01 最小闭环 6.6），Frontier 可省略该选项。
 > 3. **禁止必填表单**：`submit_candidate.decision`（假设）继续保持**可选**，绝不能变成必填字段或新增管理轮。
 
 ---
@@ -31,7 +31,7 @@
 ### 设计与成本
 
 - **选择与取舍**：Core（`host_pi.ts`、`domain_adapter.ts`、`kernel_runtime.ts`）只提供域无关聚合接口与 `omitEmpty` / 字节预算框架；Frontier 通过 `reviewBrief(track)` 提供领域轨迹、预算与控件合法域；静态长代码模板从常驻 Prompt 下沉到 `reflectTool` 校验报错返回。
-- **放弃与恢复**：通过 `dossierMode: "legacy" | "compact_dual_track"` 开关一键切换回滚。
+- **放弃与恢复**：通过 `dossierMode: "legacy" | "compact_dual_track"` 开关一键切换回滚；`compact_dual_track` 自 2026-12-19 起为默认，`legacy` 是显式回滚值。
 
 ### 运行前实验协议
 

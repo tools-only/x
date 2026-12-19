@@ -42,6 +42,9 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     projectionThreshold: Number(process.env.CLBENCH_REASONING_PROJECTION_THRESHOLD ?? 12000),
     projectionEnabled: process.env.CLBENCH_REASONING_PROJECTION === "1", settlementEnabled: process.env.CLBENCH_ACTION_CYCLE_SETTLEMENT === "1",
     evolutionEnabled: process.env.CLBENCH_EVOLUTION === "1", submission: { name: "submit_response", detailsKey: "clbench_action" }, queryMarker: "## Current task query",
+    // adapt_prompt.md is written against the legacy dossier JSON, so this integration pins the rollback
+    // value explicitly now that the host default is compact_dual_track.
+    dossierMode: "legacy",
     validateControls(controls) {
       if (Object.keys(controls).some(key => !["mode", "phase", "verifyBeforeSubmit", "effort", "compactThresholdRatio"].includes(key))
         || controls.mode !== undefined && !["EXPLORE", "EXPLOIT", "REFRAME"].includes(String(controls.mode))

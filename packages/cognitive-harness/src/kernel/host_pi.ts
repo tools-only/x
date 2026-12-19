@@ -148,7 +148,7 @@ export type PiHostOptions = {
   };
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
-  /** Optional dossier projection mode: legacy (default) or compact_dual_track. */
+  /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
   dossierMode?: "legacy" | "compact_dual_track";
   /** Optional per-track review prompts keyed by reflect track. */
   reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
@@ -1109,7 +1109,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const snapshot = loadBoundarySnapshot(passIndex, Boolean(pass1Handoff));
       let { processEvents, reviews, checks, findings, evidence, decisionFacts, unitToolSummary, lastEvalElapsed } = snapshot;
       const wiredControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) };
-      if (options.dossierMode === "compact_dual_track") {
+      // Compact dual-track dossier is the default projection; dossierMode:"legacy" keeps the pre-Slice-3 JSON shape as a one-word rollback.
+      if (options.dossierMode !== "legacy") {
         const brief = (() => {
           try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
           catch { return {}; }

@@ -161,6 +161,8 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   mkdirSync(workspaceRoot, { recursive: true });
   writeFileSync(join(workspaceRoot, "helper.py"), "print('target')\n");
   const { tools, commands } = makeHost({ root, workspaceRoot, evolutionEnabled: true, allowRetireAnyKind: true,
+    // This test asserts the legacy dossier JSON shape, which is now opt-in behind dossierMode:"legacy".
+    dossierMode: "legacy",
     consultPolicy: { allowTransient: true, maxPerUnit: 2, enableReadonlyVerify: true, maxVerifyRounds: 2 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false } });
   writeInput(root, 1, { target: "x.py" });
@@ -335,6 +337,8 @@ test("ADAPT dossier unit_tool_summary counts this unit's tool calls and no_progr
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const { tools, commands, hooks } = makeHost({ root, workspaceRoot, evolutionEnabled: true,
+    // Asserts the legacy dossier's unit_tool_summary block; the host default is now compact_dual_track.
+    dossierMode: "legacy",
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], maxRounds: 1,
       minNoProgressStreak: 2, noProgressCooldown: 2 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: join(workspaceRoot, ".harness_tools"),
