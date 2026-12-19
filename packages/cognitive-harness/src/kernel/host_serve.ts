@@ -1,4 +1,5 @@
 import { createSelfEvolutionSystem } from "./kernel_runtime.ts";
+import { settlementOf } from "./unit_settlement.ts";
 import { DIAGNOSTIC_LENSES, renderDiagnosticSummary, renderFocusedDiagnostics } from "./diagnostic_snapshot.ts";
 import type { DomainAdapter } from "./domain_adapter.ts";
 import type { EvidenceRecord } from "../layered_cognitive_core.ts";
@@ -808,7 +809,10 @@ if (request.op === "settle" || request.op === "refresh_policy") {
       const noProgress = diagnostics.stagnation.noProgressStreak;
       // Facts first, interpretation second: a unit that explicitly reports no_progress is an
       // event a policy may subscribe to; interpretation (stalled streak >= 2) adds budget_low.
-      const signals = [...(request.feedback?.valid === false ? ["invalid" as const] : []),
+      // The served host only ever sees a boolean verdict, so it is read through the same
+      // settlement rule the Pi host uses (unit_settlement.ts) instead of a second local test.
+      const fallback = settlementOf({ status: request.feedback?.valid === true ? "executed" : request.feedback?.valid === false ? "rejected" : "unknown", valid: request.feedback?.valid });
+      const signals = [...(fallback.failed ? ["invalid" as const] : []),
         ...(request.feedback?.score_record_improved === true ? ["improved" as const] : []),
         ...(request.model_failure ? ["model_failure" as const] : []),
         ...(request.pass_result.no_progress === true && request.feedback?.valid !== false ? ["no_progress" as const] : []),

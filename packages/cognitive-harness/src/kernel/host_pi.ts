@@ -7,6 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { LayeredComponents, normalizeComponentName, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
+import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
 import { workspacePythonSource } from "../workspace_tool_bridge.ts";
 import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
@@ -742,7 +743,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }));
     const reviews = records(reviewsPath);
     const checks = records(resolve(root, "memory-checks.jsonl"));
-    const failures = publicReceipts.slice().reverse().findIndex(item => !["rejected", "environment_error"].includes((item as { status?: string }).status ?? ""));
+    const failures = publicReceipts.slice().reverse().findIndex(item => !settlementOf(item).failed);
     const controlStatus = system.control.scientificControlStatus();
     const unitCap = effectiveMaxToolCalls();
     const remainingUnitActions = unitCap === undefined ? 0 : Math.max(0, unitCap - toolCallsThisUnit);
@@ -951,8 +952,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
       let failedReceiptStreak = 0;
       for (let index = pastReceipts.length - 1; index >= 0; index--) {
-        const status = (pastReceipts[index].receipt ?? pastReceipts[index]).status;
-        if (status === "rejected" || status === "environment_error") failedReceiptStreak++;
+        const status = settlementOf(pastReceipts[index].receipt ?? pastReceipts[index]);
+        if (status.failed) failedReceiptStreak++;
         else break;
       }
       const decisionFacts = {
@@ -1641,7 +1642,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const proposal = [...completedActions.values()].find(item => item.id === receipt.action_id);
         if (!proposal && (pendingAction || (receipt.status !== "unknown" && !isUncommittedDuplicate))) throw new Error("receipt does not match a submitted proposal");
         if (pendingAction && receipt.action_id !== pendingAction.id) throw new Error("receipt does not match the pending proposal");
-        if (!["executed", "rejected", "environment_error", "unknown"].includes(receipt.status)) throw new Error("unknown receipt status");
+        if (!isReceiptStatus(receipt.status)) throw new Error("unknown receipt status");
         if (receipt.status === "executed" && proposal) {
           if (settlementEnabled) settledToolCalls.add(proposal.toolCallId);
           cycle++;
@@ -1743,7 +1744,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(resolve(root, "loop-checks.jsonl"), JSON.stringify({ ...latestCompletion,
             component_id: tool ? `tool/${tool.name}` : undefined, version: tool ? tool.version : undefined }) + "\n", { flag: "a" });
         }
-        const failed = verified || receipt.status === "rejected" || receipt.status === "environment_error"
+        const failed = verified || settlementOf(receipt).failed
           || latestMethod?.sequence === sequence && latestMethod.status === "error"
           || latestCompletion?.sequence === sequence && latestCompletion.status === "error";
         const nextPhase = failed ? "REFRAME" : completionDone === true ? "EXPLOIT" : loop.phase;
@@ -1759,12 +1760,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "receipt" && (event.receipt ?? event).episode_complete) {
         const settledReceipt = event.receipt ?? event;
         const settledStatus = String(settledReceipt.status ?? "unknown");
-        // Only a receipt that reports a verdict settles a unit. `proposed` and `unknown` still end
-        // the instance, but report no success, no failure and no unit verification (audit #05).
-        const settled = ["executed", "rejected", "environment_error"].includes(settledStatus);
+        // One reading of the receipt, shared with the served host (unit_settlement.ts). A status
+        // the bridge understands is a verdict by itself; `unknown` is only a verdict when the
+        // receipt says so with an explicit `valid` (a `turn ended without a submission` receipt
+        // reports `valid: false`); a bare `unknown` still ends the instance reporting no success,
+        // no failure and no unit verification (audit #05).
+        const settlement = settlementOf(settledReceipt);
+        const settled = settlement.settled;
         const hadCleanLocalVerify = unitHadCleanLocalVerify;
-        const validUnit = settledStatus === "executed";
-        const duplicateReceipt = Boolean((settledReceipt as { duplicate?: unknown }).duplicate);
+        const validUnit = settlement.valid;
+        const duplicateReceipt = settlement.duplicate;
         // consultCallsThisUnit is reset per unit; the consult cap would already stop the agent,
         // so the count at receipt time equals consults made in this unit.
         const receiptConsults = consultCallsThisUnit.count;
@@ -1778,13 +1783,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         if (settled) system.control.onUnitSettle({
           unitId: system.continuity.snapshot().unitId,
-          valid: settledStatus === "executed",
+          valid: settlement.valid,
         });
         const episodeIndex = reviewBoundary + 1;
         episodes.append({ sequence: episodeIndex, inputSequence: lastTaskSequence, receiptSequence: sequence,
           input: JSON.stringify(lastTask).slice(0, 180), receipt: JSON.stringify(settledReceipt).slice(0, 240),
           outcome: String(settledReceipt.status ?? "unknown"),
-          important: ["rejected", "environment_error"].includes(String(settledReceipt.status)) || latestCheck?.status === "counterexample" });
+          important: settlement.failed || latestCheck?.status === "counterexample" });
         components.onScopeTransition(
           cycle,
           cycle + 1,
@@ -1800,7 +1805,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const candidate = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
         let orchestration = candidate && eligible(candidate) ? candidate : undefined;
         const receipt = event.receipt ?? event;
-        const failed = ["rejected", "environment_error"].includes(receipt.status);
+        const failed = settlement.failed;
         const contradicted = latestCheck?.sequence === sequence && latestCheck.status === "counterexample";
         const settledTrial = system.trials.current();
         if (settledTrial && settledTrial.status !== "trial") recordProcess({ type: "orchestration_trial", verdict: settledTrial.status,
@@ -1827,8 +1832,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           unitsSinceStrategyReview++;
           unitsSinceL4L5Action++;
           const receiptStreak = (receipt as { no_progress_streak?: unknown }).no_progress_streak;
-          const isDuplicate = Boolean((receipt as { duplicate?: unknown }).duplicate || (receipt as { decision?: unknown }).decision === "duplicate_submission");
-          const invalidSignal = !isDuplicate && (failed || settledStatus === "rejected" || settledStatus === "environment_error");
+          const isDuplicate = settlement.duplicate;
+          const invalidSignal = !isDuplicate && failed;
           const scoreOf = (item: unknown) => {
             const value = (item as { score?: unknown } | undefined)?.score;
             return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -1842,12 +1847,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
             ? (receipt as { improved?: boolean }).improved === true
             : score !== undefined && (previousBest === undefined || score > previousBest);
-          const improved = settledStatus === "executed" && verdictImproved;
+          const improved = settlement.valid && verdictImproved;
           noProgressStreak = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
             ? Math.floor(receiptStreak)
             : improved ? 0 : noProgressStreak + 1;
           if (defaultEvo?.mode === "on_events") {
-            const onEvents = defaultEvo.onEvents ?? ["invalid", "improved", "no_progress"];
+            const onEvents = (defaultEvo.onEvents ?? DEFAULT_ON_EVENTS) as readonly string[];
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
             const milestoneEveryN = Math.max(0, Number(defaultEvo.milestoneEveryN ?? 0) || 0);
             const milestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;

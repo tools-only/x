@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installPiHost, type PiSubmissionPrepResult, type PiWorkspacePolicy } from "../../packages/cognitive-harness/src/kernel/host_pi.ts";
 import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
+import { DEFAULT_ON_EVENTS } from "../../packages/cognitive-harness/src/kernel/unit_settlement.ts";
 import { isPrecheckEvidence, normalizeFailureSignature, validateFrontierCheckerCandidate } from "./frontier_adapter.ts";
 
 const MAX_CANDIDATE_BYTES = 1024 * 1024;
@@ -181,7 +182,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -383,10 +384,11 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     allowedCarriers: config.allowed_carriers,
     seedMethodSkill: config.seed_method_skill !== false,
     enforceUsageForRevise: config.enforce_usage_for_revise ?? "off",
-    // Frontier's default cadence is event-driven (invalid / improved / no_progress)
-    // rather than periodic; a review can also run immediately after a settled
-    // unit when the host reports adapt_due on the sync receipt.
-    defaultEvolution: { mode: "on_events" as const, onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    // Frontier's default cadence is event-driven rather than periodic; a review can also run
+    // immediately after a settled unit when the host reports adapt_due on the sync receipt.
+    // The subscription is the one list the harness reads for that default (unit_settlement.ts),
+    // so a signal added there reaches this arm without a second place to edit.
+    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     scopeTransitionMode: "same_scope_local_only",

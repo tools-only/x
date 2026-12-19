@@ -23,6 +23,7 @@ export * from "./kernel/trial_controller.ts";
 export * from "./kernel/policy_engine.ts";
 export * from "./kernel/default_policy.ts";
 export * from "./kernel/kernel_runtime.ts";
+export * from "./kernel/unit_settlement.ts";
 export * from "./kernel/domain_adapter.ts";
 export * from "./kernel/host_port.ts";
 export * from "./kernel/host_pi.ts";

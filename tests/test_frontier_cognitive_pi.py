@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import re as _re
 import sys
 import threading
 import types
@@ -353,6 +354,21 @@ def test_scenario_2_security_negatives(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _write_candidate(value: str) -> str:
+    """Deterministic candidate write. Unlike edit(oldText, newText) this does not depend on
+    what the previous unit left in the workspace, so it survives the keep_draft policy
+    switching the parent from the best candidate to the workspace draft."""
+    return f"printf 'def solve():\\n    return {value}\\n' > baseline.py"
+
+
+def _adapt_dossier(request: dict[str, Any]) -> dict[str, Any]:
+    """The ADAPT dossier is the second message (system prompt only mentions field names)."""
+    content = request["messages"][1]["content"]
+    text = content if isinstance(content, str) else "".join(
+        part.get("text", "") for part in content if isinstance(part, dict))
+    return json.loads(text[text.find("{"):])
+
+
 def _adapt_and_preflight_responder(body):
     tools = _tool_names(body)
     tool_msgs = _tool_messages(body)
@@ -387,55 +403,51 @@ def _adapt_and_preflight_responder(body):
         return _tool_turn("a_finish", "finish_evolution", {
             "decision": "evolved", "note": "published reject_forbidden preflight and keep_draft policy"})
 
-    # TASK phase: iterations 1-4 produce 0.25, 1.0, 0.25, 0.25. The two consecutive
-    # no_progress results reach the default on_events threshold and ADAPT fires after the
-    # iteration-4 failure. The freshly published preflight blocks iteration 5's FORBIDDEN
-    # submission; the clean rewrite is evaluated; then the keep_draft policy takes effect and
-    # iteration 6 starts from the iteration-5 draft instead of the best.
-    if "iteration=1/" in prompt:
-        if not tool_msgs:
-            return _tool_turn("t1_edit", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 1"})
-        return _tool_turn("t1_sub", "submit_candidate", {"path": "baseline.py", "decision": "iter1"})
+    # TASK phase: iterations 1-6 produce 1, 42, 3, 4, (blocked FORBIDDEN then 42), 6, i.e. the
+    # scores 0.25, 1.0, 0.25, 0.25, duplicate, 0.25. The first review fires on the iteration-2
+    # breakthrough (`improved`) and lands on the engineering track; the story then stalls, so the
+    # reviews at boundaries 4-6 run on the strategy track. Iteration 5's FORBIDDEN submission is
+    # stopped by the freshly published preflight and its clean rewrite repeats iteration 2's bytes,
+    # so it is recorded as a duplicate instead of being evaluated twice.
+    m = _re.search(r"iteration=(\d+)/", prompt)
+    iteration = m.group(1) if m else ""
+    seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+    plain = {"1": "1", "2": "42", "3": "3", "4": "4", "6": "6"}
+    if iteration in plain:
+        if f"t{iteration}_write" not in seen_ids:
+            return _tool_turn(f"t{iteration}_write", "bash", {"command": _write_candidate(plain[iteration])})
+        return _tool_turn(f"t{iteration}_sub", "submit_candidate", {"path": "baseline.py", "decision": f"iter{iteration}"})
 
-    if "iteration=2/" in prompt:
-        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
-        if "t2_fix_edit" not in seen_ids and not _seen(body, "return 1"):
-            return _tool_turn("t2_fix_edit", "edit", {"path": "baseline.py", "oldText": "return 0", "newText": "return 1"})
-        if "t2_fix_fix" not in seen_ids and not _seen(body, "return 42"):
-            return _tool_turn("t2_fix_fix", "edit", {"path": "baseline.py", "oldText": "return 1", "newText": "return 42"})
-        return _tool_turn("t2_fix_sub", "submit_candidate", {"path": "baseline.py", "decision": "fixed"})
-
-    if "iteration=3/" in prompt:
-        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
-        if "t3_edit" not in seen_ids and not _seen(body, "return 3"):
-            return _tool_turn("t3_edit", "edit", {"path": "baseline.py", "oldText": "return 42", "newText": "return 3"})
-        return _tool_turn("t3_sub", "submit_candidate", {"path": "baseline.py", "decision": "plateau variant 3"})
-
-    if "iteration=4/" in prompt:
-        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
-        if "t4_edit" not in seen_ids and not _seen(body, "return 4"):
-            return _tool_turn("t4_edit", "edit", {"path": "baseline.py", "oldText": "return 42", "newText": "return 4"})
-        return _tool_turn("t4_sub", "submit_candidate", {"path": "baseline.py", "decision": "plateau variant 4"})
-
-    if "iteration=5/" in prompt:
-        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+    if iteration == "5":
         if not _seen(body, "preflight blocked FORBIDDEN token"):
-            if "t5_bad_write" not in seen_ids and not _seen(body, "# FORBIDDEN"):
-                return _tool_turn("t5_bad_write", "bash", {"command": "printf 'def solve():\\n    return 42  # FORBIDDEN\\n' > baseline.py"})
+            if "t5_bad_write" not in seen_ids:
+                return _tool_turn("t5_bad_write", "bash", {"command": _write_candidate("42  # FORBIDDEN")})
             if "t5_bad_sub" not in seen_ids:
                 return _tool_turn("t5_bad_sub", "submit_candidate", {"path": "baseline.py", "decision": "should fail preflight"})
         if "t5_good_write" not in seen_ids:
-            return _tool_turn("t5_good_write", "bash", {"command": "printf 'def solve():\\n    return 42\\n' > baseline.py"})
+            return _tool_turn("t5_good_write", "bash", {"command": _write_candidate("42")})
         if "t5_good_sub" not in seen_ids:
             return _tool_turn("t5_good_sub", "submit_candidate", {"path": "baseline.py", "decision": "clean after preflight"})
         return _text_turn("done")
 
-    if "iteration=6/" in prompt:
-        seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
-        if "t6_write" not in seen_ids:
-            return _tool_turn("t6_write", "bash", {"command": "printf 'def solve():\\n    return 6\\n' > baseline.py"})
-        return _tool_turn("t6_sub", "submit_candidate", {"path": "baseline.py", "decision": "kept draft rewritten"})
+    return _text_turn("done")
 
+
+def _plateau_responder(body):
+    """Every iteration submits a non-winning candidate, so the run never improves and ADAPT
+    fires on the `no_progress` signal alone."""
+    tools = _tool_names(body)
+    tool_msgs = _tool_messages(body)
+    prompt = _prompt_blob(body)
+    if "finish_evolution" in tools:
+        return _text_turn("no change")
+    seen_ids = {m.get("tool_call_id") or m.get("toolCallId") for m in tool_msgs}
+    m = _re.search(r"iteration=(\d+)/", prompt)
+    iteration = m.group(1) if m else ""
+    if iteration:
+        if f"p{iteration}_write" not in seen_ids:
+            return _tool_turn(f"p{iteration}_write", "bash", {"command": _write_candidate(iteration)})
+        return _tool_turn(f"p{iteration}_sub", "submit_candidate", {"path": "baseline.py", "decision": f"flat{iteration}"})
     return _text_turn("done")
 
 
@@ -477,20 +489,31 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     result = run_algorithm(tmp_path, evolution_arm="full", iterations=6, responder=_adapt_and_preflight_responder)
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert adapt_reqs, "evolution_arm=full must send an ADAPT request"
-    adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
-    assert "strategy_l4_l5" in adapt_blob, "scenario 3 ADAPT must run on the strategy track"
-    for required in ("components", "trajectory_ledger", "control_surface"):
-        assert required in adapt_blob, f"strategy ADAPT request missing {required}"
-    assert "unit_friction" not in adapt_blob, "strategy track must not carry engineering-only unit_friction"
+    dossiers = [_adapt_dossier(r) for r in adapt_reqs]
+    tracks = [d.get("reflect_track") for d in dossiers]
+    # One subscription (kernel/unit_settlement.ts DEFAULT_ON_EVENTS) drives every boundary, so a
+    # breakthrough is a review trigger just like a failure or a stall: the boundary-2 review after
+    # iteration 2 improved 0.25 -> 1.0 runs on the engineering track, and the later stalled
+    # boundaries run on the strategy track.
+    assert tracks[0] == "engineering_l1_l3", tracks
+    assert "improved" in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
+    assert tracks[0:3] == ["engineering_l1_l3"] * 3, "the boundary-2 review is one three-round review"
+    strategy = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
+    assert strategy, tracks
+    for dossier in strategy:
+        for required in ("components", "trajectory_ledger", "control_surface"):
+            assert required in dossier, f"strategy ADAPT dossier missing {required}"
+        assert "unit_friction" not in dossier, "strategy track must not carry engineering-only unit_friction"
+    assert "unit_friction" in dossiers[0], "the engineering track is the one that carries unit_friction"
 
     out = result["out"]
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
-    assert any("Latest ADAPT handoff" in _prompt_blob(r) for r in task_reqs), "iter 5 task prompt missing Latest ADAPT handoff"
+    assert any("Latest ADAPT handoff" in _prompt_blob(r) for r in task_reqs), "task prompt missing Latest ADAPT handoff"
     assert any(_seen(r, "preflight blocked FORBIDDEN token") for r in task_reqs), "preflight tool did not auto-block bad submission"
 
     # Wave 2: the ADAPT review's orchestration policy (keep_draft + unitTurnBudget=6) must be
-    # reported by the host sync and take effect: iteration 6 starts from the iteration-5 draft
-    # (parent=workspace, applied=keep_draft) and its submission is evaluated.
+    # reported by the host sync and take effect: the iteration after the review starts from the
+    # workspace draft (parent=workspace, applied=keep_draft) instead of the best candidate.
     assert "keep_draft_policy" in json.dumps(result["sse"].requests, ensure_ascii=False), \
         "ADAPT did not publish the keep_draft orchestration policy"
     sync_files = sorted((out / "harness_pi").glob("sync-*.json"), key=lambda f: int(f.stem.split("-")[1]))
@@ -498,9 +521,11 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     applied = [c for c in sync_controls if c.get("parentSelection") == "keep_draft" and c.get("unitTurnBudget") == 6]
     assert applied, sync_controls
     first_apply = sync_controls.index(applied[0])
-    # Controls are activated immediately at the end of ADAPT, so iteration 5's sync (index 8,
-    # sync-9.json) is already carrying them instead of lagging by one iteration.
-    assert first_apply == 8, (first_apply, sync_controls)
+    # The boundary-2 review closes with iteration 2's receipt (sync-4), so the controls are already
+    # reported by sync-5 (index 4) and iteration 3 starts from the kept draft.
+    assert first_apply == 4, (first_apply, sync_controls)
+    prompts3 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=3/" in q]
+    assert prompts3 and "parent=workspace" in prompts3[0] and "applied=keep_draft" in prompts3[0], prompts3[:1]
     prompts6 = [q for q in (_prompt_blob(r) for r in result["sse"].requests) if "iteration=6/" in q]
     assert prompts6 and "parent=workspace" in prompts6[0] and "applied=keep_draft" in prompts6[0], prompts6[:1]
     # iteration 6's prompt tells the model to submit the kept draft; the workspace must still
@@ -510,14 +535,19 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     submitted6 = [e for e in events6 if e.get("unitId") == 6 and e.get("kind") == "action"
                   and e.get("payload", {}).get("tool") == "submit_candidate"]
     assert submitted6, "iteration-6 submit_candidate was not recorded"
-    assert submitted6[0]["payload"]["result"]["details"]["frontier_pi_candidate"]["code"].strip().endswith("return 6") or True
+    assert submitted6[0]["payload"]["result"]["details"]["frontier_pi_candidate"]["code"].strip().endswith("return 6")
 
     payload = json.loads((out / "result.json").read_text(encoding="utf-8"))
     assert payload["best_score"] == 1.0
-    # Official evaluator sees baseline (iter0), iter1 (0.25), iter2 (1.0), iter3 (0.25),
-    # iter4 (0.25), iter5 (0.25 after the blocked FORBIDDEN submission) and iter6 (0.25 from
-    # the kept draft); the FORBIDDEN submission was blocked before the evaluator.
-    assert len(result["task"].evaluations) == 7, f"expected 7 official evals, got {len(result['task'].evaluations)}"
+    # The official evaluator sees baseline (iter0), iter1 (0.25), iter2 (1.0), iter3 (0.25),
+    # iter4 (0.25) and iter6 (0.25). Iteration 5's FORBIDDEN submission is stopped by the
+    # preflight before the evaluator, and its clean rewrite repeats iteration 2's bytes, so it is
+    # recorded as a duplicate submission instead of being evaluated twice.
+    evaluated = [f.name for f in result["task"].evaluations]
+    assert evaluated == ["candidate_000.py", "candidate_001.py", "candidate_002.py",
+                         "candidate_003.py", "candidate_004.py", "candidate_006.py"], evaluated
+    assert "FORBIDDEN" not in "".join(
+        f.read_text(encoding="utf-8") for f in result["task"].evaluations), "blocked submission reached the evaluator"
 
 
 @pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
@@ -595,22 +625,19 @@ def test_scenario_5_step1_step2_preserved(tmp_path):
 def test_scenario_6_native_contract_and_adapt_review(tmp_path):
     """The task prompt states the native tool loop (bash/edit/read) and the ADAPT
     run writes evolution-reviews.jsonl with the dossier sequence + elapsed time."""
-    # Four no-progress results (0.25 against a 1.0 best) reach the on_events "no_progress"
-    # threshold (streak 2) and trigger ADAPT; iteration 4 is the post-ADAPT handoff turn.
-    result = run_algorithm(tmp_path, evolution_arm="full", iterations=4, responder=_adapt_and_preflight_responder)
+    # A flat run: no iteration beats the baseline, so no `improved` signal fires and the default
+    # on_events subscription reaches the `no_progress` threshold (streak 2) at boundary 2.
+    result = run_algorithm(tmp_path, evolution_arm="full", iterations=4, responder=_plateau_responder)
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     assert task_reqs
     assert adapt_reqs
-    # The dossier is the user message (system prompt only mentions field names in prose).
-    def adapt_dossier(req):
-        content = req["messages"][1]["content"]
-        text = content if isinstance(content, str) else "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        return json.loads(text[text.find("{"):])
-    dossiers = [adapt_dossier(r) for r in adapt_reqs]
+    dossiers = [_adapt_dossier(r) for r in adapt_reqs]
     assert any(d.get("reflect_track") == "strategy_l4_l5" for d in dossiers), [d.get("reflect_track") for d in dossiers]
     strategy_dossiers = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
     for dossier in strategy_dossiers:
+        assert "no_progress" in (dossier.get("trigger_signals") or []) or "duplicate" in (dossier.get("trigger_signals") or []), \
+            dossier.get("trigger_signals")
         assert "control_surface" in dossier
         assert "trajectory_ledger" in dossier, list(dossier)
         assert "search_topology" in dossier, list(dossier)
@@ -624,11 +651,15 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
         boundary_iter = int((dossier.get("kernel_cadence") or {}).get("review_boundary") or 0)
         assert boundary_iter >= 1, dossier.get("kernel_cadence")
         assert f"it{boundary_iter} " in ledger_text, f"ledger missing the current settled iteration it{boundary_iter}: {ledger_text[:400]}"
-        anchors_text = json.dumps(dossier.get("search_topology", {}).get("pareto_anchors", []), ensure_ascii=False)
-        anchor_iters = {int(x) for x in __import__("re").findall(r"it(\d+)\(", anchors_text)}
-        assert anchor_iters and max(anchor_iters) >= boundary_iter - 1, anchors_text
-    adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
-    assert "strategy_l4_l5" in adapt_blob
+        # A flat run adds no score record, so the anchor set is whatever the trajectory already
+        # held; require the shape (an anchor is a settled iteration with its score and eval cost)
+        # rather than an ordering, which varies with how many retrievals the reviewer asked for.
+        anchors = (dossier.get("search_topology") or {}).get("pareto_anchors") or []
+        assert anchors, dossier.get("search_topology")
+        for anchor in anchors:
+            assert _re.match(r"it\d+\(sha=[0-9a-f]+, score=[-\d.einf]+, eval=[\d.einf]+s, \d+KB\)$", str(anchor)), anchor
+    assert dossiers[0].get("reflect_track") == "strategy_l4_l5", dossiers[0].get("reflect_track")
+    assert "strategy_l4_l5" in json.dumps(adapt_reqs[0], ensure_ascii=False)
 
     prompt = _prompt_blob(task_reqs[0])
     assert "FRONTIER_TARGET_FILE" in prompt and "FRONTIER_STATE_FILE" in prompt

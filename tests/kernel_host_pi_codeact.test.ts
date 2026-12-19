@@ -1186,6 +1186,47 @@ test("reflect_component folds names, routes upsert, and accepts an object body",
   assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
 });
 
+test("a receipt that reports valid:false under an unknown status settles the unit as a failure", async () => {
+  // The bridge reports a turn that produced no evaluated artifact as
+  // {"status": "unknown", "valid": false, ...}. Reading only the status left that unit unsettled,
+  // so no invalid signal fired, no_progress_streak stayed at zero and the review schedule never
+  // became due. The receipt states a failure outright, so it counts as one.
+  const root = mkdtempSync(join(tmpdir(), "codeact-settlement-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 5,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const settle = async (seqIn: number, receipt: Record<string, unknown>) => {
+    writeInput(root, seqIn, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(seqIn));
+    writeReceipt(root, seqIn + 1, { episode_complete: true, run_complete: false, ...receipt });
+    await commands.get("_cognitive_sync").handler(String(seqIn + 1));
+    return JSON.parse(readFileSync(join(root, `sync-${seqIn + 1}.json`), "utf8"));
+  };
+  // An ungraded `unknown` (no flag) is still not a verdict: the boundary does not advance and no
+  // review becomes due (audit #05).
+  const ungraded = await settle(1, { status: "unknown", feedback: "uncertain" });
+  assert.equal(ungraded.adapt_due, false);
+  // One failure with the flag set is enough: minNoProgressStreak=5 would never fire on no_progress.
+  const failed = await settle(3, { status: "unknown", summary: "turn ended without a submission", valid: false });
+  assert.equal(failed.adapt_due, true, JSON.stringify(failed));
+  const decisions = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8")
+    .trim().split("\n").map(line => JSON.parse(line));
+  // The ungraded receipt is skipped; the failure is a settlement that carries the invalid signal.
+  assert.deepEqual(decisions.map(item => item.settlement), ["skipped:unknown", "unknown"]);
+  const settledDecision = decisions[1];
+  assert.deepEqual(settledDecision.trigger_signals, ["invalid"]);
+  assert.equal(settledDecision.boundary, 1);
+  // The episode index records the failure as important, so a later reader can find it.
+  const episodes = readFileSync(join(root, "episode-index.json"), "utf8");
+  assert.match(episodes, /"important":true/);
+  assert.ok(hooks.get("before_agent_start"));
+});
+
 test("a protocol-only failure is tagged so the review loop can forgive it", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-format-"));
   const { tools } = makeHost({ root });
