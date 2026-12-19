@@ -35,6 +35,7 @@ QUERY_MARKER = "## Current task query"
 PROVIDER = "frontier-pi"
 UNKNOWN_SEQUENCE = "unknown public event sequence"
 _TERMINAL_TYPES = frozenset({"agent_settled", "agent_end"})
+DEFAULT_MAX_TOKENS = 16384
 
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
@@ -103,6 +104,67 @@ def _extract_blocked_duplicate_path(events: list[dict[str, Any]]) -> str | None:
             raw_path = args.get("path")
             return str(raw_path).strip() if isinstance(raw_path, str) and raw_path.strip() else ""
     return None
+
+
+def _resolve_model_max_tokens(cfg: Any) -> int:
+    for container in (getattr(cfg, "algorithm", None), getattr(cfg, "llm", None)):
+        if container is None:
+            continue
+        raw = container.get("max_tokens") if isinstance(container, dict) else getattr(container, "max_tokens", None)
+        if raw is None and hasattr(container, "get"):
+            try:
+                raw = container.get("max_tokens")
+            except Exception:  # noqa: BLE001
+                raw = None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+            return int(raw)
+    return DEFAULT_MAX_TOKENS
+
+
+def _last_assistant_stop(events: list[dict[str, Any]]) -> tuple[str | None, str | None, int | None]:
+    """Return (stop_reason, error_message, output_tokens) for the last assistant message in RPC events."""
+    def _extract_msg(msg: Any) -> tuple[str | None, str | None, int | None] | None:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return None
+        stop_reason = msg.get("stopReason") or msg.get("stop_reason")
+        err_msg = msg.get("errorMessage") or msg.get("error_message")
+        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+        raw_out = usage.get("output") if usage.get("output") is not None else usage.get("completion_tokens")
+        out_tokens = int(raw_out) if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) else None
+        return (
+            str(stop_reason) if stop_reason else None,
+            str(err_msg).strip() if err_msg else None,
+            out_tokens,
+        )
+
+    for event in reversed(events):
+        if not isinstance(event, dict):
+            continue
+        etype = event.get("type")
+        if etype in ("message_end", "turn_end"):
+            extracted = _extract_msg(event.get("message"))
+            if extracted is not None:
+                return extracted
+        elif etype == "agent_end":
+            msgs = event.get("messages")
+            if isinstance(msgs, list):
+                for msg in reversed(msgs):
+                    extracted = _extract_msg(msg)
+                    if extracted is not None:
+                        return extracted
+    return None, None, None
+
+
+def _format_no_submission_summary(events: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return factual (summary, diagnostic) for a turn that ended without submit_candidate."""
+    stop_reason, err_msg, out_tokens = _last_assistant_stop(events)
+    if stop_reason == "length":
+        detail = f"stopReason=length, output_tokens={out_tokens}" if out_tokens is not None else "stopReason=length"
+        return f"turn ended without a submission ({detail})", detail
+    if stop_reason == "error" and err_msg:
+        detail = f"stopReason=error: {err_msg[:160]}"
+        return f"turn ended without a submission ({detail})", detail
+    return "turn ended without a submission", ""
 
 
 def _sha256_text(text: str) -> str:
@@ -902,7 +964,7 @@ class CognitivePiAlgorithm(Algorithm):
         from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, backup_workspace_draft,
                                  extract_task_bundle, mirror_archive, stage_workspace,
                                  sync_parent_to_workspace, write_best_anchor)
-        from .pi_launcher import (build_isolated_command, cleanup_descendant_processes,
+        from .pi_launcher import (_configured_thinking, build_isolated_command, cleanup_descendant_processes,
                                   pi_base_command, resolve_pi_cli)
 
         output = Path(self.output_dir)
@@ -923,6 +985,9 @@ class CognitivePiAlgorithm(Algorithm):
 
         initial = Path(task.initial_program_path()).resolve()
         target_name = initial.name
+        workspace_target = workspace / target_name
+        if not workspace_target.exists():
+            workspace_target.write_text(initial.read_text(encoding="utf-8"), encoding="utf-8")
         task_text = ""
         try:
             bundle = extract_task_bundle(self.cfg, Path(self.repo_root), workspace_target_name=target_name)
@@ -933,9 +998,6 @@ class CognitivePiAlgorithm(Algorithm):
         except Exception as error:  # noqa: BLE001 - retain the initial-program fallback
             task_text = "Public task bundle could not be staged for this run. Use the initial program and the files available in the workspace."
             print(f"Frontier public task staging failed ({type(error).__name__}): {error}", file=sys.stderr)
-        workspace_target = workspace / target_name
-        if not workspace_target.exists():
-            workspace_target.write_text(initial.read_text(encoding="utf-8"), encoding="utf-8")
         initial_copy = candidates_dir / f"candidate_{0:03d}{initial.suffix}"
         initial_copy.write_text(workspace_target.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -981,7 +1043,8 @@ class CognitivePiAlgorithm(Algorithm):
             (agent_dir / "models.json").write_text(json.dumps({"providers": {PROVIDER: {
                 "baseUrl": proxy.url, "api": "openai-completions", "apiKey": "local-proxy",
                 "models": [{"id": model, "name": model, "reasoning": True, "contextWindow": 128000,
-                            "maxTokens": int(getattr(self.cfg.llm, "max_tokens", None) or 4096)}]}}}), encoding="utf-8")
+                            "maxTokens": _resolve_model_max_tokens(self.cfg)}]}}}), encoding="utf-8")
+            configured_thinking = _configured_thinking(self.cfg, None)
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
                                                       encoding="utf-8")
 
@@ -1217,6 +1280,7 @@ class CognitivePiAlgorithm(Algorithm):
                 early_stop: dict[str, Any] | None = None
                 turn_events: list[dict[str, Any]] = []
                 retry_events: list[dict[str, Any]] = []
+                fallback_events: list[dict[str, Any]] = []
                 try:
                     kernel.send("prompt", message=prompt, response_timeout=60.0)
                     wait_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
@@ -1227,10 +1291,21 @@ class CognitivePiAlgorithm(Algorithm):
                     )
                     action, action_id, early_stop = _extract_rpc_outcome(turn_events)
                     if action is None and early_stop is None and int(getattr(proxy, "calls", 0)) < call_limit:
+                        turn_stop, _, _ = _last_assistant_stop(turn_events)
+                        if turn_stop == "length":
+                            nudge_message = (
+                                f"Your previous response hit the output token limit (stopReason=length) before emitting a tool call. "
+                                f"Keep reasoning brief and call submit_candidate once when {target_name} is ready"
+                                + (" or call stop_search." if options["allow_agent_stop"] else ".")
+                            )
+                        else:
+                            nudge_message = (
+                                f"No candidate was submitted. Call submit_candidate once when {target_name} is ready"
+                                + (" or call stop_search." if options["allow_agent_stop"] else ".")
+                            )
                         kernel.send(
                             "prompt",
-                            message=f"No candidate was submitted. Call submit_candidate once when {target_name} is ready"
-                                    + (" or call stop_search." if options["allow_agent_stop"] else "."),
+                            message=nudge_message,
                             response_timeout=60.0,
                         )
                         retry_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
@@ -1240,6 +1315,38 @@ class CognitivePiAlgorithm(Algorithm):
                             stop_after_progress_tools={"submit_candidate", "stop_search"},
                         )
                         action, action_id, early_stop = _extract_rpc_outcome(retry_events)
+                        retry_stop, _, _ = _last_assistant_stop(retry_events)
+                        if action is None and early_stop is None and retry_stop == "length" and int(getattr(proxy, "calls", 0)) < call_limit:
+                            thinking_lowered = False
+                            try:
+                                kernel.send("set_thinking_level", level="off", response_timeout=15.0)
+                                thinking_lowered = True
+                            except Exception:  # noqa: BLE001 - older/fake kernels may omit set_thinking_level
+                                pass
+                            try:
+                                kernel.send(
+                                    "prompt",
+                                    message=(
+                                        f"Your previous response again hit the output token limit (stopReason=length) with no submission. "
+                                        f"Thinking is temporarily disabled for this recovery step: if {target_name} is ready, "
+                                        f"call submit_candidate now with minimal text"
+                                        + (" or call stop_search." if options["allow_agent_stop"] else ".")
+                                    ),
+                                    response_timeout=60.0,
+                                )
+                                fallback_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
+                                fallback_events = kernel.wait_for_agent_events(
+                                    timeout=fallback_budget,
+                                    watchdog=watchdog,
+                                    stop_after_progress_tools={"submit_candidate", "stop_search"},
+                                )
+                                action, action_id, early_stop = _extract_rpc_outcome(fallback_events)
+                            finally:
+                                if thinking_lowered:
+                                    try:
+                                        kernel.send("set_thinking_level", level=configured_thinking or "medium", response_timeout=15.0)
+                                    except Exception:  # noqa: BLE001 - best-effort restore
+                                        pass
                 except Exception:  # noqa: BLE001 - Pi crash/timeout: restart preserving state
                     try:
                         kernel.abort()
@@ -1269,7 +1376,8 @@ class CognitivePiAlgorithm(Algorithm):
                     tracker.finish("stop_search", str(early_stop.get("reason") or "agent_stopped"), completed=True)
                     break
                 if action is None:
-                    blocked_dup_rel = _extract_blocked_duplicate_path([*turn_events, *retry_events])
+                    all_turn_events = [*turn_events, *retry_events, *fallback_events]
+                    blocked_dup_rel = _extract_blocked_duplicate_path(all_turn_events)
                     dup_file = (workspace / blocked_dup_rel) if blocked_dup_rel else workspace_target
                     if blocked_dup_rel is not None and dup_file.is_file():
                         dup_code = dup_file.read_text(encoding="utf-8", errors="replace")
@@ -1295,13 +1403,17 @@ class CognitivePiAlgorithm(Algorithm):
                         if dup_sync.get("adapt_due") and not tracker.stop_reason:
                             complete_adapt(dup_sync)
                     else:
-                        none_sync = emit_receipt({
-                            "status": "unknown", "summary": "turn ended without a submission",
+                        no_sub_summary, no_sub_diag = _format_no_submission_summary(all_turn_events)
+                        none_payload: dict[str, Any] = {
+                            "status": "unknown", "summary": no_sub_summary,
                             "valid": False, "improved": False, "episode_complete": True,
                             "run_complete": False, "final": False, "iteration": iteration,
-                        }, iteration=iteration)
+                        }
+                        if no_sub_diag:
+                            none_payload["diagnostic"] = no_sub_diag
+                        none_sync = emit_receipt(none_payload, iteration=iteration)
                         apply_controls(none_sync)
-                        if none_sync.get("adapt_due"):
+                        if none_sync.get("adapt_due") and not tracker.stop_reason:
                             complete_adapt(none_sync)
                 else:
                     current_sha = _sha256_text(action["code"])
