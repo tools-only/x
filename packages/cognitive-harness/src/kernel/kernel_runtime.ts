@@ -21,7 +21,7 @@ import type { HostPort } from "./host_port.ts";
 import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 import { matchesWhen, projectWorldState, type WorldStateCheck, type WorldStateSnapshot } from "./world_state.ts";
-import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
+import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, compileWorkflow, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 import { seedMethodSkill } from "./method_skill.ts";
@@ -524,12 +524,16 @@ export function createSelfEvolutionSystem(options: {
     },
     async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
       handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number;
-      signal?: AbortSignal; requestId?: string;
+      signal?: AbortSignal; requestId?: string; optional?: boolean;
     }) {
       const active = system.activeWorkflow();
+      const compiled = await compileWorkflow(active.body, 15000, opts.signal);
+      if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle")) {
+        return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true };
+      }
       const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
       const res = await executeWorkflow({
-        source: active.body,
+        compiled,
         entrypoint,
         snapshot,
         outcome: opts.outcome,
@@ -543,7 +547,7 @@ export function createSelfEvolutionSystem(options: {
           payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
         store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
       }
-      return res;
+      return { ...res, skipped: false };
     },
     async invokeTool(kind: "tool", name: string, args: unknown) {
       const item = live().find(candidate => candidate.kind === kind && candidate.name === name);

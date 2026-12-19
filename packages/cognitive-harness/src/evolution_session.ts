@@ -1,5 +1,13 @@
 import { Type } from "typebox";
 
+export type PinnedExperimentInput = {
+  hypothesis: string;
+  test: string;
+  expected: string;
+  falsifier?: string;
+  ttl?: number;
+};
+
 export function createSessionDeadline(options: {
   timeoutMs: number;
   signal?: AbortSignal;
@@ -52,7 +60,7 @@ export async function runEvolutionSession(options: {
    *  meta-thinking rounds; a semantic rejection still does. */
   formatGraceRounds?: number;
   record: (event: Record<string, unknown>) => void;
-}): Promise<{ decision: string; mutations: string[]; note: string }> {
+}): Promise<{ decision: string; mutations: string[]; note: string; next_experiment?: PinnedExperimentInput }> {
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
@@ -62,6 +70,7 @@ export async function runEvolutionSession(options: {
   let spent = 0;
   let decision = "incomplete";
   let note = "";
+  let nextExperiment: PinnedExperimentInput | undefined;
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
       const reply: any = await deadline.run(() => options.modelRegistry.streamSimple(options.model, {
@@ -70,7 +79,14 @@ export async function runEvolutionSession(options: {
           name: "finish_evolution", description: "End this review and return to the task.",
           parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change"), Type.Literal("applied")]),
             note: Type.String(), mutations: Type.Optional(Type.Array(Type.String())),
-            changed_components: Type.Optional(Type.Array(Type.String())) }),
+            changed_components: Type.Optional(Type.Array(Type.String())),
+            next_experiment: Type.Optional(Type.Object({
+              hypothesis: Type.String(),
+              test: Type.String(),
+              expected: Type.String(),
+              falsifier: Type.Optional(Type.String()),
+              ttl: Type.Optional(Type.Number()),
+            })) }),
         }],
       }, { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result());
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
@@ -87,7 +103,25 @@ export async function runEvolutionSession(options: {
           formatOnly = false;
           decision = mutations.length ? "evolved" : "no_change";
           note = String(call.arguments?.note ?? "");
-          result = { content: [{ type: "text", text: `review finished: ${decision}` }] };
+          const rawExp = call.arguments?.next_experiment;
+          if (rawExp && typeof rawExp === "object" && !Array.isArray(rawExp)) {
+            const hypothesis = String(rawExp.hypothesis ?? "").trim();
+            const test = String(rawExp.test ?? "").trim();
+            const expected = String(rawExp.expected ?? "").trim();
+            if (hypothesis && test && expected) {
+              const rawFalsifier = typeof rawExp.falsifier === "string" ? rawExp.falsifier.trim() : "";
+              const rawTtl = Number(rawExp.ttl);
+              const ttl = Number.isFinite(rawTtl) ? Math.min(4, Math.max(1, Math.floor(rawTtl))) : 2;
+              nextExperiment = {
+                hypothesis,
+                test,
+                expected,
+                ...(rawFalsifier ? { falsifier: rawFalsifier } : {}),
+                ttl,
+              };
+            }
+          }
+          result = { content: [{ type: "text", text: `review finished: ${decision}${nextExperiment ? " (pinned next_experiment)" : ""}` }] };
         } else {
           const tool = options.tools.find(item => item.name === call.name);
           if (!tool) result = { content: [{ type: "text", text: "tool unavailable in ADAPT" }], isError: true, format_error: true };
@@ -134,6 +168,6 @@ export async function runEvolutionSession(options: {
   } finally {
     deadline.dispose();
   }
-  options.record({ type: "finish", decision, mutations, note });
-  return { decision, mutations, note };
+  options.record({ type: "finish", decision, mutations, note, ...(nextExperiment ? { next_experiment: nextExperiment } : {}) });
+  return { decision, mutations, note, ...(nextExperiment ? { next_experiment: nextExperiment } : {}) };
 }

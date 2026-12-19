@@ -5,6 +5,117 @@ import { dirname, join } from "node:path";
 import { artifactHash, sourceHash } from "./layered_orchestration_compiler.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT } from "./layered_orchestration_contract.ts";
 
+type EntrypointTypeSpec = {
+  params: string[];
+  returnType?: string;
+};
+
+const POLICY_GLOBALS_DTS = `import type {
+  Json as __G_Json,
+  ComponentKind as __G_ComponentKind,
+  ExactRef as __G_ExactRef,
+  LoopEvent as __G_LoopEvent,
+  PassFacts as __G_PassFacts,
+  LoopView as __G_LoopView,
+  EvolutionControl as __G_EvolutionControl,
+  ActionGuards as __G_ActionGuards,
+  Policy as __G_Policy,
+  PolicyResult as __G_PolicyResult,
+} from "@harness/orchestration";
+declare global {
+  type Json = __G_Json;
+  type ComponentKind = __G_ComponentKind;
+  type ExactRef = __G_ExactRef;
+  type LoopEvent = __G_LoopEvent;
+  type PassFacts = __G_PassFacts;
+  type LoopView = __G_LoopView;
+  type EvolutionControl = __G_EvolutionControl;
+  type ActionGuards = __G_ActionGuards;
+  type Policy = __G_Policy;
+  type PolicyResult<S = __G_Json> = __G_PolicyResult<S>;
+}
+`;
+
+const WORKFLOW_GLOBALS_DTS = `import type {
+  Json as __G_Json,
+  ComponentKind as __G_ComponentKind,
+  WorldStateSnapshot as __G_WorldStateSnapshot,
+  WorkflowComponentRef as __G_WorkflowComponentRef,
+  RpcResult as __G_RpcResult,
+  StepOptions as __G_StepOptions,
+  AgentOptions as __G_AgentOptions,
+  EvolveOptions as __G_EvolveOptions,
+  SettleOutcome as __G_SettleOutcome,
+  WorkflowCtx as __G_WorkflowCtx,
+} from "@harness/workflow";
+declare global {
+  type Json = __G_Json;
+  type ComponentKind = __G_ComponentKind;
+  type WorldStateSnapshot = __G_WorldStateSnapshot;
+  type WorkflowComponentRef = __G_WorkflowComponentRef;
+  type RpcResult<T = unknown> = __G_RpcResult<T>;
+  type StepOptions = __G_StepOptions;
+  type AgentOptions = __G_AgentOptions;
+  type EvolveOptions = __G_EvolveOptions;
+  type SettleOutcome = __G_SettleOutcome;
+  type WorkflowCtx = __G_WorkflowCtx;
+}
+`;
+
+function prepareTypedCheckSource(
+  ts: typeof import("typescript"),
+  source: string,
+  file: import("typescript").SourceFile,
+  specs: Record<string, EntrypointTypeSpec>,
+): string {
+  const insertions: Array<{ pos: number; text: string }> = [];
+  const annotate = (
+    fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression,
+    spec: EntrypointTypeSpec,
+  ) => {
+    let returnHandled = false;
+    const isUnparenArrow = ts.isArrowFunction(fn)
+      && fn.parameters.length === 1
+      && !fn.getChildren(file).some(c => c.kind === ts.SyntaxKind.CloseParenToken);
+    for (let i = 0; i < fn.parameters.length && i < spec.params.length; i++) {
+      const param = fn.parameters[i];
+      if (param.type || param.dotDotDotToken) continue;
+      const typeText = spec.params[i];
+      if (isUnparenArrow) {
+        insertions.push({ pos: param.getStart(file), text: "(" });
+        const suffix = spec.returnType && !fn.type ? `: ${typeText}): ${spec.returnType}` : `: ${typeText})`;
+        insertions.push({ pos: param.name.getEnd(), text: suffix });
+        returnHandled = Boolean(spec.returnType && !fn.type);
+      } else {
+        insertions.push({ pos: (param.questionToken ?? param.name).getEnd(), text: `: ${typeText}` });
+      }
+    }
+    if (spec.returnType && !fn.type && !returnHandled) {
+      const closeParen = fn.getChildren(file).find(c => c.kind === ts.SyntaxKind.CloseParenToken);
+      if (closeParen) insertions.push({ pos: closeParen.getEnd(), text: `: ${spec.returnType}` });
+    }
+  };
+  for (const stmt of file.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text && Object.hasOwn(specs, stmt.name.text)) {
+      annotate(stmt, specs[stmt.name.text]);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && Object.hasOwn(specs, decl.name.text) && decl.initializer
+          && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
+          annotate(decl.initializer, specs[decl.name.text]);
+        }
+      }
+    }
+  }
+  if (!insertions.length) return source;
+  insertions.sort((a, b) => b.pos - a.pos);
+  let out = source;
+  for (const ins of insertions) {
+    out = out.slice(0, ins.pos) + ins.text + out.slice(ins.pos);
+  }
+  return out;
+}
+
 async function compile(source: string) {
   const ts = (await import("typescript")).default;
   const abi = readFileSync(new URL("./layered_orchestration_abi.d.ts", import.meta.url), "utf8");
@@ -19,10 +130,23 @@ async function compile(source: string) {
     ts.forEachChild(node, inspect);
   }
   inspect(file);
+  for (const stmt of file.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && ["initialState", "reduce"].includes(decl.name.text) && decl.initializer
+        && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+        && (decl.initializer.asteriskToken || decl.initializer.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))) {
+        throw Error("entrypoints must be synchronous functions");
+      }
+    }
+  }
+  const checkedSource = prepareTypedCheckSource(ts, source, file, {
+    reduce: { params: ["__Event", "ReturnType<typeof initialState>", "__View"], returnType: "__Result" },
+  });
   const wrapper = `\nimport type {LoopEvent as __Event,LoopView as __View,PolicyResult as __Result,Json as __Json} from "@harness/orchestration";
 const __initial:()=>__Json=initialState;
 const __reduce:(e:__Event,s:ReturnType<typeof initialState>,v:__View)=>__Result=reduce;`;
-  const virtual = new Map([["/policy.ts", source + wrapper], ["/abi.d.ts", abi]]);
+  const virtual = new Map([["/policy_globals.d.ts", POLICY_GLOBALS_DTS], ["/policy.ts", checkedSource + wrapper], ["/abi.d.ts", abi]]);
   const libRoot = dirname(createRequire(import.meta.url).resolve("typescript"));
   const read = (path: string) => {
     if (virtual.has(path)) return virtual.get(path);
@@ -36,7 +160,7 @@ const __reduce:(e:__Event,s:ReturnType<typeof initialState>,v:__View)=>__Result=
   host.fileExists = path => read(path) !== undefined;
   host.getSourceFile = (path, target) => { const text = read(path); return text === undefined ? undefined : ts.createSourceFile(path, text, target, true); };
   host.resolveModuleNames = names => names.map(name => name === "@harness/orchestration" ? { resolvedFileName: "/abi.d.ts", extension: ts.Extension.Dts } : undefined);
-  const program = ts.createProgram(["/policy.ts"], options, host);
+  const program = ts.createProgram(["/policy_globals.d.ts", "/policy.ts"], options, host);
   const errors = ts.getPreEmitDiagnostics(program);
   if (errors.length) throw Error(ts.formatDiagnostics(errors.slice(0, 8), { getCanonicalFileName: p => p, getCurrentDirectory: () => "/", getNewLine: () => "\n" }));
   const transformed = ts.transform(file, [context => root => {
@@ -135,15 +259,30 @@ async function compileWorkflow(source: string) {
     ts.forEachChild(node, inspect);
   }
   inspect(file);
+  for (const stmt of file.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && ["solveStep", "afterSettle"].includes(decl.name.text) && decl.initializer
+        && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
+        if (decl.initializer.asteriskToken) throw Error("workflow entrypoints cannot be generator functions");
+        if (decl.name.text === "solveStep") hasSolveStep = true;
+        if (decl.name.text === "afterSettle") hasAfterSettle = true;
+      }
+    }
+  }
   if (!hasSolveStep && !hasAfterSettle) {
     throw Error("workflow must define solveStep and/or afterSettle");
   }
+  const checkedSource = prepareTypedCheckSource(ts, source, file, {
+    solveStep: { params: ["__WfCtx"] },
+    afterSettle: { params: ["__WfOutcome", "__WfCtx"] },
+  });
   const wrapper = [
     '\nimport type { WorkflowCtx as __WfCtx, SettleOutcome as __WfOutcome } from "@harness/workflow";',
     ...(hasSolveStep ? ["const __solveStep: (ctx: __WfCtx) => unknown = solveStep;"] : []),
     ...(hasAfterSettle ? ["const __afterSettle: (outcome: __WfOutcome, ctx: __WfCtx) => unknown = afterSettle;"] : []),
   ].join("\n");
-  const virtual = new Map([["/workflow.ts", source + wrapper], ["/workflow_abi.d.ts", abi]]);
+  const virtual = new Map([["/workflow_globals.d.ts", WORKFLOW_GLOBALS_DTS], ["/workflow.ts", checkedSource + wrapper], ["/workflow_abi.d.ts", abi]]);
   const libRoot = dirname(createRequire(import.meta.url).resolve("typescript"));
   const read = (path: string) => {
     if (virtual.has(path)) return virtual.get(path);
@@ -157,7 +296,7 @@ async function compileWorkflow(source: string) {
   host.fileExists = path => read(path) !== undefined;
   host.getSourceFile = (path, target) => { const text = read(path); return text === undefined ? undefined : ts.createSourceFile(path, text, target, true); };
   host.resolveModuleNames = names => names.map(name => name === "@harness/workflow" ? { resolvedFileName: "/workflow_abi.d.ts", extension: ts.Extension.Dts } : undefined);
-  const program = ts.createProgram(["/workflow.ts"], options, host);
+  const program = ts.createProgram(["/workflow_globals.d.ts", "/workflow.ts"], options, host);
   const errors = ts.getPreEmitDiagnostics(program);
   if (errors.length) {
     throw Error(ts.formatDiagnostics(errors.slice(0, 8), { getCanonicalFileName: p => p, getCurrentDirectory: () => "/", getNewLine: () => "\n" }));

@@ -332,9 +332,20 @@ export function buildCompactDossier(input: Record<string, any>): string {
       ({ signature: clip(item.signature, 80), count: item.count })).slice(0, 5);
     const recentChecks = (checks ?? []).filter((check: Record<string, any>) => check.status !== "supported" && check.status !== "ok");
     const flaggedChecks = recentChecks.slice(-5);
+    const compactPinned = input.pinnedExperiment && typeof input.pinnedExperiment === "object"
+      ? omitEmpty({
+          id: input.pinnedExperiment.id,
+          age: input.pinnedExperiment.age,
+          ttl: input.pinnedExperiment.ttl,
+          hypothesis: clip(input.pinnedExperiment.hypothesis, 120),
+          test: clip(input.pinnedExperiment.test, 140),
+          expected: clip(input.pinnedExperiment.expected, 100),
+        })
+      : undefined;
     dossier = {
       ...shared,
       latest_receipt: latestReceipt,
+      pinned_experiment: compactPinned,
       unit_friction: omitEmpty({
         tool_totals: unitToolSummary && unitToolSummary.calls ? unitToolSummary.by_tool.map((entry: Record<string, any>) => `${entry.tool}:${entry.calls}${entry.failures ? `(${entry.failures}fail)` : ""}`).join(" ") : friction.tool_totals,
         repeated_ops: friction.repeated_ops,
@@ -384,6 +395,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
       return active.map((item: Record<string, any>) => ({ id: `${item.kind}/${item.name}@v${item.version}`, status: item.status, summary: clip(item.summary, 100) }));
     })();
     const priorStrategyTrials = priorTrials(input);
+    const compactPinnedStrategy = input.pinnedExperiment && typeof input.pinnedExperiment === "object"
+      ? omitEmpty({
+          id: input.pinnedExperiment.id,
+          age: input.pinnedExperiment.age,
+          ttl: input.pinnedExperiment.ttl,
+          hypothesis: clip(input.pinnedExperiment.hypothesis, 120),
+          test: clip(input.pinnedExperiment.test, 140),
+          expected: clip(input.pinnedExperiment.expected, 100),
+        })
+      : undefined;
+    const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
+      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) =>
+          `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${clip(o.test ?? "", 90)}`
+        )
+      : undefined;
     dossier = {
       ...shared,
       trajectory_ledger: ledger,
@@ -407,6 +433,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
         l4_components: l4Components.map(component => ({ id: component.id, layer: component.layer, status: component.status, used: component.used, errors: component.errors })),
         confirmed_facts: confirmed,
         refuted_directions: refuted,
+        pinned_experiment: compactPinnedStrategy,
+        recent_experiments: recentExperiments,
         active_trial_summary: continuity?.capability?.activeTrialSummary,
       }),
     };

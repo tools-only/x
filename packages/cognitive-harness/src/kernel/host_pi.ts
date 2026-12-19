@@ -15,7 +15,7 @@ import { SettledReasoningProjection } from "../arc_layered_reasoning.ts";
 import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../layered_loop.ts";
 import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "../pi_task_python.ts";
 import { PythonKernel, type KernelRequest } from "../pi_task_python_kernel.ts";
-import { runEvolutionSession } from "../evolution_session.ts";
+import { runEvolutionSession, type PinnedExperimentInput } from "../evolution_session.ts";
 import { reviewPolicy, type ReviewPolicy } from "./legacy_review_policy.ts";
 import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
@@ -181,7 +181,10 @@ const MINIMAL_ORCHESTRATION_TEMPLATES = `
 2) Executable // loop-policy-ts-v1:
 // loop-policy-ts-v1
 export function initialState(){return null;}
-export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}`;
+export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}
+3) Executable // workflow-ts-v1 (ABI types are pre-bound by runtime; no imports needed):
+// workflow-ts-v1
+export async function solveStep(ctx){return await ctx.step({instruction:"..."});}`;
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
 /**
  * Slice 4 (format grace): a rejection is a *format* slip when it is about how the request was
@@ -257,6 +260,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const processPath = resolve(root, "process-evidence.jsonl");
   const reviewsPath = resolve(root, "evolution-reviews.jsonl");
   const findingsPath = resolve(root, "review-findings.jsonl");
+  const pinnedExperimentPath = resolve(root, "pinned-experiment.json");
+  const experimentOutcomesPath = resolve(root, "experiment-outcomes.jsonl");
+  type PinnedExperiment = PinnedExperimentInput & {
+    id: string;
+    pinned_at_sequence: number;
+    pinned_at_boundary: number;
+    track: string;
+    ttl: number;
+    age: number;
+  };
+  const readPinnedExperiment = (): PinnedExperiment | undefined => {
+    if (!existsSync(pinnedExperimentPath)) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(pinnedExperimentPath, "utf8")) as PinnedExperiment;
+      return parsed && typeof parsed.hypothesis === "string" && typeof parsed.test === "string" ? parsed : undefined;
+    } catch { return undefined; }
+  };
+  const writePinnedExperiment = (pin: PinnedExperiment) => {
+    writeFileSync(pinnedExperimentPath, JSON.stringify(pin));
+  };
+  const clearPinnedExperiment = () => {
+    try { if (existsSync(pinnedExperimentPath)) unlinkSync(pinnedExperimentPath); } catch { /* best effort */ }
+  };
+  const readExperimentOutcomes = (): Array<Record<string, any>> => records(experimentOutcomesPath);
+  const appendExperimentOutcome = (outcome: Record<string, any>) => {
+    writeFileSync(experimentOutcomesPath, JSON.stringify(outcome) + "\n", { flag: "a" });
+  };
   const records = (path: string) => existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const history = () => existsSync(historyPath) ? readFileSync(historyPath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const startupHistory = history();
@@ -313,6 +343,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let latestCompletion: { sequence: number; tool: string; status: string; progress?: number; error?: string } | undefined;
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
   let latestRole: { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string } | undefined;
+  type ActiveWorkflowPlan = {
+    component: string;
+    version: number;
+    skills: string[];
+    prompts: string[];
+    memories: string[];
+    instructions: string[];
+    toolOutputs: Array<{ tool: string; summary: string }>;
+    agentNotes: Array<{ agent: string; answer: string }>;
+    evolveRequested: boolean;
+  };
+  let activeWorkflowPlan: ActiveWorkflowPlan | undefined;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
   const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
   /** A rejection about how a request was spelled or enveloped, not about what it meant:
@@ -1063,6 +1105,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           localOkOfficialFailedCount,
           workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
           wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
+          pinnedExperiment: readPinnedExperiment(),
+          experimentOutcomes: readExperimentOutcomes().slice(-4),
           records, root,
         });
       }
@@ -1263,7 +1307,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const passTools = tools;
       evolutionController = new AbortController();
       const started = Date.now();
-      let review: { decision: string; mutations: string[]; note: string };
+      let review: { decision: string; mutations: string[]; note: string; next_experiment?: PinnedExperimentInput };
       try {
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
@@ -1299,6 +1343,36 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }]);
       return { review, changedComponents };
     };
+    const applyPinnedExperiment = (exp: PinnedExperimentInput | undefined, track: string) => {
+      if (!exp) return;
+      const existing = readPinnedExperiment();
+      if (existing) {
+        appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded" });
+      }
+      const ttl = Math.min(4, Math.max(1, Math.floor(Number(exp.ttl ?? 2) || 2)));
+      const pin: PinnedExperiment = {
+        id: `exp@${boundary.sequence}`,
+        pinned_at_sequence: boundary.sequence,
+        pinned_at_boundary: reviewBoundary,
+        track,
+        hypothesis: exp.hypothesis,
+        test: exp.test,
+        expected: exp.expected,
+        ...(exp.falsifier ? { falsifier: exp.falsifier } : {}),
+        ttl,
+        age: 0,
+      };
+      writePinnedExperiment(pin);
+      recordProcess({
+        type: "experiment_pinned",
+        id: pin.id,
+        track,
+        hypothesis: pin.hypothesis,
+        test: pin.test,
+        expected: pin.expected,
+        ttl,
+      });
+    };
     if (boundary.extraStrategyPass) {
       const pass1Signals = boundary.triggerSignals.filter(sig => sig !== "strategy_l4_l5_overdue");
       const pass1 = await runOnePass("engineering_l1_l3", pass1Signals.length ? pass1Signals : ["milestone"], 1, 2);
@@ -1310,6 +1384,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         changed_components: pass1.changedComponents,
       };
       const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
+      applyPinnedExperiment(pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
       const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
       const mergedMutations = [...pass1.review.mutations, ...pass2.review.mutations];
       const mergedNote = [pass1.review.note, pass2.review.note].filter(Boolean).join(" | ");
@@ -1330,6 +1405,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     } else {
       const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" = boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
       const pass = await runOnePass(singleTrack, boundary.triggerSignals, 1, 1);
+      applyPinnedExperiment(pass.review.next_experiment, singleTrack);
       writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({
         sequence: boundary.sequence,
         ...pass.review,
@@ -1684,7 +1760,107 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           public_events: publicEvents, components: components.list() } },
           async () => ({ error: "host access is disabled during sync" }))
         : { result: { synced: sequence, fresh: false }, fresh: false };
-      if (event.type === "input") await runRole("digest", { task: lastTask, sequence }, sequence);
+      if (event.type === "input") {
+        activeWorkflowPlan = undefined;
+        await runRole("digest", { task: lastTask, sequence }, sequence);
+        if (prime[2]) {
+          const wf = system.activeWorkflow();
+          if (!wf.isDefault && wf.component) {
+            const plan: ActiveWorkflowPlan = {
+              component: wf.component.name,
+              version: wf.component.version,
+              skills: [],
+              prompts: [],
+              memories: [],
+              instructions: [],
+              toolOutputs: [],
+              agentNotes: [],
+              evolveRequested: false,
+            };
+            const pushUnique = (list: string[], items: unknown) => {
+              if (!Array.isArray(items)) return;
+              for (const raw of items) {
+                const name = String(raw ?? "").trim();
+                if (name && !list.includes(name)) list.push(name);
+              }
+            };
+            try {
+              const wfRes = await system.runWorkflow("solveStep", {
+                optional: true,
+                noProgressStreak,
+                timeoutMs: 30_000,
+                handlers: {
+                  step: async stepOpts => {
+                    pushUnique(plan.skills, stepOpts.skills);
+                    pushUnique(plan.prompts, stepOpts.prompts);
+                    pushUnique(plan.memories, stepOpts.memories);
+                    if (typeof stepOpts.instruction === "string" && stepOpts.instruction.trim()) {
+                      plan.instructions.push(stepOpts.instruction.trim().slice(0, 400));
+                    }
+                    if (stepOpts.feedback !== undefined) {
+                      plan.instructions.push(`feedback: ${JSON.stringify(stepOpts.feedback).slice(0, 300)}`);
+                    }
+                    return { ok: true, value: { staged: true } };
+                  },
+                  runTool: async ({ name, args }) => {
+                    const tool = components.current("tool", name);
+                    if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
+                    const checked = !kernelEnabled()
+                      ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                      : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                        async () => ({ error: "host access disabled during workflow step" }))).result;
+                    const errText = checked.error ? String(checked.error) : "";
+                    components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
+                    system.append([{
+                      unitId: system.continuity.snapshot().unitId,
+                      actor: "system",
+                      kind: "bound_use",
+                      payload: { component: tool, via: "workflow_step", trigger: "automatic", automatic: true, ok: !errText },
+                    }]);
+                    plan.toolOutputs.push({
+                      tool: name,
+                      summary: (errText ? `error: ${errText}` : JSON.stringify(checked.value ?? null)).slice(0, 300),
+                    });
+                    return errText ? { ok: false, error: errText } : { ok: true, value: checked.value };
+                  },
+                  runAgent: async opts => {
+                    if (!prime[3] || !consultContext) return { ok: false, error: "consult unavailable at unit start" };
+                    try {
+                      const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                        memories: opts.memories, skills: opts.skills, tools: opts.tools,
+                      });
+                      plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
+                      return { ok: true, value: { answer: ans } };
+                    } catch (err) {
+                      return { ok: false, error: String(err) };
+                    }
+                  },
+                  evolve: async () => {
+                    plan.evolveRequested = true;
+                    return { ok: true, value: { scheduled: true } };
+                  },
+                  submit: async () => ({ ok: true, value: { deferred_to_native_submission: true } }),
+                },
+              });
+              if (!wfRes.skipped) {
+                activeWorkflowPlan = plan;
+                recordProcess({
+                  type: "workflow_solve_step",
+                  component: wf.component.name,
+                  version: wf.component.version,
+                  skills: plan.skills,
+                  prompts: plan.prompts,
+                  memories: plan.memories,
+                  tools_run: plan.toolOutputs.length,
+                  ops: wfRes.ops.length,
+                });
+              }
+            } catch (error) {
+              recordProcess({ type: "orchestration_error", entrypoint: "solveStep", component: wf.component.name, error: String(error) });
+            }
+          }
+        }
+      }
       if (event.type === "receipt") await runRole("digest", { task: lastTask, receipt: event.receipt ?? event, sequence }, sequence);
       if (event.type === "receipt" && prime[1]) for (const item of components.list("memory").filter(item => eligible(item))) {
         const binding = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.exec(item.body);
@@ -1794,6 +1970,51 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const hadCleanLocalVerify = unitHadCleanLocalVerify;
         const validUnit = settlement.valid;
         const duplicateReceipt = settlement.duplicate;
+        const activePin = readPinnedExperiment();
+        if (activePin) {
+          if (settled && !duplicateReceipt && settledStatus !== "unknown") {
+            const rawScore = (settledReceipt as { score?: unknown }).score;
+            const score = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore : null;
+            const rawMs = (settledReceipt as { elapsed_ms?: unknown }).elapsed_ms;
+            const rawS = (settledReceipt as { elapsed_s?: unknown; metrics?: { elapsed_s?: unknown } }).elapsed_s
+              ?? (settledReceipt as { metrics?: { elapsed_s?: unknown } }).metrics?.elapsed_s;
+            const evalS = typeof rawMs === "number" && Number.isFinite(rawMs) ? rawMs / 1000
+              : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
+            const submittedHyp = typeof (settledReceipt as { hypothesis?: unknown }).hypothesis === "string"
+              ? String((settledReceipt as { hypothesis?: string }).hypothesis).slice(0, 120) : undefined;
+            const diag = typeof (settledReceipt as { diagnostic?: unknown }).diagnostic === "string"
+              ? String((settledReceipt as { diagnostic?: string }).diagnostic).slice(0, 180) : undefined;
+            const improved = Boolean((settledReceipt as { improved?: unknown }).improved);
+            appendExperimentOutcome({
+              id: activePin.id,
+              pinned_at_boundary: activePin.pinned_at_boundary,
+              settled_at_boundary: reviewBoundary + 1,
+              status: "resolved",
+              hypothesis: activePin.hypothesis,
+              test: activePin.test,
+              expected: activePin.expected,
+              ...(activePin.falsifier ? { falsifier: activePin.falsifier } : {}),
+              receipt_status: settledStatus,
+              valid: settlement.valid,
+              score,
+              improved,
+              ...(evalS !== undefined ? { eval_s: evalS } : {}),
+              ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
+              ...(diag ? { diagnostic: diag } : {}),
+            });
+            clearPinnedExperiment();
+            recordProcess({ type: "experiment_resolved", id: activePin.id, valid: settlement.valid, score, improved });
+          } else {
+            const nextAge = activePin.age + 1;
+            if (nextAge >= activePin.ttl) {
+              appendExperimentOutcome({ ...activePin, settled_at_boundary: reviewBoundary, status: "expired", receipt_status: settledStatus });
+              clearPinnedExperiment();
+              recordProcess({ type: "experiment_expired", id: activePin.id, age: nextAge });
+            } else {
+              writePinnedExperiment({ ...activePin, age: nextAge });
+            }
+          }
+        }
         // consultCallsThisUnit is reset per unit; the consult cap would already stop the agent,
         // so the count at receipt time equals consults made in this unit.
         const receiptConsults = consultCallsThisUnit.count;
@@ -2335,10 +2556,29 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
+    const workflowMountedIds = new Set<string>();
+    if (activeWorkflowPlan) {
+      const mountPlanned = (kind: "skill" | "prompt" | "memory", names: string[]) => {
+        for (const name of names) {
+          const item = components.current(kind, name);
+          if (item && eligible(item)) {
+            const key = `${item.kind}/${item.name}`;
+            injectedMap.set(key, item);
+            workflowMountedIds.add(key);
+          }
+        }
+      };
+      mountPlanned("skill", activeWorkflowPlan.skills);
+      mountPlanned("prompt", activeWorkflowPlan.prompts);
+      mountPlanned("memory", activeWorkflowPlan.memories);
+    }
     const injected = [...injectedMap.values()];
     const inline = injected
       .map(item => {
-        const tag = matchedIds.has(`${item.kind}/${item.name}`) && item.when ? ` [auto-mounted when=${item.when}]` : "";
+        const key = `${item.kind}/${item.name}`;
+        const tag = workflowMountedIds.has(key)
+          ? " [workflow-mounted]"
+          : matchedIds.has(key) && item.when ? ` [auto-mounted when=${item.when}]` : "";
         const body = item.kind === "memory" && item.body.length > 1800 ? `${item.body.slice(0, 1800)}\n[Truncated; read_component for full body]` : item.body;
         return `${item.kind.toUpperCase()} ${item.name} v${item.version}${tag}: ${body}`;
       }).join("\n");
@@ -2347,11 +2587,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const index = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item))
       .map(item => {
         const role = roleOf(item);
+        const key = `${item.kind}/${item.name}`;
         const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
         const mode = item.kind === "tool"
           ? ` [${toolModeLabel(item, role)}]`
           : item.kind === "skill"
-            ? (matchedIds.has(`${item.kind}/${item.name}`) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]")
+            ? (workflowMountedIds.has(key) ? " [workflow-mounted]" : matchedIds.has(key) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]")
             : "";
         return `${item.kind}/${item.name}@v${item.version}${mode}${probation}: ${item.summary}`;
       }).join("\n");
@@ -2398,7 +2639,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const item of injected) {
       components.recordRead(item.kind, item.name, cycle, cycle);
       recordProcess({ type: "component_exposure", kind: item.kind, name: item.name, version: item.version });
-      recordProcess({ type: "component_injection", kind: item.kind, name: item.name, version: item.version, injected: true, intervention: true });
+      recordProcess({
+        type: "component_injection",
+        kind: item.kind,
+        name: item.name,
+        version: item.version,
+        injected: true,
+        intervention: true,
+        ...(workflowMountedIds.has(`${item.kind}/${item.name}`) ? { via: "workflow_step" } : {}),
+      });
     }
     const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const controlHints = [
@@ -2408,7 +2657,38 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ].filter(Boolean);
     const executionSurface = executionSurfaceLines();
     const unitEconomics = executionSurface ? unitEconomicsLine() : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    const activePin = readPinnedExperiment();
+    const pinnedExperimentBlock = activePin
+      ? [
+          `[Pinned Next Experiment (${activePin.id}, attempt ${activePin.age + 1}/${activePin.ttl})]`,
+          `hypothesis: ${activePin.hypothesis.slice(0, 140)}`,
+          `test: ${activePin.test.slice(0, 160)}`,
+          `expected: ${activePin.expected.slice(0, 120)}${activePin.falsifier ? ` | falsifier: ${activePin.falsifier.slice(0, 100)}` : ""}`,
+          `Carry the outcome in ${options.submission.name}.decision (or note why local evidence superseded it).`,
+        ].join("\n")
+      : "";
+    const recentExpOutcomes = readExperimentOutcomes().slice(-2);
+    const recentExperimentsBlock = recentExpOutcomes.length
+      ? [
+          "[Recent Experiment Outcomes]",
+          ...recentExpOutcomes.map((o: Record<string, any>) =>
+            `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${String(o.test ?? "").slice(0, 90)}`
+          ),
+        ].join("\n")
+      : "";
+    const workflowPlanBlock = activeWorkflowPlan && (
+      activeWorkflowPlan.instructions.length > 0
+      || activeWorkflowPlan.toolOutputs.length > 0
+      || activeWorkflowPlan.agentNotes.length > 0
+    )
+      ? [
+          `[Workflow Plan (${activeWorkflowPlan.component}@v${activeWorkflowPlan.version})]`,
+          ...activeWorkflowPlan.instructions.map(line => `instruction: ${line}`),
+          ...activeWorkflowPlan.toolOutputs.map(item => `tool(${item.tool}): ${item.summary}`),
+          ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
+        ].join("\n")
+      : "";
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];

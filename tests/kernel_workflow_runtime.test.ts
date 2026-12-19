@@ -103,6 +103,30 @@ test("WorldState separates facts (sensors), supported laws, unverified hypothese
   assert.match(summary, /Refuted \(1\): bad_claim@v1 witness=oom at size 1024/);
 });
 
+test("missing optional workflow entrypoints do not record invocations and hot updates use new metadata", async () => {
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-entries-")) });
+  const absent = `// workflow-ts-v1\n// function solveStep is mentioned only in a comment\nexport async function afterSettle(_outcome, _ctx) { return null; }`;
+  await applySystemChanges(system, [{ op: "add", kind: "orchestration", name: "entry_test", layer: "L5", summary: "entry test", body: absent }]);
+  system.activate();
+  const before = system.log.list().filter(e => e.kind === "receipt").length;
+  const beforeInvocations = system.store.stats("orchestration", "entry_test")?.total.invocations ?? 0;
+  assert.equal((await system.runWorkflow("solveStep", { handlers: {}, optional: true })).skipped, true);
+  assert.equal(system.log.list().filter(e => e.kind === "receipt").length, before);
+  assert.equal(system.store.stats("orchestration", "entry_test")?.total.invocations ?? 0, beforeInvocations);
+  await assert.rejects(system.runWorkflow("solveStep", { handlers: {} }), /does not define solveStep/);
+  const present = `// workflow-ts-v1\nexport const solveStep = async ctx => await ctx.step({ instruction: 'updated' });`;
+  await applySystemChanges(system, [{ op: "revise", kind: "orchestration", name: "entry_test", layer: "L5", summary: "updated entry", body: present }]);
+  system.activate();
+  let instruction = "";
+  assert.equal((await system.runWorkflow("solveStep", { handlers: { step: opts => { instruction = opts.instruction ?? ""; return { ok: true }; } } })).skipped, false);
+  assert.equal(instruction, "updated");
+  const count = system.log.list().filter(e => e.kind === "receipt").length;
+  const invocations = system.store.stats("orchestration", "entry_test")?.total.invocations;
+  assert.equal((await system.runWorkflow("afterSettle", { handlers: {} })).skipped, true);
+  assert.equal(system.log.list().filter(e => e.kind === "receipt").length, count);
+  assert.equal(system.store.stats("orchestration", "entry_test")?.total.invocations, invocations);
+});
+
 test("workflow-ts-v1 rejects sandbox violations and terminates infinite CPU or RPC loops", async () => {
   const compiledV0 = await core.compileWorkflow(core.DEFAULT_WORKFLOW_V0);
   assert.equal(compiledV0.entrypoints.solveStep, true);

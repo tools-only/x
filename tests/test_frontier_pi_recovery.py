@@ -505,3 +505,15 @@ def test_result_json_updates_on_invalid_and_non_improving_evals(tmp_path):
     res2 = json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))
     assert res2["attempted_iterations"] == 3
     assert res2["best_score"] == 10.0
+
+
+def test_remaining_turn_budget_reserves_settle_grace_for_long_runs():
+    import math
+
+    assert pi_algorithm._remaining_turn_budget(math.inf, 0.0, now=100.0) == math.inf
+    # Short wall limits (<= 120s) keep at least 30s without subtracting the 45s grace.
+    assert pi_algorithm._remaining_turn_budget(90.0, 0.0, now=10.0) == 80.0
+    assert pi_algorithm._remaining_turn_budget(90.0, 0.0, now=85.0) == 30.0
+    # Long wall limits (e.g. 3600s) reserve WALL_SETTLE_GRACE_S (45s) for final sync/settlement.
+    assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3000.0) == 555.0
+    assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3590.0) == 15.0

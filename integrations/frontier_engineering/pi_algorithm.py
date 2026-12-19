@@ -36,6 +36,17 @@ PROVIDER = "frontier-pi"
 UNKNOWN_SEQUENCE = "unknown public event sequence"
 _TERMINAL_TYPES = frozenset({"agent_settled", "agent_end"})
 DEFAULT_MAX_TOKENS = 16384
+WALL_SETTLE_GRACE_S = 45.0
+
+
+def _remaining_turn_budget(wall_limit: float, started: float, *, now: float | None = None) -> float:
+    if not math.isfinite(wall_limit):
+        return math.inf
+    elapsed = (time.monotonic() if now is None else now) - started
+    remaining = wall_limit - elapsed
+    if wall_limit > 120.0:
+        return max(15.0, remaining - WALL_SETTLE_GRACE_S)
+    return max(30.0, remaining)
 
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
@@ -1268,7 +1279,11 @@ class CognitivePiAlgorithm(Algorithm):
             )
 
             for iteration in range(1, iterations + 1):
-                if time.monotonic() - started >= wall_limit or int(getattr(proxy, "calls", 0)) >= call_limit:
+                wall_remaining = wall_limit - (time.monotonic() - started)
+                if math.isfinite(wall_limit) and wall_limit > 120.0 and wall_remaining <= WALL_SETTLE_GRACE_S:
+                    tracker.finish("wall_time_exhausted", "reserved settle grace window", completed=True)
+                    break
+                if wall_remaining <= 0 or int(getattr(proxy, "calls", 0)) >= call_limit:
                     break
                 if tracker.stop_reason:
                     break
@@ -1333,7 +1348,7 @@ class CognitivePiAlgorithm(Algorithm):
                 fallback_events: list[dict[str, Any]] = []
                 try:
                     kernel.send("prompt", message=prompt, response_timeout=60.0)
-                    wait_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
+                    wait_budget = _remaining_turn_budget(wall_limit, started)
                     turn_events = kernel.wait_for_agent_events(
                         timeout=wait_budget,
                         watchdog=watchdog,
@@ -1358,7 +1373,7 @@ class CognitivePiAlgorithm(Algorithm):
                             message=nudge_message,
                             response_timeout=60.0,
                         )
-                        retry_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
+                        retry_budget = _remaining_turn_budget(wall_limit, started)
                         retry_events = kernel.wait_for_agent_events(
                             timeout=retry_budget,
                             watchdog=watchdog,
@@ -1384,7 +1399,7 @@ class CognitivePiAlgorithm(Algorithm):
                                     ),
                                     response_timeout=60.0,
                                 )
-                                fallback_budget = math.inf if not math.isfinite(wall_limit) else max(30.0, wall_limit - (time.monotonic() - started))
+                                fallback_budget = _remaining_turn_budget(wall_limit, started)
                                 fallback_events = kernel.wait_for_agent_events(
                                     timeout=fallback_budget,
                                     watchdog=watchdog,
