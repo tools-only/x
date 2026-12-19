@@ -234,3 +234,10 @@ node tools/check_core_boundaries.mjs
   - `node tools/check_core_boundaries.mjs` → 通过（65 core files、2 integrations、3 single-source artifacts）。
   - 全量 kernel 套件（24 文件）结果见下一条；`tests/test_frontier_cognitive_adapter.py` 14 例失败在翻转前基线 `764a5ed` 上原样复现（该文件经 `runtime.ts → host_serve.ts` 调用，不导入 `host_pi.ts`），属路径外既有失败。
 - 结论：默认配置即携带 `workflow_use` 反馈；CL-Bench 以显式 `legacy` 保持其文档化契约，回滚成本仍是一个词。四层证据等级不变（功能正确通过，采用与净收益未验证）。
+
+### 6.7 单元归属与版本边界加固（2026-12-19，独立后续提交）
+
+- **真实机会与窄命题。** §6.3 的摘要原先取最后一次 `workflow_solve_step`，却只用组件名与 hash 找 `workflow_unit_outcome`、只用组件名找 `workflow_schedule`。同一个版本跨单元复用时，可能把旧回执当成新单元结果；热更新同名组件时可能把结算钩子版本写成准备版本。只加固事件关联，不改审阅时机或 Agent 调用路径；推翻条件是精确关联仍错配、现有五时点回归失败或引入常驻模型轮/提示。
+- **设计、职责与成本。** 在 `packages/cognitive-harness/src/kernel/host_pi.ts` 关账前为 `workflow_unit_outcome` 记本次结算 `boundary`；在 `packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts` 用 `component/version/hash/input_sequence/workflow_call` 匹配单元结算，若未结算则 `executed=unknown` 且不展示旧回执。调度只在同一已结算的 `sequence/boundary` 上关联，显示 `afterSettle` 实际组件版本而不冒充 `solveStep` 准备版本。沿用既有事件文件与单行摘要，不增工具、开关、模型请求或 Agent 手工字段；旧事件缺少身份时保守地显示未知，不从最近版本猜测。
+- **测试与边界。** `tests/kernel_workflow_use_tracking.test.ts` 增加同版本前一单元已结算、后一准备尚无结果的合成事件反例（先红后绿），并断言常规结算行显示结算钩子身份；定向五文件回归 61/61，`node tools/check_core_boundaries.mjs` 通过。测试基于脚本模型/合成事件，仅能说明功能正确和局部接线；真实热更新期间的跨版本调用、provider 请求可见性、自主采用、持续修订、任务收益均未验证。无结算和迟到/重放回执的生产端到端去重、Runner 下一父版本应用及旧回调 CAS 均不在本切片，不得由本次断言推论它们完成。
+- **版本隔离与后续去重。** 用户远端运行冻结在 `bc02df0`，此补丁另开 `tools-only/workflow-unit-attribution`，不回写运行快照；该运行按旧逻辑分析，多单元同版本时须手工核对事件。02 的 V0.2–V0.4 仍按出现真实限制再启动；03 §3 后续只需处理上述尚未接通的 Runner/回调/重放边界，别再造另一份准备→回执关联账本。实验反馈投影的收益需真实 provider/对照数据，不能拿本次功能回归替代。
