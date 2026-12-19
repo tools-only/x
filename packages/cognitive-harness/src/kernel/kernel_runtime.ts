@@ -74,6 +74,8 @@ export function createSelfEvolutionSystem(options: {
   toolAllowed?: (item: Component) => boolean;
   dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
   controlBudgets?: ControlBudgets;
+  /** Optional host-owned EpisodeStore so continuity references the live episode log rather than an unused default path. */
+  episodes?: EpisodeStore;
   /** Seeds the fixed, domain-neutral method prior once per run dir (idempotent through component lineage). */
   seedMethodSkill?: boolean;
   /** Host-level on_events schedule (as passed in the request), distinct from the adapter default cadence. */
@@ -82,7 +84,7 @@ export function createSelfEvolutionSystem(options: {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
   const facts = new FactLedger(join(options.runDir, "facts.json"));
-  const episodes = new EpisodeStore(join(options.runDir, "episodes.json"));
+  const episodes = options.episodes ?? new EpisodeStore(join(options.runDir, "episodes.json"));
   const continuity = new ContinuityStateStore(join(options.runDir, "continuity-state.json"), { facts, episodes });
   for (const event of log.list()) continuity.fold(event);
   const store = options.components ?? new LayeredComponents(join(options.runDir, "components"));

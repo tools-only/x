@@ -15,15 +15,16 @@ Use `read_process_evidence`, `read_component`, or `read_workspace_file` only if 
 
 ## Strategy Focus (L4–L5)
 
-1. **Healthy progress → `no_change`.** If scores are rising cleanly within budget and runtime headroom, exit at once with `finish_evolution(decision="no_change", note=...)`.
+1. **Healthy progress → `no_change`.** Return `finish_evolution(decision="no_change", note=...)` only when scores are rising cleanly **and** there is no active operational risk (such as runtime crowding `eval_timeout_s`, recurring invalid candidates, or repeated no-submission turns).
 2. **Escape local optima via L5 search topology & budget.** Inspect `trajectory_ledger` and `pareto_anchors` for diminishing returns, tiny diffs (`+N/-M`), runtime nearing `eval_timeout_s`, or single-branch fixation. Check `prior_strategy_trials` to avoid repeating ineffective controls. When justified, update `orchestration` using only keys present in `control_surface.wired_keys` and values in `valid_domains`:
    - `parentSelection`: `"best"`, `"diverse"`, `"root"`, `"keep_draft"` (preserves multi-turn structural rewrites without overwriting `./.archive/best`), `"latest"`, or an **8-char `sha` prefix** (`>=7` chars) from `trajectory_ledger` / `pareto_anchors` (e.g. `fast_high_score`).
    - `unitTurnBudget`: raise within `[default, 2*default]` when structural changes exceed one turn's budget, or tighten when turns stall.
    - `phase` (`EXPLORE`/`VERIFY`/`EXPLOIT`/`REFRAME`) or `allowConsult`.
    - Format: pass the controls directly as the body object (or under `policy.controls`); a plain declarative object keeps the default event cadence, and `// loop-policy-ts-v1` is only for stateful `reduce()` logic. Controls validate immediately on publish and take effect on the very next iteration. `reflect_component(op="retire", kind="orchestration", ...)` restores defaults.
-3. **L4 experiment priors & clean-context verification.** When competing explanations stay unresolved or gains stall, revise L4 method skills or define a `subagent` for `consult(readonly_verify=true)` probes. Follow incremental delta editing: preserve confirmed facts and `[refuted@itN]` entries rather than rewriting into generic prose.
-4. **Strict restraint.** Do not spend a strategy pass on L2 bookkeeping text, stride limiters, or default `verifyBeforeSubmit` gates. Respect remaining budget; never edit the task target file.
+3. **Loop-bound execution (no passive prose risks).** `review_finding` is **only** for unresolved hypotheses that still need future evidence — it does **not** reach or constrain the next task iteration. Whenever you identify a concrete, actionable risk or bottleneck (e.g. runtime nearing `eval_timeout_s`, branch fixation, turn-budget mismatch, or repeated invalid pattern), **bind it directly into the task loop via `reflect_component`**: an executable `tool` (`role="preflight"` to block unsafe or oversized-budget submissions before slow eval, or `role="sensor"`/`"digest"`), a verifiable `memory` (`check:tool:<name>`), or `orchestration` `controls`.
+4. **L4 experiment priors & clean-context verification.** When competing explanations stay unresolved or gains stall, revise L4 method skills or define a `subagent` for `consult(readonly_verify=true)` probes. Follow incremental delta editing: preserve confirmed facts and `[refuted@itN]` entries rather than rewriting into generic prose.
+5. **Strict restraint.** Do not spend a strategy pass on L2 bookkeeping text, stride limiters, or default `verifyBeforeSubmit` gates. Respect remaining budget; never edit the task target file.
 
 ## Output
 
-Make at most high-leverage structural/method changes via `reflect_component` (or `review_finding`), then call `finish_evolution(decision, note)` with a concise evidence-backed rationale.
+Make high-leverage loop-bound changes via `reflect_component` (use `review_finding` only for genuinely unresolved unknowns, never as a substitute for an executable guard or control), then call `finish_evolution(decision, note)` with a concise evidence-backed rationale.

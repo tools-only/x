@@ -155,6 +155,15 @@ export type PiHostOptions = {
   scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
   /** Optional per-kind body length caps for this Pi host. */
   componentLimits?: Partial<Record<Kind, number | null>>;
+  /** Optional runtime budget limits surfaced to control plane and turn wrap-up warnings. */
+  controlBudgets?: import("./control_plane.ts").ControlBudgets;
+  /** Optional intra-episode folding for older large tool outputs (batched to preserve KV-cache hits). */
+  intraEpisodeToolFold?: {
+    enabled?: boolean;
+    keepRecent?: number;
+    minChars?: number;
+    batchChars?: number;
+  };
 };
 
 // Slice 3: on-demand minimal templates for invalid reflect_component bodies (progressive disclosure).
@@ -232,7 +241,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
       : {}),
   };
+  const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
+    episodes,
+    controlBudgets: options.controlBudgets,
     components: new LayeredComponents(resolve(root, "components"), {
       limits: { prompt: 2000, subagent: 4000, orchestration: 2400, ...options.componentLimits },
     }),
@@ -247,7 +259,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const findingsPath = resolve(root, "review-findings.jsonl");
   const records = (path: string) => existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const history = () => existsSync(historyPath) ? readFileSync(historyPath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
-  const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
   const startupHistory = history();
   if (startupHistory.length && (startupHistory.length > 1 || startupHistory[0]?.sequence !== 1 || startupHistory[0]?.type !== "input"))
     throw new Error("domain extension cannot resume an existing run");
@@ -455,6 +466,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
   let nestedCallsThisUnit = 0;
+  const foldedToolCallIds = new Set<string>();
+  const intraFoldEnabled = options.intraEpisodeToolFold?.enabled !== false;
+  const intraFoldKeepRecent = Math.max(1, Math.floor(options.intraEpisodeToolFold?.keepRecent ?? 4));
+  const intraFoldMinChars = Math.max(200, Math.floor(options.intraEpisodeToolFold?.minChars ?? 1200));
+  const intraFoldBatchChars = Math.max(intraFoldMinChars, Math.floor(options.intraEpisodeToolFold?.batchChars ?? 8000));
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
   // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
   // for the next unit. The total wall/call budgets stay hard limits outside this knob.
@@ -633,13 +649,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const isSubmit = name === options.submission.name;
     if (isSubmit || isStop || event?.parentToolCallId) return undefined;
     const limit = effectiveMaxToolCalls();
-    if (limit === undefined) return undefined;
-    const remaining = limit - toolCallsThisUnit;
-    if (remaining > 0 && remaining <= 3 && Array.isArray(event?.content)) {
+    const remaining = limit !== undefined ? limit - toolCallsThisUnit : 0;
+    const warnAt = limit !== undefined ? Math.min(5, Math.max(3, Math.floor(limit * 0.2))) : 0;
+    const turnTight = limit !== undefined && remaining > 0 && remaining <= warnAt;
+    const ctrl = system.control.scientificControlStatus();
+    const wallLeftMs = ctrl.budgets.maxWallMs !== undefined ? Math.max(0, ctrl.budgets.maxWallMs - ctrl.elapsedMs) : undefined;
+    const wallTight = wallLeftMs !== undefined && wallLeftMs <= 300_000;
+    if ((turnTight || wallTight) && Array.isArray(event?.content)) {
+      const budgetText = wallTight
+        ? `\n[budget: ${turnTight ? `${remaining}/${limit} unit turns left, ` : ""}wall_left_s=${Math.ceil(wallLeftMs! / 1000)}s; wrap up edits and call ${options.submission.name}]`
+        : `\n[budget: ${remaining}/${limit} unit turns left; wrap up edits and call ${options.submission.name}]`;
       return {
         content: [
           ...event.content,
-          { type: "text", text: `\n[budget: ${remaining}/${limit} unit turns left; wrap up edits and call ${options.submission.name}]` },
+          { type: "text", text: budgetText },
         ],
       };
     }
@@ -1627,6 +1650,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
         nestedCallsThisUnit = 0;
+        foldedToolCallIds.clear();
         unitHadCleanLocalVerify = false;
         consultCallsThisUnit.count = 0;
       }
@@ -2386,6 +2410,68 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const unitEconomics = executionSurface ? unitEconomicsLine() : "";
     return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
+  const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
+    const toolIndices: number[] = [];
+    for (let i = 0; i < inputMessages.length; i++) {
+      if (inputMessages[i]?.role === "toolResult") toolIndices.push(i);
+    }
+    const cutoff = Math.max(0, toolIndices.length - intraFoldKeepRecent);
+    const toolText = (msg: any) => typeof msg?.content === "string"
+      ? msg.content
+      : Array.isArray(msg?.content)
+        ? msg.content.filter((part: any) => part?.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("\n")
+        : "";
+    const foldKey = (msg: any, idx: number) =>
+      typeof msg?.toolCallId === "string" && msg.toolCallId ? msg.toolCallId : `idx:${idx}`;
+    const newlyEligible: Array<{ key: string; len: number }> = [];
+    let newChars = 0;
+    for (const idx of toolIndices.slice(0, cutoff)) {
+      const msg = inputMessages[idx];
+      const key = foldKey(msg, idx);
+      if (foldedToolCallIds.has(key)) continue;
+      const len = toolText(msg).length;
+      if (len > intraFoldMinChars) {
+        newlyEligible.push({ key, len });
+        newChars += len;
+      }
+    }
+    const batchTriggered = newChars >= intraFoldBatchChars || newlyEligible.length >= 4;
+    const newlyFoldedKeys = new Set<string>();
+    if (batchTriggered) {
+      for (const item of newlyEligible) {
+        foldedToolCallIds.add(item.key);
+        newlyFoldedKeys.add(item.key);
+      }
+    }
+    if (foldedToolCallIds.size === 0) return { messages: inputMessages, changed: false };
+    let changed = false;
+    let batchRemovedChars = 0;
+    const foldedMessages = inputMessages.map((msg, idx) => {
+      if (msg?.role !== "toolResult") return msg;
+      const key = foldKey(msg, idx);
+      if (!foldedToolCallIds.has(key)) return msg;
+      const full = toolText(msg);
+      if (full.length <= intraFoldMinChars) return msg;
+      const head = full.slice(0, 300);
+      const tail = full.slice(-400);
+      const removed = Math.max(0, full.length - head.length - tail.length);
+      if (newlyFoldedKeys.has(key)) batchRemovedChars += removed;
+      const foldedText = `${head}\n... [folded ${removed} chars of older ${String(msg.toolName ?? "tool")} output (${full.length} chars total); re-read file or re-run if full text needed] ...\n${tail}`;
+      changed = true;
+      if (typeof msg.content === "string") return { ...msg, content: foldedText };
+      const nonText = Array.isArray(msg.content) ? msg.content.filter((part: any) => part?.type !== "text") : [];
+      return { ...msg, content: [{ type: "text", text: foldedText }, ...nonText] };
+    });
+    if (batchTriggered && newlyEligible.length > 0) {
+      recordProcess({
+        type: "intra_episode_tool_fold",
+        folded_count: newlyEligible.length,
+        removed_chars: batchRemovedChars,
+        total_folded_ids: foldedToolCallIds.size,
+      });
+    }
+    return { messages: foldedMessages, changed };
+  };
   pi.on("context", event => {
     // Only trim at a known public episode boundary. The current query contains the
     // last feedback; the episode index and component evidence remain in the system prompt.
@@ -2398,8 +2484,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const source = currentQuery > 0 ? event.messages.slice(currentQuery) : event.messages;
     if (currentQuery > 0) recordProcess({ type: "episode_context_fold", before: event.messages.length,
       after: source.length, settled_receipt: settled?.receiptSequence });
-    if (!projectionEnabled) return currentQuery > 0 ? { messages: source } : undefined;
-    const messages = source.map(message => {
+    const folded = intraFoldEnabled ? foldIntraEpisodeToolResults(source) : { messages: source, changed: false };
+    if (!projectionEnabled) return (currentQuery > 0 || folded.changed) ? { messages: folded.messages } : undefined;
+    const messages = folded.messages.map(message => {
       const details = message.role === "toolResult" && message.details && typeof message.details === "object"
         && !Array.isArray(message.details) ? message.details : {};
       return message.role === "toolResult" && settledToolCalls.has(message.toolCallId)

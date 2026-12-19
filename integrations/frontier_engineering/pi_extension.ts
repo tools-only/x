@@ -38,6 +38,8 @@ export type FrontierPiConfig = {
   enable_consult?: boolean;
   candidate_ids: string[];
   max_turns_per_iteration: number;
+  max_wall_seconds?: number | null;
+  max_model_calls?: number | null;
   evolution_arm: "full" | "fixed";
   export_tools_dir: string;
   advisory_trials: boolean;
@@ -391,6 +393,15 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
+    controlBudgets: (() => {
+      const maxWallMs = typeof config.max_wall_seconds === "number" && Number.isFinite(config.max_wall_seconds) && config.max_wall_seconds > 0
+        ? Math.floor(config.max_wall_seconds * 1000) : undefined;
+      const maxModelCalls = typeof config.max_model_calls === "number" && Number.isFinite(config.max_model_calls) && config.max_model_calls > 0
+        ? Math.floor(config.max_model_calls) : undefined;
+      return (maxWallMs !== undefined || maxModelCalls !== undefined)
+        ? { ...(maxWallMs !== undefined ? { maxWallMs } : {}), ...(maxModelCalls !== undefined ? { maxModelCalls } : {}) }
+        : undefined;
+    })(),
     scopeTransitionMode: "same_scope_local_only",
     allowRetireAnyKind: true,
     earlyStop: config.allow_agent_stop

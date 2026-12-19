@@ -392,3 +392,116 @@ def test_run_sync_exhausted_length_emits_diagnostic_and_triggers_adapt(tmp_path,
     assert receipts[0]["valid"] is False
     assert "stopReason=length" in receipts[0]["summary"]
     assert receipts[0]["diagnostic"] == "stopReason=length, output_tokens=4096"
+
+
+def test_extract_evaluation_diagnostic_reads_artifacts_and_fallback():
+    raw_with_artifacts = types.SimpleNamespace(
+        metrics={"valid": 0.0, "baseline_failures": 5.0, "benchmark_returncode": 1.0},
+        artifacts={
+            "error_message": "ValueError: overlap\x00",
+            "validate_detail": "abz5 overlap at t=12",
+        },
+    )
+    diag = pi_algorithm.CognitivePiAlgorithm._extract_evaluation_diagnostic(
+        raw_with_artifacts, raw_with_artifacts.metrics, valid=False
+    )
+    assert "ValueError: overlap" in diag
+    assert "abz5 overlap at t=12" in diag
+    assert "\x00" not in diag
+
+    raw_stdout_only = types.SimpleNamespace(
+        metrics={"valid": 0.0},
+        artifacts={"baseline_stdout": "prefix\nAssertionError: bad schedule"},
+    )
+    stdout_diag = pi_algorithm.CognitivePiAlgorithm._extract_evaluation_diagnostic(
+        raw_stdout_only, raw_stdout_only.metrics, valid=False
+    )
+    assert "AssertionError: bad schedule" in stdout_diag
+
+    fallback_diag = pi_algorithm.CognitivePiAlgorithm._extract_evaluation_diagnostic(
+        types.SimpleNamespace(metrics={"valid": 0.0, "baseline_failures": 5.0, "benchmark_returncode": 1.0, "timeout": 0.0}),
+        {"valid": 0.0, "baseline_failures": 5.0, "benchmark_returncode": 1.0, "timeout": 0.0},
+        valid=False,
+    )
+    assert fallback_diag == "invalid (baseline_failures=5, benchmark_returncode=1, timeout=0)"
+
+    metric_diag = pi_algorithm.CognitivePiAlgorithm._extract_evaluation_diagnostic(
+        types.SimpleNamespace(artifacts={"error_message": "ignored"}),
+        {"validation_diagnostic": "explicit metric error"},
+        valid=False,
+    )
+    assert metric_diag == "explicit metric error"
+
+
+def test_complete_adapt_preserves_mutations(tmp_path):
+    out = tmp_path / "out"
+    state_dir = out / "harness_pi"
+    state_dir.mkdir(parents=True)
+    (state_dir / "evolution-latest.json").write_text(
+        json.dumps(
+            {
+                "decision": "evolved",
+                "note": "published tool",
+                "mutations": ["reflect_component"],
+                "changed_components": [{"kind": "tool", "name": "check_sched", "version": 1}],
+                "sequence": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state_dir / "adapt-ack.json").write_text(json.dumps({"ok": True, "controls": {}}), encoding="utf-8")
+
+    class _AckKernel:
+        def send(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "controls": {}}
+
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.output_dir = out
+    result = algo._complete_adapt(_AckKernel(), {"adapt_timeout_seconds": 30.0}, iteration=2)
+    assert result["mutations"] == ["reflect_component"]
+    handoff = json.loads((state_dir / "adapt-handoff.json").read_text(encoding="utf-8"))
+    assert handoff["mutations"] == ["reflect_component"]
+
+
+def test_result_json_updates_on_invalid_and_non_improving_evals(tmp_path):
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=3,
+        plateau_switch_after=2,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=5,
+    )
+    cand0 = tmp_path / "c0.py"
+    cand0.write_text("def solve(): return 1\n", encoding="utf-8")
+    rec0 = {"sha256": "aaa", "candidate_path": str(cand0)}
+    tracker.note_submission(rec0)
+    tracker.record_evaluation(rec0, {"valid": True, "score": 10.0, "metrics": {"combined_score": 10.0, "valid": 1.0}})
+    assert json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))["attempted_iterations"] == 1
+
+    cand1 = tmp_path / "c1.py"
+    cand1.write_text("def solve(): return 0\n", encoding="utf-8")
+    rec1 = {"sha256": "bbb", "candidate_path": str(cand1)}
+    tracker.note_submission(rec1)
+    tracker.record_evaluation(rec1, {"valid": False, "score": None, "outcome": "evaluator", "diagnostic": "boom", "metrics": {"valid": 0.0}})
+    res1 = json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))
+    assert res1["attempted_iterations"] == 2
+
+    cand2 = tmp_path / "c2.py"
+    cand2.write_text("def solve(): return 2\n", encoding="utf-8")
+    rec2 = {"sha256": "ccc", "candidate_path": str(cand2)}
+    tracker.note_submission(rec2)
+    tracker.record_evaluation(rec2, {"valid": True, "score": 5.0, "metrics": {"combined_score": 5.0, "valid": 1.0}})
+    res2 = json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))
+    assert res2["attempted_iterations"] == 3
+    assert res2["best_score"] == 10.0

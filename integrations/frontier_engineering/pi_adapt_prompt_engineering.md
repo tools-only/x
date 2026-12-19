@@ -27,4 +27,4 @@ A `cross_track_alert` line may accompany the inputs. It states one fact from the
 
 ## Output
 
-Apply targeted edits via `reflect_component` (and optionally `review_finding` for unresolved checks), then call `finish_evolution(decision, note)` where `note` states the observed evidence and expected effect (or why `no_change` is warranted).
+Spend at most 2–3 rounds inspecting raw evidence (`latest_receipt.diagnostic` already carries the official evaluator failure detail), leaving rounds to publish and finish. Bind confirmed failure modes directly into the task loop via `reflect_component` (`preflight`/`sensor`/`digest` tool or verifiable `check:tool:<name>` memory); `review_finding` does not constrain the next task iteration and is only for unresolved unknowns. Always call `finish_evolution(decision, note)` before rounds run out, where `note` states the observed evidence and expected effect (or why `no_change` is warranted).

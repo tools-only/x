@@ -107,6 +107,22 @@ export async function runEvolutionSession(options: {
       // A round that only produced protocol/format rejections is free, up to the grace count;
       // after that it is an ordinary round so repeated slips still cost the budget.
       if (decision !== "incomplete") { break; }
+      const nextSpent = (formatOnly && graced < grace) ? spent : spent + 1;
+      if (options.maxRounds > 0) {
+        const remaining = options.maxRounds - nextSpent;
+        const lastMsg = messages.at(-1);
+        if (remaining > 0 && remaining <= 2 && lastMsg?.role === "toolResult" && Array.isArray(lastMsg.content)) {
+          lastMsg.content = [
+            ...lastMsg.content,
+            {
+              type: "text",
+              text: remaining === 1
+                ? `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; publish via reflect_component or call finish_evolution now]`
+                : `\n[adapt_budget: ${remaining}/${options.maxRounds} rounds left; wrap up evidence reads and act or call finish_evolution]`,
+            },
+          ];
+        }
+      }
       if (formatOnly && graced < grace) {
         graced++;
         options.record({ type: "format_grace", round, graced, limit: grace, spent, max_rounds: options.maxRounds });

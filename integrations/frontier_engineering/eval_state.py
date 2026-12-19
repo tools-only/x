@@ -1657,12 +1657,14 @@ class FrontierEvalTracker:
                                      _cfg_get(record, "parent", None))
             self.evaluate_stop(entry)
             self.write_history(entry)
+            self._write_result()
             return entry
         if sample.outcome == "infra_fault" or sample.evaluation_source == "infra_fault":
             entry["decision"] = entry["decision"] or "infra_fault"
             entry["evaluation_source"] = "infra_fault"
             self.failed_model_calls += 1
             self.write_history(entry)
+            self._write_result()
             return entry
 
         valid = (bool(sample.valid) and sample.outcome in (None, "valid")
@@ -1695,6 +1697,7 @@ class FrontierEvalTracker:
                 self._pending_confirmation.get("sha256") == sha256 else self._pending_confirmation
             self.evaluate_stop(entry)
             self.write_history(entry)
+            self._write_result()
             return entry
 
         assert absolute is not None and relative is not None
@@ -1737,6 +1740,7 @@ class FrontierEvalTracker:
         entry = self._apply_scored(entry, record, sha256, sample, absolute, relative,
                                    confirmation_kind="retest" if is_retest else None)
         self.write_history(entry)
+        self._write_result()
         return entry
 
     def _parent_text(self, value: Any) -> Any:
@@ -1760,6 +1764,7 @@ class FrontierEvalTracker:
                                      _cfg_get(record, "parent", None))
         self.evaluate_stop(entry)
         self.write_history(entry)
+        self._write_result()
         return entry
 
     def _apply_scored(self, entry: dict[str, Any], record: Mapping[str, Any], sha256: str,

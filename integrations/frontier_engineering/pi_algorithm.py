@@ -329,7 +329,9 @@ class CognitivePiAlgorithm(Algorithm):
         changed = review.get("changed_components") or []
         controls = ack.get("controls") if isinstance(ack, dict) and isinstance(ack.get("controls"), dict) else {}
         out = {"decision": "evolved" if changed else (review.get("decision") or "no_change"),
-               "note": str(review.get("note") or ""), "mutations": [], "changed_components": changed,
+               "note": str(review.get("note") or ""),
+               "mutations": [str(m) for m in (review.get("mutations") or [])],
+               "changed_components": changed,
                "controls": controls,
                "iteration": iteration, "sequence": review.get("sequence"), "ack": ack}
         try:
@@ -845,6 +847,9 @@ class CognitivePiAlgorithm(Algorithm):
             archive_dir=archive_dir, state_file=state_file, staged_files=staged,
             tracker=tracker, history_row=history_row, iteration=iteration,
         )
+        configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
+        max_wall_s = float(configured_wall) if configured_wall is not None and math.isfinite(float(configured_wall)) else None
+        max_model_calls_cfg = int(self.cfg.algorithm.get("max_model_calls") or 500)
         payload = {
             "root": str(state_dir),
             "workspace_root": str(workspace),
@@ -859,6 +864,10 @@ class CognitivePiAlgorithm(Algorithm):
             "candidate_ids": sorted({str(entry.get("sha256")) for entry in (history_rows or [])
                                       if entry and entry.get("sha256")})[:32],
             "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
+            "max_wall_seconds": max_wall_s,
+            "max_model_calls": max_model_calls_cfg,
+            "remaining_wall_s": float(remaining_wall_s) if remaining_wall_s is not None and math.isfinite(remaining_wall_s) else None,
+            "remaining_model_calls": int(remaining_model_calls) if remaining_model_calls is not None else None,
             "evolution_arm": arm,
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
@@ -889,6 +898,46 @@ class CognitivePiAlgorithm(Algorithm):
         return runtime_env
 
     # -- evaluation ---------------------------------------------------------
+    @staticmethod
+    def _extract_evaluation_diagnostic(raw: Any, metrics: dict[str, Any], valid: bool) -> str:
+        clean = lambda s: "".join(ch for ch in s if ord(ch) >= 32 or ch in "\n\t")
+        metric_diag = metrics.get("validation_diagnostic") or metrics.get("diagnostic")
+        if isinstance(metric_diag, str) and metric_diag.strip():
+            return clean(metric_diag.strip())[:3000]
+        artifacts = getattr(raw, "artifacts", None)
+        if isinstance(artifacts, dict):
+            primary = str(
+                artifacts.get("error_message")
+                or artifacts.get("failure_summary")
+                or artifacts.get("error")
+                or ""
+            ).strip()[:600]
+            detail = ""
+            for key in ("user_artifact::validate_detail", "validate_detail", "traceback", "stderr", "baseline_stderr"):
+                val = artifacts.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail = val.strip()
+                    break
+            if not detail and not valid:
+                for key in ("stdout", "baseline_stdout"):
+                    val = artifacts.get(key)
+                    if isinstance(val, str) and val.strip():
+                        detail = val.strip()[-1500:]
+                        break
+            combined = f"{primary}\n{detail}".strip() if (primary and detail) else (primary or detail)
+            if combined:
+                return clean(combined)[:3000]
+        if not valid:
+            parts: list[str] = []
+            for key in ("baseline_failures", "benchmark_returncode", "timeout", "runtime_s", "timeout_budget_s"):
+                val = metrics.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    rendered = str(int(val)) if float(val).is_integer() else f"{float(val):.2f}"
+                    parts.append(f"{key}={rendered}")
+            if parts:
+                return f"invalid ({', '.join(parts)})"
+        return ""
+
     def _evaluate(self, task: Task, candidate: Path) -> dict[str, Any]:
         started = time.monotonic()
         try:
@@ -901,12 +950,13 @@ class CognitivePiAlgorithm(Algorithm):
         elapsed = time.monotonic() - started
         score = metrics.get("combined_score", metrics.get("score", metrics.get("relative_score")))
         valid = bool(metrics.get("valid", score is not None)) and score is not None
+        diagnostic = self._extract_evaluation_diagnostic(raw, metrics, valid)
         return {"valid": valid,
                 "score": score, "baseline": metrics.get("baseline_score", metrics.get("baseline")),
                 "evaluation_source": "frontier_evaluator",
                 "outcome": None if valid else "evaluator",
                 "decision": "evaluated" if valid else "invalid_candidate",
-                "diagnostic": metrics.get("validation_diagnostic") or metrics.get("diagnostic") or "",
+                "diagnostic": diagnostic,
                 "metrics": {**metrics, "elapsed_s": elapsed},
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
 
@@ -1499,6 +1549,8 @@ class CognitivePiAlgorithm(Algorithm):
                     else:
                         tracker.record_model_usage(calls=calls_now - model_calls_before)
                     model_calls_before = calls_now
+                    if callable(getattr(tracker, "_write_result", None)):
+                        tracker._write_result()
                 if entry is not None and tracker.evaluate_stop(entry):
                     break
                 if tracker.stop_reason:
