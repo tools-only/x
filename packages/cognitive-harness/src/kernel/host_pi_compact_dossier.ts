@@ -283,6 +283,43 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const latestReview = (reviews ?? []).slice(-1).map((review: Record<string, any>) => ({
     sequence: review.sequence, reflect_track: review.reflect_track, decision: review.decision, note: clip(review.note, 160),
   }))[0];
+  // B (feedback): one replace-in-place line answering "what did the last preparation actually do,
+  // what executed it, and how did the consequence settle?". Loses pin/experiment detail that
+  // pinned_experiment and recent_experiments already carry, so nothing is said twice.
+  const workflowUse = (() => {
+    const events = (processEvents ?? []) as Array<Record<string, any>>;
+    const steps = events.filter(event => event.type === "workflow_solve_step");
+    if (!steps.length) return undefined;
+    const step = steps[steps.length - 1];
+    const hash = typeof step.hash === "string" ? step.hash.slice(0, 8) : undefined;
+    const outcome = [...events].reverse().find(event => event.type === "workflow_unit_outcome"
+      && event.component === step.component && event.hash === step.hash);
+    const schedule = [...events].reverse().find(event => event.type === "workflow_schedule"
+      && event.component === step.component);
+    const tools = Array.isArray(step.tools) ? step.tools as Array<Record<string, any>> : [];
+    const materials = Array.isArray(step.materials) ? step.materials as Array<Record<string, any>> : [];
+    const mounted = materials.filter(material => material.status === "mounted")
+      .map(material => `${material.kind}/${material.name}@v${material.version}`);
+    const unavailable = materials.filter(material => material.status !== "mounted")
+      .map(material => `${material.kind}/${material.name}:${material.status}`);
+    const prepared = [
+      tools.length ? `tools ${tools.map(tool => `${tool.tool}${tool.ok === false ? "(err)" : ""}`).join(",")}` : "",
+      mounted.length ? `mounted ${mounted.join(",")}` : "",
+      unavailable.length ? `unavailable ${unavailable.join(",")}` : "",
+      Array.isArray(step.skills) && step.skills.length ? `skills ${(step.skills as string[]).join(",")}` : "",
+    ].filter(Boolean).join("; ");
+    return omitEmpty({
+      component: `${step.component}@v${step.version}${hash ? `#${hash}` : ""}`,
+      prepared: prepared || undefined,
+      executed: outcome ? String(outcome.executed ?? "unknown") : "unknown",
+      settlement: outcome
+        ? `${outcome.settled ? "settled" : "unsettled"} ${outcome.verdict ?? "?"}${outcome.duplicate ? " duplicate" : ""}`
+        : undefined,
+      experiment: outcome?.experiment_id ?? step.pin_id,
+      last_boundary: outcome ? outcome.input_sequence ?? step.input_sequence : step.input_sequence,
+      schedule: schedule ? `due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}` : undefined,
+    });
+  })();
   const shared: Record<string, unknown> = {
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
@@ -297,6 +334,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,
+    workflow_use: workflowUse,
     pass1_handoff: input.pass1Handoff,
     last_review: latestReview,
   };
