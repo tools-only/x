@@ -710,3 +710,8 @@ fast25冻结manifest 7aa30222bcc0c00503a702431abcc90f4d220f9286f97699baac1a6ec80
 fast25 all_units_submitted，69准入/0在途，单调978.430秒；6次有效提交NMSE为0、0、0、1.233369151273901e-7、1.2099951167531862e-5、1.2333692920937203e-7。sr_screen v2在TASK call_c110f8f21d5d4c0daa149634及第6单元成功复用，输出进入sr_evaluate拟合与提交。支持工具修复→后继执行→反馈的局部链和L1，不支持三项完整闭环；无consult及可执行Workflow。action-5真实退化，工程称score约-1.2e-7与回执不符；末次策略纠正残差/重复候选问题但memory v7没有后继执行。不同表达式的系数混用、同题重复、已曝光记忆间歇不采用均保留。四层：局部功能通过；完整链未通过；完整自主采用未通过；净收益未验证。美元未知。产物/opt/v015/fast-diagnostic-25及audit。
 fast26仅改变共用候选投影bf8e895，Linux cd923c581f8d3f92243e8540b47066e83b11e4c7，source/runtime34；同2题×3轮、200请求、2400秒、seed73418、AZ glm-5.3-flash low、诊断调度、空方法Session。检查工程与策略实际请求都含同题候选；不得拼接fast25工具/记忆。无研究/Workflow仍判未闭环，不强制调用。
 fast26冻结manifest 059c6ae50ecc7b015a5a692055727a16c43a1b8d592449e93cfaf9c675fb703b，05:40:07+08至06:20:07，review截止06:25:07。
+
+### fast26终态与工程回执自述隔离
+fast26正常all_units_submitted，65准入/0在途，单调935.380秒。六提交有效，前三NMSE0，后三1.1571354582153676e-32。TASK Python19、sr_evaluate1、提交6；无consult或可执行Workflow。sr_fit首次发布因三位置参数不符合绑定契约被拒，随后provider 502终止该工程pass；没有成功的自建工具执行。共享portfolio真实进入两轨审阅，后续同题保留正确，不能把重复提交作为方法探索。完整三贡献闭环未通过，净收益未验证，美元未知。产物/opt/v015/fast-diagnostic-26/runs/S及audit。
+反证：unit4实际347.2822秒/19请求，提交自述one probe/2 requests；boundary8工程据此称方法成本达标。真实请求已含客观计量，故不是事实未送达。最终策略识别重复实例不构成新实例验证并保留finding，但仍把unit4当作一次验证；无后继输入。
+局部修复：工程latest_receipt原将decision/hypothesis与评价字段并排且未标自述；现移动至submitter_report，明确未核实执行或计量，紧邻既有task_execution。保留原话、不做语义自动裁决、无新决策或工具，其他轨道不变。预测是减少自述代替计量，不能预言该投影足以带来研究/Workflow。26/26针对性测试通过；真实行为效果待验证。fast27采用新快照，保持fast26任务、模型、low、seed、2题×3轮、200请求/2400秒和空方法Session，不拼接旧轨迹；仍是探索性诊断。

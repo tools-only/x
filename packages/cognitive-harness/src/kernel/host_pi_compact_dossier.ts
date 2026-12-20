@@ -496,10 +496,13 @@ export function buildCompactDossier(input: Record<string, any>): string {
         parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
         sha8: sha ? sha.slice(0, 8) : undefined,
         valid: receipt.valid, score: receipt.score ?? (receipt as Record<string, unknown>)["relative" + "_score"] ?? metrics.score ?? receipt.official_score,
-        decision: receipt.decision, eval_s: lastEvalElapsed,
+        submitter_report: omitEmpty({ decision: receipt.decision, hypothesis: receipt.hypothesis ?? task?.hypothesis }),
+        submitter_report_status: receipt.decision !== undefined || receipt.hypothesis !== undefined || task?.hypothesis !== undefined
+          ? "Verbatim self-report; not verified execution or accounting. Compare observed calls and task_execution." : undefined,
+        task_execution: receipt.task_execution,
+        eval_s: lastEvalElapsed,
         code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
         diff,
-        hypothesis: receipt.hypothesis ?? task?.hypothesis,
         diagnostic: clip(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error, 400),
       });
     })();

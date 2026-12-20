@@ -4,6 +4,21 @@ import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, t
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test('engineering keeps conflicting self-report separate from measured execution without judging it', () => {
+ const input: any = fixture('engineering_l1_l3', []);
+ const measured = {wall_seconds: 347.2822, admitted_model_requests: 19};
+ input.boundary.receipt = {decision: 'one probe, 2 requests', hypothesis: 'method validated', task_execution: measured};
+ const receipt = JSON.parse(buildCompactDossier(input)).latest_receipt;
+ assert.deepEqual(receipt.submitter_report, {decision: 'one probe, 2 requests', hypothesis: 'method validated'});
+ assert.deepEqual(receipt.task_execution, measured);
+ assert.match(receipt.submitter_report_status, /not verified/);
+ assert.equal(receipt.decision, undefined);
+ assert.equal(receipt.hypothesis, undefined);
+ input.boundary.receipt = {valid: true};
+ const legacy = JSON.parse(buildCompactDossier(input)).latest_receipt;
+ assert.equal(legacy.task_execution, undefined);
+ assert.equal(legacy.submitter_report_status, undefined);
+});
 test("both reviews preserve same-instance candidate identities and precise scores", () => {
  for (const track of tracks) {
   const input: any = fixture(track, []);
