@@ -61,17 +61,33 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
     repo=Path(__file__).resolve().parents[1]
     module_spec=importlib.util.spec_from_file_location('v015_mock',repo/'tests/test_frontier_cognitive_pi.py')
     mock=importlib.util.module_from_spec(module_spec); module_spec.loader.exec_module(mock)
-    with mock.MockSSEServer(lambda body: mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0'})) as server:
+    def responder(body):
+        tools={tool["function"]["name"] for tool in body.get("tools",[])}
+        if "finish_evolution" in tools:
+            return mock._tool_turn("review-finish","finish_evolution",{"decision":"unchanged","note":"No component change is justified by this scripted diagnostic."})
+        return mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0'})
+    with mock.MockSSEServer(responder) as server:
         monkeypatch.setenv('V015_OFFLINE_KEY','offline')
         runtime=Path(os.environ["V015_RUNTIME_ROOT"])
-        cli=resolve_pi_cli({"algorithm":{"pi_cli":str(runtime/"node_modules/@earendil-works/pi-coding-agent/dist/cli.js")}},runtime); assets=prepare_assets(tmp_path/'assets',seed=3,count=2)
+        cli=resolve_pi_cli({"algorithm":{"pi_cli":str(runtime/"node_modules/@earendil-works/pi-coding-agent/dist/cli.js")}},runtime); assets=prepare_assets(tmp_path/'assets',seed=3,count=5)
         m={'batch_id':'offline-smoke','mode':'S','order':['S'],'source_root':str(repo),'source_tree_digest':'offline','assets':assets,'model':'mock','endpoint':server.base,'credential_env':'V015_OFFLINE_KEY','pricing':pricing(),'spend_cap':1,'stop_rules':{'max_model_calls':4,'max_wall_seconds':90},'sampling':{},'isolation_claim':'offline scripted smoke','isolation_mode':'none','pi_cli':{'path':str(cli.cli_path)}}
         m["runtime_root"]=str(runtime)
+        m["stop_rules"]={"max_model_calls":16,"max_wall_seconds":120}
         (tmp_path/'manifest.json').write_text(json.dumps(m))
         output=run_session(tmp_path/'manifest.json',m)
         history=[json.loads(line) for line in (output/'history.jsonl').read_text().splitlines()]
-        assert len(history)==2
-        assert len(server.requests)==2
+        assert len(history)==5
+        assert all(row["episode_complete"] is True for row in history)
+        sync2=json.loads((output/"harness_pi/sync-4.json").read_text())
+        assert sync2["units_since_l4_l5_action"]==2
+        sync4=json.loads((output/"harness_pi/sync-8.json").read_text())
+        assert sync4["adapt_due"] is True
+        decisions=[json.loads(line) for line in (output/"harness_pi/orchestration-decisions.jsonl").read_text().splitlines()]
+        assert decisions
+        assert (output/"harness_pi/adapt-ack.json").exists()
+        adapt_positions=[i for i,request in enumerate(server.requests) if any(tool["function"]["name"]=="finish_evolution" for tool in request.get("tools",[]))]
+        assert adapt_positions
+        assert any(i>adapt_positions[0] and any(tool["function"]["name"]=="submit_candidate" for tool in request.get("tools",[])) for i,request in enumerate(server.requests))
         assert history[0]['action_id']!=history[1]['action_id']
         names={tool["function"]["name"] for tool in server.requests[0]["tools"]}
         assert {"read","write","edit","bash"}.isdisjoint(names)

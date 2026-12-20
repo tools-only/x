@@ -72,8 +72,10 @@ def prepare_batch(spec_path:Path,out:Path):
                 controlled_protocol={"method_source":"S","S_run_id":package["S_run_id"],"external_review":package["external_review"],"active_versions":package["active_versions"],"evidence_refs":package["evidence_refs"],"package_path":str(package_path),"package_sha256":sha(package_path)})
             child["dual_path_precheck_verified"]=True
             child["dual_path_precheck_refs"]=package["dual_path_precheck_refs"]
-            # Amount caps belong to each independently launched arm, never roll over.
-            if not 0<float(child.get("spend_cap",0))<=200: raise ValueError("each arm requires a cap in (0,200] USD")
+            # Explicit user waiver propagates to every child; otherwise retain
+            # the original independent-arm amount protection.
+            if child.get("amount_limit_waived") is not True and not 0<float(child.get("spend_cap",0))<=200:
+                raise ValueError("each arm requires a cap in (0,200] USD unless amount_limit_waived=true")
             child_spec=out/f"{run_id}-spec.json"; child_spec.write_text(json.dumps(child,indent=2),encoding="utf-8")
             manifest=prepare(child_spec,out/run_id)
             # Same seed is insufficient evidence if the asset generator changes.

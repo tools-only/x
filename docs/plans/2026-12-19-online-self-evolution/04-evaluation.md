@@ -358,3 +358,11 @@ node tools/check_core_boundaries.mjs
 实际批次 `/opt/v015/real-s-03`，模型 `az/glm-5.3-flash`，端点 `/v1` OpenAI兼容，thinking=low，最大输出本地配置4096、上下文本地配置131072（非平台限额核验），seed73418/standard，同一PiSession。独立源码归档 `/opt/v015/source-real-01`，运行从 batch snapshot 导入；可信 runtime `/opt/v015/runtime-real-01`，不加载正在修改的开发源码。
 
 前两次 prepare 在请求模型前因runtime源字节不同/历史pyc不匹配停止，均无模型请求；修复复制确切源码并从源码哈希排除生成pyc，另开real-s-03，失败产物保留。真实第一实例已提交，公开validation NMSE=0，7次请求。尚无自主方法发布/修订或收益结论；继续原窗口，不因未出现V2延长。
+
+### 7.5 真实先导结论与回执契约故障（2026-12-20 11:39）
+
+- S `/opt/v015/real-s-03` 已结束：计划八题、进入三题、提交两题；40次代理准入尝试，44条发送前钩子（含拒绝后重试），37条usage。34条unique、6条ambiguous、4条unknown请求关联。公开usage为prompt434522、completion12823；失败或在途未知不填零。最终因请求上限结束。两题外部IID/OOD NMSE分别0/0与1.08663e-7/2.64033e-4。无Agent发布方法，不满足正式B/C方法来源。
+- 原先将S无ADAPT解释为“未到第四题边界”不充分，现被更直接的接线证据纠正：普通U `/opt/v015/real-u-01` 已提交四题，仍无orchestration-decisions且全部adapt_due=false。检查Host契约发现只有receipt.episode_complete=true才进入关闭、审阅边界和调度分支；新runner漏传该字段。故这两个批次均不支持对ADAPT采用倾向的推断。S公开TASK解题、请求链与外部评分证据仍有效。
+- 11:38以SIGINT停止顺序U启动器，U1正常执行finally保留四题隐藏评分及incomplete/KeyboardInterrupt终态；U2/U3未启动。保留计划三运行分母，不能称三次自主实验完成，也不以中途发现工程故障替换或隐藏U1。
+- 修复限定为领域适配器补齐“一个提交关闭一个回归题”的既有episode_complete契约，不改审阅cadence、任务难度、模型、方法提示、阈值或评价标准。先检查至少四题结算→常规ADAPT→后继TASK，再冻结新源码/新目录重跑。旧快照/source-real-01与runtime-real-01不修改。
+- 当前四层结论：真实TASK/提交/公开评分/请求采集局部功能成立；结算→ADAPT全链路失败；设计定义的自主方法采用及净收益均未验证。局部拟合成功不是L4/L5。详见独立公开证据审阅报告，审阅结论须纳入本次工程归因修正。

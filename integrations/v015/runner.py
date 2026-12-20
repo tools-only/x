@@ -106,7 +106,7 @@ def run_session(manifest_path:Path, manifest:dict):
                 append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
             details=submits[-1]['result']['details']; candidate=details['candidate']; metrics=score_public(problem,**candidate)
             sha=hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
-            receipt={'type':'receipt','status':'executed','iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
+            receipt={'type':'receipt','status':'executed','episode_complete':True,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
             row={**receipt,'candidate':candidate,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:

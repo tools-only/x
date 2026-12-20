@@ -1,5 +1,7 @@
 # AZ glm-5.3-flash provider pricing evidence
 
+Update 2026-12-20: the user explicitly waived fee accounting and monetary limits for real validation. The unknown prices below remain unknown but no longer block that explicitly authorized run mode; request/time/isolation limits still apply. This is not evidence that the service is free.
+
 Checked read-only endpoints on 2026-12-19 using the configured `az` provider. Credentials are not recorded here or in run artifacts. No model completion or other paid request was made.
 
 ## Observed pricing

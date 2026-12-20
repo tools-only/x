@@ -34,3 +34,23 @@ def test_three_pair_schedule_independent_caps_and_negative_audit(tmp_path,monkey
     with pytest.raises(ValueError,match="not authorized"): run_batch(tmp_path/"batch/batch.json")
     rows=audit_pairs(tmp_path/"batch/batch.json",tmp_path/"pairs.csv")
     assert len(rows)==6 and all(r["status"]=="not_run" and r["semantic_adoption"]=="unknown" for r in rows)
+
+def test_prepare_batch_amount_waiver_is_explicit_and_propagates(tmp_path,monkeypatch):
+    from tools.v015_experiment import digest_files
+    from experiments.v015.symbolic_regression.task import prepare_assets
+    method=tmp_path/"method.json"; method.write_text(json.dumps(package(tmp_path)))
+    spec={"mode":"BC","method_package":str(method),"pair_seeds":[7,8,9],"spend_cap":500,"real_run_authorized":False}
+    spec_path=tmp_path/"spec.json"; spec_path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError,match="amount_limit_waived"):
+        prepare_batch(spec_path,tmp_path/"not-waived")
+    def prepare_assets_only(path,out):
+        out.mkdir(); child=json.loads(path.read_text())
+        prepare_assets(out/"assets",seed=child["seed"],count=1)
+        child["assets_files"]=digest_files(out/"assets")
+        (out/"manifest.json").write_text(json.dumps(child)); return child
+    monkeypatch.setattr("tools.v015_experiment.prepare",prepare_assets_only)
+    spec["amount_limit_waived"]=True; spec_path.write_text(json.dumps(spec))
+    batch=prepare_batch(spec_path,tmp_path/"waived")
+    for entry in batch["schedule"]:
+        child=json.loads(Path(entry["manifest"]).read_text())
+        assert child["amount_limit_waived"] is True and child["spend_cap"]==500

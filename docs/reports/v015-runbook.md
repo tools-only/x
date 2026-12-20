@@ -90,7 +90,7 @@ staging 后核查：
 4. runtime_files 不覆盖整个 /usr 或父进程 Python。另记录宿主镜像/包版本、Node/Pi/Python/NumPy/SciPy/bubblewrap，并验证内外公共评分一致。仅目录哈希不能证明完整环境冻结。
 5. 检查隔离探针与 launch-audit：任务 Python 不能读取 private、生成器、manifest、state/agent；公开资产只读，工作区可写，内层 Python 无网络，Pi 内建 shell/file 工具关闭。失败时修复环境，不放宽权限。
 
-## 4. 真实配置和 USD200 上限
+## 4. 真实配置和金额上限
 
 沿用上方字段，补 runtime_root、algorithm.pi_cli。Pi 入口从安装包 package.json 的 bin 确认；当前测试使用 node_modules/@earendil-works/pi-coding-agent/dist/cli.js。授权/隔离字段只按实际检查填写。pricing 需要以下字段，不使用虚构数值：
 
@@ -108,7 +108,9 @@ staging 后核查：
 
 每次独立运行 USD200 是硬上限，合并父子、TASK、ADAPT、失败、重试、预热与在途费用，不滚动到其他任务。共享代理预留只有在价格上界成立、所有付费路径经代理时才有效。预留不是账单，缺 usage/在途费用保留未知；并发账户余额差不能作为本 run 消费。请求数和墙钟不替代金额授权。
 
-先解决 [价格阻断](v015-provider-pricing.md)，未来入口为：
+用户后续明确豁免金额限制时，在新批次 spec 设置 `amount_limit_waived: true`；该字段传播到每个独立 B/C 子 manifest，批次准备不再强制 USD200。默认未设置、false 或字符串形式均保留原金额保护。显式豁免跳过金额预留及完整单价准入；模型/端点和本地上下文、输出配置仍须一致，运行授权、请求数、墙钟、权限及冻结快照检查继续生效。费用未知不填零；不得修改已经运行的冻结批次。
+
+默认金额模式先解决 [价格阻断](v015-provider-pricing.md)；当前用户显式豁免模式可直接按已冻结协议启动，入口为：
 
 ~~~sh
 python tools/v015_experiment.py prepare --spec /path/to/verified-spec.json --out /path/to/new-batch
@@ -116,7 +118,7 @@ python tools/v015_experiment.py run --manifest /path/to/new-batch/manifest.json
 python tools/v015_audit.py --manifest /path/to/new-batch/manifest.json --out /path/to/new-batch-audit
 ~~~
 
-凭据仅由宿主环境变量 V015_AZ_API_KEY 提供，不写 spec、manifest、命令行、文档或日志。目前 AZ blocker 未解决，上述不是付费执行记录。
+凭据仅由宿主环境变量 V015_AZ_API_KEY 提供，不写 spec、manifest、命令行、文档或日志。真实执行与故障记录以 04 第7节及独立审阅为准；本节示例自身不构成执行证据。
 
 U 必须 initial_components 为空，独立 Session，无受控方法、答案或组别提示。单运行 runner 仅执行 order[0]；三次 U 使用三个新目录和独立预算。正式 B/C 用批次入口，固定 BC、CB、BC，每臂独立运行与预算；方法包必须有 method_source=S、S_run_id、实际 active_versions 正文及 body_sha256、公开 evidence_refs、dual_path_precheck_refs 和独立 external_review。机制只校验引用与明确审阅，不自动裁定语义资格。
 
