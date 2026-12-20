@@ -633,3 +633,7 @@ fast17冻结主695a49c/Linux abe74a69df0e02c55dee02a057a64bf89cdafa67，manifest
 
 ### fast17运行中发现：未启用导出却承诺源码镜像
 call_087ceca9b15c42a798d6e2ca按提示读取.harness_tools/sr_fit_basis.py，得到FileNotFoundError。V015未设置exportToolsDir，syncExportTools直接返回，但Python/reflection说明、执行面与组件模式仍无条件宣称镜像存在。修复假设：按实际配置描述文件导出；无镜像时明确read_component取源码、Python内直接调用绑定函数。只修接口事实，不扩大文件权限或新增镜像，不替Agent修sin未定义等作者程序错误。预测相同配置的请求不再承诺不存在的文件；真实恢复/方法研究仍待新快照。fast17保持不变。
+
+### fast17终态与fast18源码入口修复验证
+fast17主695a49c/Linux abe74a69，manifest 1962732c80ce294c16effc770a85d81aebea0ec128453d639cf7022b53faebd4，产物/opt/v015/fast-diagnostic-17。68模型准入、0在途，单调1164.379秒，adapt_3截止异常，内部退出1。三提交validation NMSE为0、0、5.37379937864122e-19；Python35，sr_fit_basis两次，未观察consult/Workflow。Agent自主发布v1，NameError后修订v2，后继原生调用超时；无该工具成功执行。第三题提交明确承认计划反证，工程审阅开始实测载入时间和子集枚举，但未完成发布/收尾。尚不能把枚举复杂度假说当作独立验证结论，也不能将当题手工拟合当作持久方法闭环。四层：已修接口功能有局部证据；完整链未通过；完整自主采用未通过；净收益未验证。美元未知。
+源码导出说明修复915f1cb的kernel_host_pi_codeact检查34/34通过，真实效果待验证。fast18冻结主915f1cbbfbf0bc7aca31f4a68e83c4eb75e0bcb6/Linux13eb8a1d5087541fca49bf11b094a8511e578ffc，source/runtime26，manifest b86747c208432b6205bce76fadd6714cd02ab60d17ee4c83dd8927b2780efe7e，01:43:57+08至02:03:57。保持任务/seed/provider/调度/6单元100请求1200秒，单改源码入口描述；空会话，不初始化旧工具，不拼接证据，明确诊断而非普通U。
