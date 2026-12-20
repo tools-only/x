@@ -734,3 +734,5 @@ fast29主a14e9bd/Linux cdd5378ca067c50fd6e8dc875256d8456067f62c，manifest d2af6
 主要结构限制：快速任务有portfolio和parent_id，但runner完全不消费已有parentSelection controls，因此缺少原Frontier策略选候选到后继输入的路径。未观察到Agent尝试该控制，不能把零研究归因于此，也不预测修复必闭环。
 窄修：仅候选多轮模式复用controls及adapt-ack，按root/best/diverse/latest/keep_draft/当前candidate_id提供下一轮starting material，写current.json和实际TASK消息。保留劣势分支，不强制提交，parent_id仍由Agent声明；换题不带旧候选，未知引用明确unresolved。best按误差/复杂度，diverse按Pareto最小复杂度，keep_draft仅指已提交末候选。无新增模型轮、方法初始化或强制研究。增加选择事实及所选正文，替代TASK自行查选资料；receipt/portfolio反馈到既有审阅；退役恢复root。
 6/6功能测试通过；真实Pi+脚本provider将检查ADAPT发布latest到下一请求及跨题隔离。fast30拟单因素采用该修复，其他同fast29四题×三轮/200请求/2400秒/seed73418/low/空Session，仍是探索性诊断。无策略选择/研究/Workflow则假设不获支持。B/C/D质量待办保持开放。
+
+fast30冻结：主89bb7a8/Linux ae6c1c838af69fc3d07f898120bd84cae11bcd7f，manifest 46ab0b1acd61a971b2f48c51260f5a802dcf7e89b83987d22ea611ebab139a68，07:23:14+08至08:03:14，review截止08:08:14。source/runtime38，真实Pi+脚本provider的候选选择/跨题隔离检查1/1通过（4.85秒）；仅接线证据。真实运行已启动，采用与闭环待验。
