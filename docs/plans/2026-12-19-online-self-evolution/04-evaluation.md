@@ -536,3 +536,12 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.25 fast05归因反例与共享工具事实修复
 
 fast05 boundary4两pass完整收到M1，策略自然恢复pin及提交原话，仍把自述sr_evaluate执行和receipt零误差当作计划执行。公开TASK记录只有Python与提交，未观察该工具；不排除Python等价验证。窄修settled_tool_calls：两pass按同步input共享观测工具计数、成功/失败/未知与原始分页恢复，不自动判计划执行；缺身份和日志标未知。下一结算替换事实，减少靠自述猜测的负担。预测新快照能区分执行、替代和未知；若仍误判，只承认曝光正确。21/21定向测试通过，主代理复跑0.596秒；真实采用待验证，不热改05/06。
+
+
+### 7.26 fast05/06终态与fast07继续验证
+
+fast05：64模型准入、三输入三提交，TASK调用分解7/17/22（Python6/16/21，各一提交）；sr_evaluate/consult/Workflow均未观察。完整M1及原pin/actual submit自然恢复成立，但两个审阅仍采信不存在调用证据的sr_evaluate自述。第三题训练比较驱动搜索分支改变、提交receipt零误差及记忆v3持久修订有真实支持；未做原计划validation比较，不以回执补足预提交执行。v3发布后审阅502，未进入input7，X2无机会。17:04:50终态incomplete/error=null；driver核为下一题前收尾窗口break，非完成八题或Agent拒绝。
+
+fast06：50准入、三输入两提交，TASK36次（Python30、sr_evaluate4、提交2），零在途。第二题fit/score/提交参数一致且分数正确；实际15调用而非自述5–6，expected<10未满足，严格falsifier>15未触发。记忆v2发布并后继曝光，不代表错误成本认识得到修订；第三题10次Python未提交。策略曾遇Stream ended without finish_reason；17:04:57终态为本地Pi等待超时，非Agent主动退出。无consult/Workflow。具体独立报告见../../reports/v015-fast05-review.md及../../reports/v015-fast06-review.md。两批费用未知，未读取私有评分推导方法。
+
+fast07：693c395/Linux b8fdaa4c0bdd287016429f583554e3bca84980c2，source/runtime15，manifest SHA256 21d25a931ae0f0744fa1ea65f87ccc1931a05fadab2d42b89c9ae657e0e3be33，独立空会话30分钟至17:27:52。首ADAPT实际曝光settled_tool_calls input1=Python4（3成功1失败）+提交1，但provider502，无审阅行为可判。继续第二结算，保持同任务/模型/调度；不把字段曝光当语义纠正或三贡献完成。共享provider并发非速度对照。旧批提前结束与绝对截止差异继续核查时钟及收尾边界，不热改快照。
