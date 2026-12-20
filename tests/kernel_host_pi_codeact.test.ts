@@ -119,6 +119,41 @@ test("verifyBeforeSubmit is lifted by bash local verification", async () => {
   assert.equal(submitted.terminate, true);
 });
 
+test("a batching wrapper does not by itself lift verifyBeforeSubmit", async () => {
+  // A codemode script that only reads succeeded, but no command ran. The wrapper's own success
+  // is not evidence that a verification happened; a command tool ending cleanly is.
+  const root = mkdtempSync(join(tmpdir(), "codeact-verify-wrapper-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root, workspaceRoot, workspacePolicy: {
+    // Mirrors the Frontier policy: the wrapper is not a verification tool.
+    workspaceRoot, localVerificationTools: ["bash", "powershell"], enableWorkTool: false,
+  } });
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const gatePolicy = ["// loop-policy-ts-v1", 'import type {LoopEvent, LoopView, PolicyResult} from "@harness/orchestration";',
+    "export function initialState(){return null;}",
+    "export function reduce(_event: LoopEvent, _state: null, _view: LoopView): PolicyResult {",
+    '  return {state:null, policy:{use:{}, flow:{onSettle:"inherit"}, controls:{phase:"VERIFY", verifyBeforeSubmit:true}}};',
+    "}"].join("\n");
+  const defined = await tools.get("reflect_component").execute("p", { op: "define", kind: "orchestration", name: "gate", body: gatePolicy });
+  assert.equal(Boolean(defined.isError), false, JSON.stringify(defined));
+  const first = await tools.get("submit_candidate").execute("t0", { action: { answer: "x0" } });
+  assert.equal(Boolean(first.isError), false, JSON.stringify(first));
+  writeReceipt(root, 2, { action_id: first.details.action_id, action: { answer: "x0" }, status: "executed", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  const end = hooks.get("tool_execution_end");
+  await end({ toolName: "codemode", callId: "cm1", isError: false, result: {} });
+  const blocked = await tools.get("submit_candidate").execute("t1", { action: { answer: "x" } });
+  assert.equal(Boolean(blocked.isError), true);
+  assert.match(blocked.content[0].text, /verifyBeforeSubmit/);
+  await end({ toolName: "bash", callId: "b1", isError: false, result: {} });
+  const submitted = await tools.get("submit_candidate").execute("t2", { action: { answer: "x" } });
+  assert.equal(Boolean(submitted.isError), false, JSON.stringify(submitted));
+});
+
 test("prepareSubmission + preflight + duplicate/retest gate", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-submit-"));
   const workspaceRoot = join(root, "workspace");

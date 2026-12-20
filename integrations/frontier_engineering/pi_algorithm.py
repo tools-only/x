@@ -55,6 +55,11 @@ DEFAULTS: dict[str, Any] = {
     "isolation_mode": "container",
     "enable_python_tool": False,
     "enable_codemode": True,
+    # Which codemode guidance the iteration prompt carries.  "experiment" frames codemode as the
+    # vehicle for one complete local experiment; "batch" is the earlier text that only showed
+    # aggregating small calls and stays selectable as the control arm for E1
+    # (docs/plans/2026-12-20-frontier-codeact-efficiency.md).
+    "codemode_prompt": "experiment",
     "advisory_trials": True,
     "trial_window": 2,
     "best_confirmation_evaluations": 1,
@@ -751,6 +756,30 @@ class CognitivePiAlgorithm(Algorithm):
         except OSError:
             pass
 
+    def _codemode_guidance(self, target_name: str, codemode_active: bool) -> str:
+        """The one prompt line that teaches how to size a tool turn.
+
+        ``codemode_prompt="experiment"`` (E1) frames codemode as the vehicle for one complete local
+        experiment: read inputs, run an agent-written script, branch on its results, return the
+        comparison.  ``"batch"`` is the previous text (aggregate small calls) and stays selectable so
+        E0 can run the same frozen code with the old wording.  Either way the guidance states a
+        contract, not a fixed screening algorithm, and ``submit_candidate`` stays a separate call.
+        """
+        if not codemode_active:
+            return ("Batch related inspection, multi-variant local benchmarks, or edit-and-verify steps "
+                    "into a single bash/Python script rather than spending separate turns on tiny commands.")
+        if self._option("codemode_prompt") == "experiment":
+            # Verbatim from the plan's section 5 candidate text (tool names backticked to match the
+            # surrounding prompt). It states a contract, not a screening algorithm.
+            return ("Use `codemode` for a complete local experiment when intermediate decisions are mechanical. "
+                    "Read inputs, run an agent-written script if needed, branch on its results, and return only "
+                    "the comparison, failures and evidence paths. Stop for new judgment or budget limits. Keep "
+                    "simple commands direct and `submit_candidate` separate and last.")
+        return ("Use `codemode` to batch multiple tools in one turn (JS async body, e.g. "
+                "`const [a, b] = await Promise.all([tools.read({path: '" + target_name + "'}), tools.bash({command: '...'})]); return {a, b}`; "
+                "nested calls do not spend extra unit turns), then call `submit_candidate` separately as the final tool call; "
+                "or combine multi-step checks into one bash/Python script.")
+
     def _prompt_text(self, task_text: str, target_name: str, tracker: Any, parent: dict[str, Any],
                      history_row: dict[str, Any] | None, iteration: int, iterations: int,
                      *, staged_files: list[str] | None = None,
@@ -788,15 +817,7 @@ class CognitivePiAlgorithm(Algorithm):
             "External benchmark/evaluator files outside this workspace and ./task_files/ are not accessible; "
             "do not search the filesystem outside the workspace."
         )
-        batching_line = (
-            "Use `codemode` to batch multiple tools in one turn (JS async body, e.g. "
-            "`const [a, b] = await Promise.all([tools.read({path: '" + target_name + "'}), tools.bash({command: '...'})]); return {a, b}`; "
-            "nested calls do not spend extra unit turns), then call `submit_candidate` separately as the final tool call; "
-            "or combine multi-step checks into one bash/Python script."
-            if codemode_active else
-            "Batch related inspection, multi-variant local benchmarks, or edit-and-verify steps into a single bash/Python script "
-            "rather than spending separate turns on tiny commands."
-        )
+        batching_line = self._codemode_guidance(target_name, codemode_active)
         eval_summary = self._compact_eval_summary(history_row)
         ledger_lines = self._format_official_ledger(history_rows, limit=6)
         parts = [
@@ -1084,6 +1105,7 @@ class CognitivePiAlgorithm(Algorithm):
             run_meta={"frontier_pi": True, "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
                       "enable_python_tool": bool(options["enable_python_tool"]),
                       "enable_codemode": bool(options["enable_codemode"]),
+                      "codemode_prompt": str(options["codemode_prompt"]),
                       "advisory_trials": bool(options["advisory_trials"]),
                       "trial_window": int(options["trial_window"]), "target": target_name})
         # Enabling. L5 primitives: keep ./.archive/best<ext> in sync with every committed best
@@ -1159,6 +1181,7 @@ class CognitivePiAlgorithm(Algorithm):
                     tracker.run_meta.update({"proxy_port": proxy.url,
                                              "pi_version": metadata.get("pi_version"),
                                              "codemode_active": codemode_active,
+                                             "codemode_prompt": str(options["codemode_prompt"]),
                                              "isolation_mode_requested": metadata.get("isolation_mode_requested"),
                                              "isolation_mode_effective": metadata.get("isolation_mode_effective")})
                 kernel = _make_kernel_class()(isolated.argv)

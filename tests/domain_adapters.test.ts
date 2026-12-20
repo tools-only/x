@@ -268,6 +268,10 @@ test("Frontier stops direct whole-filesystem searches and points to staged input
   try {
     const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
     assert.match(String(policy.runtimeEnvHint ?? ""), /FRONTIER_STATE_FILE.*FRONTIER_LAST_EVAL_JSON.*FRONTIER_ENGINEERING_ROOT/);
+    // A batching wrapper must not credit local verification by its own success. Only the command
+    // tools do; a command a codemode script runs still arrives as its own bash/powershell
+    // tool_execution_end, so dropping the wrapper keeps that evidence and drops the false one.
+    assert.deepEqual(policy.localVerificationTools, ["bash", "powershell"]);
     const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
     for (const command of [
       "find / -name benchmark_instances.json",

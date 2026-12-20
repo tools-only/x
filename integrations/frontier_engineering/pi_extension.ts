@@ -318,7 +318,10 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     workspaceRoot: config.workspace_root,
     readonlyPaths: [config.task_files, config.archive, config.harness_tools, config.state_file].filter(Boolean) as string[],
     denyPaths: [config.root, resolve(config.output_dir, "candidates")].filter(Boolean),
-    localVerificationTools: ["bash", "powershell", "codemode"],
+    // 只有直接执行命令的工具本身算本地验证。`codemode` 是批处理包装：它的成功只说明脚本跑完，
+    // 不能说明做过验证。脚本内经 ctx.executeTool 呼叫的 bash/powershell 仍会各自产生
+    // tool_execution_end（toolName 就是 bash/powershell），照常计入，无需在这里列包装工具。
+    localVerificationTools: ["bash", "powershell"],
     enableWorkTool: false,
     enablePythonTool: config.enable_python_tool === true,
     codemodeActive: config.enable_codemode === true,
