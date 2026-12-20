@@ -592,3 +592,13 @@ fast10冻结主201d414/Linux4c7ad3240d3e87a82c6fe0644cae44b830b84d3f，source/ru
 ### 7.34 fast10方法正文送达与验证绑定复核
 
 独立只读审阅：task-requests第5–50行显示v1候选正文，probation没有造成不可见；第51–52行input7完整显示v2正文。evolution第29行发布v2，第31–34行provider Stream ended without finish_reason、usage incomplete、审阅incomplete；已提交修改仍进入后继请求。Agent写Check: sr_evaluate是普通文字，不符合check:tool:<name>，没有memory-checks，不能声称已有hook。即使合法引用，sr_evaluate数值结果也不满足verifier verdict契约，不能自动转换。第13/19/30行finding保留第二、三题未调用sr_evaluate的事实，M1事实区分已见真实采用；不据此宣称可执行方法或研究协同闭环。第四题继续中，零调用原因未知。
+
+### 7.35 ADAPT瞬态断流恢复（修改前预测）
+
+fast09 evolution第69/80行（boundary12）分别502 timeout/缺finish_reason，fast10第32行boundary6断流；TASK同类错误由Pi自动重试恢复，runEvolutionSession直调streamSimple则立即incomplete。窄修只重发尚未执行工具的失败请求，每session最多一次额外尝试；保留已有messages/toolResult，不重跑session，不执行错误响应partial工具；同deadline、abort及代理总预算，失败usage仍未知，各尝试独立capture。不对认证/预算/参数/上下文错误或主动取消重试。预测能恢复一次断流后的审阅收尾且不重放已提交操作；连续失败仍incomplete。该函数也服务只读consult，适用同一限制；不以恢复finish等同于自主采用。旧09/10不热改。
+
+### 显式方法对象交接修复
+代码事实：consult 接受 tools 切片，但只处理 memories/skills，导致指定工具源码未进入研究上下文。零 consult 轨迹不能归因于此缺陷。
+本次复用 tools 参数，传递允许调用的当前工具名称、版本、hash、完整源码；不增加执行权限，不计作成功使用，不自动选择方法。缺失或不可调用对象明确拒绝。
+针对性测试 consult carries explicitly：1 pass；验证源码到达、子工具面未扩大、缺失对象不发送请求。
+真实研究采用、完整闭环、净收益未验证。未重启整轮实验。

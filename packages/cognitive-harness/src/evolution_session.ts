@@ -82,6 +82,8 @@ export async function runEvolutionSession(options: {
   /** Local audit sink only; never re-injected into model context. */
   captureRequest?: (snapshot: Record<string, unknown>) => void;
 }): Promise<EvolutionSessionResult> {
+  const isTransientTransportError = (message: unknown) => /502|503|504|Stream ended without finish_reason|RemoteDisconnected|upstream_unreachable/i.test(String(message ?? ""));
+  let transportRetriesLeft = 1;
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
@@ -95,7 +97,7 @@ export async function runEvolutionSession(options: {
   let nextExperiment: PinnedExperimentInput | undefined;
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
-      const reply: any = await deadline.run(() => {
+      const dispatchAttempt = (attempt: number) => deadline.run(() => {
         const request = {
         systemPrompt: options.systemPrompt,
         messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
@@ -113,10 +115,31 @@ export async function runEvolutionSession(options: {
         }],
         };
         options.captureRequest?.(JSON.parse(JSON.stringify({ round, model: options.model.id,
-          provider: options.model.provider, reasoning: options.thinking ?? null, request })));
+          provider: options.model.provider, reasoning: options.thinking ?? null, transport_attempt: attempt, request })));
         return options.modelRegistry.streamSimple(options.model, request,
           { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result();
       });
+      let reply: any;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          reply = await dispatchAttempt(attempt);
+        } catch (dispatchError) {
+          if (!controller.signal.aborted && transportRetriesLeft > 0 && isTransientTransportError(dispatchError)) {
+            transportRetriesLeft--;
+            options.record({ type: "transport_retry", round, attempt, error: String(dispatchError) });
+            options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
+            continue;
+          }
+          throw dispatchError;
+        }
+        if (reply.stopReason === "error" && !controller.signal.aborted && transportRetriesLeft > 0 && isTransientTransportError(reply.errorMessage)) {
+          transportRetriesLeft--;
+          options.record({ type: "transport_retry", round, attempt, error: reply.errorMessage });
+          options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
+          continue;
+        }
+        break;
+      }
       options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
       if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted") {
         terminationReason = deadline.terminationReason ?? (reply.stopReason === "aborted" ? "abort" : "error");
