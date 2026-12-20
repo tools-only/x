@@ -1691,6 +1691,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         sliceTexts.push(`[SLICED L3 skill/${s.name}@v${s.version}]\n${s.body}`);
       }
     }
+    for (const tName of slices?.tools ?? []) {
+      const t = active("tool", tName);
+      sliceTexts.push(JSON.stringify({ method_source: { kind: t.kind, name: t.name, version: t.version, hash: t.hash, body: t.body }, execution_authority: false }));
+    }
     const basePrompt = transient
       ? "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful."
       : role.body;

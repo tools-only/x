@@ -1416,3 +1416,26 @@ test("a protocol-only failure is tagged so the review loop can forgive it", asyn
   assert.equal(Boolean(reserved.isError), true);
   assert.equal((reserved as any).format_error, true, JSON.stringify(reserved));
 });
+
+test("consult carries explicitly selected method source without granting execution", async () => {
+  const root = mkdtempSync(join(tmpdir(), "consult-source-"));
+  const { tools } = makeHost({ root, consultPolicy: { allowTransient: true, maxPerUnit: 3 } });
+  const body = "def method(args): return args";
+  const publication = await tools.get("reflect_component").execute("p", { op: "define", kind: "tool", name: "method", body });
+  assert.equal(publication.isError, false, JSON.stringify(publication));
+  const requests: any[] = [];
+  const ctx = { model: { id: "fixture", provider: "fixture" }, modelRegistry: { streamSimple: (_m: any, request: any) => {
+    requests.push(request);
+    return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "reviewed" }] }) };
+  } } };
+  const response = await tools.get("consult").execute("c", { question: "inspect this method", tools: ["method"] }, undefined, undefined, ctx);
+  assert.equal(Boolean(response.isError), false, JSON.stringify(response));
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].systemPrompt.includes(body));
+  assert.match(requests[0].systemPrompt, /method_source/);
+  assert.match(requests[0].systemPrompt, /execution_authority/);
+  assert.deepEqual(requests[0].tools, []);
+  const missing = await tools.get("consult").execute("missing", { question: "inspect", tools: ["absent"] }, undefined, undefined, ctx);
+  assert.equal(missing.isError, true);
+  assert.equal(requests.length, 1);
+});
