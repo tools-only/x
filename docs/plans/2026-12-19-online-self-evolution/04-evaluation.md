@@ -473,3 +473,19 @@ U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4�
 修复后首题decision真实进入receipt.hypothesis；首ADAPT正常显式结束。第二题Agent公开说明原fit实验被直接lstsq替代，原话进入M1，resolved不表示按计划或假设成立。第二结算工程/策略双pass均完成，L2环境记忆v2和L4 sr_pipeline_strategy@v1发布并注入第三题；尚无Workflow/consult/probe。记忆误称SciPy不可用，实际仅pandas导入失败，属未经支持的泛化，开发者不代写修正。
 
 独立复核发现确定运行时归因错误：kernel_runtime.componentAttribution把component_read与成功bound_use统一累加used_explicit，初始化读取sr_evaluate源码导致dossier used1，而实际invocations0。此错误可污染方法发现所依据的使用证据，不应全归因模型混淆。预测局部修正后tool/subagent源码读取不再计成功使用；skill读取及其他既有注入合同保持，成功/失败绑定调用分别验证。冻结09不改，修复后新空会话验证至15:55；无完成闭环则如实报告。
+
+### 7.16 使用归因修复的真实复跑（15:51）
+
+主bd088b1冻结source/runtime10、Linux0c20a73dd9560994478c6cc9d87db42126e52707，fast03首真实ADAPT公开dossier显示sr_evaluate shown0/used0/errors0，组件reads1/invocations0/ok0，确认读取不再误计使用。focused3/3（3.96秒）之外，已有真实请求投影证据；这不等同自主方法成立。Agent随后memory sr_stream_lessons仍写未经执行的sr_evaluate验证，finish又称工具待实际使用，形成同审阅内矛盾。该错误不能归于仍存在used1，也不能由开发者代改成正确结论。后继任务有实际numpy计算，未观察Workflow或隔离研究。
+
+fast02最终41准入（40为较早快照）、2提交，SIGINT实际runner正常进入finally，meta保留KeyboardInterrupt；最后1在途，账单完整性未知。fast01外部恢复46准入，usage未完整落盘，不填0。完整公开独立复核见../../reports/v015-fast-core-loop-review.md。fast03仍运行至15:55，最终数字稍后续写。
+
+### 7.17 一小时诊断终态（15:55前结束）
+
+三批已停止，未开消融或额外普通样本。fast01/02/03请求分别46（最后快照，外部恢复）/41/23，均2提交；总110为已观察准入口径，第一批及失败/取消/在途费用未知。可见usage57条、prompt289810/output18673/cache20352，非完整总消耗；美元未知。总表/opt/v015/fast-diagnostic-public-totals.json，各批audit目录齐全。
+
+fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求111.1秒后502 TimeoutError。真实归因修复通过（源码read1/invocations0对应dossier used0），两工程审阅显式结束，L2 sr_stream_lessons v1→v2并注入第三题；只有两次后继numpy执行，无第三提交、Workflow、consult或方法反证后修订链。
+
+三项原目标：①自进化kernel已有反馈→记忆发布/修订→激活/注入→后继行为的部分真实链，尚缺修订后充分反馈与正确性；②fast02自主L4策略记忆及后继greedy/lstsq程序执行可见，但没有持久L5 Workflow及F/R/X2方法闭环；③隔离研究能力接线已修，三次真实无consult/python_probe/父采用链，未跑通。不得以L2v2冒充方法V2、记忆发布冒充闭环、脚本子执行冒充真实自主协同。净收益未验证。
+
+仍需最小修复：工程ADAPT compact未呈现recent_experiments完整计划，策略pass才呈现计划/提交者/回执且截断；后续应共用事实投影并明确“提交已执行”不等于计划执行，保持语义判断由Agent承担。已有正确used0时模型仍有事实不一致的记忆，不能靠统计补丁宣称解决。Provider延迟与超时已成为主要墙钟限制，180请求上限远未用完；继续加请求不能解决。保持原三项目标，后续从这些断点继续，不调整成功定义。
