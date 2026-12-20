@@ -2106,7 +2106,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
                       }, opts.readonlyVerify === true);
-                      plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
+                      plan.agentNotes.push({ agent: opts.name, answer: String(ans) });
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };

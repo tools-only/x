@@ -564,3 +564,8 @@ fast07：693c395/Linux b8fdaa4c0bdd287016429f583554e3bca84980c2，source/runtime
 fast08固定seed73418、8题同Session、az glm-5.3-flash low、180父子总请求、55分钟、单批次，原24工具/题和1/2工程策略审阅节奏不变，无受控方法。三贡献分别追踪版本、真实调用、公开反馈、反证修订和新输入复用。用户已取消金额上限；仍记录用量和未知费用。
 
 工程验证：Linux真实nested bubblewrap 5/5；Node codeact 30/30。两条历史断言修正：文案已为active next input，读取tool源码不能算bound use。无真实采用结论。协作开发Agent额度耗尽，主Agent接手，不伪造独立复核。
+
+### 7.29 Workflow研究交接全文保留（修改前预测）
+
+只读审计确认solveStep的runAgent得到完整consult答案，但给下一TASK的agentNotes静默截为350字符，尾部Runtime research evidence因此可能完全丢失。仅移除此处截断；不调整工具摘要、instruction、权限、调度或研究选择。预测长结论和运行证据完整进入当前输入的TASK请求，下一输入退休Workflow后不残留。增加的上下文按实际研究输出计，不声称净收益。fast08尚无consult/Workflow，该缺陷不能解释零调用；运行快照不变，修复只进入后续快照。脚本测试仅证明接线，真实采用仍待验证。
+工程结果：Workflow solveStep/afterSettle 定向2/2通过（Node本机），覆盖权限开关、超过600字符结论、完整JSON研究身份回执及退休后下一输入不残留；不代表真实研究采用。

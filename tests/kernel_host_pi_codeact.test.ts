@@ -217,10 +217,11 @@ for (const enabled of [false, true]) {
     const { tools, hooks, commands } = makeHost({ root, workspaceRoot,
       consultPolicy: { maxPerUnit: 4, enableReadonlyVerify: enabled, maxVerifyRounds: 1 } });
     const requests: any[] = [];
+    const publicAnswer = "public evidence ".repeat(50) + "END_OF_RESEARCH_CONCLUSION";
     const ctx = { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
       streamSimple: (_model: any, request: any) => {
         requests.push(request);
-        return { result: async () => ({ role: "assistant", stopReason: "stop", usage: {}, content: [{ type: "text", text: "public answer" }] }) };
+        return { result: async () => ({ role: "assistant", stopReason: "stop", usage: {}, content: [{ type: "text", text: publicAnswer }] }) };
       },
     } };
     const agent = await tools.get("reflect_component").execute("agent", { op: "define", kind: "subagent", name: "reviewer", body: "Review public evidence." });
@@ -234,7 +235,16 @@ for (const enabled of [false, true]) {
     await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
     writeInput(root, 1);
     await commands.get("_cognitive_sync").handler("1");
-    await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+    const delivered = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+    assert.ok(delivered.systemPrompt.includes(publicAnswer), "full research conclusion must reach TASK");
+    if (enabled) {
+      const evidenceLine = delivered.systemPrompt.split("\n").find((line: string) => line.startsWith("[Runtime research evidence] "));
+      assert.ok(evidenceLine, "runtime evidence must follow the complete conclusion");
+      const evidence = JSON.parse(evidenceLine.slice("[Runtime research evidence] ".length));
+      assert.ok(evidence.consult_id);
+      assert.equal(evidence.termination_reason, "text_exit");
+      assert.deepEqual(evidence.probes, []);
+    }
     assert.equal(requests.length, 1, "solveStep must reach actual consult");
     const submission = await tools.get("submit_candidate").execute("submit", { action: { answer: "candidate" } });
     assert.equal(Boolean(submission.isError), false, JSON.stringify(submission));
@@ -246,6 +256,11 @@ for (const enabled of [false, true]) {
       assert.equal(names.includes("python_probe"), enabled);
       assert.equal(names.includes("read_workspace_file"), enabled);
     }
+    await tools.get("reflect_component").execute("retire-workflow", { op: "retire", kind: "orchestration", name: "verify_path" });
+    writeInput(root, 3);
+    await commands.get("_cognitive_sync").handler("3");
+    const next = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+    assert.ok(!next.systemPrompt.includes("END_OF_RESEARCH_CONCLUSION"), "previous input research plan must expire");
   });
 }
 
