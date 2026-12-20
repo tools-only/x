@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+import os
+from pathlib import Path
 from decimal import Decimal
 from typing import Any
 
@@ -41,7 +44,7 @@ class AmountBudgetProxy(StreamingBudgetProxy):
     Report reservations separately from actual usage: these deliberately overstate
     billed cost. All child/TASK/ADAPT paths use this same upstream proxy.
     """
-    def __init__(self, *args: Any, pricing: dict[str, Any], cap_usd: float, amount_limit_waived: bool = False, **kwargs: Any):
+    def __init__(self, *args: Any, pricing: dict[str, Any], cap_usd: float, amount_limit_waived: bool = False, budget_state_path: Path | None = None, **kwargs: Any):
         self.amount_limit_waived = amount_limit_waived
         self.per_request_reservation = Decimal(0) if amount_limit_waived else validate_pricing(pricing, cap_usd)
         self.cap_usd = Decimal('Infinity') if amount_limit_waived else Decimal(str(cap_usd))
@@ -49,7 +52,25 @@ class AmountBudgetProxy(StreamingBudgetProxy):
         self.pricing = pricing
         self.forwarded_requests: list[dict[str, Any]] = []
         self._transport_lock=threading.Lock()
+        self._amount_lock=threading.Lock()
+        self._projection_lock=threading.Lock()
+        self._admission_thread=threading.local()
+        self.budget_state_path=budget_state_path
         super().__init__(*args, **kwargs)
+        self._publish_budget()
+
+    def budget_snapshot(self):
+        with self._lock:
+            return {"source":"proxy_admission","remainingModelCalls":max(0,self.max_model_calls-self.calls) if self.max_model_calls else None,"totalModelCalls":self.max_model_calls or None,"admittedModelCalls":self.calls,"rejectedModelCalls":self.rejected,"inflightModelCalls":self.reserved,"wallSecondsRemaining":max(0,self.deadline-time.monotonic()) if self.deadline!=float("inf") else None,"sampledAt":int(time.time()*1000),"snapshotScope":"admission snapshot before next request; next request not included","nextRequestIncluded":False}
+
+    def _publish_budget(self):
+        if self.budget_state_path is None: return
+        # Serialize publication as well as sampling so concurrent parent/child
+        # completions cannot replace a newer counter snapshot with an older one.
+        with self._projection_lock:
+            temporary=self.budget_state_path.with_suffix(".pending")
+            temporary.write_text(json.dumps(self.budget_snapshot()),encoding="utf-8")
+            os.replace(temporary,self.budget_state_path)
 
     def _try_acquire(self) -> tuple[bool, str | None]:
         # Parent lock is non-reentrant; amount admission owns this extra lock.
@@ -58,16 +79,36 @@ class AmountBudgetProxy(StreamingBudgetProxy):
             raise RuntimeError("amount lock must exist before serving")
         with self._amount_lock:
             if self.reserved_usd + self.per_request_reservation > self.cap_usd:
-                self.rejected += 1
+                with self._lock: self.rejected += 1
+                self._admission_thread.admitted=False
+                self._publish_budget()
                 return False, "amount_budget_exhausted"
-            allowed, reason = super()._try_acquire()
+            # Base proxy counts calls+reserved, but calls already includes every
+            # admitted request. In-flight work must not consume the same slot twice.
+            with self._lock:
+                reason=("wall_clock_budget_exhausted" if time.monotonic()>=self.deadline else
+                        "model_call_budget_exhausted" if self.max_model_calls and self.calls>=self.max_model_calls else None)
+                allowed=reason is None
+                if allowed:
+                    self.calls+=1; self.reserved+=1
+                else:
+                    self.rejected+=1; self.last_reject_reason=reason
             if allowed:
                 self.reserved_usd += self.per_request_reservation
+            self._admission_thread.admitted=allowed
+            self._publish_budget()
             return allowed, reason
+
+    def _release(self):
+        # The base HTTP handler also calls release after a rejected admission.
+        # That request must not decrement another thread's in-flight count.
+        if getattr(self._admission_thread,"admitted",False):
+            super()._release()
+            self._admission_thread.admitted=False
+        self._publish_budget()
 
     def start(self):
         import threading
-        self._amount_lock = threading.Lock()
         return super().start()
 
     def _open_upstream(self, method, path, headers, body):

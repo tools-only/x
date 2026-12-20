@@ -22,6 +22,16 @@ export default function(pi: any) {
     evolutionEnabled:true, seedMethodSkill:false, experimentAudit:true, experimentRunId:config.run_id,
     defaultEvolution:{mode:'on_events', onEvents:['invalid','no_progress','milestone'], minNoProgressStreak:2, milestoneEveryN:4, strategyEveryN:8, maxRounds:4},
     controlBudgets:{maxModelCalls:config.max_model_calls, maxWallMs:config.max_wall_seconds*1000},
+    publicBudget:()=>{
+      try {
+        const value=JSON.parse(readFileSync(config.budget_state,'utf8'));
+        if(value.source!=='proxy_admission') return null;
+        // Count snapshots change at every admission/release. Time continues to
+        // elapse even when no transport event occurs between model turns.
+        if(typeof value.wallSecondsRemaining==='number') value.wallSecondsRemaining=Math.max(0,value.wallSecondsRemaining-Math.max(0,Date.now()-value.sampledAt)/1000);
+        return value;
+      } catch { return null; }
+    },
     workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
     submission:{name:'submit_candidate', detailsKey:'candidate',
       description:'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',

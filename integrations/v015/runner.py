@@ -27,7 +27,7 @@ def run_session(manifest_path:Path, manifest:dict):
     stop=manifest['stop_rules']; deadline=time.monotonic()+stop['max_wall_seconds']
     pricing=manifest['pricing']; key=os.environ.get(manifest['credential_env'],'')
     if not key: raise ValueError('configured credential environment variable is empty')
-    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False)
+    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False,budget_state_path=state/"global-budget.json")
     evaluation=public/"_evaluation"; evaluation.mkdir()
     shutil.copyfile(Path(manifest["source_root"])/"experiments/v015/symbolic_regression/public_eval.py",evaluation/"public_eval.py")
     # The trusted runtime is a separate, audited copy without task generators or
@@ -63,6 +63,7 @@ def run_session(manifest_path:Path, manifest:dict):
             'initial_components':[local_component(public,workspace),*manifest.get('initial_components',[])],
             'initialization_record':str(state/'initialization.json'),
             'python_command':str(python_wrapper),
+            "budget_state":str(state/"global-budget.json"),
             'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
         if manifest.get("mode") in ("B","C"):
             config["task_prompt"] += "\nCommon frozen method:\n"+manifest["method_text"]
@@ -106,7 +107,7 @@ def run_session(manifest_path:Path, manifest:dict):
                 append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
             details=submits[-1]['result']['details']; candidate=details['candidate']; metrics=score_public(problem,**candidate)
             sha=hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
-            receipt={'type':'receipt','status':'executed','episode_complete':True,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
+            receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
             row={**receipt,'candidate':candidate,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:

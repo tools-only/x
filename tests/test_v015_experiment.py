@@ -88,6 +88,12 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         adapt_positions=[i for i,request in enumerate(server.requests) if any(tool["function"]["name"]=="finish_evolution" for tool in request.get("tools",[]))]
         assert adapt_positions
         assert any(i>adapt_positions[0] and any(tool["function"]["name"]=="submit_candidate" for tool in request.get("tools",[])) for i,request in enumerate(server.requests))
+        import re
+        for index,request in enumerate(server.requests):
+            text=json.dumps(request["messages"])
+            budget=re.search(r"Global request budget: model_calls_left=(\d+); admitted=(\d+)/16",text)
+            assert budget, text
+            assert (int(budget[1]),int(budget[2]))==(16-index,index)
         assert history[0]['action_id']!=history[1]['action_id']
         names={tool["function"]["name"] for tool in server.requests[0]["tools"]}
         assert {"read","write","edit","bash"}.isdisjoint(names)
