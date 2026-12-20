@@ -384,11 +384,12 @@ export function buildCompactDossier(input: Record<string, any>): string {
         return found.length === 1 ? { submitter_recovery: { tool: "read_process_evidence", source: "public", event_type: "receipt", offset: found[0], limit: 1, raw: true } } : {};
       })() : {}) };
   }) : undefined;
+  const settledInputSequence = input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
+    && Number.isSafeInteger(event.sequence) && event.sequence > 0 && event.sequence < boundary.sequence).at(-1)?.sequence;
   const submissionEvidence = (() => {
     const receipt = boundary.receipt;
     if (!receipt) return undefined;
-    const inputSequence = input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
-      && Number.isSafeInteger(event.sequence) && event.sequence > 0 && event.sequence < boundary.sequence).at(-1)?.sequence;
+    const inputSequence = settledInputSequence;
     const actionId = receipt.action_id;
     if (typeof actionId !== "string" || !actionId.trim() || inputSequence === undefined)
       return { status: "unknown", reason: "missing receipt action_id or input event identity" };
@@ -406,7 +407,29 @@ export function buildCompactDossier(input: Record<string, any>): string {
         offset, limit: 1, raw: true },
       note: "Actual submission args/result; follow hashed character recovery for oversized records. Submission is not evidence that a proposed experiment ran." };
   })();
+  const settledToolCalls = (() => {
+    if (!boundary.receipt) return undefined;
+    if (settledInputSequence === undefined) return { status: "unknown", reason: "missing synchronized input event identity" };
+    const tools = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence
+      && event.type === "tool" && event.input_sequence === settledInputSequence);
+    const counts = new Map<string, { tool: string; calls: number; succeeded: number; failed: number; unknown: number }>();
+    for (const event of tools) {
+      const name = typeof event.tool === "string" && event.tool ? event.tool : "[unknown name]";
+      const row = counts.get(name) ?? { tool: name, calls: 0, succeeded: 0, failed: 0, unknown: 0 };
+      row.calls++;
+      if (event.ok === false || event.result?.isError === true) row.failed++;
+      else if (event.ok === true) row.succeeded++;
+      else row.unknown++;
+      counts.set(name, row);
+    }
+    return { status: tools.length ? "observed" : "unknown", input_event_sequence: settledInputSequence,
+      receipt_event_sequence: boundary.sequence, observed_calls: tools.length, by_tool: [...counts.values()],
+      coverage: "Observed process tool records only; logging completeness unknown. Absence is not proof of no call or no equivalent validation inside Python. Success is a tool receipt, not plan execution.",
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "tool", input_sequence: settledInputSequence,
+        offset: 0, limit: 20, raw: true } };
+  })();
   const shared: Record<string, unknown> = {
+    settled_tool_calls: settledToolCalls,
     experiment_plan_evidence: experimentPlanEvidence,
     submission_evidence: submissionEvidence,
     experiment_facts: recentExperiments ? "resolved=settled only; plan=proposed test; submitter=verbatim self-report (possibly clipped); receipt=submission status, not evidence that plan ran or hypothesis held" : undefined,
@@ -631,7 +654,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
       if (output.length <= limit) break;
-      if (["workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
+      if (["settled_tool_calls", "workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
       const candidate = clean() as Record<string, unknown>;
       delete candidate[key];
@@ -646,7 +669,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const minimal = clean() as Record<string, unknown>;
     for (const key of Object.keys(minimal).sort((a, b) => serialize(minimal[b]).length - serialize(minimal[a]).length)) {
       if (serialize(minimal).length <= limit) break;
-      if (["workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
+      if (["settled_tool_calls", "workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       delete minimal[key];
     }
     dossier = minimal;

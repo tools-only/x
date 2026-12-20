@@ -181,6 +181,32 @@ test('different runs/processes and legacy missing identities never borrow an out
  }
 });
 
+test('shared settled tool facts isolate input and retain objective outcomes without semantic inference',()=>{
+ for(const track of tracks){
+  for(const evaluator of [false,true]){
+   const events=[{type:'tool',sequence:1,input_sequence:1,tool:'sr_evaluate',ok:true},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python',ok:true},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python',ok:false},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python'},
+    ...(evaluator?[{type:'tool',sequence:3,input_sequence:3,tool:'sr_evaluate',ok:true}]:[])];
+   const input:any=fixture(track,events);input.boundary={...input.boundary,sequence:4,receipt:{status:'executed'}};
+   input.historyEvents=[{type:'input',sequence:1},{type:'receipt',sequence:2},{type:'input',sequence:3}];
+   input.pass1Handoff={text:'optional'.repeat(20000)};
+   const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+   const facts=JSON.parse(output).settled_tool_calls;assert.equal(facts.input_event_sequence,3);
+   assert.equal(facts.observed_calls,evaluator?4:3);
+   assert.deepEqual(facts.by_tool[0],{tool:'python',calls:3,succeeded:1,failed:1,unknown:1});
+   assert.equal(facts.by_tool.some((row:any)=>row.tool==='sr_evaluate'),evaluator);
+   assert.match(facts.coverage,/completeness unknown/);assert.match(facts.coverage,/equivalent validation inside Python/);
+   const {tool,...cursor}=facts.recovery;assert.equal(tool,'read_process_evidence');
+   const filtered=events.filter(event=>event.sequence<=4&&event.type===cursor.event_type&&event.input_sequence===cursor.input_sequence);
+   assert.equal(pageProcessEvidence(filtered,cursor,event=>event).records.length,evaluator?4:3);
+   const missing=JSON.parse(buildCompactDossier({...input,historyEvents:[]})).settled_tool_calls;assert.equal(missing.status,'unknown');assert.equal(missing.recovery,undefined);
+   const empty=JSON.parse(buildCompactDossier({...input,processEvents:[]})).settled_tool_calls;assert.equal(empty.status,'unknown');assert.equal(empty.observed_calls,0);
+  }
+ }
+});
+
 test('M1 ordinary complete facts survive oversized optional sections',()=>{
  for(const track of tracks){
   const field='ordinary public statement '.repeat(12);
