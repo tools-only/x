@@ -630,3 +630,6 @@ fast14主51ddd69/Linux b136047af855c8bde60590c216534cfd7573535c，manifest 32324
 ### fast16终态与fast17冻结
 fast16主fc0bb51/Linux e36d01c，manifest 937bdf8d6def07b4b56e3e053fec59c0d91228adf1fd4f0ab369b360e827d156，/opt/v015/fast-diagnostic-16。AZ glm-5.3-flash low，71请求、0在途，单调1097.282秒，closeout_reserve_before_input正常收尾，3提交NMSE 1.1553991800690042e-32、1.3440591737676336e-07、1.2357159018050843e-11。Python33、sr_load_data2（v1失败/v2成功）、sr_evaluate1；无consult/Workflow。第三题实际扩展搜索并进行非线性拟合，与v3方法记忆方向一致，但不证明因果收益或可执行方法闭环。v4记忆修订没有后继输入。v2载入成功后仍重读CSV，明确不算完成替代。四层：局部功能通过；完整三贡献链未验证；局部自主修订有证，完整自主采用未通过；净收益未验证。美元未知。
 fast17冻结主695a49c/Linux abe74a69df0e02c55dee02a057a64bf89cdafa67，manifest 1962732c80ce294c16effc770a85d81aebea0ec128453d639cf7022b53faebd4。source/runtime25，01:25:11+08冻结，01:45:11截止，6单元/100请求/1200秒，同seed/provider/诊断调度，仅明确既有Python绑定调用方式。单独Session，不拼接fast16工具版本，不声明普通U。
+
+### fast17运行中发现：未启用导出却承诺源码镜像
+call_087ceca9b15c42a798d6e2ca按提示读取.harness_tools/sr_fit_basis.py，得到FileNotFoundError。V015未设置exportToolsDir，syncExportTools直接返回，但Python/reflection说明、执行面与组件模式仍无条件宣称镜像存在。修复假设：按实际配置描述文件导出；无镜像时明确read_component取源码、Python内直接调用绑定函数。只修接口事实，不扩大文件权限或新增镜像，不替Agent修sin未定义等作者程序错误。预测相同配置的请求不再承诺不存在的文件；真实恢复/方法研究仍待新快照。fast17保持不变。

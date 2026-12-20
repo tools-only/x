@@ -665,7 +665,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "[Execution Surface]",
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
-      `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
+      ...(exportToolsDir ? [`harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`] : ["tool source mirror disabled; use read_component for source and the Python bound function for computation"]),
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
@@ -983,7 +983,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     isSensorRole(role) || role === "digest" ? "auto on eval receipt"
       : isInvariantRole(role) || role === "preflight" ? `auto before ${options.submission.name}`
       : role === "probe" ? "callable in python"
-      : `direct tool + .harness_tools/${item.name}.py`;
+      : exportToolsDir ? `direct tool + .harness_tools/${item.name}.py` : "direct tool; source via read_component";
   const buildExecutablePolicyView = (failedFlag: boolean, completedFlag: boolean): { refs: ExactRef[]; view: LoopView } => {
     const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
       kind: item.kind, name: item.name, version: item.version, hash: item.hash,
@@ -1896,7 +1896,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   for (const item of components.list("tool")) mountTool(item.name);
 
   pythonTool = { name: "python", label: "python", executionMode: "sequential",
-    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. Active published tools are bound as Python functions: value = tool_name({...}) retains their return value for computation in this and later cells; native tool calls do not assign a Python variable. A `@tool` function publishes a reusable versioned tool that is mounted as a native callable tool and mirrored to `.harness_tools/<name>.py` for `import` in bash/python.",
+    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. Active published tools are bound as Python functions: value = tool_name({...}) retains their return value for computation in this and later cells; native tool calls do not assign a Python variable. A `@tool` function publishes a reusable versioned tool mounted as a native callable tool. "
+      + (exportToolsDir ? "Source is mirrored to `.harness_tools/<name>.py` for import in bash/python." : "No tool source files are exported; use read_component to inspect source."),
     parameters: Type.Object({ code: Type.String() }),
     async execute(_id, args, signal) {
       try {
@@ -2754,7 +2755,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
-      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively. "
+      + (exportToolsDir ? "Tool source mirror: .harness_tools/. " : "No tool source mirror; inspect source with read_component. ")
       + "memory: <=2000 chars; an optional check:tool:<name> line in its body references a separately published kind=tool verifier returning a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). 'check' is not a component kind; tool names are bare names, without a tool: prefix. "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
