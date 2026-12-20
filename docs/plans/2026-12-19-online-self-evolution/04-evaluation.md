@@ -741,3 +741,7 @@ fast30冻结：主89bb7a8/Linux ae6c1c838af69fc3d07f898120bd84cae11bcd7f，manif
 
 实际adapt-requests首轮dossier从boundary2到20均没有decision_facts；host已计算reviews_completed等统计及repeated_state_churn，却只传入legacy路径。当前sr_method_sweep已从v1修订到v7，无consult/Workflow，不能把文字修订数当作执行进展，也不能断言遗漏导致零采用。
 局部修复将同一decisionFacts传入默认双轨共享投影，不新增提醒、门禁、组件、语义裁决或模型轮次。预测仅是两轨真实请求可见已有客观统计；若仍只修改文字，则不支持其足以改变采用行为。fast30快照保持不变。功能检查首次64项63通过，唯一失败为旧测试仍从latest_receipt.hypothesis读取，未随此前M1迁移到submitter_report；修正旧断言后定向3/3通过，新共享投影测试通过。该修复尚无真实provider验收，不据此升级默认或宣称完整闭环。
+
+### fast30终态与fast31验证边界
+fast30正常all_units_submitted，107准入/0在途，单调1600.074秒，12有效提交。四题各三轮NMSE依次为0、1.23336914076361e-7、2.858298812405769e-21、0。TASK计36请求，余71请求包括审阅及其他非TASK开销；费用未知。parentSelection全部root；仅action-8声明parent_id=action-7，无动态分支分配。无自主工具发布、consult、Workflow；记忆sr_method_sweep v1至v8不能替代三贡献闭环。审阅明确选择不创工具，认为实例间特征组成不同、同题已解缓存足够；这是公开理由，不是接口故障证明。新题7出现实际方法成本反证，记忆修订后题10仍为内联Python求解。后续缓存轮不验证新条件分支。四层：已修局部功能通过；三贡献全链与完整自主采用未通过；净收益未验证。产物/opt/v015/fast-diagnostic-30/runs/S及audit。
+fast31仅采用fee8c01默认投影补回decision_facts，其他条件同fast30，空Session/source-runtime39，AZ glm-5.3-flash low，4题×3轮，200请求/2400秒。事前检查真实请求是否收到统计；观察是否仍只有记忆修订。此项修复不是新增方法实例协议，不能保证研究或Workflow采用。若仍零采用，不继续把同一参数重跑解释为工程进步。
