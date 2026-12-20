@@ -439,3 +439,5 @@ U3-01现已自然终态：60 admitted、4 rejected、0在途，4/8提交及4份�
 05快照已冻结：主代码/远端0baa4f98cbb84ed3c9286a029aea7bbd737971fd；Linux source-real-05本地归档提交c85bdfdf9401d248ddf48ac4988da25c70b95c38，provenance=/opt/v015/final05-provenance.txt；runtime-real-05独立复制04依赖并覆盖已冻结Host与适配器源码，旧目录不动。独立review确认前述两缺陷闭合，定向18/18为复跑不累加；实际安装Pi请求采集2/2通过。05真实Pi+bwrap五题预算及双路径脚本检查2/2通过18.46秒，/opt/v015/final05-preflight-smoke.log。仅接线证据；三U4先全部封存manifest再顺序真实运行，不继承任何S/U方法。
 
 U4三manifest封存后U4-01已实际起跑，监督PID382（WSL）；manifest SHA256依序35237edf8e36a9f66220df3b8d6fafcd2658fab61b7e53e823500aa5b395987b、74f405fea8e309116a32bc6402ecff1df27fac6b7134ca8e72eb34fb8762766d、892c31ac26357055643901bf2022e449458072c9c8dfd1d1c35cd37dcf0b6bb9。总计划/opt/v015/real-u4-plan.json，顺序执行各8题/60请求/1800秒。各终态独立审阅公开证据，不读隐藏推理；尚不形成真实采用结论。
+
+U3作用域独立核查：runner提交→评分→结算→ADAPT→新输入顺序正确，旧候选由Agent自行发布；不自动改写记忆或推断拒用。真实Host定向probe 2/2通过，runs/07-evidence-recovery/pin-scope-probe.log：A已结算后新pin→B输入→A延迟重复回执被submitted proposal身份校验拒绝，pin不变且无outcome；正常B提交/回执能resolve同pin。延迟A消费新pin假设被推翻，不改运行时。outcome缺input/action展示字段仅保留为审计可追溯性限制，不冒充已发生错误。
