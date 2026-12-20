@@ -6,7 +6,7 @@ import { defaultLayerForCarrier, type CarrierKind } from "../capability_model.ts
 import type { ComponentAttribution } from "./kernel_runtime.ts";
 
 export type Track = "engineering_l1_l3" | "strategy_l4_l5";
-export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000 };
+export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 36000, strategy_l4_l5: 34000 };
 
 const ZERO_OMIT_KEYS = new Set(["repeated_ops", "failures", "failure_signatures", "local_ok_official_failed",
   "open_findings", "prior_strategy_trials", "refuted_directions"]);
@@ -242,7 +242,10 @@ export function crossTrackAlert(input: Record<string, any>): string | undefined 
 }
 
 export function formatExperimentOutcome(outcome: Record<string, any>): string {
-  const text = (value: unknown, size: number) => clip(String(value ?? "").replace(/\s+/g, " ").trim(), size) || "?";
+  const text = (value: unknown) => {
+    const raw = String(value ?? "").trim();
+    return raw.length > 1024 ? `${raw.slice(0, 1024)}…[truncated; recover original public record]` : raw || "?";
+  };
   const receipt = [outcome.receipt_status ?? "unknown",
     outcome.valid === true ? "valid" : outcome.valid === false ? "invalid" : "validity unknown",
     typeof outcome.score === "number" && Number.isFinite(outcome.score) ? `score=${outcome.score}` : "",
@@ -250,7 +253,7 @@ export function formatExperimentOutcome(outcome: Record<string, any>): string {
   const submitted = typeof outcome.submitted_hypothesis === "string" && outcome.submitted_hypothesis.trim()
     ? outcome.submitted_hypothesis : "execution unconfirmed";
   // Partition the budget: a long plan must never erase the submitter's contrary statement.
-  return `${text(outcome.id ?? "exp", 20)} [${text(outcome.status, 12)}] plan:${text(outcome.test, 25)}; submitter:${text(submitted, 25)}; receipt:${text(receipt, 45)}`;
+  return `${text(outcome.id ?? "exp")} [${text(outcome.status)}] plan:${text(outcome.test)}; submitter:${text(submitted)}; receipt:${text(receipt)}; hypothesis:${text(outcome.hypothesis)}; expected:${text(outcome.expected)}; falsifier:${text(outcome.falsifier)}`;
 }
 
 
@@ -366,6 +369,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
     ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
     : undefined;
+  const experimentPlanEvidence = recentExperiments ? input.experimentOutcomes.slice(-4).map((outcome: Record<string, any>) => {
+    const pins = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence && event.type === "experiment_pinned");
+    const matches = pins.flatMap((event: Record<string, any>, offset: number) =>
+      typeof outcome.id === "string" && outcome.id.length > 0 && event.id === outcome.id ? [{ event, offset }] : []);
+    const planTextTruncated = [outcome.hypothesis, outcome.test, outcome.expected, outcome.falsifier].some(value => String(value ?? "").trim().length > 1024);
+    if (matches.length !== 1) return { id: outcome.id, plan_text_truncated: planTextTruncated, status: "unknown" };
+    return { id: outcome.id, plan_text_truncated: planTextTruncated, status: "recoverable",
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "experiment_pinned",
+        offset: matches[0].offset, limit: 1, raw: true },
+      ...(Number.isSafeInteger(outcome.receipt_sequence) && input.historyEvents ? (() => {
+        const receipts = input.historyEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence && event.type === "receipt");
+        const found = receipts.flatMap((event: Record<string, any>, offset: number) => event.sequence === outcome.receipt_sequence ? [offset] : []);
+        return found.length === 1 ? { submitter_recovery: { tool: "read_process_evidence", source: "public", event_type: "receipt", offset: found[0], limit: 1, raw: true } } : {};
+      })() : {}) };
+  }) : undefined;
   const submissionEvidence = (() => {
     const receipt = boundary.receipt;
     if (!receipt) return undefined;
@@ -389,6 +407,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       note: "Actual submission args/result; follow hashed character recovery for oversized records. Submission is not evidence that a proposed experiment ran." };
   })();
   const shared: Record<string, unknown> = {
+    experiment_plan_evidence: experimentPlanEvidence,
     submission_evidence: submissionEvidence,
     experiment_facts: recentExperiments ? "resolved=settled only; plan=proposed test; submitter=verbatim self-report (possibly clipped); receipt=submission status, not evidence that plan ran or hypothesis held" : undefined,
     reflect_track: passTrack,
@@ -602,13 +621,17 @@ export function buildCompactDossier(input: Record<string, any>): string {
     dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery, tool_evidence });
     output = serialize(clean());
   }
+  if (output.length > limit && recentExperiments) {
+    if (dossier.l4_and_continuity) dossier.l4_and_continuity = { recent_experiments: recentExperiments, other_fields_omitted: "dossier budget" };
+    output = serialize(clean());
+  }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
       if (output.length <= limit) break;
-      if (key === "workflow_use") continue;
+      if (["workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
       const candidate = clean() as Record<string, unknown>;
       delete candidate[key];
@@ -623,10 +646,18 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const minimal = clean() as Record<string, unknown>;
     for (const key of Object.keys(minimal).sort((a, b) => serialize(minimal[b]).length - serialize(minimal[a]).length)) {
       if (serialize(minimal).length <= limit) break;
-      if (key === "workflow_use") continue;
+      if (["workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       delete minimal[key];
     }
+    dossier = minimal;
     output = serialize(minimal);
+  }
+  if (output.length > limit && recentExperiments) {
+    const bounded = recentExperiments.map(line => line.length > 800
+      ? `${line.slice(0, 800)}…[truncated by dossier budget; recover original pin/public receipt]` : line);
+    if (dossier.recent_experiments) dossier.recent_experiments = bounded;
+    if (dossier.l4_and_continuity) (dossier.l4_and_continuity as Record<string, unknown>).recent_experiments = bounded;
+    output = serialize(clean());
   }
   return output;
 }

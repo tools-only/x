@@ -501,3 +501,11 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.20 回执到实际提交的共享恢复指针预测
 
 修改前预测：fast04已观察到ADAPT只读到tail最新usage而未翻页、据自述复测而未取实际提交内容的恢复负担。仅在两pass共享dossier新增submission_evidence：以同步receipt.action_id、实际input事件序号严格匹配唯一成功submission工具result.details.action_id，提供现有read_process_evidence精确过滤后offset指针。缺身份、跨input、重复匹配或失败均unknown，不猜、不提供方法答案。保持分页/6000与8000字符预算、权限及调度；测试超长提交沿既有哈希分页恢复。预测仅为事实可达与负担减少，是否自主取回和改进行为待真实验证；不改fast04快照。
+
+### 7.21 M1原计划精确恢复预测
+
+修改前预测：fast04 boundary4两pass已呈现M1，但25字符计划截断丢失旧题特定内容，摘要不足以复核是否按计划。仅给现有最近4条结果添加共享原计划证据引用：同步process experiment_pinned中按完整id唯一匹配，保留边界筛选及既有分页；每项标记计划摘要是否截断，缺失/重复unknown，不用关键词判断执行或成立。不增加全局字符额度或方法指导，不热改fast04。测试同id重复、未来边界排除、长计划哈希分页恢复；仅证明可恢复，实际主动取回及收益未验证。
+
+### 7.22 用户授权完整M1事实呈现
+
+纠正7.21的概括：旧题特定内容在hypothesis，不应断言在test。用户明确授权移除25字符摘要及提交说明存储120字符截断。现在共用formatter普通字段完整呈现hypothesis/test/expected/falsifier/submitter；仅单字段超过1024字符明确标记截断与原文恢复。两pass保留最近4条，额度由8000/6000增至36000/34000字符（最大新增28000字符，约数千token，按实际内容计费）；预算压力不得静默删除核心事实。现有记录已丢失的提交说明后缀不猜补，公开原receipt仍可读取；未来存完整说明并记录receipt序号。极长全文经既有process/public分页。新snapshot单因素验证是否主动核对原计划与实际提交，不改变采用/收益标准。

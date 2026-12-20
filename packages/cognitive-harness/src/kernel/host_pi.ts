@@ -1557,6 +1557,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         hypothesis: pin.hypothesis,
         test: pin.test,
         expected: pin.expected,
+        ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
         ttl,
       });
     };
@@ -2279,7 +2280,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const evalS = typeof rawMs === "number" && Number.isFinite(rawMs) ? rawMs / 1000
               : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
             const submittedHyp = typeof (settledReceipt as { hypothesis?: unknown }).hypothesis === "string"
-              ? String((settledReceipt as { hypothesis?: string }).hypothesis).slice(0, 120) : undefined;
+              ? String((settledReceipt as { hypothesis?: string }).hypothesis) : undefined;
             const diag = typeof (settledReceipt as { diagnostic?: unknown }).diagnostic === "string"
               ? String((settledReceipt as { diagnostic?: string }).diagnostic).slice(0, 180) : undefined;
             const improved = settledReceipt.progress_comparable === false ? null : Boolean((settledReceipt as { improved?: unknown }).improved);
@@ -2288,6 +2289,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               pinned_at_boundary: activePin.pinned_at_boundary,
               settled_at_boundary: reviewBoundary + 1,
               status: "resolved",
+              receipt_sequence: sequence,
               hypothesis: activePin.hypothesis,
               test: activePin.test,
               expected: activePin.expected,
@@ -3067,9 +3069,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const pinnedExperimentBlock = activePin
       ? [
           `[Pinned Next Experiment (${activePin.id}, attempt ${activePin.age + 1}/${activePin.ttl})]`,
-          `hypothesis: ${activePin.hypothesis.slice(0, 140)}`,
-          `test: ${activePin.test.slice(0, 160)}`,
-          `expected: ${activePin.expected.slice(0, 120)}${activePin.falsifier ? ` | falsifier: ${activePin.falsifier.slice(0, 100)}` : ""}`,
+          formatExperimentOutcome({ ...activePin, status: "proposed" }),
           `Carry the outcome in ${options.submission.name}.decision (or note why local evidence superseded it).`,
         ].join("\n")
       : "";

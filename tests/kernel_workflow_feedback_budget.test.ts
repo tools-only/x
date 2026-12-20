@@ -36,7 +36,7 @@ test("M1: both ADAPT tracks share recent plan, submitter and receipt facts witho
     assert.match(rows[0], /submitter:skipped; budget unchanged/);
     assert.match(rows[1], /submitter:different experiment/);
     assert.match(rows[2], /execution unconfirmed/);
-    assert.match(rows[3], /…/);
+    assert.ok(rows[3].includes("duplicate ".repeat(100).trim()));
     assert.match(dossier.experiment_facts, /resolved=settled only/);
     assert.match(dossier.experiment_facts, /receipt=submission status, not evidence that plan ran or hypothesis held/);
     projected.push(rows);
@@ -178,6 +178,54 @@ test('different runs/processes and legacy missing identities never borrow an out
   const preparation=step(delta);
   const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,outcome(preparation)]))).workflow_use;
   assert.equal(use.executed,'unknown');assert.match(use.tool_evidence.identity_status,/not unique/);
+ }
+});
+
+test('M1 ordinary complete facts survive oversized optional sections',()=>{
+ for(const track of tracks){
+  const field='ordinary public statement '.repeat(12);
+  const outcome={id:'exp@2',status:'resolved',hypothesis:field,test:field,expected:field,falsifier:field,submitted_hypothesis:field};
+  const input:any=fixture(track,[]);input.experimentOutcomes=Array.from({length:4},()=>({...outcome}));
+  input.pass1Handoff={text:'optional'.repeat(30000)};
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const dossier=JSON.parse(output);const rows=dossier.recent_experiments??dossier.l4_and_continuity.recent_experiments;
+  assert.deepEqual(rows,input.experimentOutcomes.map(formatExperimentOutcome));assert.doesNotMatch(rows.join(''),/truncated/);
+  assert.ok(dossier.experiment_facts);
+ }
+});
+
+test('M1 extreme escaped fields keep explicit truncation, recovery and dossier cap',()=>{
+ for(const track of tracks){
+  const huge='\u0001'.repeat(5000);const pin={type:'experiment_pinned',sequence:2,id:'exp@2',test:huge,hypothesis:huge,expected:huge,falsifier:huge};
+  const input:any=fixture(track,[pin]);input.experimentOutcomes=Array.from({length:4},()=>({...pin,status:'resolved',submitted_hypothesis:huge}));
+  input.brief={};input.system.facts={list:()=>[{kind:'confirmed',text:'optional'.repeat(20000)}]};
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const dossier=JSON.parse(output);assert.equal(dossier.experiment_plan_evidence.length,4);
+  assert.ok(dossier.experiment_plan_evidence.every((row:any)=>row.recovery));
+  const rows=dossier.recent_experiments??dossier.l4_and_continuity.recent_experiments;
+  assert.equal(rows.length,4);assert.ok(rows.every((row:string)=>row.includes('truncated')));
+ }
+});
+
+test('M1 plan recovery is unique within boundary, bounded to four and restores long original fields',()=>{
+ const pin={type:'experiment_pinned',sequence:2,id:'exp@2',test:'Submit the verified expression: '.repeat(700),hypothesis:'public hypothesis',expected:'public expectation'};
+ for(const track of tracks){
+  const input:any=fixture(track,[pin,{...pin,sequence:21}]);
+  input.experimentOutcomes=[{id:'older'}, {id:'missing'}, {id:'short',test:'check'}, {id:'legacy'}, {id:'exp@2',test:pin.test,status:'resolved'}];
+  const text=buildCompactDossier(input);assert.ok(text.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const rows=JSON.parse(text).experiment_plan_evidence;assert.equal(rows.length,4);
+  assert.equal(rows[0].status,'unknown');assert.equal(rows[0].recovery,undefined);
+  const row=rows[3];assert.equal(row.status,'recoverable');assert.equal(row.plan_text_truncated,true);
+  const {tool,...cursor}=row.recovery;assert.equal(tool,'read_process_evidence');
+  const filtered=input.processEvents.filter((event:any)=>event.sequence<=20&&event.type===cursor.event_type);
+  let args:any=cursor;let restored='';
+  for(let i=0;i<100;i++){const page=pageProcessEvidence(filtered,args,record=>record);assert.ok(JSON.stringify(page).length<=6000);
+   restored+=page.records[0].json_fragment;if(!page.recovery)break;args=page.recovery;}
+  assert.deepEqual(JSON.parse(restored),pin);
+  const duplicate=JSON.parse(buildCompactDossier({...input,processEvents:[pin,{...pin,sequence:4}]})).experiment_plan_evidence[3];
+  assert.equal(duplicate.status,'unknown');assert.equal(duplicate.recovery,undefined);
+  const future=JSON.parse(buildCompactDossier({...input,processEvents:[{...pin,sequence:21}]})).experiment_plan_evidence[3];
+  assert.equal(future.status,'unknown');assert.equal(future.recovery,undefined);
  }
 });
 
