@@ -513,3 +513,21 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.23 隔离研究引用与完成归因窄修预测
 
 修改前代码确认两缺陷：同input重复consult的局部probe计数重置使源码引用覆盖；verify子会话error/round_budget仍可能被计named subagent成功使用。仅以每consult随机UUID隔离probe文件，并依实际termination分类：explicit_finish或有非空公开结论的text_exit可成功，其余保留usage/partial probe引用但返回错误且不计成功bound_use。测试同input两次probe源码不覆盖，以及error/round_budget/explicit_finish/text_exit。它们不是fast04零调用原因；不改fast05快照，不强制委派，真实采用与收益未验证。
+
+### 7.24 截至当前的工程交付与fast04–06证据状态
+
+本节只汇总已确认事实，历史预测保留。原三项目标不变：自进化kernel反馈链、L4科学方法到可执行方法的发现/执行/反证修订、ReAct主环与隔离CodeAct研究协同；不得以记忆发布或主环Python代替后三段。独立公开报告为[fast04终态审阅](../../reports/v015-fast04-review.md)、[fast05进行中审阅](../../reports/v015-fast05-review.md)，前序见[fast核心审阅](../../reports/v015-fast-core-loop-review.md)。不读取隐藏推理、session或私有真值，不跨快照拼接闭环。
+
+**工程结果。** `5cd5359`修复Workflow solveStep/afterSettle的readonlyVerify选项漏传；Host两入口、权限开/关focused 2/2通过，未扩大权限。`891af1f`按同input、receipt.action_id与成功submission结果唯一匹配，给两pass共享实际提交恢复指针；缺失/重复/失败不猜。`3e580d9`移除M1字段25字符和提交说明存储120字符隐式截断，TASK/两pass共用普通完整hypothesis/test/expected/falsifier/submitter；保留最近窗口，极长显式截断与精确pin/public分页。预算和新增上下文成本见7.22；先移除可选内容，再对真正超限核心事实明确截断，不静默删事实。3文件36/36检查含Host pin→TASK→receipt→ADAPT scripted接线，后续28/28边界检查含普通长事实+巨大可选内容、控制字符转义膨胀、重复/跨边界及长原文恢复；日志`runs/07-evidence-recovery/m1-full-facts-tests.log`、`m1-full-facts-boundary-tests.log`。
+
+`a214656`修复同input多consult的probe源码覆盖及未完成研究误记成功：每consult UUID隔离引用，explicit_finish或有公开结论的text_exit可成功，其余返回错误并保partial引用；child和process usage均保incomplete。相关7/7通过，最后微调后4/4定向通过，日志`consult-integrity-tests.log`与`consult-integrity-final-tests.log`（同一runs目录）；直接验证error/round_budget/explicit_finish/text_exit，timeout/abort未直接测。这些是功能/接线检查，不是自然协同采用或净收益；不能解释fast04零consult，且不追溯更改旧快照。
+
+**fast04终态。** `/opt/v015/fast-diagnostic-04/runs/S`，`136c981`/source-runtime11，用户工具中断后无存活runner/Pi，外部恢复标interrupted/foreground_lifecycle_interruption，不是Agent自主退出或正常finally。三输入、两提交；最后准入快照42请求、0拒绝、1在途最终未知。公开process可见41条usage、input223393/output13831；cost空缓冲不是零消费，完整父子去重开销与billed USD未知。25次TASK工具（Python22、提交2、sr_evaluate1），consult/probe/Workflow均0。冻结digest及具体行动身份见独立报告。
+
+真实支持：首题提交表达式与decision自述不一致，ADAPT未实际恢复错误payload便复测正确自述式；已有入口但尾页负担与未翻页均保留。自主验证记忆随后真实注入，第二题sr_evaluate与提交payload完全一致、receipt分数一致，构成通用精确payload规则的后继采用及局部finding闭合，不是净收益对照。boundary4两pass确实显示M1字段，但旧25字符投影未呈完整hypothesis等；旧题公式在hypothesis，test本身是通用verbatim验证。通用规则采用不能证明原具体实验假设成立。自主L4残差策略及可证伪条件发布、实际注入input5，后继主TASK进行残差检查/扩basis/改结构搜索；无该题最终提交、反馈或方法版本修订。独立报告记录的搜索代码异常也不能把未有效检验候选当作反证。
+
+**fast05已确认状态（依据进行中报告）。** `/opt/v015/fast-diagnostic-05/runs/S`，主`3e580d9`/source-runtime13，2026-12-20 16:42:15 detached启动，原硬截止17:07，新空session不续fast04。首题真实提交与decision关系一致、validation NMSE0；首ADAPT有submission_evidence，但Agent使用process前页及offset翻页取得实际提交摘要，未直接采用精确raw指针。发布L2记忆并pin；input3实际完整曝光四项pin，无旧25字符截断。后继有观察改变basis选择与拟合程序，公开报告尚未确认提交/第二结算、两pass settled完整事实曝光或完整修订链；无consult。不能由当前进行中材料宣称终态、净收益或第三贡献成立。此snapshot仍含后来才修复的consult引用/完成归因缺陷，若实际触发需限制证据。
+
+**fast06已确认启动。** 主代理确认detached PID752，主`a214656`、source/runtime14，manifest SHA256 `0bfe721f9834f7c00a12860ad1d80be89fff47bc54e764997baad5c52f70bd7e`；新空会话，1189秒且绝对17:07截止。与fast05共享provider，不能用两批作速度对照。这里只记录启动，不预填请求、成本、采用或闭环结果；保持快照不变。
+
+**四层结论。** 功能正确：上述窄修已有定向正负例支持，未测边界明确保留。全链路可达：fast04真实TASK→ADAPT→组件→后继TASK反馈链有支持；新完整M1的TASK呈现于fast05已实证，settled两pass与后继语义效果仍待确认。自主采用：fast04通用精确payload规则有行动匹配证据，L4只有部分发现/执行，不具完整F/R/X2；第三项没有自然consult→研究回执→父行动链。净收益：没有正式可比对照，未验证。总体设计与三贡献验收尚未完成；保留反例、对象迁移不确定性和费用未知，不强制制造Workflow/研究或正结论。
