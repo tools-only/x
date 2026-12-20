@@ -41,6 +41,9 @@ def run_session(manifest_path:Path, manifest:dict):
     public=workspace/'task_files'; public.mkdir()
     repo=Path(manifest['source_root']); config_path=output/'pi-config.json'
     stop=manifest['stop_rules']; deadline=time.monotonic()+stop['max_wall_seconds']
+    if manifest.get('diagnostic_protocol') == 'fast_core_loop_v1':
+        absolute=float(manifest['diagnostic_deadline_unix'])
+        deadline=min(deadline,time.monotonic()+max(0,absolute-time.time()))
     pricing=manifest['pricing']; key=os.environ.get(manifest['credential_env'],'')
     if not key: raise ValueError('configured credential environment variable is empty')
     proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False,budget_state_path=state/"global-budget.json")
