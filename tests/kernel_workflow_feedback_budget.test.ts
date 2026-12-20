@@ -146,3 +146,19 @@ test('different runs/processes and legacy missing identities never borrow an out
   assert.equal(use.executed,'unknown');assert.match(use.tool_evidence.identity_status,/not unique/);
  }
 });
+
+test('receipt presentation uses synchronized event identities, never task arithmetic',()=>{
+ for(const [inputSequence,receiptSequence] of [[5,6],[14,23]]) {
+  const input:any=fixture('engineering_l1_l3',[]);
+  input.boundary={...input.boundary,sequence:receiptSequence,receipt:{iteration:99,status:'executed',valid:true}};
+  input.historyEvents=[{type:'input',sequence:1},{type:'receipt',sequence:2},{type:'input',sequence:inputSequence},{type:'receipt',sequence:receiptSequence},{type:'input',sequence:receiptSequence+1}];
+  const dossier=JSON.parse(buildCompactDossier(input));
+  assert.equal(dossier.latest_receipt.input_event_sequence,inputSequence);
+  assert.equal(dossier.latest_receipt.receipt_event_sequence,receiptSequence);
+  assert.equal(dossier.latest_receipt.iter,99);
+  assert.equal(dossier.workflow_use,undefined);
+ }
+ const input:any=fixture('engineering_l1_l3',[]);input.boundary.receipt={status:'executed'};
+ const dossier=JSON.parse(buildCompactDossier(input));
+ assert.equal(dossier.latest_receipt.input_event_sequence,undefined,'missing history is not inferred from a receipt or task number');
+});

@@ -445,3 +445,15 @@ U3作用域独立核查：runner提交→评分→结算→ADAPT→新输入顺�
 U4-01自然终态及独立公开审阅：4输入3提交/8计划，60准入4拒绝，59usage(prompt494609/completion21407)，58unique/2ambiguous/4unknown，约522秒剩余时先耗尽请求。三结算均不可比/streak0，未达到第四结算里程碑，无ADAPT、反射发布、工具创作、Workflow或V2。因此新增反馈恢复没有自然审阅机会，不能说模型拒绝或已采用。第三提交违反当前公开幂次范围而无效，保留为任务失败，未有V1不能充当方法反证修订。详情见../../reports/v015-real-u4-review.md；U4-02正在按序运行，03未启动，三分母不变。
 
 U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4拒绝60usage(prompt394135/completion18856)，56unique/4unknown。第四结算milestone后ADAPT余7，四轮7/6/5/4，发布memory/sr_task_kernel_notes；review_finding参数错误，round_budget incomplete，后继第五题3次Python无提交。自然read_process_evidence发生4次，但tail只返回当前usage未续页、input_sequence6混淆第三题input5与settlement6，未完成目标证据恢复；不是恢复成功或认知连续性通过。泛化记忆实际注入，后继numpy行为与其相符但此前已有相同行为，语义因果未知。无Workflow/tool/V2，不满足R；普通U不倒选S解锁B/C。独立报告续写../../reports/v015-real-u4-review.md。U4-03已按序起跑，冻结05不变。
+
+### 7.12 U4-02取证序号呈现修复预测（2026-12-20）
+
+基于已终态U4-02公开报告，预测在现有latest_receipt显式呈现同步输入事件与回执事件序号，并解释input_sequence与尾页usage/next_offset语义后，接口能明确表达正确查询身份；不改变默认过滤、查询结果、预算或调度。功能反例将验证输入5/结算6及非奇偶序号来自同步事实，错误结算序号仍返回空集，无Workflow不产生恢复引用。该检查不预测模型必然选对，不热改冻结05/U03，不启动真实重跑，采用和收益保持未验证。
+
+### 7.13 一小时核心闭环诊断（2026-12-20）
+
+用户要求优先跑通三项创新的核心闭环，暂停消融及旧普通运行重复。U4-03因用户协议变更外部恢复关闭：34 admitted、2提交，最后1在途；缺失usage/评分为未知。旧证据与三次分母保留。
+
+新批明确标为fast_core_loop_v1诊断，不冒充普通U或对照因果证据。保留从零符号回归任务、AZ/glm-5.3-flash、空方法初态；不预置Workflow、方法或V2。主要诊断因素为进化机会窗口：milestoneEveryN=1、strategyEveryN=2、maxRounds=8，最多180请求、8题seed73418。运行最多3000秒且以15:55 Asia/Shanghai为运行截止，16:00前整理当前证据；冻结耗时扣除。证据序号呈现修复作为共同接口修复。预测首次两结算可获得工程/策略审阅且有后继TASK执行窗口；若不能则定位调度断点。是否自主发现、执行、修订仍从公开行为判断，不强制成功。
+
+序号呈现focused功能测试2/2通过（1.335s），runs/07-evidence-recovery/input-identity-focused.log；诊断配置隔离测试2/2通过。普通默认4/8/4保持；这些测试不证明实际采用或收益。

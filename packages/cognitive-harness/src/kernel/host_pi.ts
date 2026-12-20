@@ -1335,7 +1335,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...evidence,
           recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
           totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw, input_sequence, workflow_call, op_index, record_char_offset, record_sha256); oversized public JSON uses hashed json_fragment pages; follow recovery and concatenate fragments; returned JSON bounded to 6000 chars",
+          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw, input_sequence, workflow_call, op_index, record_char_offset, record_sha256); oversized public JSON uses hashed json_fragment pages; follow recovery and concatenate fragments; returned JSON bounded to 6000 chars; input_sequence is the public input event, not receipt sequence or task number; unfiltered tails include ADAPT usage; next_offset continues record pages",
           limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
         previous_review: existsSync(resolve(root, "evolution-latest.json"))
           ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
@@ -1358,13 +1358,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records and 6000 chars. Oversized records return hashed json_fragment pages; concatenate fragments and JSON.parse. Follow recovery to continue a record; next_offset advances records. raw:true selects complete public records before paging.",
+      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records and 6000 chars. Oversized records return hashed json_fragment pages; concatenate fragments and JSON.parse. Follow recovery to continue a record; next_offset advances records. raw:true selects complete public records before paging. Unfiltered process tails include current ADAPT usage. returned<limit can be a bounded page; next_offset continues record paging, while recovery continues the same oversized record. input_sequence identifies the public input event, not a receipt event or task number.",
         parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
           offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
           actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()),
           record_char_offset: Type.Optional(Type.Number()), record_sha256: Type.Optional(Type.String()),
           run_id: Type.Optional(Type.String()), process_instance: Type.Optional(Type.String()),
-          input_sequence: Type.Optional(Type.Number()), workflow_call: Type.Optional(Type.Number()), op_index: Type.Optional(Type.Number()) }),
+          input_sequence: Type.Optional(Type.Number({ description: "Public input event sequence, not receipt/settlement event sequence, task number, or record offset. See latest_receipt.input_event_sequence." })), workflow_call: Type.Optional(Type.Number()), op_index: Type.Optional(Type.Number()) }),
         execute: async (args: Record<string, any>) => {
           const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
           const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;

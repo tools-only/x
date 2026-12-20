@@ -20,7 +20,7 @@ export default function(pi: any) {
     root:config.root, adapter, prime:[true,true,true,true],
     reviewPrompt:'Review the actual task evidence and your current components. Improve or retain them as you judge useful. Do not claim an experiment was executed without a receipt. Finish using finish_evolution.',
     evolutionEnabled:true, seedMethodSkill:false, experimentAudit:true, experimentRunId:config.run_id,
-    defaultEvolution:{mode:'on_events', onEvents:['invalid','no_progress','milestone'], minNoProgressStreak:2, milestoneEveryN:4, strategyEveryN:8, maxRounds:4},
+    defaultEvolution:config.evolution_schedule ?? {mode:'on_events', onEvents:['invalid','no_progress','milestone'], minNoProgressStreak:2, milestoneEveryN:4, strategyEveryN:8, maxRounds:4},
     controlBudgets:{maxModelCalls:config.max_model_calls, maxWallMs:config.max_wall_seconds*1000},
     publicBudget:()=>{
       try {

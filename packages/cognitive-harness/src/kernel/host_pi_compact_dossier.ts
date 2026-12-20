@@ -402,6 +402,9 @@ export function buildCompactDossier(input: Record<string, any>): string {
         ? `${receipt.diff_added ?? 0}/-${receipt.diff_removed ?? 0}` : undefined;
       return omitEmpty({
         iter: receiptIter,
+        input_event_sequence: input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
+          && Number.isSafeInteger(event.sequence) && event.sequence < boundary.sequence).at(-1)?.sequence,
+        receipt_event_sequence: Number.isSafeInteger(boundary.sequence) ? boundary.sequence : undefined,
         parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
         sha8: sha ? sha.slice(0, 8) : undefined,
         valid: receipt.valid, score: receipt.score ?? (receipt as Record<string, unknown>)["relative" + "_score"] ?? metrics.score ?? receipt.official_score,

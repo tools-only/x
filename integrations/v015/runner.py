@@ -7,7 +7,23 @@ from pathlib import Path
 import shutil
 import time
 
+def evolution_schedule(manifest: dict):
+    """Explicit diagnostic cadence; ordinary runs retain the frozen default."""
+    ordinary={'mode':'on_events','onEvents':['invalid','no_progress','milestone'],'minNoProgressStreak':2,'milestoneEveryN':4,'strategyEveryN':8,'maxRounds':4}
+    if manifest.get('diagnostic_protocol') != 'fast_core_loop_v1':
+        if manifest.get('evolution_schedule'):
+            raise ValueError('custom evolution schedule requires explicit diagnostic protocol')
+        return ordinary
+    if manifest.get('mode') != 'S' or manifest.get('initial_components'):
+        raise ValueError('fast diagnostic must start as S with no controlled method')
+    schedule=manifest.get('evolution_schedule',{})
+    expected={**ordinary,'milestoneEveryN':1,'strategyEveryN':2,'maxRounds':8}
+    if schedule != expected:
+        raise ValueError('fast diagnostic cadence must match preregistered 1/2 settlement, eight-round schedule')
+    return expected
+
 def run_session(manifest_path:Path, manifest:dict):
+    schedule=evolution_schedule(manifest)
     from integrations.v015.environment import verify_environment
     if manifest.get('environment'):
         verify_environment(manifest['environment'])
@@ -62,7 +78,7 @@ def run_session(manifest_path:Path, manifest:dict):
             'deny_paths':[str(root/'assets'/'private'),str(root/'manifest.json'),str(state),str(agent),str(repo/'experiments')],
             'initial_components':[local_component(public,workspace),*manifest.get('initial_components',[])],
             'initialization_record':str(state/'initialization.json'),
-            'python_command':str(python_wrapper),
+            'python_command':str(python_wrapper),'evolution_schedule':schedule,
             "budget_state":str(state/"global-budget.json"),
             'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
         if manifest.get("mode") in ("B","C"):

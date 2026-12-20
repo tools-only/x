@@ -205,3 +205,22 @@ test('public Workflow raw evidence and summaries omit protected sentinel fields'
  assert.match(done.hash_scope,/original values/);
  await h.hooks.get('session_shutdown')({});
 });
+
+test('ADAPT input filter remains exact and explains settlement versus input and tail usage',async()=>{
+ const h=host();await h.sync({sequence:1,type:'input',task:{iteration:1}});
+ const sub=await h.tools.get('submit_candidate').execute('fact-sub',{action:{answer:'x'}});
+ await h.hooks.get('tool_execution_start')({toolCallId:'fact-sub',toolName:'submit_candidate',args:{action:{answer:'x'}}});
+ await h.hooks.get('tool_execution_end')({toolCallId:'fact-sub',toolName:'submit_candidate',isError:false,result:sub});
+ await h.sync({sequence:2,type:'receipt',receipt:{iteration:1,action_id:sub.details.action_id,status:'rejected',valid:false,episode_complete:true}});
+ let stage=0;
+ await h.commands.get('_cognitive_adapt').handler('',{model:{id:'scripted',provider:'mock'},thinkingLevel:'off',modelRegistry:{streamSimple:(_model:any,request:any)=>({result:async()=>{
+  const tool=request.tools.find((x:any)=>x.name==='read_process_evidence');
+  assert.match(tool.description,/current ADAPT usage/);assert.match(tool.description,/next_offset/);
+  assert.match(tool.parameters.properties.input_sequence.description,/not receipt/);
+  const last=request.messages.at(-1);
+  if(last.role==='toolResult'){const value=JSON.parse(last.content[0].text);if(stage===1)assert.equal(value.total,0);else assert.ok(value.total>0);}
+  stage++;
+  return {role:'assistant',stopReason:'toolUse',usage:{},content:[{type:'toolCall',id:'scope-'+stage,name:stage<3?'read_process_evidence':'finish_evolution',arguments:stage===1?{source:'process',event_type:'tool',input_sequence:2}:stage===2?{source:'process',event_type:'tool',input_sequence:1}:{decision:'no_change',note:'done'}}]};
+ }})}});
+ assert.equal(stage,3);await h.hooks.get('session_shutdown')({});
+});
