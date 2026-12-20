@@ -271,7 +271,7 @@ const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
  * thinking round (bounded by formatGraceRounds). Semantic rejections (policy invalid, candidate
  * rolled back, wrong phase) still cost a round: they are real information about the design.
  */
-const FORMAT_FAILURE = /^(?:error:\s*)?(invalid tool role|reserved tool name|component name is required|invalid component name|component name must be|body is required|missing (op|kind|name)|unknown op|invalid op)\b/i;
+const FORMAT_FAILURE = /^(?:error:\s*)?(invalid component kind|invalid tool role|reserved tool name|component name is required|invalid component name|component name must be|body is required|missing (op|kind|name)|unknown op|invalid op)\b/i;
 const isFormatFailure = (failure: string) => FORMAT_FAILURE.test(failure.trim());
 
 /** Slice 3 (compact dossier): flatten a pi tool result into bounded plain text. */
@@ -2737,7 +2737,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
       + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
-      + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
+      + "memory: <=2000 chars; an optional check:tool:<name> line in its body references a separately published kind=tool verifier returning a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). 'check' is not a component kind; tool names are bare names, without a tool: prefix. "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
       + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. "
@@ -2760,6 +2760,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       // to the canonical spelling before any lookup so a lookup and a publish agree.
       const exists = (kind: string, name: string) => Boolean(components.current(kind as Kind, normalizeComponentName(name)));
       const args: any = { ...rawArgs };
+      if (!componentKinds.anyOf.some(kind => kind.const === args.kind))
+        return formatRejection("invalid component kind: expected memory, skill, prompt, subagent, tool, or orchestration. For an executable checker use kind=tool, role=checker, a bare name, and def <name>(args) returning {'done': bool}. check:tool:<name> is a memory-body verification reference, not a component kind.");
       args.name = normalizeComponentName(rawArgs.name);
       if (args.op === "upsert") args.op = exists(args.kind, args.name) ? "redefine" : "define";
       else if (args.op === "define" && exists(args.kind, args.name)) args.op = "redefine";
@@ -2768,8 +2770,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
       try {
         if (!args.name) throw new Error("component name is required");
-        if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
-          throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);
+        if (Object.hasOwn(args, "role") && args.kind !== "tool")
+          throw new Error('invalid tool role: role is only valid for kind=tool; omit role for other component kinds');
+        if (Object.hasOwn(args, "role") && ![null, "", ...TOOL_ROLES].includes(args.role))
+          throw new Error("invalid tool role: expected " + TOOL_ROLES.join(", ") + MINIMAL_TOOL_TEMPLATE);
         if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
         if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
         if (args.kind === "tool" && reserved.includes(args.name))

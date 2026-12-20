@@ -577,3 +577,8 @@ fast08 boundary6发布memory/sr_fit_playbook@v3 when=always，回执condition_ma
 ### 7.31 finding标识符错误恢复
 fast08 boundary14连续review_finding使用fnd-unit7-verified失败，id和statement都有值；实际regex仅允许小写字母起头及字母数字下划线，而schema未描述且错误笼统称缺标识/statement。仅补schema格式说明和分离错误，不扩权限或自动改写id。预测Agent可据错误自行修正；脚本测试只证错误准确，09快照不热改。
 fast09已冻结2ffdefa/Linux43d1098bfe33136a2e574491e3f2afbb435de03f，manifest beb0ec82429c75d62e0b020a9d445f79be26a8b84a72ef706c15b576382b10d8，独立Session/同seed/180请求/55分钟，截止21:48:52+08，PID2231。与08尾段并发，不作速度对照。
+
+### 7.32 fast09可执行组件发布格式断点（修改前预测）
+
+fast09 boundary2、evolution第16行自主尝试创建检查器：kind=check、name=tool:exact_fit_verified、role=checker。实际kind非法，但回执称invalid tool role；第18–19行选择放弃。现有描述将memory校验引用check:tool:<name>紧接类型说明，未清楚区分引用语法和组件类型。修复边界错误与契约描述，不自动将check改为tool，不修改作者程序或强制重试；沿用有限formatGrace。预测后续格式错误能指出合法kind和role组合，作者有机会自行修复。候选仅比较输入数字，即使成功执行也不是独立验证或完整方法进化。fast09不热更新；后续快照另记。
+工程检查：Node定向1/1通过，覆盖非法kind准确错误与format_error、非tool携带role拒绝、合法checker发布成功；发布不等于执行。真实恢复待新快照验证。TASK请求19/19包含consult，ADAPT不提供直接consult；03契约入口为TASK或Workflow，不能直接判为缺陷。

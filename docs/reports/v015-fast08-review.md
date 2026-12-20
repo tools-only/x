@@ -61,3 +61,29 @@ input_sequence=11 的请求第74–77行均包含 v6 正文。其发布回执 wh
 | ReAct + CodeAct研究协同 | 接口和工程交接能力另有测试；本次轨迹暂无真实研究调用 | 自主委派→隔离子研究→证据返回→父采用→任务反馈整链 |
 
 不得将前五题的高拟合质量或memory版本增长作为三项贡献已闭环。下一快照应验证已定位的条件memory交付修复；不应为填补零调用而强制委派、强制Workflow或注入方法答案。
+
+## 6. 追加独立审阅：2026-12-20 21:00（运行仍未结束）
+
+抽样时间 Unix `1797771601.946`。本次只追加既有公开证据，不把预期截止当终态。fast08 的 `run_meta.json`、`terminal-state.json` 均尚不存在；history 已有7条，预算快照136次 admitted、1次 inflight、44次余量。**尚不能给出fast08终态。**
+
+### fast08 最新实际结果
+
+- history第6条已结算NMSE=0，决策明确称仅使用v6步骤1–3，并跳过fit_constants。与前述代码核对一致，不能视为新增谐波分支被执行。
+- history第7条NMSE=0，决策声称基础相关性与二项拟合解决；该自述不单独证明v7新增策略的因果贡献。
+- evolution第66行发布v7，第84行发布v8；两者正文写“exact law each unit”，与第五题非零误差事实冲突。错误概括继续传播，不应纳入已验证方法事实。
+- evolution第92、94行：`review_finding` 使用 `fnd-unit7-verified` 被反复拒绝，错误为“finding needs an identifier and statement”。第96–97行review称可能工具故障并退出。主实现当前schema已明确小写字母、数字和下划线、不允许连字符；需核对fast08冻结版本的实际schema。准确区分“入参标识不合契约”与“错误提示未指出具体字段”，不要直接接受Agent的工具故障判断。
+- 本次新增的可核查发布仍全部为memory。没有把它们标为可执行组件发布，也没有把ADAPT自评当作研究协同。
+
+### fast09 首个可执行组件尝试：发布被拒绝后放弃
+
+fast09来源根：`/opt/v015/fast-diagnostic-09/runs/S`。抽样时history只有第1条已结算，NMSE=0；尚无终态，预算快照19次admitted。
+
+`harness_pi/evolution.jsonl`第16行（boundary=2，round=6）：Agent自主尝试提交Python检查组件，参数为 `kind=check`、`name=tool:exact_fit_verified`、`role=checker`，正文函数名为 `check`。回执拒绝：`Error: invalid tool role`，并返回通用tool模板。第18–19行明确“Checker attempt rejected … skipped”，未修正后重试。
+
+当前代码 `host_pi.ts` 对携带role的请求要求kind必须为tool；checker本身是合法tool role。因此本例首先是 **kind=check与role=checker组合不合法，错误文案把kind不匹配统称role错误**。不能解释为系统不支持checker，不能计为已发布可执行组件。名称前缀和函数名是否还会触发后续验证，本例未走到，保持待验证。
+
+这个尝试证明Agent有创建执行型检查器的意图，断在发布边界；现有通用错误模板没有明确给出实际错误字段。最小改进方向是准确报告kind/role组合及合法契约，保留拒绝不合约发布，不自动改写方法、不强制重试。
+
+另有语义风险：候选checker只检查传入的train_nmse/val_nmse数值，不重新计算评测；即使以后成功发布，也只能验证声明字段满足门槛，不能证明模型真的执行验证。且阈值1e-6不能被审阅者改称数学上的exact fit。
+
+本轮结论维持：记忆修订已有公开证据，可执行组件完整生命周期未闭环，ReAct/CodeAct研究协同未获本次新增证据支持。fast08/09运行完成后需以终态和最后公开行动继续更新。

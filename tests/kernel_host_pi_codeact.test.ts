@@ -43,6 +43,23 @@ function writeInput(root: string, sequence: number, task: Record<string, unknown
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence, type: "input", task }) + "\n");
 }
 
+test("reflect component reports kind and role errors without reinterpreting intent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reflect-contract-"));
+  const { tools } = makeHost({ root });
+  const reflect = tools.get("reflect_component");
+  const bad = await reflect.execute("bad-kind", { op: "define", kind: "check", name: "tool:exact_fit_verified", role: "checker", body: "def check(args): return {'done': True}" });
+  assert.equal(bad.isError, true);
+  assert.equal(bad.format_error, true);
+  assert.match(JSON.stringify(bad), /invalid component kind/);
+  assert.match(JSON.stringify(bad), /kind=tool/);
+  const wrongRole = await reflect.execute("bad-role", { op: "define", kind: "memory", name: "memo", role: "checker", body: "note" });
+  assert.equal(wrongRole.isError, true);
+  assert.match(JSON.stringify(wrongRole), /role is only valid for kind=tool/);
+  const good = await reflect.execute("checker", { op: "define", kind: "tool", name: "exact_fit_verified", role: "checker", body: "def exact_fit_verified(args):\n    return {'done': bool(args.get('verified'))}" });
+  assert.equal(good.isError, false, JSON.stringify(good));
+  assert.match(JSON.stringify(good), /execution_confirmed/);
+});
+
 function writeReceipt(root: string, sequence: number, receipt: Record<string, unknown>) {
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence, type: "receipt", receipt }) + "\n");
 }
