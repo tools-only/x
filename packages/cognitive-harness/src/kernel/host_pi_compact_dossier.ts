@@ -464,6 +464,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       tokens_by_actor: tokensByActor,
     }),
     task_anchor: clip(boundary.task?.prompt ?? boundary.task?.goalSummary ?? "", 300),
+    candidate_portfolio: brief?.candidate_portfolio,
     cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,
@@ -583,7 +584,6 @@ export function buildCompactDossier(input: Record<string, any>): string {
     dossier = {
       ...shared,
       trajectory_ledger: ledger,
-      candidate_portfolio: strategyBrief.candidate_portfolio,
       // Domains without a search genealogy still have public settled outcomes.
       // Preserve scores verbatim; independent tasks do not imply progress deltas.
       recent_public_outcomes: rows.length ? undefined : (input.historyEvents ?? [])

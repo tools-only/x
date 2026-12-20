@@ -700,3 +700,8 @@ fast24冻结manifest 6496072dd0cdf366383d49b661c8b844debb92615f9e94737da173c6742
 候选实际交付检查：Linux source33/runtime33，test_same_instance_rounds_real_pi通过（4.99秒），实际Pi+脚本provider从messages读取候选，核对跨题隔离和parent_id回写。仅证明曝光/接线，不证明真实选择或收益。
 fast24开发者主动诊断停止：确认TASK候选交付缺口后，在第三结算后SIGINT收尾，未等预算耗尽，属协议偏离并保留全部证据。task4已开始但无提交，49准入/1在途完成未知，单调556.965秒，三次同题提交NMSE0。审阅误称独立实例泛化，不能采信。无consult/Workflow/自建可执行方法。fast25只改变TASK候选交付，source33/runtime33，主9bbe8c1/Linux eb52a4fbb20e1b5f547e9397038d474b958b35c4；其余同fast24，空Session，仍为诊断。
 fast25冻结manifest 7aa30222bcc0c00503a702431abcc90f4d220f9286f97699baac1a6ec80ff489，05:23:31+08至06:03:31，review截止06:08:31；真实运行启动。
+
+### fast25实测与共用候选身份投影（实施前）
+真实input3已含candidate_portfolio、action-1及先前表达式；TASK提交action-2明确parent_id=action-1。boundary4策略实测sr_screen v1单参接口失败，自行发布v2并在python_inspect成功；后继input5含工具schema、记忆v3和实验提案，TASK仍重载数据并再次尝试pandas。故曝光成立但采用未成立，不再把该绕行归咎于未送达。
+另一确定投影缺口：fast25 adapt-requests中工程boundary2/4均无candidate_portfolio，策略有；工程将下一轮称为new instance，无法直接辨认同题复测。将现有brief.candidate_portfolio移至shared，保持数据内容、权限、预算与决策权不变；无portfolio的域不新增内容。预测两个审阅均收到同题身份、候选与实际评分，减少把重复题当独立泛化的错误；不预言此修复能强迫研究或Workflow。增加的输入仅现有portfolio一份，无新管理轮；fast25快照保持不变。
+共用候选投影功能检查：kernel_workflow_feedback_budget.test.ts 25/25通过（0.83秒），两轨保留身份与精确分数，无portfolio时字段缺省。真实新快照效果尚未验证。
