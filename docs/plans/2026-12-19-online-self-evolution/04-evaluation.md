@@ -607,3 +607,11 @@ fast09 evolution第69/80行（boundary12）分别502 timeout/缺finish_reason，
 
 ### Strategy evidence projection repair (before implementation)
 fast11 actual strategy request at boundary4 has neither task_anchor nor trajectory_ledger: V015 supplies goalSummary rather than prompt and no adapter reviewBrief. Latest submission recovery exists, but no direct accumulated outcomes. Repair compact projection with goalSummary fallback and, only absent domain trajectory, a bounded factual recent-receipt view from existing public history. Preserve input/receipt identity, incomparable-task flag, raw score precision, and separately labelled submitter report; no score deltas, inferred success or method prescription. Prediction: both role context and actual prior outcomes reach strategy review without extra recovery turns; autonomous research/revision remains unproven. This addresses the deferred B/C/D research-to-action and continuity questions without implementing their broader backlog. fast12 snapshot remains unchanged.
+
+### fast12终态与fast13环境中断（2026-12-21）
+fast12（主0a22178，Linux5943662，manifest f1b16767cb023ee1a88cf09fe433c1bd22b64229eef485c9e391264f4d89483b）真实AZ glm-5.3-flash/low，6单元/100请求/1200秒，task_3 deadline exception，单调耗时1082.57秒，55准入、1在途最终未知。两提交NMSE 0、1.7399890898795635e-09。发布/修订memory与skill，没有consult、可执行方法或Workflow闭环。外层wrapper退出0不代表runner成功（内部1）；费用未知。
+fast13（主c1dc077，Linuxaee57ba5，manifest 9eea505b7a33b935930f5dcf25cf1a0a790dbf93970b250cd7ec00e9748d10be）同条件；WSL重启、进程消失，无terminal-state，归类外部环境中断，不伪造正常终态。末次36准入、1在途未知；两提交NMSE 0、1.221777487784032e-07。真实boundary4策略请求已收到task_anchor与两条recent_public_outcomes（含不可跨任务比较标志）；功能投影和真实曝光成立，语义采用/收益未证。无观察到consult、Workflow或可执行方法。模型自述exp@2成立与复杂度目标不符，不能直接接受。两批在时间上重叠，不作延迟对照。证据分别在/opt/v015/fast-diagnostic-12和13/runs/S；原日志保留。
+
+### fast14候选：修复适配器审阅职责缺失（实施前预测）
+代码事实：V015仅提供通用reviewPrompt；compact路径在legacy trackGuidance前返回，实际策略请求只说改进或保留组件。两种职责未得到说明。假设：通过现有reviewPrompts为工程复用与方法审阅分别描述对象和可选执行入口，可减少以方法记忆代替可执行策略的混淆。仅修改实验适配器提示，不修改任务、初始化、权限、调度或预算；不预写方法，不要求consult/Workflow/修订必发生。新增约200词常驻审阅上下文，无新增管理轮。实际入口为每次相应ADAPT请求，取代原泛化提示；后续公开调用/版本/回执验证，候选无效可撤回。
+可证伪：确认真实请求含职责后，检查是否形成同一方法实例的作者选择、研究回执、版本发布、真实调用、任务反馈与修订后再调用。仍只有记忆/skill则本假设不获支持；不把零调用认定接口故障或强迫调用。仍使用6单元/100请求/1200秒、相同seed和provider；显式诊断调度，不冒称独立普通U或因果收益。
