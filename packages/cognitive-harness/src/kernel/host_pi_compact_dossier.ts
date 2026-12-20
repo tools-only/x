@@ -366,7 +366,30 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
     ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
     : undefined;
+  const submissionEvidence = (() => {
+    const receipt = boundary.receipt;
+    if (!receipt) return undefined;
+    const inputSequence = input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
+      && Number.isSafeInteger(event.sequence) && event.sequence > 0 && event.sequence < boundary.sequence).at(-1)?.sequence;
+    const actionId = receipt.action_id;
+    if (typeof actionId !== "string" || !actionId.trim() || inputSequence === undefined)
+      return { status: "unknown", reason: "missing receipt action_id or input event identity" };
+    // This order and filtering exactly match the existing reader's process source.
+    const tools = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence
+      && event.type === "tool" && event.input_sequence === inputSequence);
+    const matches = tools.flatMap((event: Record<string, any>, offset: number) =>
+      event.submission === true && event.ok === true && event.result?.isError !== true
+        && event.result?.details?.action_id === actionId ? [{ event, offset }] : []);
+    if (matches.length !== 1) return { status: "unknown", reason: matches.length ? "ambiguous successful submission records" : "no matching successful submission record" };
+    const { event, offset } = matches[0];
+    return { status: "unique", action_id: actionId, input_event_sequence: inputSequence, receipt_event_sequence: boundary.sequence,
+      call_id: event.call_id,
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "tool", input_sequence: inputSequence,
+        offset, limit: 1, raw: true },
+      note: "Actual submission args/result; follow hashed character recovery for oversized records. Submission is not evidence that a proposed experiment ran." };
+  })();
   const shared: Record<string, unknown> = {
+    submission_evidence: submissionEvidence,
     experiment_facts: recentExperiments ? "resolved=settled only; plan=proposed test; submitter=verbatim self-report (possibly clipped); receipt=submission status, not evidence that plan ran or hypothesis held" : undefined,
     reflect_track: passTrack,
     trigger_signals: input.passSignals,

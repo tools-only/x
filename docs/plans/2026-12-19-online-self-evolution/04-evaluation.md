@@ -497,3 +497,7 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.19 Workflow只读研究选项转发窄修预测
 
 独立代码审计确认Workflow ABI含readonlyVerify，但Host solveStep/afterSettle两个runAgent handler均未转发给consult第六参数，原生TASK已正确传递。预测仅补该参数后，Workflow显式请求且现有consultPolicy允许时获得已有只读验证工具；权限关闭或选项未开启时仍无python_probe。复用原权限、额度与工具，不扩大研究权限或强制调用。以真实Host+scripted child请求测试两个入口和关闭负例；不修改冻结runtime11，真实自主采用与净收益未验证。
+
+### 7.20 回执到实际提交的共享恢复指针预测
+
+修改前预测：fast04已观察到ADAPT只读到tail最新usage而未翻页、据自述复测而未取实际提交内容的恢复负担。仅在两pass共享dossier新增submission_evidence：以同步receipt.action_id、实际input事件序号严格匹配唯一成功submission工具result.details.action_id，提供现有read_process_evidence精确过滤后offset指针。缺身份、跨input、重复匹配或失败均unknown，不猜、不提供方法答案。保持分页/6000与8000字符预算、权限及调度；测试超长提交沿既有哈希分页恢复。预测仅为事实可达与负担减少，是否自主取回和改进行为待真实验证；不改fast04快照。

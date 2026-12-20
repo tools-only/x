@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
 function fixture(track: Track, events: Record<string, any>[]) {
@@ -177,6 +178,33 @@ test('different runs/processes and legacy missing identities never borrow an out
   const preparation=step(delta);
   const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,outcome(preparation)]))).workflow_use;
   assert.equal(use.executed,'unknown');assert.match(use.tool_evidence.identity_status,/not unique/);
+ }
+});
+
+test('shared submission recovery selects exact action/input and follows oversized pages',()=>{
+ const submit={type:'tool',sequence:5,input_sequence:5,tool:'submit_candidate',call_id:'call-exact',submission:true,ok:true,
+   args:{action:{content:'actual-public-value-'.repeat(900)}},result:{details:{action_id:'action-2',candidate:{content:'actual'}}}};
+ for(const track of tracks){
+  const events=[{...submit,input_sequence:3}, {...submit,result:{details:{action_id:'action-other'}}},submit,{type:'usage',sequence:6}];
+  const input:any=fixture(track,events);input.boundary={...input.boundary,sequence:6,receipt:{action_id:'action-2'}};
+  input.historyEvents=[{type:'input',sequence:3},{type:'receipt',sequence:4},{type:'input',sequence:5}];
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const evidence=JSON.parse(output).submission_evidence;assert.equal(evidence.status,'unique');assert.equal(evidence.call_id,'call-exact');
+  const {tool,...cursor}=evidence.recovery;assert.equal(tool,'read_process_evidence');
+  const filtered=events.filter(event=>event.sequence<=6&&event.type===cursor.event_type&&(event as any).input_sequence===cursor.input_sequence);
+  assert.equal(cursor.offset,1);
+  let args:any=cursor;let restored='';
+  for(let i=0;i<100;i++){const page=pageProcessEvidence(filtered,args,record=>record);assert.ok(JSON.stringify(page).length<=6000);
+   restored+=page.records[0].json_fragment;if(!page.recovery)break;args=page.recovery;}
+  assert.deepEqual(JSON.parse(restored),submit);
+  for(const bad of [[],[submit,submit],[{...submit,input_sequence:3}],[{...submit,ok:false}],[{...submit,submission:false}],[{...submit,result:{isError:true,details:{action_id:'action-2'}}}]]){
+   const rejected=JSON.parse(buildCompactDossier({...input,processEvents:bad})).submission_evidence;
+   assert.equal(rejected.status,'unknown');assert.equal(rejected.recovery,undefined);
+  }
+  for(const delta of [{boundary:{...input.boundary,receipt:{}}},{historyEvents:[]}]){
+   const rejected=JSON.parse(buildCompactDossier({...input,...delta})).submission_evidence;
+   assert.equal(rejected.status,'unknown');assert.equal(rejected.recovery,undefined);
+  }
  }
 });
 
