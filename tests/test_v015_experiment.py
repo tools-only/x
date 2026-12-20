@@ -70,7 +70,7 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         submitted=sum(message.get('role')=='assistant' and any(call.get('function',{}).get('name')=='submit_candidate' for call in message.get('tool_calls',[])) for message in body['messages'])
         if completed <= submitted:
             return mock._tool_turn('eval-'+str(len(body['messages'])),'sr_evaluate',{'args':{'expression':'x0'}})
-        return mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0'})
+        return mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0','decision':'Scripted public account: evaluated x0; no semantic adoption claim.'})
     with mock.MockSSEServer(responder) as server:
         monkeypatch.setenv('V015_OFFLINE_KEY','offline')
         runtime=Path(os.environ["V015_RUNTIME_ROOT"])
@@ -83,6 +83,8 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         history=[json.loads(line) for line in (output/'history.jsonl').read_text().splitlines()]
         assert len(history)==5
         assert all(row["episode_complete"] is True for row in history)
+        assert all(row['hypothesis']==row['decision']=='Scripted public account: evaluated x0; no semantic adoption claim.' for row in history)
+        assert all(set(row['candidate'])=={'expression','parameters'} for row in history)
         sync2=json.loads((output/"harness_pi/sync-4.json").read_text())
         assert sync2["units_since_l4_l5_action"]==2
         sync4=json.loads((output/"harness_pi/sync-8.json").read_text())
