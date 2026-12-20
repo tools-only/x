@@ -58,6 +58,13 @@ test("reflect component reports kind and role errors without reinterpreting inte
   const good = await reflect.execute("checker", { op: "define", kind: "tool", name: "exact_fit_verified", role: "checker", body: "def exact_fit_verified(args):\n    return {'done': bool(args.get('verified'))}" });
   assert.equal(good.isError, false, JSON.stringify(good));
   assert.match(JSON.stringify(good), /execution_confirmed/);
+  const read = await tools.get("read_component").execute("read-tool", { kind: "tool", name: "exact_fit_verified" });
+  assert.match(JSON.stringify(read), /exactly one positional argument/);
+  assert.match(JSON.stringify(read), /does not unpack object keys/);
+  const memo = await reflect.execute("memo", { op: "define", kind: "memory", name: "memo", body: "note" });
+  assert.equal(memo.isError, false);
+  const readMemo = await tools.get("read_component").execute("read-memo", { kind: "memory", name: "memo" });
+  assert.doesNotMatch(JSON.stringify(readMemo), /binding_contract/);
 });
 
 function writeReceipt(root: string, sequence: number, receipt: Record<string, unknown>) {

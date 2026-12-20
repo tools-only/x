@@ -682,3 +682,10 @@ fast22 正常 all_units_submitted，144准入/0在途，单调2231.683秒。六�
 使用现有task输入、adapter objectiveContext/reviewBrief传递同题候选表及误差/复杂度非支配候选；完整公开记录在只读任务资产区，替代手工追溯与跨题误比较。保留所有劣候选，不按低于best撤销方法；预算仍全局约束。该变化扩展夹具，不改变三贡献成功标准，也不宣称原独立题协议已通过。延后B/C/D研究协同与连续性仍开放。
 
 预测：同一Session内，后继准备及研究能取得同题多候选实际结果，Agent可基于这些证据自主修订方法及分配尝试。否定条件：只有候选改式/文本修订而无Agent-authored诊断+Workflow或独立研究，则完整闭环仍失败。新增数据与候选保存无新增模型管理轮；每题多次尝试占用原请求与时间预算。fast23拟为探索性诊断：原seed/provider/low/调度，前两题各三次尝试，六结算、200请求、2400秒、空方法Session；联合采用已完成consult客观状态补齐，不作单因素收益或普通U声明。运行前冻结新源码及配置，旧快照不改。
+
+### fast23运行中：源码签名与有效绑定契约不一致的诊断
+
+fast23冻结主44781ea/Linux b0d96e56e597870a952f139b8148390b6b2562ac，manifest adb3ecbfb984871fc67d25d204157af9804594f537e809a86d15692daf93b6c0，source/runtime31，04:42:22+08至05:22:22，2题各3轮/200请求/2400秒，AZ glm-5.3-flash low。探索性诊断，不是普通U。首题tool/sr_pipeline v1真实发布后，call_51eb6396c7f643daaf790156在Python以单个路径字符串成功调用，hash b412aaaf61e54e5555088071d3fdac37710e62372acbc173443510176cc47e40。后续dict、kwargs和无参尝试失败；boundary6的memory错误声称无参调用正确，并把当前输入的失败错误外推为早期实验从未成功。保留该成功回执反证，不接受审阅自述替代事实。当前未见consult/Workflow，不能称完整闭环。
+
+窄修预测：read_component及发布回执按需返回实际绑定契约：源码始终接收一个位置参数；native为{args:object}，Python为name(payload)，Workflow为ctx.runTool(name,object)；不自动展开dict、不支持包装器kwargs/省略参数，源码作者负责适配。保留现有ABI及历史标量Python调用，不强制发布/研究，不替Agent修工具。现有native说明已描述dict；新增信息专门在读源码及发布边界消除源码默认值造成的误解。无新增管理轮，非tool组件返回不变。预测后继实测能识别接口不匹配并自主修订或放弃；若仍反复误用或只有文本修订，行为假设不通过。原fast23不热改。
+绑定契约修复功能回归：node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts，36/36通过（35.94秒）。覆盖tool读取的单参数/不展开说明及memory读取不附加该字段。真实行为效果未验证。

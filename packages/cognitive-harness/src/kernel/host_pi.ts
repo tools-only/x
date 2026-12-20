@@ -247,6 +247,12 @@ export type PiHostOptions = {
 };
 
 // Slice 3: on-demand minimal templates for invalid reflect_component bodies (progressive disclosure).
+const TOOL_BINDING_CONTRACT = {
+  native: '{"args": {...}}',
+  python: 'name(payload): exactly one positional argument',
+  workflow: 'await ctx.runTool(name, {...})',
+  dispatch: 'The wrapper calls the source function with one positional payload. It does not unpack object keys into keyword arguments. Source defaults do not make the wrapper argument optional; wrapper kwargs are not supported. The author must make the source accept the payload used by its callers. Native and Workflow payloads are objects; the Python binding also accepts a JSON-compatible scalar.',
+};
 const MINIMAL_TOOL_TEMPLATE = `
 
 [Minimal valid tool template]
@@ -2918,7 +2924,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
         const publicationState = system.worldState({ noProgressStreak });
-        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}\n${JSON.stringify({ phase: publicationState.phase, when: item.when ?? null, condition_matches_now: item.when ? matchesWhen(item.when, publicationState) : null, eligible: eligible(item), execution_confirmed: false, entrypoint: item.kind === "tool" ? item.name : item.kind === "subagent" ? "consult" : item.kind === "orchestration" ? "next input preparation" : "read_component", delivery: "Publication is not use. Conditional assembly is reevaluated at the next context boundary; read_component provides the current body on demand." })}`);
+        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}\n${JSON.stringify({ phase: publicationState.phase, when: item.when ?? null, condition_matches_now: item.when ? matchesWhen(item.when, publicationState) : null, eligible: eligible(item), execution_confirmed: false, ...(item.kind === "tool" ? { binding_contract: TOOL_BINDING_CONTRACT } : {}), entrypoint: item.kind === "tool" ? item.name : item.kind === "subagent" ? "consult" : item.kind === "orchestration" ? "next input preparation" : "read_component", delivery: "Publication is not use. Conditional assembly is reevaluated at the next context boundary; read_component provides the current body on demand." })}`);
       } catch (error) {
         const failure = String(error);
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
@@ -2969,7 +2975,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (!item || item.retired) throw new Error("component not found");
         components.recordRead(item.kind, item.name, cycle, cycle);
         recordProcess({ type: "component_read", kind: item.kind, name: item.name, version: item.version });
-        return result(item);
+        return result(item.kind === "tool" ? { ...item, binding_contract: TOOL_BINDING_CONTRACT } : item);
       } catch (error) { return result(String(error), true); }
     },
   };
