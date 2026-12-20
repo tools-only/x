@@ -36,7 +36,7 @@ def run_session(manifest_path:Path, manifest:dict):
         verify_environment(manifest['environment'])
     from autoresearch_pi.pi_kernel import PiKernel
     from integrations.frontier_engineering.pi_launcher import resolve_pi_cli, pi_base_command, kill_process_group
-    from integrations.v015.isolation import build_allowlist_command, write_python_wrapper, probe_python_isolation
+    from integrations.v015.isolation import build_allowlist_command, write_python_wrapper, write_research_python_wrapper, probe_python_isolation
     from integrations.v015.budget import AmountBudgetProxy
     from integrations.v015.public_evidence import public_evidence
     from integrations.v015.scorer import local_component
@@ -47,7 +47,8 @@ def run_session(manifest_path:Path, manifest:dict):
     for path in (workspace,state,agent): path.mkdir(parents=True)
     public=workspace/'task_files'; public.mkdir()
     repo=Path(manifest['source_root']); config_path=output/'pi-config.json'
-    stop=manifest['stop_rules']; deadline=time.monotonic()+stop['max_wall_seconds']
+    started_wall=time.time(); started_monotonic=time.monotonic()
+    stop=manifest['stop_rules']; deadline=started_monotonic+stop['max_wall_seconds']
     if manifest.get('diagnostic_protocol') == 'fast_core_loop_v1':
         absolute=float(manifest['diagnostic_deadline_unix'])
         deadline=min(deadline,time.monotonic()+max(0,absolute-time.time()))
@@ -62,10 +63,12 @@ def run_session(manifest_path:Path, manifest:dict):
     wrapper_dir=output/'python-wrapper'
     kernel_script=runtime/'packages/cognitive-harness/src/pi_task_python_kernel.py'
     python_wrapper=write_python_wrapper(wrapper_dir,workspace=workspace,public=public,kernel=kernel_script)
+    research_wrapper=write_research_python_wrapper(wrapper_dir,workspace=workspace,public=public)
     isolation_probe=probe_python_isolation(workspace=workspace,public=public,kernel=kernel_script,
         forbidden=[root/'manifest.json',root/'assets'/'private',repo/'experiments',state,agent])
     (output/'isolation-probe.json').write_text(json.dumps(isolation_probe,indent=2),encoding='utf-8')
     proxy.start(); kernel=None; records=[]; completed=False; error_info=None; hidden_completed=0
+    stop_reason='running'; operation='initialization'
     def write(path,data): path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
     def append(path,data):
         with path.open('a',encoding='utf-8') as stream: stream.write(json.dumps(data,ensure_ascii=False)+'\n')
@@ -88,7 +91,7 @@ def run_session(manifest_path:Path, manifest:dict):
             'deny_paths':[str(root/'assets'/'private'),str(root/'manifest.json'),str(state),str(agent),str(repo/'experiments')],
             'initial_components':[local_component(public,workspace),*manifest.get('initial_components',[])],
             'initialization_record':str(state/'initialization.json'),
-            'python_command':str(python_wrapper),'evolution_schedule':schedule,
+            'python_command':str(python_wrapper),'research_python_command':str(research_wrapper),'evolution_schedule':schedule,
             "budget_state":str(state/"global-budget.json"),
             'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
         if manifest.get("mode") in ("B","C"):
@@ -121,7 +124,9 @@ def run_session(manifest_path:Path, manifest:dict):
         command('_v015_initialize','')
         if not (state/'initialization.json').exists(): raise RuntimeError('initial component publication/readback did not complete')
         for index,instance in enumerate(manifest['assets']['instances'],1):
-            if time.monotonic()>=deadline-45: break
+            if time.monotonic()>=deadline-45:
+                stop_reason='closeout_reserve_before_input'; break
+            operation=f'task_{index}'
             shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
             problem=public/instance['id']; task=json.loads((problem/'task.json').read_text(encoding='utf-8'))
             write(workspace/"current.json",{"instance_id":instance["id"]})
@@ -130,6 +135,7 @@ def run_session(manifest_path:Path, manifest:dict):
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
             submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]
             if not submits:
+                stop_reason='no_submission'
                 append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
             details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
@@ -137,10 +143,13 @@ def run_session(manifest_path:Path, manifest:dict):
             row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:
+                operation=f'adapt_{index}'
                 command('_cognitive_adapt','')
         completed=len(records)==len(manifest["assets"]["instances"])
+        if completed: stop_reason='all_units_submitted'
         # Hidden scoring occurs only outside the task context, after the session closes.
     except BaseException as error:
+        stop_reason='exception'
         error_info={"type":type(error).__name__,"message":str(error)}
         raise
     finally:
@@ -148,6 +157,7 @@ def run_session(manifest_path:Path, manifest:dict):
             kill_process_group(kernel.process); kernel.close()
             (output/"pi-stderr.txt").write_text(kernel._stderr_tail,encoding="utf-8")
         proxy.stop()
+        write(output/'terminal-state.json',{'stop_reason':stop_reason,'operation':operation,'started_wall_unix':started_wall,'started_monotonic':started_monotonic,'deadline_monotonic':deadline,'ended_wall_unix':time.time(),'elapsed_monotonic':time.monotonic()-started_monotonic,'transport':proxy.budget_snapshot(),'response_completion':'unknown if inflightModelCalls is nonzero'})
         hook_path=state/"task-requests.jsonl"
         hooks=[json.loads(line) for line in hook_path.read_text(encoding="utf-8").splitlines() if line.strip()] if hook_path.exists() else []
         for link in proxy.correlate_hook_requests(hooks):

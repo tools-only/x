@@ -282,6 +282,9 @@ test("consult supports transient name and readonly_verify with python_probe", as
   // Now readonly_verify transient consult: model gets read_workspace_file + python_probe; finish via finish_evolution not available -> returns note
   const verify = await tools.get("consult").execute("c2", { question: "compare variants", readonly_verify: true }, undefined, undefined, ctx);
   assert.equal(Boolean(verify.isError), false, JSON.stringify(verify));
+  assert.match(JSON.stringify(verify), /Runtime research evidence/);
+  assert.match(JSON.stringify(verify), /probe_ref/);
+  assert.match(JSON.stringify(verify), /source/);
   // the verify session exposes the readonly tools
   const verifyRequest = requests.find(request => (request.tools ?? []).some((tool: any) => tool.name === "python_probe"));
   assert.ok(verifyRequest, "verify session must expose python_probe");
@@ -433,7 +436,7 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   // tool descriptions reflect CodeAct wiring
   assert.match(tools.get("python").description, /shared task workspace/);
   assert.match(tools.get("python").description, /\.harness_tools\/<name>\.py/);
-  assert.match(tools.get("reflect_component").description, /effective next iteration/);
+  assert.match(tools.get("reflect_component").description, /active next input/);
   assert.match(tools.get("consult").description, /readonly_verify=true/);
   assert.match(tools.get("consult").description, /python_probe/);
 });
@@ -927,7 +930,7 @@ test("compact_dual_track dossier: size gates, omit-when-empty, used_units attrib
   const probe = (engJson.components ?? []).find((c: any) => String(c.id).includes("tool/probe_bar"));
   assert.ok(probe, JSON.stringify(engJson.components));
   const usedUnits = (probe.used_units ?? []).map((u: any) => u.unit);
-  assert.ok(usedUnits.includes(2) && usedUnits.includes(4), `used_units should include units 2 and 4: ${JSON.stringify(probe.used_units)}`);
+  assert.deepEqual(usedUnits, [], "reading tool source is not bound invocation");
   assert.ok(!usedUnits.includes(3), `used_units must not include unit 3: ${JSON.stringify(probe.used_units)}`);
   const localFailed = engJson.recent_failures_and_checks?.local_ok_official_failed ?? 0;
   assert.ok(localFailed >= 1, `expected local_ok_official_failed >= 1: ${JSON.stringify(engJson.recent_failures_and_checks)}`);

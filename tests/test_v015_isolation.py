@@ -1,7 +1,7 @@
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 import pytest
-from integrations.v015.isolation import python_command, write_python_wrapper, probe_python_isolation, build_allowlist_command
+from integrations.v015.isolation import python_command, write_python_wrapper, write_research_python_wrapper, probe_python_isolation, build_allowlist_command
 
 @pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
 def test_python_allowlist_real_boundary(tmp_path):
@@ -46,6 +46,60 @@ def test_nested_outer_host_and_inner_agent_boundary(tmp_path):
     out=subprocess.run(cmd.argv,env=cmd.env,capture_output=True,text=True,timeout=20)
     assert out.returncode==0,out.stderr
     assert out.stdout.strip()=='42'
+
+@pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
+def test_research_wrapper_readonly_nested_workspace_and_private_scratch(tmp_path):
+    dirs={n:tmp_path/n for n in ('runtime','workspace','state','agent','wrappers')}
+    for p in dirs.values(): p.mkdir()
+    public=dirs['workspace']/'task_files'; public.mkdir(); (public/'train.csv').write_text('public')
+    (dirs['workspace']/'current.json').write_text('{"instance_id":"current"}')
+    (dirs['workspace']/'parent.py').write_text('unchanged')
+    private=dirs['state']/'evidence.jsonl'; private.write_text('private fixture')
+    (dirs['workspace']/'escape-link').symlink_to(private)
+    kernel=dirs['runtime']/'kernel.py'; kernel.write_text('print(42)')
+    config=tmp_path/'config.json'; config.write_text('{}')
+    main=write_python_wrapper(dirs['wrappers'],workspace=dirs['workspace'],public=public,kernel=kernel)
+    research=write_research_python_wrapper(dirs['wrappers'],workspace=dirs['workspace'],public=public)
+    probe='''import json, os, pathlib, tempfile, numpy, scipy
+assert "TEST_SECRET" not in os.environ
+assert pathlib.Path("task_files/train.csv").read_text()=="public"
+assert json.loads(pathlib.Path("current.json").read_text())["instance_id"]=="current"
+assert not pathlib.Path("escape-link").exists()
+for name in ("parent.py", "new.py", "task_files/train.csv"):
+    try:
+        pathlib.Path(name).write_text("modified")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("research modified " + name)
+scratch=pathlib.Path(tempfile.gettempdir())/"probe-result"
+assert scratch.parent==pathlib.Path("/tmp/research")
+assert not scratch.exists()
+scratch.write_text("local result")
+assert scratch.read_text()=="local result"
+print("probe ok")
+'''
+    host='''import os, pathlib, subprocess, sys
+os.environ["TEST_SECRET"]="fixture secret"
+assert pathlib.Path(sys.argv[3]).read_text()=="private fixture"
+for i in range(2):
+    child=subprocess.run([sys.argv[1],"-"],input=sys.argv[2],capture_output=True,text=True,timeout=15)
+    assert child.returncode==0, child.stderr
+    assert child.stdout.strip()=="probe ok"
+main=subprocess.run([sys.argv[4],"-c","from pathlib import Path; Path('main-write').write_text('ok')"],capture_output=True,text=True,timeout=15)
+assert main.returncode==0, main.stderr
+print("nested isolation ok")
+'''
+    cmd=build_allowlist_command(['/usr/bin/python3','-c',host,str(research),probe,str(private),str(main)],
+        runtime=dirs['runtime'],workspace=dirs['workspace'],public=public,state=dirs['state'],agent=dirs['agent'],
+        config=config,wrapper_dir=dirs['wrappers'],builtin_tools_disabled=True)
+    out=subprocess.run(cmd.argv,env=cmd.env,capture_output=True,text=True,timeout=40)
+    assert out.returncode==0,out.stderr
+    assert out.stdout.strip()=='nested isolation ok'
+    assert (dirs['workspace']/'parent.py').read_text()=='unchanged'
+    assert (public/'train.csv').read_text()=='public'
+    assert not (dirs['workspace']/'new.py').exists()
+    assert (dirs['workspace']/'main-write').read_text()=='ok'
 
 @pytest.mark.skipif(sys.platform!='linux' or not shutil.which('bwrap'),reason='real Linux bubblewrap required')
 def test_real_kernel_and_runtime_check_inside_inner_namespace(tmp_path):

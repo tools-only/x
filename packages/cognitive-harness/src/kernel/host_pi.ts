@@ -22,7 +22,7 @@ import { reviewEvidence, reviseFinding } from "./review_evidence.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView, type Policy } from "../layered_orchestration_contract.ts";
-import { renderWorldState } from "./world_state.ts";
+import { renderWorldState, matchesWhen } from "./world_state.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 
@@ -158,6 +158,7 @@ export type PiWorkspacePolicy = {
   exportToolsDir?: string;
   /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
   pythonCommand?: string;
+  researchPythonCommand?: string;
   /** 可选只读环境变量契约简述，注入到 L4 consult / python_probe 入口提示中（领域无关）。 */
   runtimeEnvHint?: string;
   /** 领域扩展自定义的 tool_call 拦截钩子。 */
@@ -1709,6 +1710,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         mkdirSync(probeDir, { recursive: true });
         const consultId = randomUUID();
         const probeRefs: string[] = [];
+        const probeEvidence: Array<Record<string, unknown>> = [];
         let probeCount = 0;
         const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
         const verifyTools = [
@@ -1729,9 +1731,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 const out = await runNativePythonSubprocess(args.code, {
                   cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
                   timeoutMs: 60_000,
-                  python: workspacePolicy?.pythonCommand,
+                  python: workspacePolicy?.researchPythonCommand ?? workspacePolicy?.pythonCommand,
                 });
                 recordProcess({ type: "probe", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+                probeEvidence.push({ probe_ref: probeRef, source: args.code, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out });
                 return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
                   out.timed_out || out.exit_code !== 0);
               } catch (error) { return result(String(error), true); }
@@ -1741,7 +1744,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           model: ctx.model, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: slicedPrompt,
-          dossier: JSON.stringify({ question }),
+          dossier: JSON.stringify({ question, input_sequence: syncedSequence, public_context: adapter.objectiveContext?.() ?? adapter.workspaceContext?.() }),
           tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
           record: item => {
             if (item.type === "usage") {
@@ -1758,6 +1761,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           termination_reason: session.termination_reason, ok: completed, probe_refs: probeRefs });
         if (!completed) throw new Error(`consult incomplete: ${session.termination_reason}${session.note ? `; ${session.note}` : ""}${probeRefs.length ? `; partial probe_refs=${JSON.stringify(probeRefs)}` : ""}`);
         answer = session.note?.trim() || `consult finished: ${session.decision}`;
+        answer += `\n[Runtime research evidence] ${JSON.stringify({ consult_id: consultId, input_sequence: syncedSequence, termination_reason: session.termination_reason, probes: probeEvidence })}`;
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
           systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
@@ -2874,7 +2878,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
-        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}`);
+        const publicationState = system.worldState({ noProgressStreak });
+        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}\n${JSON.stringify({ phase: publicationState.phase, when: item.when ?? null, condition_matches_now: item.when ? matchesWhen(item.when, publicationState) : null, eligible: eligible(item), execution_confirmed: false, entrypoint: item.kind === "tool" ? item.name : item.kind === "subagent" ? "consult" : item.kind === "orchestration" ? "next input preparation" : "read_component", delivery: "Publication is not use. Conditional assembly is reevaluated at the next context boundary; read_component provides the current body on demand." })}`);
       } catch (error) {
         const failure = String(error);
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);

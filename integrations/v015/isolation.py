@@ -33,6 +33,25 @@ def write_python_wrapper(directory:Path, *, workspace:Path, public:Path, kernel:
     directory.mkdir(parents=True,exist_ok=True); prefix=python_command(workspace,public,kernel,[])
     target=directory/'python'; text='#!/bin/sh\nexec '+shlex.join(prefix)+' "$@"\n'; target.write_text(text); target.chmod(0o755); (directory/'python3').write_text(text); (directory/'python3').chmod(0o755); return target
 
+def write_research_python_wrapper(directory:Path, *, workspace:Path, public:Path):
+    """Create a standalone probe entry point with read-only task files.
+
+    Each invocation gets private temporary storage at /tmp/research. Its cwd
+    remains the task workspace so existing relative data references still work.
+    Store this alongside the main wrapper in the outer Pi's allowed wrapper_dir.
+    """
+    workspace,public=(p.resolve(strict=True) for p in (workspace,public))
+    if not public.is_relative_to(workspace): raise ValueError('public assets must be under workspace')
+    prefix=_base(False)+['--ro-bind',str(workspace),str(workspace),
+        '--dir','/tmp/research','--setenv','TMPDIR','/tmp/research',
+        '--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/home',
+        '--setenv','PYTHONNOUSERSITE','1','--chdir',str(workspace),'--','/usr/bin/python3']
+    directory.mkdir(parents=True,exist_ok=True)
+    target=directory/'research-python'
+    target.write_text('#!/bin/sh\nexec '+shlex.join(prefix)+' "$@"\n')
+    target.chmod(0o755)
+    return target
+
 def build_allowlist_command(base:list[str], *, runtime:Path, workspace:Path, public:Path, state:Path, agent:Path, config:Path, wrapper_dir:Path, builtin_tools_disabled:bool):
     if not builtin_tools_disabled: raise IsolationUnavailableError('disable Pi builtin shell/file tools before formal execution')
     vals=[p.resolve(strict=True) for p in (runtime,workspace,public,state,agent,config,wrapper_dir)]; runtime,workspace,public,state,agent,config,wrapper_dir=vals

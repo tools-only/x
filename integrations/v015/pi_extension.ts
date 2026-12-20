@@ -11,6 +11,7 @@ export default function(pi: any) {
   const wrapped = {...pi, registerTool:(tool:any) => {toolDefinitions.set(tool.name,tool); original(tool);}};
   const adapter: DomainAdapter = {
     domainId: 'v015_symbolic_regression',
+    objectiveContext: () => ({ task:config.task_prompt, workspace:config.workspace, current_input_file:config.workspace+'/current.json', public_data_root:config.public_root }),
     describe: () => ({ taskPrompt: config.task_prompt, nativeTools: [{name:'submit_candidate'}], unitName:'regression problem', budgets:{} }),
     onInput: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'input', payload:raw.task}],
     onReceipt: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'receipt', provenance:'evaluator', payload:raw}],
@@ -33,7 +34,7 @@ export default function(pi: any) {
         return value;
       } catch { return null; }
     },
-    workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
+    workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, researchPythonCommand:config.research_python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
     submission:{name:'submit_candidate', detailsKey:'candidate',
       description:'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',
       parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number())),decision:Type.Optional(Type.String({description:'Optional public account of what was tested or why a pinned experiment was superseded.'}))}),
