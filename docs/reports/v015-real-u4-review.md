@@ -11,7 +11,7 @@
 | 运行 | 本次更新的状态 | 实际输入 / 计划题 | 提交 | ADAPT | Agent 方法发布 |
 |---|---|---:|---:|---:|---:|
 | U4-01 | incomplete，error=null，终态已审阅 | 4 / 8 | 3 | 0 | 0 |
-| U4-02 | 父侧通知运行中；本审阅未读产物 | 待终态 / 8 | 待审阅 | 待审阅 | 待审阅 |
+| U4-02 | incomplete，error=null，终态已审阅 | 5 / 8 | 4 | 1（4轮，未完整结束） | 1 memory |
 | U4-03 | 本次更新未审阅 | 待终态 / 8 | 待审阅 | 待审阅 | 待审阅 |
 
 计划始终为三运行、24题。当前只完成一运行的独立审阅；不得将待运行/待审阅项记为失败、零或从分母删除。
@@ -63,3 +63,56 @@ sequence5有一次 intra_episode_tool_fold，folded_count=1、removed_chars=25,6
 4. **净收益：未验证。** 无配对对照、无新方法或V2，公开分数不能替代因果收益。
 
 U4-01不构成合格S方法来源；B/C和R仍须满足各自预注册条件，不能把唯一既有工具调用或局部任务搜索强行升级资格。当前先保留冻结批次的U4-02/03独立分母，等终态补报告。若全批再次卡在审阅前，下一单因素检查应针对“是否能在固定请求预算内到达一次有后继适用任务的审阅边界”，预先冻结其时机与留出预算；不同时改任务、方法模板与评判阈值，也不把更多ADAPT次数当目标。
+
+
+## U4-02 独立续审：有自然证据查询与记忆发布，无执行方法
+
+仅在 `/opt/v015/real-u4-02/runs/U/run_meta.json` 终态后审阅同样的公开边界；未读 U4-03。冻结 digest 与 U4-01 相同。当前已审两运行共9输入、7提交，完整计划仍为三运行24题。
+
+### TASK、结算和成本
+
+五次输入 sequence1/3/5/7/9，四次提交累计准入4/25/45/53；公开 validation NMSE 为0、1.129899e-6、0.0010485484、0。第五题未提交。四个独立题回执均完整关闭，progress_comparable=false、streak0。第四结算 sequence8 仅 milestone 触发 engineering_l1_l3 ADAPT。原生 TASK python52次（41成功11失败）、提交4次，无 sr_evaluate 调用、无 consult。前四题各自首调用均尝试缺失的 pandas。
+
+60准入、4拒绝；usage60条，prompt394,135、completion18,856、total412,991 tokens，cached160,960。60 TASK钩子加4 ADAPT钩子含拒绝尝试，不能相加作为准入。关联56 unique、4 unknown；最终余0请求、0在途，墙钟余665.62秒。实际货币账单及usage完整计费口径未知，不将其填零。停止是请求额度耗尽；incomplete/error=null不代表八题完成。
+
+### ADAPT 首次机会与自然反馈查询
+
+首次ADAPT尚余7请求（已准入53/60），四轮实际快照逐次7/6/5/4，标签均为ADAPT request snapshot，约43.7秒。第四轮保存memory成功，但review_finding参数使用id而不满足工具实际所需标识，回执 `finding needs an identifier and statement`；随后round_budget结束，decision=incomplete，没有显式finish。该schema错误不应被解释成已关闭审阅问题。ADAPT后剩3次准入机会。
+
+本次确实由模型自然调用read_process_evidence四次，而非开发脚本恢复：
+
+| 轮次 | 请求 | 实际公开返回与下一步 |
+|---|---|---|
+| 1 | process，from_tail=true，limit20 | total158但returned1，只得到当前ADAPT usage，next_offset=1；未继续该分页游标。 |
+| 2 | process，input_sequence=6，limit8 | total0。第三题工具实际属输入sequence5，6是结算边界；不能说成功恢复第三题工具证据。 |
+| 2 | checks，from_tail=true，limit10 | 返回四条调度边界，含milestone；这证实看到调度，不是方法执行回执。 |
+| 3 | findings，limit10 | total0。 |
+
+这是自然发现/调用证据接口的真实可达证据，也暴露取证未命中的实际链路。未使用字符游标/精确Workflow身份查询，无Workflow记录可恢复，因此不验证大记录完整恢复或Workflow因果证据。首次尾查询只拿到自身usage、第二次筛到不存在工具的结算sequence，属于可定位的取证质量断点；仅凭本run不能把所有未取到证据都归工具错误，也不能称反馈恢复完整成功。
+
+ADAPT另主动读取公开public_eval.py，首次返回截断后用start_line105/end_line216补读，看到语法、NMSE及fit_constants限制。此文件是公开评分工具，不是私有truth/生成器。
+
+### 发布、真实后继行动与作用域
+
+ADAPT发布 memory/sr_task_kernel_notes@v1，hash `c1b083bf2f8135253f951192ac6963c7dd0382c170c8ea18e5f91b39c71568f3`。内容归纳无pandas、用np.loadtxt读取CSV、变量/参数/函数/幂和节点限制、fit_constants参数精确匹配及执行预算，并建议先核实零score语义再怀疑评估器。该记忆是可跨题应用的环境与接口说明，没有固定旧题表达式或旧题数据路径；后继第五题二维，未观察到U3旧三变量候选错投。其score说明把score和NMSE表述混在一起；本批score实际为负NMSE，零值疑问未形成受控检查或已关闭finding。不能把记忆声明当工具正确性证明。
+
+sequence9有component_exposure/injection，实际七条TASK发送前请求均含完整记忆内容。随后模型第一操作直接使用np.loadtxt读取当前第五题train/validation，无pandas；两次成功Python拟合后第三次因训练512行与验证256行拼接错误失败，随后额度用尽、无提交。
+
+该行动与记忆推荐相符，但此前每题pandas失败后已经使用numpy，模型也有原生任务上下文，因此只能判“记忆实际交付，后继行为相符”，不能确认因记忆改变行动或减少请求。后继无拟合工具、无语法门控执行，没有机会检验记忆全部条款。无Agent tool、skill、Workflow、V2，也无next_experiment提交或已结算实验比较。唯一既有sr_evaluate仍是初始化组件，本运行未调用。
+
+### O/D/P/X/T/F/R/X2 与四层
+
+| 项 | U4-02结论 |
+|---|---|
+| O | 第四结算触发真实审阅，余7请求；保存后第五题尚余3次准入，存在有限适用机会。 |
+| D | 自主归纳环境/接口约束，有可复用经验；未形成可执行分支方法或完整方法发现资格。 |
+| P | memory实际发布v1，Agent所有权成立；非Workflow方法发布。 |
+| X | 自然查询证据接口、读公开代码成立；后继用np.loadtxt与记忆相符，无V1执行方法。 |
+| T | 证据返回实际进入后续ADAPT请求；记忆实际进入第五题TASK载荷；不能将空查询算恢复事实。 |
+| F | 未观察到发布后针对该方法的合格新反证；第五题数组错误不直接反驳该记忆条款。 |
+| R | 无方法V2或实质性修订。 |
+| X2 | 不存在V2后继执行；未验证。 |
+
+功能层：预算逐ADAPT请求刷新、结算、自然证据查询、memory发布/注入可核实。全链路层：TASK→ADAPT→保存→后继TASK可达，但审阅round_budget未完整结束，证据恢复命中不足。自主采用层：自然工具选择和环境记忆创作成立，后继语义采用只有关联；没有可执行方法/Workflow采用。净收益层：无匹配对照，未验证；L4/L5方法进化主张仍未建立。
+
+U4-02不构成预注册的合格S来源，也没有R所需V1→反证→V2→新执行链。不能因为两道validation零误差而倒推出方法发现或净收益。下一最小检查线索是自然证据查询的输入序号/结算序号混淆，以及尾页被当前usage占据；应在全批冻结运行结束后定位，不向正在运行U4-03反馈，也不同时强制方法模板与改变预算。

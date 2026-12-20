@@ -443,3 +443,5 @@ U4三manifest封存后U4-01已实际起跑，监督PID382（WSL）；manifest SH
 U3作用域独立核查：runner提交→评分→结算→ADAPT→新输入顺序正确，旧候选由Agent自行发布；不自动改写记忆或推断拒用。真实Host定向probe 2/2通过，runs/07-evidence-recovery/pin-scope-probe.log：A已结算后新pin→B输入→A延迟重复回执被submitted proposal身份校验拒绝，pin不变且无outcome；正常B提交/回执能resolve同pin。延迟A消费新pin假设被推翻，不改运行时。outcome缺input/action展示字段仅保留为审计可追溯性限制，不冒充已发生错误。
 
 U4-01自然终态及独立公开审阅：4输入3提交/8计划，60准入4拒绝，59usage(prompt494609/completion21407)，58unique/2ambiguous/4unknown，约522秒剩余时先耗尽请求。三结算均不可比/streak0，未达到第四结算里程碑，无ADAPT、反射发布、工具创作、Workflow或V2。因此新增反馈恢复没有自然审阅机会，不能说模型拒绝或已采用。第三提交违反当前公开幂次范围而无效，保留为任务失败，未有V1不能充当方法反证修订。详情见../../reports/v015-real-u4-review.md；U4-02正在按序运行，03未启动，三分母不变。
+
+U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4拒绝60usage(prompt394135/completion18856)，56unique/4unknown。第四结算milestone后ADAPT余7，四轮7/6/5/4，发布memory/sr_task_kernel_notes；review_finding参数错误，round_budget incomplete，后继第五题3次Python无提交。自然read_process_evidence发生4次，但tail只返回当前usage未续页、input_sequence6混淆第三题input5与settlement6，未完成目标证据恢复；不是恢复成功或认知连续性通过。泛化记忆实际注入，后继numpy行为与其相符但此前已有相同行为，语义因果未知。无Workflow/tool/V2，不满足R；普通U不倒选S解锁B/C。独立报告续写../../reports/v015-real-u4-review.md。U4-03已按序起跑，冻结05不变。
