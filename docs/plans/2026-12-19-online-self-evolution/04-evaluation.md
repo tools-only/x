@@ -435,3 +435,5 @@ U3-01现已自然终态：60 admitted、4 rejected、0在途，4/8提交及4份�
 公开证据恢复初轮定向回归29/29通过，日志 runs/07-evidence-recovery/tests.log。实际Host→Workflow工具→过程记录→ADAPT既有工具消费测试恢复5000字符padding后的判别值；18000字符参数和结果双份在原8轮ADAPT内未取完，属于资源边界，不增加轮数。纯分页20k及大量转义无损通过，仅证明可恢复数据，不证明真实模型主动取回或认知连续性。独立代码复核随后发现摘要仍使用未过滤值、根事件过滤不全，以及compact未严格绑定run/process代次；上述29项不作为这些新问题的通过证据。冻结05前单独修复并复核，不修改运行中的03/04快照。
 
 过滤与身份窄修完成：args/result完整公开副本、短摘要及准备摘要统一过滤，根/嵌套reasoning块与认证字段负例通过；原始canonical哈希保留并标注hash_scope。compact要求run_id与合法process UUID完整且精确匹配，5种冲突/缺失身份负例保持unknown。最新四文件31/31通过、29.869秒，runs/07-evidence-recovery/sanitized-tests.log；额外4项为同文件重跑，不累加。Python审计/预算/修订/公开过滤22/22通过。U3独立报告见../../reports/v015-real-u3-review.md；两条旧题memory与后继题作用域错位保留，未见Workflow/tool/V2，不主张自主方法或净收益。下一U4仍按原三独立会话协议、空方法初态与60请求/1800秒，绑定05新快照；无合格S不启动B/C，无合格修订不启动R。
+
+05快照已冻结：主代码/远端0baa4f98cbb84ed3c9286a029aea7bbd737971fd；Linux source-real-05本地归档提交c85bdfdf9401d248ddf48ac4988da25c70b95c38，provenance=/opt/v015/final05-provenance.txt；runtime-real-05独立复制04依赖并覆盖已冻结Host与适配器源码，旧目录不动。独立review确认前述两缺陷闭合，定向18/18为复跑不累加；实际安装Pi请求采集2/2通过。05真实Pi+bwrap五题预算及双路径脚本检查2/2通过18.46秒，/opt/v015/final05-preflight-smoke.log。仅接线证据；三U4先全部封存manifest再顺序真实运行，不继承任何S/U方法。
