@@ -11,7 +11,8 @@ export function reviseFinding(findings: Finding[], update: Partial<Finding> & { 
   const statement = (update.statement ?? previous?.statement)?.trim();
   const closeReason = update.close_reason?.trim();
   const references = update.evidence_sequences ?? previous?.evidence_sequences ?? [];
-  if (!/^[a-z][a-z0-9_]{0,40}$/.test(update.id) || !statement) throw new Error("finding needs an identifier and statement");
+  if (!/^[a-z][a-z0-9_]{0,40}$/.test(update.id)) throw new Error("finding id must match ^[a-z][a-z0-9_]{0,40}$: use lowercase letters, digits and underscores; no hyphens");
+  if (!statement) throw new Error("new finding requires a nonempty statement");
   if (status === "closed" && (!previous || !closeReason)) throw new Error("closing a finding requires an existing finding and a reason");
   if (references.some(reference => !Number.isSafeInteger(reference) || reference < 1 || reference > sequence))
     throw new Error("finding references must point to synchronized public sequences");

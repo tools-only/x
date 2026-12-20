@@ -41,6 +41,8 @@ test("resource accounting retains missing usage and separates TASK from ADAPT", 
 
 test("open authored findings survive old windows, carry evidence, and close only explicitly", () => {
   const finding = reviseFinding([], { id: "check_association", statement: "Association remains uncertain", evidence_sequences: [1], next_check: "Compare a later observation" }, 2);
+  assert.throws(() => reviseFinding([], { id: "fnd-unit7-verified", statement: "Public evidence" }, 2), /no hyphens/);
+  assert.throws(() => reviseFinding([], { id: "valid_id" }, 2), /nonempty statement/);
   const summary = reviewEvidence([], [], [], finding, 100);
   assert.equal(summary.open_findings[0].version, 1);
   assert.equal(summary.open_findings[0].followup_checks.length, 0);

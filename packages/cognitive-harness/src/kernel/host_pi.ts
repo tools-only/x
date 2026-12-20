@@ -1343,7 +1343,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     };
     const tools = [
       { name: "review_finding", description: "Create or revise your own unresolved finding, or explicitly close it with a reason. Open findings persist across reviews; observations never automatically close them.",
-        parameters: Type.Object({ id: Type.String(), statement: Type.Optional(Type.String()),
+        parameters: Type.Object({ id: Type.String({ description: "Stable identifier: ^[a-z][a-z0-9_]{0,40}$; lowercase letters, digits and underscores, no hyphens." }), statement: Type.Optional(Type.String()),
           status: Type.Optional(Type.Union([Type.Literal("open"), Type.Literal("closed")])),
           evidence_sequences: Type.Optional(Type.Array(Type.Number())), component: Type.Optional(Type.String()),
           next_check: Type.Optional(Type.String()), close_reason: Type.Optional(Type.String()) }),

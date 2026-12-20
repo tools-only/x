@@ -573,3 +573,7 @@ fast08固定seed73418、8题同Session、az glm-5.3-flash low、180父子总请�
 ### 7.30 条件记忆装配漏接（修改前预测）
 fast08 boundary6发布memory/sr_fit_playbook@v3 when=always，回执condition_matches_now=true；实际input7只有版本/摘要，无MEMORY正文。before_agent_start排除所有when对象，但条件装配只处理skill/prompt。此前v3全文已曝光的判断撤回，第四题决策自述不能补足曝光。最小修复仅允许符合when的memory进入既有baseInjected，保留eligible、probation、P2与policy筛选和原归因；不更改prompt/skill。预测always/匹配phase正文可见，不匹配/退休/P2关闭仍不注入。运行08不热改，新快照验证。
 工程结果：条件memory always/匹配phase/不匹配phase/退休定向测试通过；与研究交接合跑3/3通过。退休测试显式使用已有allowRetireAnyKind测试配置，不改变运行权限。未单测policy与probation组合，原filter保持不变。
+
+### 7.31 finding标识符错误恢复
+fast08 boundary14连续review_finding使用fnd-unit7-verified失败，id和statement都有值；实际regex仅允许小写字母起头及字母数字下划线，而schema未描述且错误笼统称缺标识/statement。仅补schema格式说明和分离错误，不扩权限或自动改写id。预测Agent可据错误自行修正；脚本测试只证错误准确，09快照不热改。
+fast09已冻结2ffdefa/Linux43d1098bfe33136a2e574491e3f2afbb435de03f，manifest beb0ec82429c75d62e0b020a9d445f79be26a8b84a72ef706c15b576382b10d8，独立Session/同seed/180请求/55分钟，截止21:48:52+08，PID2231。与08尾段并发，不作速度对照。
