@@ -158,7 +158,8 @@ def run_session(manifest_path:Path, manifest:dict):
             if rounds>1: write(Path(config['portfolio_file']),portfolio)
             sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem),**({'candidate_portfolio':portfolio,'attempt':attempt,'rounds':rounds} if rounds>1 else {})}})
             label=f'Problem {index}' if rounds==1 else f'Problem {instance["id"]}, round {attempt}/{rounds}'
-            kernel.send('prompt',message=f'## Current regression task\n{label}. Public files: {problem}\n{json.dumps(task)}\nSubmit using submit_candidate.',response_timeout=30)
+            portfolio_context = '\nCurrent candidate_portfolio: '+json.dumps(portfolio) if rounds>1 else ''
+            kernel.send('prompt',message=f'## Current regression task\n{label}. Public files: {problem}\n{json.dumps(task)}{portfolio_context}\nSubmit using submit_candidate.',response_timeout=30)
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
             task_execution={'wall_seconds':time.monotonic()-task_started,'admitted_model_requests':proxy.calls-task_calls_started,
                 'scope':'input preparation through submission; includes child requests and retries; excludes prior review and subsequent scoring/review'}
