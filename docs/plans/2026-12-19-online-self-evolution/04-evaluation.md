@@ -705,3 +705,8 @@ fast25冻结manifest 7aa30222bcc0c00503a702431abcc90f4d220f9286f97699baac1a6ec80
 真实input3已含candidate_portfolio、action-1及先前表达式；TASK提交action-2明确parent_id=action-1。boundary4策略实测sr_screen v1单参接口失败，自行发布v2并在python_inspect成功；后继input5含工具schema、记忆v3和实验提案，TASK仍重载数据并再次尝试pandas。故曝光成立但采用未成立，不再把该绕行归咎于未送达。
 另一确定投影缺口：fast25 adapt-requests中工程boundary2/4均无candidate_portfolio，策略有；工程将下一轮称为new instance，无法直接辨认同题复测。将现有brief.candidate_portfolio移至shared，保持数据内容、权限、预算与决策权不变；无portfolio的域不新增内容。预测两个审阅均收到同题身份、候选与实际评分，减少把重复题当独立泛化的错误；不预言此修复能强迫研究或Workflow。增加的输入仅现有portfolio一份，无新管理轮；fast25快照保持不变。
 共用候选投影功能检查：kernel_workflow_feedback_budget.test.ts 25/25通过（0.83秒），两轨保留身份与精确分数，无portfolio时字段缺省。真实新快照效果尚未验证。
+
+### fast25终态与fast26协议
+fast25 all_units_submitted，69准入/0在途，单调978.430秒；6次有效提交NMSE为0、0、0、1.233369151273901e-7、1.2099951167531862e-5、1.2333692920937203e-7。sr_screen v2在TASK call_c110f8f21d5d4c0daa149634及第6单元成功复用，输出进入sr_evaluate拟合与提交。支持工具修复→后继执行→反馈的局部链和L1，不支持三项完整闭环；无consult及可执行Workflow。action-5真实退化，工程称score约-1.2e-7与回执不符；末次策略纠正残差/重复候选问题但memory v7没有后继执行。不同表达式的系数混用、同题重复、已曝光记忆间歇不采用均保留。四层：局部功能通过；完整链未通过；完整自主采用未通过；净收益未验证。美元未知。产物/opt/v015/fast-diagnostic-25及audit。
+fast26仅改变共用候选投影bf8e895，Linux cd923c581f8d3f92243e8540b47066e83b11e4c7，source/runtime34；同2题×3轮、200请求、2400秒、seed73418、AZ glm-5.3-flash low、诊断调度、空方法Session。检查工程与策略实际请求都含同题候选；不得拼接fast25工具/记忆。无研究/Workflow仍判未闭环，不强制调用。
+fast26冻结manifest 059c6ae50ecc7b015a5a692055727a16c43a1b8d592449e93cfaf9c675fb703b，05:40:07+08至06:20:07，review截止06:25:07。
