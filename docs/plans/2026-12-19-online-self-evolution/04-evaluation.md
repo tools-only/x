@@ -381,3 +381,19 @@ node tools/check_core_boundaries.mjs
 - memory实际注入后继第四输入与TASK请求33–40。后续基函数/拟合与正文部分一致，也与此前做法相容；新增sr_evaluate建议未被调用、第四题未提交。仅证明自主策略记忆发布与送达，不能确认动作改变、可执行条件方法或净收益。没有合格Workflow方法来源，正式B/C暂不成立，R无条件。
 - 新普通U按预定顺序从新目录 `/opt/v015/real-u2-01`、`real-u2-02`、`real-u2-03` 启动；seed73418/73419/73420，每次八题/60请求/1800秒，独立Session与空方法初态，source-real-02/runtime-real-02。不继承S记忆、不反馈S审阅。原中止批仍保留为单列工程失败，不能用新批覆盖。
 - 具体独立复核：[S04报告](../../reports/v015-real-s04-review.md)。四层：局部功能及TASK→结算→ADAPT→memory→后继注入通过；完整可执行方法链未到达；自主方法语义采用和净收益未验证。
+
+### 7.8 三次普通运行终态与停止本轮实验的决定
+
+三次新U均按固定请求上限结束，1800秒并非停止原因；各四提交、五输入，共12/24计划题，15实际输入。请求各60，共180 admitted、178 usage、13拒绝。五次ADAPT：2 explicit_finish、2 round_budget、1 error；自主发布4 memory、1 skill，tool/Workflow/V2均0。记忆均到达后继TASK；一次新增具名评分工具调用与记忆建议对应，但无匹配对照，不确证因果收益。具体逐运行O/D/P/X/T/F/R/X2及负例见[独立报告](../../reports/v015-real-u2-review.md)。
+
+正式B/C未启动：预注册S04方法来源不合格，不能事后从U挑skill冒充S。R未启动：没有已执行V1→合格反证→自主V2→再执行链。二者是资格不成立，非模型调用失败或已完成对照。条件R通用续跑设施仍未实现，不能称M3所有设计全部完成。
+
+**skill调用点核查。** U03发布skill/sr_submit_gate v1的when为phase==SUBMIT or phase==VERIFY；无Agent orchestration/phase设置或loop_transition。world_state.ts在无control.phase时默认EXPLORE，不会匹配该when。Host的before_agent_start仍将其列为on-demand: read_component，实际11份后继请求可见；没有读取。故自动装载条件不相交，但按需入口可达。当前没有证据支持改宿主自动切换SUBMIT/VERIFY、强制读取或将when改成always；这会改Agent方法，不是修复已证明的接线缺陷。本轮只记录，不更改运行时。
+
+**四层结论。** M1/M2选定功能、隔离及请求接线已有检查；真实结算/ADAPT/反射发布/后继注入已复现。完整可执行方法链未验证；普通记忆总结和发布成立，方法执行/自主修订未成立；净收益未验证。符号回归CPU评分快，但本模型在临时基函数搜索与局部修错上消耗大量请求，三U均未完成八题；不再称任务已证明最适合快速L4/L5论证。
+
+**本轮累计资源。** 含旧S03、工程中止U1、新S04及新U三次，共289 admitted尝试、280 usage记录；已报告prompt2234007、completion95384、total2329391 tokens。缺失/失败/在途用量、账单金额及开发管理Agent成本未知，不填零。无请求的两次prepare失败另保留，不并入已计模型尝试。
+
+**决定。** 保留实验分支，不提升默认，不以追加同协议重跑换取成功案例。已确诊receipt工程故障已修复并真实复核；其余负结果不当作必须修出的bug。下一独立研究可检验通用phase/when可解释性，或降低首次审阅前任务搜索负担，或减少ADAPT收尾负担；每项须独立预注册，不能混改、预置SR方法或据此追认本轮通过。原开放B/C/D认知连续性与子研究待办未关闭。
+
+原始产物保留于WSL `/opt/v015/real-s-03`、`real-u-01`、`real-s-04`、`real-u2-01..03`；各新批含manifest/snapshot、launch/isolation、history、public请求/关联、外部final-scores和audit。本机简洁计量副本 `runs/v015-public-summary/summary.json` 不包含请求正文、凭据或隐藏推理。新运行源码树为5daca108…a93349，实际主代码提交50ab68d；后续文档提交不冒充运行源码。
