@@ -373,3 +373,11 @@ node tools/check_core_boundaries.mjs
 - 新归档 `/opt/v015/source-real-02`，独立运行依赖 `/opt/v015/runtime-real-02`；从提交归档建立Linux本地冻结仓库，实际snapshot字节仍由manifest重新记录，不用Git版本替代。旧source-real-01/runtime-real-01保持不动。
 - 新S `/opt/v015/real-s-04`，仍seed73418、standard八题、40请求/1200秒、low、本地输出4096和原模型/端点。只有episode-complete适配器修复为主要行为变量；金额豁免沿用已授权共同配置。先导重复同seed不是独立泛化样本，也不与原S混合成净收益比较。
 - 独立开发Agent在run_meta终态后审阅公开证据，不将诊断回灌任务Agent。方法资格未建立前不构造正式B/C或R，不把正常ADAPT本身当成自主方法发现。
+
+### 7.7 S04终态与新独立U（2026-12-20）
+
+- S04计划八题、实际四输入三提交，累计提交请求6/13/32；40次全局准入后停止。38条usage，prompt224165/completion11307；32 unique、4 ambiguous、4 unknown，4次拒绝。费用未知。实际树摘要 `5daca1082ec057f520c2a4783275f00c0bca03508d84dab730efae9d57a93349`。
+- 三个回执进入cycle1/2/3，第三题后no_progress触发strategy_l4_l5 ADAPT。四轮中读取记录及评分工具，然后自主发布memory/sr_pipeline_recipe v1；review_finding因缺identifier/statement失败，未finish，round_budget/incomplete。已提交memory不因审阅未完成被抹去。
+- memory实际注入后继第四输入与TASK请求33–40。后续基函数/拟合与正文部分一致，也与此前做法相容；新增sr_evaluate建议未被调用、第四题未提交。仅证明自主策略记忆发布与送达，不能确认动作改变、可执行条件方法或净收益。没有合格Workflow方法来源，正式B/C暂不成立，R无条件。
+- 新普通U按预定顺序从新目录 `/opt/v015/real-u2-01`、`real-u2-02`、`real-u2-03` 启动；seed73418/73419/73420，每次八题/60请求/1800秒，独立Session与空方法初态，source-real-02/runtime-real-02。不继承S记忆、不反馈S审阅。原中止批仍保留为单列工程失败，不能用新批覆盖。
+- 具体独立复核：[S04报告](../../reports/v015-real-s04-review.md)。四层：局部功能及TASK→结算→ADAPT→memory→后继注入通过；完整可执行方法链未到达；自主方法语义采用和净收益未验证。
