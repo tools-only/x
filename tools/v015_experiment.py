@@ -13,7 +13,7 @@ sys.path[:0] = [str(REPO), str(REPO / 'src')]
 
 def digest_files(root: Path, paths=None):
     paths = sorted(paths if paths is not None else (p for p in root.rglob('*') if p.is_file()))
-    return {str(p.relative_to(root)).replace('\\','/'):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    return {str(p.relative_to(root)).replace('\\','/'):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if '__pycache__' not in p.parts and p.suffix != '.pyc'}
 
 def prepare(spec_path: Path, out: Path):
     from experiments.v015.symbolic_regression.task import prepare_assets
@@ -92,7 +92,8 @@ def paid_admission(manifest):
         raise ValueError('selected outer/inner runtime environment was not frozen')
     from integrations.v015.environment import verify_environment
     verify_environment(manifest['environment'])
-    validate_pricing(manifest.get('pricing') or {}, float(manifest.get('spend_cap',0)))
+    if manifest.get('amount_limit_waived') is not True:
+        validate_pricing(manifest.get('pricing') or {}, float(manifest.get('spend_cap',0)))
     pricing = manifest.get('pricing') or {}
     if pricing.get('model') != manifest.get('model'):
         raise ValueError('pricing is not frozen for the requested model')

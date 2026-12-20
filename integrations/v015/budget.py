@@ -41,9 +41,10 @@ class AmountBudgetProxy(StreamingBudgetProxy):
     Report reservations separately from actual usage: these deliberately overstate
     billed cost. All child/TASK/ADAPT paths use this same upstream proxy.
     """
-    def __init__(self, *args: Any, pricing: dict[str, Any], cap_usd: float, **kwargs: Any):
-        self.per_request_reservation = validate_pricing(pricing, cap_usd)
-        self.cap_usd = Decimal(str(cap_usd))
+    def __init__(self, *args: Any, pricing: dict[str, Any], cap_usd: float, amount_limit_waived: bool = False, **kwargs: Any):
+        self.amount_limit_waived = amount_limit_waived
+        self.per_request_reservation = Decimal(0) if amount_limit_waived else validate_pricing(pricing, cap_usd)
+        self.cap_usd = Decimal('Infinity') if amount_limit_waived else Decimal(str(cap_usd))
         self.reserved_usd = Decimal(0)
         self.pricing = pricing
         self.forwarded_requests: list[dict[str, Any]] = []

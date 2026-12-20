@@ -27,7 +27,7 @@ def run_session(manifest_path:Path, manifest:dict):
     stop=manifest['stop_rules']; deadline=time.monotonic()+stop['max_wall_seconds']
     pricing=manifest['pricing']; key=os.environ.get(manifest['credential_env'],'')
     if not key: raise ValueError('configured credential environment variable is empty')
-    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False)
+    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False)
     evaluation=public/"_evaluation"; evaluation.mkdir()
     shutil.copyfile(Path(manifest["source_root"])/"experiments/v015/symbolic_regression/public_eval.py",evaluation/"public_eval.py")
     # The trusted runtime is a separate, audited copy without task generators or
@@ -125,7 +125,7 @@ def run_session(manifest_path:Path, manifest:dict):
         hooks=[json.loads(line) for line in hook_path.read_text(encoding="utf-8").splitlines() if line.strip()] if hook_path.exists() else []
         for link in proxy.correlate_hook_requests(hooks):
             append(output/"request-links.jsonl",{**link,"snapshot_scope":"closeout transport snapshot; in-flight response/stream completion and billed cost may remain unknown"})
-        write(output/'cost.json',{'calls':proxy.calls,'reserved_upper_bound_usd':str(proxy.reserved_usd),'actual_billed_usd':None,'usage':proxy.usage,"usage_reconciliation":"unknown; usage may omit failed, cancelled or in-flight calls; reservations are never released",'pricing':pricing,'rejected':proxy.rejected})
+        write(output/'cost.json',{'calls':proxy.calls,'amount_limit_waived':proxy.amount_limit_waived,'reserved_upper_bound_usd':None if proxy.amount_limit_waived else str(proxy.reserved_usd),'actual_billed_usd':None,'usage':proxy.usage,"usage_reconciliation":"unknown; usage may omit failed, cancelled or in-flight calls",'pricing':pricing,'rejected':proxy.rejected})
         for request in proxy.forwarded_requests: append(output/'forwarded-requests.jsonl',request)
         try:
             for row in records:

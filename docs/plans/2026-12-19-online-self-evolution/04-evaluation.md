@@ -350,3 +350,11 @@ node tools/check_core_boundaries.mjs
 - 最新整合 WSL 检查：44 passed、1 deselected，14.24 秒（任务/隔离/公开证据/B-C/driver，排除先前独立通过的源码复制长检查）；选定环境与关联增量 Windows 10 passed、1 skipped，1.89 秒。仍为本地脚本模型，AZ 请求数 0。
 
 现状态清单更新：M1 功能完成；M2 公开调用与本地 transport 接线完成，真实 AZ 关联待验；M3 S/U 与 B/C 调度、真实发布回读、资产对齐、快照及机械 audit 可用，真实运行协议与方法资格须 S 取证，条件 R 续跑未实现。付费总费用上界未知仍为实际阻塞，不能据此称 ACL 的自主性或收益命题已获支持。
+
+### 7.4 真实先导启动：用户取消金额门槛（2026-12-20）
+
+用户最新指示“开始，真实验证，不需要计费，不考虑成本上限”覆盖此前 USD200 及价格核验准入要求。运行显式 amount_limit_waived=true，金额预留/实际账单均写 unknown/null，不宣称服务免费；保留 40 请求、1200秒、八实例、同模型与隔离边界。未知AZ费率不再阻止真实运行。
+
+实际批次 `/opt/v015/real-s-03`，模型 `az/glm-5.3-flash`，端点 `/v1` OpenAI兼容，thinking=low，最大输出本地配置4096、上下文本地配置131072（非平台限额核验），seed73418/standard，同一PiSession。独立源码归档 `/opt/v015/source-real-01`，运行从 batch snapshot 导入；可信 runtime `/opt/v015/runtime-real-01`，不加载正在修改的开发源码。
+
+前两次 prepare 在请求模型前因runtime源字节不同/历史pyc不匹配停止，均无模型请求；修复复制确切源码并从源码哈希排除生成pyc，另开real-s-03，失败产物保留。真实第一实例已提交，公开validation NMSE=0，7次请求。尚无自主方法发布/修订或收益结论；继续原窗口，不因未出现V2延长。
