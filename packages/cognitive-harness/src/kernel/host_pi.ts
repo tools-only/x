@@ -60,7 +60,7 @@ export function pageProcessEvidence(filtered: any[], args: Record<string, any>, 
   // If the tail window cannot fit, return its newest record first. A cursor
   // counting back from the tail can then advance without skipping newer rows.
   if (args.from_tail === true && records.length &&
-      (records.some(record => JSON.stringify(record).length > 1200) || JSON.stringify({ ...finish(offset + records.length), records }).length > 5900)) {
+      JSON.stringify({ ...finish(offset + records.length), records }).length > 5900) {
     start = end - 1;
   }
   for (let index = start; index < Math.min(end, filtered.length); index++) {
@@ -68,7 +68,7 @@ export function pageProcessEvidence(filtered: any[], args: Record<string, any>, 
     const serialized = JSON.stringify(record);
     if (args.record_sha256 !== undefined && createHash("sha256").update(serialized).digest("hex") !== args.record_sha256)
       throw new Error("record changed while paging");
-    if (serialized.length > 1200) {
+    if (args.record_char_offset !== undefined || JSON.stringify({ ...finish(index + 1), returned: 1, records: [record] }).length > 5900) {
       if (picked.length) break;
       const charOffset = Number.isSafeInteger(args.record_char_offset) ? args.record_char_offset : 0;
       if (charOffset < 0 || charOffset >= serialized.length) throw new Error("record_char_offset outside record");

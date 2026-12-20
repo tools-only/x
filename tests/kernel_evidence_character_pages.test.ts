@@ -30,6 +30,23 @@ test("ordinary record pagination and tail pagination retain old offsets", () => 
   assert.deepEqual(tail.records, [{ i: 78 }, { i: 79 }]); assert.equal(tail.next_offset, 2);
 });
 
+test("medium records share a page without fragments and preserve forward and tail cursors", () => {
+  const rows = Array.from({ length: 5 }, (_, id) => ({ id, result: "x".repeat(1600) }));
+  const first = pageProcessEvidence(rows, { raw: true, limit: 5 }, x => x);
+  assert.deepEqual(first.records, rows.slice(0, 3));
+  assert.equal(first.next_offset, 3);
+  assert.ok(JSON.stringify(first).length <= 6000);
+  const rest = pageProcessEvidence(rows, { raw: true, offset: first.next_offset, limit: 5 }, x => x);
+  assert.deepEqual(rest.records, rows.slice(3));
+  assert.equal(rest.next_offset, null);
+  const tail = pageProcessEvidence(rows, { raw: true, from_tail: true, limit: 5 }, x => x);
+  assert.deepEqual(tail.records, [rows[4]]);
+  assert.equal(tail.next_offset, 1);
+  const previous = pageProcessEvidence(rows, { raw: true, from_tail: true, offset: 1, limit: 2 }, x => x);
+  assert.deepEqual(previous.records, rows.slice(2, 4));
+  assert.equal(previous.next_offset, 3);
+});
+
 test("oversized tail pagination does not skip records and keeps its cursor direction", () => {
   const rows = [{ id: 1 }, { id: 2, long: "x".repeat(15000) }, { id: 3, long: "y".repeat(15000) }];
   let args: any = { source: "process", raw: true, from_tail: true, offset: 0, limit: 3 };
