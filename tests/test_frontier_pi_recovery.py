@@ -580,3 +580,20 @@ def test_minimal_closed_loop_defaults_and_fixed_arm_stays_clean(tmp_path):
     fixed_cfg = _write_for("fixed")
     assert fixed_cfg["enable_python_tool"] is False
     assert fixed_cfg["experiment_audit"] is False
+
+
+def test_eval_timeout_seconds_reads_frontier_evaluator_env(monkeypatch):
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = {}
+    monkeypatch.setenv("FRONTIER_EVAL_EVALUATOR_TIMEOUT_S", "600")
+    monkeypatch.delenv("FRONTIER_EVAL_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("EVAL_TIMEOUT_S", raising=False)
+    assert algo._eval_timeout_seconds() == 600.0
+    monkeypatch.setenv("FRONTIER_EVAL_TIMEOUT_S", "120")
+    assert algo._eval_timeout_seconds() == 600.0
+    monkeypatch.delenv("FRONTIER_CANDIDATE_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("CANDIDATE_TIMEOUT_S", "240")
+    assert algo._candidate_timeout_seconds() == 240.0
+    monkeypatch.delenv("CANDIDATE_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("TASK_CANDIDATE_TIMEOUT_S", "240")
+    assert algo._candidate_timeout_seconds() == 240.0

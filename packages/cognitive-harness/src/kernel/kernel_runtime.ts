@@ -253,7 +253,18 @@ export function createSelfEvolutionSystem(options: {
         }
       }
       const score = options.trialBaselineScore ?? bestScore ?? continuity.snapshot().operational.latestAuthoritativeOutcome?.score;
-      const trial = trials.activate(item, continuity.snapshot().unitId, { baselineScore: typeof score === "number" ? score : undefined });
+      let mode: "exploit" | "explore" | undefined = options.adapter.trialMode?.(item);
+      if (!mode && item.kind === "orchestration") {
+        try {
+          const parsed = JSON.parse(item.body) as Record<string, any>;
+          const controls = (parsed?.policy?.controls ?? parsed?.controls ?? parsed) as Record<string, any> | undefined;
+          if (controls?.phase === "EXPLORE" || controls?.phase === "REFRAME") mode = "explore";
+        } catch { /* non-JSON orchestration */ }
+      }
+      const trial = trials.activate(item, continuity.snapshot().unitId, {
+        baselineScore: typeof score === "number" ? score : undefined,
+        ...(mode ? { mode } : {}),
+      });
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "activation", payload: { component: item, superseded: trial.status === "superseded" } }]);
     }
     pending = [];

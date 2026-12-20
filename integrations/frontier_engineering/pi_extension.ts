@@ -262,16 +262,34 @@ export class FrontierPiAdapter implements DomainAdapter {
       budget_facts: {
         iteration: state.iteration, iterations: state.iterations,
         remaining_units: state.remaining_units, remaining_model_calls: state.remaining_model_calls,
-        remaining_wall_s: state.remaining_wall_s, eval_timeout_s: state.eval_timeout_s ?? latest.eval_timeout_s,
+        remaining_wall_s: state.remaining_wall_s,
+        eval_timeout_s: state.eval_timeout_s ?? latest.eval_timeout_s,
+        candidate_timeout_s: state.candidate_timeout_s ?? latest.candidate_timeout_s,
       },
     };
     if (track !== "strategy_l4_l5") return brief;
     const rows: Array<Record<string, any>> = Array.isArray(state.trajectory_rows) ? state.trajectory_rows : [];
     const anchors: Array<Record<string, any>> = Array.isArray(state.pareto_anchors) ? state.pareto_anchors : [];
-    const fmtAnchor = (anchor: Record<string, any>) => ({
-      ...anchor,
-      label: `it${anchor.iter}(sha=${anchor.sha}, score=${anchor.score}, eval=${anchor.eval_s}s, ${anchor.code_kb}KB)`,
-    });
+    const fmtAnchor = (anchor: Record<string, any>) => {
+      const aSha = String(anchor.sha ?? "");
+      const aIterTag = `it${anchor.iter}`;
+      const children = rows.filter(row => {
+        const p = String(row.parent ?? "").trim();
+        return Boolean(p) && (p === aIterTag || (aSha.length >= 6 && p.startsWith(aSha.slice(0, 6))));
+      });
+      const validDeltas = children.flatMap(child => (
+        child.valid === true && typeof child.score === "number" && typeof anchor.score === "number"
+          ? [child.score - anchor.score] : []
+      ));
+      const maxDelta = validDeltas.length ? Math.max(...validDeltas) : null;
+      const tail = children.length > 0
+        ? `, n=${children.length}${maxDelta !== null ? `, maxΔ=${maxDelta >= 0 ? "+" : ""}${maxDelta.toFixed(2)}` : ""}`
+        : "";
+      return {
+        ...anchor,
+        label: `it${anchor.iter}(sha=${anchor.sha}, score=${anchor.score}, eval=${anchor.eval_s}s, ${anchor.code_kb}KB${tail})`,
+      };
+    };
     const anchorShas = anchors.map(anchor => String(anchor.sha ?? "")).filter(sha => sha.length >= 7);
     const recentPrefixes = candidateIds.slice(-8).map(id => id.slice(0, 8));
     const shaPrefixes = [...new Set([...anchorShas, ...recentPrefixes])].filter(prefix => /^[0-9a-f]{7,8}$/.test(prefix));
@@ -310,6 +328,19 @@ export class FrontierPiAdapter implements DomainAdapter {
       allowConsult: (latest.enable_consult ?? this.config.enable_consult) !== false,
     };
     return brief;
+  }
+  trialMode(component: { kind: string; name: string; body: string }): "exploit" | "explore" | undefined {
+    if (component.kind !== "orchestration") return undefined;
+    try {
+      const parsed = JSON.parse(component.body) as Record<string, any>;
+      const controls = (parsed?.policy?.controls ?? parsed?.controls ?? parsed) as Record<string, any> | undefined;
+      if (!controls || typeof controls !== "object") return undefined;
+      if (controls.phase === "EXPLORE" || controls.phase === "REFRAME") return "explore";
+      if (typeof controls.parentSelection === "string" && controls.parentSelection.trim() && controls.parentSelection.trim() !== "best") {
+        return "explore";
+      }
+    } catch { /* non-JSON orchestration */ }
+    return undefined;
   }
   validateCandidate(candidate: PublishCandidate) { return validateFrontierCheckerCandidate(candidate); }
   private readWorkspaceTarget(): string {

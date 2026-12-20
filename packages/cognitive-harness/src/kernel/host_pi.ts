@@ -85,7 +85,8 @@ export function pageProcessEvidence(filtered: any[], args: Record<string, any>, 
         const next = args.from_tail === true ? (index > 0 ? offset + 1 : null) : (index + 1 < filtered.length ? index + 1 : null);
         reply = { total: filtered.length, returned: 1, next_offset: next,
           records: [{ truncated: true, record_sha256: hash, record_chars: serialized.length,
-            record_offset: index, char_offset: charOffset, json_fragment: serialized.slice(charOffset, nextChar) }],
+            record_offset: index, char_offset: charOffset, json_fragment: serialized.slice(charOffset, nextChar),
+            ...(nextChar < serialized.length ? { warning: "INCOMPLETE_FRAGMENT: call recovery with record_char_offset before drawing conclusions" } : {}) }],
           recovery: nextChar < serialized.length ? { source: args.source, event_type: args.event_type, actor: args.actor,
             input_sequence: args.input_sequence, workflow_call: args.workflow_call, op_index: args.op_index,
             run_id: args.run_id, process_instance: args.process_instance,
@@ -335,6 +336,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ...(baseAdapter.objectiveContext ? { objectiveContext: () => baseAdapter.objectiveContext!() } : {}),
     ...(baseAdapter.reviewBrief
       ? { reviewBrief: (track: "engineering_l1_l3" | "strategy_l4_l5") => baseAdapter.reviewBrief!(track) }
+      : {}),
+    ...(baseAdapter.trialMode
+      ? { trialMode: (c: { kind: string; name: string; body: string }) => baseAdapter.trialMode!(c) }
       : {}),
     ...(baseAdapter.validateCandidate
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
@@ -647,7 +651,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let selfHarnessSkips: SelfHarnessSkip[] = [];
   const foldedToolCallIds = new Set<string>();
   const intraFoldEnabled = options.intraEpisodeToolFold?.enabled !== false;
-  const intraFoldKeepRecent = Math.max(1, Math.floor(options.intraEpisodeToolFold?.keepRecent ?? 4));
+  const intraFoldKeepRecent = Math.max(1, Math.floor(options.intraEpisodeToolFold?.keepRecent ?? 6));
   const intraFoldMinChars = Math.max(200, Math.floor(options.intraEpisodeToolFold?.minChars ?? 1200));
   const intraFoldBatchChars = Math.max(intraFoldMinChars, Math.floor(options.intraEpisodeToolFold?.batchChars ?? 8000));
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
@@ -1300,7 +1304,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       return {
         ...rest,
         ...(argsCompact !== undefined ? { args_summary: argsCompact } : {}),
-        ...(contentText ? { result_preview: compactPreview(contentText, 180) } : {}),
+        ...(contentText ? { result_preview: contentText.length <= 480 ? contentText : `${contentText.slice(0, 220)} ...(${contentText.length} chars)... ${contentText.slice(-220)}` } : {}),
         ...(rawResultBytes > 0 ? { result_bytes: rawResultBytes } : {}),
       };
     };
@@ -1536,7 +1540,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           execute: async (args: Record<string, any>) => {
             try {
               const limit = Math.max(1, Math.min(500, Math.floor(Number(args.max_entries ?? 100))));
-              return result({ files: listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit), truncated: false });
+              const found = listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit + 1);
+              return result({ files: found.slice(0, limit), truncated: found.length > limit });
             } catch (error) { return result(String(error), true); }
           } },
         { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, optional start_line/end_line, truncated when large). You cannot write the workspace or change solver code.",
@@ -1834,6 +1839,38 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         usage: usage ?? {}, ...(incomplete ? { incomplete: true } : {}) }) + "\n", { flag: "a" });
     };
     let usageRecorded = false;
+    const buildConsultBrief = (): string => {
+      const lines: string[] = [];
+      const goal = String(options.adapter.describe().taskPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 220);
+      if (goal) lines.push(`goal: ${goal}`);
+      const brief = (() => {
+        try { return (system.adapter as { reviewBrief?: (track: "strategy_l4_l5") => Record<string, any> }).reviewBrief?.("strategy_l4_l5") ?? {}; }
+        catch { return {}; }
+      })();
+      const bf = brief.budget_facts && typeof brief.budget_facts === "object" ? brief.budget_facts as Record<string, unknown> : undefined;
+      if (bf) {
+        const parts = [
+          bf.iteration !== undefined ? `unit=${bf.iteration}` : "",
+          bf.remaining_units !== undefined ? `rem=${bf.remaining_units}` : "",
+          bf.remaining_wall_s !== undefined ? `wall_s=${bf.remaining_wall_s}` : "",
+          bf.eval_timeout_s !== undefined ? `eval_timeout_s=${bf.eval_timeout_s}` : "",
+        ].filter(Boolean);
+        if (parts.length) lines.push(`budget: ${parts.join(" ")}`);
+      }
+      const anchors = Array.isArray(brief.search_topology?.pareto_anchors) ? brief.search_topology.pareto_anchors.slice(0, 3) : [];
+      if (anchors.length) {
+        lines.push(`anchors: ${anchors.map((a: any) => String(a?.label ?? a)).join("; ")}`);
+      }
+      const ledger = Array.isArray(brief.trajectory_ledger) ? brief.trajectory_ledger.slice(-5).map((l: unknown) => String(l)) : [];
+      if (ledger.length) {
+        lines.push(`recent_trajectory:\n${ledger.join("\n")}`);
+      }
+      const facts = system.facts?.list?.({}) ?? [];
+      const refuted = facts.filter((f: Record<string, any>) => f.kind === "refuted").slice(-3).map((f: Record<string, any>) => String(f.text ?? "").replace(/\s+/g, " ").trim().slice(0, 100)).filter(Boolean);
+      if (refuted.length) lines.push(`refuted: ${refuted.join(" | ")}`);
+      return lines.join("\n").slice(0, 900);
+    };
+    const consultBrief = buildConsultBrief();
     try {
       let answer = "";
       if (verifyEnabled) {
@@ -1873,7 +1910,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           model: ctx.model, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: slicedPrompt,
-          dossier: JSON.stringify({ question }),
+          dossier: JSON.stringify(consultBrief ? { question, context: consultBrief } : { question }),
           tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
           record: item => {
             if (item.type === "usage") {
@@ -1892,7 +1929,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         answer = session.note?.trim() || `consult finished: ${session.decision}`;
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
-          systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
+          systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: consultBrief ? `${question}\n\n[Objective task state]\n${consultBrief}` : question }], timestamp: Date.now() }], tools: [],
         } as any, { signal } as any).result();
         answer = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
         const ok = Boolean(answer) && !["error", "aborted"].includes(reply.stopReason);
@@ -3430,11 +3467,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (!foldedToolCallIds.has(key)) return msg;
       const full = toolText(msg);
       if (full.length <= intraFoldMinChars) return msg;
-      const head = full.slice(0, 300);
-      const tail = full.slice(-400);
+      const headLen = Math.min(500, Math.floor(intraFoldMinChars * 0.4));
+      const tailLen = Math.min(600, Math.floor(intraFoldMinChars * 0.45));
+      const head = full.slice(0, headLen);
+      const tail = full.slice(-tailLen);
       const removed = Math.max(0, full.length - head.length - tail.length);
       if (newlyFoldedKeys.has(key)) batchRemovedChars += removed;
-      const foldedText = `${head}\n... [folded ${removed} chars of older ${String(msg.toolName ?? "tool")} output (${full.length} chars total); re-read file or re-run if full text needed] ...\n${tail}`;
+      const idTag = typeof msg?.toolCallId === "string" && msg.toolCallId ? `, call_id=${msg.toolCallId}` : "";
+      const foldedText = `${head}\n... [folded ${removed} chars of older ${String(msg.toolName ?? "tool")} output (${full.length} chars total${idTag}); re-read file or re-run if full text needed] ...\n${tail}`;
       changed = true;
       if (typeof msg.content === "string") return { ...msg, content: foldedText };
       const nonText = Array.isArray(msg.content) ? msg.content.filter((part: any) => part?.type !== "text") : [];
@@ -3586,8 +3626,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification (bash/powershell) before submission", true);
       }
+      const declaredPrechecks = Array.isArray(activeDeclaredControls?.precheckTools)
+        ? (activeDeclaredControls.precheckTools as unknown[]).flatMap(entry => {
+            if (typeof entry !== "string" || !entry.trim()) return [];
+            const tool = components.current("tool", entry.trim());
+            return tool && eligible(tool) ? [tool] : [];
+          })
+        : [];
       const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
-        ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version))];
+        ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version)),
+        ...declaredPrechecks];
       if (guards.length && !prime[0]) return result("preflight requires P1", true);
       for (const guard of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {
         const current = components.current("tool", guard.name);

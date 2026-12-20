@@ -445,7 +445,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         unknown_duration_tools: unitToolSummary.unknown_duration_tools } : {}),
       tokens_by_actor: tokensByActor,
     }),
-    task_anchor: clip(boundary.task?.prompt ?? "", 300),
+    task_anchor: clip(boundary.task?.prompt ?? "", 800),
     cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,

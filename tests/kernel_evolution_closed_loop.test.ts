@@ -3,9 +3,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { installPiHost, pageProcessEvidence, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 import { runEvolutionSession } from "../packages/cognitive-harness/src/evolution_session.ts";
 import { TrialController } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
+import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -626,4 +627,287 @@ test("kernel_runtime trial activation uses historical best evaluator score rathe
   const trial = (trialState.trials ?? []).find((t: any) => t.name === "l5_best_base");
   assert.ok(trial, `expected trial for l5_best_base, got ${JSON.stringify(trialState)}`);
   assert.equal(trial.baselineScore, 97.7676);
+});
+
+test("runEvolutionSession closes read-only tools including python_inspect on penultimate round and forces finish_evolution on final round after mutation", async () => {
+  const seenToolNames: string[][] = [];
+  let calls = 0;
+  const result = await runEvolutionSession({
+    systemPrompt: "ADAPT",
+    dossier: "review",
+    model: { id: "mock", provider: "mock" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        seenToolNames.push(req.tools.map((t: any) => t.name));
+        calls++;
+        return {
+          result: async () => {
+            if (calls === 1 || calls === 2) {
+              return {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: `r${calls}`, name: "python_inspect", arguments: {} }],
+              };
+            }
+            if (calls === 3) {
+              return {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: "m1", name: "reflect_component", arguments: {} }],
+              };
+            }
+            return {
+              role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+              content: [{ type: "toolCall", id: "f1", name: "finish_evolution", arguments: { decision: "evolved", note: "closed cleanly" } }],
+            };
+          },
+        };
+      },
+    },
+    tools: [
+      { name: "read_process_evidence", description: "read", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "python_inspect", description: "inspect", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "reflect_component", description: "reflect", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "published" }], mutated: true }) },
+    ],
+    maxRounds: 4,
+    record: () => {},
+  });
+  assert.equal(result.decision, "evolved");
+  assert.equal(result.termination_reason, "explicit_finish");
+  assert.equal(seenToolNames.length, 4);
+  assert.ok(seenToolNames[1].includes("python_inspect"));
+  assert.ok(!seenToolNames[2].includes("python_inspect"));
+  assert.ok(!seenToolNames[2].includes("read_process_evidence"));
+  assert.ok(seenToolNames[2].includes("reflect_component"));
+  assert.deepEqual(seenToolNames[3], ["finish_evolution"]);
+});
+
+test("declarative orchestration precheckTools executes probation preflight tool and blocks submission", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-decl-precheck-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, "candidate.py"), "x = 1\n");
+  const { tools } = makeHost({ root, workspaceRoot: ws });
+  const reflect = tools.get("reflect_component");
+
+  const pubGate = await reflect.execute("g1", {
+    op: "define", kind: "tool", name: "block_gate", role: "preflight",
+    body: "def block_gate(args):\n    return {'ok': False, 'reason': 'blocked_by_declared_precheck'}\n",
+  });
+  assert.equal(Boolean(pubGate.isError), false, JSON.stringify(pubGate));
+
+  const pubOrch = await reflect.execute("o1", {
+    op: "define", kind: "orchestration", name: "decl_gate_orch",
+    body: JSON.stringify({ policy: { controls: { precheckTools: ["block_gate"] } } }),
+  });
+  assert.equal(Boolean(pubOrch.isError), false, JSON.stringify(pubOrch));
+
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  assert.equal(sub.isError, true, JSON.stringify(sub));
+  assert.match(String(sub.content?.[0]?.text ?? ""), /blocked_by_declared_precheck/i);
+});
+
+test("explore-track trial does not prematurely roll back on valid score dips below global best, while invalidStreak still rolls back", () => {
+  const store = undefined;
+  const explore = new TrialController({ window: 2, invalidStreak: 2, store });
+  explore.activate({ kind: "orchestration", name: "exp_orch", version: 1, hash: "h1" }, 1, { baselineScore: 97.77, mode: "explore" });
+  explore.record({ unitId: 1, valid: true, failures: 0, score: 91.0, interventions: 1 });
+  const settled = explore.record({ unitId: 2, valid: true, failures: 0, score: 93.5, interventions: 1 });
+  assert.equal(settled.verdict, "inconclusive");
+
+  const inv = new TrialController({ window: 3, invalidStreak: 2, store });
+  inv.activate({ kind: "orchestration", name: "exp_orch2", version: 1, hash: "h2" }, 1, { baselineScore: 97.77, mode: "explore" });
+  inv.record({ unitId: 1, valid: false, failures: 1, interventions: 1 });
+  const invSettled = inv.record({ unitId: 2, valid: false, failures: 1, interventions: 1 });
+  assert.equal(invSettled.verdict, "rolled_back");
+});
+
+test("Pi consult silently receives objective task state without changing caller arguments", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-consult-brief-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools } = makeHost({
+    root,
+    workspaceRoot: ws,
+    consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 2 },
+    adapter: {
+      domainId: "closed_loop_test",
+      describe: () => ({
+        taskPrompt: "optimize runtime objective under 600s cap",
+        nativeTools: [{ name: "submit_candidate" }],
+        unitName: "unit",
+        budgets: {},
+        defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, maxRounds: 6 },
+      }),
+      onInput: (raw: any) => [{ unitId: Number(raw?.iteration ?? 1), actor: "system" as const, kind: "input" as const, payload: { task: raw } }],
+      onReceipt: () => [],
+      closeUnit: () => ({ unitId: 1, valid: true, done: true, failures: 0, provenance: "evaluator" as const, summary: "ok" }),
+      reviewBrief: () => ({
+        budget_facts: { iteration: 4, remaining_units: 6, remaining_wall_s: 1200, eval_timeout_s: 600 },
+        search_topology: { pareto_anchors: [{ label: "it2(sha=1111aaaa, score=96.5, eval=40s, n=2, maxΔ=+1.20)" }] },
+        trajectory_ledger: ["it1 | root | aaaa1111 | valid | 80.5 | 12s", "it2 | it1 | 1111aaaa | valid | 96.5 (+16) | 40s"],
+      }),
+    },
+  });
+
+  const capturedRequests: any[] = [];
+  const ctx = {
+    model: { id: "mock", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        capturedRequests.push(req);
+        return {
+          result: async () => ({
+            role: "assistant", stopReason: "stop", usage: { input: 1, output: 1 },
+            content: [{ type: "text", text: "independent finding" }],
+          }),
+        };
+      },
+    },
+  };
+
+  await tools.get("consult").execute("c1", { question: "why plateau?" }, undefined, undefined, ctx);
+  await tools.get("consult").execute("c2", { question: "verify bottleneck", readonly_verify: true }, undefined, undefined, ctx);
+  assert.equal(capturedRequests.length, 2);
+
+  const plainText = String(capturedRequests[0].messages[0].content[0].text ?? "");
+  assert.match(plainText, /optimize runtime objective under 600s cap/);
+  assert.match(plainText, /eval_timeout_s=600/);
+  assert.match(plainText, /it2\(sha=1111aaaa/);
+  assert.match(plainText, /recent_trajectory:/);
+
+  const verifyDossier = JSON.parse(String(capturedRequests[1].messages[0].content[0].text ?? "{}"));
+  assert.equal(verifyDossier.question, "verify bottleneck");
+  assert.match(String(verifyDossier.context ?? ""), /eval_timeout_s=600/);
+  assert.match(String(verifyDossier.context ?? ""), /it2 \| it1 \| 1111aaaa/);
+});
+
+test("FrontierPiAdapter appends compact branch stats to pareto_anchors labels and classifies explore trialMode", () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-frontier-adapter-"));
+  const statePath = join(root, "state.json");
+  writeFileSync(statePath, JSON.stringify({
+    iteration: 4,
+    iterations: 10,
+    remaining_units: 6,
+    eval_timeout_s: 600,
+    trajectory_rows: [
+      { iter: 1, parent: "root", sha8: "aaaa1111", valid: true, score: 80.5, eval_s: 12 },
+      { iter: 2, parent: "aaaa1111", sha8: "bbbb2222", valid: true, score: 96.5, eval_s: 40 },
+      { iter: 3, parent: "bbbb2222", sha8: "cccc3333", valid: true, score: 97.7, eval_s: 146 },
+      { iter: 4, parent: "bbbb2222", sha8: "dddd4444", valid: true, score: 96.2, eval_s: 180 },
+    ],
+    pareto_anchors: [
+      { iter: 3, sha: "cccc3333", score: 97.7, eval_s: 146, code_kb: 12.0, label: "best_score" },
+      { iter: 2, sha: "bbbb2222", score: 96.5, eval_s: 40, code_kb: 10.0, label: "fast_high_score" },
+    ],
+  }));
+  const adapter = new FrontierPiAdapter({
+    root, output_dir: root, workspace_root: root, target_name: "init.py",
+    task_prompt: "opt", state_file: statePath,
+  } as any);
+  const brief = adapter.reviewBrief("strategy_l4_l5");
+  const anchors = (brief.search_topology as any).pareto_anchors as Array<{ label: string }>;
+  assert.equal(anchors.length, 2);
+  assert.match(anchors[1].label, /n=2, maxΔ=\+1\.20/);
+  assert.doesNotMatch(anchors[0].label, /n=/);
+  assert.equal(adapter.trialMode({ kind: "orchestration", name: "o1", body: JSON.stringify({ policy: { controls: { parentSelection: "diverse" } } }) }), "explore");
+  assert.equal(adapter.trialMode({ kind: "orchestration", name: "o2", body: JSON.stringify({ policy: { controls: { phase: "REFRAME" } } }) }), "explore");
+  assert.equal(adapter.trialMode({ kind: "orchestration", name: "o3", body: JSON.stringify({ policy: { controls: { parentSelection: "best", phase: "EXPLOIT" } } }) }), undefined);
+});
+
+test("list_workspace_files reports accurate truncated flag and pageProcessEvidence warns on incomplete fragments", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-trunc-flags-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, "a.py"), "1\n");
+  writeFileSync(join(ws, "b.py"), "2\n");
+  writeFileSync(join(ws, "c.py"), "3\n");
+  const { tools, commands } = makeHost({ root, workspaceRoot: ws });
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "opt", iteration: 1 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+  const sub1 = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  const sub = { action_id: sub1.details.action_id, status: "rejected", valid: false, episode_complete: true, iteration: 1 };
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: sub }) + "\n");
+  await commands.get("_cognitive_sync").handler("2");
+
+  const listReplies: any[] = [];
+  let round = 0;
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "mock-model", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => ({
+        result: async () => {
+          round++;
+          if (round === 1) {
+            return {
+              role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+              content: [
+                { type: "toolCall", id: "l1", name: "list_workspace_files", arguments: { max_entries: 2 } },
+                { type: "toolCall", id: "l2", name: "list_workspace_files", arguments: { max_entries: 5 } },
+              ],
+            };
+          }
+          for (const msg of req.messages ?? []) {
+            if (msg?.role === "toolResult" && msg.toolName === "list_workspace_files") {
+              listReplies.push(JSON.parse(String(msg.content?.[0]?.text ?? "{}")));
+            }
+          }
+          return {
+            role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+            content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }],
+          };
+        },
+      }),
+    },
+  });
+  assert.equal(listReplies.length, 2);
+  assert.equal(listReplies[0].files.length, 2);
+  assert.equal(listReplies[0].truncated, true);
+  assert.equal(listReplies[1].truncated, false);
+
+  const big = { type: "tool", payload: "z".repeat(6000) };
+  const page = pageProcessEvidence([big], { offset: 0, limit: 10, raw: true }, x => x);
+  assert.ok(JSON.stringify(page).length <= 6000);
+  assert.equal(page.records[0].truncated, true);
+  assert.match(String(page.records[0].warning ?? ""), /INCOMPLETE_FRAGMENT/);
+});
+
+test("runEvolutionSession caps read-only rounds at 4 when maxRounds is 8", async () => {
+  const seenToolNames: string[][] = [];
+  let calls = 0;
+  const result = await runEvolutionSession({
+    systemPrompt: "ADAPT",
+    dossier: "review",
+    model: { id: "mock", provider: "mock" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        seenToolNames.push(req.tools.map((t: any) => t.name));
+        calls++;
+        return {
+          result: async () => calls <= 4
+            ? {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: `r${calls}`, name: "read_process_evidence", arguments: {} }],
+              }
+            : {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: "f1", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }],
+              },
+        };
+      },
+    },
+    tools: [
+      { name: "read_process_evidence", description: "read", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "python_inspect", description: "inspect", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "reflect_component", description: "reflect", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+    ],
+    maxRounds: 8,
+    record: () => {},
+  });
+  assert.equal(result.decision, "no_change");
+  assert.equal(seenToolNames.length, 5);
+  assert.ok(seenToolNames[3].includes("read_process_evidence"));
+  assert.ok(!seenToolNames[4].includes("read_process_evidence"));
+  assert.ok(!seenToolNames[4].includes("python_inspect"));
+  assert.ok(seenToolNames[4].includes("reflect_component"));
 });

@@ -20,6 +20,8 @@ export interface DomainAdapter {
   evolutionBaseline?(): Record<string, unknown>;
   /** Optional compact track-specific briefing facts supplied by the domain adapter. */
   reviewBrief?(track: "engineering_l1_l3" | "strategy_l4_l5"): Record<string, unknown>;
+  /** Optional trial evaluation mode hint ("explore" avoids premature rollback on dips below global best). */
+  trialMode?(component: { kind: string; name: string; body: string }): "exploit" | "explore" | undefined;
   validateCandidate?(candidate: PublishCandidate, log: EventLog): { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }>;
   /** Process execution policy for run_process actions; omitted means the kernel default
    *  (/usr/bin/g++ plus direct /scratch programs, 4000 ms per-action timeout cap). */

@@ -3,7 +3,7 @@ import type { Component, LayeredComponents } from "../arc_layered_components.ts"
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
 export type TrialTrack = "tool" | "orchestration" | "prompt" | "other";
 export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; baselineScore?: number; componentFailures?: number; authoritative?: boolean; interventions?: number };
-export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[]; advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention" };
+export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; mode?: "exploit" | "explore"; deltas: TrialOutcome[]; advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention" };
 
 export function trialTrackOf(kind: Component["kind"]): TrialTrack {
   if (kind === "tool") return "tool";
@@ -18,12 +18,12 @@ export class TrialController {
   private readonly unused = new Map<string, number>();
   constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents;
     advisoryOnly?: boolean } = {}) {}
-  activate(ref: Ref, _unitId: number, options: { baselineScore?: number } = {}): TrialState {
+  activate(ref: Ref, _unitId: number, options: { baselineScore?: number; mode?: "exploit" | "explore" } = {}): TrialState {
     const track = trialTrackOf(ref.kind);
     const existing = this.slots.get(track);
     const superseded = existing && existing.status === "trial" ? { ...existing, status: "superseded" as const } : undefined;
     if (superseded) this.options.store?.updateLineageVerdict(superseded.kind, superseded.name, superseded.version, "superseded");
-    const next = { ...ref, status: "trial" as const, remaining: this.options.window ?? 3, invalidStreak: 0, baselineScore: options.baselineScore, deltas: [] };
+    const next = { ...ref, status: "trial" as const, remaining: this.options.window ?? 3, invalidStreak: 0, baselineScore: options.baselineScore, ...(options.mode ? { mode: options.mode } : {}), deltas: [] };
     this.slots.set(track, next);
     this.lastTrack = track;
     this.options.store?.updateLineageVerdict(next.kind, next.name, next.version, "trial");
@@ -87,7 +87,7 @@ export class TrialController {
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
     const verdict: TrialState["status"] | undefined = this.options.advisoryOnly
       ? trial.remaining <= 0 ? "inconclusive" : undefined
-      : shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
+      : shouldRollback || (trial.remaining <= 0 && regressed && trial.mode !== "explore") ? "rolled_back" : trial.remaining <= 0
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
         && (trial.baselineScore === undefined && gains.length === 0
           || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))

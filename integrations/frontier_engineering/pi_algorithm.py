@@ -520,7 +520,49 @@ class CognitivePiAlgorithm(Algorithm):
                     raw = None
                 if isinstance(raw, (int, float)) and raw > 0:
                     return float(raw)
-        for env_key in ("FRONTIER_EVAL_TIMEOUT_S", "EVAL_TIMEOUT_S"):
+        for env_key in ("FRONTIER_EVAL_EVALUATOR_TIMEOUT_S", "FRONTIER_EVAL_TIMEOUT_S", "EVAL_TIMEOUT_S"):
+            raw_env = os.environ.get(env_key)
+            if raw_env:
+                try:
+                    val = float(raw_env)
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+        return None
+
+    def _candidate_timeout_seconds(self) -> float | None:
+        cfg = getattr(self, "cfg", None)
+        containers: list[Any] = []
+        for section in ("task", "algorithm"):
+            if cfg is None:
+                continue
+            try:
+                value = cfg.get(section) if isinstance(cfg, dict) else getattr(cfg, section, None)
+            except (AttributeError, KeyError):
+                value = None
+            if value is not None:
+                containers.append(value)
+        for container in containers:
+            for key in ("candidate_timeout_s", "per_instance_timeout_s"):
+                try:
+                    raw = container.get(key) if isinstance(container, dict) else getattr(container, key, None)
+                except (AttributeError, KeyError):
+                    raw = None
+                if isinstance(raw, (int, float)) and raw > 0:
+                    return float(raw)
+        for env_key in ("FRONTIER_CANDIDATE_TIMEOUT_S", "CANDIDATE_TIMEOUT_S"):
+            raw_env = os.environ.get(env_key)
+            if raw_env:
+                try:
+                    val = float(raw_env)
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+        for env_key in sorted(os.environ):
+            if not env_key.endswith("_CANDIDATE_TIMEOUT_S"):
+                continue
             raw_env = os.environ.get(env_key)
             if raw_env:
                 try:
@@ -717,6 +759,7 @@ class CognitivePiAlgorithm(Algorithm):
         except OSError:
             target_sha = ""
         eval_timeout = self._eval_timeout_seconds()
+        candidate_timeout = self._candidate_timeout_seconds()
         snapshot = {
             "iteration": iteration,
             "iterations": iterations,
@@ -728,6 +771,7 @@ class CognitivePiAlgorithm(Algorithm):
             "frontier_engineering_root": os.environ.get("FRONTIER_ENGINEERING_ROOT") or None,
             **hw,
             **({"eval_timeout_s": eval_timeout} if eval_timeout is not None else {}),
+            **({"candidate_timeout_s": candidate_timeout} if candidate_timeout is not None else {}),
             "best_score": status.get("best_score"),
             "no_progress_streak": status.get("no_progress_streak", 0),
             "evaluated": status.get("evaluated", 0),

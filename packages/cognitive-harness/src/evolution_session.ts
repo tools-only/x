@@ -93,12 +93,14 @@ export async function runEvolutionSession(options: {
   let terminationReason: EvolutionTerminationReason = "round_budget";
   let note = "";
   let nextExperiment: PinnedExperimentInput | undefined;
-  const READ_ONLY_ADAPT_TOOLS = new Set(["read_process_evidence", "read_workspace_file", "list_workspace_files", "read_component", "search_components"]);
+  const READ_ONLY_ADAPT_TOOLS = new Set(["read_process_evidence", "read_workspace_file", "list_workspace_files", "read_component", "search_components", "python_inspect"]);
+  const isAdapt = options.tools.some(t => t.name === "reflect_component");
+  const readOnlyCutoff = options.maxRounds >= 6 ? Math.min(4, options.maxRounds - 2) : options.maxRounds >= 3 ? options.maxRounds - 2 : options.maxRounds - 1;
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
-      const isFinalRound = options.maxRounds > 1 && spent >= options.maxRounds - 1
-        && options.tools.some(t => t.name === "reflect_component");
-      const roundTools = isFinalRound ? options.tools.filter(t => !READ_ONLY_ADAPT_TOOLS.has(t.name)) : options.tools;
+      const stripReadOnly = isAdapt && options.maxRounds >= 2 && spent >= readOnlyCutoff;
+      const finishOnly = isAdapt && options.maxRounds >= 3 && spent >= options.maxRounds - 1 && mutations.length > 0;
+      const roundTools = finishOnly ? [] : stripReadOnly ? options.tools.filter(t => !READ_ONLY_ADAPT_TOOLS.has(t.name)) : options.tools;
       const reply: any = await deadline.run(() => {
         const request = {
         systemPrompt: options.systemPrompt,
@@ -183,16 +185,30 @@ export async function runEvolutionSession(options: {
       if (options.maxRounds > 0) {
         const remaining = options.maxRounds - nextSpent;
         const lastMsg = messages.at(-1);
-        if (remaining > 0 && remaining <= 2 && lastMsg?.role === "toolResult" && Array.isArray(lastMsg.content)) {
-          lastMsg.content = [
-            ...lastMsg.content,
-            {
-              type: "text",
-              text: remaining === 1
-                ? `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; publish via reflect_component if needed, then call finish_evolution after all other tool calls in the same reply; publishing alone leaves the review incomplete]`
-                : `\n[adapt_budget: ${remaining}/${options.maxRounds} rounds left; wrap up evidence reads and act or call finish_evolution]`,
-            },
-          ];
+        if (remaining > 0 && lastMsg?.role === "toolResult" && Array.isArray(lastMsg.content)) {
+          if (remaining <= 2) {
+            lastMsg.content = [
+              ...lastMsg.content,
+              {
+                type: "text",
+                text: remaining === 1
+                  ? (mutations.length > 0 && isAdapt && options.maxRounds >= 3
+                      ? `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; call finish_evolution now with your concise summary note and optional next_experiment]`
+                      : `\n[adapt_budget: FINAL round (${options.maxRounds}/${options.maxRounds}) next; publish via reflect_component if needed, then call finish_evolution after all other tool calls in the same reply; publishing alone leaves the review incomplete]`)
+                  : (isAdapt && options.maxRounds >= 3
+                      ? `\n[adapt_budget: 2/${options.maxRounds} rounds left; read-only tools close next round — publish/act next, then call finish_evolution on the final round]`
+                      : `\n[adapt_budget: ${remaining}/${options.maxRounds} rounds left; wrap up evidence reads and act or call finish_evolution]`),
+              },
+            ];
+          } else if (isAdapt && nextSpent === readOnlyCutoff) {
+            lastMsg.content = [
+              ...lastMsg.content,
+              {
+                type: "text",
+                text: `\n[adapt_budget: read-only inspection tools close next round (${remaining}/${options.maxRounds} rounds left); act via reflect_component/review_finding or call finish_evolution]`,
+              },
+            ];
+          }
         }
       }
       if (formatOnly && graced < grace) {
