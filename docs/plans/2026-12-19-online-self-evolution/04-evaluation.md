@@ -626,3 +626,7 @@ fast14主51ddd69/Linux b136047af855c8bde60590c216534cfd7573535c，manifest 32324
 
 ### fast16下游使用反证与Python调用契约澄清
 实施依据：fast16真实工具sr_load_data v1因ndarray无法JSON序列化失败；工程审阅自行发布v2，第三题call_7e1c2edc06534c3cae3fcf8c成功，但随后call_122e2a504f45413fb9dbf60c又通过genfromtxt重读CSV。成功调用不等于替代工作。现有pythonBindings已把当前工具绑定到Python变量空间，而工具说明仅描述native调用与文件import。窄修仅明确现有value = tool_name({...})调用和返回值保留方式，以及native调用不自动赋Python变量；不新增缓存、权限、工具、方法或强制调用。预测后续Agent可自主选择在Python内组合工具并消费返回值；再次重复加载或不使用均保留，不能声称行为改善。当前fast16不热改，新批次保持其余条件；真实研究协同及完整方法闭环仍待证。现有workspace_tool_bridge检查6通过、2平台跳过，证明绑定与持久状态功能，不证明真实采用。
+
+### fast16终态与fast17冻结
+fast16主fc0bb51/Linux e36d01c，manifest 937bdf8d6def07b4b56e3e053fec59c0d91228adf1fd4f0ab369b360e827d156，/opt/v015/fast-diagnostic-16。AZ glm-5.3-flash low，71请求、0在途，单调1097.282秒，closeout_reserve_before_input正常收尾，3提交NMSE 1.1553991800690042e-32、1.3440591737676336e-07、1.2357159018050843e-11。Python33、sr_load_data2（v1失败/v2成功）、sr_evaluate1；无consult/Workflow。第三题实际扩展搜索并进行非线性拟合，与v3方法记忆方向一致，但不证明因果收益或可执行方法闭环。v4记忆修订没有后继输入。v2载入成功后仍重读CSV，明确不算完成替代。四层：局部功能通过；完整三贡献链未验证；局部自主修订有证，完整自主采用未通过；净收益未验证。美元未知。
+fast17冻结主695a49c/Linux abe74a69df0e02c55dee02a057a64bf89cdafa67，manifest 1962732c80ce294c16effc770a85d81aebea0ec128453d639cf7022b53faebd4。source/runtime25，01:25:11+08冻结，01:45:11截止，6单元/100请求/1200秒，同seed/provider/诊断调度，仅明确既有Python绑定调用方式。单独Session，不拼接fast16工具版本，不声明普通U。
