@@ -1866,7 +1866,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     mounted.add(name);
     pi.registerTool({
       name, label: name, executionMode: "sequential",
-      description: `Agent-authored Python tool ${name}(args). Takes one JSON object and returns a JSON-compatible value.`,
+      description: `Agent-authored Python tool ${name}(args). Takes one JSON object and returns a JSON-compatible value. When the python tool is available, the same active function is bound there: assign value = ${name}({...}) to use its result in subsequent computation without copying native-tool output.`,
       parameters: Type.Object({ args: Type.Record(Type.String(), Type.Any()) }),
       async execute(_id, args, signal) {
         let item: ReturnType<typeof components.current> | undefined;
@@ -1896,7 +1896,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   for (const item of components.list("tool")) mountTool(item.name);
 
   pythonTool = { name: "python", label: "python", executionMode: "sequential",
-    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. A `@tool` function publishes a reusable versioned tool that is mounted as a native callable tool and mirrored to `.harness_tools/<name>.py` for `import` in bash/python.",
+    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. Active published tools are bound as Python functions: value = tool_name({...}) retains their return value for computation in this and later cells; native tool calls do not assign a Python variable. A `@tool` function publishes a reusable versioned tool that is mounted as a native callable tool and mirrored to `.harness_tools/<name>.py` for `import` in bash/python.",
     parameters: Type.Object({ code: Type.String() }),
     async execute(_id, args, signal) {
       try {

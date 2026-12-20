@@ -623,3 +623,6 @@ fast14主51ddd69/Linux b136047af855c8bde60590c216534cfd7573535c，manifest 32324
 ### fast15终态及连接等待修复预测
 主5fa1abc/Linux8934bab，manifest 6377d4e0ddec74a3d5e81b3860117b331c39ee5eaf85bbb088b4d6a31e891dbe，/opt/v015/fast-diagnostic-15。AZ glm-5.3-flash low；adapt_2 deadline异常，单调1128.723秒，30请求准入、1在途未知。两提交NMSE1.1553991800690042e-32、8.044384492572247e-05；memory sr_env_notes v1，11次Python、1次既有sr_evaluate，无consult/可执行方法闭环。真实审阅请求已含task_execution：首题520.579秒/10请求；功能与曝光确认，未证明行为收益。Node23/23、Python协议3/3、真实Pi+脚本provider隔离smoke1/1通过。
 进一步诊断：forwarded-requests多次transport_open_error/TimeoutError；TCP/TLS无认证探针6次中1次5秒超时，另5次0.65–1.82秒完成。120秒统一socket timeout令建连失败耗尽短实验，而请求额度尚余70。窄修新增可选connect_timeout，仅V015设置10秒，建连后恢复120秒响应timeout；默认其他调用不变，不增加内部重发，不禁用TLS校验，不替换provider。预测连接失败可更快由原有Pi/ADAPT有限恢复处理，留出方法复用观察窗口；如果仍无自主执行/研究则如实不通过。fast16保持任务、seed、模型、提示、100请求/1200秒，只改变连接等待；原批不修改。
+
+### fast16下游使用反证与Python调用契约澄清
+实施依据：fast16真实工具sr_load_data v1因ndarray无法JSON序列化失败；工程审阅自行发布v2，第三题call_7e1c2edc06534c3cae3fcf8c成功，但随后call_122e2a504f45413fb9dbf60c又通过genfromtxt重读CSV。成功调用不等于替代工作。现有pythonBindings已把当前工具绑定到Python变量空间，而工具说明仅描述native调用与文件import。窄修仅明确现有value = tool_name({...})调用和返回值保留方式，以及native调用不自动赋Python变量；不新增缓存、权限、工具、方法或强制调用。预测后续Agent可自主选择在Python内组合工具并消费返回值；再次重复加载或不使用均保留，不能声称行为改善。当前fast16不热改，新批次保持其余条件；真实研究协同及完整方法闭环仍待证。现有workspace_tool_bridge检查6通过、2平台跳过，证明绑定与持久状态功能，不证明真实采用。
