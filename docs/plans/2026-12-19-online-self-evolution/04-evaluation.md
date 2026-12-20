@@ -642,3 +642,6 @@ fast17主695a49c/Linux abe74a69，manifest 1962732c80ce294c16effc770a85d81aebea0
 fast18主915f1cb/Linux13eb8a1，manifest b86747c208432b6205bce76fadd6714cd02ab60d17ee4c83dd8927b2780efe7e。72准入、0在途，单调1127.186秒，task_3等待超时（45秒收尾保留），内部退出1。两提交NMSE0、4.525039443156513e-14；Python40、read_component1、sr_fit2，无consult/Workflow。sr_fit v1/v2/v3均在boundary4发布，不能称为执行反证后的跨边界修订。input5实际read_component读到v3；process-evidence第166/169行两次成功调用同v3（call_884571cbcafa46d8adf3856a、call_ea387d6e95f348abafd63313），训练NMSE0.04284328265185039和0.010964235004284333。随后继续临时Python搜索，第三题未提交，方法反馈未进入后继ADAPT。当前L1有证，完整方法修订、研究协同和净收益未通过。源码访问改用read_component是观察到的行为，单次不能归因于描述修复。美元未知。
 fast19预测：沿用fast18同源码/任务/seed/模型/调度，仅扩展预注册资源窗口至2400秒/200父子请求、6单元，使第三题之后有修订和再次执行机会。用户已明确允许调高请求阈值且取消金额上限。额外资源是本批诊断变量，不能与旧批作等预算收益比较；不强制提交/研究/修订，不继承旧方法。如果仍未形成闭环，则窗口不足不是充分解释，保留零研究及临时搜索替代证据。不得将扩大窗口当作工程或自主性成功。
 fast19冻结manifest 609467f13d4a58b97026ebb78f3f32064282730132395951875f37006767b7fa，02:04:34+08至02:44:34，主915f1cb/Linux13eb8a1，同source/runtime26，独立空Session。
+
+### fast19运行中：条件阶段语义修复预测
+fast19再次发布skill/sr_search_method when=phase==TASK，实际世界状态为EXPLORE，正文不通过条件装配；v1曾被主动read_component恢复，不能称完全不可达。现有说明只写phase==<NAME>，未区分任务策略phase与TASK/ADAPT执行模式。仅澄清此通用接口语义，默认EXPLORE、实际值见WorldState，TASK/ADAPT并非自动phase切换；不自动改条件、不强制always或读取、不改权限。预测新作者能避免将执行模式误作策略条件；即使正确曝光仍不调用，保留零采用。常驻新增约40英文词，无新增决策/调用；原fast19快照保持不变。此修复仅解决条件解释，不能解释零研究或替代可执行方法闭环。
