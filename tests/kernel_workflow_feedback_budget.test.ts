@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCompactDossier, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
 function fixture(track: Track, events: Record<string, any>[]) {
@@ -14,6 +14,39 @@ function fixture(track: Track, events: Record<string, any>[]) {
     root: ".", records: () => [],
   };
 }
+test("M1: both ADAPT tracks share recent plan, submitter and receipt facts without semantic verdicts", () => {
+  const outcomes = [
+    { id: "old", status: "resolved", test: "old" },
+    { id: "skipped", status: "resolved", test: "reduce budget", submitted_hypothesis: "skipped; budget unchanged", receipt_status: "executed", valid: true },
+    { id: "different", status: "resolved", test: "fit constants", submitted_hypothesis: "different experiment", receipt_status: "executed", score: 3 },
+    { id: "legacy", status: "resolved" },
+    { id: "expired", status: "expired", test: '"\\\n'.repeat(200), submitted_hypothesis: "duplicate ".repeat(100) },
+  ];
+  const projected: any[] = [];
+  const before = JSON.stringify(outcomes);
+  for (const track of tracks) {
+    const input = { ...fixture(track, []), experimentOutcomes: outcomes };
+    const output = buildCompactDossier(input);
+    assert.ok(output.length <= COMPACT_DOSSIER_LIMITS[track]);
+    const dossier = JSON.parse(output);
+    const rows = track === "engineering_l1_l3" ? dossier.recent_experiments : dossier.l4_and_continuity.recent_experiments;
+    assert.deepEqual(rows, outcomes.slice(-4).map(formatExperimentOutcome));
+    assert.equal(rows.length, 4);
+    assert.match(rows[0], /submitter:skipped; budget unchanged/);
+    assert.match(rows[1], /submitter:different experiment/);
+    assert.match(rows[2], /execution unconfirmed/);
+    assert.match(rows[3], /…/);
+    assert.match(dossier.experiment_facts, /resolved=settled only/);
+    assert.match(dossier.experiment_facts, /receipt=submission status, not evidence that plan ran or hypothesis held/);
+    projected.push(rows);
+    const empty = JSON.parse(buildCompactDossier(fixture(track, [])));
+    assert.equal(empty.experiment_facts, undefined, "no experiments adds no reminder");
+    assert.equal(empty.recent_experiments, undefined);
+  }
+  assert.deepEqual(projected[0], projected[1]);
+  assert.equal(JSON.stringify(outcomes), before);
+});
+
 function step(overrides: Record<string, any> = {}) {
   return { type: "workflow_solve_step", sequence: 4, input_sequence: 3, workflow_call: 2,
     run_id: "fixture", process_instance: "12345678-1234-1234-1234-123456789abc",

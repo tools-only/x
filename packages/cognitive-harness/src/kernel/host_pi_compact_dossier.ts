@@ -363,7 +363,11 @@ export function buildCompactDossier(input: Record<string, any>): string {
       schedule: schedule ? clip(`${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}`, 240) : undefined,
     });
   })();
+  const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
+    ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
+    : undefined;
   const shared: Record<string, unknown> = {
+    experiment_facts: recentExperiments ? "resolved=settled only; plan=proposed test; submitter=verbatim self-report (possibly clipped); receipt=submission status, not evidence that plan ran or hypothesis held" : undefined,
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
     kernel_cadence: boundary.cadenceSnapshot,
@@ -433,6 +437,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       ...shared,
       latest_receipt: latestReceipt,
       pinned_experiment: compactPinned,
+      recent_experiments: recentExperiments,
       unit_friction: omitEmpty({
         tool_totals: unitToolSummary && unitToolSummary.calls ? unitToolSummary.by_tool.map((entry: Record<string, any>) => `${entry.tool}:${entry.calls}${entry.failures ? `(${entry.failures}fail)` : ""}`).join(" ") : friction.tool_totals,
         repeated_ops: friction.repeated_ops,
@@ -491,9 +496,6 @@ export function buildCompactDossier(input: Record<string, any>): string {
           test: clip(input.pinnedExperiment.test, 140),
           expected: clip(input.pinnedExperiment.expected, 100),
         })
-      : undefined;
-    const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
-      ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
       : undefined;
     dossier = {
       ...shared,
