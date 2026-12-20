@@ -154,6 +154,8 @@ export type PiHostOptions = {
   /** Local public-request evidence only. Does not alter provider payloads or agent inputs. */
   experimentAudit?: boolean;
   experimentRunId?: string;
+  /** Trusted host callback; never exposes the source file to the task agent. */
+  publicBudget?: () => { source: "proxy_admission"; remainingModelCalls: number; totalModelCalls: number; admittedModelCalls: number; rejectedModelCalls: number; inflightModelCalls: number; wallSecondsRemaining: number; sampledAt: number; snapshotScope: string; nextRequestIncluded: false } | null;
   /** Optional per-track review prompts keyed by reflect track. */
   reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
   scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
@@ -593,6 +595,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
+  const globalBudgetLine = () => {
+    const snapshot = options.publicBudget?.();
+    if (!snapshot || snapshot.source !== "proxy_admission") return "Global request budget: unknown (no authoritative admission snapshot)";
+    return `Global request budget: model_calls_left=${snapshot.remainingModelCalls}; admitted=${snapshot.admittedModelCalls}/${snapshot.totalModelCalls}; inflight=${snapshot.inflightModelCalls}; rejected=${snapshot.rejectedModelCalls}; wall_left_s=${snapshot.wallSecondsRemaining}; sampled_at_unix_ms=${snapshot.sampledAt}; next_request_included=${snapshot.nextRequestIncluded}; ${snapshot.snapshotScope}`;
+  };
   const unitEconomicsLine = () => {
     const status = system.control.scientificControlStatus();
     const lastReceipt = publicReceipts.at(-1) as { elapsed_ms?: number; elapsed_s?: number; metrics?: { elapsed_s?: number } } | undefined;
@@ -603,16 +610,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const unitLimit = effectiveMaxToolCalls();
     const remaining = unitLimit === undefined ? "unbounded"
       : `${Math.max(0, unitLimit - toolCallsThisUnit)}/${unitLimit}`;
-    const modelLeft = status.budgets.maxModelCalls === undefined ? "unbounded"
+    const modelLeft = options.publicBudget ? "see authoritative snapshot" : status.budgets.maxModelCalls === undefined ? "unbounded"
       : String(Math.max(0, status.budgets.maxModelCalls - status.modelCalls));
-    const wallLeft = status.budgets.maxWallMs === undefined ? "unbounded"
+    const wallLeft = options.publicBudget ? "see authoritative snapshot" : status.budgets.maxWallMs === undefined ? "unbounded"
       : String(Math.max(0, Math.ceil((status.budgets.maxWallMs - status.elapsedMs) / 1000)));
     const pending = [...runningTools.values()].filter(call => call.task && call.inputSequence === lastTaskSequence).length;
     const waits = summarizeToolWaits(unitToolWaits, pending);
     const lastTool = waits.last_tool ? `${waits.last_tool.tool}:${waits.last_tool.elapsed_s}` : "unknown";
     return ["[Unit Economics]",
       `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`,
-      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`].join("\n");
+      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`,
+      ...(options.publicBudget ? [globalBudgetLine()] : [])].join("\n");
   };
   const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
     const target = guardRead(rawPath);
@@ -1438,7 +1446,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...captured,
             }) + "\n", { flag: "a", mode: 0o600 });
           },
-          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+          get systemPrompt() { return passPrompt + (options.publicBudget ? `\n${globalBudgetLine()}` : ""); }, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
@@ -2224,7 +2232,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ? String((settledReceipt as { hypothesis?: string }).hypothesis).slice(0, 120) : undefined;
             const diag = typeof (settledReceipt as { diagnostic?: unknown }).diagnostic === "string"
               ? String((settledReceipt as { diagnostic?: string }).diagnostic).slice(0, 180) : undefined;
-            const improved = Boolean((settledReceipt as { improved?: unknown }).improved);
+            const improved = settledReceipt.progress_comparable === false ? null : Boolean((settledReceipt as { improved?: unknown }).improved);
             appendExperimentOutcome({
               id: activePin.id,
               pinned_at_boundary: activePin.pinned_at_boundary,
@@ -2238,6 +2246,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               valid: settlement.valid,
               score,
               improved,
+              ...(settledReceipt.progress_comparable === false ? { progress_comparable: false } : {}),
               ...(evalS !== undefined ? { eval_s: evalS } : {}),
               ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
               ...(diag ? { diagnostic: diag } : {}),
@@ -2372,13 +2381,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           // Prefer the receipt's own `improved` verdict when it carries one:
           // a plain score comparison treats the first executed candidate as "improved" even when
           // it only matched the baseline, which would swallow the first no_progress event.
-          const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
+          const progressComparable = receipt.progress_comparable !== false;
+          const verdictImproved = progressComparable && (typeof (receipt as { improved?: unknown }).improved === "boolean"
             ? (receipt as { improved?: boolean }).improved === true
-            : score !== undefined && (previousBest === undefined || score > previousBest);
+            : score !== undefined && (previousBest === undefined || score > previousBest));
           const improved = settlement.valid && verdictImproved;
           noProgressStreak = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
             ? Math.floor(receiptStreak)
-            : improved ? 0 : noProgressStreak + 1;
+            : !progressComparable || improved ? 0 : noProgressStreak + 1;
           if (defaultEvo?.mode === "on_events") {
             const onEvents = (defaultEvo.onEvents ?? DEFAULT_ON_EVENTS) as readonly string[];
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
@@ -2394,7 +2404,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...(improved && onEvents.includes("improved") ? ["improved"] : []),
               ...(milestoneDue ? ["milestone"] : []),
             ];
-            const noProgressSignal = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
+            const noProgressSignal = progressComparable && !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
             defaultEvolutionEvents = [...immediateSignals, ...(noProgressSignal ? ["no_progress"] : [])];
           } else {
@@ -2404,6 +2414,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             try {
               let wfEvolve = false;
               const wfRes = await system.runWorkflow("afterSettle", {
+                noProgressStreak,
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
@@ -2663,7 +2674,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. "
+      + "Executable format // workflow-ts-v1 exports optional async solveStep(ctx) at new input and/or async afterSettle(outcome, ctx) after settlement. No runtime imports or host objects. ctx.state(), components(kind?,filter?), matched('skill'|'prompt') inspect public state. await ctx.runTool(name,args?) returns {ok:true,value} or {ok:false,error}; await ctx.runAgent(name,{question,...}) consults; await ctx.evolve(options?) requests review. await ctx.step({skills?,prompts?,memories?,tools?,phase?,feedback?,instruction?}) prepares materials for the next TASK request, not a model step. ctx.submit(payload) defers to native submission; it does not submit a task action. Validated immediately, active next input; retire resumes defaults; restore selects a saved version for the next activation boundary. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -2877,7 +2889,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("before_agent_start", async (event, ctx) => {
     consultContext = ctx;
     const active = components.list();
-    const ws = system.worldState();
+    const ws = system.worldState({ noProgressStreak });
     const matchedSkills = system.matchedComponents("skill", ws);
     const matchedPrompts = system.matchedComponents("prompt", ws);
     const matchedIds = new Set([...matchedSkills, ...matchedPrompts].map(item => `${item.kind}/${item.name}`));
