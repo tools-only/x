@@ -847,7 +847,8 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
             ] }) };
           }
           return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
-            { type: "toolCall", id: "p1-fin", name: "finish_evolution", arguments: { decision: "evolved", note: "pass1 L3 skill" } },
+            { type: "toolCall", id: "p1-fin", name: "finish_evolution", arguments: { decision: "evolved", note: "pass1 L3 skill",
+              next_experiment: { hypothesis: "probe distinguishes alternatives", test: "apply quick_probe_skill", expected: "record discriminator", falsifier: "same output for alternatives", ttl: 2 } } },
           ] }) };
         }
         if (toolCalls === 0) {
@@ -870,6 +871,10 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   assert.deepEqual(passDossiers[0].trigger_signals, ["milestone"]);
   assert.equal(passDossiers[0].kernel_cadence.units_since_strategy_review, 8);
   assert.equal(passDossiers[1].reflect_track, "strategy_l4_l5");
+  assert.deepEqual(passDossiers[1].pass1_handoff.proposed_next_experiment, {
+    hypothesis: "probe distinguishes alternatives", test: "apply quick_probe_skill",
+    expected: "record discriminator", falsifier: "same output for alternatives", ttl: 2,
+  });
   assert.deepEqual(passDossiers[1].trigger_signals, ["strategy_l4_l5_overdue"]);
   const latestDual = JSON.parse(readFileSync(join(rootA, "evolution-latest.json"), "utf8"));
   assert.equal(latestDual.decision, "evolved");

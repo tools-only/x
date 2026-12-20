@@ -1258,6 +1258,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       reflect_track: string;
       decision: string;
       note: string;
+      proposed_next_experiment?: PinnedExperimentInput;
       changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
     };
     const buildDossier = (
@@ -1584,6 +1585,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         decision: pass1.changedComponents.length > 0 ? "evolved" : pass1.review.decision,
         note: pass1.review.note,
         changed_components: pass1.changedComponents,
+        ...(pass1.review.next_experiment ? { proposed_next_experiment: pass1.review.next_experiment } : {}),
       };
       const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
       applyPinnedExperiment(pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
