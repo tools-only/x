@@ -727,3 +727,10 @@ fast28主2d5741e/Linux7c5a7e6，manifest027aa57ca1202d38940fbbac5d2902aa5f499875
 
 ### fast29预注册：增加同一Session内的方法迁移机会
 27/27发布时间投影检查通过。fast26–28仅两题各三轮，多轮已经达到数值精确解；合理保留最优解不能要求研究/Workflow，最后发布又缺后继机会。下一诊断保留相同任务定义、评分器、seed、模型、low、200请求/2400秒、审阅频率及空初始化，将独立实例数由2增加至4，各3轮。这是机会分布实验，合并上述纯事实投影修复，不能据此分离两者的因果效果。目标仍是同Session三贡献完整闭环，不指定方法、研究调用或组件创建。预算/时间先到正常停止；若仍只内联求解和文字记忆，明确机会调整不充分，不继续把零采用当接线错误。保留每轮分母、精确解合理不改、研究未发生及新版本无后继机会。不同批次不得拼接成成功。
+
+### fast29终态与候选选择执行缺口（2026-12-21）
+fast29主a14e9bd/Linux cdd5378ca067c50fd6e8dc875256d8456067f62c，manifest d2af6db88a20600666ed6042f5e4c6169846343fb7ddcf673833081dcaecb6d6，source/runtime37，AZ glm-5.3-flash low。all_units_submitted，155准入/0在途，单调2312.170秒；12提交均有效，四题各三轮，NMSE分别为1.1553991800690042e-32、1.594300965722946e-8、1.1827076111449773e-7、0，各题重复值。美元费用未知。产物/opt/v015/fast-diagnostic-29/runs/S及audit。
+真实采用：boundary14发布greedy_select v1（hash a4d3fd15917e2afd14fb31e4f30ed6201164dc3f606afbcdf52a56b64bab19f1），input19的Python call_d643a337a5a246c1a2fb73c6读取本题512行训练数据，嵌套调用记录匹配hash，输出选择的两项随后进入fit/score及提交，验证NMSE0。两次外层调用则一次缺y失败，一次仅玩具探针。unit10实际12请求/163.482秒，提交自述零错误/~7请求错误；final策略查证后修订experiment_verdict_audit v2，但无后继新题验证。无consult、无可执行Workflow。局部工具采用有证；完整链与完整自主采用未通过；净收益未验证。
+主要结构限制：快速任务有portfolio和parent_id，但runner完全不消费已有parentSelection controls，因此缺少原Frontier策略选候选到后继输入的路径。未观察到Agent尝试该控制，不能把零研究归因于此，也不预测修复必闭环。
+窄修：仅候选多轮模式复用controls及adapt-ack，按root/best/diverse/latest/keep_draft/当前candidate_id提供下一轮starting material，写current.json和实际TASK消息。保留劣势分支，不强制提交，parent_id仍由Agent声明；换题不带旧候选，未知引用明确unresolved。best按误差/复杂度，diverse按Pareto最小复杂度，keep_draft仅指已提交末候选。无新增模型轮、方法初始化或强制研究。增加选择事实及所选正文，替代TASK自行查选资料；receipt/portfolio反馈到既有审阅；退役恢复root。
+6/6功能测试通过；真实Pi+脚本provider将检查ADAPT发布latest到下一请求及跨题隔离。fast30拟单因素采用该修复，其他同fast29四题×三轮/200请求/2400秒/seed73418/low/空Session，仍是探索性诊断。无策略选择/研究/Workflow则假设不获支持。B/C/D质量待办保持开放。

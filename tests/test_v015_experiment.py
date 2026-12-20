@@ -138,17 +138,29 @@ def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
     def responder(body):
         names={t['function']['name'] for t in body.get('tools',[])}
         if 'finish_evolution' in names:
+            calls=[call for message in body.get('messages',[]) for call in message.get('tool_calls',[])]
+            if not any(call.get('function',{}).get('name')=='reflect_component' for call in calls):
+                return mock._tool_turn('select-parent','reflect_component',{'op':'upsert','kind':'orchestration','name':'parent_router','body':{'controls':{'parentSelection':'latest'}}})
             return mock._tool_turn('finish','finish_evolution',{'decision':'unchanged','note':'scripted wiring diagnostic'})
         delivered=[]
+        starting=[]
         for message in body.get('messages',[]):
             content=message.get('content','')
             if isinstance(content,list): content='\n'.join(part.get('text','') for part in content if isinstance(part,dict))
             for line in content.splitlines():
                 if line.startswith('Current candidate_portfolio: '):
                     delivered.append(json.loads(line.split(': ',1)[1]))
+                if line.startswith('Selected starting candidate: '):
+                    starting.append(json.loads(line.split(': ',1)[1]))
         assert delivered, 'candidate state must reach the actual provider request'
         portfolio=delivered[-1]
         assert portfolio==json.loads((tmp_path/'runs/S/workspace/task_files/candidate-portfolio.json').read_text())
+        assert starting
+        if portfolio['candidates']:
+            assert starting[-1]['requested']=='latest'
+            assert starting[-1]['candidate']['candidate_id']==portfolio['candidates'][-1]['candidate_id']
+        else:
+            assert starting[-1]['candidate'] is None
         # Parent is chosen from the actual provider input, not test-side file access.
         args={'expression':'x0'}
         if portfolio['candidates']: args['parent_id']=portfolio['candidates'][0]['candidate_id']

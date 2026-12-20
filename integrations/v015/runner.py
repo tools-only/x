@@ -41,6 +41,25 @@ def candidate_portfolio(records: list[dict], instance_id: str):
             'scope':'Same public instance only; parent_id is an Agent declaration, not verified semantic ancestry. Pareto compares validation NMSE and expression complexity; no candidate is removed.'}
 
 
+def select_candidate_parent(portfolio: dict, selection: str):
+    """Resolve a declared starting candidate within the current problem only."""
+    rows=portfolio['candidates']
+    valid=[row for row in rows if row['metrics'].get('valid') is True and row['metrics'].get('nmse') is not None]
+    selected=None
+    if selection in ('latest','keep_draft'):
+        selected=rows[-1] if rows else None
+    elif selection=='best':
+        selected=min(valid,key=lambda row:(row['metrics']['nmse'],row['metrics']['complexity'])) if valid else None
+    elif selection=='diverse':
+        anchors=[row for row in valid if row['candidate_id'] in portfolio['pareto_candidate_ids']]
+        selected=min(anchors,key=lambda row:(row['metrics']['complexity'],row['metrics']['nmse'])) if anchors else None
+    elif selection!='root':
+        selected=next((row for row in rows if row['candidate_id']==selection),None)
+    return {'requested':selection,'candidate':selected,
+            'status':'selected' if selected else 'root' if selection=='root' or not rows else 'unresolved',
+            'scope':'Starting material only; submission parent_id and semantic adoption remain Agent decisions.'}
+
+
 def run_session(manifest_path:Path, manifest:dict):
     schedule=evolution_schedule(manifest)
     rounds=manifest.get('rounds_per_instance',1)
@@ -115,7 +134,7 @@ def run_session(manifest_path:Path, manifest:dict):
             config["task_prompt"] += "\nCommon frozen method:\n"+manifest["method_text"]
         if rounds>1:
             config['portfolio_file']=str(public/'candidate-portfolio.json')
-            config['task_prompt'] += f' Each problem has {rounds} candidate rounds. A submission closes one round; feedback and the same problem return until its last round. Earlier candidates remain available in the public portfolio. You choose whether to retain or revise a candidate or start another branch; optional parent_id declares an existing candidate in this problem. No improvement is guaranteed or required.'
+            config['task_prompt'] += f' Each problem has {rounds} candidate rounds. A submission closes one round; feedback and the same problem return until its last round. Earlier candidates remain available in the public portfolio. You choose whether to retain or revise a candidate or start another branch; optional parent_id declares an existing candidate in this problem. Orchestration control parentSelection selects starting material for the next round: root (none), best (lowest error, then complexity), diverse (lowest complexity Pareto candidate), latest/keep_draft (last submitted candidate), or a current candidate_id. Selection is recorded in current.json and the next task message; it neither submits nor asserts adoption. Candidates from another problem are never selected. No improvement is guaranteed or required.'
             write(Path(config['portfolio_file']),candidate_portfolio([],''))
         write(config_path,config)
         write(agent/'models.json',{'providers':{'v015-pi':{'baseUrl':proxy.url,'api':'openai-completions','apiKey':'local-proxy','models':[{'id':manifest['model'],'name':manifest['model'],'reasoning':True,'contextWindow':pricing['context_limit'],'maxTokens':pricing['max_output']}]}}})
@@ -145,6 +164,7 @@ def run_session(manifest_path:Path, manifest:dict):
         command('_v015_initialize','')
         if not (state/'initialization.json').exists(): raise RuntimeError('initial component publication/readback did not complete')
         units=[(instance,attempt) for instance in manifest['assets']['instances'] for attempt in range(1,rounds+1)]
+        selection='root'
         for index,(instance,attempt) in enumerate(units,1):
             if time.monotonic()>=deadline-45:
                 stop_reason='closeout_reserve_before_input'; break
@@ -152,13 +172,16 @@ def run_session(manifest_path:Path, manifest:dict):
             if attempt==1:
                 shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
             problem=public/instance['id']; task=json.loads((problem/'task.json').read_text(encoding='utf-8'))
-            write(workspace/"current.json",{"instance_id":instance["id"]})
             task_started=time.monotonic(); task_calls_started=proxy.calls
             portfolio=candidate_portfolio(records,instance['id'])
+            parent=select_candidate_parent(portfolio,selection)
+            write(workspace/"current.json",{"instance_id":instance["id"],"selected_parent":parent})
+            if rounds>1:
+                append(output/'parent-selections.jsonl',{'input_sequence':2*index-1,'instance_id':instance['id'],**parent})
             if rounds>1: write(Path(config['portfolio_file']),portfolio)
             sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem),**({'candidate_portfolio':portfolio,'attempt':attempt,'rounds':rounds} if rounds>1 else {})}})
             label=f'Problem {index}' if rounds==1 else f'Problem {instance["id"]}, round {attempt}/{rounds}'
-            portfolio_context = '\nCurrent candidate_portfolio: '+json.dumps(portfolio) if rounds>1 else ''
+            portfolio_context = '\nCurrent candidate_portfolio: '+json.dumps(portfolio)+'\nSelected starting candidate: '+json.dumps(parent) if rounds>1 else ''
             kernel.send('prompt',message=f'## Current regression task\n{label}. Public files: {problem}\n{json.dumps(task)}{portfolio_context}\nSubmit using submit_candidate.',response_timeout=30)
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
             # Match Frontier's bounded transport recovery without changing the
@@ -190,9 +213,13 @@ def run_session(manifest_path:Path, manifest:dict):
             records.append(row); append(output/'history.jsonl',row)
             if rounds>1: write(Path(config['portfolio_file']),candidate_portfolio(records,instance['id']))
             result=sync(2*index,receipt)
+            selection=result.get('controls',{}).get('parentSelection','root')
             if result.get('adapt_due') and time.monotonic()<deadline-45:
                 operation=f'adapt_{index}'
                 command('_cognitive_adapt','')
+                ack=json.loads((state/'adapt-ack.json').read_text(encoding='utf-8'))
+                if ack.get('ok') is True:
+                    selection=ack.get('controls',{}).get('parentSelection','root')
         completed=len(records)==len(units)
         if completed: stop_reason='all_units_submitted'
         # Hidden scoring occurs only outside the task context, after the session closes.

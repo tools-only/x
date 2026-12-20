@@ -14,7 +14,8 @@ export default function(pi: any) {
     domainId: 'v015_symbolic_regression',
     objectiveContext: () => ({ task:config.task_prompt, workspace:config.workspace, current_input_file:config.workspace+'/current.json', public_data_root:config.public_root, candidate_portfolio:portfolio() }),
     reviewBrief: () => ({ candidate_portfolio:portfolio() }),
-    describe: () => ({ taskPrompt: config.task_prompt, nativeTools: [{name:'submit_candidate'}], unitName:'regression problem', budgets:{} }),
+    describe: () => ({ taskPrompt: config.task_prompt, nativeTools: [{name:'submit_candidate'}], unitName:'regression problem', budgets:{},
+      wiredControlKeys: ['phase','verifyBeforeSubmit','unitTurnBudget',...(config.portfolio_file ? ['parentSelection'] : [])] }),
     onInput: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'input', payload:raw.task}],
     onReceipt: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'receipt', provenance:'evaluator', payload:raw}],
     closeUnit: (raw: any) => ({unitId:raw.iteration, valid:raw.valid === true, score:raw.score, done:false, failures:raw.valid ? 0 : 1, provenance:'evaluator', summary:raw.summary, artifactHash:raw.sha256}),
@@ -27,6 +28,13 @@ export default function(pi: any) {
       strategy_l4_l5: 'Review the problem-solving method and how it is investigated and revised (L4-L5), across the available task trajectory. Distinguish a reusable decision or experiment procedure from a solution to one input. Examine actual evidence for the current method and its limits; scores from independent tasks are not a progress delta. If investigation would help, consult with readonly_verify can investigate a bounded question in isolation; selected tools carry their current source to the researcher. You decide whether the returned evidence warrants adoption. Method knowledge can live in skills or memory; executable tools and orchestration can implement computation or control the next task preparation. Choose the representation that does useful work. Inspect the existing component identity and version when evaluating or revising it, so subsequent calls and feedback can be related to that method. A published description is not an executed method, and a resolved experiment is not proof of its hypothesis. Use observed actions and receipts to judge execution and counterevidence. Retention, reasonable non-use and no_change are valid. Finish using finish_evolution.',
     },
     evolutionEnabled:true, seedMethodSkill:false, experimentAudit:true, experimentRunId:config.run_id,
+    validateControls: controls => {
+      if (controls.parentSelection === undefined) return;
+      const modes=['root','best','diverse','latest','keep_draft'];
+      if (!config.portfolio_file || typeof controls.parentSelection !== 'string'
+          || (!modes.includes(controls.parentSelection) && !portfolio()?.candidates.some((row:any)=>row.candidate_id===controls.parentSelection)))
+        throw Error('parentSelection requires candidate rounds and root, best, diverse, latest, keep_draft, or a current candidate_id');
+    },
     consultPolicy:{allowTransient:true,maxPerUnit:4,enableReadonlyVerify:true,maxVerifyRounds:4,allowDuringAdapt:true},
     defaultEvolution:config.evolution_schedule ?? {mode:'on_events', onEvents:['invalid','no_progress','milestone'], minNoProgressStreak:2, milestoneEveryN:4, strategyEveryN:8, maxRounds:4},
     controlBudgets:{maxModelCalls:config.max_model_calls, maxWallMs:config.max_wall_seconds*1000},

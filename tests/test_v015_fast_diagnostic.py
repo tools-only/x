@@ -2,6 +2,21 @@ import pytest
 from integrations.v015.runner import evolution_schedule
 from integrations.v015.runner import submission_parts
 from integrations.v015.runner import candidate_portfolio
+from integrations.v015.runner import select_candidate_parent
+
+
+def test_parent_selection_preserves_exploration_and_problem_boundary():
+    rows=[dict(instance_id='a',candidate_id=name,candidate={'expression':'x0'},
+               metrics={'valid':True,'nmse':error,'complexity':size})
+          for name,error,size in [('accurate',0.01,20),('small',0.1,3),('losing',1,30)]]
+    portfolio=candidate_portfolio(rows,'a')
+    assert select_candidate_parent(portfolio,'best')['candidate']['candidate_id']=='accurate'
+    assert select_candidate_parent(portfolio,'diverse')['candidate']['candidate_id']=='small'
+    assert select_candidate_parent(portfolio,'losing')['candidate']['candidate_id']=='losing'
+    assert select_candidate_parent(portfolio,'latest')['candidate']['candidate_id']=='losing'
+    assert select_candidate_parent(portfolio,'root')['candidate'] is None
+    assert select_candidate_parent(portfolio,'other_problem')['status']=='unresolved'
+    assert select_candidate_parent(candidate_portfolio(rows,'b'),'accurate')['candidate'] is None
 
 
 def test_portfolio_keeps_losing_branches_and_separates_problems():
