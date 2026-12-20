@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCompactDossier, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
 function fixture(track: Track, events: Record<string, any>[]) {
@@ -14,9 +15,43 @@ function fixture(track: Track, events: Record<string, any>[]) {
     root: ".", records: () => [],
   };
 }
+test("M1: both ADAPT tracks share recent plan, submitter and receipt facts without semantic verdicts", () => {
+  const outcomes = [
+    { id: "old", status: "resolved", test: "old" },
+    { id: "skipped", status: "resolved", test: "reduce budget", submitted_hypothesis: "skipped; budget unchanged", receipt_status: "executed", valid: true },
+    { id: "different", status: "resolved", test: "fit constants", submitted_hypothesis: "different experiment", receipt_status: "executed", score: 3 },
+    { id: "legacy", status: "resolved" },
+    { id: "expired", status: "expired", test: '"\\\n'.repeat(200), submitted_hypothesis: "duplicate ".repeat(100) },
+  ];
+  const projected: any[] = [];
+  const before = JSON.stringify(outcomes);
+  for (const track of tracks) {
+    const input = { ...fixture(track, []), experimentOutcomes: outcomes };
+    const output = buildCompactDossier(input);
+    assert.ok(output.length <= COMPACT_DOSSIER_LIMITS[track]);
+    const dossier = JSON.parse(output);
+    const rows = track === "engineering_l1_l3" ? dossier.recent_experiments : dossier.l4_and_continuity.recent_experiments;
+    assert.deepEqual(rows, outcomes.slice(-4).map(formatExperimentOutcome));
+    assert.equal(rows.length, 4);
+    assert.match(rows[0], /submitter:skipped; budget unchanged/);
+    assert.match(rows[1], /submitter:different experiment/);
+    assert.match(rows[2], /execution unconfirmed/);
+    assert.ok(rows[3].includes("duplicate ".repeat(100).trim()));
+    assert.match(dossier.experiment_facts, /resolved=settled only/);
+    assert.match(dossier.experiment_facts, /receipt=submission status, not evidence that plan ran or hypothesis held/);
+    projected.push(rows);
+    const empty = JSON.parse(buildCompactDossier(fixture(track, [])));
+    assert.equal(empty.experiment_facts, undefined, "no experiments adds no reminder");
+    assert.equal(empty.recent_experiments, undefined);
+  }
+  assert.deepEqual(projected[0], projected[1]);
+  assert.equal(JSON.stringify(outcomes), before);
+});
+
 function step(overrides: Record<string, any> = {}) {
   return { type: "workflow_solve_step", sequence: 4, input_sequence: 3, workflow_call: 2,
-    component: "unit_prep", version: 1, hash: "0123456789abcdef", tools: [{ tool: "probe", ok: true }],
+    run_id: "fixture", process_instance: "12345678-1234-1234-1234-123456789abc",
+    component: "unit_prep", version: 1, hash: "0123456789abcdef".repeat(4), tools: [{ tool: "probe", ok: true }],
     materials: [{ kind: "skill", name: "mounted_skill", version: 2, status: "mounted" },
       { kind: "skill", name: "missing_skill", status: "missing" }],
     skills: ["mounted_skill", "missing_skill", "legacy_skill", "legacy_skill"], ...overrides };
@@ -123,3 +158,142 @@ for (const track of tracks) {
     assert.equal(JSON.parse(buildCompactDossier(fixture(track, []))).workflow_use, undefined);
   });
 }
+
+test('missing or malformed exact preparation identities remain unknown', () => {
+  for (const track of tracks) for (const identity of [{hash:undefined},{hash:'short'},{version:undefined},{input_sequence:null},{workflow_call:null},{workflow_call:0}]) {
+    const preparation=step(identity);
+    const dossier=JSON.parse(buildCompactDossier(fixture(track,[preparation,outcome(preparation)])));
+    assert.equal(dossier.workflow_use.executed,'unknown');
+    assert.equal(dossier.workflow_use.settlement,undefined);
+  }
+});
+
+test('different runs/processes and legacy missing identities never borrow an outcome',()=>{
+ for(const delta of [{run_id:'other'},{process_instance:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'}]){
+  const preparation=step();const result={...outcome(preparation),...delta};
+  const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,result]))).workflow_use;
+  assert.equal(use.executed,'unknown');assert.equal(use.settlement,undefined);
+ }
+ for(const delta of [{run_id:undefined},{process_instance:undefined},{process_instance:'invalid'}]){
+  const preparation=step(delta);
+  const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,outcome(preparation)]))).workflow_use;
+  assert.equal(use.executed,'unknown');assert.match(use.tool_evidence.identity_status,/not unique/);
+ }
+});
+
+test('shared settled tool facts isolate input and retain objective outcomes without semantic inference',()=>{
+ for(const track of tracks){
+  for(const evaluator of [false,true]){
+   const events=[{type:'tool',sequence:1,input_sequence:1,tool:'sr_evaluate',ok:true},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python',ok:true},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python',ok:false},
+    {type:'tool',sequence:3,input_sequence:3,tool:'python'},
+    ...(evaluator?[{type:'tool',sequence:3,input_sequence:3,tool:'sr_evaluate',ok:true}]:[])];
+   const input:any=fixture(track,events);input.boundary={...input.boundary,sequence:4,receipt:{status:'executed'}};
+   input.historyEvents=[{type:'input',sequence:1},{type:'receipt',sequence:2},{type:'input',sequence:3}];
+   input.pass1Handoff={text:'optional'.repeat(20000)};
+   const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+   const facts=JSON.parse(output).settled_tool_calls;assert.equal(facts.input_event_sequence,3);
+   assert.equal(facts.observed_calls,evaluator?4:3);
+   assert.deepEqual(facts.by_tool[0],{tool:'python',calls:3,succeeded:1,failed:1,unknown:1});
+   assert.equal(facts.by_tool.some((row:any)=>row.tool==='sr_evaluate'),evaluator);
+   assert.match(facts.coverage,/completeness unknown/);assert.match(facts.coverage,/equivalent validation inside Python/);
+   const {tool,...cursor}=facts.recovery;assert.equal(tool,'read_process_evidence');
+   const filtered=events.filter(event=>event.sequence<=4&&event.type===cursor.event_type&&event.input_sequence===cursor.input_sequence);
+   assert.equal(pageProcessEvidence(filtered,cursor,event=>event).records.length,evaluator?4:3);
+   const missing=JSON.parse(buildCompactDossier({...input,historyEvents:[]})).settled_tool_calls;assert.equal(missing.status,'unknown');assert.equal(missing.recovery,undefined);
+   const empty=JSON.parse(buildCompactDossier({...input,processEvents:[]})).settled_tool_calls;assert.equal(empty.status,'unknown');assert.equal(empty.observed_calls,0);
+  }
+ }
+});
+
+test('M1 ordinary complete facts survive oversized optional sections',()=>{
+ for(const track of tracks){
+  const field='ordinary public statement '.repeat(12);
+  const outcome={id:'exp@2',status:'resolved',hypothesis:field,test:field,expected:field,falsifier:field,submitted_hypothesis:field};
+  const input:any=fixture(track,[]);input.experimentOutcomes=Array.from({length:4},()=>({...outcome}));
+  input.pass1Handoff={text:'optional'.repeat(30000)};
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const dossier=JSON.parse(output);const rows=dossier.recent_experiments??dossier.l4_and_continuity.recent_experiments;
+  assert.deepEqual(rows,input.experimentOutcomes.map(formatExperimentOutcome));assert.doesNotMatch(rows.join(''),/truncated/);
+  assert.ok(dossier.experiment_facts);
+ }
+});
+
+test('M1 extreme escaped fields keep explicit truncation, recovery and dossier cap',()=>{
+ for(const track of tracks){
+  const huge='\u0001'.repeat(5000);const pin={type:'experiment_pinned',sequence:2,id:'exp@2',test:huge,hypothesis:huge,expected:huge,falsifier:huge};
+  const input:any=fixture(track,[pin]);input.experimentOutcomes=Array.from({length:4},()=>({...pin,status:'resolved',submitted_hypothesis:huge}));
+  input.brief={};input.system.facts={list:()=>[{kind:'confirmed',text:'optional'.repeat(20000)}]};
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const dossier=JSON.parse(output);assert.equal(dossier.experiment_plan_evidence.length,4);
+  assert.ok(dossier.experiment_plan_evidence.every((row:any)=>row.recovery));
+  const rows=dossier.recent_experiments??dossier.l4_and_continuity.recent_experiments;
+  assert.equal(rows.length,4);assert.ok(rows.every((row:string)=>row.includes('truncated')));
+ }
+});
+
+test('M1 plan recovery is unique within boundary, bounded to four and restores long original fields',()=>{
+ const pin={type:'experiment_pinned',sequence:2,id:'exp@2',test:'Submit the verified expression: '.repeat(700),hypothesis:'public hypothesis',expected:'public expectation'};
+ for(const track of tracks){
+  const input:any=fixture(track,[pin,{...pin,sequence:21}]);
+  input.experimentOutcomes=[{id:'older'}, {id:'missing'}, {id:'short',test:'check'}, {id:'legacy'}, {id:'exp@2',test:pin.test,status:'resolved'}];
+  const text=buildCompactDossier(input);assert.ok(text.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const rows=JSON.parse(text).experiment_plan_evidence;assert.equal(rows.length,4);
+  assert.equal(rows[0].status,'unknown');assert.equal(rows[0].recovery,undefined);
+  const row=rows[3];assert.equal(row.status,'recoverable');assert.equal(row.plan_text_truncated,true);
+  const {tool,...cursor}=row.recovery;assert.equal(tool,'read_process_evidence');
+  const filtered=input.processEvents.filter((event:any)=>event.sequence<=20&&event.type===cursor.event_type);
+  let args:any=cursor;let restored='';
+  for(let i=0;i<100;i++){const page=pageProcessEvidence(filtered,args,record=>record);assert.ok(JSON.stringify(page).length<=6000);
+   restored+=page.records[0].json_fragment;if(!page.recovery)break;args=page.recovery;}
+  assert.deepEqual(JSON.parse(restored),pin);
+  const duplicate=JSON.parse(buildCompactDossier({...input,processEvents:[pin,{...pin,sequence:4}]})).experiment_plan_evidence[3];
+  assert.equal(duplicate.status,'unknown');assert.equal(duplicate.recovery,undefined);
+  const future=JSON.parse(buildCompactDossier({...input,processEvents:[{...pin,sequence:21}]})).experiment_plan_evidence[3];
+  assert.equal(future.status,'unknown');assert.equal(future.recovery,undefined);
+ }
+});
+
+test('shared submission recovery selects exact action/input and follows oversized pages',()=>{
+ const submit={type:'tool',sequence:5,input_sequence:5,tool:'submit_candidate',call_id:'call-exact',submission:true,ok:true,
+   args:{action:{content:'actual-public-value-'.repeat(900)}},result:{details:{action_id:'action-2',candidate:{content:'actual'}}}};
+ for(const track of tracks){
+  const events=[{...submit,input_sequence:3}, {...submit,result:{details:{action_id:'action-other'}}},submit,{type:'usage',sequence:6}];
+  const input:any=fixture(track,events);input.boundary={...input.boundary,sequence:6,receipt:{action_id:'action-2'}};
+  input.historyEvents=[{type:'input',sequence:3},{type:'receipt',sequence:4},{type:'input',sequence:5}];
+  const output=buildCompactDossier(input);assert.ok(output.length<=COMPACT_DOSSIER_LIMITS[track]);
+  const evidence=JSON.parse(output).submission_evidence;assert.equal(evidence.status,'unique');assert.equal(evidence.call_id,'call-exact');
+  const {tool,...cursor}=evidence.recovery;assert.equal(tool,'read_process_evidence');
+  const filtered=events.filter(event=>event.sequence<=6&&event.type===cursor.event_type&&(event as any).input_sequence===cursor.input_sequence);
+  assert.equal(cursor.offset,1);
+  let args:any=cursor;let restored='';
+  for(let i=0;i<100;i++){const page=pageProcessEvidence(filtered,args,record=>record);assert.ok(JSON.stringify(page).length<=6000);
+   restored+=page.records[0].json_fragment;if(!page.recovery)break;args=page.recovery;}
+  assert.deepEqual(JSON.parse(restored),submit);
+  for(const bad of [[],[submit,submit],[{...submit,input_sequence:3}],[{...submit,ok:false}],[{...submit,submission:false}],[{...submit,result:{isError:true,details:{action_id:'action-2'}}}]]){
+   const rejected=JSON.parse(buildCompactDossier({...input,processEvents:bad})).submission_evidence;
+   assert.equal(rejected.status,'unknown');assert.equal(rejected.recovery,undefined);
+  }
+  for(const delta of [{boundary:{...input.boundary,receipt:{}}},{historyEvents:[]}]){
+   const rejected=JSON.parse(buildCompactDossier({...input,...delta})).submission_evidence;
+   assert.equal(rejected.status,'unknown');assert.equal(rejected.recovery,undefined);
+  }
+ }
+});
+
+test('receipt presentation uses synchronized event identities, never task arithmetic',()=>{
+ for(const [inputSequence,receiptSequence] of [[5,6],[14,23]]) {
+  const input:any=fixture('engineering_l1_l3',[]);
+  input.boundary={...input.boundary,sequence:receiptSequence,receipt:{iteration:99,status:'executed',valid:true}};
+  input.historyEvents=[{type:'input',sequence:1},{type:'receipt',sequence:2},{type:'input',sequence:inputSequence},{type:'receipt',sequence:receiptSequence},{type:'input',sequence:receiptSequence+1}];
+  const dossier=JSON.parse(buildCompactDossier(input));
+  assert.equal(dossier.latest_receipt.input_event_sequence,inputSequence);
+  assert.equal(dossier.latest_receipt.receipt_event_sequence,receiptSequence);
+  assert.equal(dossier.latest_receipt.iter,99);
+  assert.equal(dossier.workflow_use,undefined);
+ }
+ const input:any=fixture('engineering_l1_l3',[]);input.boundary.receipt={status:'executed'};
+ const dossier=JSON.parse(buildCompactDossier(input));
+ assert.equal(dossier.latest_receipt.input_event_sequence,undefined,'missing history is not inferred from a receipt or task number');
+});

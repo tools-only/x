@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import * as core from "../packages/cognitive-harness/src/index.ts";
+import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 
 function scoredAdapter(scores: Record<number, number>): core.DomainAdapter {
   return {
@@ -84,6 +85,39 @@ test("Step 3: component attribution summarizes shown -> used -> score/time chang
   assert.equal(row.outcomes_after, 1);
   assert.equal(typeof row.elapsed_ms, "number");
   assert.ok((row.elapsed_ms ?? 0) >= 0);
+});
+
+test("component attribution excludes tool/subagent source reads but retains successful use and skill reads", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter: scoredAdapter({ 1: 10 }),
+    runDir: mkdtempSync(join(tmpdir(), "lifecycle-read-not-use-")) });
+  const tool = await run.publish({ kind: "tool", name: "measure", body: "def measure(args):\n    return args", scope: "run" });
+  const subagent = { ...tool, kind: "subagent" as const, name: "worker" };
+  const skill = await run.publish({ kind: "skill", name: "inspect", body: "inspect the boundary", scope: "run" });
+  for (const component of [tool, subagent, skill]) {
+    run.append([
+      { unitId: 1, actor: "task", kind: "component_exposure", payload: { component } },
+      { unitId: 1, actor: "task", kind: "component_read", payload: { component } },
+      { unitId: 1, actor: "task", kind: "bound_use", payload: { component, ok: false } },
+    ]);
+  }
+  const rows = () => new Map(run.componentAttribution(8).map(row => [row.ref, row]));
+  const toolRef = `tool/measure@v${tool.version}`;
+  const subagentRef = `subagent/worker@v${tool.version}`;
+  const skillRef = `skill/inspect@v${skill.version}`;
+  assert.equal(rows().get(toolRef)?.used_explicit, 0, "initial source read and failed execution are not use");
+  assert.equal(rows().get(subagentRef)?.used_explicit, 0);
+  assert.equal(rows().get(skillRef)?.used_explicit, 1, "skill read remains use; failed bound call adds nothing");
+  const registry = buildComponentRegistry({ live: [tool, subagent, skill], attribution: run.componentAttribution(8),
+    componentVersions: [], roleOf: () => undefined });
+  assert.equal(registry.components.find(item => item.id === toolRef)?.used, 0, "dossier must not turn source inspection into execution");
+  assert.equal(registry.components.find(item => item.id === subagentRef)?.used, 0);
+  assert.equal(registry.components.find(item => item.id === skillRef)?.used, 1);
+  for (const component of [tool, subagent]) {
+    run.append([{ unitId: 1, actor: "task", kind: "bound_use", payload: { component, ok: true } }]);
+  }
+  assert.equal(rows().get(toolRef)?.used_explicit, 1);
+  assert.equal(rows().get(subagentRef)?.used_explicit, 1);
+  assert.equal(rows().get(skillRef)?.used_explicit, 1);
 });
 
 function invokeRuntime(payload: Record<string, unknown>) {

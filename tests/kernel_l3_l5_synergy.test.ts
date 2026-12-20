@@ -157,7 +157,7 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
   await commands.get("_cognitive_sync").handler("5");
   const start3 = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
   assert.match(start3.systemPrompt, /\[Recent Experiment Outcomes\]/);
-  assert.match(start3.systemPrompt, /exp@2 \[resolved valid score=96\.5 eval=15s\]/);
+  assert.match(start3.systemPrompt, /exp@2 \[resolved\] plan:.*; submitter:.*; receipt:executed valid score=96\.5 eval=15s/);
 
   // Trigger strategy ADAPT via duplicate receipts and verify dossier carries recent_experiments
   const sub3 = await tools.get("submit_candidate").execute("s3", { action: { answer: "v2" } });
@@ -180,7 +180,7 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
   }));
   assert.equal(capturedDossier.reflect_track, "strategy_l4_l5");
   assert.ok(Array.isArray(capturedDossier.l4_and_continuity?.recent_experiments));
-  assert.match(capturedDossier.l4_and_continuity.recent_experiments[0], /exp@2 \[resolved valid score=96\.5/);
+  assert.match(capturedDossier.l4_and_continuity.recent_experiments[0], /exp@2 \[resolved\] plan:.*; submitter:.*; receipt:executed valid score=96\.5/);
 });
 
 test("B1: Pinned Next Experiment expires after ttl unsubmitted unknown receipts", async () => {
@@ -407,4 +407,57 @@ test("runtime prepares ambient ABI and entrypoint types for workflow-ts-v1 and l
     ].join("\n")),
     /missingField|TS2339/,
   );
+});
+
+test("independent receipt progress stays incomparable, preserves milestone and authoritative TASK state", async () => {
+  const root=mkdtempSync(join(tmpdir(),'progress-independent-'));
+  const h=makeHost({root,defaultEvolution:{mode:'on_events',onEvents:['no_progress','improved','invalid'],minNoProgressStreak:2,milestoneEveryN:4,maxRounds:4}});
+  const sync=async (e:any)=>{appendFileSync(join(root,'public-events.jsonl'),JSON.stringify(e)+'\n');await h.commands.get('_cognitive_sync').handler(String(e.sequence));return JSON.parse(readFileSync(join(root,`sync-${e.sequence}.json`),'utf8'));};
+  for(let i=1;i<=4;i++){
+    await sync({sequence:2*i-1,type:'input',task:{iteration:i}});
+    const sub=await h.tools.get('submit_candidate').execute(`sub-${i}`,{action:{value:i}});
+    const value=await sync({sequence:2*i,type:'receipt',receipt:{iteration:i,status:'executed',action_id:sub.details.action_id,valid:true,episode_complete:true,score:i===2?-1:0,progress_comparable:false,no_progress_streak:0}});
+    assert.equal(value.no_progress_streak,0);
+    assert.equal(value.adapt_due,i===4);
+    if(i===4) assert.deepEqual(value.trigger_signals,['milestone']);
+    const prompt=await h.hooks.get('before_agent_start')({systemPrompt:''},{});
+    assert.match(prompt.systemPrompt,/no_progress=0/);
+  }
+  const text=h.tools.get('reflect_component').description;
+  for(const word of ['workflow-ts-v1','solveStep(ctx)','afterSettle(outcome, ctx)','ctx.runTool','ctx.step','native submission']) assert.ok(text.includes(word));
+});
+
+test("trusted global budget refreshes and missing snapshot stays unknown",async()=>{
+ const root=mkdtempSync(join(tmpdir(),'trusted-budget-'));
+ let remaining=4;
+ const h=makeHost({root,workspaceRoot:root,publicBudget:()=>remaining<0?null:({source:'proxy_admission',remainingModelCalls:remaining,totalModelCalls:40,admittedModelCalls:40-remaining,rejectedModelCalls:0,inflightModelCalls:1,wallSecondsRemaining:20,sampledAt:123,snapshotScope:'live admission snapshot before next request; next request not included',nextRequestIncluded:false})});
+ let p=await h.hooks.get('before_agent_start')({systemPrompt:''},{});assert.match(p.systemPrompt,/model_calls_left=4/);
+ remaining=1;p=await h.hooks.get('before_agent_start')({systemPrompt:''},{});assert.match(p.systemPrompt,/model_calls_left=1/);
+ remaining=-1;p=await h.hooks.get('before_agent_start')({systemPrompt:''},{});assert.match(p.systemPrompt,/Global request budget: unknown/);
+});
+
+test("comparable receipts retain real stagnation and TASK WorldState agrees",async()=>{
+ const root=mkdtempSync(join(tmpdir(),'progress-comparable-'));
+ const h=makeHost({root,defaultEvolution:{mode:'on_events',onEvents:['no_progress'],minNoProgressStreak:2,maxRounds:4}});
+ const sync=async(e:any)=>{appendFileSync(join(root,'public-events.jsonl'),JSON.stringify(e)+'\n');await h.commands.get('_cognitive_sync').handler(String(e.sequence));return JSON.parse(readFileSync(join(root,`sync-${e.sequence}.json`),'utf8'));};
+ for(let i=1;i<=3;i++){
+  await sync({sequence:2*i-1,type:'input',task:{iteration:i}});
+  const sub=await h.tools.get('submit_candidate').execute(`sub${i}`,{action:{v:i}});
+  const v=await sync({sequence:2*i,type:'receipt',receipt:{iteration:i,action_id:sub.details.action_id,status:'executed',valid:true,episode_complete:true,score:0}});
+  assert.equal(v.no_progress_streak,i-1);assert.equal(v.adapt_due,i===3);
+  const prompt=await h.hooks.get('before_agent_start')({systemPrompt:''},{});assert.ok(prompt.systemPrompt.includes(`no_progress=${i-1}`));
+ }
+});
+
+test("ADAPT refreshes admission snapshot before every request and shares Workflow ABI",async()=>{
+ const root=mkdtempSync(join(tmpdir(),'adapt-budget-'));let left=4;let seen=0;
+ const h=makeHost({root,publicBudget:()=>({source:'proxy_admission',remainingModelCalls:left,totalModelCalls:40,admittedModelCalls:40-left,rejectedModelCalls:0,inflightModelCalls:0,wallSecondsRemaining:20,sampledAt:123,snapshotScope:'live snapshot',nextRequestIncluded:false})});
+ appendFileSync(join(root,'public-events.jsonl'),JSON.stringify({sequence:1,type:'input',task:{iteration:1}})+'\n');await h.commands.get('_cognitive_sync').handler('1');
+ const sub=await h.tools.get('submit_candidate').execute('sub',{action:{v:1}});
+ appendFileSync(join(root,'public-events.jsonl'),JSON.stringify({sequence:2,type:'receipt',receipt:{iteration:1,action_id:sub.details.action_id,status:'rejected',valid:false,episode_complete:true}})+'\n');await h.commands.get('_cognitive_sync').handler('2');
+ await h.commands.get('_cognitive_adapt').handler('',makeAdaptCtx(input=>{
+  assert.ok(input.systemPrompt.includes(`model_calls_left=${left}`));
+  assert.ok(input.tools.find((t:any)=>t.name==='reflect_component').description.includes('workflow-ts-v1'));left--;seen++;
+  return {role:'assistant',stopReason:'toolUse',usage:{},content:[{type:'toolCall',id:`r${seen}`,name:seen===1?'read_process_evidence':'finish_evolution',arguments:seen===1?{source:'public',limit:1}:{decision:'no_change',note:'done'}}]};
+ }));assert.equal(seen,2);
 });

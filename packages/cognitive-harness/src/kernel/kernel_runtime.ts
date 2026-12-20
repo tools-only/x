@@ -419,7 +419,8 @@ export function createSelfEvolutionSystem(options: {
         if (event.kind === "component_exposure") {
           const row = rowFor(ref, event.seq, event.ts);
           row.shown++;
-        } else if (event.kind === "component_read" || (event.kind === "bound_use" && event.payload.ok !== false)) {
+        } else if ((event.kind === "component_read" && ref.kind !== "tool" && ref.kind !== "subagent")
+          || (event.kind === "bound_use" && event.payload.ok !== false)) {
           const row = rowFor(ref, event.seq, event.ts);
           if (automaticUse(event.payload)) row.used_automatic++;
           else row.used_explicit++;

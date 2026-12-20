@@ -478,9 +478,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 pass
             return
         sse_data_lines: list[str] = []
+        pending_line = b""
         try:
             while True:
-                line = response.readline()
+                incomplete = False
+                try:
+                    line = response.read1(8192)
+                except http.client.IncompleteRead as error:
+                    # A malformed/truncated chunk may still contain final SSE bytes.
+                    # Forward received bytes; never synthesize a finish marker.
+                    line = error.partial
+                    incomplete = True
                 if not line:
                     break
                 proxy.bytes_upstream += len(line)
@@ -491,11 +499,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     break
                 proxy.bytes_client += len(line)
-                stripped = line.strip()
-                if stripped.startswith(b"data:"):
-                    sse_data_lines.append(stripped[5:].strip().decode("utf-8", "replace"))
-                if not stripped:
-                    if sse_data_lines:
+                pending_line += line
+                while b"\n" in pending_line:
+                    complete_line, pending_line = pending_line.split(b"\n", 1)
+                    stripped = complete_line.strip()
+                    if stripped.startswith(b"data:"):
+                        sse_data_lines.append(stripped[5:].strip().decode("utf-8", "replace"))
+                    if not stripped and sse_data_lines:
                         data = "\n".join(sse_data_lines)
                         sse_data_lines = []
                         if data and data != "[DONE]":
@@ -505,7 +515,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 chunk = None
                             if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
                                 proxy._record_usage(chunk["usage"])
+                # Usage extraction is best effort; bytes already forwarded are
+                # never buffered behind an unbounded SSE line or event.
+                if len(pending_line) + sum(map(len, sse_data_lines)) > 1_048_576:
+                    pending_line = b""
+                    sse_data_lines = []
+                if incomplete:
+                    break
             # Anything left without a trailing blank line.
+            if pending_line.strip().startswith(b"data:"):
+                sse_data_lines.append(pending_line.strip()[5:].strip().decode("utf-8", "replace"))
             if sse_data_lines:
                 data = "\n".join(sse_data_lines)
                 if data and data != "[DONE]":

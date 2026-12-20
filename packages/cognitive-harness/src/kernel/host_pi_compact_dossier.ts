@@ -6,7 +6,7 @@ import { defaultLayerForCarrier, type CarrierKind } from "../capability_model.ts
 import type { ComponentAttribution } from "./kernel_runtime.ts";
 
 export type Track = "engineering_l1_l3" | "strategy_l4_l5";
-export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000 };
+export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 36000, strategy_l4_l5: 34000 };
 
 const ZERO_OMIT_KEYS = new Set(["repeated_ops", "failures", "failure_signatures", "local_ok_official_failed",
   "open_findings", "prior_strategy_trials", "refuted_directions"]);
@@ -241,6 +241,22 @@ export function crossTrackAlert(input: Record<string, any>): string | undefined 
   return facts.length ? facts.join(" ") : undefined;
 }
 
+export function formatExperimentOutcome(outcome: Record<string, any>): string {
+  const text = (value: unknown) => {
+    const raw = String(value ?? "").trim();
+    return raw.length > 1024 ? `${raw.slice(0, 1024)}…[truncated; recover original public record]` : raw || "?";
+  };
+  const receipt = [outcome.receipt_status ?? "unknown",
+    outcome.valid === true ? "valid" : outcome.valid === false ? "invalid" : "validity unknown",
+    typeof outcome.score === "number" && Number.isFinite(outcome.score) ? `score=${outcome.score}` : "",
+    typeof outcome.eval_s === "number" && Number.isFinite(outcome.eval_s) ? `eval=${Math.round(outcome.eval_s)}s` : ""].filter(Boolean).join(" ");
+  const submitted = typeof outcome.submitted_hypothesis === "string" && outcome.submitted_hypothesis.trim()
+    ? outcome.submitted_hypothesis : "execution unconfirmed";
+  // Partition the budget: a long plan must never erase the submitter's contrary statement.
+  return `${text(outcome.id ?? "exp")} [${text(outcome.status)}] plan:${text(outcome.test)}; submitter:${text(submitted)}; receipt:${text(receipt)}; hypothesis:${text(outcome.hypothesis)}; expected:${text(outcome.expected)}; falsifier:${text(outcome.falsifier)}`;
+}
+
+
 export function buildCompactDossier(input: Record<string, any>): string {
   const passTrack: Track = input.passTrack;
   const limit = COMPACT_DOSSIER_LIMITS[passTrack];
@@ -294,8 +310,15 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const hash = typeof step.hash === "string" ? step.hash.slice(0, 8) : undefined;
     // A component hash is stable across units: do not attach a prior receipt to a later
     // preparation of the same version. Legacy records without an input identity stay unknown.
-    const samePreparation = (event: Record<string, any>) => event.component === step.component
+    const completeIdentity = typeof step.component === "string" && step.component.length > 0
+      && Number.isSafeInteger(step.version) && step.version > 0 && typeof step.hash === "string" && /^[0-9a-f]{64}$/.test(step.hash)
+      && Number.isSafeInteger(step.input_sequence) && step.input_sequence > 0
+      && Number.isSafeInteger(step.workflow_call) && step.workflow_call > 0
+      && typeof step.run_id === "string" && step.run_id.trim().length > 0
+      && typeof step.process_instance === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(step.process_instance);
+    const samePreparation = (event: Record<string, any>) => completeIdentity && event.component === step.component
       && event.version === step.version && event.hash === step.hash
+      && event.run_id === step.run_id && event.process_instance === step.process_instance
       && step.input_sequence !== undefined && event.input_sequence === step.input_sequence
       && step.workflow_call !== undefined && event.workflow_call === step.workflow_call;
     const outcome = [...events].reverse().find(event => event.type === "workflow_unit_outcome"
@@ -335,10 +358,81 @@ export function buildCompactDossier(input: Record<string, any>): string {
       // in the boundary-capped process stream, not a sequence number used as an offset.
       recovery: { tool: "read_process_evidence", source: "process", event_type: "workflow_solve_step",
         offset: steps.length - 1, limit: 1, raw: true },
+      tool_evidence: { tool: "read_process_evidence", source: "process", event_type: "workflow_tool_call",
+        identity_status: completeIdentity ? "complete" : "legacy incomplete; not unique",
+        run_id: step.run_id, process_instance: step.process_instance,
+        input_sequence: step.input_sequence, workflow_call: step.workflow_call, raw: true,
+        note: "Complete public args/results per op_index; follow hashed character recovery for oversized records." },
       schedule: schedule ? clip(`${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}`, 240) : undefined,
     });
   })();
+  const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
+    ? input.experimentOutcomes.slice(-4).map(formatExperimentOutcome)
+    : undefined;
+  const experimentPlanEvidence = recentExperiments ? input.experimentOutcomes.slice(-4).map((outcome: Record<string, any>) => {
+    const pins = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence && event.type === "experiment_pinned");
+    const matches = pins.flatMap((event: Record<string, any>, offset: number) =>
+      typeof outcome.id === "string" && outcome.id.length > 0 && event.id === outcome.id ? [{ event, offset }] : []);
+    const planTextTruncated = [outcome.hypothesis, outcome.test, outcome.expected, outcome.falsifier].some(value => String(value ?? "").trim().length > 1024);
+    if (matches.length !== 1) return { id: outcome.id, plan_text_truncated: planTextTruncated, status: "unknown" };
+    return { id: outcome.id, plan_text_truncated: planTextTruncated, status: "recoverable",
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "experiment_pinned",
+        offset: matches[0].offset, limit: 1, raw: true },
+      ...(Number.isSafeInteger(outcome.receipt_sequence) && input.historyEvents ? (() => {
+        const receipts = input.historyEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence && event.type === "receipt");
+        const found = receipts.flatMap((event: Record<string, any>, offset: number) => event.sequence === outcome.receipt_sequence ? [offset] : []);
+        return found.length === 1 ? { submitter_recovery: { tool: "read_process_evidence", source: "public", event_type: "receipt", offset: found[0], limit: 1, raw: true } } : {};
+      })() : {}) };
+  }) : undefined;
+  const settledInputSequence = input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
+    && Number.isSafeInteger(event.sequence) && event.sequence > 0 && event.sequence < boundary.sequence).at(-1)?.sequence;
+  const submissionEvidence = (() => {
+    const receipt = boundary.receipt;
+    if (!receipt) return undefined;
+    const inputSequence = settledInputSequence;
+    const actionId = receipt.action_id;
+    if (typeof actionId !== "string" || !actionId.trim() || inputSequence === undefined)
+      return { status: "unknown", reason: "missing receipt action_id or input event identity" };
+    // This order and filtering exactly match the existing reader's process source.
+    const tools = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence
+      && event.type === "tool" && event.input_sequence === inputSequence);
+    const matches = tools.flatMap((event: Record<string, any>, offset: number) =>
+      event.submission === true && event.ok === true && event.result?.isError !== true
+        && event.result?.details?.action_id === actionId ? [{ event, offset }] : []);
+    if (matches.length !== 1) return { status: "unknown", reason: matches.length ? "ambiguous successful submission records" : "no matching successful submission record" };
+    const { event, offset } = matches[0];
+    return { status: "unique", action_id: actionId, input_event_sequence: inputSequence, receipt_event_sequence: boundary.sequence,
+      call_id: event.call_id,
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "tool", input_sequence: inputSequence,
+        offset, limit: 1, raw: true },
+      note: "Actual submission args/result; follow hashed character recovery for oversized records. Submission is not evidence that a proposed experiment ran." };
+  })();
+  const settledToolCalls = (() => {
+    if (!boundary.receipt) return undefined;
+    if (settledInputSequence === undefined) return { status: "unknown", reason: "missing synchronized input event identity" };
+    const tools = processEvents.filter((event: Record<string, any>) => event.sequence <= boundary.sequence
+      && event.type === "tool" && event.input_sequence === settledInputSequence);
+    const counts = new Map<string, { tool: string; calls: number; succeeded: number; failed: number; unknown: number }>();
+    for (const event of tools) {
+      const name = typeof event.tool === "string" && event.tool ? event.tool : "[unknown name]";
+      const row = counts.get(name) ?? { tool: name, calls: 0, succeeded: 0, failed: 0, unknown: 0 };
+      row.calls++;
+      if (event.ok === false || event.result?.isError === true) row.failed++;
+      else if (event.ok === true) row.succeeded++;
+      else row.unknown++;
+      counts.set(name, row);
+    }
+    return { status: tools.length ? "observed" : "unknown", input_event_sequence: settledInputSequence,
+      receipt_event_sequence: boundary.sequence, observed_calls: tools.length, by_tool: [...counts.values()],
+      coverage: "Observed process tool records only; logging completeness unknown. Absence is not proof of no call or no equivalent validation inside Python. Success is a tool receipt, not plan execution.",
+      recovery: { tool: "read_process_evidence", source: "process", event_type: "tool", input_sequence: settledInputSequence,
+        offset: 0, limit: 20, raw: true } };
+  })();
   const shared: Record<string, unknown> = {
+    settled_tool_calls: settledToolCalls,
+    experiment_plan_evidence: experimentPlanEvidence,
+    submission_evidence: submissionEvidence,
+    experiment_facts: recentExperiments ? "resolved=settled only; plan=proposed test; submitter=verbatim self-report (possibly clipped); receipt=submission status, not evidence that plan ran or hypothesis held" : undefined,
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
     kernel_cadence: boundary.cadenceSnapshot,
@@ -377,6 +471,9 @@ export function buildCompactDossier(input: Record<string, any>): string {
         ? `${receipt.diff_added ?? 0}/-${receipt.diff_removed ?? 0}` : undefined;
       return omitEmpty({
         iter: receiptIter,
+        input_event_sequence: input.historyEvents?.filter((event: Record<string, any>) => event.type === "input"
+          && Number.isSafeInteger(event.sequence) && event.sequence < boundary.sequence).at(-1)?.sequence,
+        receipt_event_sequence: Number.isSafeInteger(boundary.sequence) ? boundary.sequence : undefined,
         parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
         sha8: sha ? sha.slice(0, 8) : undefined,
         valid: receipt.valid, score: receipt.score ?? (receipt as Record<string, unknown>)["relative" + "_score"] ?? metrics.score ?? receipt.official_score,
@@ -405,6 +502,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       ...shared,
       latest_receipt: latestReceipt,
       pinned_experiment: compactPinned,
+      recent_experiments: recentExperiments,
       unit_friction: omitEmpty({
         tool_totals: unitToolSummary && unitToolSummary.calls ? unitToolSummary.by_tool.map((entry: Record<string, any>) => `${entry.tool}:${entry.calls}${entry.failures ? `(${entry.failures}fail)` : ""}`).join(" ") : friction.tool_totals,
         repeated_ops: friction.repeated_ops,
@@ -463,11 +561,6 @@ export function buildCompactDossier(input: Record<string, any>): string {
           test: clip(input.pinnedExperiment.test, 140),
           expected: clip(input.pinnedExperiment.expected, 100),
         })
-      : undefined;
-    const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
-      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) =>
-          `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${clip(o.test ?? "", 90)}`
-        )
       : undefined;
     dossier = {
       ...shared,
@@ -547,8 +640,12 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // Keep the factual feedback spine recoverable even when optional sections swamp the
   // global budget. Its strings are locally bounded above; no global allowance is added.
   if (output.length > limit && workflowUse) {
-    const { component, executed, settlement, last_boundary, recovery } = workflowUse;
-    dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery });
+    const { component, executed, settlement, last_boundary, recovery, tool_evidence } = workflowUse;
+    dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery, tool_evidence });
+    output = serialize(clean());
+  }
+  if (output.length > limit && recentExperiments) {
+    if (dossier.l4_and_continuity) dossier.l4_and_continuity = { recent_experiments: recentExperiments, other_fields_omitted: "dossier budget" };
     output = serialize(clean());
   }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
@@ -557,7 +654,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
       if (output.length <= limit) break;
-      if (key === "workflow_use") continue;
+      if (["settled_tool_calls", "workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
       const candidate = clean() as Record<string, unknown>;
       delete candidate[key];
@@ -572,10 +669,18 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const minimal = clean() as Record<string, unknown>;
     for (const key of Object.keys(minimal).sort((a, b) => serialize(minimal[b]).length - serialize(minimal[a]).length)) {
       if (serialize(minimal).length <= limit) break;
-      if (key === "workflow_use") continue;
+      if (["settled_tool_calls", "workflow_use", "recent_experiments", "experiment_plan_evidence", "submission_evidence", "experiment_facts", "l4_and_continuity"].includes(key)) continue;
       delete minimal[key];
     }
+    dossier = minimal;
     output = serialize(minimal);
+  }
+  if (output.length > limit && recentExperiments) {
+    const bounded = recentExperiments.map(line => line.length > 800
+      ? `${line.slice(0, 800)}…[truncated by dossier budget; recover original pin/public receipt]` : line);
+    if (dossier.recent_experiments) dossier.recent_experiments = bounded;
+    if (dossier.l4_and_continuity) (dossier.l4_and_continuity as Record<string, unknown>).recent_experiments = bounded;
+    output = serialize(clean());
   }
   return output;
 }

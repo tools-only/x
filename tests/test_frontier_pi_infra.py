@@ -1174,3 +1174,41 @@ def test_tracker_duplicate_increments_no_progress_and_triggers_plateau_switch(tm
 
 
 
+
+# Local-only byte oracle, including malformed HTTP chunk framing.
+@pytest.mark.parametrize('mode', ['complete','no_newline','split','interrupted_chunk','done_no_newline_malformed','finish_no_newline','truncated_before_finish'])
+def test_proxy_preserves_received_sse_tail_bytes(mode):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version='HTTP/1.1'
+        def log_message(self,*args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.send_header('Content-Type','text/event-stream')
+            self.send_header('Connection','close')
+            malformed=mode in ('interrupted_chunk','done_no_newline_malformed','finish_no_newline','truncated_before_finish')
+            if malformed:self.send_header('Transfer-Encoding','chunked')
+            self.end_headers()
+            if malformed:self.wfile.write(format(len(expected)+20,'x').encode()+b'\r\n'+expected)
+            elif mode=='split':
+                for index in range(0,len(expected),3):
+                    self.wfile.write(expected[index:index+3]);self.wfile.flush()
+            else:self.wfile.write(expected)
+            self.wfile.flush();self.close_connection=True
+    finish=b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    done=b'data: [DONE]\n\n'
+    expected=finish+done
+    if mode in ('no_newline','done_no_newline_malformed'):expected=expected.rstrip(b'\n')
+    if mode=='finish_no_newline':expected=finish.rstrip(b'\n')
+    if mode=='truncated_before_finish':expected=b'data: {}\n\n'
+    server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+    try:
+        with eval_state.StreamingBudgetProxy('http://127.0.0.1:'+str(server.server_port),'',max_model_calls=1,deadline=time.monotonic()+10,inject_stream_usage=False) as proxy:
+            status,actual,_=_post(proxy.port,'/v1/chat/completions',{'model':'local','stream':True,'messages':[]})
+            assert status==200
+            assert actual==expected
+            assert (b'finish_reason' in actual)==(mode!='truncated_before_finish')
+            assert (b'[DONE]' in actual)==(mode not in ('finish_no_newline','truncated_before_finish'))
+    finally:
+        server.shutdown();server.server_close();thread.join(timeout=2)

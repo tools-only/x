@@ -1,0 +1,173 @@
+"""One native Pi session across short public SR problems."""
+from __future__ import annotations
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import time
+
+def evolution_schedule(manifest: dict):
+    """Explicit diagnostic cadence; ordinary runs retain the frozen default."""
+    ordinary={'mode':'on_events','onEvents':['invalid','no_progress','milestone'],'minNoProgressStreak':2,'milestoneEveryN':4,'strategyEveryN':8,'maxRounds':4}
+    if manifest.get('diagnostic_protocol') != 'fast_core_loop_v1':
+        if manifest.get('evolution_schedule'):
+            raise ValueError('custom evolution schedule requires explicit diagnostic protocol')
+        return ordinary
+    if manifest.get('mode') != 'S' or manifest.get('initial_components'):
+        raise ValueError('fast diagnostic must start as S with no controlled method')
+    schedule=manifest.get('evolution_schedule',{})
+    expected={**ordinary,'milestoneEveryN':1,'strategyEveryN':2,'maxRounds':8}
+    if schedule != expected:
+        raise ValueError('fast diagnostic cadence must match preregistered 1/2 settlement, eight-round schedule')
+    return expected
+
+def submission_parts(action: dict):
+    candidate={'expression':action['expression'],'parameters':action.get('parameters',{})}
+    decision=action.get('decision')
+    if decision is not None and not isinstance(decision,str):
+        raise ValueError('submission decision must be public text')
+    return candidate,decision,hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
+
+def run_session(manifest_path:Path, manifest:dict):
+    schedule=evolution_schedule(manifest)
+    from integrations.v015.environment import verify_environment
+    if manifest.get('environment'):
+        verify_environment(manifest['environment'])
+    from autoresearch_pi.pi_kernel import PiKernel
+    from integrations.frontier_engineering.pi_launcher import resolve_pi_cli, pi_base_command, kill_process_group
+    from integrations.v015.isolation import build_allowlist_command, write_python_wrapper, probe_python_isolation
+    from integrations.v015.budget import AmountBudgetProxy
+    from integrations.v015.public_evidence import public_evidence
+    from integrations.v015.scorer import local_component
+    from experiments.v015.symbolic_regression.task import score_public, final_score
+    root=manifest_path.parent; output=root/'runs'/manifest['order'][0]
+    if output.exists(): raise ValueError('run output already exists; refusing replay overwrite')
+    workspace=output/'workspace'; state=output/'harness_pi'; agent=output/'agent'
+    for path in (workspace,state,agent): path.mkdir(parents=True)
+    public=workspace/'task_files'; public.mkdir()
+    repo=Path(manifest['source_root']); config_path=output/'pi-config.json'
+    stop=manifest['stop_rules']; deadline=time.monotonic()+stop['max_wall_seconds']
+    if manifest.get('diagnostic_protocol') == 'fast_core_loop_v1':
+        absolute=float(manifest['diagnostic_deadline_unix'])
+        deadline=min(deadline,time.monotonic()+max(0,absolute-time.time()))
+    pricing=manifest['pricing']; key=os.environ.get(manifest['credential_env'],'')
+    if not key: raise ValueError('configured credential environment variable is empty')
+    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False,budget_state_path=state/"global-budget.json")
+    evaluation=public/"_evaluation"; evaluation.mkdir()
+    shutil.copyfile(Path(manifest["source_root"])/"experiments/v015/symbolic_regression/public_eval.py",evaluation/"public_eval.py")
+    # The trusted runtime is a separate, audited copy without task generators or
+    # private scoring assets. Never mount source_root into the Pi namespace.
+    runtime=Path(manifest['runtime_root']).resolve(strict=True)
+    wrapper_dir=output/'python-wrapper'
+    kernel_script=runtime/'packages/cognitive-harness/src/pi_task_python_kernel.py'
+    python_wrapper=write_python_wrapper(wrapper_dir,workspace=workspace,public=public,kernel=kernel_script)
+    isolation_probe=probe_python_isolation(workspace=workspace,public=public,kernel=kernel_script,
+        forbidden=[root/'manifest.json',root/'assets'/'private',repo/'experiments',state,agent])
+    (output/'isolation-probe.json').write_text(json.dumps(isolation_probe,indent=2),encoding='utf-8')
+    proxy.start(); kernel=None; records=[]; completed=False; error_info=None; hidden_completed=0
+    def write(path,data): path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    def append(path,data):
+        with path.open('a',encoding='utf-8') as stream: stream.write(json.dumps(data,ensure_ascii=False)+'\n')
+    def public_event(event):
+        cleaned=public_evidence(event)
+        if cleaned is not None:
+            append(output/'rpc-events.jsonl',cleaned)
+    def command(name,arg):
+        response=kernel.send('prompt',message=f'/{name} {arg}'.rstrip(),response_timeout=max(.1,deadline-time.monotonic()))
+        return response
+    def sync(sequence,event):
+        append(state/'public-events.jsonl',{**event,'sequence':sequence})
+        command('_cognitive_sync',str(sequence))
+        path=state/f'sync-{sequence}.json'
+        result=json.loads(path.read_text(encoding='utf-8'))
+        if result.get('ok') is False: raise RuntimeError(str(result))
+        return result
+    try:
+        config={'root':str(state),'workspace':str(workspace),'public_root':str(public),'run_id':manifest['batch_id'],
+            'deny_paths':[str(root/'assets'/'private'),str(root/'manifest.json'),str(state),str(agent),str(repo/'experiments')],
+            'initial_components':[local_component(public,workspace),*manifest.get('initial_components',[])],
+            'initialization_record':str(state/'initialization.json'),
+            'python_command':str(python_wrapper),'evolution_schedule':schedule,
+            "budget_state":str(state/"global-budget.json"),
+            'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
+        if manifest.get("mode") in ("B","C"):
+            config["task_prompt"] += "\nCommon frozen method:\n"+manifest["method_text"]
+        write(config_path,config)
+        write(agent/'models.json',{'providers':{'v015-pi':{'baseUrl':proxy.url,'api':'openai-completions','apiKey':'local-proxy','models':[{'id':manifest['model'],'name':manifest['model'],'reasoning':True,'contextWindow':pricing['context_limit'],'maxTokens':pricing['max_output']}]}}})
+        write(agent/'settings.json',{'compaction':{'enabled':False}})
+        cli=resolve_pi_cli({'algorithm':{'pi_cli':manifest['pi_cli']['path']}},runtime)
+        if not cli.cli_path.resolve().is_relative_to(runtime):
+            raise ValueError('Pi CLI must be inside the audited runtime root')
+        base=pi_base_command(cli,state_dir=state,extension_path=runtime/'integrations/v015/pi_extension.ts',provider='v015-pi',model=manifest['model'],thinking=manifest.get('sampling',{}).get('thinking'))
+        if base[0]=='node': base[0]=str(runtime/'bin/node')
+        base += ["--no-builtin-tools"]
+        isolated=build_allowlist_command(base,runtime=runtime,workspace=workspace,public=public,state=state,
+            agent=agent,config=config_path,wrapper_dir=wrapper_dir,builtin_tools_disabled=True)
+        write(output/"launch-audit.json",{"argv":isolated.argv,"metadata":isolated.metadata})
+        class IsolatedPiKernel(PiKernel):
+            def start(self):
+                # PiKernel merges os.environ; temporarily passing an env dict is insufficient
+                # to remove inherited secrets. Reuse the existing isolation subprocess contract.
+                import subprocess
+                import threading
+                if self.process is not None: return self
+                self.process=subprocess.Popen(self.command,cwd=self.cwd,env=self.env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',errors='replace',bufsize=1,**isolated.popen_kwargs())
+                self._reader_thread=threading.Thread(target=self._read_stdout,daemon=True); self._reader_thread.start()
+                self._stderr_thread=threading.Thread(target=self._read_stderr,daemon=True); self._stderr_thread.start()
+                return self
+        kernel=IsolatedPiKernel(isolated.argv,cwd=isolated.cwd,env=isolated.env,deadline=deadline,event_sink=public_event)
+        kernel.start()
+        command('_v015_initialize','')
+        if not (state/'initialization.json').exists(): raise RuntimeError('initial component publication/readback did not complete')
+        for index,instance in enumerate(manifest['assets']['instances'],1):
+            if time.monotonic()>=deadline-45: break
+            shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
+            problem=public/instance['id']; task=json.loads((problem/'task.json').read_text(encoding='utf-8'))
+            write(workspace/"current.json",{"instance_id":instance["id"]})
+            sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem)}})
+            kernel.send('prompt',message=f'## Current regression task\nProblem {index}. Public files: {problem}\n{json.dumps(task)}\nSubmit using submit_candidate.',response_timeout=30)
+            events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
+            submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]
+            if not submits:
+                append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
+            details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
+            receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
+            if decision is not None: receipt['hypothesis']=decision
+            row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
+            result=sync(2*index,receipt)
+            if result.get('adapt_due') and time.monotonic()<deadline-45:
+                command('_cognitive_adapt','')
+        completed=len(records)==len(manifest["assets"]["instances"])
+        # Hidden scoring occurs only outside the task context, after the session closes.
+    except BaseException as error:
+        error_info={"type":type(error).__name__,"message":str(error)}
+        raise
+    finally:
+        if kernel is not None:
+            kill_process_group(kernel.process); kernel.close()
+            (output/"pi-stderr.txt").write_text(kernel._stderr_tail,encoding="utf-8")
+        proxy.stop()
+        hook_path=state/"task-requests.jsonl"
+        hooks=[json.loads(line) for line in hook_path.read_text(encoding="utf-8").splitlines() if line.strip()] if hook_path.exists() else []
+        for link in proxy.correlate_hook_requests(hooks):
+            append(output/"request-links.jsonl",{**link,"snapshot_scope":"closeout transport snapshot; in-flight response/stream completion and billed cost may remain unknown"})
+        write(output/'cost.json',{'calls':proxy.calls,'amount_limit_waived':proxy.amount_limit_waived,'reserved_upper_bound_usd':None if proxy.amount_limit_waived else str(proxy.reserved_usd),'actual_billed_usd':None,'usage':proxy.usage,"usage_reconciliation":"unknown; usage may omit failed, cancelled or in-flight calls",'pricing':pricing,'rejected':proxy.rejected})
+        for request in proxy.forwarded_requests: append(output/'forwarded-requests.jsonl',request)
+        try:
+            for row in records:
+                append(output/'final-scores.jsonl',{'instance_id':row['instance_id'],'candidate':row['candidate'],'held_out':final_score(root/'assets'/'private'/row['instance_id'],**row['candidate'])})
+                hidden_completed+=1
+        finally:
+            write(output/'run_meta.json',{'batch_id':manifest['batch_id'],'mode':manifest['mode'],'model':manifest['model'],'isolation_claim':manifest['isolation_claim'],'status':'finished' if completed and hidden_completed==len(records) and error_info is None else 'incomplete',"error":error_info,"submitted_units":len(records),"hidden_scored_units":hidden_completed,'source_tree_digest':manifest['source_tree_digest']})
+    return output
+
+if __name__=="__main__":
+    import argparse,sys
+    parser=argparse.ArgumentParser(); parser.add_argument("--manifest",type=Path,required=True); args=parser.parse_args()
+    source=Path(__file__).resolve().parents[2]
+    sys.path[:0]=[str(source),str(source/"src")]
+    manifest=json.loads(args.manifest.read_text(encoding="utf-8"))
+    from tools.v015_experiment import verify_manifest,paid_admission
+    verify_manifest(args.manifest); paid_admission(manifest)
+    run_session(args.manifest,manifest)

@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -33,6 +33,77 @@ import { EpisodeStore } from "../episodic_store.ts";
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
 const PROBE_OUTPUT_LIMIT = 8 * 1024;
+
+export function publicEvidenceValue(value: any): any {
+  const drop = Symbol('private');
+  const normalize = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const privateKeys = new Set(['thinking','redactedthinking','reasoning','reasoningcontent','reasoningdetails','analysis','signature','sig','thoughtsignature','thinkingsignature','encryptedcontent','encryptedreasoning','authorization','proxyauthorization','headers','apikey','accesstoken','refreshtoken','credential','credentials','password','secret']);
+  const visit = (item: any): any => {
+    if (Array.isArray(item)) return item.map(visit).filter(child => child !== drop);
+    if (item !== null && typeof item === 'object') {
+      let kind = normalize(String(item.type ?? ''));
+      if (kind.startsWith('response')) kind = kind.slice(8);
+      if (['analysis','reasoning'].includes(normalize(String(item.channel ?? ''))) || ['thinking','redactedthinking','reasoning','analysis','signature','thoughtsignature','encryptedreasoning'].some(prefix => kind.startsWith(prefix))) return drop;
+      return Object.fromEntries(Object.entries(item).filter(([key]) => !privateKeys.has(normalize(key))).map(([key,child]) => [key,visit(child)]).filter(([,child]) => child !== drop));
+    }
+    return item;
+  };
+  const cleaned = visit(value);
+  return cleaned === drop ? null : cleaned;
+}
+
+/** Existing record offsets select records; char offsets resume one oversized JSON record. */
+export function pageProcessEvidence(filtered: any[], args: Record<string, any>, compact: (record: any) => any) {
+  const offset = Number.isSafeInteger(args.offset) ? args.offset : 0;
+  const limit = Math.min(Number.isSafeInteger(args.limit) ? args.limit : 20, 50);
+  let start = args.from_tail === true ? Math.max(0, filtered.length - offset - limit) : offset;
+  const end = args.from_tail === true ? Math.max(0, filtered.length - offset) : offset + limit;
+  const picked: any[] = [];
+  const finish = (next: number | null) => ({ total: filtered.length, returned: picked.length, next_offset: next, records: picked });
+  const records = filtered.slice(start, end).map(record => args.raw === true ? record : compact(record));
+  // If the tail window cannot fit, return its newest record first. A cursor
+  // counting back from the tail can then advance without skipping newer rows.
+  if (args.from_tail === true && records.length &&
+      (records.some(record => JSON.stringify(record).length > 1200) || JSON.stringify({ ...finish(offset + records.length), records }).length > 5900)) {
+    start = end - 1;
+  }
+  for (let index = start; index < Math.min(end, filtered.length); index++) {
+    const record = args.raw === true ? filtered[index] : compact(filtered[index]);
+    const serialized = JSON.stringify(record);
+    if (args.record_sha256 !== undefined && createHash("sha256").update(serialized).digest("hex") !== args.record_sha256)
+      throw new Error("record changed while paging");
+    if (serialized.length > 1200) {
+      if (picked.length) break;
+      const charOffset = Number.isSafeInteger(args.record_char_offset) ? args.record_char_offset : 0;
+      if (charOffset < 0 || charOffset >= serialized.length) throw new Error("record_char_offset outside record");
+      if (charOffset > 0 && typeof args.record_sha256 !== "string") throw new Error("record_sha256 required to resume record");
+      const hash = createHash("sha256").update(serialized).digest("hex");
+      let size = Math.min(4000, serialized.length - charOffset);
+      let reply: any;
+      do {
+        const nextChar = charOffset + size;
+        const next = args.from_tail === true ? (index > 0 ? offset + 1 : null) : (index + 1 < filtered.length ? index + 1 : null);
+        reply = { total: filtered.length, returned: 1, next_offset: next,
+          records: [{ truncated: true, record_sha256: hash, record_chars: serialized.length,
+            record_offset: index, char_offset: charOffset, json_fragment: serialized.slice(charOffset, nextChar) }],
+          recovery: nextChar < serialized.length ? { source: args.source, event_type: args.event_type, actor: args.actor,
+            input_sequence: args.input_sequence, workflow_call: args.workflow_call, op_index: args.op_index,
+            run_id: args.run_id, process_instance: args.process_instance,
+            offset: args.from_tail === true ? offset : index, from_tail: args.from_tail === true,
+            limit: 1, raw: args.raw === true, record_char_offset: nextChar, record_sha256: hash } : null };
+        if (JSON.stringify(reply).length <= 6000) return reply;
+        size = Math.floor(size / 2);
+      } while (size > 0);
+      throw new Error("evidence page metadata exceeds budget");
+    }
+    picked.push(record);
+    if (JSON.stringify(finish(index + 1)).length > 5900) { picked.pop(); break; }
+  }
+  if (!picked.length && args.record_sha256 !== undefined) throw new Error("record missing while paging");
+  const next = args.from_tail === true ? (start > 0 ? offset + picked.length : null)
+    : (start + picked.length < filtered.length ? start + picked.length : null);
+  return finish(next);
+}
 
 /** Run a standalone Python file in a real child process with its own process
  *  group, bounded by a wall timeout and with truncated stdout/stderr. This
@@ -155,6 +226,11 @@ export type PiHostOptions = {
   wiredControlKeys?: readonly string[];
   /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
   dossierMode?: "legacy" | "compact_dual_track";
+  /** Local public-request evidence only. Does not alter provider payloads or agent inputs. */
+  experimentAudit?: boolean;
+  experimentRunId?: string;
+  /** Trusted host callback; never exposes the source file to the task agent. */
+  publicBudget?: () => { source: "proxy_admission"; remainingModelCalls: number; totalModelCalls: number; admittedModelCalls: number; rejectedModelCalls: number; inflightModelCalls: number; wallSecondsRemaining: number; sampledAt: number; snapshotScope: string; nextRequestIncluded: false } | null;
   /** Optional per-track review prompts keyed by reflect track. */
   reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
   scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
@@ -218,6 +294,8 @@ function toolText(result: unknown): string {
 
 export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const root = options.root;
+  const processInstance = randomUUID();
+  const experimentRunId = options.experimentRunId ?? createHash("sha256").update(resolve(root)).digest("hex");
   const ADAPT_PROMPT = options.reviewPrompt;
   const workRoot = resolve(root, "work");
   mkdirSync(workRoot, { recursive: true });
@@ -619,6 +697,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
+  const globalBudgetLine = (scope: string) => {
+    const snapshot = options.publicBudget?.();
+    if (!snapshot || snapshot.source !== "proxy_admission") return "Global request budget: unknown (no authoritative admission snapshot)";
+    return `Global request budget: model_calls_left=${snapshot.remainingModelCalls}; admitted=${snapshot.admittedModelCalls}/${snapshot.totalModelCalls}; inflight=${snapshot.inflightModelCalls}; rejected=${snapshot.rejectedModelCalls}; wall_left_s=${snapshot.wallSecondsRemaining}; sampled_at_unix_ms=${snapshot.sampledAt}; next_request_included=${snapshot.nextRequestIncluded}; ${scope}`;
+  };
   const unitEconomicsLine = () => {
     const status = system.control.scientificControlStatus();
     const lastReceipt = publicReceipts.at(-1) as { elapsed_ms?: number; elapsed_s?: number; metrics?: { elapsed_s?: number } } | undefined;
@@ -629,16 +712,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const unitLimit = effectiveMaxToolCalls();
     const remaining = unitLimit === undefined ? "unbounded"
       : `${Math.max(0, unitLimit - toolCallsThisUnit)}/${unitLimit}`;
-    const modelLeft = status.budgets.maxModelCalls === undefined ? "unbounded"
+    const modelLeft = options.publicBudget ? "see authoritative snapshot" : status.budgets.maxModelCalls === undefined ? "unbounded"
       : String(Math.max(0, status.budgets.maxModelCalls - status.modelCalls));
-    const wallLeft = status.budgets.maxWallMs === undefined ? "unbounded"
+    const wallLeft = options.publicBudget ? "see authoritative snapshot" : status.budgets.maxWallMs === undefined ? "unbounded"
       : String(Math.max(0, Math.ceil((status.budgets.maxWallMs - status.elapsedMs) / 1000)));
     const pending = [...runningTools.values()].filter(call => call.task && call.inputSequence === lastTaskSequence).length;
     const waits = summarizeToolWaits(unitToolWaits, pending);
     const lastTool = waits.last_tool ? `${waits.last_tool.tool}:${waits.last_tool.elapsed_s}` : "unknown";
     return ["[Unit Economics]",
       `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`,
-      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`].join("\n");
+      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`,
+      ...(options.publicBudget ? [globalBudgetLine("task invocation snapshot; fixed for all provider turns in this invocation; remaining is at sampled_at, subsequent requests consume it")] : [])].join("\n");
   };
   const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
     const target = guardRead(rawPath);
@@ -785,7 +869,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return undefined;
   });
   const recordProcess = (event: Record<string, unknown>) => {
-    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
+    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a", mode: 0o600 });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
       : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
       : event.type === "component_injection" ? "receipt" : undefined;
@@ -795,6 +879,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
+  if (options.experimentAudit) {
+    let requestSequence = 0;
+    pi.on("before_provider_request", event => {
+      // Provider payloads are JSON values. Retain the public request surface, not
+      // opaque thought/signature blocks or transport credentials. Never mutate it.
+      const publicValue = publicEvidenceValue;
+      const payload = event.payload as Record<string, unknown>;
+      const request = Object.fromEntries(["model", "messages", "system", "input", "instructions", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens", "stream"]
+        .filter(key => payload?.[key] !== undefined).map(key => [key, publicValue(payload[key])]));
+      writeFileSync(resolve(root, "task-requests.jsonl"), JSON.stringify({
+        run_id: experimentRunId, process_instance: processInstance, input_sequence: lastTaskSequence,
+        request_sequence: ++requestSequence, timestamp: Date.now(),
+        capture_scope: "Pi before_provider_request public payload; not proof of proxy forwarding",
+        request,
+      }) + "\n", { flag: "a", mode: 0o600 });
+      // undefined means Pi forwards the original payload unchanged.
+    });
+  }
   let controlSource: ReturnType<typeof components.current>;
   let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
   const consumedControlKeys = new Set<string>();
@@ -1345,7 +1447,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...evidence,
           recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
           totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
+          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw, input_sequence, workflow_call, op_index, record_char_offset, record_sha256); oversized public JSON uses hashed json_fragment pages; follow recovery and concatenate fragments; returned JSON bounded to 6000 chars; input_sequence is the public input event, not receipt sequence or task number; unfiltered tails include ADAPT usage; next_offset continues record pages",
           limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
         previous_review: existsSync(resolve(root, "evolution-latest.json"))
           ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
@@ -1368,10 +1470,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records (~6000 chars).",
+      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records and 6000 chars. Oversized records return hashed json_fragment pages; concatenate fragments and JSON.parse. Follow recovery to continue a record; next_offset advances records. raw:true selects complete public records before paging. Unfiltered process tails include current ADAPT usage. returned<limit can be a bounded page; next_offset continues record paging, while recovery continues the same oversized record. input_sequence identifies the public input event, not a receipt event or task number.",
         parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
           offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
-          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()) }),
+          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()),
+          record_char_offset: Type.Optional(Type.Number()), record_sha256: Type.Optional(Type.String()),
+          run_id: Type.Optional(Type.String()), process_instance: Type.Optional(Type.String()),
+          input_sequence: Type.Optional(Type.Number({ description: "Public input event sequence, not receipt/settlement event sequence, task number, or record offset. See latest_receipt.input_event_sequence." })), workflow_call: Type.Optional(Type.Number()), op_index: Type.Optional(Type.Number()) }),
         execute: async (args: Record<string, any>) => {
           const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
           const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;
@@ -1390,40 +1495,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : undefined;
           if (!rawSource) return result("unknown evidence source", true);
           const filtered = rawSource.filter((item: any) => {
+            for (const key of ["input_sequence", "workflow_call", "op_index", "run_id", "process_instance"]) {
+              if (args[key] !== undefined && item[key] !== args[key]) return false;
+            }
             if (typeof args.event_type === "string" && args.event_type && String(item?.type ?? "") !== args.event_type) return false;
             if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
             return true;
           });
-          const cappedLimit = Math.min(limit, 50);
-          const sliceStart = args.from_tail === true
-            ? Math.max(0, filtered.length - offset - cappedLimit)
-            : offset;
-          const sliceEnd = args.from_tail === true
-            ? Math.max(0, filtered.length - offset)
-            : offset + cappedLimit;
-          const picked: any[] = [];
-          let chars = 0;
-          const MAX_CHARS = 6000;
-          const MAX_RECORD_CHARS = 1200;
-          for (const rec of filtered.slice(sliceStart, sliceEnd)) {
-            let view = args.raw === true ? rec : args.source === "process" ? compactProcessEvent(rec) : rec;
-            let serialized = JSON.stringify(view);
-            if (serialized.length > MAX_RECORD_CHARS) {
-              const capped: any = { ...view, truncated: true };
-              if (typeof capped.task?.prompt === "string") capped.task = { ...capped.task, prompt: capped.task.prompt.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.receipt?.observation === "string") capped.receipt = { ...capped.receipt, observation: capped.receipt.observation.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.text === "string") capped.text = capped.text.slice(0, MAX_RECORD_CHARS);
-              view = capped;
-              serialized = JSON.stringify(view);
-            }
-            if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
-            picked.push(view);
-            chars += serialized.length;
-          }
-          const nextOffset = args.from_tail === true
-            ? (sliceStart > 0 ? offset + picked.length : null)
-            : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
-          return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
+          if (args.record_char_offset !== undefined && (!Number.isSafeInteger(args.record_char_offset) || args.record_char_offset < 0))
+            return result('record_char_offset must be a nonnegative integer', true);
+          try { return result(pageProcessEvidence(filtered, args, compactProcessEvent)); }
+          catch (error) { return result(String(error), true); }
         } },
       { name: "read_component", description: readTool.description, parameters: readTool.parameters,
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
@@ -1526,7 +1608,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...captured,
             }) + "\n", { flag: "a", mode: 0o600 });
           },
-          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+          get systemPrompt() { return passPrompt + (options.publicBudget ? `\n${globalBudgetLine("ADAPT request snapshot")}` : ""); }, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
@@ -1593,6 +1675,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         hypothesis: pin.hypothesis,
         test: pin.test,
         expected: pin.expected,
+        ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
         ttl,
       });
     };
@@ -1743,6 +1826,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (verifyEnabled) {
         const probeDir = resolve(root, "consult_probes");
         mkdirSync(probeDir, { recursive: true });
+        const consultId = randomUUID();
+        const probeRefs: string[] = [];
         let probeCount = 0;
         const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
         const verifyTools = [
@@ -1756,8 +1841,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             parameters: Type.Object({ code: Type.String() }),
             execute: async (args: Record<string, any>) => {
               if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
-              const probeRef = resolve(probeDir, `${syncedSequence}-${++probeCount}.py`);
+              const probeRef = resolve(probeDir, `${syncedSequence}-${consultId}-${++probeCount}.py`);
               writeFileSync(probeRef, args.code, "utf8");
+              probeRefs.push(probeRef);
               try {
                 const out = await runNativePythonSubprocess(args.code, {
                   cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
@@ -1778,12 +1864,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
           record: item => {
             if (item.type === "usage") {
-              recordChildUsage(item.usage);
-              recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {} });
+              recordChildUsage(item.usage, item.incomplete === true);
+              recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {},
+                ...(item.incomplete === true ? { incomplete: true } : {}) });
               usageRecorded = true;
             }
           },
         });
+        const completed = session.termination_reason === "explicit_finish"
+          || (session.termination_reason === "text_exit" && Boolean(session.note?.trim()));
+        recordProcess({ type: "consult_result", actor: "task_child", consult_id: consultId,
+          termination_reason: session.termination_reason, ok: completed, probe_refs: probeRefs });
+        if (!completed) throw new Error(`consult incomplete: ${session.termination_reason}${session.note ? `; ${session.note}` : ""}${probeRefs.length ? `; partial probe_refs=${JSON.stringify(probeRefs)}` : ""}`);
         answer = session.note?.trim() || `consult finished: ${session.decision}`;
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
@@ -2078,6 +2170,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 if (name && !list.includes(name)) list.push(name);
               }
             };
+            let toolOpIndex = 0;
             try {
               const wfRes = await system.runWorkflow("solveStep", {
                 optional: true,
@@ -2097,15 +2190,61 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     return { ok: true, value: { staged: true } };
                   },
                   runTool: async ({ name, args }) => {
+                    // This counter belongs only to this solveStep preparation, not afterSettle.
+                    const opIndex = ++toolOpIndex;
                     const tool = components.current("tool", name);
+                    // RPC already normalizes args to the object actually sent to Python. Canonicalize
+                    // JSON values recursively without changing array order or retaining the TASK wrapper.
+                    const canonical = (value: any): string => Array.isArray(value)
+                      ? `[${value.map(canonical).join(",")}]`
+                      : value !== null && typeof value === "object"
+                        ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+                        : JSON.stringify(value);
+                    const argsJson = canonical(args);
+                    const publicArgs = publicEvidenceValue(args);
+                    const publicArgsJson = canonical(publicArgs);
+                    const identity = {
+                      type: "workflow_tool_call", entrypoint: "solveStep",
+                      run_id: experimentRunId, process_instance: processInstance,
+                      input_sequence: plan.inputSequence, workflow_call: plan.workflowCall,
+                      component: plan.component, version: plan.version, hash: plan.hash,
+                      op_index: opIndex, tool: name, tool_version: tool?.version ?? null,
+                      tool_hash: tool?.hash ?? null, start_ms: Date.now(),
+                      args_sha256: createHash("sha256").update(argsJson).digest("hex"),
+                      hash_scope: 'args_sha256/result_sha256 hash canonical original values, not filtered public copies',
+                      args_summary: publicArgsJson.slice(0, 300), args_truncated: publicArgsJson.length > 300,
+                    };
+                    // Append-only start/completion pair: an unmatched start means unknown, never success.
+                    recordProcess({ ...identity, phase: "start", end_ms: null, ok: null,
+                      result_sha256: null, truncated: publicArgsJson.length > 300 });
+                    const complete = (reply: { ok: boolean; value?: unknown; error?: string }) => {
+                      const resultJson = canonical(reply.ok ? reply.value ?? null : { error: reply.error });
+                      const publicResult = publicEvidenceValue(reply.ok ? reply.value ?? null : { error: reply.error });
+                      const rendered = JSON.stringify(publicResult);
+                      recordProcess({ ...identity, phase: "complete", end_ms: Date.now(), ok: reply.ok,
+                        result_sha256: createHash("sha256").update(resultJson).digest("hex"),
+                        args_public: publicArgs, result_public: publicResult,
+                        summary: rendered.slice(0, 300), result_truncated: rendered.length > 300,
+                        truncated: publicArgsJson.length > 300 || rendered.length > 300,
+                        ...(reply.error ? { error: rendered.slice(0, 300) } : {}) });
+                    };
                     if (!eligible(tool) || !tool) {
-                      plan.tools.push({ tool: name, ok: false, error: `tool unavailable: ${name}` });
-                      return { ok: false, error: `tool unavailable: ${name}` };
+                      const error = `tool unavailable: ${name}`;
+                      plan.tools.push({ tool: name, ok: false, error });
+                      complete({ ok: false, error });
+                      return { ok: false, error };
                     }
-                    const checked = !kernelEnabled()
-                      ? await pythonSubprocessInvoke(tool.name, tool.body, args)
-                      : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
-                        async () => ({ error: "host access disabled during workflow step" }))).result;
+                    let checked: { value?: unknown; error?: string };
+                    try {
+                      checked = !kernelEnabled()
+                        ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                        : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                          async () => ({ error: "host access disabled during workflow step" }))).result;
+                    } catch (error) {
+                      complete({ ok: false, error: error instanceof Error ? error.message : String(error) });
+                      throw error;
+                    }
+                    complete(checked.error ? { ok: false, error: String(checked.error) } : { ok: true, value: checked.value });
                     const errText = checked.error ? String(checked.error) : "";
                     components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
                     if (!errText) rememberUnitUsed(tool);
@@ -2116,10 +2255,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       payload: { component: tool, via: "workflow_step", trigger: "automatic", automatic: true, ok: !errText,
                         workflow: { component: plan.component, version: plan.version, hash: plan.hash, workflow_call: plan.workflowCall } },
                     }]);
-                    const rendered = errText ? `error: ${errText}` : JSON.stringify(checked.value ?? null);
+                    const rendered = JSON.stringify(publicEvidenceValue(errText ? {error: errText} : checked.value ?? null));
                     // "Returned successfully", "the tool reported an error" and "the material was
                     // truncated at the call site" are three different facts (01-minimum-loop B).
-                    plan.tools.push({ tool: name, version: tool.version, hash: tool.hash, ok: !errText, ...(errText ? { error: errText.slice(0, 200) } : {}),
+                    plan.tools.push({ tool: name, version: tool.version, hash: tool.hash, ok: !errText, ...(errText ? { error: rendered.slice(0, 200) } : {}),
                       ...(rendered.length > 300 ? { truncated: true } : {}) });
                     plan.toolOutputs.push({
                       tool: name,
@@ -2178,6 +2317,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 ];
                 recordProcess({
                   type: "workflow_solve_step",
+                  run_id: experimentRunId, process_instance: processInstance,
                   component: wf.component.name,
                   version: wf.component.version,
                   hash: plan.hash,
@@ -2320,15 +2460,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const evalS = typeof rawMs === "number" && Number.isFinite(rawMs) ? rawMs / 1000
               : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
             const submittedHyp = typeof (settledReceipt as { hypothesis?: unknown }).hypothesis === "string"
-              ? String((settledReceipt as { hypothesis?: string }).hypothesis).slice(0, 120) : undefined;
+              ? String((settledReceipt as { hypothesis?: string }).hypothesis) : undefined;
             const diag = typeof (settledReceipt as { diagnostic?: unknown }).diagnostic === "string"
               ? String((settledReceipt as { diagnostic?: string }).diagnostic).slice(0, 180) : undefined;
-            const improved = Boolean((settledReceipt as { improved?: unknown }).improved);
+            const improved = settledReceipt.progress_comparable === false ? null : Boolean((settledReceipt as { improved?: unknown }).improved);
             appendExperimentOutcome({
               id: activePin.id,
               pinned_at_boundary: activePin.pinned_at_boundary,
               settled_at_boundary: reviewBoundary + 1,
               status: "resolved",
+              receipt_sequence: sequence,
               hypothesis: activePin.hypothesis,
               test: activePin.test,
               expected: activePin.expected,
@@ -2337,6 +2478,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               valid: settlement.valid,
               score,
               improved,
+              ...(settledReceipt.progress_comparable === false ? { progress_comparable: false } : {}),
               ...(evalS !== undefined ? { eval_s: evalS } : {}),
               ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
               ...(diag ? { diagnostic: diag } : {}),
@@ -2363,6 +2505,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const plan = activeWorkflowPlan;
           recordProcess({
             type: "workflow_unit_outcome",
+            run_id: experimentRunId, process_instance: processInstance,
             component: plan.component,
             version: plan.version,
             hash: plan.hash,
@@ -2471,13 +2614,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           // Prefer the receipt's own `improved` verdict when it carries one:
           // a plain score comparison treats the first executed candidate as "improved" even when
           // it only matched the baseline, which would swallow the first no_progress event.
-          const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
+          const progressComparable = receipt.progress_comparable !== false;
+          const verdictImproved = progressComparable && (typeof (receipt as { improved?: unknown }).improved === "boolean"
             ? (receipt as { improved?: boolean }).improved === true
-            : score !== undefined && (previousBest === undefined || score > previousBest);
+            : score !== undefined && (previousBest === undefined || score > previousBest));
           const improved = settlement.valid && verdictImproved;
           noProgressStreak = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
             ? Math.floor(receiptStreak)
-            : improved ? 0 : noProgressStreak + 1;
+            : !progressComparable || improved ? 0 : noProgressStreak + 1;
           if (defaultEvo?.mode === "on_events") {
             const onEvents = (defaultEvo.onEvents ?? DEFAULT_ON_EVENTS) as readonly string[];
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
@@ -2493,7 +2637,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...(improved && onEvents.includes("improved") ? ["improved"] : []),
               ...(milestoneDue ? ["milestone"] : []),
             ];
-            const noProgressSignal = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
+            const noProgressSignal = progressComparable && !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
             defaultEvolutionEvents = [...immediateSignals, ...(noProgressSignal ? ["no_progress"] : [])];
           } else {
@@ -2503,6 +2647,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             try {
               let wfEvolve = false;
               const wfRes = await system.runWorkflow("afterSettle", {
+                noProgressStreak,
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
@@ -2762,7 +2907,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B), // loop-policy-ts-v1 (<=12KB), or // workflow-ts-v1 (<=12KB; optional export async function solveStep(ctx) / afterSettle(outcome,ctx), ABI types pre-bound; ctx.runTool(name,args)->{ok,value,error}, ctx.step({skills,prompts,memories,instruction,feedback}), ctx.runAgent(name,{question,readonlyVerify}), ctx.evolve({trigger,focus})); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. "
+      + "Executable format // workflow-ts-v1 (<=12KB) exports optional async solveStep(ctx) at new input and/or async afterSettle(outcome, ctx) after settlement (ABI types pre-bound; no runtime imports or host objects). ctx.state(), components(kind?,filter?), matched('skill'|'prompt') inspect public state. await ctx.runTool(name,args?) returns {ok:true,value} or {ok:false,error}; await ctx.runAgent(name,{question,readonlyVerify,...}) consults; await ctx.evolve(options?) requests review. await ctx.step({skills?,prompts?,memories?,tools?,phase?,feedback?,instruction?}) prepares materials for the next TASK request, not a model step. ctx.submit(payload) defers to native submission; it does not submit a task action. Validated immediately, effective next iteration (active next input); retire resumes defaults; restore selects a saved version for the next activation boundary. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -3043,7 +3189,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("before_agent_start", async (event, ctx) => {
     consultContext = ctx;
     const active = components.list();
-    const ws = system.worldState();
+    const ws = system.worldState({ noProgressStreak });
     const matchedSkills = system.matchedComponents("skill", ws);
     const matchedPrompts = system.matchedComponents("prompt", ws);
     const matchedIds = new Set([...matchedSkills, ...matchedPrompts].map(item => `${item.kind}/${item.name}`));
@@ -3188,9 +3334,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const pinnedExperimentBlock = activePin
       ? [
           `[Pinned Next Experiment (${activePin.id}, attempt ${activePin.age + 1}/${activePin.ttl})]`,
-          `hypothesis: ${activePin.hypothesis.slice(0, 140)}`,
-          `test: ${activePin.test.slice(0, 160)}`,
-          `expected: ${activePin.expected.slice(0, 120)}${activePin.falsifier ? ` | falsifier: ${activePin.falsifier.slice(0, 100)}` : ""}`,
+          formatExperimentOutcome({ ...activePin, status: "proposed" }),
           `Carry the outcome in ${options.submission.name}.decision (or note why local evidence superseded it).`,
         ].join("\n")
       : "";
@@ -3198,9 +3342,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const recentExperimentsBlock = recentExpOutcomes.length
       ? [
           "[Recent Experiment Outcomes]",
-          ...recentExpOutcomes.map((o: Record<string, any>) =>
-            `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${String(o.test ?? "").slice(0, 90)}`
-          ),
+          ...recentExpOutcomes.map(formatExperimentOutcome),
         ].join("\n")
       : "";
     const workflowPlanBlock = activeWorkflowPlan && (
