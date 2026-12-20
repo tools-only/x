@@ -619,3 +619,7 @@ fast13（主c1dc077，Linuxaee57ba5，manifest 9eea505b7a33b935930f5dcf25cf1a0a7
 ### fast14终态与fast15计量投影假设（实施前）
 fast14主51ddd69/Linux b136047af855c8bde60590c216534cfd7573535c，manifest 32324fcbeb68efca72e7e72702df9de30d6eb1119191eb4876b05260aababffd，产物/opt/v015/fast-diagnostic-14。AZ glm-5.3-flash low，6单元/100请求/1200秒；task_4超时，单调1102.407秒，50请求准入、1在途完成未知。前三提交NMSE=0、1.229778735766787e-07、0.0005556412378188842；24次Python、3次既有sr_evaluate，无consult或新可执行方法。方法记忆发生修订但无完整闭环；职责提示假设未获支持。费用未知，不声明收益。
 实际审阅以4–6次Python、工具耗时小于250ms为不封装理由；现有dossier仅有工具耗时，缺每任务端到端时间和模型请求数。下一窄修：从input同步前至提交完成测量单调耗时、代理准入请求增量，含准备/子请求/重试，排除之前ADAPT和之后评分/审阅；通过公开receipt供两个审阅轨道读取。未知旧记录不补零，工具时间与总时间分列，不推断节省收益。新事实替代自行猜测成本，无新增决策或管理轮。预测真实请求含计量后能基于完整成本判断复用；仍无研究/执行链则不支持该行为假设。fast15同任务/seed/provider/调度/预算，诊断不是普通U，旧快照不变。
+
+### fast15终态及连接等待修复预测
+主5fa1abc/Linux8934bab，manifest 6377d4e0ddec74a3d5e81b3860117b331c39ee5eaf85bbb088b4d6a31e891dbe，/opt/v015/fast-diagnostic-15。AZ glm-5.3-flash low；adapt_2 deadline异常，单调1128.723秒，30请求准入、1在途未知。两提交NMSE1.1553991800690042e-32、8.044384492572247e-05；memory sr_env_notes v1，11次Python、1次既有sr_evaluate，无consult/可执行方法闭环。真实审阅请求已含task_execution：首题520.579秒/10请求；功能与曝光确认，未证明行为收益。Node23/23、Python协议3/3、真实Pi+脚本provider隔离smoke1/1通过。
+进一步诊断：forwarded-requests多次transport_open_error/TimeoutError；TCP/TLS无认证探针6次中1次5秒超时，另5次0.65–1.82秒完成。120秒统一socket timeout令建连失败耗尽短实验，而请求额度尚余70。窄修新增可选connect_timeout，仅V015设置10秒，建连后恢复120秒响应timeout；默认其他调用不变，不增加内部重发，不禁用TLS校验，不替换provider。预测连接失败可更快由原有Pi/ADAPT有限恢复处理，留出方法复用观察窗口；如果仍无自主执行/研究则如实不通过。fast16保持任务、seed、模型、提示、100请求/1200秒，只改变连接等待；原批不修改。

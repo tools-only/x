@@ -54,7 +54,7 @@ def run_session(manifest_path:Path, manifest:dict):
         deadline=min(deadline,time.monotonic()+max(0,absolute-time.time()))
     pricing=manifest['pricing']; key=os.environ.get(manifest['credential_env'],'')
     if not key: raise ValueError('configured credential environment variable is empty')
-    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False,budget_state_path=state/"global-budget.json")
+    proxy=AmountBudgetProxy(manifest['endpoint'],key,pricing=pricing,cap_usd=manifest['spend_cap'],amount_limit_waived=manifest.get('amount_limit_waived') is True,max_model_calls=stop['max_model_calls'],deadline=deadline,inject_stream_usage=False,connect_timeout=10.0,budget_state_path=state/"global-budget.json")
     evaluation=public/"_evaluation"; evaluation.mkdir()
     shutil.copyfile(Path(manifest["source_root"])/"experiments/v015/symbolic_regression/public_eval.py",evaluation/"public_eval.py")
     # The trusted runtime is a separate, audited copy without task generators or

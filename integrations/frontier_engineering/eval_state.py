@@ -120,6 +120,7 @@ class StreamingBudgetProxy:
         deadline: float | None = None,
         host: str = "127.0.0.1",
         timeout: float = 120.0,
+        connect_timeout: float | None = None,
         inject_stream_usage: bool = True,
         upstream_headers: Mapping[str, str] | None = None,
     ) -> None:
@@ -132,6 +133,9 @@ class StreamingBudgetProxy:
         self.deadline = float(deadline) if deadline is not None else float("inf")
         self.host = host
         self.timeout = float(timeout)
+        self.connect_timeout = float(connect_timeout) if connect_timeout is not None else None
+        if self.connect_timeout is not None and not 0 < self.connect_timeout <= self.timeout:
+            raise ValueError("connect_timeout must be positive and no greater than timeout")
         self.inject_stream_usage = bool(inject_stream_usage)
         self.upstream_headers = dict(upstream_headers or {})
 
@@ -241,7 +245,15 @@ class StreamingBudgetProxy:
         parsed = urlsplit(self.upstream_base)
         connection_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         connection = connection_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
-                                    timeout=self.timeout)
+                                    timeout=self.connect_timeout if self.connect_timeout is not None else self.timeout)
+        if self.connect_timeout is not None:
+            try:
+                connection.connect()
+            except BaseException:
+                connection.close()
+                raise
+            connection.sock.settimeout(self.timeout)
+            connection.timeout = self.timeout
         prefix = parsed.path.rstrip("/")
         connection.putrequest(method, f"{prefix}{path}", skip_host=True)
         forward_headers = {

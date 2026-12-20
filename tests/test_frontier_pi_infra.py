@@ -1212,3 +1212,31 @@ def test_proxy_preserves_received_sse_tail_bytes(mode):
             assert (b'[DONE]' in actual)==(mode not in ('finish_no_newline','truncated_before_finish'))
     finally:
         server.shutdown();server.server_close();thread.join(timeout=2)
+
+def test_proxy_connect_timeout_restores_response_timeout_and_never_replays(monkeypatch):
+    events=[]
+    class Socket:
+        def settimeout(self,value): events.append(('read_timeout',value))
+    class Connection:
+        def __init__(self,*args,**kwargs):
+            events.append(('construct',kwargs['timeout'])); self.sock=Socket()
+        def connect(self): events.append(('connect',))
+        def putrequest(self,*args,**kwargs): events.append(('request',))
+        def putheader(self,*args): pass
+        def endheaders(self): pass
+        def send(self,body): events.append(('send',body))
+        def close(self): events.append(('close',))
+    monkeypatch.setattr(eval_state.http.client,'HTTPSConnection',Connection)
+    proxy=eval_state.StreamingBudgetProxy('https://fixture','',timeout=120,connect_timeout=10)
+    proxy._open_upstream('POST','/chat/completions',{},b'body')
+    assert events==[('construct',10),('connect',),('read_timeout',120),('request',),('send',b'body')]
+    events.clear()
+    def fail(self):
+        events.append(('connect',)); raise TimeoutError()
+    monkeypatch.setattr(Connection,'connect',fail)
+    with pytest.raises(TimeoutError): proxy._open_upstream('POST','/chat/completions',{},b'body')
+    assert events==[('construct',10),('connect',),('close',)]
+    events.clear()
+    legacy=eval_state.StreamingBudgetProxy('https://fixture','',timeout=120)
+    legacy._open_upstream('POST','/chat/completions',{},b'body')
+    assert events==[('construct',120),('request',),('send',b'body')]
