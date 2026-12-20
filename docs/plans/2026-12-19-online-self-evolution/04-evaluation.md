@@ -545,3 +545,12 @@ fast05：64模型准入、三输入三提交，TASK调用分解7/17/22（Python6
 fast06：50准入、三输入两提交，TASK36次（Python30、sr_evaluate4、提交2），零在途。第二题fit/score/提交参数一致且分数正确；实际15调用而非自述5–6，expected<10未满足，严格falsifier>15未触发。记忆v2发布并后继曝光，不代表错误成本认识得到修订；第三题10次Python未提交。策略曾遇Stream ended without finish_reason；17:04:57终态为本地Pi等待超时，非Agent主动退出。无consult/Workflow。具体独立报告见../../reports/v015-fast05-review.md及../../reports/v015-fast06-review.md。两批费用未知，未读取私有评分推导方法。
 
 fast07：693c395/Linux b8fdaa4c0bdd287016429f583554e3bca84980c2，source/runtime15，manifest SHA256 21d25a931ae0f0744fa1ea65f87ccc1931a05fadab2d42b89c9ae657e0e3be33，独立空会话30分钟至17:27:52。首ADAPT实际曝光settled_tool_calls input1=Python4（3成功1失败）+提交1，但provider502，无审阅行为可判。继续第二结算，保持同任务/模型/调度；不把字段曝光当语义纠正或三贡献完成。共享provider并发非速度对照。旧批提前结束与绝对截止差异继续核查时钟及收尾边界，不热改快照。
+
+
+### 7.27 fast07真实终态：事实接线通过，完整三贡献仍未完成
+
+66模型准入，八题计划/三题提交/五题未到；TASK逐题5/22/24=51条且call_id去重仍51。两种审阅实际收到同input客观分母；工程承认工具失败，策略实际读到fit/train参数及结果后仍混淆拟合与验证，且skill v2误称numpy不可用。不能继续归因截断，也不能以新增日志自动修正语义。自主skill v1→v2发生于同一boundary，不是跨任务反证修订；phase==SR不匹配EXPLORE，后继仅索引、TASK没有read正文，行为采用归因未知。
+
+第三题真实形成观测→假设比较→搜索调整→训练score→参数细化→独立validation→相同表达式提交，NMSE7.461676150987411e-7，complexity56。decision明确supersedes原pin，未伪称逐字执行v2。完整计划、提交原话、回执及24调用事实进入boundary6，审阅自主读取旧skill/receipt；随后等待Pi prompt RPC超时，无新发布/finish，R未观察、X2无机会。不能把超时叫Agent拒绝，也不将不同批次拼接闭环。无consult/python_probe/Workflow，第三贡献尚未跑通。
+
+功能/接线：共享事实投影已有真实证据；自主方法发现和当题程序执行存在，持久方法后继采用及反证修订链不足；净收益无对照未验证。61条proxy usage共515504tokens（prompt493600含cached199296、output21904），实际美元与其余用量未知。详见../../reports/v015-fast07-review.md。后续优先针对已确认的技能适用条件/可达性与审阅剩余时间开展单因素检查，不继续无限扩大日志或把接口零采用改成强制调用。
