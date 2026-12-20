@@ -130,9 +130,12 @@ def run_session(manifest_path:Path, manifest:dict):
             shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
             problem=public/instance['id']; task=json.loads((problem/'task.json').read_text(encoding='utf-8'))
             write(workspace/"current.json",{"instance_id":instance["id"]})
+            task_started=time.monotonic(); task_calls_started=proxy.calls
             sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem)}})
             kernel.send('prompt',message=f'## Current regression task\nProblem {index}. Public files: {problem}\n{json.dumps(task)}\nSubmit using submit_candidate.',response_timeout=30)
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
+            task_execution={'wall_seconds':time.monotonic()-task_started,'admitted_model_requests':proxy.calls-task_calls_started,
+                'scope':'input preparation through submission; includes child requests and retries; excludes prior review and subsequent scoring/review'}
             submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]
             if not submits:
                 stop_reason='no_submission'
@@ -140,6 +143,7 @@ def run_session(manifest_path:Path, manifest:dict):
             details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
             if decision is not None: receipt['hypothesis']=decision
+            receipt['task_execution']=task_execution
             row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:

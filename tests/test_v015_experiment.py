@@ -82,6 +82,8 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         output=run_session(tmp_path/'manifest.json',m)
         history=[json.loads(line) for line in (output/'history.jsonl').read_text().splitlines()]
         assert len(history)==5
+        assert all(row['task_execution']['wall_seconds'] > 0 for row in history)
+        assert all(row['task_execution']['admitted_model_requests'] == 2 for row in history)
         assert all(row["episode_complete"] is True for row in history)
         assert all(row['hypothesis']==row['decision']=='Scripted public account: evaluated x0; no semantic adoption claim.' for row in history)
         assert all(set(row['candidate'])=={'expression','parameters'} for row in history)

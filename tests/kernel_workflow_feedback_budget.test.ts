@@ -4,6 +4,19 @@ import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, t
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test("both reviews distinguish end-to-end task cost from tool time and missing historical cost", () => {
+  for (const track of tracks) {
+    const input: any = fixture(track, []);
+    const measured = { wall_seconds: 140.5, admitted_model_requests: 6, scope: "input through submission" };
+    input.boundary.receipt = { task_execution: measured };
+    input.unitToolSummary = { task_tool_wall_s: 0.2, calls: 4, unknown_duration_tools: 0, by_tool: [] };
+    const dossier = JSON.parse(buildCompactDossier(input));
+    assert.deepEqual(dossier.cadence_and_budget.last_task_execution, measured);
+    assert.equal(dossier.cadence_and_budget.last_task_tool_wall_s, 0.2);
+    delete input.boundary.receipt.task_execution;
+    assert.equal(JSON.parse(buildCompactDossier(input)).cadence_and_budget.last_task_execution, undefined);
+  }
+});
 test("strategy without domain ledger preserves public outcome identities and incomparable scores", () => {
   const input: any = fixture("strategy_l4_l5", []);
   input.boundary.task = { goalSummary: "Solve independent tasks" };
