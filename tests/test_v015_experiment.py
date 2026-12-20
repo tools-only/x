@@ -65,6 +65,11 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         tools={tool["function"]["name"] for tool in body.get("tools",[])}
         if "finish_evolution" in tools:
             return mock._tool_turn("review-finish","finish_evolution",{"decision":"unchanged","note":"No component change is justified by this scripted diagnostic."})
+        # Two provider requests per task invocation expose the fixed TASK prompt.
+        completed=sum(message.get('role')=='assistant' and any(call.get('function',{}).get('name')=='sr_evaluate' for call in message.get('tool_calls',[])) for message in body['messages'])
+        submitted=sum(message.get('role')=='assistant' and any(call.get('function',{}).get('name')=='submit_candidate' for call in message.get('tool_calls',[])) for message in body['messages'])
+        if completed <= submitted:
+            return mock._tool_turn('eval-'+str(len(body['messages'])),'sr_evaluate',{'args':{'expression':'x0'}})
         return mock._tool_turn('call-'+str(len(body['messages'])),'submit_candidate',{'expression':'x0'})
     with mock.MockSSEServer(responder) as server:
         monkeypatch.setenv('V015_OFFLINE_KEY','offline')
@@ -93,7 +98,18 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
             text=json.dumps(request["messages"])
             budget=re.search(r"Global request budget: model_calls_left=(\d+); admitted=(\d+)/16",text)
             assert budget, text
-            assert (int(budget[1]),int(budget[2]))==(16-index,index)
+            is_adapt=any(tool['function']['name']=='finish_evolution' for tool in request.get('tools',[]))
+            if is_adapt:
+                assert 'ADAPT request snapshot' in text
+                assert (int(budget[1]),int(budget[2]))==(16-index,index)
+            else:
+                assert 'task invocation snapshot; fixed for all provider turns in this invocation' in text
+                assert 'remaining is at sampled_at, subsequent requests consume it' in text
+                # Each task takes evaluate -> submit, so its second request
+                # retains the first request's explicitly labeled snapshot.
+                start=index if index==0 or index-1 in adapt_positions or index%2==0 and index<adapt_positions[0] else index-1
+                if index>adapt_positions[0]: start=index if index==adapt_positions[0]+1 else index-1
+                assert (int(budget[1]),int(budget[2]))==(16-start,start)
         assert history[0]['action_id']!=history[1]['action_id']
         names={tool["function"]["name"] for tool in server.requests[0]["tools"]}
         assert {"read","write","edit","bash"}.isdisjoint(names)

@@ -595,10 +595,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
-  const globalBudgetLine = () => {
+  const globalBudgetLine = (scope: string) => {
     const snapshot = options.publicBudget?.();
     if (!snapshot || snapshot.source !== "proxy_admission") return "Global request budget: unknown (no authoritative admission snapshot)";
-    return `Global request budget: model_calls_left=${snapshot.remainingModelCalls}; admitted=${snapshot.admittedModelCalls}/${snapshot.totalModelCalls}; inflight=${snapshot.inflightModelCalls}; rejected=${snapshot.rejectedModelCalls}; wall_left_s=${snapshot.wallSecondsRemaining}; sampled_at_unix_ms=${snapshot.sampledAt}; next_request_included=${snapshot.nextRequestIncluded}; ${snapshot.snapshotScope}`;
+    return `Global request budget: model_calls_left=${snapshot.remainingModelCalls}; admitted=${snapshot.admittedModelCalls}/${snapshot.totalModelCalls}; inflight=${snapshot.inflightModelCalls}; rejected=${snapshot.rejectedModelCalls}; wall_left_s=${snapshot.wallSecondsRemaining}; sampled_at_unix_ms=${snapshot.sampledAt}; next_request_included=${snapshot.nextRequestIncluded}; ${scope}`;
   };
   const unitEconomicsLine = () => {
     const status = system.control.scientificControlStatus();
@@ -620,7 +620,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return ["[Unit Economics]",
       `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`,
       `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`,
-      ...(options.publicBudget ? [globalBudgetLine()] : [])].join("\n");
+      ...(options.publicBudget ? [globalBudgetLine("task invocation snapshot; fixed for all provider turns in this invocation; remaining is at sampled_at, subsequent requests consume it")] : [])].join("\n");
   };
   const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
     const target = guardRead(rawPath);
@@ -1446,7 +1446,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...captured,
             }) + "\n", { flag: "a", mode: 0o600 });
           },
-          get systemPrompt() { return passPrompt + (options.publicBudget ? `\n${globalBudgetLine()}` : ""); }, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+          get systemPrompt() { return passPrompt + (options.publicBudget ? `\n${globalBudgetLine("ADAPT request snapshot")}` : ""); }, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
