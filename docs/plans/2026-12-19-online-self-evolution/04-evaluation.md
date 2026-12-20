@@ -652,3 +652,6 @@ phase说明修复189cb8e已通过现有条件装配/控制更新2项检查，真
 新窄假设：boundary10连续读process offset0..5后round_budget耗尽，未修订第五题反例；现有分页将超过1200字符但仍可完整放入6000字符响应的记录也转成单条fragment，导致不必要的翻页。将能完整放入现有5900字符页的记录直接打包，仅真正放不下的单条记录保留原哈希字符分页；保持6000总上限、原offset、显式恢复游标。预测减少同一证据的机械请求，释放已有审阅轮次；不增加常驻上下文、工具、语义判断或强制研究。若取证成本下降但仍无方法执行/研究，则不声称闭环改善。
 
 fast20冻结主65687ca/Linux da2fb42ea4f288df62c41bc32d411cda73f2e943，manifest 341165c83394f19a66b224a96b8928034e3547610960dff85328c8326c16bc53，02:43:57+08至03:23:57。保持6单元/200请求/2400秒/seed73418/AZ glm-5.3-flash low及既有调度，空Session；联合接口修复诊断（phase说明与分页），不主张单因素收益。分页及Workflow证据定向11/11通过。完整三贡献仍待实际验证。
+
+### fast20运行中：Python内绑定调用在审阅汇总中遗漏
+公开call_b003c3024bbe4738833bd5c9实际调用sr_load v1并报ndarray JSON serialization；boundary4工程审阅修订v2，但策略review_finding sr_selfreport_sr_load_claim_unverified根据外层工具计数错误断言零调用。原因：settled_tool_calls只汇总外层python，不投影其结构化invocations。窄修复把已有运行时invocations单独列为nested_bound_calls，保留父调用、源hash、成功/失败及错误，不增加外层调用计数、不重复计算组件使用，不从代码文本猜调用。两轨共用；已有历史记录也可恢复。预测下一快照审阅可直接看到真实失败，仍需核实实际修订与再次执行。fast20不热改，不把修复投影视为自主闭环。
