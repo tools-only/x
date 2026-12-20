@@ -307,8 +307,15 @@ export function buildCompactDossier(input: Record<string, any>): string {
     const hash = typeof step.hash === "string" ? step.hash.slice(0, 8) : undefined;
     // A component hash is stable across units: do not attach a prior receipt to a later
     // preparation of the same version. Legacy records without an input identity stay unknown.
-    const samePreparation = (event: Record<string, any>) => event.component === step.component
+    const completeIdentity = typeof step.component === "string" && step.component.length > 0
+      && Number.isSafeInteger(step.version) && step.version > 0 && typeof step.hash === "string" && /^[0-9a-f]{64}$/.test(step.hash)
+      && Number.isSafeInteger(step.input_sequence) && step.input_sequence > 0
+      && Number.isSafeInteger(step.workflow_call) && step.workflow_call > 0
+      && typeof step.run_id === "string" && step.run_id.trim().length > 0
+      && typeof step.process_instance === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(step.process_instance);
+    const samePreparation = (event: Record<string, any>) => completeIdentity && event.component === step.component
       && event.version === step.version && event.hash === step.hash
+      && event.run_id === step.run_id && event.process_instance === step.process_instance
       && step.input_sequence !== undefined && event.input_sequence === step.input_sequence
       && step.workflow_call !== undefined && event.workflow_call === step.workflow_call;
     const outcome = [...events].reverse().find(event => event.type === "workflow_unit_outcome"
@@ -348,6 +355,11 @@ export function buildCompactDossier(input: Record<string, any>): string {
       // in the boundary-capped process stream, not a sequence number used as an offset.
       recovery: { tool: "read_process_evidence", source: "process", event_type: "workflow_solve_step",
         offset: steps.length - 1, limit: 1, raw: true },
+      tool_evidence: { tool: "read_process_evidence", source: "process", event_type: "workflow_tool_call",
+        identity_status: completeIdentity ? "complete" : "legacy incomplete; not unique",
+        run_id: step.run_id, process_instance: step.process_instance,
+        input_sequence: step.input_sequence, workflow_call: step.workflow_call, raw: true,
+        note: "Complete public args/results per op_index; follow hashed character recovery for oversized records." },
       schedule: schedule ? clip(`${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}`, 240) : undefined,
     });
   })();
@@ -558,8 +570,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // Keep the factual feedback spine recoverable even when optional sections swamp the
   // global budget. Its strings are locally bounded above; no global allowance is added.
   if (output.length > limit && workflowUse) {
-    const { component, executed, settlement, last_boundary, recovery } = workflowUse;
-    dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery });
+    const { component, executed, settlement, last_boundary, recovery, tool_evidence } = workflowUse;
+    dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery, tool_evidence });
     output = serialize(clean());
   }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.

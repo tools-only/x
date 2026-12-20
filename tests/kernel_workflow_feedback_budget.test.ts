@@ -16,7 +16,8 @@ function fixture(track: Track, events: Record<string, any>[]) {
 }
 function step(overrides: Record<string, any> = {}) {
   return { type: "workflow_solve_step", sequence: 4, input_sequence: 3, workflow_call: 2,
-    component: "unit_prep", version: 1, hash: "0123456789abcdef", tools: [{ tool: "probe", ok: true }],
+    run_id: "fixture", process_instance: "12345678-1234-1234-1234-123456789abc",
+    component: "unit_prep", version: 1, hash: "0123456789abcdef".repeat(4), tools: [{ tool: "probe", ok: true }],
     materials: [{ kind: "skill", name: "mounted_skill", version: 2, status: "mounted" },
       { kind: "skill", name: "missing_skill", status: "missing" }],
     skills: ["mounted_skill", "missing_skill", "legacy_skill", "legacy_skill"], ...overrides };
@@ -123,3 +124,25 @@ for (const track of tracks) {
     assert.equal(JSON.parse(buildCompactDossier(fixture(track, []))).workflow_use, undefined);
   });
 }
+
+test('missing or malformed exact preparation identities remain unknown', () => {
+  for (const track of tracks) for (const identity of [{hash:undefined},{hash:'short'},{version:undefined},{input_sequence:null},{workflow_call:null},{workflow_call:0}]) {
+    const preparation=step(identity);
+    const dossier=JSON.parse(buildCompactDossier(fixture(track,[preparation,outcome(preparation)])));
+    assert.equal(dossier.workflow_use.executed,'unknown');
+    assert.equal(dossier.workflow_use.settlement,undefined);
+  }
+});
+
+test('different runs/processes and legacy missing identities never borrow an outcome',()=>{
+ for(const delta of [{run_id:'other'},{process_instance:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'}]){
+  const preparation=step();const result={...outcome(preparation),...delta};
+  const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,result]))).workflow_use;
+  assert.equal(use.executed,'unknown');assert.equal(use.settlement,undefined);
+ }
+ for(const delta of [{run_id:undefined},{process_instance:undefined},{process_instance:'invalid'}]){
+  const preparation=step(delta);
+  const use=JSON.parse(buildCompactDossier(fixture('strategy_l4_l5',[preparation,outcome(preparation)]))).workflow_use;
+  assert.equal(use.executed,'unknown');assert.match(use.tool_evidence.identity_status,/not unique/);
+ }
+});

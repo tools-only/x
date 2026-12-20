@@ -82,6 +82,9 @@ test("per-attempt identity, normalized canonical args, errors, bounds and single
   assert.equal(ends[0].result_sha256, ends[1].result_sha256);
   assert.equal(ends[2].args_summary, "{}"); assert.equal(ends[2].result_sha256, digest("{}"));
   assert.equal(ends[3].args_truncated, true); assert.equal(ends[3].result_truncated, true);
+  assert.equal(ends[3].args_public.long.length, 700);
+  assert.equal(ends[3].result_public.long.length, 700);
+  assert.notEqual(ends[0].op_index, ends[1].op_index, "same-name calls retain separate complete evidence");
   assert.equal(ends[4].ok, false); assert.equal(ends[4].tool_hash, null); assert.match(ends[4].error, /unavailable/);
   assert.equal(ends[5].ok, false); assert.match(ends[5].error, /expected failure/);
   const uses = h.events("events.jsonl").filter(e => e.kind === "bound_use" && e.payload.via === "workflow_step");
@@ -151,6 +154,8 @@ test("dual-path negative facts: version identity, argument wrapping and truncate
  assert.equal(call.args_truncated,true);assert.equal(call.result_truncated,true);
  assert.equal(call.args_summary.includes('late_discriminant'),false);
  assert.equal(call.summary.includes('late_discriminant'),false);
+ assert.equal(call.result_public.zbranch,'late_discriminant');
+ assert.equal(call.args_public.zbranch,'late_discriminant');
  assert.ok(call.args_sha256,'digest retained, but cannot recover missing branch evidence');
  // Normalize native wrapper only once. Extra nesting is a real parameter change.
  const h=host();await h.define('tool','echo_probe',body);
@@ -158,4 +163,45 @@ test("dual-path negative facts: version identity, argument wrapping and truncate
  const extra=JSON.parse((await h.tools.get('echo_probe').execute('extra',{args:{args:{x:1}}})).content[0].text);
  assert.deepEqual(correct,{x:1});assert.deepEqual(extra,{args:{x:1}});assert.notDeepEqual(correct,extra);
  for(const item of [automatic,native,h]) await item.hooks.get('session_shutdown')({});
+});
+
+test('ADAPT follows public evidence pages and receives the late discriminant', async () => {
+  const h=host();
+  await h.define('tool','echo_probe','def echo_probe(args):'+String.fromCharCode(10)+'    return args'+String.fromCharCode(10));
+  await publish(h,workflow("await ctx.runTool('echo_probe', {padding:'x'.repeat(5000),zbranch:'late-discriminant'}); await ctx.runTool('echo_probe', {second:true});"));
+  await h.sync({sequence:3,type:'input',task:{iteration:2}});
+  const sub=await h.tools.get('submit_candidate').execute('page-sub',{action:{answer:'x'}});
+  await h.sync({sequence:4,type:'receipt',receipt:{iteration:2,action_id:sub.details.action_id,status:'rejected',valid:false,episode_complete:true}});
+  let fragment='',seen=false,round=0;
+  let args:any={source:'process',event_type:'workflow_tool_call',input_sequence:3,workflow_call:1,op_index:1,raw:true,offset:1,limit:1};
+  await h.commands.get('_cognitive_adapt').handler('',{model:{id:'scripted',provider:'mock'},thinkingLevel:'off',modelRegistry:{streamSimple:(_model:any,request:any)=>({result:async()=>{
+    const last=request.messages.at(-1);
+    if(last.role==='toolResult'){
+      assert.ok(last.content[0].text.length<=6000);
+      const page=JSON.parse(last.content[0].text);
+      fragment+=page.records[0].json_fragment;
+      args=page.recovery;
+      if(!args){const restored=JSON.parse(fragment);assert.equal(restored.result_public.zbranch,'late-discriminant');assert.equal(restored.op_index,1);assert.equal(restored.input_sequence,3);seen=true;}
+    }
+    return {role:'assistant',stopReason:'toolUse',usage:{},content:[{type:'toolCall',id:'page-'+(++round),name:seen?'finish_evolution':'read_process_evidence',arguments:seen?{decision:'no_change',note:'recovered'}:args}]};
+  }})}});
+  assert.equal(seen,true);
+  await h.hooks.get('session_shutdown')({});
+});
+
+test('public Workflow raw evidence and summaries omit protected sentinel fields',async()=>{
+ const h=host();
+ await h.define('tool','echo_probe','def echo_probe(args):'+String.fromCharCode(10)+'    return args'+String.fromCharCode(10));
+ const args={value:'public',api_key:'KEY_SENTINEL',nested:{type:'thinking_delta',delta:'THOUGHT_SENTINEL'},events:[{type:'response.reasoning_text.delta',delta:'REASON_SENTINEL'},{type:'text',text:'visible'}],credential:'CRED_SENTINEL'};
+ await publish(h,workflow('await ctx.runTool("echo_probe", '+JSON.stringify(args)+')'));
+ await h.sync({sequence:3,type:'input',task:{iteration:2}});
+ const calls=h.events().filter(e=>e.type==='workflow_tool_call');
+ const raw=JSON.stringify(calls);
+ for(const secret of ['KEY_SENTINEL','THOUGHT_SENTINEL','REASON_SENTINEL','CRED_SENTINEL'])assert.equal(raw.includes(secret),false);
+ const done=calls.find(e=>e.phase==='complete');
+ assert.equal(done.result_public.value,'public');assert.equal(done.args_public.events[0].text,'visible');
+ const canonical=(x:any):string=>Array.isArray(x)?"["+x.map(canonical).join(",")+"]":x!==null&&typeof x==="object"?"{"+Object.keys(x).sort().map(k=>JSON.stringify(k)+":"+canonical(x[k])).join(",")+"}":JSON.stringify(x);
+ assert.equal(done.args_sha256,digest(canonical(args)));
+ assert.match(done.hash_scope,/original values/);
+ await h.hooks.get('session_shutdown')({});
 });

@@ -30,6 +30,77 @@ const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
 const PROBE_OUTPUT_LIMIT = 8 * 1024;
 
+export function publicEvidenceValue(value: any): any {
+  const drop = Symbol('private');
+  const normalize = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const privateKeys = new Set(['thinking','redactedthinking','reasoning','reasoningcontent','reasoningdetails','analysis','signature','sig','thoughtsignature','thinkingsignature','encryptedcontent','encryptedreasoning','authorization','proxyauthorization','headers','apikey','accesstoken','refreshtoken','credential','credentials','password','secret']);
+  const visit = (item: any): any => {
+    if (Array.isArray(item)) return item.map(visit).filter(child => child !== drop);
+    if (item !== null && typeof item === 'object') {
+      let kind = normalize(String(item.type ?? ''));
+      if (kind.startsWith('response')) kind = kind.slice(8);
+      if (['analysis','reasoning'].includes(normalize(String(item.channel ?? ''))) || ['thinking','redactedthinking','reasoning','analysis','signature','thoughtsignature','encryptedreasoning'].some(prefix => kind.startsWith(prefix))) return drop;
+      return Object.fromEntries(Object.entries(item).filter(([key]) => !privateKeys.has(normalize(key))).map(([key,child]) => [key,visit(child)]).filter(([,child]) => child !== drop));
+    }
+    return item;
+  };
+  const cleaned = visit(value);
+  return cleaned === drop ? null : cleaned;
+}
+
+/** Existing record offsets select records; char offsets resume one oversized JSON record. */
+export function pageProcessEvidence(filtered: any[], args: Record<string, any>, compact: (record: any) => any) {
+  const offset = Number.isSafeInteger(args.offset) ? args.offset : 0;
+  const limit = Math.min(Number.isSafeInteger(args.limit) ? args.limit : 20, 50);
+  let start = args.from_tail === true ? Math.max(0, filtered.length - offset - limit) : offset;
+  const end = args.from_tail === true ? Math.max(0, filtered.length - offset) : offset + limit;
+  const picked: any[] = [];
+  const finish = (next: number | null) => ({ total: filtered.length, returned: picked.length, next_offset: next, records: picked });
+  const records = filtered.slice(start, end).map(record => args.raw === true ? record : compact(record));
+  // If the tail window cannot fit, return its newest record first. A cursor
+  // counting back from the tail can then advance without skipping newer rows.
+  if (args.from_tail === true && records.length &&
+      (records.some(record => JSON.stringify(record).length > 1200) || JSON.stringify({ ...finish(offset + records.length), records }).length > 5900)) {
+    start = end - 1;
+  }
+  for (let index = start; index < Math.min(end, filtered.length); index++) {
+    const record = args.raw === true ? filtered[index] : compact(filtered[index]);
+    const serialized = JSON.stringify(record);
+    if (args.record_sha256 !== undefined && createHash("sha256").update(serialized).digest("hex") !== args.record_sha256)
+      throw new Error("record changed while paging");
+    if (serialized.length > 1200) {
+      if (picked.length) break;
+      const charOffset = Number.isSafeInteger(args.record_char_offset) ? args.record_char_offset : 0;
+      if (charOffset < 0 || charOffset >= serialized.length) throw new Error("record_char_offset outside record");
+      if (charOffset > 0 && typeof args.record_sha256 !== "string") throw new Error("record_sha256 required to resume record");
+      const hash = createHash("sha256").update(serialized).digest("hex");
+      let size = Math.min(4000, serialized.length - charOffset);
+      let reply: any;
+      do {
+        const nextChar = charOffset + size;
+        const next = args.from_tail === true ? (index > 0 ? offset + 1 : null) : (index + 1 < filtered.length ? index + 1 : null);
+        reply = { total: filtered.length, returned: 1, next_offset: next,
+          records: [{ truncated: true, record_sha256: hash, record_chars: serialized.length,
+            record_offset: index, char_offset: charOffset, json_fragment: serialized.slice(charOffset, nextChar) }],
+          recovery: nextChar < serialized.length ? { source: args.source, event_type: args.event_type, actor: args.actor,
+            input_sequence: args.input_sequence, workflow_call: args.workflow_call, op_index: args.op_index,
+            run_id: args.run_id, process_instance: args.process_instance,
+            offset: args.from_tail === true ? offset : index, from_tail: args.from_tail === true,
+            limit: 1, raw: args.raw === true, record_char_offset: nextChar, record_sha256: hash } : null };
+        if (JSON.stringify(reply).length <= 6000) return reply;
+        size = Math.floor(size / 2);
+      } while (size > 0);
+      throw new Error("evidence page metadata exceeds budget");
+    }
+    picked.push(record);
+    if (JSON.stringify(finish(index + 1)).length > 5900) { picked.pop(); break; }
+  }
+  if (!picked.length && args.record_sha256 !== undefined) throw new Error("record missing while paging");
+  const next = args.from_tail === true ? (start > 0 ? offset + picked.length : null)
+    : (start + picked.length < filtered.length ? start + picked.length : null);
+  return finish(next);
+}
+
 /** Run a standalone Python file in a real child process with its own process
  *  group, bounded by a wall timeout and with truncated stdout/stderr. This
  *  replaces the in-process/long-lived kernel for one-shot probes so standard
@@ -763,7 +834,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return undefined;
   });
   const recordProcess = (event: Record<string, unknown>) => {
-    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
+    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a", mode: 0o600 });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
       : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
       : event.type === "component_injection" ? "receipt" : undefined;
@@ -778,14 +849,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     pi.on("before_provider_request", event => {
       // Provider payloads are JSON values. Retain the public request surface, not
       // opaque thought/signature blocks or transport credentials. Never mutate it.
-      const publicValue = (value: any): any => {
-        if (Array.isArray(value)) return value.filter(part => !part || typeof part !== "object"
-          || !["thinking", "redacted_thinking", "reasoning", "reasoning_content", "analysis"].includes(part.type)).map(publicValue);
-        if (value !== null && typeof value === "object") return Object.fromEntries(
-          Object.entries(value).filter(([key]) => !/^(authorization|headers|api[_-]?key|access[_-]?token|signature|thought_?signature|thinking_?signature|encrypted_content|encrypted_reasoning|thinking|reasoning|reasoning_content|reasoning_details|analysis)$/i.test(key))
-            .map(([key, item]) => [key, publicValue(item)]));
-        return value;
-      };
+      const publicValue = publicEvidenceValue;
       const payload = event.payload as Record<string, unknown>;
       const request = Object.fromEntries(["model", "messages", "system", "input", "instructions", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens", "stream"]
         .filter(key => payload?.[key] !== undefined).map(key => [key, publicValue(payload[key])]));
@@ -1271,7 +1335,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...evidence,
           recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
           totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
+          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw, input_sequence, workflow_call, op_index, record_char_offset, record_sha256); oversized public JSON uses hashed json_fragment pages; follow recovery and concatenate fragments; returned JSON bounded to 6000 chars",
           limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
         previous_review: existsSync(resolve(root, "evolution-latest.json"))
           ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
@@ -1294,10 +1358,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records (~6000 chars).",
+      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records and 6000 chars. Oversized records return hashed json_fragment pages; concatenate fragments and JSON.parse. Follow recovery to continue a record; next_offset advances records. raw:true selects complete public records before paging.",
         parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
           offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
-          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()) }),
+          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()),
+          record_char_offset: Type.Optional(Type.Number()), record_sha256: Type.Optional(Type.String()),
+          run_id: Type.Optional(Type.String()), process_instance: Type.Optional(Type.String()),
+          input_sequence: Type.Optional(Type.Number()), workflow_call: Type.Optional(Type.Number()), op_index: Type.Optional(Type.Number()) }),
         execute: async (args: Record<string, any>) => {
           const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
           const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;
@@ -1316,40 +1383,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : undefined;
           if (!rawSource) return result("unknown evidence source", true);
           const filtered = rawSource.filter((item: any) => {
+            for (const key of ["input_sequence", "workflow_call", "op_index", "run_id", "process_instance"]) {
+              if (args[key] !== undefined && item[key] !== args[key]) return false;
+            }
             if (typeof args.event_type === "string" && args.event_type && String(item?.type ?? "") !== args.event_type) return false;
             if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
             return true;
           });
-          const cappedLimit = Math.min(limit, 50);
-          const sliceStart = args.from_tail === true
-            ? Math.max(0, filtered.length - offset - cappedLimit)
-            : offset;
-          const sliceEnd = args.from_tail === true
-            ? Math.max(0, filtered.length - offset)
-            : offset + cappedLimit;
-          const picked: any[] = [];
-          let chars = 0;
-          const MAX_CHARS = 6000;
-          const MAX_RECORD_CHARS = 1200;
-          for (const rec of filtered.slice(sliceStart, sliceEnd)) {
-            let view = args.raw === true ? rec : args.source === "process" ? compactProcessEvent(rec) : rec;
-            let serialized = JSON.stringify(view);
-            if (serialized.length > MAX_RECORD_CHARS) {
-              const capped: any = { ...view, truncated: true };
-              if (typeof capped.task?.prompt === "string") capped.task = { ...capped.task, prompt: capped.task.prompt.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.receipt?.observation === "string") capped.receipt = { ...capped.receipt, observation: capped.receipt.observation.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.text === "string") capped.text = capped.text.slice(0, MAX_RECORD_CHARS);
-              view = capped;
-              serialized = JSON.stringify(view);
-            }
-            if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
-            picked.push(view);
-            chars += serialized.length;
-          }
-          const nextOffset = args.from_tail === true
-            ? (sliceStart > 0 ? offset + picked.length : null)
-            : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
-          return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
+          if (args.record_char_offset !== undefined && (!Number.isSafeInteger(args.record_char_offset) || args.record_char_offset < 0))
+            return result('record_char_offset must be a nonnegative integer', true);
+          try { return result(pageProcessEvidence(filtered, args, compactProcessEvent)); }
+          catch (error) { return result(String(error), true); }
         } },
       { name: "read_component", description: readTool.description, parameters: readTool.parameters,
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
@@ -1978,6 +2022,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                         ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
                         : JSON.stringify(value);
                     const argsJson = canonical(args);
+                    const publicArgs = publicEvidenceValue(args);
+                    const publicArgsJson = canonical(publicArgs);
                     const identity = {
                       type: "workflow_tool_call", entrypoint: "solveStep",
                       run_id: experimentRunId, process_instance: processInstance,
@@ -1986,19 +2032,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       op_index: opIndex, tool: name, tool_version: tool?.version ?? null,
                       tool_hash: tool?.hash ?? null, start_ms: Date.now(),
                       args_sha256: createHash("sha256").update(argsJson).digest("hex"),
-                      args_summary: argsJson.slice(0, 300), args_truncated: argsJson.length > 300,
+                      hash_scope: 'args_sha256/result_sha256 hash canonical original values, not filtered public copies',
+                      args_summary: publicArgsJson.slice(0, 300), args_truncated: publicArgsJson.length > 300,
                     };
                     // Append-only start/completion pair: an unmatched start means unknown, never success.
                     recordProcess({ ...identity, phase: "start", end_ms: null, ok: null,
-                      result_sha256: null, truncated: argsJson.length > 300 });
+                      result_sha256: null, truncated: publicArgsJson.length > 300 });
                     const complete = (reply: { ok: boolean; value?: unknown; error?: string }) => {
                       const resultJson = canonical(reply.ok ? reply.value ?? null : { error: reply.error });
-                      const rendered = reply.ok ? JSON.stringify(reply.value ?? null) : `error: ${reply.error}`;
+                      const publicResult = publicEvidenceValue(reply.ok ? reply.value ?? null : { error: reply.error });
+                      const rendered = JSON.stringify(publicResult);
                       recordProcess({ ...identity, phase: "complete", end_ms: Date.now(), ok: reply.ok,
                         result_sha256: createHash("sha256").update(resultJson).digest("hex"),
+                        args_public: publicArgs, result_public: publicResult,
                         summary: rendered.slice(0, 300), result_truncated: rendered.length > 300,
-                        truncated: argsJson.length > 300 || rendered.length > 300,
-                        ...(reply.error ? { error: reply.error.slice(0, 300) } : {}) });
+                        truncated: publicArgsJson.length > 300 || rendered.length > 300,
+                        ...(reply.error ? { error: rendered.slice(0, 300) } : {}) });
                     };
                     if (!eligible(tool) || !tool) {
                       const error = `tool unavailable: ${name}`;
@@ -2026,10 +2075,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       payload: { component: tool, via: "workflow_step", trigger: "automatic", automatic: true, ok: !errText,
                         workflow: { component: plan.component, version: plan.version, hash: plan.hash, workflow_call: plan.workflowCall } },
                     }]);
-                    const rendered = errText ? `error: ${errText}` : JSON.stringify(checked.value ?? null);
+                    const rendered = JSON.stringify(publicEvidenceValue(errText ? {error: errText} : checked.value ?? null));
                     // "Returned successfully", "the tool reported an error" and "the material was
                     // truncated at the call site" are three different facts (01-minimum-loop B).
-                    plan.tools.push({ tool: name, version: tool.version, hash: tool.hash, ok: !errText, ...(errText ? { error: errText.slice(0, 200) } : {}),
+                    plan.tools.push({ tool: name, version: tool.version, hash: tool.hash, ok: !errText, ...(errText ? { error: rendered.slice(0, 200) } : {}),
                       ...(rendered.length > 300 ? { truncated: true } : {}) });
                     plan.toolOutputs.push({
                       tool: name,
@@ -2087,6 +2136,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 ];
                 recordProcess({
                   type: "workflow_solve_step",
+                  run_id: experimentRunId, process_instance: processInstance,
                   component: wf.component.name,
                   version: wf.component.version,
                   hash: plan.hash,
@@ -2273,6 +2323,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const plan = activeWorkflowPlan;
           recordProcess({
             type: "workflow_unit_outcome",
+            run_id: experimentRunId, process_instance: processInstance,
             component: plan.component,
             version: plan.version,
             hash: plan.hash,

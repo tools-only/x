@@ -44,12 +44,17 @@ def audit(manifest_path:Path,out:Path):
                 'verdict':{key:'unknown' for key in ('O','D','P','X','T','F','R','X2')},
                 'reason':'Mechanical association only; no semantic adoption or causality classification.'})
         costs=json.loads((run/'cost.json').read_text()) if (run/'cost.json').exists() else {}
-        summaries.append({'run':run.name,'calls':costs.get('calls'),'reserved_upper_bound_usd':costs.get('reserved_upper_bound_usd'),'actual_billed_usd':costs.get('actual_billed_usd'),'inputs':sum(e.get('type')=='input' for e in public)})
+        meta=json.loads((run/'run_meta.json').read_text()) if (run/'run_meta.json').exists() else {}
+        summaries.append({'run':run.name,'status':meta.get('status','started_unknown'),'calls':costs.get('calls'),'reserved_upper_bound_usd':costs.get('reserved_upper_bound_usd'),'actual_billed_usd':costs.get('actual_billed_usd'),'inputs':sum(e.get('type')=='input' for e in public)})
+    observed={row['run'] for row in summaries}
+    for planned in manifest.get('order',[]):
+        if planned not in observed:
+            summaries.append({'run':planned,'status':'not_run','calls':None,'reserved_upper_bound_usd':None,'actual_billed_usd':None,'inputs':0})
     with (out/'opportunities.jsonl').open('w',encoding='utf-8') as stream:
         for row in rows: stream.write(json.dumps(row,ensure_ascii=False)+'\n')
     (out/'lifecycle-timeline.jsonl').write_text(chr(10).join(json.dumps(row,ensure_ascii=False) for row in timelines)+chr(10),encoding='utf-8')
     with (out/'pairs.csv').open('w',encoding='utf-8',newline='') as stream:
-        writer=csv.DictWriter(stream,fieldnames=['run','calls','reserved_upper_bound_usd','actual_billed_usd','inputs']); writer.writeheader(); writer.writerows(summaries)
+        writer=csv.DictWriter(stream,fieldnames=['run','status','calls','reserved_upper_bound_usd','actual_billed_usd','inputs']); writer.writeheader(); writer.writerows(summaries)
     (out/'audit.md').write_text(f'# V0.1.5 mechanical audit\n\nBatch: {manifest["batch_id"]}\n\n{len(summaries)} runs; {len(rows)} candidate input opportunities.\n\nAll O/D/P/X/T/F/R/X2 semantic verdicts remain unknown pending independent review. No input is silently removed for no publication, failure, or non-use. Reservations are conservative bounds, never billed amounts. B/C comparison requires verified allocation, common input/tool hashes, and downstream action review; this report does not infer those from names or scores.\n',encoding='utf-8')
     return rows
 

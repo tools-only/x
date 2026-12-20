@@ -44,3 +44,14 @@ def test_timeline_preserves_exact_boundaries_and_no_semantic_inference(tmp_path)
     assert not any(row.get('line') == 4 and row['source'] == 'process-evidence.jsonl' for row in first + second)
     assert all(row['semantic_verdict'] == 'unknown' for row in timeline)
     assert 'not copied' not in (output / 'lifecycle-timeline.jsonl').read_text()
+
+
+def test_planned_unstarted_runs_remain_in_summary(tmp_path):
+    import csv
+    (tmp_path/'manifest.json').write_text(json.dumps({'batch_id':'unstarted','order':['U1','U2','U3']}))
+    output=tmp_path/'audit'
+    assert audit(tmp_path/'manifest.json',output)==[]
+    with (output/'pairs.csv').open() as stream:
+        rows=list(csv.DictReader(stream))
+    assert [row['run'] for row in rows]==['U1','U2','U3']
+    assert all(row['status']=='not_run' and row['calls']=='' and row['actual_billed_usd']=='' for row in rows)
