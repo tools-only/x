@@ -36,11 +36,11 @@ export default function(pi: any) {
     workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
     submission:{name:'submit_candidate', detailsKey:'candidate',
       description:'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',
-      parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number()))}),
+      parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number())),decision:Type.Optional(Type.String({description:'Optional public account of what was tested or why a pinned experiment was superseded.'}))}),
       prepareSubmission:(args) => {
         if(typeof args.expression !== 'string') return {ok:false, error:'expression is required'};
         const action = {expression:args.expression, parameters:args.parameters ?? {}};
-        return {ok:true, action, artifactSha256:createHash('sha256').update(JSON.stringify(action)).digest('hex')};
+        return {ok:true, action:{...action,...(typeof args.decision==='string'?{decision:args.decision}:{})}, artifactSha256:createHash('sha256').update(JSON.stringify(action)).digest('hex')};
       }},
     queryMarker:'## Current regression task',
   });

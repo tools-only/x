@@ -1,5 +1,16 @@
 import pytest
 from integrations.v015.runner import evolution_schedule
+from integrations.v015.runner import submission_parts
+
+def test_decision_is_public_experiment_account_not_math_identity(tmp_path):
+    from experiments.v015.symbolic_regression.task import prepare_assets,score_public
+    assets=prepare_assets(tmp_path,seed=3,count=1)
+    candidate,decision,digest=submission_parts({'expression':'x0','decision':'Skipped the pinned trial after observing invalid parameters.'})
+    assert decision.startswith('Skipped')
+    assert set(candidate)=={'expression','parameters'}
+    assert score_public(assets['instances'][0]['public_dir'],**candidate)['valid']
+    assert digest==submission_parts({'expression':'x0','decision':'Actually ran a different trial.'})[2]
+    assert submission_parts({'expression':'x0'})[1] is None
 
 def test_ordinary_cadence_unchanged():
     schedule=evolution_schedule({'mode':'U'})

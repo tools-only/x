@@ -459,3 +459,11 @@ U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4�
 序号呈现focused功能测试2/2通过（1.335s），runs/07-evidence-recovery/input-identity-focused.log；诊断配置隔离测试2/2通过。普通默认4/8/4保持；这些测试不证明实际采用或收益。
 
 启动前核对原三目标发现SR适配器漏配consultPolicy，默认子研究无工具，仅文字回复，第三项ReAct/CodeAct协同缺少执行入口。复用Frontier既有配置allowTransient=true/maxPerUnit=4/enableReadonlyVerify=true/maxVerifyRounds=4及现有隔离Python，不新增研究机制，不规定研究方法或强制调用。原目标见2026-12-12-session-closed-loop.md:134-136，同session三链联动而非仅Workflow。现有真实子进程consult/python_probe定向功能检查1/1通过，1.413秒；真实自主研究尚未验证。冻结前纳入修复，不改已运行旧快照。
+
+### 7.14 fast-01实际断点与复跑修复（15:26）
+
+首题7请求提交、结算2触发工程审阅；第二请求流缺finish_reason，incomplete/error后正常回TASK。第二题累计26请求提交，结算4触发dual工程/策略；工程自主发布memory/sr_eval_usage@v1并pin下题fit/score计划，后继input5实际注入并调用fit；记忆有不准确的历史归因，采用/收益不能等同曝光。策略pass首请求502 TimeoutError，未发布方法。无Workflow或consult/probe。
+
+真实pin提示要求submit_candidate.decision但SR未提供字段，且receipt未承载说明，属于确定适配合同缺口。修复为optional公开decision→action原话→receipt.hypothesis；数学candidate/hash/评分排除说明。仅恢复已有M1合同，不自动判断执行或成立。针对性评分/身份测试3/3通过。
+
+本地SSE异常chunk+无换行尾段复现79→67字节丢失。修复先read1按字节透传，再独立有界解析usage，不伪造结束标记。7种字节oracle含缺finish负例；proxy相关14/14通过5.77秒，runs/07-evidence-recovery/sse-tail-tests.log。无法据此断言fast真实错误由此导致。下一fast-02为全新会话与快照，保持同任务/模型/诊断调度，15:55截止不延长；旧run保留已发生事实，不复制会话冒充无损分叉。

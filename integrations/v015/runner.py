@@ -22,6 +22,13 @@ def evolution_schedule(manifest: dict):
         raise ValueError('fast diagnostic cadence must match preregistered 1/2 settlement, eight-round schedule')
     return expected
 
+def submission_parts(action: dict):
+    candidate={'expression':action['expression'],'parameters':action.get('parameters',{})}
+    decision=action.get('decision')
+    if decision is not None and not isinstance(decision,str):
+        raise ValueError('submission decision must be public text')
+    return candidate,decision,hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
+
 def run_session(manifest_path:Path, manifest:dict):
     schedule=evolution_schedule(manifest)
     from integrations.v015.environment import verify_environment
@@ -124,10 +131,10 @@ def run_session(manifest_path:Path, manifest:dict):
             submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]
             if not submits:
                 append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
-            details=submits[-1]['result']['details']; candidate=details['candidate']; metrics=score_public(problem,**candidate)
-            sha=hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
+            details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
-            row={**receipt,'candidate':candidate,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
+            if decision is not None: receipt['hypothesis']=decision
+            row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:
                 command('_cognitive_adapt','')
