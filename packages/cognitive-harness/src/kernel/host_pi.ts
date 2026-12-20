@@ -176,7 +176,9 @@ const MINIMAL_TOOL_TEMPLATE = `
 
 [Minimal valid tool template]
 def <name>(args):
-    # args is a dict; for role="preflight" or "invariant", return {"ok": True} or {"ok": False, "error": "..."}
+    # args is a dict: preflight/invariant gets args.get("code", "") (and optional "path");
+    # checker gets args.get("draft"), args.get("task"), args.get("sequence");
+    # keep auto-role tools fast (<5s; heavy benchmarks belong in workspace scripts run via bash/codemode).
     return {"ok": True}`;
 const MINIMAL_ORCHESTRATION_TEMPLATES = `
 
@@ -549,6 +551,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let toolCallsThisUnit = 0;
   let unitToolWaits: ToolWait[] = [];
+  const unitUsedComponents = new Map<string, { kind: Kind; name: string; version: number; hash: string }>();
+  const rememberUnitUsed = (item: { kind?: string; name?: string; version?: number; hash?: string } | undefined) => {
+    if (evolutionController || !item?.kind || !item?.name || typeof item.version !== "number" || !item.hash) return;
+    unitUsedComponents.set(`${item.kind}/${item.name}@v${item.version}:${item.hash}`, {
+      kind: item.kind as Kind, name: item.name, version: item.version, hash: item.hash,
+    });
+  };
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
   let nestedCallsThisUnit = 0;
@@ -807,7 +816,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const call of output.invocations ?? []) {
       const entry = components.lineageFor("tool", call.name).find(item => item.body_hash === call.source_sha256);
       const component = entry ? components.read("tool", call.name, entry.version) : undefined;
-      if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use", payload: { component, ok: call.ok } }]);
+      if (component) {
+        system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use", payload: { component, ok: call.ok } }]);
+        if (call.ok) rememberUnitUsed(component);
+      }
     }
   };
   // A bound Python tool invoked directly (native tool call) or automatically (sensor/checker
@@ -1018,6 +1030,70 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return { error: out.stderr.trim() || (out.exit_code !== 0 ? `python exited with code ${out.exit_code}` : "no result from python tool") };
   };
+  const normalizeRoleVerdict = (role: string, rawValue: unknown): { valid: boolean; output?: Record<string, unknown>; error?: string } => {
+    const isPlainObj = rawValue !== null && typeof rawValue === "object" && !Array.isArray(rawValue);
+    if (isSensorRole(role)) {
+      return isPlainObj
+        ? { valid: true, output: rawValue as Record<string, unknown> }
+        : { valid: false, error: `invalid ${role} result: expected a JSON object` };
+    }
+    if (!isPlainObj) {
+      return { valid: false, error: `invalid ${role} result: expected a JSON object` };
+    }
+    const raw = rawValue as Record<string, unknown>;
+    const keys = Object.keys(raw).slice(0, 8).join(", ") || "none";
+    if (role === "checker") {
+      const flag = typeof raw.done === "boolean" ? raw.done
+        : typeof raw.ok === "boolean" ? raw.ok
+        : typeof raw.valid === "boolean" ? raw.valid
+        : undefined;
+      if (flag === undefined) {
+        return { valid: false, error: `invalid checker result: expected JSON object with boolean 'ok' or 'done' (got keys: ${keys})` };
+      }
+      if (raw.progress !== undefined && (typeof raw.progress !== "number" || !Number.isFinite(raw.progress))) {
+        return { valid: false, error: "invalid checker result: 'progress' must be a finite number" };
+      }
+      if (raw.violations !== undefined && (!Array.isArray(raw.violations) || raw.violations.some(v => typeof v !== "string"))) {
+        return { valid: false, error: "invalid checker result: 'violations' must be a string array" };
+      }
+      const msg = typeof raw.error === "string" ? raw.error : typeof raw.reason === "string" ? raw.reason : undefined;
+      const output: Record<string, unknown> = { ...raw, done: flag, ...(raw.violations === undefined && !flag && msg ? { violations: [msg] } : {}) };
+      return { valid: true, output };
+    }
+    // preflight / invariant
+    const okFlag = typeof raw.ok === "boolean" ? raw.ok
+      : typeof raw.valid === "boolean" ? raw.valid
+      : typeof raw.done === "boolean" ? raw.done
+      : undefined;
+    if (okFlag === undefined) {
+      return { valid: false, error: `invalid ${role} result: expected JSON object with boolean 'ok' (got keys: ${keys})` };
+    }
+    return { valid: true, output: { ...raw, ok: okFlag } };
+  };
+  const smokeTestAutoRoleTool = async (name: string, body: string, role: string) => {
+    let sampleCode = "";
+    try {
+      const wsCtx = system.adapter.workspaceContext?.() as Record<string, unknown> | undefined;
+      const firstStr = wsCtx && typeof wsCtx === "object" ? Object.values(wsCtx).find(v => typeof v === "string") : undefined;
+      if (typeof firstStr === "string") sampleCode = firstStr;
+    } catch { /* sample defaults to empty string */ }
+    const sampleArgs: Record<string, unknown> = isSensorRole(role)
+      ? { task: lastTask ?? { prompt: "" }, sequence: syncedSequence }
+      : role === "checker"
+        ? { task: lastTask ?? { prompt: "" }, draft: sampleCode, sequence: syncedSequence }
+        : { code: sampleCode, path: "" };
+    // Always run contract smoke in an isolated subprocess: `@tool(role="preflight")` publishes via
+    // an RPC callback inside `python.run`, so re-entering `python.run` would deadlock the
+    // single-threaded kernel and pollute cell globals.
+    const smokeRes = await pythonSubprocessInvoke(name, body, sampleArgs);
+    if (smokeRes.error) {
+      throw new Error(`tool/${name} (${role}) failed publish contract smoke: ${String(smokeRes.error).slice(0, 300)}`);
+    }
+    const verdict = normalizeRoleVerdict(role, smokeRes.value);
+    if (!verdict.valid) {
+      throw new Error(`tool/${name} (${role}) failed publish contract smoke: ${verdict.error}`);
+    }
+  };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
     latestRole = undefined;
@@ -1029,17 +1105,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ? await pythonSubprocessInvoke(item.name, item.body, args)
         : (await python.run({ invoke: { name: item.name, source: item.body, args } },
           async () => ({ error: "host access is disabled during automatic tool checks" }))).result;
-      const output = roleResult.value;
-      const valid = !roleResult.error && (wantSensor ? output && typeof output === "object" && !Array.isArray(output)
-        : output && typeof output === "object" && typeof output.done === "boolean"
-          && (output.progress === undefined || typeof output.progress === "number" && Number.isFinite(output.progress))
-          && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
-      const error = valid ? "" : String(roleResult.error ?? `invalid ${role} result`);
-      components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), witness: error });
+      const verdict = roleResult.error
+        ? { valid: false, output: undefined, error: String(roleResult.error) }
+        : normalizeRoleVerdict(wantSensor ? "sensor" : "checker", roleResult.value);
+      const valid = verdict.valid;
+      const output = verdict.output;
+      const error = valid ? "" : String(verdict.error ?? `invalid ${role} result`);
+      const checkerFlagged = !wantSensor && valid && output?.done === false;
+      const invEntry = components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), action_producing: checkerFlagged, witness: error });
       // Automatic role runs happen on the input/receipt sync itself, so this records against
       // the live unitId and actor "task"; no separate event payload fold is needed.
-      recordBoundUse(item, Boolean(valid), { via: role, automatic: true, ...(valid ? {} : { error: error.slice(0, 300) }) });
-      if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
+      recordBoundUse(item, Boolean(valid), { via: role, automatic: true, ...(valid ? {} : { error: error.slice(0, 300) }), ...(checkerFlagged ? { changed_action: true } : {}) });
+      if (!wantSensor && valid) {
+        system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck",
+          payload: { component: item, valid: output?.done === true, intervention: true, ...(checkerFlagged ? { changed_action: true } : {}) } }]);
+      }
+      if (!valid && (invEntry?.consecutive_failures ?? 0) >= 2) {
+        components.markStatus("tool", item.name, "quarantined");
+        recordProcess({ type: "auto_quarantine", kind: "tool", name: item.name, version: item.version,
+          consecutive_failures: invEntry.consecutive_failures, error: error.slice(0, 200) });
+      } else if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
       else if (item.status === "probation") components.markStatus("tool", item.name, "confirmed");
       if (valid && wantSensor) {
         const lastSeq = system.log.list().at(-1)?.seq ?? 0;
@@ -1792,6 +1877,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     // the default scope instead of asking the agent to name a field it cannot see.
     const pinned: Record<string, unknown> = { scope: "run" };
     for (const [key, value] of Object.entries(scope)) if (value !== undefined && value !== null) pinned[key] = value;
+    if (typeof pinned.role === "string" && ["sensor", "digest", "checker", "preflight", "invariant"].includes(pinned.role)) {
+      await smokeTestAutoRoleTool(name, source, pinned.role);
+    }
     const previous = components.current("tool", name);
     const item = await system.publishWorkspace({ t: "publish_tool", name, source, ...pinned } as WorkspaceToolRequest);
     if (previous?.version === item.version)
@@ -1850,6 +1938,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (boundResult.error) throw new Error(boundResult.error);
           components.recordInvocation("tool", name, cycle, cycle, { ok: true });
           recordBoundUse(item, true);
+          rememberUnitUsed(item);
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
           return result(boundResult.value);
         } catch (error) {
@@ -1948,6 +2037,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "input") {
         activeWorkflowPlan = undefined;
         workflowCallsThisUnit = 0;
+        unitUsedComponents.clear();
+        const activeCtrls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+        if (typeof activeCtrls.phase === "string" && activeCtrls.phase.trim()) {
+          recordControlConsumption("phase", activeCtrls.phase, true);
+        }
+        const appliedCtrls = ((event.task as Record<string, unknown> | undefined)?.facts as Record<string, unknown> | undefined)?.applied_controls;
+        if (appliedCtrls && typeof appliedCtrls === "object" && !Array.isArray(appliedCtrls)) {
+          for (const [k, v] of Object.entries(appliedCtrls as Record<string, unknown>)) {
+            if (activeCtrls[k] !== undefined && v !== false && v !== null && v !== undefined) {
+              recordControlConsumption(k, activeCtrls[k], true);
+            }
+          }
+        }
         await runRole("digest", { task: lastTask, sequence }, sequence);
         if (prime[2]) {
           const wf = system.activeWorkflow();
@@ -2006,6 +2108,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                         async () => ({ error: "host access disabled during workflow step" }))).result;
                     const errText = checked.error ? String(checked.error) : "";
                     components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
+                    if (!errText) rememberUnitUsed(tool);
                     system.append([{
                       unitId: system.continuity.snapshot().unitId,
                       actor: "system",
@@ -2029,7 +2132,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, opts.readonlyVerify === true);
                       plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
@@ -2056,6 +2159,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               });
               if (!wfRes.skipped) {
                 activeWorkflowPlan = plan;
+                rememberUnitUsed(wf.component);
                 workflowPlans.set(sequence, plan);
                 // B (prepare): resolve every material the workflow named against the version live at
                 // this boundary, so "the preparation asked for it" never silently becomes "the unit
@@ -2420,7 +2524,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, opts.readonlyVerify === true);
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
@@ -2654,11 +2758,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
-      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively as a callable name. "
+      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool} (args:{'code','path?'}); checker-> {'ok': bool} or {'done': bool} (args:{'task','draft','sequence'}); sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; keep auto-role tools fast (<5s; heavy benchmarks belong in workspace scripts run via bash/codemode); others mount natively as a callable name. "
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B), // loop-policy-ts-v1 (<=12KB), or // workflow-ts-v1 (<=12KB; optional export async function solveStep(ctx) / afterSettle(outcome,ctx), ABI types pre-bound; ctx.runTool(name,args)->{ok,value,error}, ctx.step({skills,prompts,memories,instruction,feedback}), ctx.runAgent(name,{question,readonlyVerify}), ctx.evolve({trigger,focus})); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -2750,6 +2854,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const publishHost = args.kind === "tool"
           ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
           : restored?._host;
+        if (args.kind === "tool" && args.op !== "retire" && toolRole && ["sensor", "digest", "checker", "preflight", "invariant"].includes(toolRole)) {
+          await smokeTestAutoRoleTool(args.name, rawOrchBody, toolRole);
+        }
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
@@ -2846,6 +2953,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const item = args.version ? components.read(kind, args.name, args.version) : components.current(kind, args.name);
         if (!item || item.retired) throw new Error("component not found");
         components.recordRead(item.kind, item.name, cycle, cycle);
+        if (item.kind === "skill" || item.kind === "memory") rememberUnitUsed(item);
         recordProcess({ type: "component_read", kind: item.kind, name: item.name, version: item.version });
         return result(item);
       } catch (error) { return result(String(error), true); }
@@ -2964,6 +3072,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const key = `${item.kind}/${item.name}`;
           injectedMap.set(key, item);
           workflowMountedIds.add(key);
+          rememberUnitUsed(item);
         }
       };
       mountPlanned("skill", plan.skills);
@@ -3317,20 +3426,40 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? await pythonSubprocessInvoke(guard.name, guard.body, preflightArgs)
           : (await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
             async () => ({ error: "host access is disabled during preflight" }))).result;
-        const output = guardResult.value as { ok?: boolean; reason?: string; error?: string } | undefined;
-        const valid = !guardResult.error && output?.ok === true;
-        // A preflight that crashes/times out is a preflight failure, not a candidate
-        // rejection: say so explicitly so the author knows to revise or retire it.
-        const guardFailure = guardResult.error
-          ? `preflight_error (candidate not evaluated; revise or retire preflight ${guard.name}): ${String(guardResult.error).slice(0, 300)}`
+        const guardVerdict = guardResult.error
+          ? { valid: false, output: undefined, error: String(guardResult.error) }
+          : normalizeRoleVerdict("preflight", guardResult.value);
+        const toolOk = guardVerdict.valid;
+        const output = guardVerdict.output as { ok?: boolean; reason?: string; error?: string } | undefined;
+        const valid = toolOk && output?.ok === true;
+        // A preflight that crashes/times out or violates the return contract is a preflight failure,
+        // not a candidate rejection: say so explicitly so the author knows to revise or retire it.
+        const guardFailure = !toolOk
+          ? `preflight_error (candidate not evaluated; revise or retire preflight ${guard.name}): ${String(guardVerdict.error ?? "invalid preflight result").slice(0, 300)}`
           : String(output?.reason ?? output?.error ?? "preflight rejected");
+        const caughtBadDraft = toolOk && !valid;
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
-          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, trigger: "automatic", output, error: guardResult.error } },
-          { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
-        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: guardFailure });
-        if (!valid) return result(guardFailure, true);
+          payload: { component: guard, ok: toolOk, via: "precheck", automatic: true, trigger: "automatic",
+            output: output ?? guardResult.value, ...(toolOk ? {} : { error: guardFailure }), ...(caughtBadDraft ? { changed_action: true } : {}) } },
+          { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck",
+            payload: { component: guard, valid, ...(toolOk ? { intervention: true } : {}), ...(caughtBadDraft ? { changed_action: true } : {}) } }]);
+        const invEntry = components.recordInvocation("tool", guard.name, cycle, cycle, { ok: toolOk, action_producing: caughtBadDraft, witness: valid ? "" : guardFailure });
+        let returnFailure = guardFailure;
+        if (!toolOk && (invEntry?.consecutive_failures ?? 0) >= 2) {
+          components.markStatus("tool", guard.name, "quarantined");
+          recordProcess({ type: "auto_quarantine", kind: "tool", name: guard.name, version: guard.version,
+            consecutive_failures: invEntry.consecutive_failures, error: guardFailure.slice(0, 200) });
+          returnFailure = `${guardFailure}; auto-quarantined after 2 consecutive failures`;
+        }
+        if (!valid) return result(returnFailure, true);
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
+      for (const usedRef of unitUsedComponents.values()) {
+        components.recordActionProduced(usedRef.kind, usedRef.name, cycle, cycle);
+        system.append([{ unitId: system.continuity.snapshot().unitId, actor: "task", kind: "receipt", provenance: "host",
+          payload: { component: usedRef, action_evidence: true, changed_action: true } }]);
+      }
+      unitUsedComponents.clear();
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
       completedActions.set(toolCallId, pendingAction);
       toolCallsThisUnit = 0;

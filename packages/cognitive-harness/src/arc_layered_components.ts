@@ -399,6 +399,16 @@ export class LayeredComponents {
     this.saveStats();
     return entry;
   }
+  recordActionProduced(kind: Kind, name: string, level: number, step: number) {
+    const entry = this.ensureStats(kind, name, level, step);
+    const bucket = entry.by_level[String(level)] ??= emptyBucket();
+    bucket.action_producing += 1;
+    entry.total.action_producing += 1;
+    entry.last_used_level = level;
+    entry.last_used_step = step;
+    this.saveStats();
+    return entry;
+  }
   recordToolUtility(name: string, level: number, step: number, result: { newState?: boolean; manualRescan?: boolean; semanticAnomaly?: boolean }) {
     const entry = this.ensureStats("tool", name, level, step);
     const bucket = entry.by_level[String(level)] ??= emptyBucket();

@@ -627,6 +627,7 @@ export function createSelfEvolutionSystem(options: {
       if (settled) return settled.payload as unknown as typeof outcome;
       activate();
       const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; interventions: number; changed_action: boolean }>();
+      const componentFailures = new Map<string, number>();
       const proposalRequestId = outcome.domainFacts?.proposalRequestId;
       const precheckRequestId = outcome.domainFacts?.precheckRequestId;
       const sourceEvents = log.list().filter(event => event.actor !== "review" && (
@@ -645,6 +646,9 @@ export function createSelfEvolutionSystem(options: {
         if (activation && event.seq < activation.seq) continue;
         const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
         facts.shown ||= event.kind === "component_exposure";
+        if (event.kind === "bound_use" && event.payload.ok === false) {
+          componentFailures.set(key, (componentFailures.get(key) ?? 0) + 1);
+        }
         if (event.kind === "component_read"
             // An automatic role run (sensor/digest/checker) is an observation the host makes on its own,
             // not a change the agent chose: it counts as use for attribution but not as an intervention.
@@ -656,11 +660,18 @@ export function createSelfEvolutionSystem(options: {
       outcome.domainFacts = { ...outcome.domainFacts, components: [...components.values()] };
       append([{ unitId: outcome.unitId, requestId: typeof proposalRequestId === "string" ? proposalRequestId : undefined,
         actor: "system", kind: "unit_outcome", provenance: outcome.provenance, payload: { ...outcome } }]);
+      const unitBaselineScore = typeof outcome.domainFacts?.parentScore === "number" && Number.isFinite(outcome.domainFacts.parentScore)
+        ? outcome.domainFacts.parentScore : undefined;
       const settledTrials = trials.recordAll(activeTrial => {
-        const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
+        const key = `${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`;
+        const trialFacts = components.get(key);
         const interventions = trialFacts?.interventions ?? 0;
+        const failuresCount = componentFailures.get(key) ?? 0;
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
-          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions };
+          score: outcome.score,
+          ...(unitBaselineScore !== undefined ? { baselineScore: unitBaselineScore } : {}),
+          ...(failuresCount > 0 ? { componentFailures: failuresCount } : {}),
+          authoritative: outcome.provenance === "evaluator", interventions };
       });
       for (const trial of settledTrials) {
         const trialFacts = components.get(`${trial.trial.kind}/${trial.trial.name}@v${trial.trial.version}:${trial.trial.hash}`);

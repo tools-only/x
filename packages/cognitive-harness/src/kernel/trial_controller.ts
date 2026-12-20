@@ -2,7 +2,7 @@ import type { Component, LayeredComponents } from "../arc_layered_components.ts"
 
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
 export type TrialTrack = "tool" | "orchestration" | "prompt" | "other";
-export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number };
+export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; baselineScore?: number; componentFailures?: number; authoritative?: boolean; interventions?: number };
 export type TrialState = Ref & { status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive"; remaining: number; invalidStreak: number; baselineScore?: number; deltas: TrialOutcome[]; advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention" };
 
 export function trialTrackOf(kind: Component["kind"]): TrialTrack {
@@ -65,27 +65,39 @@ export class TrialController {
     const targetTrack = this.resolveActiveTrack(track);
     const active = targetTrack ? this.slots.get(targetTrack) : undefined;
     if (!targetTrack || !active || active.status !== "trial") throw new Error("no active trial");
-    const invalidStreak = outcome.authoritative === false ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
+    const componentFailed = (outcome.componentFailures ?? 0) > 0;
+    const invalidStreak = componentFailed
+      ? active.invalidStreak + 1
+      : outcome.authoritative === false ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
     const trial = { ...active,
       remaining: active.remaining - (this.options.advisoryOnly && outcome.authoritative === false ? 0 : 1),
       invalidStreak, deltas: [...active.deltas, outcome] };
     const valid = trial.deltas.filter(delta => delta.authoritative !== false && delta.valid);
+    const gains = valid.flatMap(delta => {
+      const ref = typeof delta.baselineScore === "number" && Number.isFinite(delta.baselineScore)
+        ? delta.baselineScore
+        : trial.baselineScore;
+      return typeof delta.score === "number" && Number.isFinite(delta.score) && ref !== undefined
+        ? [delta.score - ref]
+        : [];
+    });
     const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
-    const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
-    const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
+    const improved = gains.length > 0 && Math.max(...gains) > 0;
+    const regressed = gains.length > 0 && Math.max(...gains) < 0;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
     const verdict: TrialState["status"] | undefined = this.options.advisoryOnly
       ? trial.remaining <= 0 ? "inconclusive" : undefined
       : shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
       ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
-        && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
+        && (trial.baselineScore === undefined && gains.length === 0
+          || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
     const advisoryObservation: TrialState["advisoryObservation"] = this.options.advisoryOnly && verdict === "inconclusive"
       ? (valid.every(delta => (delta.interventions ?? 0) <= 0)
         ? "no_intervention"
-        : trial.baselineScore !== undefined && scores.length > 0
-          ? Math.max(...scores) > trial.baselineScore ? "observed_improved"
-            : Math.max(...scores) < trial.baselineScore ? "observed_regressed" : "observed_neutral"
+        : gains.length > 0
+          ? Math.max(...gains) > 0 ? "observed_improved"
+            : Math.max(...gains) < 0 ? "observed_regressed" : "observed_neutral"
           : valid.length > 0 ? "observed_neutral" : undefined)
       : undefined;
     const updated: TrialState = verdict ? { ...trial, status: verdict, ...(advisoryObservation ? { advisoryObservation } : {}) } : trial;

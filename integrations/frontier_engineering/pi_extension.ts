@@ -184,7 +184,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 6 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -230,7 +230,11 @@ export class FrontierPiAdapter implements DomainAdapter {
       checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
       failureSignature: rejected && !isPrecheckEvidence(source) && source !== "infra_fault"
         ? normalizeFailureSignature(feedback.validation_diagnostic ?? feedback.diagnostic ?? raw?.diagnostic) : undefined,
-      domainFacts: { proposalRequestId: feedback.process_request_id, artifactRef: typeof feedback.submission?.ref === "string" ? feedback.submission.ref : undefined } };
+      domainFacts: {
+        proposalRequestId: feedback.process_request_id,
+        artifactRef: typeof feedback.submission?.ref === "string" ? feedback.submission.ref : undefined,
+        ...(typeof feedback.parent_score === "number" && Number.isFinite(feedback.parent_score) ? { parentScore: feedback.parent_score } : {}),
+      } };
   }
   workspaceContext() {
     return { candidate_code: this.readWorkspaceTarget(), public_metrics: this.config.public_metrics ?? {},
@@ -393,8 +397,9 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // immediately after a settled unit when the host reports adapt_due on the sync receipt.
     // The subscription is the one list the harness reads for that default (unit_settlement.ts),
     // so a signal added there reaches this arm without a second place to edit.
-    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
-    advisoryTrials: config.advisory_trials !== false,
+    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 6 },
+    advisoryTrials: config.advisory_trials === true,
+    successPredicate: () => config.advisory_trials !== true,
     trialWindow: config.trial_window ?? 2,
     controlBudgets: (() => {
       const maxWallMs = typeof config.max_wall_seconds === "number" && Number.isFinite(config.max_wall_seconds) && config.max_wall_seconds > 0

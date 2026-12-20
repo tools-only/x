@@ -517,3 +517,18 @@ def test_remaining_turn_budget_reserves_settle_grace_for_long_runs():
     # Long wall limits (e.g. 3600s) reserve WALL_SETTLE_GRACE_S (45s) for final sync/settlement.
     assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3000.0) == 555.0
     assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3590.0) == 15.0
+
+
+def test_advisory_trials_default_false_and_receipt_carries_parent_score():
+    assert pi_algorithm.DEFAULTS["advisory_trials"] is False
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    receipt = algo._receipt_for(
+        {"valid": True, "score": 84.0, "relative_score": 84.0, "decision": "evaluated", "metrics": {"elapsed_s": 1.2}},
+        "deadbeef1234",
+        iteration=5,
+        no_progress_streak=0,
+        parent_score=80.5,
+        parent_sha="abc12345",
+    )
+    assert receipt["parent_score"] == 80.5
+    assert receipt["parent_sha"] == "abc12345"

@@ -60,7 +60,7 @@ DEFAULTS: dict[str, Any] = {
     # aggregating small calls and stays selectable as the control arm for E1
     # (docs/plans/2026-12-20-frontier-codeact-efficiency.md).
     "codemode_prompt": "experiment",
-    "advisory_trials": True,
+    "advisory_trials": False,
     "trial_window": 2,
     "best_confirmation_evaluations": 1,
     "max_artifact_retests": 1,
@@ -993,7 +993,9 @@ class CognitivePiAlgorithm(Algorithm):
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
 
     def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None,
-                     *, no_progress_streak: int | None = None) -> dict[str, Any]:
+                     *, no_progress_streak: int | None = None,
+                     parent_score: float | None = None,
+                     parent_sha: str | None = None) -> dict[str, Any]:
         valid = bool(entry.get("valid"))
         decision = str(entry.get("decision") or "")
         improved = bool(entry.get("improved")) or decision in ("accepted", "confirmed")
@@ -1019,6 +1021,10 @@ class CognitivePiAlgorithm(Algorithm):
             receipt["no_progress_streak"] = int(no_progress_streak)
         if iteration is not None:
             receipt["iteration"] = iteration
+        if isinstance(parent_score, (int, float)) and not isinstance(parent_score, bool) and math.isfinite(float(parent_score)):
+            receipt["parent_score"] = float(parent_score)
+        if isinstance(parent_sha, str) and parent_sha:
+            receipt["parent_sha"] = parent_sha
         for extra_key in ("code_bytes", "diff_added", "diff_removed"):
             if entry.get(extra_key) is not None:
                 receipt[extra_key] = entry[extra_key]
@@ -1332,11 +1338,16 @@ class CognitivePiAlgorithm(Algorithm):
 
                 # Sequence 2k-1: task input.
                 input_seq = next_sequence()
+                input_facts = {
+                    "best_score": tracker.status().get("best_score"),
+                    "parent": parent.get("candidate") or parent.get("parent"),
+                }
+                if selection != "best" and parent.get("requested") == selection:
+                    input_facts["applied_controls"] = {"parentSelection": parent.get("applied") or selection}
                 self._append_public_events([{
                     "sequence": input_seq, "type": "input",
                     "task": {"prompt": task_text[:2000], "iteration": iteration,
-                             "facts": {"best_score": tracker.status().get("best_score"),
-                                       "parent": parent.get("candidate") or parent.get("parent")}},
+                             "facts": input_facts},
                 }])
                 sync = self._sync_dict(kernel, input_seq)
                 apply_controls(sync)
@@ -1350,6 +1361,8 @@ class CognitivePiAlgorithm(Algorithm):
                         replay = self._receipt_for(
                             last_eval_row, "", iteration - 1,
                             no_progress_streak=tracker.no_progress_streak,
+                            parent_score=parent.get("score"),
+                            parent_sha=parent.get("parent"),
                         )
                     if replay is not None and iteration > 1:
                         replay = {**replay, "iteration": iteration}
@@ -1538,6 +1551,8 @@ class CognitivePiAlgorithm(Algorithm):
                         receipt = self._receipt_for(
                             entry or {}, current_sha, iteration,
                             no_progress_streak=tracker.no_progress_streak,
+                            parent_score=parent.get("score"),
+                            parent_sha=parent.get("parent"),
                         )
                         if hypothesis:
                             receipt["hypothesis"] = hypothesis
