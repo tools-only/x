@@ -4,6 +4,28 @@ import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, t
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test("strategy without domain ledger preserves public outcome identities and incomparable scores", () => {
+  const input: any = fixture("strategy_l4_l5", []);
+  input.boundary.task = { goalSummary: "Solve independent tasks" };
+  input.historyEvents = [
+    { type: "input", sequence: 1 },
+    { type: "receipt", sequence: 2, receipt: { iteration: 1, valid: false, score: -1e-32, progress_comparable: false, hypothesis: "I tested it" } },
+    { type: "input", sequence: 3 },
+    { type: "receipt", sequence: 4, receipt: { iteration: 2, valid: true, score: 0 } },
+    { type: "receipt", sequence: 22, receipt: { score: 99 } },
+  ];
+  const dossier = JSON.parse(buildCompactDossier(input));
+  assert.equal(dossier.task_anchor, "Solve independent tasks");
+  assert.equal(dossier.recent_public_outcomes.length, 2);
+  assert.equal(dossier.recent_public_outcomes[0].input_event_sequence, 1);
+  assert.equal(dossier.recent_public_outcomes[1].input_event_sequence, 3);
+  assert.equal(dossier.recent_public_outcomes[0].score, -1e-32);
+  assert.equal(dossier.recent_public_outcomes[0].progress_comparable, false);
+  assert.equal(dossier.recent_public_outcomes[0].submitter_report, "I tested it");
+  assert.equal(dossier.recent_public_outcomes[0].delta_best, undefined);
+  input.brief = { trajectory_rows: [{ iter: 1, score: 1 }] };
+  assert.equal(JSON.parse(buildCompactDossier(input)).recent_public_outcomes, undefined);
+});
 function fixture(track: Track, events: Record<string, any>[]) {
   return {
     passTrack: track, passSignals: ["periodic"],

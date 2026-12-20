@@ -445,7 +445,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         unknown_duration_tools: unitToolSummary.unknown_duration_tools } : {}),
       tokens_by_actor: tokensByActor,
     }),
-    task_anchor: clip(boundary.task?.prompt ?? "", 300),
+    task_anchor: clip(boundary.task?.prompt ?? boundary.task?.goalSummary ?? "", 300),
     cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,
@@ -565,6 +565,23 @@ export function buildCompactDossier(input: Record<string, any>): string {
     dossier = {
       ...shared,
       trajectory_ledger: ledger,
+      // Domains without a search genealogy still have public settled outcomes.
+      // Preserve scores verbatim; independent tasks do not imply progress deltas.
+      recent_public_outcomes: rows.length ? undefined : (input.historyEvents ?? [])
+        .filter((event: Record<string, any>) => event.type === "receipt" && event.sequence <= boundary.sequence)
+        .slice(-6).map((event: Record<string, any>) => {
+          const receipt = event.receipt ?? event;
+          const priorInput = (input.historyEvents ?? []).filter((item: Record<string, any>) =>
+            item.type === "input" && item.sequence < event.sequence).at(-1);
+          return omitEmpty({ input_event_sequence: priorInput?.sequence, receipt_event_sequence: event.sequence,
+            iteration: receipt.iteration, action_id: receipt.action_id, artifact_hash: receipt.sha256,
+            progress_comparable: receipt.progress_comparable, valid: receipt.valid, score: receipt.score,
+            diagnostic: clip(receipt.error ?? receipt.diagnostic ?? receipt.metrics?.error, 400),
+            submitter_report: clip(receipt.decision ?? receipt.hypothesis, 800),
+            recovery: { tool: "read_process_evidence", source: "public", event_type: "receipt", raw: true,
+              offset: (input.historyEvents ?? []).filter((item: Record<string, any>) => item.type === "receipt" && item.sequence < event.sequence).length, limit: 1,
+              note: "Submitter report is not verified execution." } });
+        }),
       search_topology: omitEmpty({
         pareto_anchors: anchors.map((anchor: Record<string, any>) => anchor.label ?? anchor),
         branches_explored: topology.branches_explored,
