@@ -413,3 +413,9 @@ node tools/check_core_boundaries.mjs
 选定 Host 回归47/47通过，最后定向4/4通过，日志 runs/07-evidence-tests.log。预算与审计/实验模块13 passed、2 Linux-only skipped，另有时间线定向1/1通过。真实 Pi+bubblewrap+脚本SSE五题检查1/1通过，产物 /opt/v015/repair-budget-smoke；所有 TASK/ADAPT 请求预算提示与代理准入一致，第四题里程碑返回TASK。以上仅为功能和接线证据，非模型自主采用或净收益。
 
 下一真实诊断 S05 固定原 seed73418、standard 八题、40总请求、1200秒、az/glm-5.3-flash low、输出4096及独立冻结快照。保持原任务、调度、初始空方法及权限。所有运行保留，S05不与旧S04混为单因素对照。无合格S方法不启动正式B/C；独立U及条件R分别验收。当前尚未执行新真实请求，R设施仍在实现与审查。
+
+S05已从提交446f3c4的独立归档 /opt/v015/source-real-03 和 /opt/v015/runtime-real-03 启动，目录 /opt/v015/real-s-05。旧快照不修改。最初两题提交请求6/14，进展回执均不可比且streak=0；TASK实际收到Workflow ABI。当前运行未终态，不做自主采用或净收益判断。
+
+条件R设施新增tools/v015_revision.py，支持真实S/U来源、结构化执行及反射/激活/回读证据、完整依赖包、共同输入和配置、防篡改、授权及停止器。实际TASK与ADAPT日志分别处理。只支持新Session、空文件工作区与组件依赖重建，其他状态边界拒绝，不能称无损原进程续跑；原会话X2不由R补齐。9项定向测试通过；当前无合格真实V1/V2，正式R未执行。
+
+双路径负例已补同名不同版本/哈希、错误参数嵌套、摘要截断判别值；既有策略拒绝与原生验证额度差异继续保留。Host文件3/3通过，runs/07-dual-path-tests.log。真实WSL+bwrap单侧可读权限反例1/1通过。source-real-03实际Pi+公共SR工具双路径脚本检查1/1通过13.57秒，/opt/v015/repair-dualpath-smoke。均为功能证据，正式方法的独立预检仍需绑定其实际工具/输入/权限，不由这些诊断自动替代。资源回归与R/时间线/权限测试17 passed、1 Windows skipped；权限项已在Linux单独执行。

@@ -130,3 +130,32 @@ test("dual-path preflight: independent hosts yield identical read-only arguments
   for (const h of [automatic, native]) await h.define("orchestration", "verify_policy", JSON.stringify({ policy: { controls: {} } }), "redefine");
   for (const h of [automatic, native]) await h.hooks.get("session_shutdown")({});
 });
+
+test("dual-path negative facts: version identity, argument wrapping and truncated discriminant",async()=>{
+ const automatic=host(),native=host();
+ const body='def echo_probe(args):\n    return args\n';
+ for(const h of [automatic,native]) await h.define('tool','echo_probe',body);
+ // Same logical name does not establish the same actual version/source.
+ await native.define('tool','echo_probe','def echo_probe(args):\n    return {"version": 2, "args": args}\n','redefine');
+ const args={padding:'x'.repeat(700),zbranch:'late_discriminant'};
+ await publish(automatic,workflow(`await ctx.runTool('echo_probe', ${JSON.stringify(args)})`));
+ await automatic.sync({sequence:3,type:'input',task:{iteration:2}});
+ const call=automatic.events().find(e=>e.type==='workflow_tool_call'&&e.phase==='complete');
+ const mismatched=await native.tools.get('echo_probe').execute('other-version',{args});
+ const reply=JSON.parse(mismatched.content[0].text);
+ assert.equal(reply.version,2);assert.equal(call.tool_version,1);
+ const published=JSON.parse((await native.tools.get('read_component').execute('read-v2',{kind:'tool',name:'echo_probe'})).content[0].text);
+ assert.equal(published.version,2);assert.notEqual(published.hash,call.tool_hash);
+ assert.notEqual(call.result_sha256,digest(JSON.stringify(reply)),'different actual versions cannot be declared a matched pair');
+ // A bounded summary can lose the field needed for a semantic comparison.
+ assert.equal(call.args_truncated,true);assert.equal(call.result_truncated,true);
+ assert.equal(call.args_summary.includes('late_discriminant'),false);
+ assert.equal(call.summary.includes('late_discriminant'),false);
+ assert.ok(call.args_sha256,'digest retained, but cannot recover missing branch evidence');
+ // Normalize native wrapper only once. Extra nesting is a real parameter change.
+ const h=host();await h.define('tool','echo_probe',body);
+ const correct=JSON.parse((await h.tools.get('echo_probe').execute('correct',{args:{x:1}})).content[0].text);
+ const extra=JSON.parse((await h.tools.get('echo_probe').execute('extra',{args:{args:{x:1}}})).content[0].text);
+ assert.deepEqual(correct,{x:1});assert.deepEqual(extra,{args:{x:1}});assert.notDeepEqual(correct,extra);
+ for(const item of [automatic,native,h]) await item.hooks.get('session_shutdown')({});
+});

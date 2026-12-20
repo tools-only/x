@@ -23,7 +23,7 @@ def prepare(spec_path: Path, out: Path):
     if out.exists() and any(out.iterdir()):
         raise ValueError('prepare output must be empty')
     out.mkdir(parents=True, exist_ok=True)
-    if spec.get('mode') not in ('S','U','B','C','BC','R'):
+    if spec.get('mode') not in ('S','U','B','C','BC','R','R1','R2'):
         raise ValueError('mode must be S/U/B/C/BC/R')
     if spec['mode'] == 'U' and spec.get('initial_components'):
         raise ValueError('U cannot load controlled initial components')
@@ -101,6 +101,9 @@ def paid_admission(manifest):
         raise ValueError('pricing is not frozen for the requested endpoint')
     if manifest.get('mode') in ('BC','R'):
         raise ValueError('controlled initialization and dual-path precheck not yet verified; refuse paid BC/R')
+    if manifest.get('mode') in ('R1','R2'):
+        from tools.v015_revision import validate_child
+        validate_child(manifest)
     if manifest.get("mode") in ("B","C"):
         protocol=manifest.get("controlled_protocol",{})
         from tools.v015_batch import validate_package
