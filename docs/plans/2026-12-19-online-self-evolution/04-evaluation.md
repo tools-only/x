@@ -366,3 +366,10 @@ node tools/check_core_boundaries.mjs
 - 11:38以SIGINT停止顺序U启动器，U1正常执行finally保留四题隐藏评分及incomplete/KeyboardInterrupt终态；U2/U3未启动。保留计划三运行分母，不能称三次自主实验完成，也不以中途发现工程故障替换或隐藏U1。
 - 修复限定为领域适配器补齐“一个提交关闭一个回归题”的既有episode_complete契约，不改审阅cadence、任务难度、模型、方法提示、阈值或评价标准。先检查至少四题结算→常规ADAPT→后继TASK，再冻结新源码/新目录重跑。旧快照/source-real-01与runtime-real-01不修改。
 - 当前四层结论：真实TASK/提交/公开评分/请求采集局部功能成立；结算→ADAPT全链路失败；设计定义的自主方法采用及净收益均未验证。局部拟合成功不是L4/L5。详见独立公开证据审阅报告，审阅结论须纳入本次工程归因修正。
+
+### 7.6 回执修复冻结与新真实先导（2026-12-20 11:44）
+
+- 修复提交并推送 `50ab68d`；runner仅增加receipt.episode_complete=true。本地真实Pi+bwrap/脚本SSE五题检查通过，产物 `/opt/v015/receipt-contract-smoke-03/`：第二题已累计两个结算，第四题adapt_due=true、生成orchestration-decisions，实际finish_evolution后出现后继TASK。该结果只证明接线。
+- 新归档 `/opt/v015/source-real-02`，独立运行依赖 `/opt/v015/runtime-real-02`；从提交归档建立Linux本地冻结仓库，实际snapshot字节仍由manifest重新记录，不用Git版本替代。旧source-real-01/runtime-real-01保持不动。
+- 新S `/opt/v015/real-s-04`，仍seed73418、standard八题、40请求/1200秒、low、本地输出4096和原模型/端点。只有episode-complete适配器修复为主要行为变量；金额豁免沿用已授权共同配置。先导重复同seed不是独立泛化样本，也不与原S混合成净收益比较。
+- 独立开发Agent在run_meta终态后审阅公开证据，不将诊断回灌任务Agent。方法资格未建立前不构造正式B/C或R，不把正常ADAPT本身当成自主方法发现。
