@@ -441,3 +441,5 @@ U3-01现已自然终态：60 admitted、4 rejected、0在途，4/8提交及4份�
 U4三manifest封存后U4-01已实际起跑，监督PID382（WSL）；manifest SHA256依序35237edf8e36a9f66220df3b8d6fafcd2658fab61b7e53e823500aa5b395987b、74f405fea8e309116a32bc6402ecff1df27fac6b7134ca8e72eb34fb8762766d、892c31ac26357055643901bf2022e449458072c9c8dfd1d1c35cd37dcf0b6bb9。总计划/opt/v015/real-u4-plan.json，顺序执行各8题/60请求/1800秒。各终态独立审阅公开证据，不读隐藏推理；尚不形成真实采用结论。
 
 U3作用域独立核查：runner提交→评分→结算→ADAPT→新输入顺序正确，旧候选由Agent自行发布；不自动改写记忆或推断拒用。真实Host定向probe 2/2通过，runs/07-evidence-recovery/pin-scope-probe.log：A已结算后新pin→B输入→A延迟重复回执被submitted proposal身份校验拒绝，pin不变且无outcome；正常B提交/回执能resolve同pin。延迟A消费新pin假设被推翻，不改运行时。outcome缺input/action展示字段仅保留为审计可追溯性限制，不冒充已发生错误。
+
+U4-01自然终态及独立公开审阅：4输入3提交/8计划，60准入4拒绝，59usage(prompt494609/completion21407)，58unique/2ambiguous/4unknown，约522秒剩余时先耗尽请求。三结算均不可比/streak0，未达到第四结算里程碑，无ADAPT、反射发布、工具创作、Workflow或V2。因此新增反馈恢复没有自然审阅机会，不能说模型拒绝或已采用。第三提交违反当前公开幂次范围而无效，保留为任务失败，未有V1不能充当方法反证修订。详情见../../reports/v015-real-u4-review.md；U4-02正在按序运行，03未启动，三分母不变。
