@@ -64,6 +64,7 @@ export function buildComponentRegistry(input: {
       status: item.status,
       verification: item.kind === "memory" ? (item._host?.proof?.outcome ?? "unverified") : undefined,
       trial_status: attr?.trial_status,
+      publication_sequence: ver?.publication_sequence,
       shown: attr?.shown ?? 0,
       used: (attr?.used_explicit ?? 0) + (attr?.used_automatic ?? 0),
       errors: ver?.task_invocation_errors ?? 0,

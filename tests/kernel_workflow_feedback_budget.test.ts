@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { buildComponentRegistry, buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, type Track } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test('component publication timing remains distinct from zero exposure and missing history', () => {
+ const live = [{kind:'memory',name:'new_method',version:1}, {kind:'memory',name:'legacy',version:1}];
+ const result = buildComponentRegistry({live, attribution:[], roleOf:()=>undefined,
+   componentVersions:[{component:'memory/new_method',version:1,publication_sequence:12}]}).components;
+ assert.equal(result[0].publication_sequence,12);
+ assert.equal(result[0].shown,0);
+ assert.equal(result[1].publication_sequence,undefined);
+});
 test('engineering keeps conflicting self-report separate from measured execution without judging it', () => {
  const input: any = fixture('engineering_l1_l3', []);
  const measured = {wall_seconds: 347.2822, admitted_model_requests: 19};
