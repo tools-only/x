@@ -715,3 +715,7 @@ fast26冻结manifest 059c6ae50ecc7b015a5a692055727a16c43a1b8d592449e93cfaf9c675f
 fast26正常all_units_submitted，65准入/0在途，单调935.380秒。六提交有效，前三NMSE0，后三1.1571354582153676e-32。TASK Python19、sr_evaluate1、提交6；无consult或可执行Workflow。sr_fit首次发布因三位置参数不符合绑定契约被拒，随后provider 502终止该工程pass；没有成功的自建工具执行。共享portfolio真实进入两轨审阅，后续同题保留正确，不能把重复提交作为方法探索。完整三贡献闭环未通过，净收益未验证，美元未知。产物/opt/v015/fast-diagnostic-26/runs/S及audit。
 反证：unit4实际347.2822秒/19请求，提交自述one probe/2 requests；boundary8工程据此称方法成本达标。真实请求已含客观计量，故不是事实未送达。最终策略识别重复实例不构成新实例验证并保留finding，但仍把unit4当作一次验证；无后继输入。
 局部修复：工程latest_receipt原将decision/hypothesis与评价字段并排且未标自述；现移动至submitter_report，明确未核实执行或计量，紧邻既有task_execution。保留原话、不做语义自动裁决、无新决策或工具，其他轨道不变。预测是减少自述代替计量，不能预言该投影足以带来研究/Workflow。26/26针对性测试通过；真实行为效果待验证。fast27采用新快照，保持fast26任务、模型、low、seed、2题×3轮、200请求/2400秒和空方法Session，不拼接旧轨迹；仍是探索性诊断。
+
+### fast27终态及长度中断恢复
+fast27主d4171b4/Linux7ed2188，manifest47d00f9455720b34030a2f95d0486d45082ef2909f70cada59690ee1b68ba70b，source/runtime35。task4 no_submission，44请求/0在途，单调714.469秒，前三提交NMSE0。最后公开assistant stopReason=length，没有提交；剩156请求及1664秒。前三轮审阅正确读取8/2/3实际请求，但同题重复不能证明成本收益。无consult/自建可执行Workflow，完整闭环未通过。
+确认runner把长度截断与正常无提交都立即终止，缺少Frontier已有的有限续接。新增仅针对length的最多两次同Session续接，成功提交、正常stop、额度耗尽及收尾时间不足不续接；不降低thinking，不指定研究或方法。续接请求、时间均计入原单元与全局预算，记录recovery.jsonl。预测长度截断后可继续现有任务；闭环采用仍独立验收。5/5边界测试通过。fast28保持原任务、模型及协议，只改变恢复行为，新快照不覆写fast27。

@@ -161,6 +161,20 @@ def run_session(manifest_path:Path, manifest:dict):
             portfolio_context = '\nCurrent candidate_portfolio: '+json.dumps(portfolio) if rounds>1 else ''
             kernel.send('prompt',message=f'## Current regression task\n{label}. Public files: {problem}\n{json.dumps(task)}{portfolio_context}\nSubmit using submit_candidate.',response_timeout=30)
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
+            # Match Frontier's bounded transport recovery without changing the
+            # method, thinking level, session, or global request budget.
+            for recovery in range(2):
+                if any(e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate'
+                       and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict) for e in events):
+                    break
+                messages=[message for event in events for message in
+                          (event.get('messages',[]) if event.get('type')=='agent_end' else [event.get('message',{})])
+                          if message.get('role')=='assistant']
+                if not messages or messages[-1].get('stopReason')!='length' or proxy.calls>=stop['max_model_calls'] or time.monotonic()>=deadline-45:
+                    break
+                append(output/'recovery.jsonl',{'iteration':index,'attempt':recovery+1,'reason':'length','model_calls':proxy.calls})
+                kernel.send('prompt',message='Your previous response reached the output token limit. Continue the current task from the existing state. Submit using submit_candidate when ready.',response_timeout=30)
+                events.extend(kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate']))
             task_execution={'wall_seconds':time.monotonic()-task_started,'admitted_model_requests':proxy.calls-task_calls_started,
                 'scope':'input preparation through submission; includes child requests and retries; excludes prior review and subsequent scoring/review'}
             submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]

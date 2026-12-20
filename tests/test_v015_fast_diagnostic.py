@@ -38,3 +38,23 @@ def test_fast_cadence_explicit_and_method_free():
     for patch in ({'mode':'U'},{'initial_components':[{'kind':'skill'}]},{'evolution_schedule':{**schedule,'maxRounds':9}}):
         with pytest.raises(ValueError): evolution_schedule({**manifest,**patch})
     with pytest.raises(ValueError): evolution_schedule({'mode':'S','evolution_schedule':schedule})
+
+def test_length_recovery_is_bounded_and_preserves_session_budget():
+    import ast
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+    source=Path('integrations/v015/runner.py').read_text()
+    tree=ast.parse(source)
+    loop=next(n for n in ast.walk(tree) if isinstance(n,ast.For) and isinstance(n.target,ast.Name) and n.target.id=='recovery')
+    code=compile(ast.fix_missing_locations(ast.Module(body=[loop],type_ignores=[])),'runner-recovery','exec')
+    length={'type':'agent_end','messages':[{'role':'assistant','stopReason':'length'}]}
+    submitted={'type':'tool_execution_end','toolName':'submit_candidate','result':{'details':{'candidate':{'expression':'x0'}}}}
+    for initial,responses,calls,remaining,expected in [([length],[[submitted]],0,60,1),([length],[[length],[length]],0,60,2),([submitted],[],0,60,0),([length],[],10,60,0),([length],[],0,40,0),([{'type':'agent_end','messages':[{'role':'assistant','stopReason':'stop'}]}],[],0,60,0)]:
+        sent=[]; logged=[]; replies=iter(responses)
+        kernel=SimpleNamespace(send=lambda *a,**kw:sent.append((a,kw)),wait_for_agent_events=lambda **kw:next(replies))
+        scope=dict(kernel=kernel,events=list(initial),proxy=SimpleNamespace(calls=calls),stop={'max_model_calls':10},deadline=time.monotonic()+remaining,time=time,output=Path('.'),index=4,append=lambda *a:logged.append(a))
+        exec(code,scope)
+        assert len(sent)==len(logged)==expected
+        assert all(a[0]==('prompt',) for a in sent)
+        if responses and responses[0]==[submitted]: assert submitted in scope['events']
