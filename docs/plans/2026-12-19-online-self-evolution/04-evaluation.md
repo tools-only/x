@@ -457,3 +457,5 @@ U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4�
 新批明确标为fast_core_loop_v1诊断，不冒充普通U或对照因果证据。保留从零符号回归任务、AZ/glm-5.3-flash、空方法初态；不预置Workflow、方法或V2。主要诊断因素为进化机会窗口：milestoneEveryN=1、strategyEveryN=2、maxRounds=8，最多180请求、8题seed73418。运行最多3000秒且以15:55 Asia/Shanghai为运行截止，16:00前整理当前证据；冻结耗时扣除。证据序号呈现修复作为共同接口修复。预测首次两结算可获得工程/策略审阅且有后继TASK执行窗口；若不能则定位调度断点。是否自主发现、执行、修订仍从公开行为判断，不强制成功。
 
 序号呈现focused功能测试2/2通过（1.335s），runs/07-evidence-recovery/input-identity-focused.log；诊断配置隔离测试2/2通过。普通默认4/8/4保持；这些测试不证明实际采用或收益。
+
+启动前核对原三目标发现SR适配器漏配consultPolicy，默认子研究无工具，仅文字回复，第三项ReAct/CodeAct协同缺少执行入口。复用Frontier既有配置allowTransient=true/maxPerUnit=4/enableReadonlyVerify=true/maxVerifyRounds=4及现有隔离Python，不新增研究机制，不规定研究方法或强制调用。原目标见2026-12-12-session-closed-loop.md:134-136，同session三链联动而非仅Workflow。现有真实子进程consult/python_probe定向功能检查1/1通过，1.413秒；真实自主研究尚未验证。冻结前纳入修复，不改已运行旧快照。
