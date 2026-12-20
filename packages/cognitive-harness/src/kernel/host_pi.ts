@@ -2964,7 +2964,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       (item.kind === "prompt" || prime[1] && item.kind === "memory")
       && eligible(item)
       && item.status !== "probation"
-      && !item.when
+      && (!item.when || item.kind === "memory" && matchesWhen(item.when, ws))
       && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));

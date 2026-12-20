@@ -569,3 +569,7 @@ fast08固定seed73418、8题同Session、az glm-5.3-flash low、180父子总请�
 
 只读审计确认solveStep的runAgent得到完整consult答案，但给下一TASK的agentNotes静默截为350字符，尾部Runtime research evidence因此可能完全丢失。仅移除此处截断；不调整工具摘要、instruction、权限、调度或研究选择。预测长结论和运行证据完整进入当前输入的TASK请求，下一输入退休Workflow后不残留。增加的上下文按实际研究输出计，不声称净收益。fast08尚无consult/Workflow，该缺陷不能解释零调用；运行快照不变，修复只进入后续快照。脚本测试仅证明接线，真实采用仍待验证。
 工程结果：Workflow solveStep/afterSettle 定向2/2通过（Node本机），覆盖权限开关、超过600字符结论、完整JSON研究身份回执及退休后下一输入不残留；不代表真实研究采用。
+
+### 7.30 条件记忆装配漏接（修改前预测）
+fast08 boundary6发布memory/sr_fit_playbook@v3 when=always，回执condition_matches_now=true；实际input7只有版本/摘要，无MEMORY正文。before_agent_start排除所有when对象，但条件装配只处理skill/prompt。此前v3全文已曝光的判断撤回，第四题决策自述不能补足曝光。最小修复仅允许符合when的memory进入既有baseInjected，保留eligible、probation、P2与policy筛选和原归因；不更改prompt/skill。预测always/匹配phase正文可见，不匹配/退休/P2关闭仍不注入。运行08不热改，新快照验证。
+工程结果：条件memory always/匹配phase/不匹配phase/退休定向测试通过；与研究交接合跑3/3通过。退休测试显式使用已有allowRetireAnyKind测试配置，不改变运行权限。未单测policy与probation组合，原filter保持不变。

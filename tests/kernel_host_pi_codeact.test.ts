@@ -209,6 +209,25 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   assert.match(retired.content[0].text, /retired/);
 });
 
+test("conditional active memory is assembled only when its condition matches", async () => {
+  const root = mkdtempSync(join(tmpdir(), "conditional-memory-"));
+  const { tools, hooks, commands } = makeHost({ root, allowRetireAnyKind: true });
+  writeInput(root, 1);
+  await commands.get("_cognitive_sync").handler("1");
+  for (const [name, when] of [["always_memory", "always"], ["matching_memory", "phase==EXPLORE"], ["other_memory", "phase==OTHER"]]) {
+    const published = await tools.get("reflect_component").execute(name, { op: "define", kind: "memory", name, body: `BODY_${name}`, summary: name, scope: "run", when });
+    assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  }
+  const delivered = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(delivered.systemPrompt.includes("BODY_always_memory"));
+  assert.ok(delivered.systemPrompt.includes("BODY_matching_memory"));
+  assert.ok(!delivered.systemPrompt.includes("BODY_other_memory"));
+  const retirement = await tools.get("reflect_component").execute("retire", { op: "retire", kind: "memory", name: "always_memory" });
+  assert.equal(Boolean(retirement.isError), false, JSON.stringify(retirement));
+  const retired = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(!retired.systemPrompt.includes("BODY_always_memory"), retired.systemPrompt);
+});
+
 for (const enabled of [false, true]) {
   test(`Workflow solveStep/afterSettle forward readonlyVerify with policy enabled=${enabled}`, async () => {
     const root = mkdtempSync(join(tmpdir(), "workflow-consult-verify-"));
