@@ -689,3 +689,8 @@ fast23冻结主44781ea/Linux b0d96e56e597870a952f139b8148390b6b2562ac，manifest
 
 窄修预测：read_component及发布回执按需返回实际绑定契约：源码始终接收一个位置参数；native为{args:object}，Python为name(payload)，Workflow为ctx.runTool(name,object)；不自动展开dict、不支持包装器kwargs/省略参数，源码作者负责适配。保留现有ABI及历史标量Python调用，不强制发布/研究，不替Agent修工具。现有native说明已描述dict；新增信息专门在读源码及发布边界消除源码默认值造成的误解。无新增管理轮，非tool组件返回不变。预测后继实测能识别接口不匹配并自主修订或放弃；若仍反复误用或只有文本修订，行为假设不通过。原fast23不热改。
 绑定契约修复功能回归：node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts，36/36通过（35.94秒）。覆盖tool读取的单参数/不展开说明及memory读取不附加该字段。真实行为效果未验证。
+
+### fast23终态与fast24
+fast23正常all_units_submitted，126准入/0在途，单调1971.892秒。六次有效提交NMSE依次0.003468530523030864、0.37284923640546164、0、1、1.358251044343889e-7、3.309342137325418。工具sr_pipeline v1真实成功后，v2出现矩阵维度错误（call_d44d99fba66047209d397686），v3在call_46e3c62431ef4adcb09238d0成功，source hash b9e276ca62ba877acaa2063452f3b9ed4f0ddfaef843eed9bd66a8b68db46967。最后提交call_616de12e940844709777f932把sin(x0)与x1²的系数互换，实际评分3.309；不能用工具内部0.000196替代提交评分。末次工程审阅误称正确提交，策略审阅后来实测纠正并发布v5直接输出expression，但无后继执行。v4修dict包装同样无后继验证。无consult/Workflow，未声明parent_id；固定轮次不是自主分支预算分配。四层：局部功能通过；工具修订执行局部链有证，三贡献全链未通过；完整自主采用未通过；净收益未验证。美元未知。产物/opt/v015/fast-diagnostic-23及audit。
+fast24计划仅采用6d0fec7绑定契约说明修复，source/runtime32 Linux ad18b8d2d2b90a4cd81aca6616fb0ae9af7da469，其余保持fast23协议，空Session，不注入sr_pipeline或v5，不拼接旧轨迹。独立探索性诊断，继续保留零研究与错误提交反证。
+fast24冻结manifest 6496072dd0cdf366383d49b661c8b844debb92615f9e94737da173c674263102，05:13:38+08至05:53:38；review截止05:58:38。真实运行已启动，尚未验收。
