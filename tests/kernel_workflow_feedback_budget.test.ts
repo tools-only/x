@@ -4,6 +4,17 @@ import { buildComponentRegistry, buildCompactDossier, formatExperimentOutcome, C
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test('both compact tracks preserve host review facts without semantic judgment', () => {
+ for (const track of tracks) {
+  const input: any = fixture(track, []);
+  input.decisionFacts = {reviews_completed: 6, reviews_with_changes: 4,
+   consecutive_reviews_without_change: 0,
+   repeated_state_churn: {name: 'method_notes', revisions_without_mechanism: 3}};
+  assert.deepEqual(JSON.parse(buildCompactDossier(input)).decision_facts, input.decisionFacts);
+  delete input.decisionFacts;
+  assert.equal(JSON.parse(buildCompactDossier(input)).decision_facts, undefined);
+ }
+});
 test('component publication timing remains distinct from zero exposure and missing history', () => {
  const live = [{kind:'memory',name:'new_method',version:1}, {kind:'memory',name:'legacy',version:1}];
  const result = buildComponentRegistry({live, attribution:[], roleOf:()=>undefined,

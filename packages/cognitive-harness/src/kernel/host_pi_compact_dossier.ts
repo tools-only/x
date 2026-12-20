@@ -447,6 +447,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         offset: 0, limit: 20, raw: true } };
   })();
   const shared: Record<string, unknown> = {
+    decision_facts: input.decisionFacts,
     settled_tool_calls: settledToolCalls,
     experiment_plan_evidence: experimentPlanEvidence,
     submission_evidence: submissionEvidence,

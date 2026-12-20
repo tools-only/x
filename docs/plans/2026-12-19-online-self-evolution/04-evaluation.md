@@ -736,3 +736,8 @@ fast29主a14e9bd/Linux cdd5378ca067c50fd6e8dc875256d8456067f62c，manifest d2af6
 6/6功能测试通过；真实Pi+脚本provider将检查ADAPT发布latest到下一请求及跨题隔离。fast30拟单因素采用该修复，其他同fast29四题×三轮/200请求/2400秒/seed73418/low/空Session，仍是探索性诊断。无策略选择/研究/Workflow则假设不获支持。B/C/D质量待办保持开放。
 
 fast30冻结：主89bb7a8/Linux ae6c1c838af69fc3d07f898120bd84cae11bcd7f，manifest 46ab0b1acd61a971b2f48c51260f5a802dcf7e89b83987d22ea611ebab139a68，07:23:14+08至08:03:14，review截止08:08:14。source/runtime38，真实Pi+脚本provider的候选选择/跨题隔离检查1/1通过（4.85秒）；仅接线证据。真实运行已启动，采用与闭环待验。
+
+### fast30运行中：既有审阅事实在默认投影丢失
+
+实际adapt-requests首轮dossier从boundary2到20均没有decision_facts；host已计算reviews_completed等统计及repeated_state_churn，却只传入legacy路径。当前sr_method_sweep已从v1修订到v7，无consult/Workflow，不能把文字修订数当作执行进展，也不能断言遗漏导致零采用。
+局部修复将同一decisionFacts传入默认双轨共享投影，不新增提醒、门禁、组件、语义裁决或模型轮次。预测仅是两轨真实请求可见已有客观统计；若仍只修改文字，则不支持其足以改变采用行为。fast30快照保持不变。功能检查首次64项63通过，唯一失败为旧测试仍从latest_receipt.hypothesis读取，未随此前M1迁移到submitter_report；修正旧断言后定向3/3通过，新共享投影测试通过。该修复尚无真实provider验收，不据此升级默认或宣称完整闭环。

@@ -1285,7 +1285,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const described = adapterDefaultEvolution();
         return buildCompactDossier({
           passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
-          reviews, checks, processEvents, findings,
+          reviews, checks, processEvents, findings, decisionFacts,
           activePolicy, activeDeclaredControls,
           unitMetaByIndex,
           unitMetaByUnit,

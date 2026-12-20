@@ -1002,6 +1002,8 @@ test("compact_dual_track dossier: size gates, omit-when-empty, used_units attrib
   assert.equal(eng.track, "engineering_l1_l3");
   assert.ok(eng.text.length <= 8000, `engineering dossier must be <= 8000 chars (got ${eng.text.length})`);
   const engJson = JSON.parse(eng.text);
+  assert.equal(engJson.decision_facts.reviews_completed, 0);
+  assert.equal(engJson.decision_facts.reviews_with_changes, 0);
   const probe = (engJson.components ?? []).find((c: any) => String(c.id).includes("tool/probe_bar"));
   assert.ok(probe, JSON.stringify(engJson.components));
   const usedUnits = (probe.used_units ?? []).map((u: any) => u.unit);
@@ -1185,7 +1187,7 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   const json = JSON.parse(eng.text);
   assert.ok("latest_receipt" in json, JSON.stringify(Object.keys(json)));
   assert.ok("recent_failures_and_checks" in json && "workspace_delta" in json, JSON.stringify(Object.keys(json)));
-  const unit4Eng = captured.map(c => JSON.parse(c.text)).find(c => c.reflect_track === "engineering_l1_l3" && c.latest_receipt?.hypothesis === "unit four hypothesis");
+  const unit4Eng = captured.map(c => JSON.parse(c.text)).find(c => c.reflect_track === "engineering_l1_l3" && c.latest_receipt?.submitter_report?.hypothesis === "unit four hypothesis");
   assert.ok(unit4Eng, `engineering milestone dossier must carry the receipt's hypothesis: ${JSON.stringify(captured.map(c => JSON.parse(c.text).latest_receipt))}`);
   assert.equal(unit4Eng.cadence_and_budget.last_task_tool_calls, 1);
   assert.equal(unit4Eng.cadence_and_budget.last_task_tool_wall_s, 0);
