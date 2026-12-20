@@ -665,3 +665,10 @@ fast21: single change nested invocation projection a6ff7b5 (24/24 functional tes
 boundary4工程提出sr_pipeline v2 unchanged测试，策略随后提出“unchanged”同时修改升级条件的不同测试；boundary8工程提出未知arity检验，策略改写成残差族覆盖测试。代码确认pass1_handoff只传note和changed_components，不传finish_evolution.next_experiment；最终又优先采用策略提案。原提案可经历史恢复，不能称完全丢失，也不能证明此缺口导致零consult/Workflow。
 窄修仅把既有提案原文作为proposed_next_experiment传给紧接策略审阅；保持提案未执行状态、最终选择权、发布/调度/预算不变。不新增模型决定或强制研究；无提案不增加字段。对应双轨调度测试1/1通过，验证传递hypothesis/test/expected/falsifier/ttl。预测新快照中策略能看到同边界实验条件并自主保留或修改；若仍只有文本方法，完整闭环继续不通过。fast21快照不热改。研究协同与连续性对应延后B/C/D，仍开放。
 常规补充：fast21 all_units_submitted；120准入/0在途，elapsed_monotonic=1982.180646秒，6个有效提交NMSE均0。Python63、submit6，无consult、Workflow或自建工具调用。文本方法sr_pipeline v1至v6，未形成三贡献闭环，净收益未验证。产物/opt/v015/fast-diagnostic-21；美元未知。b8366ab完整kernel_host_pi_codeact回归34/34通过。fast22主b8366ab/Linux b1131ab12f0305c2ee337a4bd5c6f1df2def3cfa；manifest fc972e8541105900ee842a9d861a9da330690c9b9726c0da89d4897267643732。03:54:13+08冻结，04:34:13截止，6单元/200请求/2400秒，同模型、seed和调度，独立空Session。仅验证实验提案交接，不预言该字段足以解决研究和执行采用。诊断而非普通U。
+
+### 2026-12-21 consult 客观决策状态补齐（实施前）
+
+实际缺口：host_pi 的普通 consult 只传 question，验证型 consult 仅另带 adapter 路径上下文；近期公开评价回执与全局剩余预算没有默认进入研究请求。fast21/fast22 尚无 consult，故不能把此缺口断言为零研究的原因。复用现有 publicReceipts 与 publicBudget，在调用时提供最近四条评价字段（身份、有效性、分数、指标、执行成本），明确省略提交者 hypothesis/decision/summary 与未选择组件，不增加研究调用、工具权限或常驻审阅。父提供的 question 仍单列为问题，不当作客观事实。
+
+窄命题：普通与只读 consult 都能收到同一时点的客观材料，无需父复制回执；代价仅为被选择调用时的附加输入。功能验收覆盖两路径、窗口、主观材料排除、预算未知与实际序号。真实新批仅改变该状态传递及对应接口说明；无调用则记未触及，不能据此声称研究采用或三项闭环。fast22 继续按原冻结协议结束。谱系/组合视图在当前独立题 SR 夹具中的缺口仍开放，不能用技能版本数替代空间探索。
+功能验证：kernel_host_pi_codeact.test.ts 36/36 通过（23.46 秒）；新增检查普通及只读 child 实际请求中的最近四条窗口、序号、预算与父主观文本排除。真实采用尚未验证。

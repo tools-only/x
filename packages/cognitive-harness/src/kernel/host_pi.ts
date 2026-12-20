@@ -1715,6 +1715,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ? "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful."
       : role.body;
     const slicedPrompt = sliceTexts.length ? `${basePrompt}\n\n${sliceTexts.join("\n\n")}` : basePrompt;
+    const researchDossier = JSON.stringify({
+      question, input_sequence: syncedSequence,
+      public_context: adapter.objectiveContext?.() ?? adapter.workspaceContext?.(),
+      objective_receipts: publicReceipts.slice(-4).map(raw => {
+        const receipt = raw as Record<string, unknown>;
+        return Object.fromEntries([
+          "action_id", "iteration", "status", "valid", "score", "metrics", "sha256",
+          "progress_comparable", "task_execution",
+        ].filter(key => receipt[key] !== undefined).map(key => [key, receipt[key]]));
+      }),
+      receipt_scope: "Last four public evaluation receipts; independent inputs need not have comparable scores. Submitter explanations and unselected components are omitted.",
+      global_budget: globalBudgetLine("consult invocation snapshot; child requests consume this same budget"),
+    });
     const verifyEnabled = readonlyVerify === true && consultPolicy.enableReadonlyVerify === true && Boolean(workspacePolicy);
     const recordChildUsage = (usage: unknown, incomplete = false) => {
       writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
@@ -1764,7 +1777,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           model: ctx.model, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: slicedPrompt,
-          dossier: JSON.stringify({ question, input_sequence: syncedSequence, public_context: adapter.objectiveContext?.() ?? adapter.workspaceContext?.() }),
+          dossier: researchDossier,
           tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
           record: item => {
             if (item.type === "usage") {
@@ -1784,7 +1797,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         answer += `\n[Runtime research evidence] ${JSON.stringify({ consult_id: consultId, input_sequence: syncedSequence, termination_reason: session.termination_reason, probes: probeEvidence })}`;
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
-          systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
+          systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: researchDossier }], timestamp: Date.now() }], tools: [],
         } as any, { signal } as any).result();
         answer = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n").trim();
         const ok = Boolean(answer) && !["error", "aborted"].includes(reply.stopReason);

@@ -1456,3 +1456,31 @@ test("consult carries explicitly selected method source without granting executi
   assert.equal(missing.isError, true);
   assert.equal(requests.length, 1);
 });
+
+for (const verify of [false, true]) test(`consult objective receipts and budget are shared with verify=${verify}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'consult-objective-'));
+  const workspaceRoot = join(root, 'ws'); mkdirSync(workspaceRoot);
+  const {tools, commands} = makeHost({root, workspaceRoot,
+    publicBudget: () => ({source:'proxy_admission', remainingModelCalls:17, totalModelCalls:20, admittedModelCalls:3, inflightModelCalls:0, rejectedModelCalls:0, wallSecondsRemaining:80, sampledAt:123, nextRequestIncluded:false}),
+    consultPolicy:{allowTransient:true, enableReadonlyVerify:true, maxVerifyRounds:1}});
+  for(let unit=1; unit<=5; unit++){
+    writeInput(root,unit*2-1); await commands.get('_cognitive_sync').handler(String(unit*2-1));
+    const submission=await tools.get('submit_candidate').execute(`s${unit}`,{action:{answer:'x'}});
+    assert.equal(Boolean(submission.isError),false,JSON.stringify(submission));
+    writeReceipt(root,unit*2,{action_id:submission.details.action_id,status:'executed',iteration:unit,valid:true,score:unit,metrics:{error:1/unit},task_execution:{admitted_model_requests:unit},progress_comparable:false,hypothesis:'PRIVATE_PARENT_BELIEF',summary:'PRIVATE_PARENT_SUMMARY',decision:'PRIVATE_PARENT_DECISION'});
+    await commands.get('_cognitive_sync').handler(String(unit*2));
+  }
+  const requests:any[]=[];
+  const ctx={model:{id:'fixture',provider:'fixture'},modelRegistry:{streamSimple:(_m:any,request:any)=>{
+    requests.push(request);return {result:async()=>({stopReason:'stop',content:[{type:'text',text:'reviewed'}]})};
+  }}};
+  const answer=await tools.get('consult').execute('c',{question:'check evidence',readonly_verify:verify},undefined,undefined,ctx);
+  assert.equal(Boolean(answer.isError),false,JSON.stringify(answer));
+  const all=JSON.stringify(requests); assert.doesNotMatch(all,/PRIVATE_PARENT_/);
+  const text=requests[0].messages[0].content.find((p:any)=>p.type==='text').text;
+  const dossier=JSON.parse(text);
+  assert.equal(dossier.input_sequence,10);
+  assert.deepEqual(dossier.objective_receipts.map((r:any)=>r.iteration),[2,3,4,5]);
+  assert.equal(dossier.objective_receipts[3].task_execution.admitted_model_requests,5);
+  assert.match(dossier.global_budget,/model_calls_left=17/);
+});
