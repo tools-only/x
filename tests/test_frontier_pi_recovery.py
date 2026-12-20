@@ -532,3 +532,51 @@ def test_advisory_trials_default_false_and_receipt_carries_parent_score():
     )
     assert receipt["parent_score"] == 80.5
     assert receipt["parent_sha"] == "abc12345"
+
+
+def test_minimal_closed_loop_defaults_and_fixed_arm_stays_clean(tmp_path):
+    assert pi_algorithm.DEFAULTS["evolution_arm"] == "full"
+    assert pi_algorithm.DEFAULTS["advisory_trials"] is False
+    assert pi_algorithm.DEFAULTS["enable_python_tool"] is True
+    assert pi_algorithm.DEFAULTS["enable_codemode"] is True
+    assert pi_algorithm.DEFAULTS["codemode_prompt"] == "experiment"
+    assert pi_algorithm.DEFAULTS["experiment_audit"] is True
+    assert pi_algorithm.DEFAULTS["paired_evaluation"] is False
+
+    def _write_for(arm: str) -> dict[str, Any]:
+        algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+        algo.cfg = AttrDict(algorithm=AttrDict(evolution_arm=arm))
+        algo.repo_root = tmp_path
+        out = tmp_path / arm
+        ws = out / "ws"
+        tf = out / "tf"
+        ar = out / "ar"
+        ht = out / "ht"
+        sd = out / "state"
+        for d in (ws, tf, ar, ht, sd):
+            d.mkdir(parents=True, exist_ok=True)
+        cfg_path = out / "frontier-pi-config.json"
+        tracker = types.SimpleNamespace(
+            status=lambda: {"best_score": None, "no_progress_streak": 0, "evaluated": 0},
+            best_metrics={},
+            evaluated_artifact_hashes=lambda: {},
+            retest_budget_summary=lambda: {},
+        )
+        algo._write_config(
+            cfg_path,
+            state_dir=sd, workspace=ws, task_files=tf, archive_dir=ar,
+            harness_tools=ht, output=out, target_name="candidate.py",
+            task_text="optimize", tracker=tracker, parent={},
+            history_row=None, history_rows=[], iteration=1, iterations=4,
+            options={**pi_algorithm.DEFAULTS, "evolution_arm": arm},
+        )
+        return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    full_cfg = _write_for("full")
+    assert full_cfg["enable_python_tool"] is True
+    assert full_cfg["experiment_audit"] is True
+    assert full_cfg["advisory_trials"] is False
+
+    fixed_cfg = _write_for("fixed")
+    assert fixed_cfg["enable_python_tool"] is False
+    assert fixed_cfg["experiment_audit"] is False

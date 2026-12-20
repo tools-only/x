@@ -46,6 +46,7 @@ export type FrontierPiConfig = {
   trial_window: number;
   enable_python_tool: boolean;
   enable_codemode: boolean;
+  experiment_audit?: boolean;
   allow_agent_stop?: boolean;
   no_progress_stop_rounds?: number;
   reasoning_projection?: boolean;
@@ -380,6 +381,8 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     adapter,
     reviewPrompt: readFileSync(new URL("./pi_adapt_prompt.md", import.meta.url), "utf8"),
     dossierMode: "compact_dual_track",
+    experimentAudit: full && config.experiment_audit !== false,
+    experimentRunId: config.output_dir,
     reviewPrompts: {
       engineering_l1_l3: readFileSync(new URL("./pi_adapt_prompt_engineering.md", import.meta.url), "utf8"),
       strategy_l4_l5: readFileSync(new URL("./pi_adapt_prompt_strategy.md", import.meta.url), "utf8"),
@@ -475,7 +478,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         const sha256 = createHash("sha256").update(Buffer.from(read.code, "utf8")).digest("hex");
         const action: Record<string, unknown> = { path: requested, code: read.code, sha256,
           ...(typeof args?.decision === "string" ? { decision: args.decision } : {}) };
-        const prepared: PiSubmissionPrepResult = { ok: true, action, artifactSha256: sha256, preflightArgs: { code: read.code },
+        const prepared: PiSubmissionPrepResult = { ok: true, action, artifactSha256: sha256, preflightArgs: { code: read.code, path: requested },
           allowRetest: args?.allow_retest === true ? true : undefined };
         return prepared;
       },

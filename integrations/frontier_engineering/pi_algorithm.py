@@ -53,13 +53,15 @@ DEFAULTS: dict[str, Any] = {
     "evolution_arm": "full",
     "max_turns_per_iteration": 25,
     "isolation_mode": "container",
-    "enable_python_tool": False,
+    "enable_python_tool": True,
     "enable_codemode": True,
     # Which codemode guidance the iteration prompt carries.  "experiment" frames codemode as the
     # vehicle for one complete local experiment; "batch" is the earlier text that only showed
     # aggregating small calls and stays selectable as the control arm for E1
     # (docs/plans/2026-12-20-frontier-codeact-efficiency.md).
     "codemode_prompt": "experiment",
+    "experiment_audit": True,
+    "paired_evaluation": False,
     "advisory_trials": False,
     "trial_window": 2,
     "best_confirmation_evaluations": 1,
@@ -916,7 +918,8 @@ class CognitivePiAlgorithm(Algorithm):
             "export_tools_dir": str(harness_tools),
             "advisory_trials": bool(options["advisory_trials"]),
             "trial_window": int(options["trial_window"]),
-            "enable_python_tool": bool(options["enable_python_tool"]),
+            "enable_python_tool": bool(options["enable_python_tool"]) if arm != "fixed" else bool(self.cfg.algorithm.get("enable_python_tool", False)),
+            "experiment_audit": bool(options["experiment_audit"]) if arm != "fixed" else bool(self.cfg.algorithm.get("experiment_audit", False)),
             "enable_codemode": bool(options["enable_codemode"]) if codemode_active is None else bool(codemode_active),
             "enable_consult": True,
             "public_metrics": dict(tracker.best_metrics or {}),
@@ -1099,7 +1102,7 @@ class CognitivePiAlgorithm(Algorithm):
 
         tracker = FrontierEvalTracker(
             output, repo_root=Path(self.repo_root), target_score=self.cfg.algorithm.get("target_score"),
-            paired_evaluation=bool(self.cfg.algorithm.get("paired_evaluation", True)),
+            paired_evaluation=bool(options["paired_evaluation"]),
             best_confirmation_evaluations=int(options["best_confirmation_evaluations"]),
             max_artifact_retests=int(options["max_artifact_retests"]),
             max_retests_per_artifact=int(options["max_retests_per_artifact"]),
@@ -1109,7 +1112,8 @@ class CognitivePiAlgorithm(Algorithm):
             initial_artifact=initial_copy, model=model,
             evolution_arm=str(options["evolution_arm"]), iterations=iterations,
             run_meta={"frontier_pi": True, "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
-                      "enable_python_tool": bool(options["enable_python_tool"]),
+                      "enable_python_tool": bool(options["enable_python_tool"]) if str(options["evolution_arm"]) != "fixed" else bool(self.cfg.algorithm.get("enable_python_tool", False)),
+                      "experiment_audit": bool(options["experiment_audit"]) if str(options["evolution_arm"]) != "fixed" else bool(self.cfg.algorithm.get("experiment_audit", False)),
                       "enable_codemode": bool(options["enable_codemode"]),
                       "codemode_prompt": str(options["codemode_prompt"]),
                       "advisory_trials": bool(options["advisory_trials"]),
