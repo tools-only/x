@@ -209,6 +209,46 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   assert.match(retired.content[0].text, /retired/);
 });
 
+for (const enabled of [false, true]) {
+  test(`Workflow solveStep/afterSettle forward readonlyVerify with policy enabled=${enabled}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "workflow-consult-verify-"));
+    const workspaceRoot = join(root, "workspace");
+    mkdirSync(workspaceRoot, { recursive: true });
+    const { tools, hooks, commands } = makeHost({ root, workspaceRoot,
+      consultPolicy: { maxPerUnit: 4, enableReadonlyVerify: enabled, maxVerifyRounds: 1 } });
+    const requests: any[] = [];
+    const ctx = { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+      streamSimple: (_model: any, request: any) => {
+        requests.push(request);
+        return { result: async () => ({ role: "assistant", stopReason: "stop", usage: {}, content: [{ type: "text", text: "public answer" }] }) };
+      },
+    } };
+    const agent = await tools.get("reflect_component").execute("agent", { op: "define", kind: "subagent", name: "reviewer", body: "Review public evidence." });
+    assert.equal(Boolean(agent.isError), false, JSON.stringify(agent));
+    const workflow = await tools.get("reflect_component").execute("workflow", { op: "define", kind: "orchestration", name: "verify_path", body: [
+      "// workflow-ts-v1",
+      "export async function solveStep(ctx) { return await ctx.runAgent('reviewer', { question: 'prepare', readonlyVerify: true }); }",
+      "export async function afterSettle(outcome, ctx) { return await ctx.runAgent('reviewer', { question: 'settled', readonlyVerify: true }); }",
+    ].join("\n") });
+    assert.equal(Boolean(workflow.isError), false, JSON.stringify(workflow));
+    await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+    writeInput(root, 1);
+    await commands.get("_cognitive_sync").handler("1");
+    await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+    assert.equal(requests.length, 1, "solveStep must reach actual consult");
+    const submission = await tools.get("submit_candidate").execute("submit", { action: { answer: "candidate" } });
+    assert.equal(Boolean(submission.isError), false, JSON.stringify(submission));
+    writeReceipt(root, 2, { action_id: submission.details.action_id, status: "executed", episode_complete: true });
+    await commands.get("_cognitive_sync").handler("2");
+    assert.equal(requests.length, 2, "afterSettle must reach actual consult");
+    for (const request of requests) {
+      const names = (request.tools ?? []).map((tool: any) => tool.name);
+      assert.equal(names.includes("python_probe"), enabled);
+      assert.equal(names.includes("read_workspace_file"), enabled);
+    }
+  });
+}
+
 test("consult supports transient name and readonly_verify with python_probe", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-consult-"));
   const workspaceRoot = join(root, "workspace");

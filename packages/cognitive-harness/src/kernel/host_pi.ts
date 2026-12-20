@@ -2091,7 +2091,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, opts.readonlyVerify === true);
                       plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
@@ -2487,7 +2487,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, opts.readonlyVerify === true);
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };

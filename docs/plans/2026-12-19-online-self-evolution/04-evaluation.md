@@ -493,3 +493,7 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.18 M1双pass事实投影窄修预测
 
 修改前预测：复用现有formatExperimentOutcome及最近4条窗口，使工程pass也获得策略pass同一计划/提交者原话/客观回执行；明确resolved仅表示结算，receipt状态指提交而非计划执行，不判断是否遵循计划或假设成立。保留无说明execution unconfirmed、旧字段兼容及截断省略标记，不增加预算、强制行为或新方法。负例覆盖跳过、另做、无说明、重复、到期和超长转义；两pass相同行及原6000/8000字符上限为功能判据。真实模型是否因此减少不实归因及收益尚未验证，不热改已冻结运行。
+
+### 7.19 Workflow只读研究选项转发窄修预测
+
+独立代码审计确认Workflow ABI含readonlyVerify，但Host solveStep/afterSettle两个runAgent handler均未转发给consult第六参数，原生TASK已正确传递。预测仅补该参数后，Workflow显式请求且现有consultPolicy允许时获得已有只读验证工具；权限关闭或选项未开启时仍无python_probe。复用原权限、额度与工具，不扩大研究权限或强制调用。以真实Host+scripted child请求测试两个入口和关闭负例；不修改冻结runtime11，真实自主采用与净收益未验证。
