@@ -583,6 +583,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     dossier = {
       ...shared,
       trajectory_ledger: ledger,
+      candidate_portfolio: strategyBrief.candidate_portfolio,
       // Domains without a search genealogy still have public settled outcomes.
       // Preserve scores verbatim; independent tasks do not imply progress deltas.
       recent_public_outcomes: rows.length ? undefined : (input.historyEvents ?? [])

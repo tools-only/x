@@ -124,6 +124,42 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         assert all(row["response_status"]==200 and row["response_state"]=="headers_received" for row in forwarded)
 
 @pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
+def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from experiments.v015.symbolic_regression.task import prepare_assets
+    from integrations.v015.runner import run_session
+    repo=Path(__file__).resolve().parents[1]
+    spec=importlib.util.spec_from_file_location('portfolio_mock',repo/'tests/test_frontier_cognitive_pi.py')
+    mock=importlib.util.module_from_spec(spec); spec.loader.exec_module(mock)
+    runtime=Path(os.environ['V015_RUNTIME_ROOT'])
+    monkeypatch.setenv('V015_OFFLINE_KEY','offline')
+    attempts=[]
+    def responder(body):
+        names={t['function']['name'] for t in body.get('tools',[])}
+        if 'finish_evolution' in names:
+            return mock._tool_turn('finish','finish_evolution',{'decision':'unchanged','note':'scripted wiring diagnostic'})
+        portfolio=json.loads((tmp_path/'runs/S/workspace/task_files/candidate-portfolio.json').read_text())
+        # The public file location is adapter-owned; no inferred semantic ancestry.
+        args={'expression':'x0'}
+        if portfolio['candidates']: args['parent_id']=portfolio['candidates'][0]['candidate_id']
+        attempts.append(portfolio)
+        return mock._tool_turn('submit-'+str(len(attempts)),'submit_candidate',args)
+    with mock.MockSSEServer(responder) as server:
+        assets=prepare_assets(tmp_path/'assets',seed=3,count=2)
+        m={'batch_id':'portfolio-smoke','isolation_claim':'scripted diagnostic','mode':'S','order':['S'],'source_root':str(repo),'source_tree_digest':'offline','assets':assets,'model':'mock','endpoint':server.base,'credential_env':'V015_OFFLINE_KEY','pricing':pricing(),'spend_cap':1,'stop_rules':{'max_model_calls':16,'max_wall_seconds':120},'sampling':{},'isolation_mode':'none','runtime_root':str(runtime),'pi_cli':{'path':str(runtime/'node_modules/@earendil-works/pi-coding-agent/dist/cli.js')},'diagnostic_protocol':'fast_core_loop_v1','rounds_per_instance':2,'diagnostic_deadline_unix':__import__('time').time()+120,'evolution_schedule':{'mode':'on_events','onEvents':['invalid','no_progress','milestone'],'minNoProgressStreak':2,'milestoneEveryN':1,'strategyEveryN':2,'maxRounds':8}}
+        path=tmp_path/'manifest.json'; path.write_text(json.dumps(m))
+        output=run_session(path,m)
+        rows=[json.loads(s) for s in (output/'history.jsonl').read_text().splitlines()]
+        assert len(rows)==4
+        assert [len(p['candidates']) for p in attempts]==[0,1,0,1]
+        assert rows[0]['instance_id']==rows[1]['instance_id']!=rows[2]['instance_id']==rows[3]['instance_id']
+        assert rows[1]['parent_id']==rows[0]['candidate_id']
+        assert rows[3]['parent_id']==rows[2]['candidate_id']
+        assert rows[2]['parent_id'] is None
+        assert all(r['metrics']['valid'] for r in rows)
+
+@pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
 def test_controlled_workflow_and_native_evaluator_equivalent(tmp_path,monkeypatch):
     import importlib.util
     from pathlib import Path

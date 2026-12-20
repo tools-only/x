@@ -29,8 +29,25 @@ def submission_parts(action: dict):
         raise ValueError('submission decision must be public text')
     return candidate,decision,hashlib.sha256(json.dumps(candidate).encode()).hexdigest()
 
+def candidate_portfolio(records: list[dict], instance_id: str):
+    rows=[{key:row[key] for key in ('candidate_id','parent_id','candidate','metrics','task_execution') if key in row}
+          for row in records if row['instance_id']==instance_id]
+    valid=[row for row in rows if row['metrics'].get('valid') is True and row['metrics'].get('nmse') is not None]
+    anchors=[row['candidate_id'] for row in valid if not any(
+        other['metrics']['nmse']<=row['metrics']['nmse'] and other['metrics']['complexity']<=row['metrics']['complexity']
+        and (other['metrics']['nmse']<row['metrics']['nmse'] or other['metrics']['complexity']<row['metrics']['complexity'])
+        for other in valid)]
+    return {'instance_id':instance_id,'candidates':rows,'pareto_candidate_ids':anchors,
+            'scope':'Same public instance only; parent_id is an Agent declaration, not verified semantic ancestry. Pareto compares validation NMSE and expression complexity; no candidate is removed.'}
+
+
 def run_session(manifest_path:Path, manifest:dict):
     schedule=evolution_schedule(manifest)
+    rounds=manifest.get('rounds_per_instance',1)
+    if type(rounds) is not int or not 1<=rounds<=8:
+        raise ValueError('rounds_per_instance must be an integer from 1 to 8')
+    if rounds!=1 and manifest.get('diagnostic_protocol')!='fast_core_loop_v1':
+        raise ValueError('multiple rounds require explicit diagnostic protocol')
     from integrations.v015.environment import verify_environment
     if manifest.get('environment'):
         verify_environment(manifest['environment'])
@@ -96,6 +113,10 @@ def run_session(manifest_path:Path, manifest:dict):
             'task_prompt':'Solve a stream of independent symbolic regression problems from public train and validation data. Submit a mathematical expression for each. You may create and retain reusable components using the normal reflection interfaces. Minimize validation normalized error and complexity within the available budget.',**stop}
         if manifest.get("mode") in ("B","C"):
             config["task_prompt"] += "\nCommon frozen method:\n"+manifest["method_text"]
+        if rounds>1:
+            config['portfolio_file']=str(public/'candidate-portfolio.json')
+            config['task_prompt'] += f' Each problem has {rounds} candidate rounds. A submission closes one round; feedback and the same problem return until its last round. Earlier candidates remain available in the public portfolio. You choose whether to retain or revise a candidate or start another branch; optional parent_id declares an existing candidate in this problem. No improvement is guaranteed or required.'
+            write(Path(config['portfolio_file']),candidate_portfolio([],''))
         write(config_path,config)
         write(agent/'models.json',{'providers':{'v015-pi':{'baseUrl':proxy.url,'api':'openai-completions','apiKey':'local-proxy','models':[{'id':manifest['model'],'name':manifest['model'],'reasoning':True,'contextWindow':pricing['context_limit'],'maxTokens':pricing['max_output']}]}}})
         write(agent/'settings.json',{'compaction':{'enabled':False}})
@@ -123,16 +144,21 @@ def run_session(manifest_path:Path, manifest:dict):
         kernel.start()
         command('_v015_initialize','')
         if not (state/'initialization.json').exists(): raise RuntimeError('initial component publication/readback did not complete')
-        for index,instance in enumerate(manifest['assets']['instances'],1):
+        units=[(instance,attempt) for instance in manifest['assets']['instances'] for attempt in range(1,rounds+1)]
+        for index,(instance,attempt) in enumerate(units,1):
             if time.monotonic()>=deadline-45:
                 stop_reason='closeout_reserve_before_input'; break
             operation=f'task_{index}'
-            shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
+            if attempt==1:
+                shutil.copytree(root/"assets/public"/instance["id"], public/instance["id"])
             problem=public/instance['id']; task=json.loads((problem/'task.json').read_text(encoding='utf-8'))
             write(workspace/"current.json",{"instance_id":instance["id"]})
             task_started=time.monotonic(); task_calls_started=proxy.calls
-            sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem)}})
-            kernel.send('prompt',message=f'## Current regression task\nProblem {index}. Public files: {problem}\n{json.dumps(task)}\nSubmit using submit_candidate.',response_timeout=30)
+            portfolio=candidate_portfolio(records,instance['id'])
+            if rounds>1: write(Path(config['portfolio_file']),portfolio)
+            sync(2*index-1,{'type':'input','iteration':index,'task':{'goalSummary':config['task_prompt'],'task':task,'public_data':str(problem),**({'candidate_portfolio':portfolio,'attempt':attempt,'rounds':rounds} if rounds>1 else {})}})
+            label=f'Problem {index}' if rounds==1 else f'Problem {instance["id"]}, round {attempt}/{rounds}'
+            kernel.send('prompt',message=f'## Current regression task\n{label}. Public files: {problem}\n{json.dumps(task)}\nSubmit using submit_candidate.',response_timeout=30)
             events=kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate'])
             task_execution={'wall_seconds':time.monotonic()-task_started,'admitted_model_requests':proxy.calls-task_calls_started,
                 'scope':'input preparation through submission; includes child requests and retries; excludes prior review and subsequent scoring/review'}
@@ -144,12 +170,15 @@ def run_session(manifest_path:Path, manifest:dict):
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
             if decision is not None: receipt['hypothesis']=decision
             receipt['task_execution']=task_execution
-            row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls}; records.append(row); append(output/'history.jsonl',row)
+            row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls,
+                 'candidate_id':details['action_id'],'parent_id':details['candidate'].get('parent_id')}
+            records.append(row); append(output/'history.jsonl',row)
+            if rounds>1: write(Path(config['portfolio_file']),candidate_portfolio(records,instance['id']))
             result=sync(2*index,receipt)
             if result.get('adapt_due') and time.monotonic()<deadline-45:
                 operation=f'adapt_{index}'
                 command('_cognitive_adapt','')
-        completed=len(records)==len(manifest["assets"]["instances"])
+        completed=len(records)==len(units)
         if completed: stop_reason='all_units_submitted'
         # Hidden scoring occurs only outside the task context, after the session closes.
     except BaseException as error:

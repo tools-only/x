@@ -9,9 +9,11 @@ export default function(pi: any) {
   const toolDefinitions = new Map<string, any>();
   const original = pi.registerTool.bind(pi);
   const wrapped = {...pi, registerTool:(tool:any) => {toolDefinitions.set(tool.name,tool); original(tool);}};
+  const portfolio = () => config.portfolio_file ? JSON.parse(readFileSync(config.portfolio_file,'utf8')) : undefined;
   const adapter: DomainAdapter = {
     domainId: 'v015_symbolic_regression',
-    objectiveContext: () => ({ task:config.task_prompt, workspace:config.workspace, current_input_file:config.workspace+'/current.json', public_data_root:config.public_root }),
+    objectiveContext: () => ({ task:config.task_prompt, workspace:config.workspace, current_input_file:config.workspace+'/current.json', public_data_root:config.public_root, candidate_portfolio:portfolio() }),
+    reviewBrief: () => ({ candidate_portfolio:portfolio() }),
     describe: () => ({ taskPrompt: config.task_prompt, nativeTools: [{name:'submit_candidate'}], unitName:'regression problem', budgets:{} }),
     onInput: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'input', payload:raw.task}],
     onReceipt: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'receipt', provenance:'evaluator', payload:raw}],
@@ -40,12 +42,13 @@ export default function(pi: any) {
     },
     workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, researchPythonCommand:config.research_python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
     submission:{name:'submit_candidate', detailsKey:'candidate',
-      description:'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',
-      parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number())),decision:Type.Optional(Type.String({description:'Optional public account of what was tested or why a pinned experiment was superseded.'}))}),
+      description:config.portfolio_file ? 'Submit an expression for the current candidate round. Feedback and remaining rounds follow. Optional parent_id declares an existing candidate in this problem; omission starts an unlinked candidate.' : 'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',
+      parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number())), ...(config.portfolio_file ? {parent_id:Type.Optional(Type.String())} : {}),decision:Type.Optional(Type.String({description:'Optional public account of what was tested or why a pinned experiment was superseded.'}))}),
       prepareSubmission:(args) => {
         if(typeof args.expression !== 'string') return {ok:false, error:'expression is required'};
+        if(args.parent_id !== undefined && !portfolio()?.candidates.some((row:any)=>row.candidate_id===args.parent_id)) return {ok:false,error:'parent_id must identify an existing candidate in the current problem'};
         const action = {expression:args.expression, parameters:args.parameters ?? {}};
-        return {ok:true, action:{...action,...(typeof args.decision==='string'?{decision:args.decision}:{})}, artifactSha256:createHash('sha256').update(JSON.stringify(action)).digest('hex')};
+        return {ok:true, action:{...action,...(typeof args.decision==='string'?{decision:args.decision}:{}),...(args.parent_id !== undefined?{parent_id:args.parent_id}:{})}, artifactSha256:createHash('sha256').update(JSON.stringify(action)).digest('hex')};
       }},
     queryMarker:'## Current regression task',
   });

@@ -4,6 +4,12 @@ import { buildCompactDossier, formatExperimentOutcome, COMPACT_DOSSIER_LIMITS, t
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test("strategy preserves same-instance candidate identities and precise scores", () => {
+  const input: any = fixture("strategy_l4_l5", []);
+  const portfolio = {instance_id: "a", candidates: [{candidate_id: "a1", metrics: {nmse: 1e-32, complexity: 4}}, {candidate_id: "a2", parent_id: "a1", metrics: {nmse: 2e-32, complexity: 3}}], pareto_candidate_ids: ["a1", "a2"]};
+  input.brief = {candidate_portfolio: portfolio};
+  assert.deepEqual(JSON.parse(buildCompactDossier(input)).candidate_portfolio, portfolio);
+});
 test("both reviews distinguish end-to-end task cost from tool time and missing historical cost", () => {
   for (const track of tracks) {
     const input: any = fixture(track, []);

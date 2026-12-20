@@ -1,6 +1,21 @@
 import pytest
 from integrations.v015.runner import evolution_schedule
 from integrations.v015.runner import submission_parts
+from integrations.v015.runner import candidate_portfolio
+
+
+def test_portfolio_keeps_losing_branches_and_separates_problems():
+    def row(i,error,size,instance='a',parent=None):
+        return dict(instance_id=instance,candidate_id=i,parent_id=parent,candidate={'expression':'x0'},
+                    metrics=dict(valid=True,nmse=error,complexity=size),task_execution={'wall_seconds':1})
+    rows=[row('a1',1,10),row('a2',2,5,parent='a1'),row('a3',3,12),row('b1',0,1,'b')]
+    result=candidate_portfolio(rows,'a')
+    assert [r['candidate_id'] for r in result['candidates']]==['a1','a2','a3']
+    assert result['pareto_candidate_ids']==['a1','a2']
+    assert result['candidates'][1]['parent_id']=='a1'
+    assert candidate_portfolio(rows,'missing')['candidates']==[]
+    rows.append({**row('bad',0,1),'metrics':{'valid':False,'nmse':None}})
+    assert candidate_portfolio(rows,'a')['pareto_candidate_ids']==['a1','a2']
 
 def test_decision_is_public_experiment_account_not_math_identity(tmp_path):
     from experiments.v015.symbolic_regression.task import prepare_assets,score_public
