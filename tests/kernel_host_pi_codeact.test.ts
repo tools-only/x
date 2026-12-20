@@ -173,7 +173,8 @@ test("prepareSubmission + preflight + duplicate/retest gate", async () => {
   assert.equal(ok.details.candidate.decision, "ok");
 });
 
-test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKind", async () => {
+for (const research of [false, true]) {
+test(`ADAPT dossier: attribution, diagnostics, workspace tools, research=${research}`, async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-adapt-"));
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
@@ -181,7 +182,7 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   const { tools, commands } = makeHost({ root, workspaceRoot, evolutionEnabled: true, allowRetireAnyKind: true,
     // This test asserts the legacy dossier JSON shape, which is now opt-in behind dossierMode:"legacy".
     dossierMode: "legacy",
-    consultPolicy: { allowTransient: true, maxPerUnit: 2, enableReadonlyVerify: true, maxVerifyRounds: 2 },
+    consultPolicy: { allowTransient: true, maxPerUnit: 2, enableReadonlyVerify: true, maxVerifyRounds: 2, allowDuringAdapt: research },
     workspacePolicy: { workspaceRoot, enableWorkTool: false } });
   writeInput(root, 1, { target: "x.py" });
   await commands.get("_cognitive_sync").handler("1");
@@ -195,8 +196,14 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   let dossierText = "";
   let seenToolNames: string[] = [];
   let loop = 0;
+  let childCalls = 0;
   await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
     streamSimple: (_model: any, request: any) => {
+      if (request.tools.some((tool: any) => tool.name === "python_probe")) {
+        childCalls++;
+        assert.ok(!request.tools.some((tool: any) => tool.name === "reflect_component"));
+        return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "independent finding" }] }) };
+      }
       dossierText = request.messages?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content ?? "";
       seenToolNames = (request.tools ?? []).map((tool: any) => tool.name ?? tool.function?.name);
       // exercise list_workspace_files and read_workspace_file on the first round
@@ -204,6 +211,7 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
         ? { stopReason: "toolUse", usage: {}, content: [
             { type: "toolCall", id: "l1", name: "list_workspace_files", arguments: {} },
             { type: "toolCall", id: "r1", name: "read_workspace_file", arguments: { path: "helper.py" } },
+            ...(research ? [{ type: "toolCall", id: "research", name: "consult", arguments: { question: "Inspect the method evidence" } }] : []),
           ] }
         : { stopReason: "toolUse", usage: {}, content: [
             { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
@@ -217,6 +225,9 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   assert.ok(dossier.workspace_files.files.some((file: any) => String(file).includes("helper.py")));
   assert.ok(seenToolNames.includes("list_workspace_files"));
   assert.ok(seenToolNames.includes("read_workspace_file"));
+  assert.equal(seenToolNames.includes("consult"), research);
+  assert.equal(childCalls, research ? 1 : 0);
+  if (research) assert.match(readFileSync(join(root, "evolution.jsonl"), "utf8"), /independent finding/);
   // retire a tool (allowRetireAnyKind=true)
   const published = await tools.get("reflect_component").execute("p", { op: "define", kind: "tool", name: "probe_tool",
     body: "def probe_tool(args):\n    return args" });
@@ -225,6 +236,7 @@ test("ADAPT dossier: attribution, diagnostics, workspace tools, allowRetireAnyKi
   assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
   assert.match(retired.content[0].text, /retired/);
 });
+}
 
 test("conditional active memory is assembled only when its condition matches", async () => {
   const root = mkdtempSync(join(tmpdir(), "conditional-memory-"));

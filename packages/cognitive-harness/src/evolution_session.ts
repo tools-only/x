@@ -49,7 +49,7 @@ export type EvolutionTool = {
   name: string;
   description: string;
   parameters: unknown;
-  execute: (arguments_: Record<string, any>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean }>;
+  execute: (arguments_: Record<string, any>, signal?: AbortSignal) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean; mutated?: boolean; format_error?: boolean }>;
 };
 
 export type EvolutionTerminationReason = "explicit_finish" | "text_exit" | "round_budget" | "error" | "timeout" | "abort";
@@ -182,7 +182,7 @@ export async function runEvolutionSession(options: {
           const tool = options.tools.find(item => item.name === call.name);
           if (!tool) result = { content: [{ type: "text", text: "tool unavailable in ADAPT" }], isError: true, format_error: true };
           else {
-            try { result = await tool.execute(call.arguments ?? {}); }
+            try { result = await tool.execute(call.arguments ?? {}, controller.signal); }
             catch (error) { result = { content: [{ type: "text", text: String(error) }], isError: true, format_error: true }; }
             if (result.mutated || !result.isError && call.name === "reflect_component") mutations.push(call.name);
           }

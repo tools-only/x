@@ -4,6 +4,23 @@ import { runEvolutionSession, type EvolutionTool } from "../packages/cognitive-h
 
 const call = (name: string, arguments_: Record<string, unknown> = {}) => ({ type: "toolCall", id: name, name, arguments: arguments_ });
 const reply = (...content: any[]) => ({ role: "assistant", stopReason: "toolUse", content });
+test("nested research receives the parent review cancellation signal", async () => {
+  const controller = new AbortController();
+  let childCancelled = false;
+  const f = fixture([reply(call("research"))], { signal: controller.signal, tools: [{
+    name: "research", description: "research", parameters: {},
+    execute: async (_args, signal) => {
+      assert.ok(signal);
+      signal.addEventListener("abort", () => { childCancelled = true; }, { once: true });
+      controller.abort();
+      return { content: [{ type: "text", text: "cancelled" }], isError: true };
+    },
+  }] });
+  const result = await runEvolutionSession(f.options);
+  assert.equal(childCancelled, true);
+  assert.equal(result.termination_reason, "abort");
+  assert.equal(f.requests.length, 1);
+});
 function fixture(responses: any[], overrides: Partial<Parameters<typeof runEvolutionSession>[0]> = {}) {
   const events: any[] = [];
   const requests: any[] = [];

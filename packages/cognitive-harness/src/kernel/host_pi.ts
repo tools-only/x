@@ -218,6 +218,8 @@ export type PiHostOptions = {
     maxPerUnit?: number;
     enableReadonlyVerify?: boolean;
     maxVerifyRounds?: number;
+    /** Allow the reviewing agent to request the existing isolated read-only research path. */
+    allowDuringAdapt?: boolean;
   };
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
@@ -1400,6 +1402,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
       { name: "reflect_component", description: reflectTool.description, parameters: reflectTool.parameters,
         execute: (args: Record<string, any>) => reflectTool.execute("adapt-reflect", args) },
+      ...(consultPolicy.allowDuringAdapt && consultPolicy.enableReadonlyVerify && workspacePolicy ? [{
+        name: "consult",
+        description: "Request independent read-only research on a method question using the same model. Pass the evidence needed to distinguish explanations; optionally select current tool sources. The child can read public workspace files and run isolated Python probes. You decide whether to adopt its conclusions or publish a revision. Shares the current review deadline and global budget.",
+        parameters: Type.Object({ question: Type.String(), name: Type.Optional(Type.String()),
+          tools: Type.Optional(Type.Array(Type.String())), memories: Type.Optional(Type.Array(Type.String())),
+          skills: Type.Optional(Type.Array(Type.String())) }),
+        execute: async (args: Record<string, any>, signal?: AbortSignal) => {
+          try { return result(await consult(args.name, args.question, signal, ctx, args, true, "adapt")); }
+          catch (error) { return result(String(error), true); }
+        },
+      }] : []),
       ...(workspacePolicy ? [
         { name: "list_workspace_files", description: "List files inside the read-only workspace view (excluding denied paths). Use it to see what local scripts the task agent wrote; you cannot modify the workspace.",
           parameters: Type.Object({ subdir: Type.Optional(Type.String()), max_entries: Type.Optional(Type.Number()) }),
@@ -1658,6 +1671,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ctx: any = consultContext,
     slices?: { memories?: string[]; skills?: string[]; tools?: string[] },
     readonlyVerify?: boolean,
+    caller: "task" | "adapt" = "task",
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
     if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) {
@@ -1761,7 +1775,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         });
         const completed = session.termination_reason === "explicit_finish"
           || (session.termination_reason === "text_exit" && Boolean(session.note?.trim()));
-        recordProcess({ type: "consult_result", actor: "task_child", consult_id: consultId,
+        recordProcess({ type: "consult_result", actor: "task_child", caller, consult_id: consultId,
           termination_reason: session.termination_reason, ok: completed, probe_refs: probeRefs });
         if (!completed) throw new Error(`consult incomplete: ${session.termination_reason}${session.note ? `; ${session.note}` : ""}${probeRefs.length ? `; partial probe_refs=${JSON.stringify(probeRefs)}` : ""}`);
         answer = session.note?.trim() || `consult finished: ${session.decision}`;
