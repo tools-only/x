@@ -244,7 +244,15 @@ export function createSelfEvolutionSystem(options: {
     for (const item of pending) {
       const head = store.current(item.kind, item.name);
       if (head?.version !== item.version || head.hash !== item.hash) continue;
-      const score = options.trialBaselineScore ?? continuity.snapshot().operational.latestAuthoritativeOutcome?.score;
+      let bestScore: number | undefined;
+      for (const event of log.list()) {
+        if (event.kind !== "unit_outcome" || event.provenance !== "evaluator" || event.payload.valid !== true) continue;
+        const candidateScore = event.payload.score;
+        if (typeof candidateScore === "number" && Number.isFinite(candidateScore) && (bestScore === undefined || candidateScore > bestScore)) {
+          bestScore = candidateScore;
+        }
+      }
+      const score = options.trialBaselineScore ?? bestScore ?? continuity.snapshot().operational.latestAuthoritativeOutcome?.score;
       const trial = trials.activate(item, continuity.snapshot().unitId, { baselineScore: typeof score === "number" ? score : undefined });
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "activation", payload: { component: item, superseded: trial.status === "superseded" } }]);
     }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { runEvolutionSession } from "../packages/cognitive-harness/src/evolution_session.ts";
 import { TrialController } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
@@ -442,4 +443,187 @@ test("outer-driver applied_controls and phase emit control_consumption intervent
     && ev.payload?.control === "parentSelection" && ev.payload?.effective_value === "diverse" && ev.payload?.intervention === true));
   const trialEv = events.find(ev => ev.kind === "trial" && ev.payload?.name === "l5_div");
   assert.ok((trialEv?.payload?.interventions ?? 0) > 0, `expected interventions > 0, got ${JSON.stringify(trialEv?.payload)}`);
+  const stats = JSON.parse(readFileSync(join(root, "components", "stats.json"), "utf8"));
+  assert.ok((stats["orchestration/l5_div"]?.total?.action_producing ?? 0) >= 1,
+    `expected orchestration/l5_div action_producing >= 1, got ${JSON.stringify(stats["orchestration/l5_div"])}`);
+});
+
+test("dangling precheckTools reference is rejected at publish time and accepted once tool exists", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-precheck-ref-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, "candidate.py"), "x = 1\n");
+  const { tools } = makeHost({ root, workspaceRoot: ws });
+  const reflect = tools.get("reflect_component");
+
+  const rejected = await reflect.execute("r1", {
+    op: "define", kind: "orchestration", name: "bad_ref_orch",
+    body: JSON.stringify({ policy: { controls: { precheckTools: ["missing_gate"] } } }),
+  });
+  assert.equal(rejected.isError, true);
+  assert.match(String(rejected.content?.[0]?.text ?? ""), /unknown or inactive precheckTools.*missing_gate/i);
+
+  const pubTool = await reflect.execute("r2", {
+    op: "define", kind: "tool", name: "missing_gate", role: "preflight",
+    body: "def missing_gate(args):\n    return {'ok': True}\n",
+  });
+  assert.equal(Boolean(pubTool.isError), false, JSON.stringify(pubTool));
+
+  const accepted = await reflect.execute("r3", {
+    op: "define", kind: "orchestration", name: "bad_ref_orch",
+    body: JSON.stringify({ policy: { controls: { precheckTools: ["missing_gate"] } } }),
+  });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+});
+
+test("sensor returning ok=false is rejected at publish smoke with input-contract hint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-sensor-ok-false-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools } = makeHost({ root, workspaceRoot: ws });
+  const reflect = tools.get("reflect_component");
+
+  const rejected = await reflect.execute("s1", {
+    op: "define", kind: "tool", name: "bad_sensor", role: "sensor",
+    body: "def bad_sensor(args):\n    return {'ok': False, 'error': \"pass bench stdout as args['code']\"}\n",
+  });
+  assert.equal(rejected.isError, true);
+  const text = String(rejected.content?.[0]?.text ?? "");
+  assert.match(text, /sensor returned ok=false/i);
+  assert.match(text, /'task', 'receipt', 'sequence'/i);
+
+  const ok = await reflect.execute("s2", {
+    op: "define", kind: "tool", name: "good_sensor", role: "sensor",
+    body: "def good_sensor(args):\n    return {'seen': args.get('sequence', 0)}\n",
+  });
+  assert.equal(Boolean(ok.isError), false, JSON.stringify(ok));
+});
+
+test("python tool signature mismatch fails before smoke and stray print stdout is isolated", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-py-stdout-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools } = makeHost({ root, workspaceRoot: ws });
+  const reflect = tools.get("reflect_component");
+
+  const wrongName = await reflect.execute("p1", {
+    op: "define", kind: "tool", name: "right_name", role: "preflight",
+    body: "def wrong_name(args):\n    return {'ok': True}\n",
+  });
+  assert.equal(wrongName.isError, true);
+  const msg = String(wrongName.content?.[0]?.text ?? "");
+  assert.match(msg, /invalid Python tool/i);
+  assert.doesNotMatch(msg, /KeyError/i);
+
+  const noisy = await reflect.execute("p2", {
+    op: "define", kind: "tool", name: "noisy_gate", role: "preflight",
+    body: "def noisy_gate(args):\n    print('noisy stdout line')\n    return {'ok': True}\n",
+  });
+  assert.equal(Boolean(noisy.isError), false, JSON.stringify(noisy));
+});
+
+test("runEvolutionSession removes read-only inspection tools on the final round", async () => {
+  const seenToolNames: string[][] = [];
+  let calls = 0;
+  const result = await runEvolutionSession({
+    systemPrompt: "ADAPT",
+    dossier: "review",
+    model: { id: "mock", provider: "mock" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        seenToolNames.push(req.tools.map((t: any) => t.name));
+        calls++;
+        return {
+          result: async () => calls === 1
+            ? {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: "r1", name: "read_process_evidence", arguments: {} }],
+              }
+            : {
+                role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+                content: [{ type: "toolCall", id: "f1", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }],
+              },
+        };
+      },
+    },
+    tools: [
+      { name: "read_process_evidence", description: "read", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "read_workspace_file", description: "read", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+      { name: "reflect_component", description: "reflect", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) },
+    ],
+    maxRounds: 2,
+    record: () => {},
+  });
+  assert.equal(result.decision, "no_change");
+  assert.equal(result.termination_reason, "explicit_finish");
+  assert.equal(seenToolNames.length, 2);
+  assert.ok(seenToolNames[0].includes("read_process_evidence"));
+  assert.ok(!seenToolNames[1].includes("read_process_evidence"));
+  assert.ok(!seenToolNames[1].includes("read_workspace_file"));
+  assert.ok(seenToolNames[1].includes("reflect_component"));
+  assert.ok(seenToolNames[1].includes("finish_evolution"));
+});
+
+test("kernel_runtime trial activation uses historical best evaluator score rather than lower valid rejected score", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-best-baseline-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, commands } = makeHost({ root, workspaceRoot: ws });
+
+  // Unit 1: best score 97.7676
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "opt", iteration: 1 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+  const sub1 = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+    sequence: 2, type: "receipt",
+    receipt: { action_id: sub1.details.action_id, status: "executed", valid: true, improved: true, score: 97.7676, episode_complete: true, iteration: 1 },
+  }) + "\n");
+  await commands.get("_cognitive_sync").handler("2");
+
+  // Unit 2: valid but lower rejected score 96.2716
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("3");
+  const sub2 = await tools.get("submit_candidate").execute("s2", { action: { answer: "v2" } });
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+    sequence: 4, type: "receipt",
+    receipt: { action_id: sub2.details.action_id, status: "executed", valid: true, improved: false, score: 96.2716, episode_complete: true, iteration: 2 },
+  }) + "\n");
+  await commands.get("_cognitive_sync").handler("4");
+
+  // Unit 3: second non-improving valid score triggers ADAPT via minNoProgressStreak=2
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 5, type: "input", task: { prompt: "opt", iteration: 3 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("5");
+  const sub3 = await tools.get("submit_candidate").execute("s3", { action: { answer: "v3" } });
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+    sequence: 6, type: "receipt",
+    receipt: { action_id: sub3.details.action_id, status: "executed", valid: true, improved: false, score: 96.2716, episode_complete: true, iteration: 3 },
+  }) + "\n");
+  await commands.get("_cognitive_sync").handler("6");
+
+  // Publish an orchestration component during ADAPT; trial baseline must be 97.7676 (not 96.2716)
+  let stepIdx = 0;
+  await commands.get("_cognitive_adapt").handler("", makeAdaptCtx(() => {
+    stepIdx++;
+    if (stepIdx === 1) {
+      return {
+        role: "assistant", stopReason: "toolUse", usage: { input: 5, output: 5 },
+        content: [{
+          type: "toolCall", id: "pub_orch", name: "reflect_component",
+          arguments: {
+            op: "define", kind: "orchestration", name: "l5_best_base",
+            body: JSON.stringify({ policy: { controls: { phase: "EXPLOIT" } } }),
+          },
+        }],
+      };
+    }
+    return {
+      role: "assistant", stopReason: "toolUse", usage: { input: 5, output: 5 },
+      content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "evolved", note: "published" } }],
+    };
+  }));
+
+  const trialState = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
+  const trial = (trialState.trials ?? []).find((t: any) => t.name === "l5_best_base");
+  assert.ok(trial, `expected trial for l5_best_base, got ${JSON.stringify(trialState)}`);
+  assert.equal(trial.baselineScore, 97.7676);
 });

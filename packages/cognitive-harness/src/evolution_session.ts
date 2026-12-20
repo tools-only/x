@@ -93,12 +93,16 @@ export async function runEvolutionSession(options: {
   let terminationReason: EvolutionTerminationReason = "round_budget";
   let note = "";
   let nextExperiment: PinnedExperimentInput | undefined;
+  const READ_ONLY_ADAPT_TOOLS = new Set(["read_process_evidence", "read_workspace_file", "list_workspace_files", "read_component", "search_components"]);
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
+      const isFinalRound = options.maxRounds > 1 && spent >= options.maxRounds - 1
+        && options.tools.some(t => t.name === "reflect_component");
+      const roundTools = isFinalRound ? options.tools.filter(t => !READ_ONLY_ADAPT_TOOLS.has(t.name)) : options.tools;
       const reply: any = await deadline.run(() => {
         const request = {
         systemPrompt: options.systemPrompt,
-        messages, tools: [...options.tools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
+        messages, tools: [...roundTools.map(({ name, description, parameters }) => ({ name, description, parameters })), {
           name: "finish_evolution", description: "End this review and return to the task.",
           parameters: Type.Object({ decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change"), Type.Literal("applied")]),
             note: Type.String(), mutations: Type.Optional(Type.Array(Type.String())),

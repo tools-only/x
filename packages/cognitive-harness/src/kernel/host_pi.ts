@@ -276,7 +276,7 @@ const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
  * thinking round (bounded by formatGraceRounds). Semantic rejections (policy invalid, candidate
  * rolled back, wrong phase) still cost a round: they are real information about the design.
  */
-const FORMAT_FAILURE = /^(?:error:\s*)?(invalid tool role|reserved tool name|component name is required|invalid component name|component name must be|body is required|missing (op|kind|name)|unknown op|invalid op)\b/i;
+const FORMAT_FAILURE = /^(?:error:\s*)?(invalid tool role|reserved tool name|component name is required|invalid component name|component name must be|body is required|missing (op|kind|name)|unknown op|invalid op|invalid python tool|.*failed publish contract smoke)\b/i;
 const isFormatFailure = (failure: string) => FORMAT_FAILURE.test(failure.trim());
 
 /** Slice 3 (compact dossier): flatten a pi tool result into bounded plain text. */
@@ -907,6 +907,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const identity = `${syncedSequence}:${source.name}:${source.version}:${source.hash}:${key}:${JSON.stringify(value)}`;
     if (consumedControlKeys.has(identity)) return;
     consumedControlKeys.add(identity);
+    if (changed) rememberUnitUsed(source);
     const payload = { component: source, control_consumption: true, control: key, effective_value: value,
       intervention: changed, changed_action: changed };
     payload.component = { kind: source.kind, name: source.name, version: source.version, hash: source.hash } as typeof source;
@@ -1101,7 +1102,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     // plus the bridge) through its request-driven `_cell` entry point.
     const bridgePy = workspacePythonSource();
     const driver = [
-      "import base64, json",
+      "import base64, contextlib, io, json, sys",
       "def _rpc(frame):",
       "    raise RuntimeError(\"host access is disabled during tool invocation\")",
       `bridge = base64.b64decode("${Buffer.from(bridgePy, "utf8").toString("base64")}").decode("utf-8")`,
@@ -1109,7 +1110,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "prefix = bridge.split(\"_request = input\")[0]",
       "exec(compile(prefix, \"<workspace-tool-bridge>\", \"exec\"), ns)",
       `request = json.loads(base64.b64decode("${requestB64}").decode("utf-8"))`,
-      "print(json.dumps(ns[\"_cell\"](request), ensure_ascii=True), flush=True)",
+      "with contextlib.redirect_stdout(io.StringIO()):",
+      "    _res = ns[\"_cell\"](request)",
+      "sys.stdout.write(json.dumps(_res, ensure_ascii=True) + \"\\n\")",
+      "sys.stdout.flush()",
     ].join("\n");
     // The bridge's `while _request is not None` loop reads stdin after printing the result, so
     // without this sentinel the driver would wait for a second request until the timeout.
@@ -1130,14 +1134,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
       } catch { /* keep scanning earlier lines */ }
     }
-    return { error: out.stderr.trim() || (out.exit_code !== 0 ? `python exited with code ${out.exit_code}` : "no result from python tool") };
+    return { error: out.stderr.trim() || (out.exit_code !== 0 ? `python exited with code ${out.exit_code}` : (out.stdout.trim() ? `no JSON result from python tool (stdout: ${out.stdout.trim().slice(-240)})` : "no result from python tool")) };
   };
   const normalizeRoleVerdict = (role: string, rawValue: unknown): { valid: boolean; output?: Record<string, unknown>; error?: string } => {
     const isPlainObj = rawValue !== null && typeof rawValue === "object" && !Array.isArray(rawValue);
     if (isSensorRole(role)) {
-      return isPlainObj
-        ? { valid: true, output: rawValue as Record<string, unknown> }
-        : { valid: false, error: `invalid ${role} result: expected a JSON object` };
+      if (!isPlainObj) {
+        return { valid: false, error: `invalid ${role} result: expected a JSON object` };
+      }
+      const raw = rawValue as Record<string, unknown>;
+      if (raw.ok === false) {
+        const msg = typeof raw.error === "string" && raw.error.trim() ? ` (${raw.error.trim().slice(0, 160)})` : "";
+        return { valid: false, error: `invalid ${role} result: sensor returned ok=false${msg} — sensors receive {'task', 'sequence'} on input and {'task', 'receipt', 'sequence'} on receipt, not candidate code` };
+      }
+      if (typeof raw.error === "string" && raw.error.trim() && Object.keys(raw).every(k => k === "error" || k === "ok" || k === "reason")) {
+        return { valid: false, error: `invalid ${role} result: error-only response (${raw.error.trim().slice(0, 160)})` };
+      }
+      return { valid: true, output: raw };
     }
     if (!isPlainObj) {
       return { valid: false, error: `invalid ${role} result: expected a JSON object` };
@@ -2945,6 +2958,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (!prime[2]) throw new Error("orchestration requires P3");
           if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
           if (args.op !== "retire") {
+            const validateLiveControlToolRefs = (controls: Record<string, unknown>) => {
+              const refs = controls.precheckTools;
+              if (!Array.isArray(refs)) return;
+              const missing = refs.filter(entry => typeof entry !== "string" || !entry.trim() || !eligible(components.current("tool", entry.trim()))).map(entry => String(entry));
+              if (missing.length) {
+                throw new Error(`invalid orchestration controls: unknown or inactive precheckTools: ${missing.join(", ")} (publish the tool first)`);
+              }
+            };
             const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
             if (isWorkflowSource(body)) {
               await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
@@ -2962,12 +2983,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 eligible: refs,
                 bounds: policyBounds,
                 tempDir: root,
-                validateEffective: effective => options.validateControls?.(effective.controls ?? {}),
+                validateEffective: effective => {
+                  options.validateControls?.(effective.controls ?? {});
+                  validateLiveControlToolRefs((effective.controls ?? {}) as Record<string, unknown>);
+                },
               });
               if (!dryRun.ok) throw new Error(dryRun.reason ?? "invalid orchestration policy");
             } else {
               reviewPolicy(body);
-              options.validateControls?.(declarativeControls(body) ?? {});
+              const declared = declarativeControls(body) ?? {};
+              options.validateControls?.(declared);
+              validateLiveControlToolRefs(declared as Record<string, unknown>);
             }
             const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
             if (args.op !== "restore" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
@@ -3000,6 +3026,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const publishHost = args.kind === "tool"
           ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
           : restored?._host;
+        if (args.kind === "tool" && args.op !== "retire") {
+          validatePythonTool(args.name, rawOrchBody);
+        }
         if (args.kind === "tool" && args.op !== "retire" && toolRole && ["sensor", "digest", "checker", "preflight", "invariant"].includes(toolRole)) {
           await smokeTestAutoRoleTool(args.name, rawOrchBody, toolRole);
         }

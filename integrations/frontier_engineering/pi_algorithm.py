@@ -1365,7 +1365,7 @@ class CognitivePiAlgorithm(Algorithm):
                         replay = self._receipt_for(
                             last_eval_row, "", iteration - 1,
                             no_progress_streak=tracker.no_progress_streak,
-                            parent_score=parent.get("score"),
+                            parent_score=parent.get("score") if parent.get("score") is not None else tracker.status().get("best_score"),
                             parent_sha=parent.get("parent"),
                         )
                     if replay is not None and iteration > 1:
@@ -1555,7 +1555,7 @@ class CognitivePiAlgorithm(Algorithm):
                         receipt = self._receipt_for(
                             entry or {}, current_sha, iteration,
                             no_progress_streak=tracker.no_progress_streak,
-                            parent_score=parent.get("score"),
+                            parent_score=parent.get("score") if parent.get("score") is not None else tracker.status().get("best_score"),
                             parent_sha=parent.get("parent"),
                         )
                         if hypothesis:

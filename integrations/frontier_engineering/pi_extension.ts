@@ -185,7 +185,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 6 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 8 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -400,7 +400,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // immediately after a settled unit when the host reports adapt_due on the sync receipt.
     // The subscription is the one list the harness reads for that default (unit_settlement.ts),
     // so a signal added there reaches this arm without a second place to edit.
-    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 6 },
+    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 4, maxRounds: 8 },
     advisoryTrials: config.advisory_trials === true,
     successPredicate: () => config.advisory_trials !== true,
     trialWindow: config.trial_window ?? 2,
