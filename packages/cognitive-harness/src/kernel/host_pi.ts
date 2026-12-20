@@ -1707,6 +1707,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (verifyEnabled) {
         const probeDir = resolve(root, "consult_probes");
         mkdirSync(probeDir, { recursive: true });
+        const consultId = randomUUID();
+        const probeRefs: string[] = [];
         let probeCount = 0;
         const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
         const verifyTools = [
@@ -1720,8 +1722,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             parameters: Type.Object({ code: Type.String() }),
             execute: async (args: Record<string, any>) => {
               if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
-              const probeRef = resolve(probeDir, `${syncedSequence}-${++probeCount}.py`);
+              const probeRef = resolve(probeDir, `${syncedSequence}-${consultId}-${++probeCount}.py`);
               writeFileSync(probeRef, args.code, "utf8");
+              probeRefs.push(probeRef);
               try {
                 const out = await runNativePythonSubprocess(args.code, {
                   cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
@@ -1742,12 +1745,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
           record: item => {
             if (item.type === "usage") {
-              recordChildUsage(item.usage);
-              recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {} });
+              recordChildUsage(item.usage, item.incomplete === true);
+              recordProcess({ type: "usage", actor: "task_child", usage: item.usage ?? {},
+                ...(item.incomplete === true ? { incomplete: true } : {}) });
               usageRecorded = true;
             }
           },
         });
+        const completed = session.termination_reason === "explicit_finish"
+          || (session.termination_reason === "text_exit" && Boolean(session.note?.trim()));
+        recordProcess({ type: "consult_result", actor: "task_child", consult_id: consultId,
+          termination_reason: session.termination_reason, ok: completed, probe_refs: probeRefs });
+        if (!completed) throw new Error(`consult incomplete: ${session.termination_reason}${session.note ? `; ${session.note}` : ""}${probeRefs.length ? `; partial probe_refs=${JSON.stringify(probeRefs)}` : ""}`);
         answer = session.note?.trim() || `consult finished: ${session.decision}`;
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {

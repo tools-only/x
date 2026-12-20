@@ -509,3 +509,7 @@ fast03终态incomplete，runner等待Pi turn超时；第二策略pass首请求11
 ### 7.22 用户授权完整M1事实呈现
 
 纠正7.21的概括：旧题特定内容在hypothesis，不应断言在test。用户明确授权移除25字符摘要及提交说明存储120字符截断。现在共用formatter普通字段完整呈现hypothesis/test/expected/falsifier/submitter；仅单字段超过1024字符明确标记截断与原文恢复。两pass保留最近4条，额度由8000/6000增至36000/34000字符（最大新增28000字符，约数千token，按实际内容计费）；预算压力不得静默删除核心事实。现有记录已丢失的提交说明后缀不猜补，公开原receipt仍可读取；未来存完整说明并记录receipt序号。极长全文经既有process/public分页。新snapshot单因素验证是否主动核对原计划与实际提交，不改变采用/收益标准。
+
+### 7.23 隔离研究引用与完成归因窄修预测
+
+修改前代码确认两缺陷：同input重复consult的局部probe计数重置使源码引用覆盖；verify子会话error/round_budget仍可能被计named subagent成功使用。仅以每consult随机UUID隔离probe文件，并依实际termination分类：explicit_finish或有非空公开结论的text_exit可成功，其余保留usage/partial probe引用但返回错误且不计成功bound_use。测试同input两次probe源码不覆盖，以及error/round_budget/explicit_finish/text_exit。它们不是fast04零调用原因；不改fast05快照，不强制委派，真实采用与收益未验证。

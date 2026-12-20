@@ -305,6 +305,33 @@ test("consult supports transient name and readonly_verify with python_probe", as
   assert.equal(probeEvents.at(-1).timed_out, false);
 });
 
+for (const ending of ['error','round_budget','explicit_finish','text_exit'] as const) {
+ test(`consult verify preserves probe identity and classifies ${ending}`,async()=>{
+  const root=mkdtempSync(join(tmpdir(),'consult-termination-'));const workspaceRoot=join(root,'ws');mkdirSync(workspaceRoot);
+  const {tools}=makeHost({root,workspaceRoot,consultPolicy:{maxPerUnit:4,enableReadonlyVerify:true,maxVerifyRounds:2}});
+  const pub=await tools.get('reflect_component').execute('pub',{op:'define',kind:'subagent',name:'reviewer',body:'Review public facts.'});assert.equal(Boolean(pub.isError),false);
+  let calls=0;let consultNumber=0;
+  const ctx={model:{id:'fixture',provider:'fixture'},modelRegistry:{streamSimple:(_m:any,request:any)=>{
+   calls++;const round=(calls-1)%2;
+   if(round===0){consultNumber++;return {result:async()=>({role:'assistant',stopReason:'toolUse',usage:{input:1},content:[{type:'toolCall',id:'probe',name:'python_probe',arguments:{code:`print(${consultNumber})`}}]})};}
+   if(ending==='error')return {result:async()=>({role:'assistant',stopReason:'error',errorMessage:'fixture error',usage:{output:1},content:[]})};
+   if(ending==='round_budget')return {result:async()=>({role:'assistant',stopReason:'toolUse',usage:{output:1},content:[{type:'toolCall',id:'read',name:'read_workspace_file',arguments:{path:'missing.txt'}}]})};
+   return {result:async()=>({role:'assistant',stopReason:ending==='text_exit'?'stop':'toolUse',usage:{output:1},content:ending==='text_exit'?[{type:'text',text:'public conclusion'}]:[{type:'toolCall',id:'finish',name:'finish_evolution',arguments:{decision:'no_change',note:'public conclusion'}}]})};
+  }}};
+  for(let n=0;n<2;n++){const response=await tools.get('consult').execute(`c${n}`,{name:'reviewer',question:'check',readonly_verify:true},undefined,undefined,ctx);
+   assert.equal(Boolean(response.isError),ending==='error'||ending==='round_budget');
+   if(response.isError)assert.match(response.content[0].text,/consult incomplete/);}
+  const process=readFileSync(join(root,'process-evidence.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  const probes=process.filter(event=>event.type==='probe');assert.equal(probes.length,2);assert.notEqual(probes[0].probe_ref,probes[1].probe_ref);
+  assert.equal(readFileSync(probes[0].probe_ref,'utf8'),'print(1)');assert.equal(readFileSync(probes[1].probe_ref,'utf8'),'print(2)');
+  const outcomes=process.filter(event=>event.type==='consult_result');assert.equal(outcomes.length,2);assert.ok(outcomes.every(event=>event.termination_reason===ending));
+  const events=readFileSync(join(root,'events.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  const uses=events.filter(event=>event.kind==='bound_use'&&event.payload.component?.name==='reviewer');assert.equal(uses.length,2);
+  assert.ok(uses.every(event=>event.payload.ok===(ending==='explicit_finish'||ending==='text_exit')));
+  const usage=readFileSync(join(root,'child-usage.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));assert.ok(usage.length>=4);
+ });
+}
+
 test("runNativePythonSubprocess enforces the wall timeout and captures output", async () => {
   const ok = await runNativePythonSubprocess("import sys\nprint('hello')\nprint('oops', file=sys.stderr)\nsys.exit(3)");
   assert.equal(ok.exit_code, 3);
