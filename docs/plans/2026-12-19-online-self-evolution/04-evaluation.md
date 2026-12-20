@@ -697,3 +697,4 @@ fast24冻结manifest 6496072dd0cdf366383d49b661c8b844debb92615f9e94737da173c6742
 
 ### fast24运行中：候选状态没有随TASK请求直接交付
 真实task-requests首个input3有portfolio路径及round2/3，但没有candidate_portfolio，也未携带前轮1.274系数；TASK重复搜索同一道已NMSE0的题。代码sync(input)保存了portfolio，审阅/consult可取得，但runner发送的prompt只含task.json，不能将状态落盘称为TASK已看到。局部修复：同题模式将现成portfolio一并放入当前TASK消息，默认单轮不变，不新增计算/模型轮/强制选父代。预测实际provider请求包含当前题候选及指标，换题清空；重复求解仍可能是模型选择，不能保证研究或Workflow采用。原fast24不热改。现有scripted smoke曾从测试进程直接读取portfolio文件，未检查provider收到内容；改为从实际消息取候选并校验文件一致，防止继续以磁盘存在代替曝光。
+候选实际交付检查：Linux source33/runtime33，test_same_instance_rounds_real_pi通过（4.99秒），实际Pi+脚本provider从messages读取候选，核对跨题隔离和parent_id回写。仅证明曝光/接线，不证明真实选择或收益。
