@@ -928,18 +928,19 @@ test("compact_dual_track dossier: size gates, omit-when-empty, used_units attrib
     await host.commands.get("_cognitive_sync").handler(String(seqRc));
     return JSON.parse(readFileSync(join(root, `sync-${seqRc}.json`), "utf8"));
   };
-  // Define probe_bar during unit 2 and read it during units 2 and 4 (not 3).
+  // Define probe_bar during unit 2 and actually invoke it during units 2 and 4 (not 3).
+  // Reading a tool's source alone does not count as successful tool use (bd088b1).
   const defineAndRead2 = async () => {
     const res = await host.tools.get("reflect_component").execute("p-tool", {
       op: "define", kind: "tool", name: "probe_bar", layer: "L3",
       body: "def probe_bar(args):\n    return {'ok': True}\n", summary: "probe",
     });
     assert.equal(Boolean(res.isError), false, JSON.stringify(res));
-    const read = await host.tools.get("read_component").execute("r2", { kind: "tool", name: "probe_bar" });
-    assert.equal(Boolean(read.isError), false, JSON.stringify(read));
+    const call = await host.tools.get("probe_bar").execute("c2", { args: {} });
+    assert.equal(Boolean(call.isError), false, JSON.stringify(call));
   };  const read4 = async () => {
-    const read = await host.tools.get("read_component").execute("r4", { kind: "tool", name: "probe_bar" });
-    assert.equal(Boolean(read.isError), false, JSON.stringify(read));
+    const call = await host.tools.get("probe_bar").execute("c4", { args: {} });
+    assert.equal(Boolean(call.isError), false, JSON.stringify(call));
   };
   await settle(1, { status: "executed", improved: true, score: 5 }, undefined, true);
   await settle(2, { status: "executed", improved: true, score: 10 }, defineAndRead2, true);

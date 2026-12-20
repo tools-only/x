@@ -307,7 +307,7 @@ test("reflect_component exposes workflow-ts-v1 and @tool preflight smoke runs wi
     const desc = String(tools.get("reflect_component").description ?? "");
     assert.match(desc, /workflow-ts-v1/);
     assert.match(desc, /solveStep\(ctx\)/);
-    assert.match(desc, /afterSettle\(outcome,ctx\)/);
+    assert.match(desc, /afterSettle\(outcome,\s*ctx\)/);
     assert.match(desc, /ctx\.runTool/);
     assert.match(desc, /ctx\.step/);
 
