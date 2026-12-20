@@ -911,3 +911,65 @@ test("runEvolutionSession caps read-only rounds at 4 when maxRounds is 8", async
   assert.ok(!seenToolNames[4].includes("python_inspect"));
   assert.ok(seenToolNames[4].includes("reflect_component"));
 });
+
+test("buildConsultBrief preserves hard runtime facts, newest trajectory, refuted facts, and explicit truncation markers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-consult-nodrop-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(root, "facts.json"), JSON.stringify([
+    { scope: "run", kind: "refuted", key: "r1", text: "refuted: thread pool regressed latency and score", step: 3 },
+  ]));
+  const longGoal = "optimize scheduling objective under strict limits ".repeat(15).trim();
+  const longLedger = [1, 2, 3, 4, 5, 6].map(i => (
+    `it${i} | parent${i - 1} | sha0000${i} | valid | ${80 + i}.5 (+1.0) | ${20 * i}s | ` + "detail ".repeat(35)
+  ));
+  const { tools } = makeHost({
+    root,
+    workspaceRoot: ws,
+    consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 2 },
+    adapter: {
+      domainId: "closed_loop_test",
+      describe: () => ({
+        taskPrompt: longGoal,
+        nativeTools: [{ name: "submit_candidate" }],
+        unitName: "unit",
+        budgets: {},
+        defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, maxRounds: 6 },
+      }),
+      onInput: (raw: any) => [{ unitId: Number(raw?.iteration ?? 1), actor: "system" as const, kind: "input" as const, payload: { task: raw } }],
+      onReceipt: () => [],
+      closeUnit: () => ({ unitId: 1, valid: true, done: true, failures: 0, provenance: "evaluator" as const, summary: "ok" }),
+      reviewBrief: () => ({
+        budget_facts: { iteration: 6, remaining_units: 14, remaining_wall_s: 2400, eval_timeout_s: 600, candidate_timeout_s: 240 },
+        search_topology: { pareto_anchors: [{ label: "it6(sha=sha00006, score=86.5, eval=120s, n=1)" }] },
+        trajectory_ledger: longLedger,
+      }),
+    },
+  });
+
+  const capturedRequests: any[] = [];
+  const ctx = {
+    model: { id: "mock", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        capturedRequests.push(req);
+        return {
+          result: async () => ({
+            role: "assistant", stopReason: "stop", usage: { input: 1, output: 1 },
+            content: [{ type: "text", text: "ok" }],
+          }),
+        };
+      },
+    },
+  };
+
+  await tools.get("consult").execute("c1", { question: "what next?" }, undefined, undefined, ctx);
+  const text = String(capturedRequests[0].messages[0].content[0].text ?? "");
+  assert.match(text, /goal: .*…\[truncated \d+c\]/);
+  assert.match(text, /eval_timeout_s=600/);
+  assert.match(text, /candidate_timeout_s=240/);
+  assert.match(text, /recent_trajectory: \(\+\d+ earlier rows omitted\)/);
+  assert.match(text, /it6 \| parent5 \| sha00006/);
+  assert.match(text, /refuted: refuted: thread pool regressed latency and score/);
+});

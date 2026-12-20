@@ -20,6 +20,7 @@ User decisions binding every harness change; the linked records give the reasons
 - Derived analyses are the agent's to build: frame diffs, region or motion tracking and the like go into Agent-authored components. A conforming Python session function is automatically versioned and mounted; other components use `reflect_component`. Prompts state the generic code contract without gameplay methods (`docs/plans/2026-10-10-self-harness-priority-plan.md`, 10.9). What the native view already shows (receipts' changed cells and box, the Continual Harness observation of 2026-10-20, the P1-P4 coverage lines) stays unless the user decides otherwise; ask before adding another built-in analysis. Services may compute their own.
 - `arc_action` stays an action call: add no memory, plan or other side-channel fields to it (user, 2026-10-12); fix forgotten actions or lost progress outside the action.
 - Mechanisms run in the online runtime and are judged in real runs or matched-prefix forks; offline rigs (local game judge, offline fits, replays) are development measurements only (`docs/plans/2026-10-20-loop-bound-artifacts.md`).
+- No silent dead truncation (constitution §10.3, 2026-12-20): never blind-slice assembled views, consult briefs, or tool outputs in ways that silently drop hard runtime facts (real timeouts/budgets, latest receipts, refuted directions, error tails); preserve hard facts first, prefer head+tail over prefix-only previews, always report accurate truncation flags/markers, and attach recovery handles.
 
 # Reflective component contract
 

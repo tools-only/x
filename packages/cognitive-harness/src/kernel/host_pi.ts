@@ -1840,35 +1840,58 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     };
     let usageRecorded = false;
     const buildConsultBrief = (): string => {
-      const lines: string[] = [];
-      const goal = String(options.adapter.describe().taskPrompt ?? "").replace(/\s+/g, " ").trim().slice(0, 220);
-      if (goal) lines.push(`goal: ${goal}`);
+      const clipMarked = (text: string, max: number) => text.length <= max
+        ? text : `${text.slice(0, Math.max(0, max - 24))}…[truncated ${text.length}c]`;
+      const rawGoal = String(options.adapter.describe().taskPrompt ?? "").replace(/\s+/g, " ").trim();
+      const goalLine = rawGoal ? `goal: ${clipMarked(rawGoal, 400)}` : "";
       const brief = (() => {
         try { return (system.adapter as { reviewBrief?: (track: "strategy_l4_l5") => Record<string, any> }).reviewBrief?.("strategy_l4_l5") ?? {}; }
         catch { return {}; }
       })();
       const bf = brief.budget_facts && typeof brief.budget_facts === "object" ? brief.budget_facts as Record<string, unknown> : undefined;
-      if (bf) {
+      const budgetLine = bf ? (() => {
         const parts = [
           bf.iteration !== undefined ? `unit=${bf.iteration}` : "",
           bf.remaining_units !== undefined ? `rem=${bf.remaining_units}` : "",
           bf.remaining_wall_s !== undefined ? `wall_s=${bf.remaining_wall_s}` : "",
           bf.eval_timeout_s !== undefined ? `eval_timeout_s=${bf.eval_timeout_s}` : "",
+          bf.candidate_timeout_s !== undefined ? `candidate_timeout_s=${bf.candidate_timeout_s}` : "",
         ].filter(Boolean);
-        if (parts.length) lines.push(`budget: ${parts.join(" ")}`);
-      }
-      const anchors = Array.isArray(brief.search_topology?.pareto_anchors) ? brief.search_topology.pareto_anchors.slice(0, 3) : [];
-      if (anchors.length) {
-        lines.push(`anchors: ${anchors.map((a: any) => String(a?.label ?? a)).join("; ")}`);
-      }
-      const ledger = Array.isArray(brief.trajectory_ledger) ? brief.trajectory_ledger.slice(-5).map((l: unknown) => String(l)) : [];
-      if (ledger.length) {
-        lines.push(`recent_trajectory:\n${ledger.join("\n")}`);
-      }
+        return parts.length ? `budget: ${parts.join(" ")}` : "";
+      })() : "";
+      const rawAnchors = Array.isArray(brief.search_topology?.pareto_anchors) ? brief.search_topology.pareto_anchors.slice(0, 3) : [];
+      const anchorsLine = rawAnchors.length
+        ? `anchors: ${rawAnchors.map((a: any) => clipMarked(String(a?.label ?? a).replace(/\s+/g, " ").trim(), 120)).join("; ")}`
+        : "";
       const facts = system.facts?.list?.({}) ?? [];
-      const refuted = facts.filter((f: Record<string, any>) => f.kind === "refuted").slice(-3).map((f: Record<string, any>) => String(f.text ?? "").replace(/\s+/g, " ").trim().slice(0, 100)).filter(Boolean);
-      if (refuted.length) lines.push(`refuted: ${refuted.join(" | ")}`);
-      return lines.join("\n").slice(0, 900);
+      const refutedItems = facts.filter((f: Record<string, any>) => f.kind === "refuted").slice(-3)
+        .map((f: Record<string, any>) => clipMarked(String(f.text ?? "").replace(/\s+/g, " ").trim(), 110)).filter(Boolean);
+      const refutedLine = refutedItems.length ? `refuted: ${refutedItems.join(" | ")}` : "";
+      // Budget non-trajectory sections first so hard runtime facts, anchors, and refuted directions are never tail-sliced away.
+      const fixedSections = [goalLine, budgetLine, anchorsLine, refutedLine].filter(Boolean);
+      const fixedChars = fixedSections.reduce((sum, s) => sum + s.length + 1, 0);
+      const fullLedger = Array.isArray(brief.trajectory_ledger)
+        ? brief.trajectory_ledger.map((l: unknown) => clipMarked(String(l).replace(/\s+/g, " ").trim(), 140))
+        : [];
+      let trajSection = "";
+      if (fullLedger.length) {
+        const candidates = fullLedger.slice(-5);
+        let remaining = Math.max(0, 1800 - fixedChars - "recent_trajectory:\n".length);
+        const kept: string[] = [];
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          const line = candidates[i];
+          const cost = line.length + (kept.length ? 1 : 0);
+          if (kept.length > 0 && cost > remaining) break;
+          if (cost <= remaining || kept.length === 0) {
+            kept.unshift(line);
+            remaining -= cost;
+          }
+        }
+        const omitted = fullLedger.length - kept.length;
+        const header = omitted > 0 ? `recent_trajectory: (+${omitted} earlier rows omitted)` : "recent_trajectory:";
+        trajSection = `${header}\n${kept.join("\n")}`;
+      }
+      return [goalLine, budgetLine, anchorsLine, trajSection, refutedLine].filter(Boolean).join("\n");
     };
     const consultBrief = buildConsultBrief();
     try {
