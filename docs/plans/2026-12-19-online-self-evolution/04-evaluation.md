@@ -582,3 +582,13 @@ fast09已冻结2ffdefa/Linux43d1098bfe33136a2e574491e3f2afbb435de03f，manifest 
 
 fast09 boundary2、evolution第16行自主尝试创建检查器：kind=check、name=tool:exact_fit_verified、role=checker。实际kind非法，但回执称invalid tool role；第18–19行选择放弃。现有描述将memory校验引用check:tool:<name>紧接类型说明，未清楚区分引用语法和组件类型。修复边界错误与契约描述，不自动将check改为tool，不修改作者程序或强制重试；沿用有限formatGrace。预测后续格式错误能指出合法kind和role组合，作者有机会自行修复。候选仅比较输入数字，即使成功执行也不是独立验证或完整方法进化。fast09不热更新；后续快照另记。
 工程检查：Node定向1/1通过，覆盖非法kind准确错误与format_error、非tool携带role拒绝、合法checker发布成功；发布不等于执行。真实恢复待新快照验证。TASK请求19/19包含consult，ADAPT不提供直接consult；03契约入口为TASK或Workflow，不能直接判为缺陷。
+
+### 7.33 fast08终态与fast10新快照
+
+fast08八题全部提交，TASK Python94、sr_evaluate2、submit8，无consult/Workflow。第八题validation NMSE=0.059620936976700574；boundary16工程审阅完成，evolution第102行发布memory v9、第115行策略发布v10，随后策略未finish。终态incomplete/TimeoutError，operation=adapt_8，154请求准入、26余量、1在途完成未知；monotonic耗时3276.207秒，wall锚点差3037.151秒，时钟口径差239秒须保留，不能按日志墙钟推断提前停止。151条代理usage：prompt1253123、completion49710、total1302833，cached458752；其余使用和美元未知。末题构成方法失败及记忆修订，v9/v10没有后继输入，不能宣称新方法复用。Agent写true structure为自己的假说，未查私有真值，不认可其真实性；仍错误声称前七题全部exact。
+
+fast10冻结主201d414/Linux4c7ad3240d3e87a82c6fe0644cae44b830b84d3f，source/runtime18，manifest SHA256 616c1a7e67e51c228b4cda0b2284a36b212a659d95f39386c491de9d9966dd31。21:11:33+08冻结，绝对截止22:06:33，180请求/55分钟、同seed/八题空方法Session，PID3393。针对发布契约恢复的新快照，未热改09；与09并发不是速度对照。实际已发生Python与模型请求，采用/完整闭环仍待证。
+
+### 7.34 fast10方法正文送达与验证绑定复核
+
+独立只读审阅：task-requests第5–50行显示v1候选正文，probation没有造成不可见；第51–52行input7完整显示v2正文。evolution第29行发布v2，第31–34行provider Stream ended without finish_reason、usage incomplete、审阅incomplete；已提交修改仍进入后继请求。Agent写Check: sr_evaluate是普通文字，不符合check:tool:<name>，没有memory-checks，不能声称已有hook。即使合法引用，sr_evaluate数值结果也不满足verifier verdict契约，不能自动转换。第13/19/30行finding保留第二、三题未调用sr_evaluate的事实，M1事实区分已见真实采用；不据此宣称可执行方法或研究协同闭环。第四题继续中，零调用原因未知。
