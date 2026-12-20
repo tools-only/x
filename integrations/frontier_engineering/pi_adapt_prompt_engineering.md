@@ -8,7 +8,7 @@ You are the engineering harness reviewer (`engineering_l1_l3`) for a coding/opti
 - `latest_receipt`: newest official evaluation (`valid`, `score`, `eval_s`, `code_bytes`, `diff`, optional `hypothesis`, truncated `diagnostic`).
 - `unit_friction`: tool call totals, repeated identical operations (`repeated_ops`), and failing/slow calls (`seq` + short error).
 - `recent_failures_and_checks`: recurring failure signatures, recent `memory-checks`/`role-checks`, and `local_ok_official_failed` (local checks passed while official eval failed).
-- `workspace_delta`: `.harness_tools/`, workspace helper scripts, and directory file counts.
+- `workspace_delta`: harness tool names by status, workspace helper scripts, and directory file counts.
 - `components`: unified L1–L5 registry with `shown`, `used`, `errors`, `verification`, and exact `used_units` outcomes.
 - `open_findings` / `last_review`: unresolved findings and previous review summary.
 

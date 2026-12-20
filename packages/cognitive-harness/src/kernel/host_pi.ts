@@ -10,7 +10,11 @@ import { LayeredComponents, normalizeComponentName, type Kind } from "../arc_lay
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
-import { workspacePythonSource } from "../workspace_tool_bridge.ts";
+import { workspacePythonSource, validatePythonTool, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
+import {
+  SELF_HARNESS_SKIP_CODES, buildSelfHarnessView, pickPromotionCandidate, renderSelfHarnessBlock,
+  type SelfHarnessCandidate, type SelfHarnessSkip, type SelfHarnessToolFact,
+} from "./self_harness.ts";
 import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { SettledReasoningProjection } from "../arc_layered_reasoning.ts";
 import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../layered_loop.ts";
@@ -520,6 +524,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (hitsAny(readonlyPaths, target)) throw new Error("path is read-only");
     return target;
   };
+  // P1: harness components are not files. A write/edit aimed at the export mirror or a
+  // read-only harness directory gets the logical-name route instead of a path tutorial, and
+  // the same redirect appears if the workspace policy denies the target for the same reason.
+  const harnessWriteRedirect = (rawPath: unknown): string | undefined => {
+    if (typeof rawPath !== "string" || !rawPath || !wsRoot) return undefined;
+    const target = resolve(wsRoot, rawPath);
+    const harnessDirs = [...readonlyPaths, ...(exportToolsDir ? [resolve(exportToolsDir)] : [])];
+    if (!hitsAny(harnessDirs, target)) return undefined;
+    return "harness components are published by name, not written as files: "
+      + "save_tool(name, body) for full source, or promote(name) to publish a function from the last Python cell";
+  };
   const commandMentionsDeny = (command: unknown) => {
     if (typeof command !== "string" || !denyPaths.length) return false;
     const normalized = command.replace(/\\/g, "/");
@@ -537,6 +552,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
   let nestedCallsThisUnit = 0;
+  // P4: the most recent Python cell may have defined plain functions the agent can
+  // publish with `promote(name?)` without pasting the body again. The host keeps only
+  // the latest cell's candidates: they name the current working material, not a library.
+  let selfHarnessCandidates: SelfHarnessCandidate[] = [];
+  let selfHarnessCandidateSources = new Map<string, string>();
+  let selfHarnessSkips: SelfHarnessSkip[] = [];
   const foldedToolCallIds = new Set<string>();
   const intraFoldEnabled = options.intraEpisodeToolFold?.enabled !== false;
   const intraFoldKeepRecent = Math.max(1, Math.floor(options.intraEpisodeToolFold?.keepRecent ?? 4));
@@ -584,7 +605,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "[Execution Surface]",
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
-      `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
+      `harness tools: ${harnessTools} published by you; call them by name (a bare @tool function or promote(name) publishes one)`,
+
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
     ].join("\n");
   };
@@ -676,6 +698,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             if (typeof input[key] === "string") guardRead(input[key]);
           }
         } else if (["write", "edit"].includes(name)) {
+          const redirect = ["path", "file", "filePath"]
+            .map(key => (typeof input[key] === "string" ? harnessWriteRedirect(input[key]) : undefined))
+            .find(Boolean);
+          if (redirect) return { block: true as const, reason: redirect };
           for (const key of ["path", "file", "filePath"]) {
             if (typeof input[key] === "string") guardWrite(input[key]);
           }
@@ -874,11 +900,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     .map(item => ({ name: item.name, source: item.body })) : [];
   const roleOf = (item: { _host?: { auto_scope?: Record<string, unknown> } }) => item._host?.auto_scope?.role;
   // Slice 3: shared brief mode label for a tool component (used by the component index and ADAPT handoff).
+  // P1: the label names *how* the tool runs, never where its file lives: the agent addresses it by name.
   const toolModeLabel = (item: { name: string }, role: unknown): string =>
     isSensorRole(role) || role === "digest" ? "auto on eval receipt"
       : isInvariantRole(role) || role === "preflight" ? `auto before ${options.submission.name}`
       : role === "probe" ? "callable in python"
-      : `direct tool + .harness_tools/${item.name}.py`;
+      : "call it by name";
   const buildExecutablePolicyView = (failedFlag: boolean, completedFlag: boolean): { refs: ExactRef[]; view: LoopView } => {
     const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
       kind: item.kind, name: item.name, version: item.version, hash: item.hash,
@@ -1317,6 +1344,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
       { name: "reflect_component", description: reflectTool.description, parameters: reflectTool.parameters,
         execute: (args: Record<string, any>) => reflectTool.execute("adapt-reflect", args) },
+      // P1/P4: the same logical-name verbs the task agent gets, so a review publishes
+      // by name instead of teaching a file path. Declining still needs a reason code.
+      { name: saveTool.name, description: saveTool.description, parameters: saveTool.parameters,
+        execute: (args: Record<string, any>) => saveTool.execute("adapt-save", args) },
+      { name: skipTool.name, description: skipTool.description, parameters: skipTool.parameters,
+        execute: (args: Record<string, any>) => skipTool.execute("adapt-skip", args) },
       ...(workspacePolicy ? [
         { name: "list_workspace_files", description: "List files inside the read-only workspace view (excluding denied paths). Use it to see what local scripts the task agent wrote; you cannot modify the workspace.",
           parameters: Type.Object({ subdir: Type.Optional(Type.String()), max_entries: Type.Optional(Type.Number()) }),
@@ -1559,6 +1592,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return Boolean(restored.previousExit);
   };
   const reserved = ["python", "work", options.submission.name, "reflect_component", "read_component", "search_components", "consult",
+    "save_tool", "promote", "skip",
     "read", "write", "edit", "bash", "powershell", "grep", "find", "ls", earlyStopTool];
   const active = (kind: Kind, name: string) => {
     if (kind === "memory" && !prime[1]) throw new Error("memory requires P2");
@@ -1747,6 +1781,54 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       throw new Error(`unknown harness op: ${request.op}`);
     } catch (error) { return { error: String(error) }; }
   };
+  // One publication path for every verb that publishes a tool body (`@tool` in a cell,
+  // `save_tool(name, body)`, `promote(name)`). The name is the only identifier the agent
+  // handles; mounting and the optional bash import mirror follow mechanically.
+  const publishToolBody = async (name: string, source: string, via: string,
+      scope: Record<string, unknown> = {}) => {
+    if (!prime[0]) throw new Error("tool publication requires P1");
+    if (reserved.includes(name)) throw new Error("reserved tool name");
+    // The text verbs (save_tool/promote) carry no compiler metadata, so the runtime supplies
+    // the default scope instead of asking the agent to name a field it cannot see.
+    const pinned: Record<string, unknown> = { scope: "run" };
+    for (const [key, value] of Object.entries(scope)) if (value !== undefined && value !== null) pinned[key] = value;
+    const previous = components.current("tool", name);
+    const item = await system.publishWorkspace({ t: "publish_tool", name, source, ...pinned } as WorkspaceToolRequest);
+    if (previous?.version === item.version)
+      return { unchanged: true, version: item.version as number };
+    components.recordChange("tool", name, cycle, cycle);
+    recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: previous ? "redefine" : "define", via });
+    mountTool(name);
+    syncExportTools();
+    return { unchanged: false, version: item.version as number };
+  };
+  const publishToolRequest = async (request: KernelRequest) => {
+    try {
+      const name = String(request.name);
+      // The cell's decorator keywords stay authoritative: `@tool(scope="level")` still means what it says.
+      const scope = { scope: request.scope, layer: request.layer, role: request.role, readonly: request.readonly };
+      return { result: await publishToolBody(name, String(request.source ?? ""), "cell", scope) };
+    } catch (error) {
+      components.recordPublishFailure(String(request.name), cycle, cycle, String(error));
+      return { error: String(error) };
+    }
+  };
+  // The last cell's plain functions are the promotion candidates; they name working
+  // material from *this* unit, so the set is replaced on every cell rather than accumulated.
+  // A failed cell keeps the previous set: the definitions it did reach are still there.
+  const rememberCandidates = (output: Record<string, any> | undefined, failed: boolean) => {
+    if (failed) return;
+    const next = new Map<string, string>();
+    const candidates: SelfHarnessCandidate[] = [];
+    for (const item of (Array.isArray(output?.candidates) ? output!.candidates : []).slice(0, 8)) {
+      const name = typeof item?.name === "string" ? item.name : undefined;
+      if (!name || next.has(name)) continue;
+      if (typeof item.source === "string") next.set(name, item.source);
+      candidates.push({ name, params: Array.isArray(item.params) ? item.params.map(String) : undefined });
+    }
+    selfHarnessCandidateSources = next;
+    selfHarnessCandidates = candidates;
+  };
   const mountTool = (name: string) => {
     if (mounted.has(name)) return;
     mounted.add(name);
@@ -1782,7 +1864,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   for (const item of components.list("tool")) mountTool(item.name);
 
   pythonTool = { name: "python", label: "python", executionMode: "sequential",
-    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. A `@tool` function publishes a reusable versioned tool that is mounted as a native callable tool and mirrored to `.harness_tools/<name>.py` for `import` in bash/python.",
+    description: "Run Python in the shared task workspace (cwd = workspace). Variables survive cells and task instances. `@tool` functions publish reusable versioned tools; any other top-level function you define becomes a `promote(name)` candidate, so you can publish working code later without pasting it again.",
     parameters: Type.Object({ code: Type.String() }),
     async execute(_id, args, signal) {
       try {
@@ -1790,24 +1872,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const output = await python.run({ code: args.code, bindings: pythonBindings() }, async (request: KernelRequest) => {
           if (request.t === "harness") return handleHarness(request);
           if (request.t !== "publish_tool") return { error: "unsupported kernel request" };
-          try {
-            if (!prime[0]) throw new Error("automatic tool publication requires P1");
-            const name = String(request.name);
-            if (reserved.includes(name))
-              throw new Error("reserved tool name");
-            const previous = components.current("tool", name);
-            const item = await system.publishWorkspace(request);
-            if (previous?.version === item.version) return { result: { unchanged: true, version: item.version }, unchanged: true };
-            components.recordChange("tool", name, cycle, cycle);
-            recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: previous ? "redefine" : "define" });
-            mountTool(name);
-            syncExportTools();
-            return { result: { version: item.version } };
-          } catch (error) {
-            components.recordPublishFailure(String(request.name), cycle, cycle, String(error));
-            return { error: String(error) };
-          }
+          return publishToolRequest(request);
         }, signal);
+        rememberCandidates(output.result, Boolean(output.result.error));
         recordBoundUses(output.result);
         system.control.afterToolCall(
           { name: "python", op: "python", isLocalVerification: true },
@@ -2587,7 +2654,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
-      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively as a callable name. "
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
@@ -2770,12 +2837,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   });
   readTool = { name: "read_component", label: "read_component", executionMode: "sequential",
-    description: "Read an active or historical component version, including the full body of a skill. Historical reads do not reactivate dormant components.",
-    parameters: Type.Object({ kind: componentKinds, name: Type.String(), version: Type.Optional(Type.Number()) }),
+    description: "Read an active or historical component by name (kind defaults to tool), including a skill's full body. Historical reads do not reactivate dormant components.",
+    parameters: Type.Object({ name: Type.String(), kind: Type.Optional(componentKinds), version: Type.Optional(Type.Number()) }),
     async execute(_id, args) {
       try {
-        if (args.kind === "memory" && !prime[1]) throw new Error("memory requires P2");
-        const item = args.version ? components.read(args.kind as Kind, args.name, args.version) : components.current(args.kind as Kind, args.name);
+        const kind = (args.kind ?? "tool") as Kind;
+        if (kind === "memory" && !prime[1]) throw new Error("memory requires P2");
+        const item = args.version ? components.read(kind, args.name, args.version) : components.current(kind, args.name);
         if (!item || item.retired) throw new Error("component not found");
         components.recordRead(item.kind, item.name, cycle, cycle);
         recordProcess({ type: "component_read", kind: item.kind, name: item.name, version: item.version });
@@ -2784,6 +2852,68 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   };
   pi.registerTool(readTool);
+  // P1/P4: two logical-name verbs. Neither takes a path, a kind, or a filesystem target;
+  // the runtime owns storage, validation, versioning and mounting.
+  const saveTool = { name: "save_tool", label: "save_tool", executionMode: "sequential",
+    description: "Publish a reusable Python tool by name from full source (anonymous `def <name>(args): ...`). Use this when the code is not already in the last Python cell; otherwise promote(name) is shorter.",
+    parameters: Type.Object({ name: Type.String(), body: Type.String() }),
+    async execute(_id, args) {
+      try {
+        const name = normalizeComponentName(String(args.name));
+        if (!/^[a-z][a-z0-9_]{0,40}$/.test(name)) return result("invalid tool name: use lowercase letters, digits and underscores, starting with a letter", true);
+        validatePythonTool(name, String(args.body));
+        const published = await publishToolBody(name, String(args.body), "save_tool");
+        recordProcess({ type: "tool", tool: name, ok: true, via: "save_tool", component_version: published.version });
+        return result(`tool/${name} v${published.version} ${published.unchanged ? "unchanged" : "published"}`);
+      } catch (error) {
+        recordProcess({ type: "tool", tool: String(args.name), ok: false, via: "save_tool", error: String(error).slice(0, 300) });
+        return result(String(error), true);
+      }
+    },
+  };
+  pi.registerTool(saveTool);
+  const promoteTool = { name: "promote", label: "promote", executionMode: "sequential",
+    description: "Publish a function from the last Python cell as a reusable tool. Omit `name` and the runtime publishes the first candidate; the working set lists them.",
+    parameters: Type.Object({ name: Type.Optional(Type.String()) }),
+    async execute(_id, args) {
+      const chosen = pickPromotionCandidate(selfHarnessCandidates, args.name ? String(args.name) : undefined);
+      if (!chosen) return result(selfHarnessCandidates.length
+        ? `no candidate named ${args.name}; candidates: ${selfHarnessCandidates.map(item => item.name).join(", ")}`
+        : "no promotion candidate: define a plain function in a Python cell first, or use save_tool(name, body)", true);
+      const source = selfHarnessCandidateSources.get(chosen.name);
+      if (!source) return result(`no captured source for ${chosen.name}: rerun the cell that defines it, or use save_tool(name, body)`, true);
+      try {
+        validatePythonTool(chosen.name, source);
+        const published = await publishToolBody(chosen.name, source, "promote");
+        selfHarnessCandidates = selfHarnessCandidates.filter(item => item.name !== chosen.name);
+        selfHarnessCandidateSources.delete(chosen.name);
+        recordProcess({ type: "tool", tool: chosen.name, ok: true, via: "promote", component_version: published.version });
+        return result(`tool/${chosen.name} v${published.version} ${published.unchanged ? "unchanged" : "published"}; call it by name`);
+      } catch (error) {
+        recordProcess({ type: "tool", tool: chosen.name, ok: false, via: "promote", error: String(error).slice(0, 300) });
+        return result(`${String(error)}\nfix the function and rerun the cell, or use save_tool(name, body)`, true);
+      }
+    },
+  };
+  pi.registerTool(promoteTool);
+  // P3/loop-bound: declining a candidate is a decision with a reason, not silence. The skip
+  // set is bounded and replaces the candidate in the working set so the runtime stops
+  // re-offering it this run; a bare "no" without a code cannot be counted as reasoned non-use.
+  const skipTool = { name: "skip", label: "skip", executionMode: "sequential",
+    description: "Decline publishing or using a candidate/tool this run with a reason code: no_reusable_logic (the code is one-off), already_covered (an existing tool/skill does it), need_more_task_signal (not enough evidence yet).",
+    parameters: Type.Object({ reason_code: Type.Union(SELF_HARNESS_SKIP_CODES.map(code => Type.Literal(code))), name: Type.Optional(Type.String()) }),
+    async execute(_id, args) {
+      const code = String(args.reason_code) as SelfHarnessSkip["code"];
+      const name = args.name ? normalizeComponentName(String(args.name))
+        : selfHarnessCandidates[0]?.name;
+      if (!name) return result("nothing to skip: no candidate or named tool", true);
+      selfHarnessSkips = [...selfHarnessSkips.filter(item => item.name !== name), { name, code, atStep: cycle }].slice(-8);
+      selfHarnessCandidates = selfHarnessCandidates.filter(item => item.name !== name);
+      recordProcess({ type: "harness_skip", name, reason_code: code });
+      return result(`skipped ${name} (${code})`);
+    },
+  };
+  pi.registerTool(skipTool);
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
     description: "Ask the selected model for a clean-context independent review of a question about your candidate or approach. `name` is optional (omit for a one-off consult); pass `readonly_verify=true` so the reviewer can read workspace files and run read-only `python_probe` checks, returning a conclusion plus probe_ref without polluting the main context.",
     parameters: Type.Object({
@@ -2928,6 +3058,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ].filter(Boolean);
     const executionSurface = executionSurfaceLines();
     const unitEconomics = executionSurface ? unitEconomicsLine() : "";
+    // P1/P2/P5: one working set over logical names, with the runtime's own ledger states and
+    // the bounded Failures/Successes signals it can derive mechanically. No paths, no guessing.
+    const selfHarnessFacts: SelfHarnessToolFact[] = components.list("tool").map(item => {
+      const stats = components.allStats()[`tool/${item.name}`];
+      const total = stats?.total;
+      return {
+        name: item.name, version: item.version, summary: item.summary, status: item.status, role: roleOf(item),
+        retired: Boolean(item.retired),
+        invocations: total?.invocations, oks: total?.ok, failures: total?.failures, reads: total?.reads,
+        consecutiveFailures: stats?.consecutive_failures, lastUsedStep: stats?.last_used_step,
+        lastFailureWitness: stats?.last_failure_witness, lastPublishError: stats?.last_publish_error,
+        consecutivePublishFailures: stats?.consecutive_publish_failures,
+      };
+    });
+    const selfHarnessBlock = renderSelfHarnessBlock(buildSelfHarnessView({
+      tools: selfHarnessFacts, candidates: selfHarnessCandidates, skips: selfHarnessSkips, cycle,
+    }));
     const activePin = readPinnedExperiment();
     const pinnedExperimentBlock = activePin
       ? [
@@ -2959,7 +3106,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfHarnessBlock ? `\n${selfHarnessBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(1200)}\n${renderWorldState(ws, 1200)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];

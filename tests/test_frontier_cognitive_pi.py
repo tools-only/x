@@ -264,7 +264,7 @@ def run_algorithm(root: Path, *, evolution_arm="full", iterations=1, responder=N
 @pytest.mark.skipif(not _HAS_PI_ALGO, reason="Phase 3 pi_algorithm.py not present yet")
 def test_scenario_4_agent_visible_surface_requests(tmp_path):
     """Captured real model requests carry the execution surface, unit economics,
-    new tool descriptions and the L1 .harness_tools/ mirror hint."""
+    the new tool descriptions, and the name-only self-harness working set."""
     result = run_algorithm(tmp_path, evolution_arm="full", iterations=1)
     payloads = result["sse"].requests
     assert payloads, "no model requests were captured"
@@ -273,7 +273,10 @@ def test_scenario_4_agent_visible_surface_requests(tmp_path):
     assert "[Unit Economics]" in blob, "missing [Unit Economics] in model request"
     for name in ("submit_candidate", "python", "consult", "reflect_component"):
         assert name in blob, f"new tool {name} not described in model request"
-    assert ".harness_tools" in blob, "L1 .harness_tools/ mirror hint missing from model request"
+    # P1/P5: harness tools are addressed by name; the working set is resident every turn.
+    assert "harness tools: " in blob and "call them by name" in blob, \
+        "task surface must name harness tools instead of teaching a path"
+    assert "[Self Harness]" in blob, "missing [Self Harness] working set in model request"
 
 
 # ---------------------------------------------------------------------------

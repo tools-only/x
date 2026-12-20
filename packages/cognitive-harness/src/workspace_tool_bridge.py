@@ -83,6 +83,49 @@ def _invoke(request):
         return {"error": "".join(traceback.format_exception_only(type(error), error)).strip()[:1200]}
 
 
+def _bundled_candidates(tree, code):
+    """Top-level plain functions this cell defines, with a ready-to-publish source.
+
+    Each entry bundles the same-cell plain helpers it references, exactly like a
+    `@tool` entry, so `promote(name?)` can publish one without the agent pasting
+    the code again. The runtime picks one when the agent passes no name.
+
+    Candidates stay error-carrying rather than raising: a cell that merely defines
+    a helper used by later cells must still run. `promote` returns any issue.
+    """
+    items = []
+    helpers = {item.name: item for item in tree.body if isinstance(item, ast.FunctionDef) and not item.decorator_list}
+    imports = [ast.get_source_segment(code, item) for item in tree.body if isinstance(item, (ast.Import, ast.ImportFrom))]
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.decorator_list or node.name.startswith("_"):
+            continue
+        if node.name in _bound_names:
+            continue
+        pos = list(node.args.posonlyargs) + list(node.args.args)
+        if pos and pos[0].arg in ("self", "cls"):
+            continue
+        params = [item.arg for item in pos]
+        if node.args.vararg is not None:
+            params.append("*" + node.args.vararg.arg)
+        needed = set()
+        pending = [node]
+        for function_node in pending:
+            referenced = {item.id for item in ast.walk(function_node) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)}
+            for helper_name in sorted(referenced & helpers.keys() - needed):
+                if helper_name == node.name:
+                    continue
+                needed.add(helper_name)
+                pending.append(helpers[helper_name])
+        body = [ast.get_source_segment(code, item) for item in tree.body
+                if isinstance(item, ast.FunctionDef) and item.name in needed] + [ast.get_source_segment(code, node)]
+        source = "\n".join(item for item in imports if item) + "\n" + "\n".join(item for item in body if item)
+        issue = None
+        if not (pos or node.args.vararg):
+            issue = f"{node.name} must be callable with one dict argument: def {node.name}(args): ..."
+        items.append({"name": node.name, "params": params, "source": source, **({"issue": issue} if issue else {})})
+    return items
+
+
 def _cell(request):
     if "invoke" in request:
         return _invoke(request["invoke"])
@@ -174,12 +217,13 @@ def _cell(request):
             value = eval(compile(ast.Expression(last.value), "<python>", "eval"), _namespace) if last else None
         if value is not None:
             output.write(repr(value))
-        return {"text": output.getvalue()[:64000], "published": published, "invocations": list(_invocations), "error": None}
+        return {"text": output.getvalue()[:64000], "published": published, "invocations": list(_invocations),
+                "candidates": _bundled_candidates(tree, code), "error": None}
     except BaseException as error:
         diagnostic = "".join(traceback.format_exception_only(type(error), error)).strip()[:1200]
         _namespace["last_failed_cell"] = {"code": code, "error": diagnostic}
         return {"text": output.getvalue()[:64000], "published": published, "invocations": list(_invocations),
-                "error": diagnostic}
+                "candidates": [], "error": diagnostic}
 
 
 _request = input

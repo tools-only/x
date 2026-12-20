@@ -353,10 +353,15 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   assert.match(prompt, /\[Execution Surface\]/);
   assert.match(prompt, /workspace=\. \(RW, persistent across iterations; local bench\/helper\/build files survive parent switches\)/);
   assert.match(prompt, /task_files=\.\/task_files \(RO, 2 authorized public files: a\.txt, b\.txt\); archive=\.\/\.archive \(RO, 1 evaluated candidates\)/);
-  assert.match(prompt, /harness_tools=\.\/\.harness_tools \(RO, \d+ live L1 tools importable in bash\/python\)/);
+  // P1: the surface names the tools, never their mirror path.
+  assert.match(prompt, /harness tools: \d+ published by you; call them by name/);
+  assert.doesNotMatch(prompt, /\.harness_tools/);
   assert.match(prompt, /\[Unit Economics\]/);
   assert.match(prompt, /last_official_eval_s=unknown; unit_tool_calls_left=\d+\/12; model_calls_left=unbounded; wall_left_s=unbounded/);
-  assert.match(prompt, /tool\/my_tool@v1 \[direct tool \+ \.harness_tools\/my_tool\.py\]/);
+  assert.match(prompt, /tool\/my_tool@v1 \[call it by name\]/);
+  // P5: the Self block reports the runtime's own states for that name, path-free.
+  assert.match(prompt, /\[Self Harness\]/);
+  assert.match(prompt, /my_tool \| (created|shown) \| v1 \| published/);
   assert.doesNotMatch(prompt, /Wired L5 controls/);
   assert.doesNotMatch(prompt, /Wired by this Pi host/);
   assert.doesNotMatch(prompt, /Active workflow/);
@@ -365,7 +370,8 @@ test("before_agent_start self-view and updated tool descriptions", async () => {
   assert.doesNotMatch(prompt, /sandbox/i);
   // tool descriptions reflect CodeAct wiring
   assert.match(tools.get("python").description, /shared task workspace/);
-  assert.match(tools.get("python").description, /\.harness_tools\/<name>\.py/);
+  // P1: the description names the verbs, not the mirror path.
+  assert.match(tools.get("python").description, /promote\(name\)/);
   assert.match(tools.get("reflect_component").description, /effective next iteration/);
   assert.match(tools.get("consult").description, /readonly_verify=true/);
   assert.match(tools.get("consult").description, /python_probe/);
