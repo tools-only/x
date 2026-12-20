@@ -467,3 +467,9 @@ U4-02终态：5输入4提交/8计划，累计提交请求4/25/45/53；60准入4�
 真实pin提示要求submit_candidate.decision但SR未提供字段，且receipt未承载说明，属于确定适配合同缺口。修复为optional公开decision→action原话→receipt.hypothesis；数学candidate/hash/评分排除说明。仅恢复已有M1合同，不自动判断执行或成立。针对性评分/身份测试3/3通过。
 
 本地SSE异常chunk+无换行尾段复现79→67字节丢失。修复先read1按字节透传，再独立有界解析usage，不伪造结束标记。7种字节oracle含缺finish负例；proxy相关14/14通过5.77秒，runs/07-evidence-recovery/sse-tail-tests.log。无法据此断言fast真实错误由此导致。下一fast-02为全新会话与快照，保持同任务/模型/诊断调度，15:55截止不延长；旧run保留已发生事实，不复制会话冒充无损分叉。
+
+### 7.15 fast02实际方法记忆及使用归因断点（15:42）
+
+修复后首题decision真实进入receipt.hypothesis；首ADAPT正常显式结束。第二题Agent公开说明原fit实验被直接lstsq替代，原话进入M1，resolved不表示按计划或假设成立。第二结算工程/策略双pass均完成，L2环境记忆v2和L4 sr_pipeline_strategy@v1发布并注入第三题；尚无Workflow/consult/probe。记忆误称SciPy不可用，实际仅pandas导入失败，属未经支持的泛化，开发者不代写修正。
+
+独立复核发现确定运行时归因错误：kernel_runtime.componentAttribution把component_read与成功bound_use统一累加used_explicit，初始化读取sr_evaluate源码导致dossier used1，而实际invocations0。此错误可污染方法发现所依据的使用证据，不应全归因模型混淆。预测局部修正后tool/subagent源码读取不再计成功使用；skill读取及其他既有注入合同保持，成功/失败绑定调用分别验证。冻结09不改，修复后新空会话验证至15:55；无完成闭环则如实报告。
