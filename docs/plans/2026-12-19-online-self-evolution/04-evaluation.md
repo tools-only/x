@@ -837,3 +837,11 @@ fast40在task_1以no_submission提前收尾，93.563秒，7准入/0在途，193�
 下一窄修复复用已有最多两次同Session续接：除length外，只对公开stopReason=error且明确408/429/500/502/503/504的瞬时HTTP错误续接。正常stop、认证错误、主动aborted、已提交、预算/收尾时间不足均不恢复；不重新执行旧工具、不重建Session、不降低thinking、不加方法提示。每次恢复继续计入原单元及父子总预算，保留原因；终态把provider错误与正常无提交分开。预测是剩余预算充足且服务恢复时能继续原任务；连续服务失败超过有限尝试则明确失败，不靠无限重跑消耗时间。它不能修复上游服务，更不能证明研究/Workflow采用。快照47不改；通过边界检查后fast41用新快照和相同任务/模型/协议复核。
 
 有限恢复检查：test_v015_fast_diagnostic.py 17/17通过（1.42秒）；Linux真实Pi+脚本HTTP服务 test_real_pi_recovers_transient_failure_without_replaying_python 1/1通过（18.49秒）。测试在执行Python后注入连续502直至Pi退出，再验证runner只续接一次、变量从1递增至2、先前工具未重放、失败与成功请求全部计入总数。首次检查因测试端把附有预算尾注的工具文本当纯JSON解析而失败；改为解析首个JSON对象后通过，生产恢复代码未因此放宽。未提交记录补存已测task_execution与具体stop_reason；无新增模型轮或提示义务。真实服务恢复和自主闭环仍未验证。
+
+fast41冻结：主ad707b7e3bfcefefc0b756e0cc9b371ab2ac773d，Linux eb8ec175468cfc0a6f28d5883ca3041e8fad7bd7，source/runtime48，manifest bad6b8580c1f87acda9b78237fa0c35c66173085c7db4c6fdbd231792b1faed9。2026-12-21 21:28:58.670244+08冻结，截止22:08:58.670244，review截止22:13:58；21:29:42启动。AZ glm-5.3-flash low，compositional seed73418，4题×3轮，200请求/2400秒，空方法，S诊断。保持fast40协议，只新增有限传输恢复；实际策略控制域交付、研究及Workflow采用仍需本Session证据。原始产物/opt/v015/fast-diagnostic-41/runs/S，不热改快照。
+
+fast41 boundary4策略实际请求已含parentSelection合法域和unitTurnBudget范围，契约交付通过，尚未观察控制采用。首轮24请求/404.65秒提交参数符号错误（NMSE0.47995），第二轮4请求/39.34秒修正至2.3895e-5，第三轮7请求/122.61秒持平并调用Agent发布的sr_load_data。boundary4工程将首轮成本误归给第二轮；策略又将同boundary刚发布的memory/skill及proposed_next_experiment视为第二轮之前已有方法，称其被执行反证。实际嵌套sr_evaluate回执完整进入首审阅，不能归因于预算尾注解析失败。
+
+下一窄修复（实施前）：复用pass1_handoff加入当前boundary、已结算input序号和未发生后继TASK的事实，并明确本次提议尚未在TASK试用。去掉把交接提议当已执行试验的歧义，不增加审批/模型轮/强制采用，不代Agent判定科学结论。原有publication_sequence保留；预测为后继审阅将发布前行为与发布后反证分开。功能检查验证真实Host双轨交接；新快照验证模型是否正确使用，误判仍发生则不宣称修复有效。fast41不热改。
+
+交接时序修复功能检查：host_pi_codeact完整38/38通过（26.24秒），覆盖双轨boundary16/input15与零中间TASK事实及原有consult、Workflow、组件生命周期行为。没有增加模型轮；真实语义采用待新快照，不能凭测试判有效。

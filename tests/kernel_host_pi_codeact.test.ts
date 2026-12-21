@@ -932,6 +932,10 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   assert.deepEqual(passDossiers[0].trigger_signals, ["milestone"]);
   assert.equal(passDossiers[0].kernel_cadence.units_since_strategy_review, 8);
   assert.equal(passDossiers[1].reflect_track, "strategy_l4_l5");
+  assert.equal(passDossiers[1].pass1_handoff.timing.publication_boundary_sequence, 16);
+  assert.equal(passDossiers[1].pass1_handoff.timing.settled_input_sequence, 15);
+  assert.equal(passDossiers[1].pass1_handoff.timing.intervening_task_executions, 0);
+  assert.match(passDossiers[1].pass1_handoff.timing.evidence_scope, /predates pass1 changes/);
   assert.deepEqual(passDossiers[1].pass1_handoff.proposed_next_experiment, {
     hypothesis: "probe distinguishes alternatives", test: "apply quick_probe_skill",
     expected: "record discriminator", falsifier: "same output for alternatives", ttl: 2,

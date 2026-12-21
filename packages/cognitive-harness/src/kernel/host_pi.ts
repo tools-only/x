@@ -1271,6 +1271,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     type PassHandoff = {
       pass: number;
       reflect_track: string;
+      timing: {
+        publication_boundary_sequence: number;
+        settled_input_sequence: number | null;
+        intervening_task_executions: 0;
+        evidence_scope: string;
+      };
       decision: string;
       note: string;
       proposed_next_experiment?: PinnedExperimentInput;
@@ -1597,6 +1603,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const pass1Handoff: PassHandoff = {
         pass: 1,
         reflect_track: "engineering_l1_l3",
+        timing: {
+          publication_boundary_sequence: boundary.sequence,
+          settled_input_sequence: history().filter(event => event.type === "input" && event.sequence < boundary.sequence).at(-1)?.sequence ?? null,
+          intervening_task_executions: 0,
+          evidence_scope: "TASK evidence at this boundary predates pass1 changes and its proposed_next_experiment. No TASK ran between these review passes. That evidence cannot establish TASK adoption or falsification of these newly published versions or execution of this new proposal.",
+        },
         decision: pass1.changedComponents.length > 0 ? "evolved" : pass1.review.decision,
         note: pass1.review.note,
         changed_components: pass1.changedComponents,
