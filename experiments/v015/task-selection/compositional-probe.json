@@ -1,0 +1,102 @@
+{
+  "seed": 73418,
+  "description": "Developer-only fixed generic cubic and trigonometric basis; not Agent behavior, not a universal hardness test; no hidden evaluation used to fit or select. All six instances retained.",
+  "rows": [
+    {
+      "tier": "hard",
+      "index": 0,
+      "id": "2d9fd7307f9959f1",
+      "validation_nmse": 2.6694843618063192e-05,
+      "columns": 18,
+      "elapsed_seconds": 0.024404599999797938
+    },
+    {
+      "tier": "hard",
+      "index": 1,
+      "id": "2d3ff7dad80e0026",
+      "validation_nmse": 3.174688965659411e-05,
+      "columns": 18,
+      "elapsed_seconds": 0.0007397999997920124
+    },
+    {
+      "tier": "hard",
+      "index": 2,
+      "id": "c7ba054f472c1410",
+      "validation_nmse": 0.05106127522008745,
+      "columns": 18,
+      "elapsed_seconds": 0.0007111000004442758
+    },
+    {
+      "tier": "hard",
+      "index": 3,
+      "id": "6ba830386e4eaf65",
+      "validation_nmse": 2.37580410899415e-05,
+      "columns": 35,
+      "elapsed_seconds": 0.006578600000466395
+    },
+    {
+      "tier": "hard",
+      "index": 4,
+      "id": "9923cdb15e710b43",
+      "validation_nmse": 0.0001604634977855716,
+      "columns": 18,
+      "elapsed_seconds": 0.0008361000000149943
+    },
+    {
+      "tier": "hard",
+      "index": 5,
+      "id": "001be41062375fa4",
+      "validation_nmse": 2.9388174446574587e-05,
+      "columns": 18,
+      "elapsed_seconds": 0.0009862000006251037
+    },
+    {
+      "tier": "compositional",
+      "index": 0,
+      "id": "2d9fd7307f9959f1",
+      "validation_nmse": 0.006772862433484259,
+      "columns": 35,
+      "elapsed_seconds": 0.001573100000314298
+    },
+    {
+      "tier": "compositional",
+      "index": 1,
+      "id": "2d3ff7dad80e0026",
+      "validation_nmse": 0.06118231234332457,
+      "columns": 35,
+      "elapsed_seconds": 0.0014445999995587044
+    },
+    {
+      "tier": "compositional",
+      "index": 2,
+      "id": "c7ba054f472c1410",
+      "validation_nmse": 0.14498575529134955,
+      "columns": 35,
+      "elapsed_seconds": 0.0014533000003211782
+    },
+    {
+      "tier": "compositional",
+      "index": 3,
+      "id": "6ba830386e4eaf65",
+      "validation_nmse": 0.05170494043966635,
+      "columns": 35,
+      "elapsed_seconds": 0.0014172999999573221
+    },
+    {
+      "tier": "compositional",
+      "index": 4,
+      "id": "9923cdb15e710b43",
+      "validation_nmse": 0.20155241858736506,
+      "columns": 18,
+      "elapsed_seconds": 0.0006811999992351048
+    },
+    {
+      "tier": "compositional",
+      "index": 5,
+      "id": "001be41062375fa4",
+      "validation_nmse": 0.002076046382413951,
+      "columns": 35,
+      "elapsed_seconds": 0.001471999999921536
+    }
+  ]
+}

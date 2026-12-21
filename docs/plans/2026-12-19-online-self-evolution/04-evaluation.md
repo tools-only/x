@@ -795,3 +795,8 @@ fast31 前四题首轮近零误差，fast34 四题首轮公开NMSE均约2–4e-5
 compositional 功能检查：python -m pytest tests/test_v015_symbolic_regression.py -q，29/29通过（6.28秒）；六结构两次生成哈希一致，公开文件不含结构标签，真值在公开/隐藏域评分有效且在预设噪声门槛内。仅环境正确性，不证明方法机会或Agent采用。
 fast36冻结：主979e1db/Linux f0bb72adbfa9c756243f32b784ef70f8bc33beca/source-runtime43；manifest 8abe07b97e4c23ac03dd9498f2cbc538f31dade576feeac5520549900de9933a；10:26:40+08至11:06:40，接线检查1/1（4.04秒），真实运行中，结果待验。
 fast37预定独立先导：只将fast36的任务tier改为compositional，同seed73418、4题×3轮、200请求/2400秒、AZ glm-5.3-flash low、空方法和原调度。保留新任务全部分母，先看是否产生真实方法问题，不强制研究/发布/修订。不能把跨Session轨迹拼为闭环，也不作正式B/C净收益结论。
+
+### 2026-12-21 19:18 恢复核查与fast37
+fast35/36进程已消失且均无terminal-state.json，不伪造正常收尾，不恢复或覆盖旧Session。fast35保留7次提交、104准入、最后1在途；fast36保留1次提交、19准入、最后0在途；这些为最后采样而非完整账单。中断原因未知。fast35已确认技能v3条件丢失和后继正文未交付；fast36只观察到服务工具修订，尚未触及技能条件修订验收。均无三贡献闭环证据。
+fast37使用既定source/runtime44：主7a0f90d/Linux6286bad40b82e8e4ac5303a0d48d1efc83e169a2，manifest760d43cbed0a2b06209138632b835f33eeefcc9ae72d17037705576471949162。19:18:03+08冻结、19:58:03截止；compositional、4题×3轮、200请求2400秒，AZ glm-5.3-flash low，空方法初始化，真实运行启动，尚未验收。
+补充开发测量：固定通用三次多项式及三角基在六个hard实例的公开验证NMSE有4个低于1e-4；compositional六个均高于1e-4（0.00208–0.202）。完整脚本及数据在experiments/v015/task-selection/compositional_probe.py和compositional-probe.json。它只说明一个固定基的适用性差异，不是Agent自主性、普遍难度或隐藏泛化证明；没有据此挑选种子或删除实例。
