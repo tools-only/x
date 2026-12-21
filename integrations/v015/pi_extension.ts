@@ -13,7 +13,13 @@ export default function(pi: any) {
   const adapter: DomainAdapter = {
     domainId: 'v015_symbolic_regression',
     objectiveContext: () => ({ task:config.task_prompt, workspace:config.workspace, current_input_file:config.workspace+'/current.json', public_data_root:config.public_root, candidate_portfolio:portfolio() }),
-    reviewBrief: () => ({ candidate_portfolio:portfolio() }),
+    reviewBrief: () => {
+      const candidates = portfolio();
+      return { candidate_portfolio:candidates, control_valid_domains:{
+        ...(candidates ? {parentSelection:['root','best','diverse','latest','keep_draft',...candidates.candidates.map((row:any)=>row.candidate_id)]} : {}),
+        unitTurnBudget:{min:1,max:48,default:24,scope:'Next unit tool-call allowance; global request and wall budgets still apply.'},
+      }};
+    },
     describe: () => ({ taskPrompt: config.task_prompt, nativeTools: [{name:'submit_candidate'}], unitName:'regression problem', budgets:{},
       wiredControlKeys: ['phase','verifyBeforeSubmit','unitTurnBudget',...(config.portfolio_file ? ['parentSelection'] : [])] }),
     onInput: (raw: any) => [{unitId:raw.iteration, actor:'system', kind:'input', payload:raw.task}],

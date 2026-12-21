@@ -135,9 +135,22 @@ def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
     runtime=Path(os.environ['V015_RUNTIME_ROOT'])
     monkeypatch.setenv('V015_OFFLINE_KEY','offline')
     attempts=[]
+    strategy_domains=[]
     def responder(body):
         names={t['function']['name'] for t in body.get('tools',[])}
         if 'finish_evolution' in names:
+            for message in body.get('messages',[]):
+                if message.get('role')!='user': continue
+                content=message.get('content','')
+                if isinstance(content,list): content='\n'.join(part.get('text','') for part in content if isinstance(part,dict))
+                try: dossier=json.loads(content)
+                except ValueError: continue
+                if dossier.get('reflect_track')=='strategy_l4_l5':
+                    domains=dossier['control_surface']['valid_domains']
+                    ids=[row['candidate_id'] for row in dossier['candidate_portfolio']['candidates']]
+                    assert domains['parentSelection']==['root','best','diverse','latest','keep_draft',*ids]
+                    assert domains['unitTurnBudget']['min']==1 and domains['unitTurnBudget']['max']==48
+                    strategy_domains.append(domains)
             calls=[call for message in body.get('messages',[]) for call in message.get('tool_calls',[])]
             if not any(call.get('function',{}).get('name')=='reflect_component' for call in calls):
                 return mock._tool_turn('select-parent','reflect_component',{'op':'upsert','kind':'orchestration','name':'parent_router','body':{'controls':{'parentSelection':'latest'}}})
@@ -173,6 +186,7 @@ def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
         output=run_session(path,m)
         rows=[json.loads(s) for s in (output/'history.jsonl').read_text().splitlines()]
         assert len(rows)==4
+        assert strategy_domains, 'legal controls must reach a real strategy request'
         assert [len(p['candidates']) for p in attempts]==[0,1,0,1]
         assert rows[0]['instance_id']==rows[1]['instance_id']!=rows[2]['instance_id']==rows[3]['instance_id']
         assert rows[1]['parent_id']==rows[0]['candidate_id']

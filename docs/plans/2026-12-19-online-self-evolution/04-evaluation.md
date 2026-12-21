@@ -817,3 +817,7 @@ fast38实施前记录：input9/call_ff124dd34fa6454db32d46bb四次sr_evaluate返
 ### fast38终态与fast39复核
 fast38在adapt_7等待Pi RPC超时，2342.310秒，119准入/1在途未知，7次有效提交；TASK已完成83请求。七次parentSelection均root，仅action-2声明继承action-1。无consult/solveStep，完整链未通过，净收益未验证，美元未知。原始产物/opt/v015/fast-diagnostic-38/runs/S及audit。boundary12将sr_evaluate used=79/errors=0当作应用成功，但实际返回包含拟合评价上限失败；boundary10也存在将发布前计算称为重复已发布工具的时序误判。
 fast39使用source/runtime46，主4633ccb/Linux2387f553，只增加嵌套返回事实，保持fast38任务、模型、seed、预算、调度和空方法初始化。窄预测为两轨审阅可见应用失败；研究、编排和修订仍由Agent选择，三贡献标准不变。仍为S诊断，不算普通U或净收益对照。
+
+### fast38实际请求暴露的控制契约缺口
+核对boundary4/6/10策略实际请求：control_surface仅wired_keys和review_policy，没有valid_domains；V015的reviewBrief仅返回portfolio，而Frontier提供合法选项。七次root不证明此遗漏导致零选择。局部补齐既有parentSelection合法模式及当前候选ID、unitTurnBudget有效1至48范围，不新增控制、强制分配或研究动作。输出进入既有策略审阅control_surface，替代猜参数及失败重试；每轮按当前portfolio刷新，换题不保留旧ID。预测为真实请求准确交付可执行选项；动态采用仍单独验收。fast39快照不改。
+控制域交付检查：真实Pi+脚本provider test_same_instance_rounds_real_pi 1/1通过，4.16秒，独立runtime-control-check-47。首次使用旧runtime46复现缺少valid_domains；另一次启动cwd指向旧工作树导致Python导入旧代理，固定cwd后通过。未修改fast39快照。功能接线通过，真实采用待验。
