@@ -780,3 +780,10 @@ fast35冻结与接线：b1df05d/Linux7207cc2683707d3538a2dfab19643190042396d1/so
 ### fast35运行中：afterSettle进展契约缺值（实施前）
 代码核对发现Workflow ABI声明improved/noProgress，但Host afterSettle只传valid/score/status；同题进展虽已进入回执，使用outcome.noProgress的Agent流程无法据此分支。fast35尚无Workflow调用，不能归因零采用。修复只转交现有同题可比判定；不可比时字段缺省，无新方法、强制调用或自动价值裁决。用真实Host/脚本Workflow覆盖改善、持平、不可比及无效结算的调度分支，真实采用需另验；不热改fast34/35。
 afterSettle修复验证：node --experimental-transform-types --test tests/kernel_workflow_use_tracking.test.ts，9/9通过。覆盖改善不触发、持平触发、独立输入未知不触发、无效结算不误判改善。仅功能/脚本接线证据。
+
+### fast35 实测：正文修订意外清除既有挂载条件（实施前）
+boundary4/8 的 sr_lstsq_workflow v1/v2 明确 when=always；boundary8 v3 仅修订正文和摘要、未给 when。Host 发布时 args.when ?? restored?.when 使普通 upsert 丢失旧条件。实际 input9/request30 developer 消息没有 v3 的 check_subset 正文，后续 Python 也未执行该检查；提交者声称 exp@8 成立不能替代执行回执。
+窄修：同名普通修订省略 when 时继承当前版本；显式 when=never 保持可停止自动装载；restore 继承被恢复版本而非当前版本。首次发布省略条件仍按需读取。无新自动研究或方法，保留 Agent 原先选择的触发条件，减少修订时重复填写。测试检查实际 before_agent_start 正文交付、显式替换/清除、恢复旧版本；真实新快照检查自主修订后的条件和正文交付，未选择修订则未触及。该缺口不能解释所有零 consult/Workflow，完整闭环仍待验证。旧 fast35 不热改。
+条件继承修复回归：node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts，38/38通过（20.82秒）。首次检查因技能自动摘要复用正文造成断言混淆，改用独立摘要后检查真实正文交付；保留这一测试修正。git diff --check通过。
+fast34终态：task_11超时，2311.7376秒，119准入/1在途完成未知；10次有效提交，TASK已完成部分61请求，父代调度11次root，仅action-3/action-6显式继承前候选。无consult/Workflow；没有三贡献闭环。第一轮公开NMSE均接近0.005噪声方差，不能继续把缺乏研究解释为字段缺失。原始证据 /opt/v015/fast-diagnostic-34/runs/S，audit同根；美元未知。
+下一批fast36仅验证条件继承及已有afterSettle进展修复在同配置的新空Session中的实际行为；两项修复共同进入快照，不作单因素收益声明。沿用provider/seed/hard/4题×3轮/200请求2400秒。现有子集的研究机会不足仍开放，不升级为ACL正式基准，不用该子集零采用否定机制能力。

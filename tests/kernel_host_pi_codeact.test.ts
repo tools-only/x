@@ -264,6 +264,31 @@ test("conditional active memory is assembled only when its condition matches", a
   assert.ok(!retired.systemPrompt.includes("BODY_always_memory"), retired.systemPrompt);
 });
 
+test("skill body revisions preserve author assembly choice and restore uses the saved choice", async () => {
+  const root = mkdtempSync(join(tmpdir(), "skill-revision-condition-"));
+  const { tools, hooks, commands } = makeHost({ root, allowRetireAnyKind: true });
+  writeInput(root, 1);
+  await commands.get("_cognitive_sync").handler("1");
+  const reflect = tools.get("reflect_component");
+  const publish = async (args: any) => {
+    const reply = await reflect.execute("publish", { kind: "skill", name: "method", summary: "Method description", ...args });
+    assert.equal(Boolean(reply.isError), false, JSON.stringify(reply));
+  };
+  const shown = async () => (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  await publish({ op: "define", body: "METHOD_V1_BODY" });
+  assert.ok(!(await shown()).includes("METHOD_V1_BODY"), "new unconditioned skill stays on demand");
+  await publish({ op: "upsert", body: "METHOD_V2_BODY", when: "always" });
+  assert.ok((await shown()).includes("METHOD_V2_BODY"));
+  await publish({ op: "upsert", body: "METHOD_V3_BODY" });
+  assert.ok((await shown()).includes("METHOD_V3_BODY"), "body-only revision retains author's trigger");
+  await publish({ op: "redefine", body: "METHOD_V4_BODY", when: "never" });
+  assert.ok(!(await shown()).includes("METHOD_V4_BODY"), "explicit disabling still works");
+  await publish({ op: "restore", version: 2 });
+  assert.ok((await shown()).includes("METHOD_V2_BODY"), "restore selects the saved trigger");
+  await publish({ op: "restore", version: 1 });
+  assert.ok(!(await shown()).includes("METHOD_V1_BODY"), "unconditioned saved version does not inherit current trigger");
+});
+
 for (const enabled of [false, true]) {
   test(`Workflow solveStep/afterSettle forward readonlyVerify with policy enabled=${enabled}`, async () => {
     const root = mkdtempSync(join(tmpdir(), "workflow-consult-verify-"));

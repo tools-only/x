@@ -2801,7 +2801,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         Type.Literal(""), Type.Null(),
       ])),
       readonly: Type.Optional(Type.Boolean()),
-      when: Type.Optional(Type.String()),
+      when: Type.Optional(Type.String({ description: "Automatic assembly condition. Omission preserves the current condition on revision; never disables automatic assembly. Restore inherits the selected version's condition." })),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     async execute(_id, rawArgs) {
@@ -2891,7 +2891,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
-            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
+            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? (args.op === "restore" ? restored?.when : components.current(args.kind as Kind, args.name)?.when), host: publishHost,
             legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
         system.activate();
         if (item.kind === "tool") {
