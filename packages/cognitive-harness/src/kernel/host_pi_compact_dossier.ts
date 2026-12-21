@@ -275,7 +275,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // ---- shared base ----
   const budget = brief?.budget_facts ?? {};
   const unit_turn_budget = input.maxToolCallsPerUnit !== undefined
-    ? { default: input.maxToolCallsPerUnit, effective: input.effectiveMaxToolCalls(), range: [input.maxToolCallsPerUnit, input.maxToolCallsPerUnit * 2] }
+    ? { default: input.maxToolCallsPerUnit, effective: input.effectiveMaxToolCalls(), range: [input.minToolCallsPerUnit ?? input.maxToolCallsPerUnit, input.maxToolCallsPerUnit * 2] }
     : undefined;
   const tokensByActor = (() => {
     // Usage events live in the process evidence stream (process-evidence.jsonl), not the public

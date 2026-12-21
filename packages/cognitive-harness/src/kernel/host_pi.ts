@@ -154,6 +154,8 @@ export type PiWorkspacePolicy = {
   enableWorkTool?: boolean;
   /** 单次提交周期内的最大非提交工具调用软上限（不设则不限）。 */
   maxToolCallsPerUnit?: number;
+  /** 可选 Agent 可分配的单元工具额度下界；默认保持 maxToolCallsPerUnit。 */
+  minToolCallsPerUnit?: number;
   /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
   exportToolsDir?: string;
   /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
@@ -630,7 +632,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const intraFoldMinChars = Math.max(200, Math.floor(options.intraEpisodeToolFold?.minChars ?? 1200));
   const intraFoldBatchChars = Math.max(intraFoldMinChars, Math.floor(options.intraEpisodeToolFold?.batchChars ?? 8000));
   const maxToolCallsPerUnit = workspacePolicy?.maxToolCallsPerUnit;
-  // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
+  const minToolCallsPerUnit = workspacePolicy?.minToolCallsPerUnit ?? maxToolCallsPerUnit;
+  if (workspacePolicy?.minToolCallsPerUnit !== undefined &&
+      (maxToolCallsPerUnit === undefined || !Number.isSafeInteger(minToolCallsPerUnit) ||
+       minToolCallsPerUnit! < 1 || minToolCallsPerUnit! > maxToolCallsPerUnit))
+    throw new Error('minToolCallsPerUnit requires an integer between 1 and maxToolCallsPerUnit');
+  // Enabling L5 primitive: an optional per-unit budget clamped to [configured floor, 2 * default]
   // for the next unit. The total wall/call budgets stay hard limits outside this knob.
   // Without a configured maxToolCallsPerUnit it is ignored.
   const effectiveMaxToolCalls = () => {
@@ -639,7 +646,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const raw = Number(controls.unitTurnBudget);
     if (!Number.isFinite(raw)) return maxToolCallsPerUnit;
     const cap = Math.max(1, Math.floor(maxToolCallsPerUnit * 2));
-    return Math.min(cap, Math.max(maxToolCallsPerUnit, Math.floor(raw)));
+    return Math.min(cap, Math.max(minToolCallsPerUnit!, Math.floor(raw)));
   };
   const countWorkspaceFiles = (relativePath: string) => {
     const base = resolve(wsRoot!, relativePath);
@@ -805,6 +812,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } else if (["read", "bash", "powershell"].includes(name) && graceWriteCalls > 0 && graceVerifyCalls < 1) {
             graceVerifyCalls++;
           } else {
+            if (maxToolCallsPerUnit !== undefined && limit < maxToolCallsPerUnit)
+              recordControlConsumption("unitTurnBudget", limit, true);
             return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
           }
         } else {
@@ -1294,7 +1303,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           historyEvents: history(),
           lastTaskSequence,
           roleOf,
-          maxToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
+          maxToolCallsPerUnit, minToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
           localOkOfficialFailedCount,
           workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
           wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,

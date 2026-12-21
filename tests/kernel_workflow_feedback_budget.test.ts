@@ -4,6 +4,18 @@ import { buildComponentRegistry, buildCompactDossier, formatExperimentOutcome, C
 import { pageProcessEvidence } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 const tracks: Track[] = ["engineering_l1_l3", "strategy_l4_l5"];
+test('both reviews expose configured allocation floor and retain legacy defaults', () => {
+ for (const track of tracks) {
+  const input: any = fixture(track, []);
+  input.maxToolCallsPerUnit = 24;
+  input.minToolCallsPerUnit = 1;
+  input.effectiveMaxToolCalls = () => 3;
+  assert.deepEqual(JSON.parse(buildCompactDossier(input)).cadence_and_budget.unit_turn_budget,
+   {default:24,effective:3,range:[1,48]});
+  delete input.minToolCallsPerUnit;
+  assert.deepEqual(JSON.parse(buildCompactDossier(input)).cadence_and_budget.unit_turn_budget.range,[24,48]);
+ }
+});
 test('both compact tracks preserve host review facts without semantic judgment', () => {
  for (const track of tracks) {
   const input: any = fixture(track, []);

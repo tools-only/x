@@ -654,6 +654,35 @@ test("unitTurnBudget: orchestration control clamps to the per-unit tool-call cap
   assert.match((await toolCall({ toolName: "bash", input: { command: "echo outer 3" } }))?.reason ?? "", /tool call limit reached \(2\)/);
 });
 
+test("configured unit budget floor permits reduction and preserves submission and retirement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-reduced-budget-"));
+  const { tools, hooks, commands } = makeHost({ root, workspacePolicy: {
+    workspaceRoot: root, enablePythonTool: false, enableWorkTool: false,
+    maxToolCallsPerUnit: 4, minToolCallsPerUnit: 1,
+  } });
+  writeInput(root, 1);
+  await commands.get("_cognitive_sync").handler("1");
+  const published = await tools.get("reflect_component").execute("lower", {
+    op: "define", kind: "orchestration", name: "allocation",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 1 } } }),
+  });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  const call = hooks.get("tool_call");
+  assert.equal(await call({ toolName: "bash", input: { command: "echo one" } }), undefined);
+  assert.match((await call({ toolName: "bash", input: { command: "echo two" } }))?.reason ?? "", /tool call limit reached \(1\)/);
+  assert.equal(await call({ toolName: "submit_candidate", input: {} }), undefined);
+  const events = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split(/\r?\n/).map(JSON.parse);
+  const consumed = events.find(event => event.type === "control_consumption");
+  assert.equal(consumed.effective_value, 1);
+  assert.equal(consumed.component.name, "allocation");
+  await tools.get("reflect_component").execute("retire", { op: "retire", kind: "orchestration", name: "allocation" });
+  assert.equal(await call({ toolName: "bash", input: { command: "echo restored" } }), undefined);
+  for (const floor of [0, 5, 1.5]) {
+    assert.throws(() => makeHost({ root: mkdtempSync(join(tmpdir(), "bad-floor-")),
+      workspacePolicy: { workspaceRoot: root, maxToolCallsPerUnit: 4, minToolCallsPerUnit: floor } }), /minToolCallsPerUnit/);
+  }
+});
+
 test("milestoneEveryN triggers periodic review on tiny continuous gains and tool_result warns when <= 3 turns remain", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-milestone-"));
   const workspaceRoot = join(root, "workspace");

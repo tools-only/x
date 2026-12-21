@@ -48,7 +48,7 @@ export default function(pi: any) {
         return value;
       } catch { return null; }
     },
-    workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, researchPythonCommand:config.research_python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24},
+    workspacePolicy:{workspaceRoot:config.workspace, readonlyPaths:[config.public_root], denyPaths:config.deny_paths, enableWorkTool:false, enablePythonTool:true, pythonCwd:config.workspace, pythonCommand:config.python_command, researchPythonCommand:config.research_python_command, pythonTimeoutMs:10000, maxToolCallsPerUnit:24, minToolCallsPerUnit:1},
     submission:{name:'submit_candidate', detailsKey:'candidate',
       description:config.portfolio_file ? 'Submit an expression for the current candidate round. Feedback and remaining rounds follow. Optional parent_id declares an existing candidate in this problem; omission starts an unlinked candidate.' : 'Submit an expression and optional p0..p3 constants for the current regression problem. One submission closes this problem; the next problem and feedback follow.',
       parameters:Type.Object({expression:Type.String(), parameters:Type.Optional(Type.Record(Type.String(),Type.Number())), ...(config.portfolio_file ? {parent_id:Type.Optional(Type.String())} : {}),decision:Type.Optional(Type.String({description:'Optional public account of what was tested or why a pinned experiment was superseded.'}))}),
