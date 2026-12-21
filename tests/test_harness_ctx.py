@@ -145,3 +145,207 @@ def test_harness_ctx_state_ledger_branches_and_plateau(tmp_path, monkeypatch):
     assert any(s.startswith("class Solver [run]") for s in dig["symbols"])
     assert any(s.startswith("def helper(a, b)") for s in dig["symbols"])
     assert ctx.run_health() == {}
+
+
+def _setup_ctx_ws(tmp_path, monkeypatch, state=None):
+    ctx = _load_ctx()
+    ws = tmp_path / "ws5"
+    work = ws / "work"
+    archive = ws / ".archive"
+    work.mkdir(parents=True)
+    archive.mkdir(parents=True)
+    state_file = ws / ".frontier_state.json"
+    state_file.write_text(json.dumps(state or {}), encoding="utf-8")
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(ws))
+    monkeypatch.setenv("HARNESS_STATE_FILE", str(state_file))
+    monkeypatch.setenv("HARNESS_BRANCHES_DIR", str(work))
+    monkeypatch.setenv("HARNESS_LEDGER_FILE", str(work / "experiment_ledger.jsonl"))
+    return ctx, ws, work, archive
+
+
+def _seed_solutions(ws, archive, work):
+    (archive / "candidate_000.py").write_text(
+        "import math\n\nK = 1\n\n@deco\ndef solve():\n    return math.floor(K)\n",
+        encoding="utf-8",
+    )
+    (archive / "candidate_001.py").write_text(
+        "import math\n\nK = 2\n\n@deco\ndef solve():\n    x = math.floor(K)\n    return x\n",
+        encoding="utf-8",
+    )
+    (archive / "candidate_002.py").write_text(
+        "import math\n\nK = 3\n\ndef helper(a):\n    return a + 1\n\ndef solve():\n    return helper(math.floor(K))\n",
+        encoding="utf-8",
+    )
+    (work / "branch.py").write_text(
+        "import math\n\nK = 9\n\ndef solve():\n    return math.floor(K)\n",
+        encoding="utf-8",
+    )
+    return {
+        "iteration": 3,
+        "solutions": [
+            {"iter": 1, "sha8": "11111111", "parent": None, "parent_iter": None, "archive_file": ".archive/candidate_000.py",
+             "valid": True, "score": 1.0, "delta_best": 1.0, "eval_s": 5.0, "eval_budget_pct": 10.0, "code_bytes": 60,
+             "diff_added": 3, "diff_removed": 0, "structure": {"symbols": ["solve"], "constants": {"K": "1"}},
+             "structure_delta": {"change_kind": "initial", "added_symbols": ["solve"], "removed_symbols": [], "changed_symbols": [], "changed_constants": {}},
+             "change_kind": "initial", "pareto_tags": ["fast_high"], "hypothesis": "h1", "review_pin_ref": "it1"},
+            {"iter": 2, "sha8": "22222222", "parent": None, "parent_iter": 1, "archive_file": ".archive/candidate_001.py",
+             "valid": True, "score": 2.0, "delta_best": 1.0, "eval_s": 20.0, "eval_budget_pct": 40.0, "code_bytes": 80,
+             "diff_added": 1, "diff_removed": 1, "structure": {"symbols": ["solve"], "constants": {"K": "2"}},
+             "structure_delta": {"change_kind": "constants_only", "added_symbols": [], "removed_symbols": [], "changed_symbols": [], "changed_constants": {"K": ["1", "2"]}},
+             "change_kind": "constants_only", "pareto_tags": ["compact_high"], "hypothesis": "h2", "review_pin_ref": "it2"},
+            {"iter": 3, "sha8": "33333333", "parent": None, "parent_iter": 2, "archive_file": ".archive/candidate_002.py",
+             "valid": True, "score": 3.0, "delta_best": 1.0, "eval_s": 30.0, "eval_budget_pct": 80.0, "code_bytes": 100,
+             "diff_added": 4, "diff_removed": 2, "structure": {"symbols": ["helper", "solve"], "constants": {"K": "3"}},
+             "structure_delta": {"change_kind": "structural_edit", "added_symbols": ["helper"], "removed_symbols": [], "changed_symbols": ["solve"], "changed_constants": {}},
+             "change_kind": "structural_edit", "pareto_tags": ["distinct_branch"], "hypothesis": "h3", "review_pin_ref": "it3"},
+        ],
+        "trajectory_rows": [{"iter": 1, "valid": True, "score": 1.0}, {"iter": 2, "valid": True, "score": 2.0}, {"iter": 3, "valid": True, "score": 3.0}],
+    }
+
+
+def test_slice5a_solutions_views_diff_extract(tmp_path, monkeypatch):
+    ctx, ws, work, archive = _setup_ctx_ws(tmp_path, monkeypatch, {})
+    state = _seed_solutions(ws, archive, work)
+    (ws / ".frontier_state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    sols = ctx.solutions()
+    assert [s["iter"] for s in sols] == [1, 2, 3]
+    assert sols[0]["archive_file"] == ".archive/candidate_000.py"
+    assert ctx.solutions(valid_only=True, limit=2)[0]["iter"] == 2
+    view = ctx.solution_view("best")
+    assert view["iter"] == 3 and view["lines"] >= 4 and view["chars"] > 0
+    view2 = ctx.solution_view("it2")
+    assert view2["iter"] == 2 and view2["archive_file"] == ".archive/candidate_001.py"
+    fast = ctx.solution_view("fast")
+    assert fast["iter"] == 1
+    compact = ctx.solution_view("compact")
+    assert compact["iter"] == 2
+    distinct = ctx.solution_view("distinct")
+    assert distinct["iter"] == 3
+    sha = ctx.solution_view("33333333")
+    assert sha["iter"] == 3
+
+    # read_solution basic + truncation
+    text = ctx.read_solution("it1")
+    assert "def solve():" in text and "K = 1" in text
+    assert ctx.read_solution("it1", max_chars=10).endswith("chars]")
+
+    # path escape blocked: explicit .. path inside workspace? a file outside workspace should raise
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    try:
+        ctx.read_solution(str(outside))
+        raise AssertionError("expected ValueError for outside-workspace ref")
+    except ValueError:
+        pass
+
+    # diff_solutions summary / symbols / unified / symbol
+    summary = ctx.diff_solutions("it1", "best")
+    assert summary["mode"] == "summary"
+    assert summary["a"]["iter"] == 1 and summary["b"]["iter"] == 3
+    assert "helper" in summary["added_symbols"]
+    sym = ctx.diff_solutions("it1", "it2", mode="symbols")
+    assert sym["added_symbols"] == [] and sym["removed_symbols"] == []
+    assert any(c["name"] == "solve" for c in sym["changed_symbols"])
+    unified = ctx.diff_solutions("it1", "best", mode="unified")
+    assert "def helper" in unified and "@@ " in unified or "+++ " in unified
+    only_solve = ctx.diff_solutions("it1", "best", mode="unified", symbol="solve", max_lines=50)
+    assert "def solve" in only_solve and "def helper" not in only_solve
+    try:
+        ctx.diff_solutions("it1", "best", mode="unified", symbol="nope")
+        raise AssertionError("expected KeyError for missing symbol")
+    except KeyError:
+        pass
+
+    # extract_symbol includes decorator and errors on missing
+    ext = ctx.extract_symbol("it1", "solve")
+    assert "@deco" in ext and "def solve" in ext
+    h = ctx.extract_symbol("best", "helper")
+    assert h.startswith("def helper")
+    try:
+        ctx.extract_symbol("it1", "missing")
+        raise AssertionError("expected KeyError")
+    except KeyError:
+        pass
+
+    # cost_gain_view / branches / plateau_view still work
+    cg = ctx.cost_gain_view()
+    assert isinstance(cg, dict)
+    br = ctx.branches()
+    assert any(b["path"] == "work/branch.py" for b in br)
+    pv = ctx.plateau_view()
+    assert isinstance(pv, dict)
+    assert "solutions" in ctx.help() and "diff_solutions" in ctx.help()
+
+
+def test_slice5b_profile_and_run_bench(tmp_path, monkeypatch):
+    ctx, ws, work, archive = _setup_ctx_ws(tmp_path, monkeypatch, {})
+
+    # callable profile
+    def _work(n=2000):
+        return sum(i * i for i in range(n))
+
+    prof = ctx.profile(_work, 500, top_n=5)
+    assert prof["ok"] is True
+    assert prof["wall_s"] >= 0 and prof["host_cpus"] >= 1
+    assert isinstance(prof["top_functions"], list) and len(prof["top_functions"]) >= 1
+    assert any("_work" in str(row) for row in prof["top_functions"])
+
+    # subprocess script profile
+    script = ws / "prof_script.py"
+    script.write_text("total = sum(i * i for i in range(5000))\nprint(total)\n", encoding="utf-8")
+    prof2 = ctx.profile(script)
+    assert prof2["ok"] is True
+    assert prof2["top_functions"]
+
+    # timeout protection
+    slow = ws / "slow_prof.py"
+    slow.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+    prof3 = ctx.profile(slow, timeout_s=0.3)
+    assert prof3["ok"] is False and "error" in prof3
+
+    # run_bench callable: median/spread + auto log with structure delta
+    state = _seed_solutions(ws, archive, work)
+    state["iteration"] = 4
+    (ws / ".frontier_state.json").write_text(json.dumps(state), encoding="utf-8")
+    res = ctx.run_bench(
+        lambda: _work(400),
+        repeats=3,
+        hypothesis="bench callable",
+        artifact="work/branch.py",
+        lever_class="incremental_eval",
+    )
+    assert res["ok"] is True
+    assert res["repeats"] == 3
+    assert "median" in res["score_stats"] and "spread" in res["score_stats"]
+    assert res.get("logged_experiment_id")
+    assert "structure_delta_vs_best" in res
+    assert res["structure_delta_vs_best"]["change_kind"] in ("initial", "constants_only", "body_edit", "structural_edit")
+    rows = ctx.local_ledger()
+    assert rows and rows[-1]["auto_logged"] is True
+    assert "bench" in rows[-1] and rows[-1]["bench"]["repeats"] == 3
+
+    # run_bench command with per-case output json
+    bench_script = ws / "bench_cmd.py"
+    bench_script.write_text(
+        "import json\nprint(json.dumps({'score': 1.5, 'cases': {'a': {'score': 1.0, 'elapsed_s': 0.01}, 'b': {'score': 2.0, 'elapsed_s': 0.02}}}))\n",
+        encoding="utf-8",
+    )
+    res2 = ctx.run_bench([sys.executable, str(bench_script)], repeats=2, parse_fn=lambda out: json.loads(out.strip().splitlines()[-1]) if out and out.strip() else None)
+    assert res2["ok"] is True, res2
+    assert "case_stats" in res2
+    assert "b" in res2["worst_cases"]
+    assert res2["slowest_cases"][0] == "b"  # per-case elapsed_s drives slowest
+    assert res2["case_stats"]["b"]["median"] == 2.0
+
+    # timeout -> invalid, auto-logged with error conclusion
+    res4 = ctx.run_bench([sys.executable, str(slow)], repeats=1, timeout_s=0.3)
+    assert res4["ok"] is False
+    assert res4["verdict"] == "invalid"
+    assert res4["errors"] and "timeout" in res4["errors"][0]
+    _last = ctx.local_ledger()[-1]
+    assert "'invalid'" in repr(_last.get("verdict")) or _last.get("verdict") == "invalid"
+    assert "error=" in str(_last.get("conclusion") or _last.get("bench") or "")
+
+    # profile + run_bench mentioned in help
+    assert "profile" in ctx.help() and "run_bench" in ctx.help()

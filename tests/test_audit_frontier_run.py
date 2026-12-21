@@ -1,0 +1,185 @@
+"""Tests for tools/audit_frontier_run.py.
+
+Function-only tests: they build synthetic run directories under tmp_path and
+verify the four metric groups plus missing-file tolerance. They do NOT run a
+provider and do NOT claim real-provider adoption or effect.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location("audit_frontier_run", _ROOT / "tools" / "audit_frontier_run.py")
+assert _SPEC is not None
+audit = importlib.util.module_from_spec(_SPEC)
+assert _SPEC.loader is not None
+_SPEC.loader.exec_module(audit)
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+
+def _build_full_run(root: Path) -> None:
+    _write_jsonl(
+        root / "history.jsonl",
+        [
+            {"iteration": 1, "score": 0.25, "eval_s": 10.0, "candidate": "import harness_ctx as ctx\nctx.solutions()\nx = ctx.run_bench()"},
+            {"iteration": 2, "score": 0.5, "eval_s": 12.0, "candidate": "ctx.log_experiment(hypothesis='x')"},
+            {"type": "review", "iteration": 2, "score": 0.5},
+            {"iteration": 3, "score": 0.75, "eval_s": 8.0},
+        ],
+    )
+    _write_json(root / "result.json", {"initial_score": 0.25, "top_score": 0.75, "wall_s": 120.0})
+    _write_json(
+        root / ".frontier_state.json",
+        {
+            "solutions": [
+                {"iter": 1, "valid": True, "change_kind": "initial", "eval_budget_pct": 10.0, "score": 0.25},
+                {"iter": 2, "valid": True, "change_kind": "constants_only", "eval_budget_pct": 30.0, "score": 0.5},
+                {"iter": 3, "valid": False, "change_kind": "body_edit", "eval_budget_pct": 60.0, "score": 0.0},
+                {"iter": 4, "valid": True, "change_kind": "structural_edit", "eval_budget_pct": 90.0, "score": 0.75, "duplicate": True},
+            ],
+            "pareto_anchors": [{"iter": 1, "tag": "fast_high"}, {"iter": 4, "tag": "compact_high"}, {"iter": 3, "tag": "distinct_branch"}],
+            "host_load": {"load_1m": 0.5, "host_cpus": 16},
+            "plateau_active": True,
+        },
+    )
+    _write_jsonl(
+        root / "work" / "experiment_ledger.jsonl",
+        [
+            {"experiment_id": "e1", "auto_logged": True, "bench": {"repeats": 3}},
+            {"experiment_id": "e2", "auto_logged": False},
+        ],
+    )
+    _write_jsonl(
+        root / "orchestration-decisions.jsonl",
+        [
+            {"kind": "review", "complete": False, "solution_ref": ".archive/candidate_001.py"},
+            {"kind": "track_continuation", "continuation": True},
+            {"kind": "release", "note": "keep_draft"},
+        ],
+    )
+    _write_jsonl(
+        root / "process-evidence.jsonl",
+        [
+            {"type": "model_call", "status": "error"},
+            {"type": "shell_command", "status": "timeout"},
+        ],
+    )
+    (root / "work").mkdir(parents=True, exist_ok=True)
+    (root / "work" / "branch.py").write_text("import harness_ctx as ctx\nctx.diff_solutions('best')\n", encoding="utf-8")
+
+
+def test_audit_full_run_metrics_and_tolerance(tmp_path: Path) -> None:
+    run = tmp_path / "run1"
+    _build_full_run(run)
+    report = audit.audit_run(run)
+
+    # stability
+    st = report["stability"]
+    assert st["failed_model_calls"] == 1
+    assert st["shell_timeouts"] == 1
+    assert st["incomplete_reviews"] == 1
+    assert st["same_track_continuations"] == 1
+    assert st["keep_draft_releases"] == 1
+
+    # adoption
+    ad = report["adoption"]
+    assert ad["harness_ctx_imports"] == 1
+    assert ad["method_calls"]["solutions"] == 1
+    assert ad["method_calls"]["run_bench"] == 1
+    assert ad["method_calls"]["diff_solutions"] == 1
+    assert ad["method_calls"]["log_experiment"] == 1
+    assert ad["method_calls"]["profile"] == 0
+    assert ad["archive_reads"] >= 1
+    assert ad["local_ledger_rows"] == {"total": 2, "auto_logged": 1, "manual": 1}
+    assert ad["review_pin_adherence"] == 1.0
+
+    # structure
+    sc = report["structure"]
+    assert sc["official_submissions"] == {"valid": 3, "invalid": 1, "duplicate": 1, "total": 4}
+    assert sc["change_kind_distribution"]["initial"] == 1
+    assert sc["change_kind_distribution"]["constants_only"] == 1
+    assert sc["change_kind_distribution"]["body_edit"] == 1
+    assert sc["change_kind_distribution"]["structural_edit"] == 1
+    b = sc["eval_budget_pct"]
+    assert b["min"] == 10.0 and b["max"] == 90.0
+    assert b["median"] == 45.0
+    assert sc["pareto_anchor_count"] == 3
+    assert sc["host_load"]["host_cpus"] == 16
+
+    # outcome
+    oc = report["outcome"]
+    assert oc["initial_score"] == 0.25
+    assert oc["top_score"] == 0.75
+    assert oc["total_gain"] == 0.5
+    assert oc["post_review_gain"]["count"] == 1
+    assert oc["post_review_gain"]["values"] == [0.25]
+    assert oc["total_eval_s"] == 30.0
+    assert oc["wall_s"] == 120.0
+
+    # CLI: --json emits valid JSON containing the four groups
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = audit.main([str(run), "--json"])
+    assert rc == 0
+    parsed = json.loads(buf.getvalue())
+    assert set(parsed) >= {"stability", "adoption", "structure", "outcome"}
+
+
+def test_audit_tolerates_missing_files_and_malformed_lines(tmp_path: Path) -> None:
+    run = tmp_path / "empty_run"
+    run.mkdir()
+    report = audit.audit_run(run)
+    assert all(v is False for v in report["artifacts_present"].values())
+    assert report["stability"]["failed_model_calls"] == 0
+    assert report["adoption"]["harness_ctx_imports"] == 0
+    assert report["adoption"]["local_ledger_rows"] == {"total": 0, "auto_logged": 0, "manual": 0}
+    assert report["structure"]["official_submissions"]["total"] == 0
+    assert report["structure"]["eval_budget_pct"]["count"] == 0
+    assert report["outcome"]["initial_score"] is None
+    assert report["outcome"]["total_eval_s"] == 0.0
+
+    # malformed JSONL lines must be skipped, not crash
+    (run / "history.jsonl").write_text('not json\n{"score": 0.4, "eval_s": 2}\n', encoding="utf-8")
+    (run / "work").mkdir(exist_ok=True)
+    (run / "work" / "experiment_ledger.jsonl").write_text("garbage\n{\"auto_logged\": true}\n", encoding="utf-8")
+    report2 = audit.audit_run(run)
+    assert report2["outcome"]["top_score"] == 0.4
+    assert report2["adoption"]["local_ledger_rows"] == {"total": 1, "auto_logged": 1, "manual": 0}
+
+    # CLI text output must not crash on empty dir
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = audit.main([str(run)])
+    assert rc == 0
+    assert "Frontier run audit" in buf.getvalue()
+
+
+def test_audit_cli_missing_dir_errors(tmp_path: Path) -> None:
+    import contextlib
+    import io
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        rc = audit.main([str(tmp_path / "does_not_exist")])
+    assert rc == 2
+    assert "not found" in err.getvalue()

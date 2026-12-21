@@ -188,6 +188,8 @@ export function parseLedgerLine(entry: string): Record<string, any> {
   const decIndex = parts.findIndex(part => part.startsWith("dec:"));
   const hyp = hypIndex >= 0 ? parts[hypIndex].replace(/^hyp:/, "").trim() : "";
   const dec = decIndex >= 0 ? parts[decIndex].replace(/^dec:/, "").trim() : "";
+  const archive = parts.find(part => /\.archive\/[^\s|]+\.\w+/.test(part));
+  const kindMatch = /\[([a-z_]+)/.exec(parts[7] ?? parts[6] ?? "");
   return {
     iter, parent: parts[1], sha8: parts[2],
     valid: status === "valid" || status === "ok" || status === "valid*",
@@ -200,6 +202,8 @@ export function parseLedgerLine(entry: string): Record<string, any> {
     diff_removed: sizeMatch?.[3] != null ? Number(sizeMatch[3]) : null,
     hypothesis: hyp || null,
     decision: dec || (/^(valid|inv|dup|other)$/.test(status) ? "" : status),
+    ...(archive ? { archive_file: archive.trim() } : {}),
+    ...(kindMatch ? { change_kind: kindMatch[1] } : {}),
   };
 }
 
@@ -208,14 +212,21 @@ function formatLedgerRow(row: Record<string, any>, meta?: { controls: Record<str
   const score = typeof row.score === "number" ? row.score.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") : "n/a";
   const delta = typeof row.delta_best === "number" ? ` (${row.delta_best >= 0 ? "+" : ""}${row.delta_best.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")})` : "";
   const evalS = typeof row.eval_s === "number" ? `${Math.round(row.eval_s)}s` : "?s";
+  const budgetPct = typeof row.eval_budget_pct === "number" ? `/${Math.round(row.eval_budget_pct)}%` : "";
   const kb = typeof row.code_bytes === "number" ? `${(row.code_bytes / 1024).toFixed(1)}KB` : "?KB";
   const diff = (row.diff_added !== undefined || row.diff_removed !== undefined) ? ` +${row.diff_added ?? 0}/-${row.diff_removed ?? 0}` : "";
+  const kind = typeof row.change_kind === "string" && row.change_kind
+    ? ` [${clip(row.change_kind.replace(/^initial$/, "initial"), 24)}]` : "";
+  const deltaNote = row.structure_delta_summary && kind && !kind.includes(String(row.structure_delta_summary))
+    ? clip(String(row.structure_delta_summary).replace(/^\w+: /, ""), 40) : "";
   const hyp = row.hypothesis ? ` | hyp:${clip(row.hypothesis, 48)}` : "";
   const decision = row.decision ? ` | dec:${clip(row.decision, 32)}` : "";
+  const archive = typeof row.archive_file === "string" && row.archive_file
+    ? ` ${clip(row.archive_file.replace(/^\.archive\//, ""), 32)}` : "";
   const ctrlKeys = meta ? Object.keys(meta.controls ?? {}).filter(key => meta.controls[key] !== undefined) : [];
   const ctrl = ctrlKeys.length ? ` ctrl=${ctrlKeys.map(key => `${key}=${clip(meta.controls[key], 24)}`).join(",")}` : "";
   const consults = meta && meta.consults > 0 ? ` c=${meta.consults}` : "";
-  return `it${row.iter} | ${row.parent ?? "?"} | ${row.sha8 ?? "?"} | ${status} | ${score}${delta} | ${evalS} | ${kb}${diff}${hyp}${decision}${ctrl}${consults}`;
+  return `it${row.iter} | ${row.parent ?? "?"} | ${row.sha8 ?? "?"} | ${status} | ${score}${delta} | ${evalS}${budgetPct} | ${kb}${diff}${kind}${archive}${hyp}${decision}${ctrl}${consults}`;
 }
 
 /**
@@ -514,6 +525,11 @@ export function buildCompactDossier(input: Record<string, any>): string {
         recent_4_outcomes: topology.recent_4_outcomes,
         early_vs_late_gain: topology.early_vs_late_gain,
         workspace_draft_differs_from_best: topology.workspace_draft_differs_from_best,
+        edit_mix: topology.edit_mix,
+        cost_gain_summary: topology.cost_gain_summary,
+        evidence_and_noise: topology.evidence_and_noise,
+        plateau_active: topology.plateau_active,
+        plateau_suppressed_by: topology.plateau_suppressed_by,
       }),
       control_surface: omitEmpty({
         wired_keys: input.wiredControlKeys,

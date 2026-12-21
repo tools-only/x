@@ -923,6 +923,8 @@ class EvaluationSample:
     comparison: dict[str, Any] = field(default_factory=dict)
     # optional metadata carried through from the submission record
     candidate: str | None = None
+    eval_host_load: dict[str, Any] | None = None
+    public_breakdown: dict[str, Any] | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | Any) -> "EvaluationSample":
@@ -946,6 +948,8 @@ class EvaluationSample:
             outcome=get("outcome", None),
             comparison=dict(get("comparison", None) or get("paired", None) or {}),
             candidate=get("candidate", None),
+            eval_host_load=get("eval_host_load", None),
+            public_breakdown=get("public_breakdown", None),
         )
 
 
@@ -1698,6 +1702,10 @@ class FrontierEvalTracker:
             "retest_rejected": False,
             "no_progress_streak": self.no_progress_streak,
         }
+        if sample.eval_host_load is not None:
+            entry["eval_host_load"] = dict(sample.eval_host_load)
+        if sample.public_breakdown is not None:
+            entry["public_breakdown"] = dict(sample.public_breakdown)
         entry["candidate"] = (_cfg_get(record, "candidate_path", None)
                               or _cfg_get(record, "candidate", None)
                               or sample.candidate

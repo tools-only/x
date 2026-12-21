@@ -186,6 +186,316 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# -- Slice 5a: structure snapshot, path safety, radar helpers ------------------
+def _sample_host_load() -> dict[str, Any]:
+    """Global machine load sample; None where unavailable (Windows)."""
+    load_1m: float | None = None
+    try:
+        getloadavg = getattr(os, "getloadavg", None)
+        if callable(getloadavg):
+            load_1m = round(float(getloadavg()[0]), 3)
+    except Exception:  # noqa: BLE001
+        load_1m = None
+    cpus: int | None = None
+    try:
+        cpus = int(os.cpu_count()) if os.cpu_count() else None
+    except Exception:  # noqa: BLE001
+        cpus = None
+    return {"load_1m": load_1m, "host_cpus": cpus}
+
+
+_PUBLIC_BREAKDOWN_MAX_ITEMS = 32
+_PUBLIC_BREAKDOWN_MAX_BYTES = 4096
+_PUBLIC_BREAKDOWN_SENSITIVE = ("log", "logs", "source", "code", "stdout", "stderr", "traceback", "stack", "diagnostic", "command", "cmd")
+
+
+def _extract_public_breakdown(raw: Any, metrics: dict[str, Any]) -> dict[str, Any] | None:
+    """Bounded public per-case breakdown from a valid official evaluation.
+
+    Prefers nested dict/list metrics (e.g. per-case scores) and non-sensitive
+    structured keys from ``raw.artifacts``. Never copies source/log strings.
+    Caps per-key items at 32 and the whole JSON at ~4096 bytes; over-limit
+    payloads are truncated and marked ``truncated: true``.
+    """
+    out: dict[str, Any] = {}
+
+    def _clean(value: Any, depth: int = 0) -> Any:
+        if depth > 4:
+            return None
+        if isinstance(value, bool) or isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str):
+            return value[:80]
+        if isinstance(value, dict):
+            cleaned = {}
+            for k in list(value.keys())[:_PUBLIC_BREAKDOWN_MAX_ITEMS]:
+                ks = str(k)
+                if any(tok in ks.lower() for tok in _PUBLIC_BREAKDOWN_SENSITIVE):
+                    continue
+                cv = _clean(value[k], depth + 1)
+                if cv is not None:
+                    cleaned[ks] = cv
+            return cleaned or None
+        if isinstance(value, (list, tuple)):
+            items = []
+            for item in list(value)[:_PUBLIC_BREAKDOWN_MAX_ITEMS]:
+                cv = _clean(item, depth + 1)
+                if cv is not None:
+                    items.append(cv)
+            return items or None
+        return None
+
+    if isinstance(metrics, dict):
+        for key, value in metrics.items():
+            if key in ("elapsed_s", "noise", "saturation", "valid"):
+                continue
+            if isinstance(value, (dict, list, tuple)):
+                cv = _clean(value)
+                if cv:
+                    out[str(key)] = cv
+    if isinstance(raw, dict) and isinstance(raw.get("artifacts"), dict):
+        artifacts: dict[str, Any] = {}
+        for key, value in raw["artifacts"].items():
+            if any(tok in str(key).lower() for tok in _PUBLIC_BREAKDOWN_SENSITIVE):
+                continue
+            if isinstance(value, (dict, list, tuple)):
+                cv = _clean(value)
+                if cv:
+                    artifacts[str(key)] = cv
+            elif isinstance(value, (bool, int, float)):
+                artifacts[str(key)] = value
+        if artifacts:
+            out["artifacts"] = artifacts
+    if not out:
+        return None
+    payload = json.dumps(out, ensure_ascii=False, default=str)
+    if len(payload.encode("utf-8")) > _PUBLIC_BREAKDOWN_MAX_BYTES:
+        out["truncated"] = True
+        payload = json.dumps(out, ensure_ascii=False, default=str)
+        # Trim keys in insertion order until within the byte cap.
+        for key in list(out.keys()):
+            if key == "truncated":
+                continue
+            if len(payload.encode("utf-8")) <= _PUBLIC_BREAKDOWN_MAX_BYTES:
+                break
+            del out[key]
+            payload = json.dumps(out, ensure_ascii=False, default=str)
+        if len(payload.encode("utf-8")) > _PUBLIC_BREAKDOWN_MAX_BYTES:
+            return {"truncated": True}
+        return out
+    return out
+
+
+def _structure_snapshot(text: str, *, suffix: str = ".py") -> dict[str, Any]:
+    """Pure-stdlib AST structure snapshot for lineage comparison.
+
+    Keeps only short scalar module constants and bounded symbol signatures so
+    the result can be stored in state snapshots and history rows.  Non-Python
+    or unparsable sources degrade to line/byte counts (plus ``parse_error``).
+    """
+    raw = text or ""
+    out: dict[str, Any] = {
+        "lines": raw.count("\n") + (1 if raw and not raw.endswith("\n") else 0),
+        "bytes": len(raw.encode("utf-8", errors="replace")),
+    }
+    if suffix.lower() != ".py":
+        return out
+    try:
+        tree = ast.parse(raw)
+    except SyntaxError as err:
+        out["parse_error"] = f"{err.msg} (line {err.lineno})"[:160]
+        return out
+    imports: list[str] = []
+    constants: dict[str, str] = {}
+    symbols: list[dict[str, Any]] = []
+
+    def _const_value(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant):
+            value = node.value
+            if isinstance(value, bool) or value is None:
+                return str(value)
+            if isinstance(value, (int, float)):
+                return str(value)
+            if isinstance(value, str) and len(value) <= 24:
+                return repr(value)
+            return None
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)) and isinstance(node.operand, ast.Constant):
+            value = node.operand.value
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return str(-value if isinstance(node.op, ast.USub) else value)
+        return None
+
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name.rsplit(".", 1)[0] if "." in alias.name else alias.name
+                if name and name not in imports and len(imports) < 16:
+                    imports.append(name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod and mod not in imports and len(imports) < 16:
+                imports.append(mod)
+        elif isinstance(node, ast.Assign):
+            rendered = _const_value(node.value)
+            if rendered is None:
+                continue
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(constants) < 12 and tgt.id not in constants:
+                    constants[tgt.id] = rendered
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if len(symbols) < 24:
+                try:
+                    sig = ast.unparse(node.args)
+                except Exception:  # noqa: BLE001 - synthetic trees
+                    sig = ", ".join(a.arg for a in node.args.args[:6])
+                symbols.append({
+                    "kind": "async_def" if isinstance(node, ast.AsyncFunctionDef) else "def",
+                    "name": node.name,
+                    "sig": f"({sig})"[:120],
+                    "lines": [node.lineno, getattr(node, "end_lineno", node.lineno)],
+                    "body_hash": hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()[:8],
+                })
+        elif isinstance(node, ast.ClassDef):
+            if len(symbols) < 24:
+                methods = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))][:12]
+                symbols.append({
+                    "kind": "class",
+                    "name": node.name,
+                    "sig": "",
+                    "lines": [node.lineno, getattr(node, "end_lineno", node.lineno)],
+                    "body_hash": hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()[:8],
+                    "methods": methods,
+                })
+    out["imports"] = imports
+    out["constants"] = constants
+    out["symbols"] = symbols
+    return out
+
+
+def _symbol_map(struct: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(struct, dict):
+        return out
+    for sym in struct.get("symbols") or []:
+        if isinstance(sym, dict) and sym.get("name"):
+            out[str(sym["name"])] = sym
+    return out
+
+
+def _symbol_names(struct: dict[str, Any] | None) -> list[str]:
+    return sorted(_symbol_map(struct).keys())
+
+
+def _sym_jaccard_distance(a: list[str], b: list[str]) -> float:
+    sa, sb = set(a), set(b)
+    if not sa and not sb:
+        return 0.0
+    union = sa | sb
+    if not union:
+        return 0.0
+    return round(1.0 - len(sa & sb) / len(union), 3)
+
+
+def _structure_delta(parent_struct: dict[str, Any] | None, cur_struct: dict[str, Any] | None,
+                     diff_added: int | None, diff_removed: int | None) -> dict[str, Any]:
+    """Classify the structural change between two snapshots (domain-agnostic)."""
+    cur = cur_struct if isinstance(cur_struct, dict) else {}
+    added: list[str] = []
+    removed: list[str] = []
+    changed: list[dict[str, Any]] = []
+    changed_constants: dict[str, list[str]] = {}
+    added_imports: list[str] = []
+    cur_syms = _symbol_map(cur)
+    if not isinstance(parent_struct, dict) or not parent_struct.get("symbols"):
+        kind = "initial"
+        added = sorted(cur_syms.keys())
+    else:
+        par_syms = _symbol_map(parent_struct)
+        added = sorted(set(cur_syms) - set(par_syms))
+        removed = sorted(set(par_syms) - set(cur_syms))
+        for name in sorted(set(cur_syms) & set(par_syms)):
+            ps, cs = par_syms[name], cur_syms[name]
+            if ps.get("body_hash") != cs.get("body_hash") or ps.get("sig") != cs.get("sig"):
+                plines = ps.get("lines") or [0, 0]
+                clines = cs.get("lines") or [0, 0]
+                changed.append({"name": name, "kind": cs.get("kind"),
+                                "parent_lines": [plines[0], plines[1]],
+                                "lines": [clines[0], clines[1]],
+                                "delta_lines": int(clines[1] - clines[0]) - int(plines[1] - plines[0])})
+        par_imports = list(parent_struct.get("imports") or [])
+        added_imports = [imp for imp in (cur.get("imports") or []) if imp not in par_imports]
+        par_consts = parent_struct.get("constants") if isinstance(parent_struct.get("constants"), dict) else {}
+        cur_consts = cur.get("constants") if isinstance(cur.get("constants"), dict) else {}
+        for key in list(cur_consts.keys()) + [k for k in par_consts if k not in cur_consts]:
+            if par_consts.get(key) != cur_consts.get(key):
+                changed_constants[str(key)] = [par_consts.get(key), cur_consts.get(key)]
+        par_lines = int(parent_struct.get("lines") or 0)
+        churn = ((diff_added or 0) + (diff_removed or 0)) / max(1, par_lines)
+        if added or removed or added_imports:
+            kind = "structural_edit"
+        elif len(changed) >= 2 and churn >= 0.25:
+            kind = "structural_edit"
+        elif not changed and not changed_constants:
+            kind = "body_edit"
+        elif not changed:
+            kind = "constants_only"
+        else:
+            kind = "body_edit"
+    return {
+        "change_kind": kind,
+        "added_symbols": added[:12],
+        "removed_symbols": removed[:12],
+        "changed_symbols": changed[:12],
+        "changed_constants": dict(list(changed_constants.items())[:8]),
+        "added_imports": added_imports[:12],
+        "diff_added": diff_added,
+        "diff_removed": diff_removed,
+    }
+
+
+def _delta_summary(delta: dict[str, Any] | None) -> str:
+    """Compact one-line rendering of a structure delta for rows/cards."""
+    if not isinstance(delta, dict):
+        return ""
+    kind = str(delta.get("change_kind") or "")
+    parts: list[str] = []
+    added = delta.get("added_symbols") or []
+    removed = delta.get("removed_symbols") or []
+    changed = delta.get("changed_symbols") or []
+    if added:
+        parts.append("+" + ",".join(str(s) for s in added[:3]))
+    if removed:
+        parts.append("-" + ",".join(str(s) for s in removed[:3]))
+    for sym in changed[:3]:
+        if isinstance(sym, dict):
+            name = str(sym.get("name") or "")
+            dl = sym.get("delta_lines")
+            parts.append(f"{name} (+{dl})" if isinstance(dl, int) and dl >= 0 else f"{name} ({dl})")
+    consts = delta.get("changed_constants") or {}
+    if isinstance(consts, dict):
+        for key, pair in list(consts.items())[:3]:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                parts.append(f"{key}={pair[0]}->{pair[1]}")
+            else:
+                parts.append(str(key))
+    detail = ", ".join(parts)
+    if kind and detail:
+        return f"{kind}: {detail}"
+    return kind or detail
+
+
+def _archive_relative(name: str) -> str:
+    return f".archive/{name.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]}"
+
+
+def _is_within(child: Path, root: Path) -> bool:
+    try:
+        child.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 class _PiRpcKernelMixin:
     """PiKernel adapter: spawn the launcher's isolated command and close the
     whole process group on close."""
@@ -640,7 +950,8 @@ class CognitivePiAlgorithm(Algorithm):
         return env
 
     @staticmethod
-    def _trajectory_rows(history_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    def _trajectory_rows(history_rows: list[dict[str, Any]] | None, *,
+                         timeout_s: float | None = None) -> list[dict[str, Any]]:
         """Compact per-iteration trajectory rows for the strategy-l4-l5 review brief."""
         rows: list[dict[str, Any]] = []
         best: float | None = None
@@ -666,17 +977,27 @@ class CognitivePiAlgorithm(Algorithm):
                 "score": score,
                 "delta_best": delta,
                 "eval_s": round(float(eval_s), 2) if isinstance(eval_s, (int, float)) else None,
+                "eval_budget_pct": (round(float(eval_s) / float(timeout_s) * 100.0, 1)
+                                    if isinstance(eval_s, (int, float)) and timeout_s and timeout_s > 0 else None),
                 "code_bytes": row.get("code_bytes"),
                 "diff_added": row.get("diff_added"),
                 "diff_removed": row.get("diff_removed"),
                 "hypothesis": row.get("hypothesis") or None,
                 "decision": row.get("decision"),
+                "archive_file": row.get("archive_file"),
+                "archive_basename": (Path(str(row.get("archive_file"))).name if row.get("archive_file") else None),
+                "change_kind": ((row.get("structure_delta") or {}).get("change_kind")
+                                if isinstance(row.get("structure_delta"), dict) else None),
+                "structure_delta_summary": _delta_summary(row.get("structure_delta")),
+                "pareto_tags": list(row.get("pareto_tags") or []),
             })
         return rows
 
     @staticmethod
-    def _pareto_anchors(history_rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-        """Up to three anchors: best score, fastest high score, smallest high score."""
+    def _pareto_anchors(history_rows: list[dict[str, Any]] | None, *,
+                        solutions: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Up to four anchors: top score, fastest high score, smallest high score and
+        the most structurally distinct high scorer."""
         valid: list[dict[str, Any]] = []
         for row in history_rows or []:
             if not isinstance(row, dict) or row.get("kind") == "adapt_review":
@@ -686,11 +1007,16 @@ class CognitivePiAlgorithm(Algorithm):
                 continue
             metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
             eval_s = metrics.get("elapsed_s")
+            struct = row.get("structure") if isinstance(row.get("structure"), dict) else {}
             valid.append({"iter": row.get("iteration"), "sha": str(row.get("sha256") or "")[:8],
+                          "sha8": str(row.get("sha256") or "")[:8],
                           "score": float(score),
                           "eval_s": float(eval_s) if isinstance(eval_s, (int, float)) else None,
                           "code_kb": round(float(row.get("code_bytes") or 0) / 1024.0, 1)
-                          if isinstance(row.get("code_bytes"), (int, float)) else None})
+                          if isinstance(row.get("code_bytes"), (int, float)) else None,
+                          "archive_file": row.get("archive_file"),
+                          "archive_basename": (Path(str(row.get("archive_file"))).name if row.get("archive_file") else None),
+                          "symbols": _symbol_names(struct)})
         if not valid:
             return []
         anchors: list[dict[str, Any]] = []
@@ -700,19 +1026,164 @@ class CognitivePiAlgorithm(Algorithm):
                 return
             anchors.append({**anchor, "label": label})
 
-        best = max(valid, key=lambda item: (item["score"], -(item["eval_s"] or 10**9)))
-        add(best, "best_score")
-        if best["eval_s"] is not None:
+        top = max(valid, key=lambda item: (item["score"], -(item["eval_s"] or 10**9)))
+        top_syms = top["symbols"]
+        for item in valid:
+            item["sym_jaccard_dist"] = _sym_jaccard_distance(top_syms, item["symbols"])
+        add({"tag": "top_score", **{k: v for k, v in top.items() if k != "symbols"}, "label": "top_score",
+             "sym_jaccard_dist": top["sym_jaccard_dist"]}, "top_score")
+        if top["eval_s"] is not None:
             fast = [item for item in valid if item["eval_s"] is not None
-                    and item["eval_s"] <= 0.6 * best["eval_s"]]
+                    and item["eval_s"] <= 0.6 * top["eval_s"]]
             if fast:
-                add(max(fast, key=lambda item: (item["score"], -(item["eval_s"] or 0))), "fast_high_score")
-        if best["code_kb"] is not None:
+                chosen = max(fast, key=lambda item: (item["score"], -(item["eval_s"] or 0)))
+                add({"tag": "fast_high", **chosen, "label": "fast_high"}, "fast_high")
+        if top["code_kb"] is not None:
             compact = [item for item in valid if item["code_kb"] is not None
-                       and item["code_kb"] <= 0.85 * best["code_kb"]]
+                       and item["code_kb"] <= 0.85 * top["code_kb"]]
             if compact:
-                add(max(compact, key=lambda item: (item["score"], -(item["code_kb"] or 0))), "compact_high_score")
+                chosen = max(compact, key=lambda item: (item["score"], -(item["code_kb"] or 0)))
+                add({"tag": "compact_high", **chosen, "label": "compact_high"}, "compact_high")
+        distinct = [item for item in valid if item["sym_jaccard_dist"] > 0]
+        if distinct:
+            chosen = max(distinct, key=lambda item: (item["score"], item["sym_jaccard_dist"]))
+            add({"tag": "distinct_branch", **chosen, "label": "distinct_branch"}, "distinct_branch")
+        if solutions is not None:
+            by_iter = {s.get("iter"): s for s in solutions if isinstance(s, dict)}
+            for anchor in anchors:
+                sol = by_iter.get(anchor.get("iter"))
+                if sol is not None:
+                    tags = list(sol.get("pareto_tags") or [])
+                    if anchor.get("label") not in tags:
+                        tags.append(anchor.get("label"))
+                    sol["pareto_tags"] = tags
         return anchors
+
+    @staticmethod
+    def _solution_lineage(history_rows: list[dict[str, Any]] | None, *,
+                          eval_timeout_s: float | None = None) -> list[dict[str, Any]]:
+        """Build official ``solutions[]`` lineage rows from evaluated history rows."""
+        rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
+        solutions: list[dict[str, Any]] = []
+        best_so_far: float | None = None
+        by_sha: dict[str, int] = {}
+        prev_eval_s: float | None = None
+        for row in rows:
+            sha = str(row.get("sha256") or "")
+            if sha and sha not in by_sha:
+                by_sha[sha] = len(solutions) + 1
+            score_raw = row.get("relative_score", row.get("score"))
+            score = float(score_raw) if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool) else None
+            valid = row.get("valid") is True
+            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+            elapsed = metrics.get("elapsed_s")
+            eval_s = float(elapsed) if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else None
+            delta_best = None
+            delta_vs_parent = None
+            if valid and score is not None:
+                if row.get("iteration") is not None and row.get("iteration") != 0:
+                    delta_best = None if best_so_far is None else round(score - best_so_far, 6)
+                if row.get("parent_iter") is not None and isinstance(row.get("parent_score"), (int, float)):
+                    delta_vs_parent = round(score - float(row["parent_score"]), 6)
+                if best_so_far is None or score > best_so_far:
+                    best_so_far = score
+            parent_sha = str(row.get("parent") or "")
+            parent_iter = row.get("parent_iter")
+            if parent_iter is None and parent_sha:
+                parent_iter = by_sha.get(parent_sha)
+            delta_eval_s = None
+            if eval_s is not None and prev_eval_s is not None:
+                delta_eval_s = round(eval_s - prev_eval_s, 2)
+            gain_per_100s = None
+            if delta_eval_s is not None and delta_eval_s > 1 and delta_vs_parent is not None:
+                gain_per_100s = round(delta_vs_parent / delta_eval_s * 100.0, 4)
+            if eval_s is not None:
+                prev_eval_s = eval_s
+            struct = row.get("structure") if isinstance(row.get("structure"), dict) else None
+            delta = row.get("structure_delta") if isinstance(row.get("structure_delta"), dict) else None
+            candidate = row.get("candidate")
+            entry: dict[str, Any] = {
+                "iter": row.get("iteration"),
+                "sha8": sha[:8],
+                "parent": parent_sha or None,
+                "parent_iter": parent_iter,
+                "parent_sha8": parent_sha[:8] or None,
+                "archive_file": row.get("archive_file") or (_archive_relative(Path(str(candidate)).name) if candidate else None),
+                "archive_basename": (Path(str(row.get("archive_file"))).name if row.get("archive_file") else None),
+                "valid": valid,
+                "decision": row.get("decision"),
+                "score": score,
+                "delta_vs_parent": delta_vs_parent,
+                "delta_best": delta_best,
+                "eval_s": round(eval_s, 2) if eval_s is not None else None,
+                "eval_budget_pct": (round(eval_s / float(eval_timeout_s) * 100.0, 1)
+                                    if eval_s is not None and eval_timeout_s and eval_timeout_s > 0 else None),
+                "delta_eval_s": delta_eval_s,
+                "gain_per_100s": gain_per_100s,
+                "code_bytes": row.get("code_bytes"),
+                "diff_added": row.get("diff_added"),
+                "diff_removed": row.get("diff_removed"),
+                "structure": struct,
+                "structure_delta": delta,
+                "structure_delta_summary": _delta_summary(delta),
+                "change_kind": (delta or {}).get("change_kind") if isinstance(delta, dict) else None,
+                "pareto_tags": [],
+                "hypothesis": row.get("hypothesis") or None,
+                "review_pin_ref": row.get("review_pin_ref"),
+                "eval_host_load": row.get("eval_host_load"),
+                "public_breakdown": row.get("public_breakdown"),
+            }
+            solutions.append(entry)
+        return solutions
+
+    @staticmethod
+    def _edit_mix_summary(solutions: list[dict[str, Any]] | None) -> dict[str, Any]:
+        keys = ("initial", "constants_only", "body_edit", "structural_edit")
+        total = {k: 0 for k in keys}
+        recent = {k: 0 for k in keys}
+        items = [s for s in (solutions or []) if isinstance(s, dict)]
+        for sol in items:
+            kind = str(sol.get("change_kind") or "initial")
+            total[kind] = total.get(kind, 0) + 1
+        for sol in items[-4:]:
+            kind = str(sol.get("change_kind") or "initial")
+            recent[kind] = recent.get(kind, 0) + 1
+        return {"total": total, "recent_4": recent}
+
+    @staticmethod
+    def _radar_frontier(solutions: list[dict[str, Any]], history_rows: list[dict[str, Any]] | None,
+                        eval_timeout_s: float | None = None) -> dict[str, Any]:
+        """Domain-agnostic radar summary for the kernel hot card."""
+        valid = [s for s in solutions if s.get("valid") and isinstance(s.get("score"), (int, float))]
+        top = max(valid, key=lambda s: (s["score"], -(s.get("eval_s") or 10**9))) if valid else None
+        top_eval = top.get("eval_s") if top else None
+        headroom = None
+        if eval_timeout_s and eval_timeout_s > 0 and isinstance(top_eval, (int, float)):
+            headroom = round(max(0.0, float(eval_timeout_s) - float(top_eval)), 1)
+        fast = next((s for s in valid if "fast_high" in (s.get("pareto_tags") or [])), None)
+        distinct = next((s for s in valid if "distinct_branch" in (s.get("pareto_tags") or [])), None)
+
+        def _anchor(sol: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not sol:
+                return None
+            return {"iter": sol.get("iter"), "score": sol.get("score"), "eval_s": sol.get("eval_s"),
+                    "budget_pct": sol.get("eval_budget_pct"), "archive_file": sol.get("archive_file")}
+
+        eval_rows = [r for r in (history_rows or []) if isinstance(r, dict) and r.get("kind") != "adapt_review"]
+        valid_n = sum(1 for r in eval_rows if r.get("valid") is True)
+        invalid_n = sum(1 for r in eval_rows if r.get("valid") is not True)
+        return {
+            "top_iter": top.get("iter") if top else None,
+            "top_score": top.get("score") if top else None,
+            "top_sha8": top.get("sha8") if top else None,
+            "top_eval_s": top_eval,
+            "top_budget_pct": top.get("eval_budget_pct") if top else None,
+            "headroom_s": headroom,
+            "fast_anchor": _anchor(fast),
+            "distinct_anchor": _anchor(distinct),
+            "evals_valid": valid_n,
+            "evals_invalid": invalid_n,
+        }
 
     @staticmethod
     def _branches_explored(rows: list[dict[str, Any]]) -> int:
@@ -729,26 +1200,6 @@ class CognitivePiAlgorithm(Algorithm):
         except OSError:
             return False
 
-    def _write_state_snapshot(
-        self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
-        staged_files: list[str], tracker: Any, parent: dict[str, Any],
-        history_row: dict[str, Any] | None, history_rows: list[dict[str, Any]] | None,
-        iteration: int, iterations: int,
-        remaining_model_calls: int | None = None,
-        remaining_wall_s: float | None = None,
-    ) -> None:
-        status = tracker.status()
-        eval_rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
-        latest_eval = eval_rows[-1] if eval_rows else history_row
-        hw = self._host_hardware_facts()
-        target_path = workspace / target_name
-        target_sha = ""
-        try:
-            if target_path.is_file():
-                target_sha = _sha256_text(target_path.read_text(encoding="utf-8", errors="replace"))[:12]
-        except OSError:
-            target_sha = ""
-        eval_timeout = self._eval_timeout_seconds()
     @staticmethod
     def _workspace_branch_and_draft_summary(
         workspace: Path, archive_dir: Path,
@@ -1002,9 +1453,23 @@ class CognitivePiAlgorithm(Algorithm):
                 }.items() if v is not None
             },
         }
-        rows = self._trajectory_rows(history_rows)
+        rows = self._trajectory_rows(history_rows, timeout_s=eval_timeout)
+        solutions = self._solution_lineage(history_rows, eval_timeout_s=eval_timeout)
+        anchors = self._pareto_anchors(history_rows, solutions=solutions)
+        by_sol = {sol.get("iter"): sol for sol in solutions if isinstance(sol, dict)}
+        for row in rows:
+            sol = by_sol.get(row.get("iter"))
+            if sol is not None:
+                row["pareto_tags"] = list(sol.get("pareto_tags") or [])
         snapshot["trajectory_rows"] = rows
-        snapshot["pareto_anchors"] = self._pareto_anchors(history_rows)
+        snapshot["pareto_anchors"] = anchors
+        snapshot["solutions"] = solutions
+        snapshot["edit_mix"] = self._edit_mix_summary(solutions)
+        radar_frontier = self._radar_frontier(solutions, history_rows, eval_timeout)
+        active_pin = parent.get("review_pin_ref") if isinstance(parent, dict) and parent.get("review_pin_ref") else None
+        if active_pin:
+            radar_frontier["active_pin"] = {"id": str(active_pin)}
+        snapshot["radar_frontier"] = radar_frontier
         snapshot["branches_explored"] = self._branches_explored(rows)
         snapshot["workspace_draft_differs_from_best"] = self._workspace_differs_from_best(
             workspace / target_name, archive_dir / ("best" + Path(target_name).suffix))
@@ -1073,6 +1538,7 @@ class CognitivePiAlgorithm(Algorithm):
         parts = [
             QUERY_MARKER,
             task_text.strip(),
+            f"Staged public files in ./task_files/: {staged_desc}",
             "Facts: " + " | ".join(facts),
         ]
         if last_overwritten_draft:
@@ -1091,11 +1557,18 @@ class CognitivePiAlgorithm(Algorithm):
             diag = str(eval_summary.get("validation_diagnostic") or "").strip()
             if diag:
                 compact_prev["diagnostic"] = diag[:200]
-            parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:480])
+            load = eval_summary.get("eval_host_load")
+            if isinstance(load, dict) and any(load.get(k) is not None for k in ("load_1m_before", "load_1m_after")):
+                compact_prev["host_load"] = [load.get("load_1m_before"), load.get("load_1m_after")]
+            pb = eval_summary.get("public_breakdown")
+            if isinstance(pb, dict) and pb:
+                compact_prev["public_breakdown_keys"] = sorted(str(k) for k in pb.keys())[:8]
+            parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:520])
+        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...)")
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx` (`ctx.state()`, `ctx.log_experiment(...)`, `ctx.branches()`, `ctx.plateau_view()`). "
-            "Env: FRONTIER_TARGET_FILE, FRONTIER_STATE_FILE (`json.load` for full history/metrics). "
+            "CodeAct state: `import harness_ctx as ctx`; use the codeact APIs in Facts for history analysis, benchmarking and profiling. "
+            "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             "Keep multi-step rewrites in `./work/<branch>.py` so failed attempts survive parent switches. "
             f"{batch_hint} call submit_candidate once before budget runs out."
         )
@@ -1237,6 +1710,7 @@ class CognitivePiAlgorithm(Algorithm):
 
     def _evaluate(self, task: Task, candidate: Path) -> dict[str, Any]:
         started = time.monotonic()
+        host_before = _sample_host_load()
         try:
             raw = task.evaluate_program(candidate)
             metrics = _metrics(raw)
@@ -1245,17 +1719,29 @@ class CognitivePiAlgorithm(Algorithm):
                     "evaluation_source": "infra_fault", "outcome": "infra_fault",
                     "diagnostic": f"evaluator error: {error}", "metrics": {"elapsed_s": time.monotonic() - started}}
         elapsed = time.monotonic() - started
+        host_after = _sample_host_load()
+        eval_host_load = {
+            "load_1m_before": host_before.get("load_1m"),
+            "load_1m_after": host_after.get("load_1m"),
+            "host_cpus": host_after.get("host_cpus", host_before.get("host_cpus")),
+        }
         score = metrics.get("combined_score", metrics.get("score", metrics.get("relative_score")))
         valid = bool(metrics.get("valid", score is not None)) and score is not None
         diagnostic = self._extract_evaluation_diagnostic(raw, metrics, valid)
-        return {"valid": valid,
+        result: dict[str, Any] = {"valid": valid,
                 "score": score, "baseline": metrics.get("baseline_score", metrics.get("baseline")),
                 "evaluation_source": "frontier_evaluator",
                 "outcome": None if valid else "evaluator",
                 "decision": "evaluated" if valid else "invalid_candidate",
                 "diagnostic": diagnostic,
                 "metrics": {**metrics, "elapsed_s": elapsed},
+                "eval_host_load": eval_host_load,
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
+        if valid:
+            breakdown = _extract_public_breakdown(raw, metrics)
+            if breakdown is not None:
+                result["public_breakdown"] = breakdown
+        return result
 
     def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None,
                      *, no_progress_streak: int | None = None) -> dict[str, Any]:
@@ -1464,11 +1950,18 @@ class CognitivePiAlgorithm(Algorithm):
             # Iteration 0: official baseline of the initial copy.
             root_text = initial_copy.read_text(encoding="utf-8")
             root_sha = _sha256_text(root_text)
+            root_struct = _structure_snapshot(root_text, suffix=initial.suffix)
             root_record = {"sha256": root_sha, "candidate_path": str(initial_copy),
-                           "candidate": str(initial_copy)}
+                           "candidate": str(initial_copy),
+                           "structure": root_struct,
+                           "structure_delta": _structure_delta(None, root_struct, None, None),
+                           "archive_file": _archive_relative(f"initial{initial.suffix}")}
             tracker.note_submission(root_record)
             baseline_row = tracker.record_evaluation(root_record, self._evaluate(task, initial_copy))
             baseline_row["code_bytes"] = len(root_text.encode("utf-8"))
+            baseline_row["structure"] = root_struct
+            baseline_row["structure_delta"] = root_record["structure_delta"]
+            baseline_row["archive_file"] = root_record["archive_file"]
             history_rows: list[dict[str, Any]] = [baseline_row]
             self._adapt_history_rows = history_rows
             self._adapt_tracker = tracker
@@ -1798,30 +2291,57 @@ class CognitivePiAlgorithm(Algorithm):
                     diff_added, diff_removed = self._diff_line_counts(parent_text, action["code"])
                     code_bytes = len(action["code"].encode("utf-8"))
                     hypothesis = str(action.get("decision") or "").strip()[:120]
+                    cur_struct = _structure_snapshot(action["code"], suffix=initial.suffix)
+                    parent_struct = _structure_snapshot(parent_text, suffix=initial.suffix) if parent_text is not None else None
+                    delta = _structure_delta(parent_struct, cur_struct, diff_added, diff_removed)
+                    archive_file = _archive_relative(candidate_path.name)
+                    review_pin_ref = parent.get("review_pin_ref") if isinstance(parent, dict) else None
                     record = {"sha256": current_sha, "candidate_path": str(candidate_path),
                               "candidate": str(candidate_path), "parent": parent.get("parent")}
                     if hypothesis:
                         record["hypothesis"] = hypothesis
                     if action.get("allow_retest") is True:
                         record["retest_reason"] = str(action.get("decision") or "allow_retest")
+                    record["structure"] = cur_struct
+                    record["structure_delta"] = delta
+                    record["archive_file"] = archive_file
+                    record["parent_iter"] = parent.get("iteration") if isinstance(parent, dict) else None
+                    record["parent_score"] = parent.get("score") if isinstance(parent, dict) else None
+                    if review_pin_ref:
+                        record["review_pin_ref"] = review_pin_ref
                     plan = tracker.note_submission(record)
                     if plan.get("action") == "evaluate":
                         entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
                         entry["code_bytes"] = code_bytes
                         entry["diff_added"] = diff_added
                         entry["diff_removed"] = diff_removed
+                        entry["structure"] = cur_struct
+                        entry["structure_delta"] = delta
+                        entry["archive_file"] = archive_file
+                        entry["parent_iter"] = record["parent_iter"]
+                        entry["parent_score"] = record["parent_score"]
+                        if review_pin_ref:
+                            entry["review_pin_ref"] = review_pin_ref
                         history_rows.append(entry)
                         while tracker.has_confirmation():
                             entry = tracker.record_evaluation(record, self._evaluate(task, candidate_path))
                             entry["code_bytes"] = code_bytes
                             entry["diff_added"] = diff_added
                             entry["diff_removed"] = diff_removed
+                            entry["structure"] = cur_struct
+                            entry["structure_delta"] = delta
+                            entry["archive_file"] = archive_file
+                            entry["parent_iter"] = record["parent_iter"]
+                            entry["parent_score"] = record["parent_score"]
+                            if review_pin_ref:
+                                entry["review_pin_ref"] = review_pin_ref
                             history_rows.append(entry)
                         if hypothesis:
                             if isinstance(entry, dict) and entry.get("kind") != "adapt_review":
                                 entry["hypothesis"] = hypothesis
                             if history_rows and history_rows[-1] is not entry and isinstance(history_rows[-1], dict):
                                 history_rows[-1]["hypothesis"] = hypothesis
+                        record = entry if isinstance(entry, dict) else record
                         receipt = self._receipt_for(
                             entry or {}, current_sha, iteration,
                             no_progress_streak=tracker.no_progress_streak,
@@ -1917,6 +2437,9 @@ class CognitivePiAlgorithm(Algorithm):
             "relative_score": None,
             "improved": False,
             "no_progress_streak": (plan.get("record") or {}).get("no_progress_streak"),
+            "structure": record.get("structure"),
+            "structure_delta": record.get("structure_delta"),
+            "archive_file": record.get("archive_file"),
         }
 
 

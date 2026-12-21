@@ -15,6 +15,11 @@ import difflib
 import hashlib
 import json
 import os
+import statistics as _statistics
+import subprocess as _subprocess
+import sys as _sys
+import tempfile as _tempfile
+import time as _time
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +99,9 @@ def _relative_posix(path: Path, base: Path) -> str:
 def state() -> dict[str, Any]:
     """Read the host-maintained read-only state snapshot live from disk."""
     sf = _state_file_path()
+    if sf is None:
+        cand = _workspace_dir() / ".frontier_state.json"
+        sf = cand if cand.is_file() else None
     if sf is None or not sf.is_file():
         return {}
     try:
@@ -256,6 +264,10 @@ def log_experiment(
         "conclusion": str(conclusion or "")[:240],
         "next_step": str(next_step or "")[:200],
     }
+    if _ignored.get("bench") is not None:
+        record["bench"] = _ignored["bench"]
+        record["auto_logged"] = True
+        clean_metrics["auto_logged"] = True
     with lp.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
     return record
@@ -351,6 +363,34 @@ def branches() -> list[dict[str, Any]]:
                     "conclusion": last.get("conclusion", ""),
                     "metrics": last.get("metrics") or {},
                 }
+            trend_rows: list[float] = []
+            trend_seconds: list[float | None] = []
+            for row in local_rows:
+                if row.get("artifact_ref") == rel or row.get("branch") == rel:
+                    m = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+                    val = m.get("score", m.get("median", row.get("score")))
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        trend_rows.append(float(val))
+                        w = m.get("wall_s", m.get("elapsed_s", m.get("elapsed_median_s")))
+                        trend_seconds.append(float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) else None)
+            if trend_rows:
+                entry["local_trend"] = {
+                    "n": min(len(trend_rows), 3),
+                    "scores": [round(v, 2) for v in trend_rows[-3:]],
+                    "latest_s": next((round(s, 1) for s in reversed(trend_seconds) if s is not None), None),
+                }
+            if best_lines is not None:
+                try:
+                    cur_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    cur_lines = None
+                if cur_lines is not None:
+                    same = sum(1 for a, b in zip(best_lines, cur_lines) if a == b)
+                    denom = max(1, len(best_lines) + len(cur_lines) - same)
+                    entry["structure_delta_vs_best"] = {
+                        "kind": "same" if cur_lines == best_lines else "changed",
+                        "similarity": round(same / denom, 2),
+                    }
             items.append(entry)
 
     items.sort(key=lambda x: -float(x.get("mtime") or 0.0))
@@ -425,6 +465,12 @@ def plateau_view() -> dict[str, Any]:
         "refuted_directions": refuted_directions(limit=10),
         "active_branches": active_branches,
         "official_recent": official_ledger(limit=5),
+        "edit_mix": snap.get("edit_mix") if isinstance(snap.get("edit_mix"), dict) else {},
+        "radar_frontier": snap.get("radar_frontier") if isinstance(snap.get("radar_frontier"), dict) else {},
+        "cost_gain_summary": {
+            "latest_budget_pct": (snap.get("radar_frontier") or {}).get("top_budget_pct") if isinstance(snap.get("radar_frontier"), dict) else None,
+            "headroom_s": (snap.get("radar_frontier") or {}).get("headroom_s") if isinstance(snap.get("radar_frontier"), dict) else None,
+        },
     }
 
 
@@ -493,10 +539,713 @@ def artifact_digest(path: str | None = None) -> dict[str, Any]:
     return out
 
 
+def _resolve_solution_ref(ref: Any) -> dict[str, Any] | None:
+    """Resolve an official solution ref: iter int/'itN', best/top, fast/compact/distinct, sha prefix, or safe path."""
+    solutions = _solutions_internal()
+    if not solutions:
+        return None
+    text = str(ref).strip() if ref is not None else "best"
+    low = text.lower()
+    if low in ("best", "top"):
+        valid = [s for s in solutions if s.get("valid") is True and isinstance(s.get("score"), (int, float))]
+        if valid:
+            return max(valid, key=lambda s: (float(s["score"]), -(s.get("eval_s") or 10**9)))
+        return solutions[-1]
+    if low in ("fast", "compact", "distinct"):
+        tag = {"fast": "fast_high", "compact": "compact_high", "distinct": "distinct_branch"}[low]
+        for s in solutions:
+            if tag in (s.get("pareto_tags") or []):
+                return s
+        for s in solutions:
+            if low == "distinct" and isinstance(s.get("sym_jaccard_dist"), (int, float)) and s["sym_jaccard_dist"] > 0:
+                return s
+        return None
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        for s in solutions:
+            if s.get("iter") == ref:
+                return s
+        return None
+    import re as _re
+    m = _re.fullmatch(r"it(\d+)", low)
+    if m:
+        for s in solutions:
+            if s.get("iter") == int(m.group(1)):
+                return s
+        return None
+    if _re.fullmatch(r"[0-9a-f]{7,12}", low):
+        for s in solutions:
+            sha = str(s.get("sha8") or "")
+            if sha and sha.startswith(low):
+                return s
+        return None
+    # path ref: must stay within the workspace and must exist
+    ws = _workspace_dir()
+    raw = Path(text)
+    candidate = raw if raw.is_absolute() else (ws / raw)
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(ws.resolve())
+    except (ValueError, OSError):
+        raise ValueError(f"ref not allowed (outside workspace): {text}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"solution file not found: {text}")
+    rel = _relative_posix(resolved, ws)
+    for s in solutions:
+        if str(s.get("archive_file") or "").replace("\\", "/") == rel:
+            return dict(s, _resolved_path=rel)
+    return {"iter": None, "sha8": None, "archive_file": rel, "_resolved_path": rel}
+
+
+def _solutions_internal() -> list[dict[str, Any]]:
+    snap = state()
+    raw = snap.get("solutions")
+    if isinstance(raw, list) and raw:
+        return [dict(item) for item in raw if isinstance(item, dict)]
+    out: list[dict[str, Any]] = []
+    for row in official_ledger():
+        out.append({
+            "iter": row.get("iteration"),
+            "sha8": str(row.get("sha256") or "")[:8],
+            "parent": row.get("parent"),
+            "parent_iter": row.get("parent_iter"),
+            "archive_file": row.get("archive_file"),
+            "valid": row.get("valid"),
+            "decision": row.get("decision"),
+            "score": row.get("relative_score", row.get("score")),
+            "delta_best": row.get("delta_best"),
+            "eval_s": row.get("eval_s"),
+            "eval_budget_pct": row.get("eval_budget_pct"),
+            "code_bytes": row.get("code_bytes"),
+            "diff_added": row.get("diff_added"),
+            "diff_removed": row.get("diff_removed"),
+            "structure": row.get("structure"),
+            "structure_delta": row.get("structure_delta"),
+            "change_kind": row.get("change_kind"),
+            "pareto_tags": list(row.get("pareto_tags") or []),
+            "hypothesis": row.get("hypothesis"),
+            "review_pin_ref": row.get("review_pin_ref"),
+        })
+    return out
+
+
+def solutions(limit: int | None = None, valid_only: bool = False) -> list[dict[str, Any]]:
+    """Official evaluated solution lineage from the read-only state snapshot."""
+    rows = _solutions_internal()
+    if valid_only:
+        rows = [r for r in rows if r.get("valid") is True]
+    if limit is not None and limit >= 0:
+        return rows[-limit:] if limit > 0 else []
+    return rows
+
+
+def _solution_text(ref: Any) -> tuple[dict[str, Any], str]:
+    sol = _resolve_solution_ref(ref)
+    if sol is None:
+        raise KeyError(f"solution ref not found: {ref}")
+    rel = sol.get("_resolved_path") or sol.get("archive_file") or ""
+    if not rel:
+        raise KeyError(f"solution {ref} has no archive_file")
+    ws = _workspace_dir()
+    path = (ws / str(rel)).resolve()
+    try:
+        path.relative_to(ws.resolve())
+    except (ValueError, OSError):
+        raise ValueError(f"solution path outside workspace: {rel}")
+    if not path.is_file():
+        raise FileNotFoundError(f"solution archive missing: {rel}")
+    return sol, path.read_text(encoding="utf-8", errors="replace")
+
+
+def solution_view(ref: int | str = "best") -> dict[str, Any]:
+    """Metadata for one solution ref (solution lineage row + file stats)."""
+    sol = _resolve_solution_ref(ref)
+    if sol is None:
+        raise KeyError(f"solution ref not found: {ref}")
+    out = {k: v for k, v in sol.items() if k != "_resolved_path"}
+    try:
+        _s, text = _solution_text(ref)
+        out["lines"] = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        out["chars"] = len(text)
+    except (KeyError, FileNotFoundError, ValueError) as err:
+        out["error"] = str(err)
+    return out
+
+
+def read_solution(ref: int | str = "best", *, max_chars: int = 200000) -> str:
+    """Read solution source (workspace-relative archive file only)."""
+    try:
+        _s, text = _solution_text(ref)
+    except FileNotFoundError:
+        raise
+    if max_chars and len(text) > max_chars:
+        return text[:max_chars] + f"\n... [truncated at {max_chars} chars]"
+    return text
+
+
+def _top_symbols(text: str) -> list[str]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+    return names
+
+
+def _symbol_ranges(text: str) -> dict[str, tuple[int, int]]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    out: dict[str, tuple[int, int]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+            out[node.name] = (start, int(getattr(node, "end_lineno", node.lineno) or node.lineno))
+    return out
+
+
+def diff_solutions(
+    ref_a: int | str,
+    ref_b: int | str = "best",
+    *,
+    mode: str = "summary",
+    symbol: str | None = None,
+    max_lines: int = 200,
+) -> dict[str, Any] | str:
+    """Compare two official solutions: summary metrics, symbol list, or unified diff."""
+    sol_a = _resolve_solution_ref(ref_a)
+    sol_b = _resolve_solution_ref(ref_b)
+    if sol_a is None:
+        raise KeyError(f"solution ref not found: {ref_a}")
+    if sol_b is None:
+        raise KeyError(f"solution ref not found: {ref_b}")
+    _sa, text_a = _solution_text(ref_a)
+    _sb, text_b = _solution_text(ref_b)
+    syms_a = _top_symbols(text_a)
+    syms_b = _top_symbols(text_b)
+    added = [s for s in syms_b if s not in syms_a]
+    removed = [s for s in syms_a if s not in syms_b]
+    changed: list[dict[str, Any]] = []
+    ra, rb = _symbol_ranges(text_a), _symbol_ranges(text_b)
+    lines_a, lines_b = text_a.splitlines(), text_b.splitlines()
+    for name in syms_b:
+        if name in ra and name in rb:
+            a0, a1 = ra[name]
+            b0, b1 = rb[name]
+            seg_a = "\n".join(lines_a[a0 - 1:a1])
+            seg_b = "\n".join(lines_b[b0 - 1:b1])
+            if seg_a != seg_b:
+                changed.append({"name": name, "a_lines": [a0, a1], "b_lines": [b0, b1], "delta_lines": (b1 - b0) - (a1 - a0)})
+    if mode == "symbols":
+        return {"a": sol_a.get("iter") or sol_a.get("sha8"), "b": sol_b.get("iter") or sol_b.get("sha8"),
+                "added_symbols": added, "removed_symbols": removed, "changed_symbols": changed}
+    if mode == "unified":
+        def _seg(text: str, ranges: dict[str, tuple[int, int]]) -> str:
+            if not symbol:
+                return text
+            if symbol not in ranges:
+                raise KeyError(f"symbol {symbol} not found; available: {sorted(ranges)[:12]}")
+            s0, s1 = ranges[symbol]
+            return "\n".join(text.splitlines()[s0 - 1:s1])
+        a_seg = _seg(text_a, ra)
+        b_seg = _seg(text_b, rb)
+        diff_lines = list(difflib.unified_diff(
+            a_seg.splitlines(), b_seg.splitlines(),
+            fromfile=f"a:{sol_a.get('archive_file') or sol_a.get('iter')}",
+            tofile=f"b:{sol_b.get('archive_file') or sol_b.get('iter')}", lineterm=""))
+        if max_lines and len(diff_lines) > max_lines:
+            diff_lines = diff_lines[:max_lines] + [f"... [truncated at {max_lines} lines]"]
+        return "\n".join(diff_lines)
+    metrics = ["iter", "sha8", "archive_file", "valid", "decision", "score", "delta_best", "eval_s",
+               "eval_budget_pct", "code_bytes", "change_kind", "pareto_tags", "hypothesis"]
+    return {
+        "mode": "summary",
+        "a": {k: sol_a.get(k) for k in metrics},
+        "b": {k: sol_b.get(k) for k in metrics},
+        "added_symbols": added,
+        "removed_symbols": removed,
+        "changed_symbols": changed,
+        "change_kind": sol_b.get("change_kind"),
+        "structure_delta": sol_b.get("structure_delta"),
+        "structure_delta_summary": sol_b.get("structure_delta_summary"),
+    }
+
+
+def extract_symbol(ref: int | str, symbol_name: str) -> str:
+    """Extract one top-level def/async def/class (decorators included) from an official solution."""
+    _s, text = _solution_text(ref)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as err:
+        raise ValueError(f"solution not parseable: {err}")
+    names = [node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    target = None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol_name:
+            target = node
+            break
+    if target is None:
+        raise KeyError(f"symbol {symbol_name!r} not found; available: {names}")
+    lines = text.splitlines()
+    start = min([target.lineno] + [d.lineno for d in getattr(target, "decorator_list", [])])
+    end = int(getattr(target, "end_lineno", target.lineno) or target.lineno)
+    return "\n".join(lines[start - 1:end]) + "\n"
+
+
+def cost_gain_view() -> dict[str, Any]:
+    """Cost/gain summary across official solution lineage + local evidence."""
+    snap = state()
+    sols = _solutions_internal()
+    per_iter = [{
+        "iter": s.get("iter"), "score": s.get("score"), "delta_vs_parent": s.get("delta_vs_parent"),
+        "eval_s": s.get("eval_s"), "eval_budget_pct": s.get("eval_budget_pct"),
+        "gain_per_100s": s.get("gain_per_100s"), "change_kind": s.get("change_kind"),
+        "eval_host_load": s.get("eval_host_load"),
+    } for s in sols]
+    edit_mix = snap.get("edit_mix") if isinstance(snap.get("edit_mix"), dict) else {}
+    anchors = snap.get("pareto_anchors") if isinstance(snap.get("pareto_anchors"), list) else []
+    radar = snap.get("radar_frontier") if isinstance(snap.get("radar_frontier"), dict) else {}
+    latest_public = next((s.get("public_breakdown") for s in reversed(sols) if s.get("public_breakdown")), None)
+    local_rows = _read_local_rows()
+    spreads = []
+    for row in local_rows[-8:]:
+        m = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        if isinstance(m.get("spread"), (int, float)):
+            spreads.append({"experiment_id": row.get("experiment_id"), "spread": m.get("spread"),
+                            "score_median": m.get("score_median")})
+    return {
+        "per_iter": per_iter,
+        "edit_mix": edit_mix,
+        "pareto_anchors": anchors,
+        "public_breakdown_latest": latest_public,
+        "local_spread_recent": spreads,
+        "radar_frontier": radar,
+    }
+
+
 def run_health() -> dict[str, Any]:
     """Return objective run-health counters from the read-only state snapshot."""
     rh = state().get("run_health")
     return dict(rh) if isinstance(rh, dict) else {}
+
+
+def profile(target: Any, *args: Any, top_n: int = 12, sort_by: str = "cumtime",
+            timeout_s: float = 60.0, cwd: str | Path | None = None) -> dict[str, Any]:
+    """Pure-stdlib runtime profiling of a callable or a Python script.
+
+    Callable: profiled in-process with ``cProfile.Profile``.
+    Command: ``list[str]`` or a ``str``/``.py`` path; launched with
+    ``sys.executable -m cProfile -o <tmp.prof> -s <sort_by>`` under a timeout.
+    Returns ``{ok, wall_s, cpu_s, cpu_wall_ratio, host_cpus, top_functions}``.
+    """
+    import cProfile
+    import pstats
+
+    wall_started = _time.perf_counter()
+    cpu_started = _time.process_time()
+    out_path: Path | None = None
+    ok = True
+    error: str | None = None
+    try:
+        if callable(target):
+            prof = cProfile.Profile()
+            prof.enable()
+            try:
+                target(*args)
+            finally:
+                prof.disable()
+            fd, name = _tempfile.mkstemp(suffix=".prof")
+            os.close(fd)
+            out_path = Path(name)
+            prof.dump_stats(str(out_path))
+        else:
+            fd, name = _tempfile.mkstemp(suffix=".prof")
+            os.close(fd)
+            out_path = Path(name)
+            if isinstance(target, (list, tuple)):
+                _exes = {str(_sys.executable).lower(), "python", "python3", "py"}
+                _parts = [str(x) for x in target]
+                _probe = Path(_parts[0]).name.lower() if _parts else ""
+                if _probe == "python" or _probe == "python3" or _probe == "py" or _probe.endswith(".exe"):
+                    _rest = _parts[1:]
+                elif len(_parts) >= 2 and _parts[1] == "-m":
+                    _script = (_parts[2] if len(_parts) > 2 else "")
+                    if not _script.endswith(".py"):
+                        raise ValueError("profile command must run a .py script (python <script.py> [args])")
+                    _rest = [_script, *_parts[3:]]
+                elif len(_parts) >= 2 and (_parts[1].endswith(".py") or Path(_parts[1]).exists()):
+                    _rest = _parts[1:]
+                else:
+                    _rest = _parts
+                cmd = [_sys.executable, "-m", "cProfile", "-o", str(out_path), "-s", sort_by] + _rest
+            else:
+                target_path = Path(str(target))
+                if not target_path.exists() and (cwd is None or not (Path(cwd) / target_path).exists()):
+                    raise FileNotFoundError(f"profile target not found: {target}")
+                cmd = [_sys.executable, "-m", "cProfile", "-o", str(out_path), "-s", sort_by, str(target_path)] + [str(x) for x in args]
+            proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(cwd) if cwd else None)
+            if proc.returncode != 0:
+                ok = False
+                error = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:300]
+        top: list[dict[str, Any]] = []
+        if ok and out_path is not None and out_path.exists():
+            stats = pstats.Stats(str(out_path))
+            entries = []
+            for (filename, lineno, func), (cc, nc, tt, ct, _callers) in stats.stats.items():
+                entries.append({
+                    "func": func, "file": filename, "line": lineno,
+                    "calls": int(nc), "tottime_s": round(float(tt), 4), "cumtime_s": round(float(ct), 4),
+                })
+            if sort_by == "tottime":
+                entries.sort(key=lambda e: e["tottime_s"], reverse=True)
+            else:
+                entries.sort(key=lambda e: e["cumtime_s"], reverse=True)
+            total_ct = sum(e["cumtime_s"] for e in entries) or 1.0
+            for e in entries[:max(1, int(top_n))]:
+                e["pct_cum"] = round(e["cumtime_s"] / total_ct * 100.0, 1)
+                top.append(e)
+        wall = round(_time.perf_counter() - wall_started, 4)
+        cpu = round(max(0.0, _time.process_time() - cpu_started), 4)
+        cpus = None
+        try:
+            cpus = int(os.cpu_count()) if os.cpu_count() else None
+        except Exception:  # noqa: BLE001
+            cpus = None
+        ratio = round(cpu / wall, 3) if cpu and wall > 0 else None
+        return {
+            "ok": ok, "wall_s": wall, "cpu_s": cpu, "cpu_wall_ratio": ratio,
+            "host_cpus": cpus, "top_functions": top, **({"error": error} if error else {}),
+        }
+    except _subprocess.TimeoutExpired:
+        return {"ok": False, "wall_s": round(_time.perf_counter() - wall_started, 4), "cpu_s": None,
+                "cpu_wall_ratio": None, "host_cpus": None, "top_functions": [],
+                "error": f"timeout after {timeout_s}s"}
+    except Exception as err:  # noqa: BLE001
+        return {"ok": False, "wall_s": round(_time.perf_counter() - wall_started, 4), "cpu_s": None,
+                "cpu_wall_ratio": None, "host_cpus": None, "top_functions": [], "error": str(err)[:300]}
+    finally:
+        try:
+            if out_path is not None and out_path.exists():
+                out_path.unlink()
+        except OSError:
+            pass
+
+
+def _structure_snapshot(text: str, *, suffix: str = ".py") -> dict[str, Any]:
+    """Pure-stdlib AST structure snapshot for lineage comparison."""
+    raw = text or ""
+    out: dict[str, Any] = {
+        "lines": raw.count("\n") + (1 if raw and not raw.endswith("\n") else 0),
+        "bytes": len(raw.encode("utf-8", errors="replace")),
+    }
+    if suffix and suffix != ".py":
+        return out
+    try:
+        tree = ast.parse(raw)
+    except SyntaxError as err:
+        out["parse_error"] = str(err)[:120]
+        return out
+    imports: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name.split(".")[0]
+                if name and name not in imports:
+                    imports.append(name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            name = node.module.split(".")[0]
+            if name and name not in imports:
+                imports.append(name)
+    constants: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name.isupper() and len(constants) < 12:
+                val = node.value
+                if isinstance(val, ast.Constant) and isinstance(val.value, (int, float, bool, str)) or (isinstance(val, ast.Constant) and val.value is None):
+                    if isinstance(val.value, str) and len(val.value) > 24:
+                        continue
+                    constants[name] = repr(val.value)
+    symbols: list[dict[str, Any]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and len(symbols) < 24:
+            body_dump = ast.dump(node, include_attributes=False)
+            symbols.append({
+                "kind": "class" if isinstance(node, ast.ClassDef) else "def",
+                "name": node.name,
+                "sig": "(" + ", ".join(a.arg for a in node.args.args) + ")" if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else node.name,
+                "lines": [node.lineno, getattr(node, "end_lineno", node.lineno)],
+                "body_hash": hashlib.sha256(body_dump.encode("utf-8")).hexdigest()[:8],
+            })
+    out.update({"imports": imports, "constants": constants, "symbols": symbols})
+    return out
+
+
+def _compute_structure_delta(parent_struct: dict[str, Any] | None, cur_struct: dict[str, Any] | None,
+                             diff_added: int | None = None, diff_removed: int | None = None) -> dict[str, Any]:
+    """Domain-agnostic change classification: initial/constants_only/body_edit/structural_edit."""
+    cur = cur_struct if isinstance(cur_struct, dict) else {}
+    parent = parent_struct if isinstance(parent_struct, dict) else None
+    cur_syms = {str(s.get("name")): s for s in (cur.get("symbols") or []) if isinstance(s, dict)}
+    if not parent or not parent.get("symbols"):
+        return {"change_kind": "initial", "added_symbols": sorted(cur_syms), "removed_symbols": [],
+                "changed_symbols": [], "changed_constants": {}, "added_imports": list(cur.get("imports") or []),
+                "diff_added": diff_added, "diff_removed": diff_removed}
+    parent_syms = {str(s.get("name")): s for s in (parent.get("symbols") or []) if isinstance(s, dict)}
+    added = sorted(k for k in cur_syms if k not in parent_syms)
+    removed = sorted(k for k in parent_syms if k not in cur_syms)
+    changed = sorted(k for k in cur_syms if k in parent_syms and cur_syms[k].get("body_hash") != parent_syms[k].get("body_hash"))
+    pconst = parent.get("constants") or {}
+    cconst = cur.get("constants") or {}
+    changed_constants: dict[str, list[Any]] = {}
+    for key in sorted(set(pconst) | set(cconst)):
+        if pconst.get(key) != cconst.get(key):
+            changed_constants[key] = [pconst.get(key), cconst.get(key)]
+    pimports = set(parent.get("imports") or [])
+    added_imports = [i for i in (cur.get("imports") or []) if i not in pimports]
+    total_diff = int(diff_added or 0) + int(diff_removed or 0)
+    parent_lines = max(1, int(parent.get("lines") or 0))
+    if added or removed or added_imports or (len(changed) >= 2 and total_diff / parent_lines >= 0.25):
+        kind = "structural_edit"
+    elif not changed and not changed_constants:
+        kind = "body_edit"
+    elif not changed:
+        kind = "constants_only"
+    else:
+        kind = "body_edit"
+    return {"change_kind": kind, "added_symbols": added[:12], "removed_symbols": removed[:12],
+            "changed_symbols": changed[:12], "changed_constants": dict(list(changed_constants.items())[:8]),
+            "added_imports": added_imports[:12], "diff_added": diff_added, "diff_removed": diff_removed}
+
+
+def _sample_host_load() -> dict[str, Any]:
+    """Cross-platform host load sample (no third-party deps; Windows -> load_1m None)."""
+    out: dict[str, Any] = {"load_1m": None, "host_cpus": None}
+    try:
+        getload = getattr(os, "getloadavg", None)
+        if callable(getload):
+            try:
+                out["load_1m"] = round(float(getload()[0]), 3)
+            except Exception:  # noqa: BLE001
+                out["load_1m"] = None
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        cpus = os.cpu_count()
+        out["host_cpus"] = int(cpus) if cpus else None
+    except Exception:  # noqa: BLE001
+        out["host_cpus"] = None
+    return out
+
+
+def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
+              parse_fn: Any = None, hypothesis: str = "", artifact: str | None = None,
+              branch: str | None = None, lever_class: str | None = None,
+              auto_log: bool = True, verdict: str | None = None,
+              conclusion: str = "") -> dict[str, Any]:
+    """Repeat a benchmark target N times and summarize score/time statistics.
+
+    ``target`` is a callable, or a command ``list[str]`` / ``str``. Per-repeat
+    results are normalized to ``{"score": float, "elapsed_s": float, "cases": {...}}``:
+    int/float -> score; dict with "score" (+ optional "cases"); dict of
+    ``{case_id: number | {score, elapsed_s}}``. Subprocess stdout is parsed by
+    ``parse_fn`` when given, else as JSON (last line, then whole output).
+    Auto-logs to the local ledger (``source="local_agent"``) when ``auto_log``.
+    """
+    n = max(1, int(repeats or 1))
+    wall_started = _time.perf_counter()
+    cpu_started = _time.process_time()
+    if not isinstance(target, str):
+        try:
+            _inferred_artifact = getattr(target, "__code__", None)
+            if artifact is None and _inferred_artifact is not None:
+                artifact = _inferred_artifact.co_filename
+        except Exception:  # noqa: BLE001
+            pass
+    sampled = _sample_host_load()
+    if callable(target):
+        call_fn = lambda: target()  # noqa: E731
+        is_cmd = False
+    elif isinstance(target, (list, tuple)):
+        call_fn = lambda: _subprocess.run([str(x) for x in target], capture_output=True, text=True, timeout=timeout_s)  # noqa: E731
+        is_cmd = True
+    else:
+        call_fn = lambda: _subprocess.run([_sys.executable, str(target)], capture_output=True, text=True, timeout=timeout_s)  # noqa: E731
+        is_cmd = True
+
+    def _normalize(raw: Any, elapsed_s: float) -> dict[str, Any]:
+        score: float | None = None
+        cases: dict[str, Any] = {}
+        if isinstance(raw, bool):
+            raise ValueError("benchmark returned bool")
+        if isinstance(raw, (int, float)):
+            score = float(raw)
+        elif isinstance(raw, dict):
+            if "score" in raw and isinstance(raw["score"], (int, float)) and not isinstance(raw["score"], bool):
+                score = float(raw["score"])
+                cases = raw.get("cases") if isinstance(raw.get("cases"), dict) else {}
+            else:
+                cases = raw
+        else:
+            raise ValueError(f"unsupported benchmark result type: {type(raw).__name__}")
+        norm_cases: dict[str, dict[str, Any]] = {}
+        for key, val in cases.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                norm_cases[str(key)] = {"score": float(val), "elapsed_s": elapsed_s}
+            elif isinstance(val, dict):
+                norm_cases[str(key)] = {
+                    "score": float(val["score"]) if isinstance(val.get("score"), (int, float)) and not isinstance(val.get("score"), bool) else None,
+                    "elapsed_s": float(val.get("elapsed_s", val.get("elapsed", elapsed_s)) or 0.0) if isinstance(val.get("elapsed_s", val.get("elapsed", elapsed_s)), (int, float)) else elapsed_s,
+                }
+        return {"score": score, "elapsed_s": elapsed_s, "cases": norm_cases}
+
+    samples: list[dict[str, Any]] = []
+    sample_elapsed: list[float] = []
+    errors: list[str] = []
+    for _ in range(n):
+        t0 = _time.monotonic()
+        try:
+            raw = call_fn()
+            elapsed = _time.monotonic() - t0
+            if is_cmd:
+                if isinstance(raw, _subprocess.CompletedProcess):
+                    if raw.returncode != 0:
+                        raise RuntimeError((raw.stderr or raw.stdout or f"exit {raw.returncode}")[:300])
+                    out = (raw.stdout or "").strip()
+                    if parse_fn is not None:
+                        raw = parse_fn(out)
+                    else:
+                        try:
+                            raw = json.loads(out.splitlines()[-1]) if out else None
+                        except Exception:
+                            try:
+                                raw = json.loads(out)
+                            except Exception:
+                                raw = None
+                else:
+                    raw = parse_fn(raw) if parse_fn is not None else raw
+            samples.append(_normalize(raw, elapsed))
+            sample_elapsed.append(elapsed)
+        except _subprocess.TimeoutExpired:
+            errors.append(f"timeout after {timeout_s}s")
+        except Exception as err:  # noqa: BLE001
+            errors.append(str(err)[:200])
+    ok = not errors and bool(samples)
+    scores = [s["score"] for s in samples if s.get("score") is not None]
+    score_stats: dict[str, Any] = {}
+    if scores:
+        score_stats = {
+            "median": round(_statistics.median(scores), 6),
+            "min": min(scores), "max": max(scores),
+            "spread": round(max(scores) - min(scores), 6),
+            "stdev": round(_statistics.pstdev(scores), 6) if len(scores) > 1 else 0.0,
+        }
+    per_case: dict[str, list[dict[str, Any]]] = {}
+    for s in samples:
+        for key, val in (s.get("cases") or {}).items():
+            per_case.setdefault(key, []).append(val)
+    case_stats: dict[str, Any] = {}
+    total_case_time = sum(float(v.get("elapsed_s") or 0.0) for vals in per_case.values() for v in vals) or 1.0
+    for key, vals in per_case.items():
+        cs = [v["score"] for v in vals if v.get("score") is not None]
+        et = [float(v.get("elapsed_s") or 0.0) for v in vals]
+        entry: dict[str, Any] = {
+            "elapsed_median_s": round(_statistics.median(et), 4) if et else None,
+            "time_share_pct": round(sum(et) / total_case_time * 100.0, 1),
+        }
+        if cs:
+            entry.update({"median": round(_statistics.median(cs), 4), "spread": round(max(cs) - min(cs), 4),
+                          "min": min(cs), "max": max(cs)})
+        case_stats[key] = entry
+    scored_cases = [k for k, v in case_stats.items() if isinstance(v.get("median"), (int, float))]
+    worst = sorted(scored_cases, key=lambda k: (case_stats[k]["median"], -case_stats[k].get("spread", 0.0)))[:5]
+    slowest = sorted(case_stats.keys(), key=lambda k: -(case_stats[k].get("elapsed_median_s") or 0.0))[:5]
+    wall = round(_time.perf_counter() - wall_started, 4)
+    cpu = round(max(0.0, _time.process_time() - cpu_started), 4)
+    cpus = None
+    try:
+        cpus = int(os.cpu_count()) if os.cpu_count() else None
+    except Exception:  # noqa: BLE001
+        cpus = None
+    result: dict[str, Any] = {
+        "ok": ok, "repeats": n, "completed": len(samples),
+        "wall_s": wall, "cpu_s": cpu, "host_cpus": cpus,
+        "host_load": sampled,
+        "score_stats": score_stats,
+        "case_stats": case_stats, "worst_cases": worst, "slowest_cases": slowest,
+        "samples": [{"score": s["score"], "elapsed_s": round(s["elapsed_s"], 4)} for s in samples],
+        "errors": errors,
+    }
+    if not ok:
+        result["verdict"] = "invalid" if verdict is None else verdict
+    elif verdict is not None:
+        result["verdict"] = verdict
+    _error_tail = (errors[-1][:200] if errors else None)
+    metrics: dict[str, Any] = {
+        "repeats": n, "wall_s": wall,
+        "score_median": score_stats.get("median"), "spread": score_stats.get("spread"),
+        "host_load": sampled,
+        **({"errors": errors[:5]} if errors else {}),
+    }
+    if artifact is None:
+        try:
+            artifact = getattr(target, "__code__", None).co_filename
+        except Exception:  # noqa: BLE001
+            artifact = None
+    if artifact is None:
+        try:
+            artifact = os.environ.get("HARNESS_TARGET_FILE") or None
+        except Exception:  # noqa: BLE001
+            artifact = None
+    if artifact is None and branch:
+        artifact = branch
+    _structure_delta_best = None
+    if artifact:
+        try:
+            _resolved = _resolve_solution_ref(artifact)
+            _p = _resolved.get("_resolved_path") if isinstance(_resolved, dict) else None
+            _cur_path = (Path(artifact) if Path(artifact).is_absolute() else (_workspace_dir() / str(artifact))) if _p is None else (_workspace_dir() / str(_p))
+            if _cur_path.is_file():
+                _text = _cur_path.read_text(encoding="utf-8", errors="replace")
+                _snap = _structure_snapshot(_text)
+                _best_path = _solution_text("best")[0] if False else None
+                try:
+                    _best_sol = _resolve_solution_ref("best")
+                except Exception:  # noqa: BLE001
+                    _best_sol = None
+                _best_archive = _best_sol.get("archive_file") if isinstance(_best_sol, dict) else None
+                _best_path = (_workspace_dir() / str(_best_archive)) if _best_archive else None
+                _parent_snap = _structure_snapshot(_best_path.read_text(encoding="utf-8", errors="replace")) if _best_path is not None and _best_path.is_file() else None
+                _structure_delta_best = _compute_structure_delta(_parent_snap, _snap, None, None)
+        except Exception:  # noqa: BLE001 - best-effort enrichment only
+            _structure_delta_best = None
+    if _structure_delta_best is not None:
+        result["structure_delta_vs_best"] = _structure_delta_best
+        metrics["change_kind"] = _structure_delta_best.get("change_kind")
+    if auto_log:
+        try:
+            row = log_experiment(
+                hypothesis=hypothesis or "ctx.run_bench",
+                artifact=artifact or (target if isinstance(target, str) else None),
+                lever_class=lever_class,
+                metrics=metrics,
+                verdict=result.get("verdict") or ("inconclusive" if ok and not score_stats else ("improved" if ok and score_stats else "invalid")),
+                conclusion=conclusion or (f"ok={ok} median={score_stats.get('median')} spread={score_stats.get('spread')} wall={wall}s"
+                                          + (f" error={_error_tail}" if _error_tail else "")),
+                refuted=False,
+                next_step="",
+                branch=branch,
+                auto_logged=True,
+                bench={k: result[k] for k in ("repeats", "wall_s", "score_stats", "worst_cases", "slowest_cases",
+                                               "case_stats", "host_load", "structure_delta_vs_best") if k in result},
+            )
+            result["logged_experiment_id"] = row.get("experiment_id") if isinstance(row, dict) else None
+        except Exception as err:  # noqa: BLE001 - logging must not break the benchmark
+            result.setdefault("errors", []).append(f"log_experiment failed: {err}"[:200])
+    return result
 
 
 def help() -> str:  # noqa: A001 - intentional public helper name
@@ -512,5 +1261,13 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.refuted_directions(limit=10) -> list[dict]\n"
         "  ctx.artifact_digest(path=None) -> dict  # AST signatures/imports/constants/lines/sha12\n"
         "  ctx.run_health() -> dict  # eval/duplicate/no_sub/incomplete counters\n"
-        "  ctx.plateau_view() -> dict  # official streak + local counts + levers + branches"
+        "  ctx.plateau_view() -> dict  # official streak + local counts + levers + branches\n"
+        "  ctx.solutions(limit=None, valid_only=False) -> list[dict]  # official lineage\n"
+        "  ctx.solution_view(ref='best') / ctx.read_solution(ref='best') -> dict | str\n"
+        "  ctx.diff_solutions(a, b='best', mode='summary'|'symbols'|'unified', symbol=None, max_lines=200)\n"
+        "  ctx.extract_symbol(ref, symbol_name) -> str\n"
+        "  ctx.cost_gain_view() -> dict  # per_iter + edit_mix + anchors + spread/breakdown\n"
+        "  ctx.profile(target, ...) -> dict  # cProfile top functions (callable or command)\n"
+        "  ctx.run_bench(target, repeats=3, ...) -> dict  # median/spread + cases, auto-logs\n"
+        "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path"
     )

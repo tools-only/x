@@ -294,7 +294,7 @@ export class FrontierPiAdapter implements DomainAdapter {
     const anchors: Array<Record<string, any>> = Array.isArray(state.pareto_anchors) ? state.pareto_anchors : [];
     const fmtAnchor = (anchor: Record<string, any>) => ({
       ...anchor,
-      label: `it${anchor.iter}(sha=${anchor.sha}, score=${anchor.score}, eval=${anchor.eval_s}s, ${anchor.code_kb}KB)`,
+      label: `it${anchor.iter}(sha=${anchor.sha ?? anchor.sha8 ?? "?"}, score=${anchor.score}, eval=${anchor.eval_s ?? "?"}s, ${anchor.code_kb ?? "?"}KB)`,
     });
     const anchorShas = anchors.map(anchor => String(anchor.sha ?? "")).filter(sha => sha.length >= 7);
     const recentPrefixes = candidateIds.slice(-8).map(id => id.slice(0, 8));
@@ -305,21 +305,39 @@ export class FrontierPiAdapter implements DomainAdapter {
     const lateRows = valid.slice(-4);
     const lateGain = lateRows.length >= 2 ? Number((lateRows.at(-1)!.score - lateRows[0].score).toFixed(4)) : null;
     const fmtNum = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+    // Single structured source of truth: the dossier formats each row itself (formatLedgerRow).
+    // Legacy `trajectory_ledger` string lines are still parsed by buildCompactDossier when present,
+    // but we no longer duplicate the same data in both fields.
     brief.trajectory_rows = rows;
-    brief.trajectory_ledger = rows.map(row => {
-      const validFlag = row.valid === true;
-      const status = validFlag ? "valid" : (row.decision === "duplicate_submission" ? "dup" : "inv");
-      const score = fmtNum(row.score);
-      const delta = fmtNum(row.delta_best);
-      const evalS = fmtNum(row.eval_s);
-      const codeKb = typeof row.code_bytes === "number" ? (row.code_bytes / 1024).toFixed(1) : null;
-      const diff = row.diff_added !== undefined || row.diff_removed !== undefined
-        ? ` +${Number(row.diff_added ?? 0)}/-${Number(row.diff_removed ?? 0)}` : "";
-      const hyp = row.hypothesis ? ` | hyp:${String(row.hypothesis).slice(0, 80)}` : "";
-      return `it${row.iter} | ${row.parent ?? "-"} | ${row.sha8 ?? "-"} | ${status} | `
-        + `${score === null ? "-" : score}${delta === null ? "" : ` (${delta >= 0 ? "+" : ""}${delta})`} | `
-        + `${evalS === null ? "-" : `${evalS}s`} | ${codeKb === null ? "-" : `${codeKb}KB`}${diff}${hyp}`;
-    });
+    const solutions: Array<Record<string, any>> = Array.isArray(state.solutions)
+      ? state.solutions.map((sol: Record<string, any>) => ({
+          ...sol,
+          ...(typeof sol.archive_file === "string" && sol.archive_file
+            ? { archive_file: sol.archive_file.split(/[\\/]/).pop() }
+            : {}),
+        }))
+      : [];
+    const radar = state.radar_frontier && typeof state.radar_frontier === "object" ? state.radar_frontier as Record<string, any> : {};
+    const editMix = state.edit_mix && typeof state.edit_mix === "object" ? state.edit_mix : undefined;
+    const recentEvalBudget = rows
+      .filter(row => typeof row.eval_budget_pct === "number")
+      .slice(-4)
+      .map(row => ({
+        iter: row.iter,
+        eval_s: typeof row.eval_s === "number" ? row.eval_s : null,
+        budget_pct: row.eval_budget_pct,
+        host_load: row.eval_host_load ?? null,
+      }));
+    const costGainSummary = {
+      late_gain: lateGain,
+      latest_budget_pct: typeof radar.top_budget_pct === "number" ? radar.top_budget_pct : null,
+      headroom_s: typeof radar.headroom_s === "number" ? radar.headroom_s : null,
+      eval_s_trend: recentEvalBudget.map(item => item.eval_s),
+    };
+    const evidenceAndNoise = {
+      eval_host_load_recent: recentEvalBudget.slice(-2).map(item => item.host_load).filter(Boolean),
+      public_breakdown_summary: (solutions.slice(-1)[0]?.public_breakdown ?? undefined) ?? undefined,
+    };
     brief.search_topology = {
       pareto_anchors: anchors.map(fmtAnchor),
       branches_explored: state.branches_explored,
@@ -332,6 +350,10 @@ export class FrontierPiAdapter implements DomainAdapter {
       keep_draft_no_improve_streak: state.keep_draft_no_improve_streak,
       ...(state.plateau_keep_draft_released ? { plateau_keep_draft_released: true } : {}),
       ...(state.plateau_suppressed_by ? { plateau_suppressed_by: state.plateau_suppressed_by } : {}),
+      ...(editMix ? { edit_mix: editMix } : {}),
+      cost_gain_summary: costGainSummary,
+      evidence_and_noise: evidenceAndNoise,
+      radar_frontier: radar,
     };
     brief.control_valid_domains = {
       parentSelection: ["best", "diverse", "root", "keep_draft", "latest", ...shaPrefixes],
@@ -367,7 +389,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     branchesDir: resolve(config.workspace_root, "work"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.

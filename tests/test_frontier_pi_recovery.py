@@ -946,3 +946,157 @@ def test_slice4_state_snapshot_digest_inventory_run_health_and_budget(tmp_path):
     assert budget["remaining_units"] == 6
     assert budget["remaining_model_calls"] == 40
     assert budget["remaining_wall_s"] == 300
+
+
+def test_slice5a_snapshot_writes_solutions_edit_mix_radar(tmp_path):
+    """Function-only: state snapshot carries solutions[], edit_mix, radar_frontier."""
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    ws = tmp_path / "ws"
+    work = ws / "work"
+    archive = ws / ".archive"
+    for d in (work, archive):
+        d.mkdir(parents=True)
+    (work / "parallel_v2.py").write_text("def solve():\n    return 2\n", encoding="utf-8")
+    (ws / "init.py").write_text("def solve(): return 1\n", encoding="utf-8")
+    (archive / "last_draft_iter2.py").write_text("def solve(): return 99\n", encoding="utf-8")
+    (archive / "candidate_001.py").write_text("K = 1\ndef solve():\n    return K\n", encoding="utf-8")
+    (archive / "candidate_002.py").write_text("K = 2\ndef solve():\n    return K\n", encoding="utf-8")
+    (archive / "candidate_003.py").write_text("K = 2\ndef helper():\n    return 1\ndef solve():\n    return helper() + K\n", encoding="utf-8")
+
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=3,
+        plateau_switch_after=2,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=10,
+    )
+    src_rows = [
+        (1, "11111111abcdef", 1.0, 5.0, ".archive/candidate_001.py",
+         "K = 1\ndef solve():\n    return K\n"),
+        (2, "22222222abcdef", 2.0, 20.0, ".archive/candidate_002.py",
+         "K = 2\ndef solve():\n    return K\n"),
+        (3, "33333333abcdef", 3.0, 30.0, ".archive/candidate_003.py",
+         "K = 2\ndef helper():\n    return 1\ndef solve():\n    return helper() + K\n"),
+    ]
+    rows = []
+    prev_struct = pi_algorithm._structure_snapshot("def solve(): return 1\n")
+    for iteration, sha, score, elapsed, archive_file, code in src_rows:
+        cur_struct = pi_algorithm._structure_snapshot(code)
+        delta = pi_algorithm._structure_delta(prev_struct, cur_struct, 1, 1)
+        rows.append({
+            "iteration": iteration, "sha256": sha, "valid": True, "decision": "accepted",
+            "score": score, "relative_score": score,
+            "artifact_path": str(ws / archive_file),
+            "metrics": {"elapsed_s": elapsed, "cases": {"a": {"score": score}}},
+            "archive_file": archive_file,
+            "structure": cur_struct, "structure_delta": delta,
+            "code_bytes": len(code.encode("utf-8")),
+            "parent_iter": iteration - 1 if iteration > 1 else None,
+            "parent_score": {1: None, 2: 1.0, 3: 2.0}[iteration],
+            "parent": {1: None, 2: "11111111abcdef", 3: "22222222abcdef"}[iteration],
+        })
+        prev_struct = cur_struct
+    parent = {"parent": None, "requested": "best", "applied": "best", "candidate": "root"}
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = types.SimpleNamespace(algorithm={"eval_timeout_s": 60.0})
+    state_file = ws / ".frontier_state.json"
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="init.py", archive_dir=archive,
+        staged_files=["spec.md"], tracker=tracker, parent=parent, history_row=rows[-1],
+        history_rows=rows, iteration=4, iterations=10,
+        last_overwritten_draft="./.archive/last_draft_iter2.py",
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    assert any(b["path"] == "work/parallel_v2.py" for b in snap["workspace_branches"])
+    assert any(d["path"] == "./.archive/last_draft_iter2.py" for d in snap["draft_backups"])
+    assert snap["last_overwritten_draft"] == "./.archive/last_draft_iter2.py"
+    ad = snap["artifact_digest"]
+    assert ad["path"] == "init.py"
+    inv = snap["workspace_inventory"]
+    assert inv["work_branches"] == 1
+    assert inv["task_files"] == 0
+    assert inv["archive_files"] == 4
+    sols = snap.get("solutions") or []
+    assert [s.get("iter") for s in sols] == [1, 2, 3], sols
+    assert all(s.get("archive_file", "").startswith(".archive/") for s in sols)
+    kinds = {s.get("iter"): s.get("change_kind") for s in sols}
+    assert kinds[2] == "constants_only", kinds
+    assert kinds[3] == "structural_edit", kinds
+    assert all(isinstance(s.get("eval_budget_pct"), (int, float)) for s in sols)
+    assert next(s for s in sols if s["iter"] == 3)["gain_per_100s"] is not None
+    em = snap.get("edit_mix")
+    assert isinstance(em, dict) and em.get("total"), em
+    assert sum(em["total"].values()) == 3, em
+    assert sum(em["recent_4"].values()) == 3, em
+    radar = snap.get("radar_frontier")
+    assert isinstance(radar, dict) and radar
+    anchors = snap.get("pareto_anchors") or []
+    tags = [a.get("tag") for a in anchors if isinstance(a, dict) and a.get("tag")]
+    assert "fast_high" in tags or "compact_high" in tags or "distinct_branch" in tags, anchors
+    dumped = json.dumps(snap, ensure_ascii=False).lower()
+    for banned in ("workflow memo", "solver hint"):
+        assert banned not in dumped
+
+
+def test_slice5a_structure_snapshot_and_change_kind():
+    """Function-only: AST structure snapshot + four change_kind classification."""
+    s0 = pi_algorithm._structure_snapshot("def solve():\n    return 1\n")
+    assert s0["symbols"] and s0["symbols"][0]["name"] == "solve"
+
+    s1 = pi_algorithm._structure_snapshot("def solve():\n    return 2\n")
+    d_const = pi_algorithm._structure_delta(s0, s1, 0, 0)
+    assert d_const["change_kind"] == "body_edit", d_const
+
+    s2 = pi_algorithm._structure_snapshot("import os\nK = 2\ndef solve():\n    return K\n")
+    d_init = pi_algorithm._structure_delta(s0, s2, 1, 0)
+    assert d_init["change_kind"] == "structural_edit", d_init
+
+    s3 = pi_algorithm._structure_snapshot("import os\ndef solve():\n    return 3\n")
+    d_import = pi_algorithm._structure_delta(s0, s3, 1, 0)
+    assert d_import["change_kind"] == "structural_edit", d_import
+
+    d_init2 = pi_algorithm._structure_delta(None, s0, 1, 0)
+    assert d_init2["change_kind"] == "initial", d_init2
+    d_const2 = pi_algorithm._structure_delta(
+        s0, pi_algorithm._structure_snapshot("K = 1\ndef solve():\n    return K\n"), 0, 0
+    )
+    assert d_const2["change_kind"] in ("constants_only", "body_edit"), d_const2
+
+
+def test_slice5b_sample_host_load_and_public_breakdown():
+    """Function-only: sample_host_load returns numeric load/cpus; breakdown is bounded."""
+    hl = pi_algorithm._sample_host_load()
+    assert isinstance(hl, dict)
+    assert set(hl) == {"load_1m", "host_cpus"}, hl
+    assert hl["host_cpus"] is None or isinstance(hl["host_cpus"], int)
+    assert hl["load_1m"] is None or isinstance(hl["load_1m"], float)
+
+    raw = {
+        "metrics": {"cases": {f"case_{i}": {"score": i / 100} for i in range(50)}},
+        "artifacts": {"stdout": "x" * 9000, "traceback": "tb"},
+    }
+    pb = pi_algorithm._extract_public_breakdown(raw, raw["metrics"])
+    assert isinstance(pb, dict)
+    assert "stdout" not in pb and "traceback" not in pb
+    assert pb.get("truncated") is True or pb.get("cases") is not None
+    assert len(__import__("json").dumps(pb, ensure_ascii=False)) <= 4500
+
+
+def test_slice5b_ctx_profile_and_run_bench(tmp_path):
+    """Function-only: harness_ctx exposes ctx.profile() and ctx.run_bench()."""
+    src = Path(__file__).resolve().parents[1] / "packages" / "cognitive-harness" / "src" / "harness_ctx.py"
+    text = src.read_text(encoding="utf-8")
+    assert "def profile(" in text
+    assert "def run_bench(" in text
+    assert "cProfile" in text
+    assert "median" in text

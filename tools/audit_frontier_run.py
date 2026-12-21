@@ -1,0 +1,454 @@
+"""Offline, read-only adoption audit for a frontier-engineering run directory.
+
+Pure stdlib. Tolerant of missing / malformed inputs (a missing file is reported
+as null/0, never a crash). This script only reports facts parsed from the run's
+own artifacts; it makes no policy judgments and never writes to the run dir.
+
+Usage:
+    python tools/audit_frontier_run.py <run_dir> [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import statistics
+import sys
+from pathlib import Path
+from typing import Any
+
+# --------------------------------------------------------------------------- #
+# tolerant readers
+# --------------------------------------------------------------------------- #
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _summary_stats(values: list[float]) -> dict[str, Any]:
+    clean = [v for v in values if isinstance(v, (int, float))]
+    if not clean:
+        return {"count": 0, "min": None, "median": None, "max": None}
+    return {
+        "count": len(clean),
+        "min": round(min(clean), 6),
+        "median": round(float(statistics.median(clean)), 6),
+        "max": round(max(clean), 6),
+    }
+
+
+def _dist(keys: list[str], rows: list[dict[str, Any]], field: str) -> dict[str, int]:
+    out = {k: 0 for k in keys}
+    for row in rows:
+        raw = row.get(field)
+        key = str(raw) if raw is not None else "unknown"
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# artifact loading
+# --------------------------------------------------------------------------- #
+
+# method names we count from harness_ctx call sites (ctx.<method>( or
+# harness_ctx.<method>() or from harness_ctx import <method>).
+_CTX_METHODS = (
+    "solutions",
+    "diff_solutions",
+    "extract_symbol",
+    "run_bench",
+    "profile",
+    "log_experiment",
+    "solution_view",
+    "read_solution",
+)
+
+_HARNESS_CTX_IMPORT_RE = re.compile(
+    r"^\s*(?:import\s+harness_ctx|from\s+harness_ctx\s+import\b)", re.MULTILINE
+)
+
+_ARCHIVE_READ_RE = re.compile(r"\.archive/", re.IGNORECASE)
+
+
+def _ctx_call_counts(text: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for method in _CTX_METHODS:
+        # ctx.method( / harness_ctx.method( / context.method(
+        call = re.compile(rf"\b(?:ctx|harness_ctx|context)\.{method}\s*\(")
+        out[method] = len(call.findall(text))
+    return out
+
+
+def load_run(run_dir: Path) -> dict[str, Any]:
+    """Load all known run artifacts, tolerating absence/malformation."""
+    root = run_dir
+    history = _read_jsonl(root / "history.jsonl")
+    result = _read_json(root / "result.json")
+    state = _read_json(root / ".frontier_state.json")
+    ledger = _read_jsonl(root / "work" / "experiment_ledger.jsonl")
+    decisions = _read_jsonl(root / "orchestration-decisions.jsonl")
+    evidence = _read_jsonl(root / "process-evidence.jsonl")
+    if not evidence:
+        evidence = _read_jsonl(root / "events.jsonl")
+
+    # Collect every textual field worth scanning for harness_ctx adoption.
+    blob_parts: list[str] = []
+    for rows in (history, decisions, evidence):
+        for row in rows:
+            blob_parts.append(json.dumps(row, ensure_ascii=False))
+    work_dir = root / "work"
+    if work_dir.is_dir():
+        for path in work_dir.rglob("*.py"):
+            try:
+                blob_parts.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+    # Scan source files inside the run's work/ tree if present.
+    blob = "\n".join(blob_parts)
+
+    return {
+        "root": str(root),
+        "history": history,
+        "result": result if isinstance(result, dict) else {},
+        "state": state if isinstance(state, dict) else {},
+        "ledger": ledger,
+        "decisions": decisions,
+        "evidence": evidence,
+        "blob": blob,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# metric groups
+# --------------------------------------------------------------------------- #
+
+
+def audit_stability(run: dict[str, Any]) -> dict[str, Any]:
+    history = run["history"]
+    evidence = run["evidence"]
+    decisions = run["decisions"]
+
+    failed_model_calls = 0
+    shell_timeouts = 0
+    for row in evidence + history:
+        kind = str(row.get("type") or row.get("event") or row.get("kind") or "").lower()
+        status = str(row.get("status") or "").lower()
+        err = str(row.get("error") or "").lower()
+        if ("model" in kind or "llm" in kind or row.get("provider")) and (
+            "fail" in kind or "error" in kind or status in ("error", "failed", "timeout")
+        ):
+            failed_model_calls += 1
+        elif status in ("error", "failed") and "model" in kind:
+            failed_model_calls += 1
+        if ("shell" in kind or "command" in kind or row.get("shell")) and (
+            "timeout" in status or "timeout" in err or "timed out" in err
+        ):
+            shell_timeouts += 1
+    # timeout-ish history entries also count
+    for row in history:
+        if row.get("timeout") is True:
+            shell_timeouts += 1
+
+    incomplete_reviews = 0
+    for row in decisions:
+        if "review" in str(row.get("kind") or row.get("type") or "").lower() and (
+            row.get("complete") is False
+            or str(row.get("status") or "").lower() in ("incomplete", "partial", "timeout")
+            or row.get("incomplete") is True
+        ):
+            incomplete_reviews += 1
+    for row in run["state"].get("incomplete_reviews", []) if isinstance(run["state"].get("incomplete_reviews"), list) else []:
+        incomplete_reviews += 1
+    for row in history:
+        if row.get("incomplete_review") is True or row.get("review_incomplete") is True:
+            incomplete_reviews += 1
+
+    same_track_continuations = 0
+    for row in decisions:
+        if "continuation" in str(row.get("kind") or row.get("type") or "").lower() or row.get("continuation"):
+            same_track_continuations += 1
+    for row in history:
+        if row.get("continuation") or row.get("track_continuation"):
+            same_track_continuations += 1
+
+    keep_draft_releases = 0
+    for row in decisions:
+        if "release" in str(row.get("kind") or row.get("type") or "").lower() and (
+            "keep_draft" in json.dumps(row, ensure_ascii=False).lower()
+        ):
+            keep_draft_releases += 1
+    for row in run["state"].get("releases", []) if isinstance(run["state"].get("releases"), list) else []:
+        if "keep_draft" in json.dumps(row, ensure_ascii=False).lower():
+            keep_draft_releases += 1
+
+    return {
+        "failed_model_calls": failed_model_calls,
+        "shell_timeouts": shell_timeouts,
+        "incomplete_reviews": incomplete_reviews,
+        "same_track_continuations": same_track_continuations,
+        "keep_draft_releases": keep_draft_releases,
+    }
+
+
+def _as_text(value: Any) -> str:
+    """Decode JSON-escaped strings inside already-serialized rows so that
+    call-site regexes see real newlines/backslashes."""
+    return str(value).replace("\\\\", "\\").replace("\\n", "\n").replace("\\t", "\t")
+
+
+def audit_adoption(run: dict[str, Any]) -> dict[str, Any]:
+    blob = run["blob"]
+    text = _as_text(blob)
+    import_count = len(_HARNESS_CTX_IMPORT_RE.findall(text))
+    method_counts = _ctx_call_counts(text)
+    archive_reads = len(_ARCHIVE_READ_RE.findall(text))
+
+    ledger = run["ledger"]
+    auto_logged = sum(1 for row in ledger if row.get("auto_logged") is True)
+    manual = len(ledger) - auto_logged
+
+    # review_pin_adherence: proportion of solutions rows carrying a pin ref
+    # (archive_file/pin/sha) when reviews cite a solution.
+    reviews = [row for row in run["decisions"] if "review" in str(row.get("kind") or row.get("type") or "").lower()]
+    cited = [row for row in reviews if any(k in row for k in ("solution_ref", "pin", "archive_file", "sha"))]
+    review_pin_adherence = (len(cited) / len(reviews)) if reviews else None
+
+    return {
+        "harness_ctx_imports": import_count,
+        "method_calls": method_counts,
+        "archive_reads": archive_reads,
+        "local_ledger_rows": {"total": len(ledger), "auto_logged": auto_logged, "manual": manual},
+        "review_pin_adherence": round(review_pin_adherence, 6) if review_pin_adherence is not None else None,
+    }
+
+
+def audit_structure(run: dict[str, Any]) -> dict[str, Any]:
+    state = run["state"]
+    solutions = state.get("solutions") if isinstance(state.get("solutions"), list) else []
+    valid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is True)
+    invalid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is False)
+    dup = sum(1 for s in solutions if isinstance(s, dict) and s.get("duplicate") is True)
+    change_kind = _dist(["initial", "constants_only", "body_edit", "structural_edit"], [s for s in solutions if isinstance(s, dict)], "change_kind")
+    budgets = [b for b in (_as_float(s.get("eval_budget_pct")) for s in solutions if isinstance(s, dict)) if b is not None]
+    anchors = state.get("pareto_anchors") if isinstance(state.get("pareto_anchors"), list) else []
+    if not anchors:
+        radar = state.get("radar_frontier")
+        if isinstance(radar, dict) and isinstance(radar.get("anchors"), list):
+            anchors = radar["anchors"]
+    host_load = state.get("host_load") if isinstance(state.get("host_load"), dict) else None
+    if host_load is None:
+        host_rows = [row.get("eval_host_load") for row in run["history"] if isinstance(row.get("eval_host_load"), dict)]
+        host_load = {"samples": len(host_rows), "last": host_rows[-1] if host_rows else None}
+    return {
+        "official_submissions": {"valid": valid, "invalid": invalid, "duplicate": dup, "total": len(solutions)},
+        "change_kind_distribution": change_kind,
+        "eval_budget_pct": _summary_stats(budgets),
+        "pareto_anchor_count": len(anchors),
+        "host_load": host_load,
+    }
+
+
+def _review_after_gains(run: dict[str, Any]) -> list[float]:
+    history = run["history"]
+    gains: list[float] = []
+    review_active = False
+    prev: float | None = None
+    for row in history:
+        kind = str(row.get("type") or row.get("event") or row.get("kind") or "").lower()
+        if "review" in kind:
+            review_active = True
+        score = _as_float(row.get("score"))
+        if review_active and score is not None:
+            if prev is not None and score > prev:
+                gains.append(score - prev)
+            prev = score
+    return gains
+
+
+def audit_outcome(run: dict[str, Any]) -> dict[str, Any]:
+    result = run["result"]
+    history = run["history"]
+    state = run["state"]
+
+    scores: list[float] = []
+    for row in history:
+        score = _as_float(row.get("score"))
+        if score is not None:
+            scores.append(score)
+    if not scores:
+        for key in ("initial_score", "top_score", "best_score", "score"):
+            val = _as_float(result.get(key))
+            if val is not None:
+                scores.append(val)
+    initial = _as_float(result.get("initial_score"))
+    top = _as_float(result.get("top_score"))
+    if initial is None and scores:
+        initial = scores[0]
+    if top is None and scores:
+        top = max(scores)
+    total_gain = (top - initial) if (initial is not None and top is not None) else None
+    post_review = _review_after_gains(run)
+
+    eval_s = 0.0
+    for row in history:
+        val = _as_float(row.get("eval_s"))
+        if val is not None:
+            eval_s += val
+    if eval_s == 0.0:
+        for s in state.get("solutions", []) if isinstance(state.get("solutions"), list) else []:
+            if isinstance(s, dict):
+                eval_s += _as_float(s.get("eval_s")) or 0.0
+    wall = _as_float(result.get("wall_s"))
+    if wall is None:
+        wall = _as_float(state.get("wall_s"))
+
+    return {
+        "initial_score": initial,
+        "top_score": top,
+        "total_gain": total_gain,
+        "post_review_gain": {
+            "count": len(post_review),
+            "values": [round(g, 6) for g in post_review],
+            "median": round(float(statistics.median(post_review)), 6) if post_review else None,
+        },
+        "total_eval_s": round(eval_s, 6),
+        "wall_s": wall,
+    }
+
+
+def audit_run(run_dir: Path) -> dict[str, Any]:
+    run = load_run(Path(run_dir))
+    return {
+        "run_dir": run["root"],
+        "artifacts_present": {
+            "history.jsonl": (Path(run_dir) / "history.jsonl").is_file(),
+            "result.json": (Path(run_dir) / "result.json").is_file(),
+            ".frontier_state.json": (Path(run_dir) / ".frontier_state.json").is_file(),
+            "work/experiment_ledger.jsonl": (Path(run_dir) / "work" / "experiment_ledger.jsonl").is_file(),
+            "orchestration-decisions.jsonl": (Path(run_dir) / "orchestration-decisions.jsonl").is_file(),
+            "process-evidence.jsonl": (Path(run_dir) / "process-evidence.jsonl").is_file(),
+        },
+        "stability": audit_stability(run),
+        "adoption": audit_adoption(run),
+        "structure": audit_structure(run),
+        "outcome": audit_outcome(run),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+def _format_text(report: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append(f"Frontier run audit: {report['run_dir']}")
+    present = report.get("artifacts_present", {})
+    lines.append("artifacts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in present.items()))
+    st = report["stability"]
+    lines.append("")
+    lines.append("[Stability]")
+    for k in ("failed_model_calls", "shell_timeouts", "incomplete_reviews", "same_track_continuations", "keep_draft_releases"):
+        lines.append(f"  {k}: {st.get(k)}")
+    ad = report["adoption"]
+    lines.append("")
+    lines.append("[Adoption]")
+    lines.append(f"  harness_ctx imports: {ad.get('harness_ctx_imports')}")
+    lines.append("  method calls: " + ", ".join(f"{k}={v}" for k, v in ad.get("method_calls", {}).items()))
+    lines.append(f"  .archive/ reads: {ad.get('archive_reads')}")
+    lr = ad.get("local_ledger_rows", {})
+    lines.append(f"  local_ledger_rows: total={lr.get('total')} auto_logged={lr.get('auto_logged')} manual={lr.get('manual')}")
+    lines.append(f"  review_pin_adherence: {ad.get('review_pin_adherence')}")
+    sc = report["structure"]
+    lines.append("")
+    lines.append("[Structure & Search]")
+    sub = sc.get("official_submissions", {})
+    lines.append(f"  official_submissions: valid={sub.get('valid')} invalid={sub.get('invalid')} duplicate={sub.get('duplicate')} total={sub.get('total')}")
+    lines.append("  change_kind: " + ", ".join(f"{k}={v}" for k, v in sc.get("change_kind_distribution", {}).items()))
+    b = sc.get("eval_budget_pct", {})
+    lines.append(f"  eval_budget_pct: min={b.get('min')} median={b.get('median')} max={b.get('max')}")
+    lines.append(f"  pareto_anchors: {sc.get('pareto_anchor_count')}")
+    lines.append(f"  host_load: {json.dumps(sc.get('host_load'), ensure_ascii=False)}")
+    oc = report["outcome"]
+    lines.append("")
+    lines.append("[Outcome & Efficiency]")
+    lines.append(f"  initial_score: {oc.get('initial_score')}")
+    lines.append(f"  top_score: {oc.get('top_score')}")
+    lines.append(f"  total_gain: {oc.get('total_gain')}")
+    pr = oc.get("post_review_gain", {})
+    lines.append(f"  post_review_gain: count={pr.get('count')} median={pr.get('median')} values={pr.get('values')}")
+    lines.append(f"  total_eval_s: {oc.get('total_eval_s')}")
+    lines.append(f"  wall_s: {oc.get('wall_s')}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline adoption audit for a frontier-engineering run directory (read-only).")
+    parser.add_argument("run_dir", help="Path to the run directory to audit")
+    parser.add_argument("--json", action="store_true", help="Emit the report as JSON")
+    args = parser.parse_args(argv)
+
+    run_dir = Path(args.run_dir)
+    if not run_dir.is_dir():
+        print(f"error: run directory not found: {run_dir}", file=sys.stderr)
+        return 2
+    report = audit_run(run_dir)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(_format_text(report))
+    # exit code non-zero only on usage/IO errors; missing files are tolerated
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
