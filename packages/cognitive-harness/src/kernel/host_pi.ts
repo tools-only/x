@@ -2066,10 +2066,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     pushUnique(plan.prompts, stepOpts.prompts);
                     pushUnique(plan.memories, stepOpts.memories);
                     if (typeof stepOpts.instruction === "string" && stepOpts.instruction.trim()) {
-                      plan.instructions.push(stepOpts.instruction.trim().slice(0, 400));
+                      plan.instructions.push(stepOpts.instruction.trim());
                     }
                     if (stepOpts.feedback !== undefined) {
-                      plan.instructions.push(`feedback: ${JSON.stringify(stepOpts.feedback).slice(0, 300)}`);
+                      plan.instructions.push(`feedback: ${JSON.stringify(stepOpts.feedback)}`);
                     }
                     return { ok: true, value: { staged: true } };
                   },

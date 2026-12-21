@@ -800,3 +800,8 @@ fast37预定独立先导：只将fast36的任务tier改为compositional，同see
 fast35/36进程已消失且均无terminal-state.json，不伪造正常收尾，不恢复或覆盖旧Session。fast35保留7次提交、104准入、最后1在途；fast36保留1次提交、19准入、最后0在途；这些为最后采样而非完整账单。中断原因未知。fast35已确认技能v3条件丢失和后继正文未交付；fast36只观察到服务工具修订，尚未触及技能条件修订验收。均无三贡献闭环证据。
 fast37使用既定source/runtime44：主7a0f90d/Linux6286bad40b82e8e4ac5303a0d48d1efc83e169a2，manifest760d43cbed0a2b06209138632b835f33eeefcc9ae72d17037705576471949162。19:18:03+08冻结、19:58:03截止；compositional、4题×3轮、200请求2400秒，AZ glm-5.3-flash low，空方法初始化，真实运行启动，尚未验收。
 补充开发测量：固定通用三次多项式及三角基在六个hard实例的公开验证NMSE有4个低于1e-4；compositional六个均高于1e-4（0.00208–0.202）。完整脚本及数据在experiments/v015/task-selection/compositional_probe.py和compositional-probe.json。它只说明一个固定基的适用性差异，不是Agent自主性、普遍难度或隐藏泛化证明；没有据此挑选种子或删除实例。
+
+### fast37运行中：Workflow交付契约修复
+代码检查发现solveStep的step instruction被静默截为400字符，结构化feedback的JSON被截为300字符，尾部条件和字段可丢失。删除这两处静默截断，保留执行、权限、生命周期和原生提交路径。该修改实施前未预登记，现作为代码契约修复记录，不冒充fast37真实调用暴露或预注册行为实验。fast37尚无Workflow，不能以此解释零采用。
+针对性测试node --experimental-transform-types --test --test-concurrency=1 tests/kernel_workflow_use_tracking.test.ts：10/10通过，17.876秒。新增真实Host发布到before_agent_start检查完整长指令与反馈末字段；仅功能/接线证据。git diff --check通过。真实效果未验证，不热改source/runtime44。
+fast37阶段观察：前三有效提交同题NMSE 2.3878940809180792e-5；boundary6策略根据实际工具记录识别同题重复及未执行完整playbook，驳回提交自述的跨题验证。技能/记忆发布不算solveStep采用；第二题已有固定基不足，尚无独立consult或完整方法闭环。保留全部分母，继续至冻结停止条件。

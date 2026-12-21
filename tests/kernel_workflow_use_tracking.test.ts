@@ -402,6 +402,24 @@ test("B: preparation, execution, settlement, feedback and exit stay linked to on
   assert.ok(tools.has("submit_candidate"));
 });
 
+test("workflow instructions and structured feedback reach TASK without silent truncation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workflow-delivery-"));
+  const { tools, hooks, commands } = makeHost({ root });
+  const instruction = "context ".repeat(70) + "TAIL: retain the alternative branch";
+  const feedback = { observations: "evidence ".repeat(55), verdict: "unknown", counterexample: "preserve this final field" };
+  const published = await tools.get("reflect_component").execute("publish", {
+    op: "define", kind: "orchestration", name: "complete_delivery",
+    body: `// workflow-ts-v1\nexport async function solveStep(ctx) { await ctx.step(${JSON.stringify({ instruction, feedback })}); }`,
+  });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { iteration: 1 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+  const delivered = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
+  assert.ok(delivered.systemPrompt.includes(`instruction: ${instruction}`));
+  assert.ok(delivered.systemPrompt.includes(`feedback: ${JSON.stringify(feedback)}`));
+  assert.equal(processEvents(root).filter(event => event.type === "workflow_solve_step").length, 1);
+});
+
 test("workflow feedback does not borrow a prior unit's outcome for the same version", async () => {
   const root = mkdtempSync(join(tmpdir(), "workflow-attribution-"));
   const ws = join(root, "ws");
