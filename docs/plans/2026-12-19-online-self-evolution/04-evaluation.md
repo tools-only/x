@@ -821,3 +821,12 @@ fast39使用source/runtime46，主4633ccb/Linux2387f553，只增加嵌套返回�
 ### fast38实际请求暴露的控制契约缺口
 核对boundary4/6/10策略实际请求：control_surface仅wired_keys和review_policy，没有valid_domains；V015的reviewBrief仅返回portfolio，而Frontier提供合法选项。七次root不证明此遗漏导致零选择。局部补齐既有parentSelection合法模式及当前候选ID、unitTurnBudget有效1至48范围，不新增控制、强制分配或研究动作。输出进入既有策略审阅control_surface，替代猜参数及失败重试；每轮按当前portfolio刷新，换题不保留旧ID。预测为真实请求准确交付可执行选项；动态采用仍单独验收。fast39快照不改。
 控制域交付检查：真实Pi+脚本provider test_same_instance_rounds_real_pi 1/1通过，4.16秒，独立runtime-control-check-47。首次使用旧runtime46复现缺少valid_domains；另一次启动cwd指向旧工作树导致Python导入旧代理，固定cwd后通过。未修改fast39快照。功能接线通过，真实采用待验。
+
+### fast39运行观察与fast40预定检查（2026-12-21）
+fast39前三提交中action-2无效（unknown variable or parameter），不能将其拟合自述算成功；action-1/action-3公开NMSE为3.886209459493827e-5和2.493346693408703e-5。boundary2/4工程审阅及boundary4策略实际请求均暴露consult；当前零研究不能归因于入口缺失。已有工具修订不等于稳定复用：input7的call_f211defe751c47e296a638ef漏传feature_exprs，读工具v3后call_a8c8143a8d5942529e160904又因工具内部log未定义失败，随后转回内联搜索。保留Agent自身接口/实现错误，不由开发者改它的运行中组件并追认自主修订。快照46保持不变；本段为过程观察，终态另记。
+
+fast40将使用已准备的source/runtime47，主48fb6486165e57c38480b56b40bb0c0e609f43d6，Linux26c7e5e18a657784de7dbc69e98cdea35e6b945c。只改变既有控制合法域的投影；保持compositional/seed73418/4题×3轮、AZ glm-5.3-flash low、200请求/2400秒、空方法初始化与原诊断调度。串行启动，冻结前不占用有效运行窗口。首先核查实际策略请求，再核查Agent的显式控制发布、后继消费和候选谱系；字段送达而无采用时，判“契约交付通过、行为假设未获支持”，不能追加同协议随机重跑来挑成功。独立研究、可执行诊断分支、反馈后的实质修订再执行仍为三贡献闭环必要证据，全部在同Session验收。仍是S诊断，不宣称普通U自主性或净收益。
+
+fast39终态：task_4等待Pi超时，单调2281.516秒，93准入/1在途完成未知；3提交中2有效、1无效，四次父代调度全root，action-2/action-3声明继承action-1。无consult/solveStep，三贡献完整链未通过。公开响应统计至少7次上游502，包含RemoteDisconnected和TimeoutError；不能将耗时全归因于方法。有效action-1/action-3隐藏IID NMSE为3.906404456415278e-5/2.876620082012747e-5，OOD为0.022602561598533216/0.06089257198621479；公开改进不代表分布外改进。三次完成TASK合计31请求，剩余62含审阅、未完TASK及在途，不能算成纯审阅。工具发布/修订有证，但后继跨题调用失败并转回内联，完整采用与净收益未通过/未验证。美元未知。原始证据/opt/v015/fast-diagnostic-39/runs/S，audit已生成；不拼接其他Session。
+
+fast40冻结manifest aabb9f10a52fea173fd1921d61fd37bcb1469fc8ef678a8eef4dda2ae744690d，2026-12-21 21:19:32+08至21:59:32，review截止22:04:32。真实运行已启动，未验收。Goal服务当前读取仍为历史blocked且保留旧USD200目标，不能用update接口恢复/改目标；本地Goal按用户最新金额豁免和持续执行指示推进，未宣称服务恢复或总目标完成。
