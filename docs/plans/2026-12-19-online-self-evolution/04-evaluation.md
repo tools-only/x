@@ -805,3 +805,8 @@ fast37使用既定source/runtime44：主7a0f90d/Linux6286bad40b82e8e4ac5303a0d48
 代码检查发现solveStep的step instruction被静默截为400字符，结构化feedback的JSON被截为300字符，尾部条件和字段可丢失。删除这两处静默截断，保留执行、权限、生命周期和原生提交路径。该修改实施前未预登记，现作为代码契约修复记录，不冒充fast37真实调用暴露或预注册行为实验。fast37尚无Workflow，不能以此解释零采用。
 针对性测试node --experimental-transform-types --test --test-concurrency=1 tests/kernel_workflow_use_tracking.test.ts：10/10通过，17.876秒。新增真实Host发布到before_agent_start检查完整长指令与反馈末字段；仅功能/接线证据。git diff --check通过。真实效果未验证，不热改source/runtime44。
 fast37阶段观察：前三有效提交同题NMSE 2.3878940809180792e-5；boundary6策略根据实际工具记录识别同题重复及未执行完整playbook，驳回提交自述的跨题验证。技能/记忆发布不算solveStep采用；第二题已有固定基不足，尚无独立consult或完整方法闭环。保留全部分母，继续至冻结停止条件。
+
+### fast37终态与累计方法负担审阅假设
+fast37 task_7 timeout，2310.944秒，108准入/1在途未知，6有效提交。前3轮NMSE 2.3878940809180792e-5，后3轮依次0.0005131922247894135、3.0634866997126556e-5、同值。TASK六轮69请求，其他39含审阅及未完轮。parentSelection七次root；4次声明继承，不证明动态分支分配。无consult/solveStep；未闭环，净收益未验证，费用未知。原始产物/opt/v015/fast-diagnostic-37/runs/S及audit。
+boundary12依据末轮重复提交称复用健康、无重复计算需工具，但第二题前两轮24+20请求/1053秒均为内联搜索调试；审阅事实已可见，不能再归因为字段未送达。下一窄假设：审阅应评估方法累计创建/执行/调试成本和剩余机会，末轮缓存不足以代表整个方法的复用质量。只调整V015审阅指导的评价范围，不要求研究/组件/版本数量，不提供求解方法。预测可观察到依据累计轨迹的保留或修改理由；即使理由改善但仍零研究/Workflow，三贡献仍未通过。
+fast38采用此指导与已验证的完整step交付契约557fad2，保持任务/seed/模型/low/4题三轮/200请求2400秒/空方法初始化，明确两项共同进入快照，不作因果收益对照。合理不使用和失败全部保留；不热改旧Session。
