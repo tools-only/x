@@ -813,3 +813,7 @@ fast38采用此指导与已验证的完整step交付契约557fad2，保持任务
 fast38冻结manifest f926d92f9716f67c18a3d8cd6edda25b437c2788d561167b819b38795557f97a，source/runtime45，主a05a836/Linux9412aef653c0d87025b83c36dc61eb534eb08d20；19:59:32+08至20:39:32，review20:44:32。真实AZ glm-5.3-flash low。首轮工程已发布sr_search v1，第二轮记录工具调用后保留既有解；这仍是同题试用，不能用审阅自述40秒对180秒宣称方法净收益。独立研究、solveStep、动态分支分配及修订复用待核查。
 fast38实施前记录：input9/call_ff124dd34fa6454db32d46bb四次sr_evaluate返回valid:false，但invocations只有ok:true和source hash。ok表示函数正常返回；未打印时缺乏应用回执。下一修复保持ok语义，逐次记录有界JSON返回文本及显式截断信息，两种审阅均展示，不自动裁决语义成功。检查未打印、false返回、异常、重复和长结果。快照45不热改；行为收益未验证。
 内嵌回执修复检查：node --experimental-transform-types --test --test-concurrency=1 tests/workspace_tool_bridge.test.ts tests/kernel_workflow_feedback_budget.test.ts，35通过/2环境跳过，3.81秒。长结果检查改为发布后下一cell调用后通过。结果最多4000字符，明确总长度和截断，不改变原返回值；旧数据结果未知。真实采用未验。
+
+### fast38终态与fast39复核
+fast38在adapt_7等待Pi RPC超时，2342.310秒，119准入/1在途未知，7次有效提交；TASK已完成83请求。七次parentSelection均root，仅action-2声明继承action-1。无consult/solveStep，完整链未通过，净收益未验证，美元未知。原始产物/opt/v015/fast-diagnostic-38/runs/S及audit。boundary12将sr_evaluate used=79/errors=0当作应用成功，但实际返回包含拟合评价上限失败；boundary10也存在将发布前计算称为重复已发布工具的时序误判。
+fast39使用source/runtime46，主4633ccb/Linux2387f553，只增加嵌套返回事实，保持fast38任务、模型、seed、预算、调度和空方法初始化。窄预测为两轨审阅可见应用失败；研究、编排和修订仍由Agent选择，三贡献标准不变。仍为S诊断，不算普通U或净收益对照。
