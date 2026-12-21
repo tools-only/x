@@ -845,3 +845,9 @@ fast41 boundary4策略实际请求已含parentSelection合法域和unitTurnBudge
 下一窄修复（实施前）：复用pass1_handoff加入当前boundary、已结算input序号和未发生后继TASK的事实，并明确本次提议尚未在TASK试用。去掉把交接提议当已执行试验的歧义，不增加审批/模型轮/强制采用，不代Agent判定科学结论。原有publication_sequence保留；预测为后继审阅将发布前行为与发布后反证分开。功能检查验证真实Host双轨交接；新快照验证模型是否正确使用，误判仍发生则不宣称修复有效。fast41不热改。
 
 交接时序修复功能检查：host_pi_codeact完整38/38通过（26.24秒），覆盖双轨boundary16/input15与零中间TASK事实及原有consult、Workflow、组件生命周期行为。没有增加模型轮；真实语义采用待新快照，不能凭测试判有效。
+
+### fast41终态与fast42时序交接复核
+fast41在adapt_4耗尽墙钟，2347.521秒，101准入，终态1在途完成未知（随后代理释放为0不证明完整响应）。四次有效提交，TASK合计62请求；第二题首轮930.569秒/27请求，公开NMSE0.06018，隐藏IID0.06449/OOD0.34919。四次父代选择均root，无consult/solveStep。boundary8工程发布工具修订，但无后继TASK再使用，不能计修订闭环；三贡献未通过，净收益未验证，金额未知。原始产物/opt/v015/fast-diagnostic-41/runs/S及audit。
+fast42预定单因素：7ebdf34的pass1_handoff时序事实；source/runtime49，Linux b1ff1298636d10198667cda4e6c34040723dc6d0。保持同任务、seed、模型/low、空方法、200请求/2400秒和S诊断调度。先核查实际策略请求含发布boundary/已结算input/零中间TASK，再检查语义是否仍误把发布前证据当新版试用。该修复不解释全部零研究/Workflow现象；若时序判读改善但三贡献仍缺，保留此反例，不宣称目标完成。
+fast42冻结manifest bb7cc9e192c9ef5b5b2cde74db8183c9f261d633f7cad797956c82b01ae21008，22:08:39+08至22:48:39，review截止22:53:39；真实请求已准入。相关B/C研究通信、D认知连续性待办保持开放，此轮时序修复不构成其完成。
+fast42环境中断：22:12至22:14检查发现launcher、runner、Pi均无存活进程，terminal-state.json缺失；残留预算8准入、1在途未知，零提交、零审阅。journal出现服务启动及clock change，终止原因未确定。只读audit已生成，原始快照保留。时序修复的真实行为验证未发生，不把残留running当活跃状态，不声称完整链、自主采用或净收益。
