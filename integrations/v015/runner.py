@@ -88,6 +88,23 @@ def select_candidate_parent(portfolio: dict, selection: str):
             'scope':'Starting material only; submission parent_id and semantic adoption remain Agent decisions.'}
 
 
+def candidate_progress(records: list[dict], instance_id: str, metrics: dict):
+    prior=[row for row in records if row['instance_id']==instance_id]
+    valid=[row for row in prior if row['metrics'].get('valid') is True and row['metrics'].get('nmse') is not None]
+    if not valid:
+        return {'progress_comparable':False,'no_progress_streak':0}
+    best=min(valid,key=lambda row:row['metrics']['nmse'])
+    improved=metrics.get('valid') is True and metrics.get('nmse') is not None and metrics['nmse']<best['metrics']['nmse']
+    streak=0
+    for row in reversed(prior):
+        if not row.get('progress_comparable') or row.get('improved') is True:
+            break
+        streak+=1
+    return {'progress_comparable':True,'improved':improved,'no_progress_streak':0 if improved else streak+1,
+            'progress_reference':{'instance_id':instance_id,'candidate_id':best['candidate_id'],
+                                  'nmse':best['metrics']['nmse'],'scope':'Best prior valid public NMSE in this instance; not an exploration-value verdict.'}}
+
+
 def run_session(manifest_path:Path, manifest:dict):
     schedule=evolution_schedule(manifest)
     rounds=manifest.get('rounds_per_instance',1)
@@ -234,6 +251,7 @@ def run_session(manifest_path:Path, manifest:dict):
                 append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
             details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
+            receipt.update(candidate_progress(records,instance['id'],metrics))
             if decision is not None: receipt['hypothesis']=decision
             receipt['task_execution']=task_execution
             row={**receipt,'candidate':candidate,'decision':decision,'instance_id':instance['id'],'model_calls':proxy.calls,

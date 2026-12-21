@@ -3,6 +3,22 @@ from integrations.v015.runner import evolution_schedule
 from integrations.v015.runner import submission_parts
 from integrations.v015.runner import candidate_portfolio
 from integrations.v015.runner import select_candidate_parent
+from integrations.v015.runner import candidate_progress
+
+
+def test_progress_uses_same_instance_best_and_resets_between_problems():
+    rows=[]
+    for name,error,expected in [('a',1,(False,0)),('a',1,(True,1)),('a',2,(True,2)),
+                                ('a',0.5,(True,0)),('b',10,(False,0)),('b',9,(True,0))]:
+        metrics={'valid':True,'nmse':error}
+        progress=candidate_progress(rows,name,metrics)
+        assert (progress['progress_comparable'],progress['no_progress_streak'])==expected
+        rows.append(dict(instance_id=name,candidate_id=str(len(rows)),metrics=metrics,**progress))
+    assert candidate_progress(rows,'b',{'valid':False,'nmse':None})['no_progress_streak']==1
+    assert candidate_progress(rows,'b',{'valid':True,'nmse':None})['improved'] is False
+    assert candidate_progress([dict(instance_id='c',metrics={'valid':False,'nmse':None})],
+                              'c',{'valid':True,'nmse':1})['progress_comparable'] is False
+    assert candidate_progress(rows,'b',{'valid':True,'nmse':8})['progress_reference']['nmse']==9
 
 
 def test_parent_selection_preserves_exploration_and_problem_boundary():

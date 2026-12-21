@@ -179,6 +179,8 @@ def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
         assert rows[3]['parent_id']==rows[2]['candidate_id']
         assert rows[2]['parent_id'] is None
         assert all(r['metrics']['valid'] for r in rows)
+        assert [r['progress_comparable'] for r in rows]==[False,True,False,True]
+        assert [r['no_progress_streak'] for r in rows]==[0,1,0,1]
 
 @pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
 def test_controlled_workflow_and_native_evaluator_equivalent(tmp_path,monkeypatch):
