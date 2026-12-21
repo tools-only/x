@@ -4,6 +4,7 @@ from integrations.v015.runner import submission_parts
 from integrations.v015.runner import candidate_portfolio
 from integrations.v015.runner import select_candidate_parent
 from integrations.v015.runner import candidate_progress
+from integrations.v015.runner import unsubmitted_turn_reason
 
 
 def test_progress_uses_same_instance_best_and_resets_between_problems():
@@ -90,7 +91,7 @@ def test_fast_cadence_explicit_and_method_free():
         with pytest.raises(ValueError): evolution_schedule({**manifest,**patch})
     with pytest.raises(ValueError): evolution_schedule({'mode':'S','evolution_schedule':schedule})
 
-def test_length_recovery_is_bounded_and_preserves_session_budget():
+def test_interrupted_turn_recovery_is_bounded_and_preserves_session_budget():
     import ast
     import time
     from pathlib import Path
@@ -100,12 +101,31 @@ def test_length_recovery_is_bounded_and_preserves_session_budget():
     loop=next(n for n in ast.walk(tree) if isinstance(n,ast.For) and isinstance(n.target,ast.Name) and n.target.id=='recovery')
     code=compile(ast.fix_missing_locations(ast.Module(body=[loop],type_ignores=[])),'runner-recovery','exec')
     length={'type':'agent_end','messages':[{'role':'assistant','stopReason':'length'}]}
+    transient={'type':'agent_end','messages':[{'role':'assistant','stopReason':'error','errorMessage':'502: upstream_unreachable'}]}
     submitted={'type':'tool_execution_end','toolName':'submit_candidate','result':{'details':{'candidate':{'expression':'x0'}}}}
-    for initial,responses,calls,remaining,expected in [([length],[[submitted]],0,60,1),([length],[[length],[length]],0,60,2),([submitted],[],0,60,0),([length],[],10,60,0),([length],[],0,40,0),([{'type':'agent_end','messages':[{'role':'assistant','stopReason':'stop'}]}],[],0,60,0)]:
+    for initial,responses,calls,remaining,expected in [([length],[[submitted]],0,60,1),([length],[[length],[length]],0,60,2),([transient],[[submitted]],0,60,1),([transient],[[transient],[transient]],0,60,2),([transient,submitted],[],0,60,0),([transient],[],10,60,0),([transient],[],0,40,0),([submitted],[],0,60,0),([length],[],10,60,0),([length],[],0,40,0),([{'type':'agent_end','messages':[{'role':'assistant','stopReason':'stop'}]}],[],0,60,0)]:
         sent=[]; logged=[]; replies=iter(responses)
         kernel=SimpleNamespace(send=lambda *a,**kw:sent.append((a,kw)),wait_for_agent_events=lambda **kw:next(replies))
-        scope=dict(kernel=kernel,events=list(initial),proxy=SimpleNamespace(calls=calls),stop={'max_model_calls':10},deadline=time.monotonic()+remaining,time=time,output=Path('.'),index=4,append=lambda *a:logged.append(a))
+        scope=dict(kernel=kernel,events=list(initial),proxy=SimpleNamespace(calls=calls),stop={'max_model_calls':10},deadline=time.monotonic()+remaining,time=time,output=Path('.'),index=4,append=lambda *a:logged.append(a),unsubmitted_turn_reason=unsubmitted_turn_reason)
         exec(code,scope)
         assert len(sent)==len(logged)==expected
         assert all(a[0]==('prompt',) for a in sent)
         if responses and responses[0]==[submitted]: assert submitted in scope['events']
+
+
+@pytest.mark.parametrize('stop,error,expected',[
+    ('error','502: upstream_unreachable','transient_provider_error'),
+    ('error','HTTP 503 unavailable','transient_provider_error'),
+    ('error','429: rate limited','transient_provider_error'),
+    ('error','401: unauthorized','provider_error'),
+    ('error','403: budget denied','provider_error'),
+    ('error','unknown error mentions 502','provider_error'),
+    ('aborted','502: cancelled','provider_aborted'),
+    ('stop','502: quoted in normal response','no_submission'),
+    ('length','','output_length_limit'),
+])
+def test_unsubmitted_stop_uses_actual_last_assistant_result(stop,error,expected):
+    old={'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'502: old'}}
+    last={'type':'agent_end','messages':[{'role':'assistant','stopReason':stop,'errorMessage':error}]}
+    assert unsubmitted_turn_reason([old,last])==expected
+    assert unsubmitted_turn_reason([])=='no_submission'

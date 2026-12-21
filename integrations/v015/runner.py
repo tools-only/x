@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 
@@ -103,6 +104,26 @@ def candidate_progress(records: list[dict], instance_id: str, metrics: dict):
     return {'progress_comparable':True,'improved':improved,'no_progress_streak':0 if improved else streak+1,
             'progress_reference':{'instance_id':instance_id,'candidate_id':best['candidate_id'],
                                   'nmse':best['metrics']['nmse'],'scope':'Best prior valid public NMSE in this instance; not an exploration-value verdict.'}}
+
+
+def unsubmitted_turn_reason(events: list[dict]):
+    messages=[message for event in events for message in
+              (event.get('messages',[]) if event.get('type')=='agent_end' else [event.get('message',{})])
+              if message.get('role')=='assistant']
+    if not messages:
+        return 'no_submission'
+    last=messages[-1]
+    reason=last.get('stopReason')
+    if reason=='length':
+        return 'output_length_limit'
+    if reason=='aborted':
+        return 'provider_aborted'
+    if reason=='error':
+        status=re.match(r'^(?:HTTP\s+)?(\d{3})(?:\s|:|$)',str(last.get('errorMessage','')))
+        if status and int(status[1]) in (408,429,500,502,503,504):
+            return 'transient_provider_error'
+        return 'provider_error'
+    return 'no_submission'
 
 
 def run_session(manifest_path:Path, manifest:dict):
@@ -235,20 +256,20 @@ def run_session(manifest_path:Path, manifest:dict):
                 if any(e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate'
                        and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict) for e in events):
                     break
-                messages=[message for event in events for message in
-                          (event.get('messages',[]) if event.get('type')=='agent_end' else [event.get('message',{})])
-                          if message.get('role')=='assistant']
-                if not messages or messages[-1].get('stopReason')!='length' or proxy.calls>=stop['max_model_calls'] or time.monotonic()>=deadline-45:
+                reason=unsubmitted_turn_reason(events)
+                if reason not in ('output_length_limit','transient_provider_error') or proxy.calls>=stop['max_model_calls'] or time.monotonic()>=deadline-45:
                     break
-                append(output/'recovery.jsonl',{'iteration':index,'attempt':recovery+1,'reason':'length','model_calls':proxy.calls})
-                kernel.send('prompt',message='Your previous response reached the output token limit. Continue the current task from the existing state. Submit using submit_candidate when ready.',response_timeout=30)
+                append(output/'recovery.jsonl',{'iteration':index,'attempt':recovery+1,'reason':'length' if reason=='output_length_limit' else reason,'model_calls':proxy.calls})
+                notice='Your previous response reached the output token limit.' if reason=='output_length_limit' else 'The previous provider request ended with a transient HTTP error after its retries.'
+                kernel.send('prompt',message=notice+' Continue the current task from the existing state. Submit using submit_candidate when ready.',response_timeout=30)
                 events.extend(kernel.wait_for_agent_events(timeout=max(.1,deadline-time.monotonic()-45),stop_after_progress_tools=['submit_candidate']))
             task_execution={'wall_seconds':time.monotonic()-task_started,'admitted_model_requests':proxy.calls-task_calls_started,
                 'scope':'input preparation through submission; includes child requests and retries; excludes prior review and subsequent scoring/review'}
             submits=[e for e in events if e.get('type')=='tool_execution_end' and e.get('toolName')=='submit_candidate' and isinstance(e.get('result',{}).get('details',{}).get('candidate'),dict)]
             if not submits:
-                stop_reason='no_submission'
-                append(output/'history.jsonl',{'iteration':index,'status':'no_submission','semantic_verdict':'unknown'}); break
+                stop_reason=unsubmitted_turn_reason(events)
+                append(output/'history.jsonl',{'iteration':index,'instance_id':instance['id'],'status':'no_submission',
+                    'stop_reason':stop_reason,'task_execution':task_execution,'semantic_verdict':'unknown'}); break
             details=submits[-1]['result']['details']; candidate,decision,sha=submission_parts(details['candidate']); metrics=score_public(problem,**candidate)
             receipt={'type':'receipt','status':'executed','episode_complete':True,'progress_comparable':False,'no_progress_streak':0,'iteration':index,'action_id':details['action_id'],'valid':metrics.get('valid',True),'score':-metrics['nmse'] if metrics.get('nmse') is not None else None,'summary':json.dumps(metrics),'metrics':metrics,'sha256':sha}
             receipt.update(candidate_progress(records,instance['id'],metrics))

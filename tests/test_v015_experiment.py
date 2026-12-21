@@ -124,6 +124,54 @@ def test_real_pi_local_sse_smoke(tmp_path,monkeypatch):
         assert all(row["response_status"]==200 and row["response_state"]=="headers_received" for row in forwarded)
 
 @pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
+def test_real_pi_recovers_transient_failure_without_replaying_python(tmp_path,monkeypatch):
+    import importlib.util
+    from io import BytesIO
+    from pathlib import Path
+    from urllib.error import HTTPError
+    from experiments.v015.symbolic_regression.task import prepare_assets
+    from integrations.v015.runner import run_session
+    repo=Path(__file__).resolve().parents[1]
+    spec=importlib.util.spec_from_file_location('recovery_mock',repo/'tests/test_frontier_cognitive_pi.py')
+    mock=importlib.util.module_from_spec(spec); spec.loader.exec_module(mock)
+    runtime=Path(os.environ['V015_RUNTIME_ROOT'])
+    original=AmountBudgetProxy._open_upstream
+    failed=[]; continued=[]
+    def open_upstream(self,method,path,headers,data):
+        body=json.loads(data)
+        has_result=any(m.get('role')=='tool' for m in body['messages'])
+        recovering=any(m.get('role')=='user' and 'transient HTTP error' in str(m.get('content','')) for m in body['messages'])
+        if has_result and not recovering:
+            failed.append(502)
+            raise HTTPError('http://localhost/scripted',502,'Bad Gateway',{},BytesIO(b'{"error":{"message":"scripted temporary outage"}}'))
+        if recovering: continued.append(body)
+        return original(self,method,path,headers,data)
+    monkeypatch.setattr(AmountBudgetProxy,'_open_upstream',open_upstream)
+    monkeypatch.setenv('V015_OFFLINE_KEY','offline')
+    def responder(body):
+        results=[m for m in body['messages'] if m.get('role')=='tool']
+        if not results:
+            return mock._tool_turn('initialize-counter','python',{'code':'recovery_counter = 1\nprint(recovery_counter)'})
+        if len(results)==1:
+            return mock._tool_turn('reuse-counter','python',{'code':'recovery_counter += 1\nprint(recovery_counter)'})
+        # The host appends the remaining wall budget after the JSON tool result.
+        assert json.JSONDecoder().raw_decode(results[-1]['content'])[0]['text'].strip()=='2'
+        return mock._tool_turn('submit-recovered','submit_candidate',{'expression':'x0'})
+    with mock.MockSSEServer(responder) as server:
+        assets=prepare_assets(tmp_path/'assets',seed=3,count=1)
+        m={'batch_id':'recovery-smoke','mode':'S','order':['S'],'source_root':str(repo),'source_tree_digest':'offline','assets':assets,'model':'mock','endpoint':server.base,'credential_env':'V015_OFFLINE_KEY','pricing':pricing(),'spend_cap':1,'stop_rules':{'max_model_calls':20,'max_wall_seconds':120},'sampling':{},'isolation_claim':'scripted transport diagnostic','isolation_mode':'none','runtime_root':str(runtime),'pi_cli':{'path':str(runtime/'node_modules/@earendil-works/pi-coding-agent/dist/cli.js')}}
+        path=tmp_path/'manifest.json'; path.write_text(json.dumps(m))
+        output=run_session(path,m)
+        terminal=json.loads((output/'terminal-state.json').read_text())
+        recovery=[json.loads(line) for line in (output/'recovery.jsonl').read_text().splitlines()]
+        assert terminal['stop_reason']=='all_units_submitted'
+        assert len(recovery)==1 and recovery[0]['reason']=='transient_provider_error'
+        assert failed and continued
+        assert terminal['transport']['admittedModelCalls']==len(failed)+len(server.requests)
+        assert len(server.requests)==3, 'previously executed Python must not be replayed'
+
+
+@pytest.mark.skipif(sys.platform!="linux" or not os.environ.get("V015_RUNTIME_ROOT"), reason="requires audited Linux bubblewrap runtime")
 def test_same_instance_rounds_real_pi(tmp_path,monkeypatch):
     import importlib.util
     from pathlib import Path

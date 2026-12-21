@@ -830,3 +830,10 @@ fast40将使用已准备的source/runtime47，主48fb6486165e57c38480b56b40bb0c0
 fast39终态：task_4等待Pi超时，单调2281.516秒，93准入/1在途完成未知；3提交中2有效、1无效，四次父代调度全root，action-2/action-3声明继承action-1。无consult/solveStep，三贡献完整链未通过。公开响应统计至少7次上游502，包含RemoteDisconnected和TimeoutError；不能将耗时全归因于方法。有效action-1/action-3隐藏IID NMSE为3.906404456415278e-5/2.876620082012747e-5，OOD为0.022602561598533216/0.06089257198621479；公开改进不代表分布外改进。三次完成TASK合计31请求，剩余62含审阅、未完TASK及在途，不能算成纯审阅。工具发布/修订有证，但后继跨题调用失败并转回内联，完整采用与净收益未通过/未验证。美元未知。原始证据/opt/v015/fast-diagnostic-39/runs/S，audit已生成；不拼接其他Session。
 
 fast40冻结manifest aabb9f10a52fea173fd1921d61fd37bcb1469fc8ef678a8eef4dda2ae744690d，2026-12-21 21:19:32+08至21:59:32，review截止22:04:32。真实运行已启动，未验收。Goal服务当前读取仍为历史blocked且保留旧USD200目标，不能用update接口恢复/改目标；本地Goal按用户最新金额豁免和持续执行指示推进，未宣称服务恢复或总目标完成。
+
+### fast40终态与有限传输恢复（实施前）
+fast40在task_1以no_submission提前收尾，93.563秒，7准入/0在途，193请求及2263秒剩余。实际前三响应为toolUse，随后四个连续502/upstream_unreachable TimeoutError，Pi自身重试已耗尽。没有提交、审阅或新控制域曝光机会；不能判定控制域修复无效，也不能称为Agent主动不提交。原始证据/opt/v015/fast-diagnostic-40/runs/S及audit。
+
+下一窄修复复用已有最多两次同Session续接：除length外，只对公开stopReason=error且明确408/429/500/502/503/504的瞬时HTTP错误续接。正常stop、认证错误、主动aborted、已提交、预算/收尾时间不足均不恢复；不重新执行旧工具、不重建Session、不降低thinking、不加方法提示。每次恢复继续计入原单元及父子总预算，保留原因；终态把provider错误与正常无提交分开。预测是剩余预算充足且服务恢复时能继续原任务；连续服务失败超过有限尝试则明确失败，不靠无限重跑消耗时间。它不能修复上游服务，更不能证明研究/Workflow采用。快照47不改；通过边界检查后fast41用新快照和相同任务/模型/协议复核。
+
+有限恢复检查：test_v015_fast_diagnostic.py 17/17通过（1.42秒）；Linux真实Pi+脚本HTTP服务 test_real_pi_recovers_transient_failure_without_replaying_python 1/1通过（18.49秒）。测试在执行Python后注入连续502直至Pi退出，再验证runner只续接一次、变量从1递增至2、先前工具未重放、失败与成功请求全部计入总数。首次检查因测试端把附有预算尾注的工具文本当纯JSON解析而失败；改为解析首个JSON对象后通过，生产恢复代码未因此放宽。未提交记录补存已测task_execution与具体stop_reason；无新增模型轮或提示义务。真实服务恢复和自主闭环仍未验证。
