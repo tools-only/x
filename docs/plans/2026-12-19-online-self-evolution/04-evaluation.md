@@ -745,3 +745,7 @@ fast30冻结：主89bb7a8/Linux ae6c1c838af69fc3d07f898120bd84cae11bcd7f，manif
 ### fast30终态与fast31验证边界
 fast30正常all_units_submitted，107准入/0在途，单调1600.074秒，12有效提交。四题各三轮NMSE依次为0、1.23336914076361e-7、2.858298812405769e-21、0。TASK计36请求，余71请求包括审阅及其他非TASK开销；费用未知。parentSelection全部root；仅action-8声明parent_id=action-7，无动态分支分配。无自主工具发布、consult、Workflow；记忆sr_method_sweep v1至v8不能替代三贡献闭环。审阅明确选择不创工具，认为实例间特征组成不同、同题已解缓存足够；这是公开理由，不是接口故障证明。新题7出现实际方法成本反证，记忆修订后题10仍为内联Python求解。后续缓存轮不验证新条件分支。四层：已修局部功能通过；三贡献全链与完整自主采用未通过；净收益未验证。产物/opt/v015/fast-diagnostic-30/runs/S及audit。
 fast31仅采用fee8c01默认投影补回decision_facts，其他条件同fast30，空Session/source-runtime39，AZ glm-5.3-flash low，4题×3轮，200请求/2400秒。事前检查真实请求是否收到统计；观察是否仍只有记忆修订。此项修复不是新增方法实例协议，不能保证研究或Workflow采用。若仍零采用，不继续把同一参数重跑解释为工程进步。
+
+### fast31冻结与中途核查（2026-12-21）
+fast31主a16476b（功能fee8c01）/Linux7115631091899c3056dd11dfb15a0e59a5788ec6，manifest a8a5e17959fb5e867e2744e9ac26ea007355d186bb87898995b13d36417e9876，source/runtime39，07:50:51+08至08:30:51，review截止08:35:51。AZ glm-5.3-flash low，4题×3轮、200请求/2400秒，空方法初始化，调度诊断而非普通U。boundary2工程及boundary4两轨实际首轮请求均包含decision_facts，投递修复已获得真实证据；因果采用效果仍未知。
+input5调用sr_basis_sweep v3（call_a9b0fd51c07749ba863e040e）失败，原因是Agent源码读取task_files/current.json，真实文件在workspace/current.json。TASK自行发布v4后call_73b855a8b3e8455b8b85962c成功，随后unit3提交NMSE0。属于路径修复与工具真实复用，不是L4方法修订。boundary4策略误称v3在unit2未用；registry明确publication_sequence=4且pass1_handoff说明刚发布，故不能把这次错误再归因于发布时间投影缺失。至此无consult/Workflow，完整闭环未通过。
