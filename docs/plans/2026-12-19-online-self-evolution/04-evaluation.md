@@ -762,3 +762,4 @@ fast31在adapt_12等待RPC时达到冻结墙钟，TimeoutError收尾；实际236
 可支持的局部链：sr_basis_sweep v3路径失败→TASK修v4→实际执行；v4病态/重复列→v5去重/forward→input9执行失败于适用性→v6扩频率→input13真实执行遇非基函数残差→memory v5记录诊断分支，后续同题调用。原生工具成功不等于方法正确；工具内部nmse_train以SSE/variance计算，与官方NMSE不可直接比。审阅多次把同题复测当新实例，unit11绕过工具内联求解，boundary22终于用实际调用纠正exp@20的非证据结算。模型公开自述workflow指文字程序，不能计为solveStep。
 四层：局部功能通过；三项完整链未通过；完整自主采用未通过；净收益未验证。工具真实采用与方法局部修订有证，不降格替代原目标。产物/opt/v015/fast-diagnostic-31/runs/S与audit。
 fast32使用960e5e8/source-runtime40，AZ glm-5.3-flash low、seed73418、4题×3轮、200请求/2400秒、原诊断频率、空方法初始化。依据预定义选型淘汰规则采用hard（噪声相对标准差0.005），保留评分阈值/旧样本，不注入研究答案或旧方法。与谱系视图共同改变，作为探索性新条件，不能分离因果；不是普通U或正式B/C。预期检查：谱系真实可见、困难/不确定性是否带来实际诊断分支与研究价值、是否发布执行Workflow及反证修订后执行。零研究/Workflow继续判未闭环，不追加轮次制造成功。
+fast32冻结manifest e19d571a623a5027f3e41f149585f1ebc4ff332e9cc1522255bbd938eea6c035，08:28:16+08至09:08:16，review截止09:13:16，source/runtime40；真实运行已启动，闭环待验。
