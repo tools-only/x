@@ -32,6 +32,26 @@ def test_portfolio_keeps_losing_branches_and_separates_problems():
     rows.append({**row('bad',0,1),'metrics':{'valid':False,'nmse':None}})
     assert candidate_portfolio(rows,'a')['pareto_candidate_ids']==['a1','a2']
 
+def test_lineage_costs_preserve_losses_unknowns_and_instance_boundary():
+    def row(name, parent, error, cost=None, instance='a'):
+        return dict(instance_id=instance,candidate_id=name,parent_id=parent,
+                    metrics={'valid':True,'nmse':error,'complexity':5},task_execution=cost or {})
+    rows=[row('a1',None,1,{'wall_seconds':2,'admitted_model_requests':3}),
+          row('a2','a1',2,{'wall_seconds':4,'admitted_model_requests':5}),
+          row('a3','a2',0.5),row('other',None,0,instance='b'),row('orphan','other',4)]
+    result=candidate_portfolio(rows,'a')
+    first,orphan=result['lineages']
+    assert first['candidate_ids']==['a1','a2','a3']
+    assert first['best_validation_nmse']==0.5
+    assert first['pareto_candidate_ids']==['a3']
+    assert first['observed_model_requests']==8 and first['observed_wall_seconds']==6
+    assert first['missing_request_cost_count']==first['missing_wall_cost_count']==1
+    assert [r['nmse_reduction'] for r in first['parent_error_deltas']]==[-1,1.5]
+    assert orphan['unresolved_parent_ids']==['other']
+    assert orphan['parent_error_deltas']==[]
+    assert candidate_portfolio(rows,'missing')['lineages']==[]
+
+
 def test_decision_is_public_experiment_account_not_math_identity(tmp_path):
     from experiments.v015.symbolic_regression.task import prepare_assets,score_public
     assets=prepare_assets(tmp_path,seed=3,count=1)

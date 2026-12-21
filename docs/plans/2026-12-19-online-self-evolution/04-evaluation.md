@@ -749,3 +749,9 @@ fast31仅采用fee8c01默认投影补回decision_facts，其他条件同fast30�
 ### fast31冻结与中途核查（2026-12-21）
 fast31主a16476b（功能fee8c01）/Linux7115631091899c3056dd11dfb15a0e59a5788ec6，manifest a8a5e17959fb5e867e2744e9ac26ea007355d186bb87898995b13d36417e9876，source/runtime39，07:50:51+08至08:30:51，review截止08:35:51。AZ glm-5.3-flash low，4题×3轮、200请求/2400秒，空方法初始化，调度诊断而非普通U。boundary2工程及boundary4两轨实际首轮请求均包含decision_facts，投递修复已获得真实证据；因果采用效果仍未知。
 input5调用sr_basis_sweep v3（call_a9b0fd51c07749ba863e040e）失败，原因是Agent源码读取task_files/current.json，真实文件在workspace/current.json。TASK自行发布v4后call_73b855a8b3e8455b8b85962c成功，随后unit3提交NMSE0。属于路径修复与工具真实复用，不是L4方法修订。boundary4策略误称v3在unit2未用；registry明确publication_sequence=4且pass1_handoff说明刚发布，故不能把这次错误再归因于发布时间投影缺失。至此无consult/Workflow，完整闭环未通过。
+
+### fast31运行中：谱系投入视图缺口与下一切片（2026-12-21）
+真实input7的sr_basis_sweep v4产生重复列与病态拟合；boundary8 Agent发布v5去重/forward，input9实际执行仍出现频率不匹配和非白名单tanh。boundary12发布v6扩大频率基，input13再次执行但训练残差仍大。上述支持工具方法修订与后续试用，不能替代solveStep或独立研究。策略将重复轮次称为distinct instances，客观portfolio已交付，属于已曝光事实的误读。
+代码核查：candidate_portfolio保留parent_id、单候选误差/复杂度/成本，但无谱系聚合。已有parentSelection及unitTurnBudget可选择起点和调整单元工具额度；不能将固定三轮或未用的旋钮称为自主预算分配。
+窄修预测：从同题已结算候选派生lineages，按Agent声明的祖先汇总候选数、最佳公开NMSE、Pareto候选、已观测请求/墙钟和父子误差差值，显式报告缺失成本与未解析父代。无需新注册表/字段填写/模型轮，沿现有portfolio进入TASK、两轨审阅和consult；保留原候选用于查证。它替代模型手工追踪谱系及相加成本，下一提交自然更新，换题清空。语义继承和方法家族仍未知，不按表达式猜家族；不以这些统计自动分配资源或裁决采用。
+验证：负例覆盖退化分支保留、跨题隔离、缺失成本和未知父代。现有真实Pi脚本检查portfolio进入请求；真实采用仍需新快照。fast31不热改。下一批拟按既定任务选型§5使用预定义hard子集，单列难度变化与此视图变化的混杂，不声称单因素因果收益；空方法Session、原provider与总预算，禁止注入旧工具/方法或强制consult。B/C/D研究及连续性质量待办仍开放。

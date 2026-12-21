@@ -37,7 +37,35 @@ def candidate_portfolio(records: list[dict], instance_id: str):
         other['metrics']['nmse']<=row['metrics']['nmse'] and other['metrics']['complexity']<=row['metrics']['complexity']
         and (other['metrics']['nmse']<row['metrics']['nmse'] or other['metrics']['complexity']<row['metrics']['complexity'])
         for other in valid)]
+    lineage_by_id={}; lineages={}
+    for row in rows:
+        candidate_id=row['candidate_id']; parent_id=row.get('parent_id')
+        root_id=lineage_by_id.get(parent_id,candidate_id)
+        lineage_by_id[candidate_id]=root_id
+        branch=lineages.setdefault(root_id,{'root_candidate_id':root_id,'candidate_ids':[],
+            'unresolved_parent_ids':[],'best_validation_nmse':None,'pareto_candidate_ids':[],
+            'observed_model_requests':0,'observed_wall_seconds':0,
+            'missing_request_cost_count':0,'missing_wall_cost_count':0,'parent_error_deltas':[]})
+        branch['candidate_ids'].append(candidate_id)
+        if parent_id and parent_id not in lineage_by_id: branch['unresolved_parent_ids'].append(parent_id)
+        error=row['metrics'].get('nmse') if row['metrics'].get('valid') is True else None
+        if error is not None:
+            best=branch['best_validation_nmse']
+            branch['best_validation_nmse']=error if best is None else min(best,error)
+        if candidate_id in anchors: branch['pareto_candidate_ids'].append(candidate_id)
+        parent=next((item for item in rows if item['candidate_id']==parent_id),None)
+        parent_error=parent['metrics'].get('nmse') if parent and parent['metrics'].get('valid') is True else None
+        if error is not None and parent_error is not None:
+            branch['parent_error_deltas'].append({'candidate_id':candidate_id,'parent_id':parent_id,
+                                                'nmse_reduction':parent_error-error})
+        cost=row.get('task_execution',{})
+        for source,total,missing in [('admitted_model_requests','observed_model_requests','missing_request_cost_count'),
+                                     ('wall_seconds','observed_wall_seconds','missing_wall_cost_count')]:
+            if cost.get(source) is None: branch[missing]+=1
+            else: branch[total]+=cost[source]
     return {'instance_id':instance_id,'candidates':rows,'pareto_candidate_ids':anchors,
+            'lineages':list(lineages.values()),
+            'lineage_scope':'Declared ancestry only, not verified method families. Costs cover recorded TASK execution, excluding subsequent reviews; missing costs are unknown. Positive nmse_reduction means lower error than declared parent. No automatic allocation or pruning.',
             'scope':'Same public instance only; parent_id is an Agent declaration, not verified semantic ancestry. Pareto compares validation NMSE and expression complexity; no candidate is removed.'}
 
 
