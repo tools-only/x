@@ -24,6 +24,7 @@ TIERS = {
     "light": {"noise": 0.0, "max_nodes": 48, "max_variables": 2},
     "standard": {"noise": 0.0, "max_nodes": 80, "max_variables": 3},
     "hard": {"noise": 0.005, "max_nodes": 96, "max_variables": 3},
+    "compositional": {"noise": 0.005, "max_nodes": 96, "max_variables": 3},
 }
 
 
@@ -61,6 +62,15 @@ def prepare_assets(output_dir: str | Path, seed: int = 73418, count: int = 8,
             (3, f"{a}*x0+{b}*x1*x2", (-2.0, 2.0)),
             (2, f"{a}*cos(x0*x1)+{b}*x1", (-2.0, 2.0)),
         ]
+        if tier == "compositional":
+            templates = [
+                (3, f"{a}*sin({b}*x0*x1)+{c}*x2", (-2.0, 2.0)),
+                (3, f"{a}*exp(-{b}*(x0-x1)**2)+{c}*x2", (-2.0, 2.0)),
+                (3, f"{a}*x0/(1+{b}*(x1+x2)**2)", (-2.0, 2.0)),
+                (3, f"{a}*log(1+(x0+{b}*x1)**2)+{c}*x2", (-2.0, 2.0)),
+                (2, f"{a}*sin({b}*x0)/(1+{c}*x1**2)", (-2.0, 2.0)),
+                (3, f"{a}*cos({b}*x0*x1)+{c}*sin(x2)", (-2.0, 2.0)),
+            ]
         available = [item for item in templates if item[0] <= config["max_variables"]]
         dimensions, truth, domain = available[index % len(available)]
         opaque_id = hashlib.sha256(f"v015-sr:{seed}:{index}".encode()).hexdigest()[:16]

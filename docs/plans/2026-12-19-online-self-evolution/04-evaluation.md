@@ -787,3 +787,11 @@ boundary4/8 的 sr_lstsq_workflow v1/v2 明确 when=always；boundary8 v3 仅修
 条件继承修复回归：node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts，38/38通过（20.82秒）。首次检查因技能自动摘要复用正文造成断言混淆，改用独立摘要后检查真实正文交付；保留这一测试修正。git diff --check通过。
 fast34终态：task_11超时，2311.7376秒，119准入/1在途完成未知；10次有效提交，TASK已完成部分61请求，父代调度11次root，仅action-3/action-6显式继承前候选。无consult/Workflow；没有三贡献闭环。第一轮公开NMSE均接近0.005噪声方差，不能继续把缺乏研究解释为字段缺失。原始证据 /opt/v015/fast-diagnostic-34/runs/S，audit同根；美元未知。
 下一批fast36仅验证条件继承及已有afterSettle进展修复在同配置的新空Session中的实际行为；两项修复共同进入快照，不作单因素收益声明。沿用provider/seed/hard/4题×3轮/200请求2400秒。现有子集的研究机会不足仍开放，不升级为ACL正式基准，不用该子集零采用否定机制能力。
+
+### 任务机会修正：compositional 子集（实施前）
+fast31 前四题首轮近零误差，fast34 四题首轮公开NMSE均约2–4e-5，fast35 前两题首轮约2.7e-5/3.1e-5；hard 的0.005噪声并未使原先简单结构更难识别。现有证据主要是反复拟合、文字方法和接口纠错，无法充分检验原三贡献。公开误差不是隐藏通过率；仍须分别汇总隐藏IID/OOD，不能声称已经通过选型§5的留出门槛。
+保持原任务目标和评分器，新增可选 compositional 合成子集：变量之间的非线性组合、嵌套和耦合；沿用允许算子、3变量上限、噪声、样本数、节点限制和公开/隐藏分离。固定六结构循环与seed，不按Agent结果挑选实例，不把结构、诊断方法或解题代码给Agent。标准/light/hard资产保持原结果。只增加开发任务资产，不改变kernel、Agent提示、组件和研究选择。
+预测为可反驳的任务适用性命题：复合关系降低简单固定基一次达到噪声底的比例，为残差诊断、结构假设分支和跨实例方法复用提供机会；不预测一定consult或Workflow。先查合法性、可复现性、域和隐藏隔离，再以独立新Session先导检查。若仍一次解出或只改公式而没有方法改变，继续判任务不充分；所有失败和未采用保留。不得将此新合成任务称为SRBench/Feynman正式成绩。fast35/36不修改。
+compositional 功能检查：python -m pytest tests/test_v015_symbolic_regression.py -q，29/29通过（6.28秒）；六结构两次生成哈希一致，公开文件不含结构标签，真值在公开/隐藏域评分有效且在预设噪声门槛内。仅环境正确性，不证明方法机会或Agent采用。
+fast36冻结：主979e1db/Linux f0bb72adbfa9c756243f32b784ef70f8bc33beca/source-runtime43；manifest 8abe07b97e4c23ac03dd9498f2cbc538f31dade576feeac5520549900de9933a；10:26:40+08至11:06:40，接线检查1/1（4.04秒），真实运行中，结果待验。
+fast37预定独立先导：只将fast36的任务tier改为compositional，同seed73418、4题×3轮、200请求/2400秒、AZ glm-5.3-flash low、空方法和原调度。保留新任务全部分母，先看是否产生真实方法问题，不强制研究/发布/修订。不能把跨Session轨迹拼为闭环，也不作正式B/C净收益结论。

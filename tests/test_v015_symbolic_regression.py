@@ -106,6 +106,22 @@ def test_fit_uses_train_and_respects_parameter_contract(tmp_path):
         fit_constants(public, "p0*x0", {"p0": 1}, 51)
 
 
+def test_compositional_assets_are_reproducible_valid_and_private(tmp_path):
+    from pathlib import Path
+    manifests = [prepare_assets(tmp_path/name, seed=73418, count=6, tier="compositional")
+                 for name in ("first", "repeat")]
+    assert [x["public_hashes"] for x in manifests[0]["instances"]] == [x["public_hashes"] for x in manifests[1]["instances"]]
+    for instance in manifests[0]["instances"]:
+        public, private = Path(instance["public_dir"]), Path(instance["private_dir"])
+        meta = json.loads((private/"private.json").read_text())
+        visible = json.loads((public/"task.json").read_text())
+        assert not {"truth", "tier", "seed", "index", "private_dir"} & visible.keys()
+        assert meta["truth"] not in (public/"task.json").read_text()
+        assert set(p.name for p in public.iterdir()) == {"train.csv", "validation.csv", "task.json", "input.json"}
+        scores = {"validation": score_public(public, meta["truth"]), **final_score(private, meta["truth"])}
+        assert all(s["valid"] and s["valid_fraction"] == 1 and s["nmse"] < meta["threshold_nmse"] for s in scores.values())
+
+
 def test_invalid_fit_and_small_evaluator_latency(tmp_path):
     instance = prepare_assets(tmp_path/"badfit", count=1)["instances"][0]
     result = fit_constants(instance["public_dir"], "log(p0*x0)", {"p0": 1})
