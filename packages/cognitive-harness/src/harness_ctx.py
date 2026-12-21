@@ -9,6 +9,7 @@ persistent Python sessions whenever ``.harness_tools`` is on ``PYTHONPATH``.
 """
 from __future__ import annotations
 
+import ast
 import datetime as _dt
 import difflib
 import hashlib
@@ -427,6 +428,77 @@ def plateau_view() -> dict[str, Any]:
     }
 
 
+def artifact_digest(path: str | None = None) -> dict[str, Any]:
+    """Return a pure structural AST digest of target or specified workspace file."""
+    if path is None:
+        cached = state().get("artifact_digest")
+        if isinstance(cached, dict) and cached:
+            return dict(cached)
+        target_env = os.environ.get("HARNESS_TARGET_FILE") or os.environ.get("FRONTIER_TARGET_FILE") or ""
+        if not target_env.strip():
+            return {}
+        target = Path(target_env.strip())
+    else:
+        raw = Path(path.strip())
+        target = raw if raw.is_absolute() else (_workspace_dir() / raw)
+    if not target.is_file():
+        return {"path": _relative_posix(target, _workspace_dir()), "missing": True}
+    try:
+        data = target.read_bytes()
+    except OSError:
+        return {"path": _relative_posix(target, _workspace_dir()), "missing": True}
+    text = data[:256 * 1024].decode("utf-8", errors="replace")
+    out: dict[str, Any] = {
+        "path": _relative_posix(target, _workspace_dir()),
+        "lines": text.count("\n") + (1 if text and not text.endswith("\n") else 0),
+        "bytes": len(data),
+        "sha12": hashlib.sha256(data).hexdigest()[:12],
+    }
+    if target.suffix.lower() != ".py":
+        return out
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as err:
+        out["parse_error"] = f"{err.msg} (line {err.lineno})"[:160]
+        return out
+    imports: list[str] = []
+    constants: list[str] = []
+    symbols: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in imports and len(imports) < 16:
+                    imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod and mod not in imports and len(imports) < 16:
+                imports.append(mod)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id.isupper() and tgt.id not in constants and len(constants) < 12:
+                    constants.append(tgt.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if len(symbols) < 24:
+                args = [a.arg for a in node.args.args[:6]]
+                symbols.append(f"def {node.name}({', '.join(args)})")
+        elif isinstance(node, ast.ClassDef):
+            if len(symbols) < 24:
+                methods = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))][:6]
+                suffix = f" [{', '.join(methods)}]" if methods else ""
+                symbols.append(f"class {node.name}{suffix}")
+    out["imports"] = imports
+    if constants:
+        out["constants"] = constants
+    out["symbols"] = symbols
+    return out
+
+
+def run_health() -> dict[str, Any]:
+    """Return objective run-health counters from the read-only state snapshot."""
+    rh = state().get("run_health")
+    return dict(rh) if isinstance(rh, dict) else {}
+
+
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
     return (
@@ -438,5 +510,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.log_experiment(hypothesis=..., artifact=..., lever_class=..., metrics=..., verdict=..., conclusion=..., refuted=False, next_step=...)\n"
         "  ctx.branches() -> list[dict]  # ./work branches + diff_vs_best + draft_backups\n"
         "  ctx.refuted_directions(limit=10) -> list[dict]\n"
+        "  ctx.artifact_digest(path=None) -> dict  # AST signatures/imports/constants/lines/sha12\n"
+        "  ctx.run_health() -> dict  # eval/duplicate/no_sub/incomplete counters\n"
         "  ctx.plateau_view() -> dict  # official streak + local counts + levers + branches"
     )

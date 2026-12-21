@@ -283,9 +283,13 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const openFindings = (findings ?? []).filter((finding: Record<string, any>) => finding.status !== "closed")
     .slice(-4).map((finding: Record<string, any>) => ({ id: finding.id, statement: clip(finding.statement, 110),
       ...(finding.next_check ? { next_check: clip(finding.next_check, 60) } : {}) }));
-  const latestReview = (reviews ?? []).slice(-1).map((review: Record<string, any>) => ({
-    sequence: review.sequence, reflect_track: review.reflect_track, decision: review.decision, note: clip(review.note, 160),
-  }))[0];
+  const latestReview = (reviews ?? []).slice(-1).map((review: Record<string, any>) => {
+    const rawNote = String(review.note ?? "");
+    return {
+      sequence: review.sequence, reflect_track: review.reflect_track, decision: review.decision, note: clip(rawNote, 160),
+      ...(rawNote.length > 160 ? { note_truncated: true } : {}),
+    };
+  })[0];
   // B (feedback): one replace-in-place line answering "what did the last preparation actually do,
   // what executed it, and how did the consequence settle?". Loses pin/experiment detail that
   // pinned_experiment and recent_experiments already carry, so nothing is said twice.
@@ -341,6 +345,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       schedule: schedule ? clip(`${schedule.component}@v${schedule.version}${typeof schedule.hash === "string" ? `#${schedule.hash.slice(0, 8)}` : ""} due=${String(schedule.due)} after_settle=${String(schedule.after_settle)}`, 240) : undefined,
     });
   })();
+  const rawTaskPrompt = String(boundary.task?.prompt ?? "");
   const shared: Record<string, unknown> = {
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
@@ -358,11 +363,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
       ...(Number(boundary.cadenceSnapshot?.consecutive_incomplete_reviews ?? 0) > 0
         ? { consecutive_incomplete_reviews: Number(boundary.cadenceSnapshot.consecutive_incomplete_reviews) } : {}),
     }),
-    task_anchor: clip(boundary.task?.prompt ?? "", 300),
+    task_anchor: clip(rawTaskPrompt, 300),
+    ...(rawTaskPrompt.length > 300 ? {
+      task_anchor_recovery: {
+        truncated: true,
+        full_chars: rawTaskPrompt.length,
+        recovery: "read_process_evidence(source='events', limit=4, from_tail=true, raw=true)",
+      },
+    } : {}),
     cross_track_alert: crossTrackAlert(input),
     components,
     open_findings: openFindings,
     workflow_use: workflowUse,
+    review_continuation: input.reviewContinuation ? omitEmpty(input.reviewContinuation) : undefined,
+    run_health: brief?.run_health ? omitEmpty(brief.run_health) : undefined,
+    official_eval_budget: brief?.official_eval_budget ? omitEmpty(brief.official_eval_budget) : undefined,
     pass1_handoff: input.pass1Handoff,
     last_review: latestReview,
   };
@@ -382,6 +397,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       const sha = typeof receipt.sha256 === "string" ? receipt.sha256 : undefined;
       const diff = receipt.diff_added !== undefined || receipt.diff_removed !== undefined
         ? `${receipt.diff_added ?? 0}/-${receipt.diff_removed ?? 0}` : undefined;
+      const rawDiagnostic = String(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error ?? "");
       return omitEmpty({
         iter: receiptIter,
         parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
@@ -391,7 +407,14 @@ export function buildCompactDossier(input: Record<string, any>): string {
         code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
         diff,
         hypothesis: receipt.hypothesis ?? task?.hypothesis,
-        diagnostic: clip(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error, 400),
+        diagnostic: clip(rawDiagnostic, 400),
+        ...(rawDiagnostic.length > 400 ? {
+          diagnostic_recovery: {
+            truncated: true,
+            full_chars: rawDiagnostic.length,
+            recovery: "read_process_evidence(source='process', event_type='receipt', from_tail=true, raw=true)",
+          },
+        } : {}),
       });
     })();
     const repeatedFailureSignatures = (diagnosticsSnapshot?.stagnation?.repeatedFailureSignatures ?? []).map((item: Record<string, any>) =>
@@ -424,6 +447,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         local_ok_official_failed: input.localOkOfficialFailedCount,
       }),
       workspace_delta: input.workspacePolicy ? workspaceDelta(input.workspaceRoot, input.listWorkspaceFiles) : undefined,
+      artifact_digest: brief?.artifact_digest ? omitEmpty(brief.artifact_digest) : undefined,
       task_experiments: input.experimentLedger && (
         input.experimentLedger.local_count > 0
         || (input.experimentLedger.active_branches?.length ?? 0) > 0
@@ -530,7 +554,18 @@ export function buildCompactDossier(input: Record<string, any>): string {
   if (output.length <= limit) return output;
   // 1. trim the latest_receipt diagnostic to 120 chars
   if (dossier.latest_receipt && typeof (dossier.latest_receipt as Record<string, unknown>).diagnostic === "string") {
-    (dossier.latest_receipt as Record<string, unknown>).diagnostic = clip((dossier.latest_receipt as Record<string, unknown>).diagnostic, 120);
+    const lr = dossier.latest_receipt as Record<string, unknown>;
+    const curDiag = String(lr.diagnostic);
+    if (curDiag.length > 120) {
+      lr.diagnostic = clip(curDiag, 120);
+      if (!lr.diagnostic_recovery) {
+        lr.diagnostic_recovery = {
+          truncated: true,
+          full_chars: curDiag.length,
+          recovery: "read_process_evidence(source='process', event_type='receipt', from_tail=true, raw=true)",
+        };
+      }
+    }
     output = serialize(clean());
   }
   // 2. fold the middle non-anchor ledger lines of the strategy track (ledger is a string[] array)
@@ -554,7 +589,16 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // 4. last resort: drop summaries / task_anchor tail so the invariant can never be exceeded
   if (output.length > limit) {
     for (const component of (dossier.components as Array<Record<string, any>>) ?? []) delete component.summary;
-    dossier.task_anchor = clip(dossier.task_anchor, 160);
+    if (rawTaskPrompt.length > 160) {
+      dossier.task_anchor = clip(dossier.task_anchor, 160);
+      dossier.task_anchor_recovery = {
+        truncated: true,
+        full_chars: rawTaskPrompt.length,
+        recovery: "read_process_evidence(source='events', limit=4, from_tail=true, raw=true)",
+      };
+    } else {
+      dossier.task_anchor = clip(dossier.task_anchor, 160);
+    }
     output = serialize(clean());
   }
   if (output.length > limit) {
@@ -570,16 +614,18 @@ export function buildCompactDossier(input: Record<string, any>): string {
   }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
+  const omittedSections: string[] = [];
+  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments"]);
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
       if (output.length <= limit) break;
-      if (key === "workflow_use") continue;
+      if (protectedSections.has(key)) continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;
       const candidate = clean() as Record<string, unknown>;
       delete candidate[key];
       const next = serialize(candidate);
-      if (next.length < output.length) { dossier = candidate; output = next; }
+      if (next.length < output.length) { dossier = candidate; omittedSections.push(key); output = next; }
     }
   }
   if (output.length > limit) {
@@ -591,8 +637,15 @@ export function buildCompactDossier(input: Record<string, any>): string {
       if (serialize(minimal).length <= limit) break;
       if (key === "workflow_use") continue;
       delete minimal[key];
+      if (!omittedSections.includes(key)) omittedSections.push(key);
     }
+    dossier = minimal;
     output = serialize(minimal);
+  }
+  if (omittedSections.length > 0) {
+    const withOmitted = { ...clean(), omitted_sections: omittedSections };
+    const candidate = serialize(withOmitted);
+    if (candidate.length <= limit) output = candidate;
   }
   return output;
 }

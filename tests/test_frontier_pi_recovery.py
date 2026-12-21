@@ -818,3 +818,131 @@ def test_keep_draft_bounded_escape_hatch_and_reset(tmp_path):
         parent_selection=sel_k,
     )
     assert tracker.keep_draft_no_improve_streak == 0
+
+
+def test_baseline_root_duplicate_and_is_root_fix(tmp_path):
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=True,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=1,
+        max_retests_per_artifact=1,
+        max_consecutive_duplicates=5,
+        plateau_switch_after=0,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=10,
+    )
+    import hashlib
+    root_sha = hashlib.sha256(init_file.read_bytes()).hexdigest()
+    root_rec = {"sha256": root_sha, "candidate_path": str(init_file)}
+    assert tracker.note_submission(root_rec)["action"] == "evaluate"
+    e0 = tracker.record_evaluation(root_rec, {"valid": True, "score": 100.0, "baseline": 100.0, "metrics": {"valid": 1.0}})
+    assert e0["decision"] == "accepted"
+    assert tracker.best_score == pytest.approx(1.0)
+
+    # Better candidate raises best_score to 1.2.
+    cand_file = tmp_path / "c1.py"
+    cand_file.write_text("def solve(): return 2\n", encoding="utf-8")
+    c1_rec = {"sha256": "cand111", "candidate_path": str(cand_file)}
+    assert tracker.note_submission(c1_rec)["action"] == "evaluate"
+    e1 = tracker.record_evaluation(c1_rec, {"valid": True, "score": 120.0, "baseline": 100.0, "metrics": {"valid": 1.0}})
+    assert e1["decision"] == "accepted"
+    assert tracker.best_score == pytest.approx(1.2)
+
+    # Resubmitting unmodified root without retest_reason must be blocked as duplicate.
+    dup = tracker.note_submission(dict(root_rec))
+    assert dup["action"] == "skip"
+    assert dup["reason"] == "duplicate_submission"
+
+    # Even when re-evaluated via explicit retest_reason, root must NOT reset best_score down to 1.0.
+    retest_plan = tracker.note_submission({**root_rec, "retest_reason": "sanity_recheck"})
+    assert retest_plan.get("retest_allowed") is True
+    plan2 = tracker.note_submission(dict(root_rec))
+    assert plan2["action"] == "evaluate" and plan2["kind"] == "retest"
+    e_root_re = tracker.record_evaluation(root_rec, {"valid": True, "score": 100.0, "baseline": 100.0, "metrics": {"valid": 1.0}})
+    assert e_root_re["decision"] == "rejected_no_improvement"
+    assert tracker.best_score == pytest.approx(1.2)
+
+
+def test_slice4_state_snapshot_digest_inventory_run_health_and_budget(tmp_path):
+    init_file = tmp_path / "init.py"
+    init_file.write_text(
+        "import os\nMAX_ITERS = 5\n\nclass Engine:\n    def step(self, x):\n        return x\n\ndef solve(data):\n    return data\n",
+        encoding="utf-8",
+    )
+    ws = tmp_path / "ws"
+    work = ws / "work"
+    task_files = ws / "task_files"
+    archive = ws / ".archive"
+    for d in (work, task_files, archive):
+        d.mkdir(parents=True)
+    target = ws / "init.py"
+    target.write_text(init_file.read_text(encoding="utf-8"), encoding="utf-8")
+    (work / "alt_v1.py").write_text("def solve(): return 2\n", encoding="utf-8")
+    (task_files / "spec.md").write_text("spec\n", encoding="utf-8")
+    (archive / "best.py").write_text("def solve(): return 1\n", encoding="utf-8")
+
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=3,
+        plateau_switch_after=2,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=10,
+    )
+    history_rows = [
+        {"iteration": 0, "valid": True, "decision": "accepted", "score": 1.0, "metrics": {"elapsed_s": 4.2}},
+        {"iteration": 1, "valid": False, "decision": "rejected"},
+        {"iteration": 2, "valid": False, "decision": "duplicate_submission"},
+        {"iteration": 3, "valid": False, "decision": "no_submission"},
+        {"kind": "adapt_review", "decision": "incomplete", "incomplete_with_mutations": True},
+    ]
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = types.SimpleNamespace(algorithm={"eval_timeout_s": 60})
+    state_file = ws / ".frontier_state.json"
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="init.py", archive_dir=archive,
+        staged_files=["spec.md"], tracker=tracker,
+        parent={"parent": None, "requested": "best", "applied": "best"},
+        history_row=history_rows[0], history_rows=history_rows, iteration=4, iterations=10,
+        remaining_model_calls=40, remaining_wall_s=300.0,
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    ad = snap["artifact_digest"]
+    assert ad["path"] == "init.py"
+    assert "os" in ad["imports"]
+    assert "MAX_ITERS" in ad["constants"]
+    assert any(s.startswith("class Engine [step]") for s in ad["symbols"])
+    assert any(s.startswith("def solve(data)") for s in ad["symbols"])
+    inv = snap["workspace_inventory"]
+    assert inv["work_branches"] == 1
+    assert inv["task_files"] == 1
+    assert inv["archive_files"] == 1
+    rh = snap["run_health"]
+    assert rh["valid_evals"] == 1
+    assert rh["invalid_evals"] == 1
+    assert rh["duplicates"] == 1
+    assert rh["no_submissions"] == 1
+    assert rh["adapt_reviews"] == 1
+    assert rh["incomplete_reviews"] == 1
+    assert rh["incomplete_with_mutations"] == 1
+    budget = snap["official_eval_budget"]
+    assert budget["eval_timeout_s"] == 60
+    assert budget["remaining_units"] == 6
+    assert budget["remaining_model_calls"] == 40
+    assert budget["remaining_wall_s"] == 300

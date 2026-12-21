@@ -132,3 +132,16 @@ def test_harness_ctx_state_ledger_branches_and_plateau(tmp_path, monkeypatch):
     assert len(pv["active_branches"]) == 1
     assert len(pv["official_recent"]) == 2
     assert "log_experiment" in ctx.help()
+
+    # Slice 4: artifact_digest (direct AST parse + snapshot) and run_health().
+    branch_file.write_text(
+        "import math\nLIMIT = 10\nclass Solver:\n    def run(self, x):\n        return x\ndef helper(a, b):\n    return math.hypot(a, b)\n",
+        encoding="utf-8",
+    )
+    dig = ctx.artifact_digest("work/inc_eval_v2.py")
+    assert dig["path"] == "work/inc_eval_v2.py"
+    assert "math" in dig["imports"]
+    assert "LIMIT" in dig["constants"]
+    assert any(s.startswith("class Solver [run]") for s in dig["symbols"])
+    assert any(s.startswith("def helper(a, b)") for s in dig["symbols"])
+    assert ctx.run_health() == {}

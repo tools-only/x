@@ -290,6 +290,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const findingsPath = resolve(root, "review-findings.jsonl");
   const pinnedExperimentPath = resolve(root, "pinned-experiment.json");
   const experimentOutcomesPath = resolve(root, "experiment-outcomes.jsonl");
+  const reviewContinuationPath = resolve(root, "review-continuation.json");
+  const readReviewContinuation = (): Record<string, unknown> | undefined => {
+    if (!existsSync(reviewContinuationPath)) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(reviewContinuationPath, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+    } catch { return undefined; }
+  };
+  const writeReviewContinuation = (payload: Record<string, unknown>) => {
+    try { writeFileSync(reviewContinuationPath, JSON.stringify(payload)); } catch { /* best effort */ }
+  };
+  const clearReviewContinuation = () => {
+    try { if (existsSync(reviewContinuationPath)) unlinkSync(reviewContinuationPath); } catch { /* best effort */ }
+  };
   type PinnedExperiment = PinnedExperimentInput & {
     id: string;
     pinned_at_sequence: number;
@@ -1266,6 +1280,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
           pinnedExperiment: readPinnedExperiment(),
           experimentOutcomes: readExperimentOutcomes().slice(-4),
+          reviewContinuation: readReviewContinuation(),
           records, root,
         });
       }
@@ -1594,6 +1609,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }));
       reviewsSinceLastImprovement++;
       consecutiveIncompleteReviews = mergedDecision === "incomplete" ? consecutiveIncompleteReviews + 1 : 0;
+      if (incompleteTracks.length > 0) {
+        const evidenceRefs = [...new Set([...(pass1.review.evidence_refs ?? []), ...(pass2.review.evidence_refs ?? [])])].slice(0, 8);
+        const partialFindings = [...new Set([...(pass1.review.partial_findings ?? []), ...(pass2.review.partial_findings ?? [])])].slice(0, 4);
+        writeReviewContinuation({
+          sequence: boundary.sequence,
+          incomplete_tracks: incompleteTracks,
+          decision: mergedDecision,
+          committed_mutations: mergedMutations,
+          changed_components: mergedChanged.slice(0, 6),
+          ...(evidenceRefs.length ? { evidence_refs: evidenceRefs } : {}),
+          ...(partialFindings.length ? { partial_findings: partialFindings } : {}),
+        });
+      } else {
+        clearReviewContinuation();
+      }
     } else {
       const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" = boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
       const pass = await runOnePass(singleTrack, boundary.triggerSignals, 1, 1);
@@ -1608,6 +1638,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }));
       reviewsSinceLastImprovement++;
       consecutiveIncompleteReviews = pass.review.decision === "incomplete" ? consecutiveIncompleteReviews + 1 : 0;
+      if (pass.review.decision === "incomplete") {
+        const evidenceRefs = (pass.review.evidence_refs ?? []).slice(0, 8);
+        const partialFindings = (pass.review.partial_findings ?? []).slice(0, 4);
+        writeReviewContinuation({
+          sequence: boundary.sequence,
+          reflect_track: singleTrack,
+          termination_reason: pass.review.termination_reason,
+          decision: "incomplete",
+          committed_mutations: pass.review.committed_mutations,
+          changed_components: pass.changedComponents.slice(0, 6),
+          ...(evidenceRefs.length ? { evidence_refs: evidenceRefs } : {}),
+          ...(partialFindings.length ? { partial_findings: partialFindings } : {}),
+        });
+      } else {
+        clearReviewContinuation();
+      }
     }
     if (prime[2] && loopComponentName) {
       const currentOrch = components.current("orchestration", loopComponentName);

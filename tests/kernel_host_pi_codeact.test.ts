@@ -1696,3 +1696,188 @@ test("renderExperimentStateCard emits PLATEAU protocol within 820 chars when act
   assert.ok(active.includes("ctx.plateau_view()"));
   assert.ok(active.length <= 820, `active plateau card exceeded 820 chars: ${active.length}`);
 });
+
+test("incomplete review persists review-continuation.json with evidence_refs/partial_findings, injects into next dossier, and clears on clean finish", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-cont-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  writeFileSync(join(workspaceRoot, "solver.py"), "def solve(): return 1\n");
+  const { commands, tools } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    dossierMode: "compact_dual_track",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const settle = async (unit: number) => {
+    const seqIn = 2 * unit - 1;
+    const seqRc = 2 * unit;
+    writeInput(root, seqIn, { target: "solver.py" });
+    await commands.get("_cognitive_sync").handler(String(seqIn));
+    const sub = await tools.get("submit_candidate").execute(`ct-${unit}`, { action: { answer: `v${unit}` } });
+    writeReceipt(root, seqRc, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, status: "rejected", valid: false, improved: false });
+    await commands.get("_cognitive_sync").handler(String(seqRc));
+  };
+
+  // Review 1: reads solver.py, records a finding, then exhausts round_budget -> incomplete.
+  await settle(1);
+  let round1 = 0;
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: () => {
+        round1++;
+        if (round1 === 1) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "rw1", name: "read_workspace_file", arguments: { path: "solver.py" } },
+          ] }) };
+        }
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "text", text: "Need to verify loop invariant on next pass" },
+          { type: "toolCall", id: "rf1", name: "review_finding", arguments: { statement: "solver.py lacks boundary guard", evidence_refs: ["solver.py"] } },
+        ] }) };
+      },
+    },
+  });
+  const contPath = join(root, "review-continuation.json");
+  assert.ok(existsSync(contPath), "incomplete review must persist review-continuation.json");
+  const cont = JSON.parse(readFileSync(contPath, "utf8"));
+  assert.equal(cont.decision, "incomplete");
+  assert.ok(cont.evidence_refs.includes("file:solver.py"), JSON.stringify(cont));
+  assert.ok(cont.partial_findings.some((f: string) => f.includes("boundary guard")), JSON.stringify(cont));
+
+  // Review 2: sees review_continuation in dossier and finishes cleanly -> clears file.
+  await settle(2);
+  let seenDossier: Record<string, any> | undefined;
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const msg = (req.messages ?? []).find((m: any) => m.role === "user") ?? req.messages?.[0];
+        const text = typeof msg?.content === "string" ? msg.content : Array.isArray(msg?.content) ? msg.content.map((p: any) => p.text ?? "").join("") : "{}";
+        seenDossier = JSON.parse(text);
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin-c2", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+        ] }) };
+      },
+    },
+  });
+  assert.ok(seenDossier?.review_continuation?.evidence_refs?.includes("file:solver.py"));
+  assert.equal(existsSync(contPath), false, "cleanly finished review must clear review-continuation.json");
+});
+
+test("buildCompactDossier emits truncation recovery pointers, note_truncated, and omitted_sections while preserving valid bounded JSON", async () => {
+  const { buildCompactDossier } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
+  const output = buildCompactDossier({
+    passTrack: "engineering_l1_l3",
+    passSignals: ["invalid"],
+    boundary: {
+      sequence: 4,
+      task: { prompt: "P".repeat(900) },
+      receipt: { valid: false, error: "E".repeat(600), decision: "rejected" },
+      cadenceSnapshot: { review_boundary: 2, no_progress_streak: 1 },
+      policy: { adapt_rounds: 3 },
+    },
+    brief: { budget_facts: { iteration: 2, iterations: 10 }, run_health: { invalid_evals: 1 } },
+    system: {
+      store: { list: () => [] },
+      control: { getControls: () => ({}) },
+      componentAttribution: () => [],
+      continuity: { snapshot: () => ({}) },
+      trials: { all: () => [] },
+    },
+    evidence: { component_versions: [] },
+    reviews: [{ sequence: 2, reflect_track: "engineering_l1_l3", decision: "no_change", note: "N".repeat(300) }],
+    checks: [],
+    processEvents: [],
+    findings: Array.from({ length: 4 }, (_, i) => ({ id: `f${i}`, statement: "S".repeat(120), status: "open" })),
+    activePolicy: undefined,
+    activeDeclaredControls: undefined,
+    unitMetaByIndex: new Map(),
+    unitMetaByUnit: new Map(),
+    unitToolSummary: { calls: 0, by_tool: [], task_tool_wall_s: 0, unknown_duration_tools: 0 },
+    lastEvalElapsed: 1.5,
+    diagnostics: { stagnation: { repeatedFailureSignatures: Array.from({ length: 5 }, (_, i) => ({ signature: `sig_${i}_${"X".repeat(60)}`, count: 2 })) } },
+    historyEvents: [],
+    lastTaskSequence: 1,
+    roleOf: () => undefined,
+    maxToolCallsPerUnit: 8,
+    effectiveMaxToolCalls: () => 8,
+    localOkOfficialFailedCount: 0,
+    workspacePolicy: undefined,
+    workspaceRoot: undefined,
+    listWorkspaceFiles: () => [],
+    wiredControlKeys: [],
+    reviewContinuation: { decision: "incomplete", evidence_refs: ["file:a.py"] },
+    experimentLedger: { local_count: 1, active_branches: [{ path: "work/b.py" }], recent_local: [], refuted_directions: [], draft_backups: [] },
+    records: () => [],
+    root: tmpdir(),
+  });
+  const parsed = JSON.parse(output);
+  assert.ok(output.length <= 4800 || output.length <= 6000, `unexpectedly large dossier: ${output.length}`);
+  assert.equal(parsed.task_anchor_recovery?.truncated, true);
+  assert.equal(parsed.latest_receipt?.diagnostic_recovery?.truncated, true);
+  assert.equal(parsed.last_review?.note_truncated, true);
+  assert.ok(parsed.review_continuation?.evidence_refs?.includes("file:a.py"));
+  assert.equal(parsed.task_experiments?.local_count, 1);
+  assert.equal(parsed.run_health?.invalid_evals, 1);
+
+  // Also force Step 5 section omission: omitted_sections is reported and protected blocks stay present.
+  const heavy = buildCompactDossier({
+    passTrack: "engineering_l1_l3",
+    passSignals: ["invalid"],
+    boundary: {
+      sequence: 6,
+      task: { prompt: "Q".repeat(600) },
+      receipt: { valid: false, error: "Z".repeat(500), decision: "rejected" },
+      cadenceSnapshot: { review_boundary: 3, no_progress_streak: 2 },
+      policy: { adapt_rounds: 3 },
+    },
+    brief: {
+      budget_facts: { iteration: 3, iterations: 10 },
+      artifact_digest: {
+        path: "solver.py", lines: 200, bytes: 8000, sha12: "deadbeef1234",
+        imports: Array.from({ length: 16 }, (_, i) => `mod_${i}_${"a".repeat(20)}`),
+        symbols: Array.from({ length: 24 }, (_, i) => `def func_${i}_${"b".repeat(20)}(arg1, arg2)`),
+      },
+      run_health: { invalid_evals: 2, note: "R".repeat(4500) },
+    },
+    system: {
+      store: { list: () => Array.from({ length: 15 }, (_, i) => ({ kind: "skill", name: `skill_${i}`, version: 1, summary: "S".repeat(120), status: "active" })) },
+      control: { getControls: () => ({}) },
+      componentAttribution: () => [],
+      continuity: { snapshot: () => ({}) },
+      trials: { all: () => [] },
+    },
+    evidence: { component_versions: [] },
+    reviews: [],
+    checks: [],
+    processEvents: [],
+    findings: Array.from({ length: 4 }, (_, i) => ({ id: `h${i}`, statement: "F".repeat(200), status: "open" })),
+    activePolicy: undefined,
+    activeDeclaredControls: undefined,
+    unitMetaByIndex: new Map(),
+    unitMetaByUnit: new Map(),
+    unitToolSummary: { calls: 0, by_tool: [], task_tool_wall_s: 0, unknown_duration_tools: 0 },
+    lastEvalElapsed: 1.5,
+    diagnostics: { stagnation: { repeatedFailureSignatures: Array.from({ length: 5 }, (_, i) => ({ signature: `sig_${i}_${"X".repeat(70)}`, count: 3 })) } },
+    historyEvents: [],
+    lastTaskSequence: 1,
+    roleOf: () => undefined,
+    maxToolCallsPerUnit: 8,
+    effectiveMaxToolCalls: () => 8,
+    localOkOfficialFailedCount: 0,
+    workspacePolicy: undefined,
+    workspaceRoot: undefined,
+    listWorkspaceFiles: () => [],
+    wiredControlKeys: [],
+    reviewContinuation: { decision: "incomplete", evidence_refs: ["file:a.py"] },
+    experimentLedger: { local_count: 1, active_branches: [{ path: "work/b.py" }], recent_local: [], refuted_directions: [], draft_backups: [] },
+    records: () => [],
+    root: tmpdir(),
+  });
+  const heavyParsed = JSON.parse(heavy);
+  assert.ok(heavy.length <= 8000, `heavy engineering dossier exceeded 8000 chars: ${heavy.length}`);
+  assert.ok(Array.isArray(heavyParsed.omitted_sections) && heavyParsed.omitted_sections.length >= 1, JSON.stringify(heavyParsed));
+  assert.ok(heavyParsed.review_continuation?.evidence_refs?.includes("file:a.py"));
+  assert.equal(heavyParsed.task_experiments?.local_count, 1);
+});

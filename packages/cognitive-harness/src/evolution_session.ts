@@ -62,6 +62,10 @@ export type EvolutionSessionResult = {
   termination_reason: EvolutionTerminationReason;
   /** Executed mutation tool names, not the model's claimed changes. May be nonempty for incomplete reviews. */
   committed_mutations: string[];
+  /** Compact refs of read/inspect evidence gathered during the review (omitted when empty). */
+  evidence_refs?: string[];
+  /** Partial review findings or final text summary captured when incomplete (omitted when empty). */
+  partial_findings?: string[];
 };
 
 export async function runEvolutionSession(options: {
@@ -86,6 +90,9 @@ export async function runEvolutionSession(options: {
   const controller = { signal: deadline.signal };
   const messages: any[] = [{ role: "user", content: [{ type: "text", text: options.dossier }], timestamp: Date.now() }];
   const mutations: string[] = [];
+  const evidenceRefs: string[] = [];
+  const partialFindings: string[] = [];
+  let lastAssistantText = "";
   const grace = Math.max(0, options.formatGraceRounds ?? 2);
   let graced = 0;
   let spent = 0;
@@ -123,6 +130,8 @@ export async function runEvolutionSession(options: {
         throw new Error(reply.errorMessage ?? `ADAPT ${terminationReason}`);
       }
       messages.push(reply);
+      const replyText = (reply.content ?? []).filter((part: any) => part.type === "text" && typeof part.text === "string").map((part: any) => part.text).join(" ").replace(/\s+/g, " ").trim();
+      if (replyText) lastAssistantText = replyText.slice(0, 160);
       const calls = (reply.content ?? []).filter((part: any) => part.type === "toolCall");
       if (!calls.length) { terminationReason = "text_exit"; note = (reply.content ?? []).filter((part: any) => part.type === "text").map((part: any) => part.text).join(" "); break; }
       let formatOnly = calls.length > 0;
@@ -162,6 +171,25 @@ export async function runEvolutionSession(options: {
             try { result = await tool.execute(call.arguments ?? {}); }
             catch (error) { result = { content: [{ type: "text", text: String(error) }], isError: true, format_error: true }; }
             if (result.mutated || !result.isError && call.name === "reflect_component") mutations.push(call.name);
+            if (!result.isError) {
+              const pushRef = (ref: string, bucket: string[], cap: number) => {
+                if (ref && !bucket.includes(ref) && bucket.length < cap) bucket.push(ref);
+              };
+              const a = call.arguments ?? {};
+              if (call.name === "read_workspace_file" && typeof a.path === "string" && a.path.trim()) {
+                pushRef(`file:${a.path.trim().slice(0, 80)}`, evidenceRefs, 8);
+              } else if (call.name === "read_component" && (a.kind || a.name)) {
+                pushRef(`component:${String(a.kind ?? "?")}/${String(a.name ?? "?")}`.slice(0, 80), evidenceRefs, 8);
+              } else if (call.name === "read_process_evidence") {
+                pushRef(`evidence:${String(a.source ?? "process")}${a.event_type ? `:${String(a.event_type)}` : ""}`.slice(0, 80), evidenceRefs, 8);
+              } else if (call.name === "list_workspace_files") {
+                pushRef(`workspace_files:${String(a.dir ?? a.path ?? ".")}`.slice(0, 80), evidenceRefs, 8);
+              } else if (call.name === "search_components") {
+                pushRef(`search_components:${String(a.query ?? a.kind ?? "*")}`.slice(0, 80), evidenceRefs, 8);
+              } else if (call.name === "review_finding" && typeof a.statement === "string" && a.statement.trim()) {
+                pushRef(a.statement.replace(/\s+/g, " ").trim().slice(0, 140), partialFindings, 4);
+              }
+            }
           }
         }
         if (!result.format_error) formatOnly = false;
@@ -203,8 +231,13 @@ export async function runEvolutionSession(options: {
   } finally {
     deadline.dispose();
   }
+  if (decision === "incomplete" && lastAssistantText && !partialFindings.includes(lastAssistantText) && partialFindings.length < 4) {
+    partialFindings.push(lastAssistantText);
+  }
   const result: EvolutionSessionResult = { decision, mutations, note, termination_reason: terminationReason,
-    committed_mutations: [...mutations], ...(nextExperiment ? { next_experiment: nextExperiment } : {}) };
+    committed_mutations: [...mutations], ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
+    ...(evidenceRefs.length ? { evidence_refs: evidenceRefs } : {}),
+    ...(partialFindings.length ? { partial_findings: partialFindings } : {}) };
   options.record({ type: "finish", ...result });
   return result;
 }

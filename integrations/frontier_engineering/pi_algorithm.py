@@ -12,6 +12,7 @@ retests, plateau switching and no-progress stops are routed through
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import difflib
 import hashlib
@@ -806,6 +807,129 @@ class CognitivePiAlgorithm(Algorithm):
                     continue
         return branches, drafts
 
+    @staticmethod
+    def _artifact_digest(path: Path) -> dict[str, Any]:
+        """Pure structural AST digest of the target file (no domain interpretation)."""
+        if not path.is_file():
+            return {"path": path.name, "missing": True}
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return {"path": path.name, "missing": True}
+        sha12 = hashlib.sha256(raw).hexdigest()[:12]
+        text = raw[:256 * 1024].decode("utf-8", errors="replace")
+        lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        base: dict[str, Any] = {
+            "path": path.name,
+            "lines": lines,
+            "bytes": len(raw),
+            "sha12": sha12,
+        }
+        if path.suffix.lower() != ".py":
+            return base
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as err:
+            base["parse_error"] = f"{err.msg} (line {err.lineno})"[:160]
+            return base
+        imports: list[str] = []
+        constants: list[str] = []
+        symbols: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name not in imports and len(imports) < 16:
+                        imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod and mod not in imports and len(imports) < 16:
+                    imports.append(mod)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(constants) < 12:
+                        if tgt.id not in constants:
+                            constants.append(tgt.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if len(symbols) < 24:
+                    args = [a.arg for a in node.args.args[:6]]
+                    symbols.append(f"def {node.name}({', '.join(args)})")
+            elif isinstance(node, ast.ClassDef):
+                if len(symbols) < 24:
+                    methods = [
+                        n.name for n in node.body
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    ][:6]
+                    suffix = f" [{', '.join(methods)}]" if methods else ""
+                    symbols.append(f"class {node.name}{suffix}")
+        base["imports"] = imports
+        if constants:
+            base["constants"] = constants
+        base["symbols"] = symbols
+        return base
+
+    @staticmethod
+    def _workspace_inventory(workspace: Path, task_files: Path, archive_dir: Path) -> dict[str, Any]:
+        """Compact factual count/listing of workspace files (no content dump)."""
+        top_files: list[str] = []
+        scripts: list[str] = []
+        if workspace.is_dir():
+            for entry in sorted(workspace.iterdir(), key=lambda p: p.name):
+                if entry.name.startswith(".") or not entry.is_file():
+                    continue
+                if len(top_files) < 16:
+                    top_files.append(entry.name)
+                if entry.suffix.lower() in (".py", ".sh", ".ps1", ".js", ".ts") and len(scripts) < 12:
+                    scripts.append(entry.name)
+        work_branches = 0
+        work_dir = workspace / "work"
+        if work_dir.is_dir():
+            for fpath in work_dir.rglob("*"):
+                if fpath.is_file() and fpath.name != "experiment_ledger.jsonl" and not fpath.name.startswith("."):
+                    if "__pycache__" not in fpath.parts:
+                        work_branches += 1
+        task_count = sum(1 for p in task_files.rglob("*") if p.is_file()) if task_files.is_dir() else 0
+        archive_count = sum(1 for p in archive_dir.rglob("*") if p.is_file()) if archive_dir.is_dir() else 0
+        return {
+            "top_files": top_files,
+            "scripts": scripts,
+            "work_branches": work_branches,
+            "task_files": task_count,
+            "archive_files": archive_count,
+        }
+
+    @staticmethod
+    def _run_health_summary(tracker: Any, history_rows: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """Objective run-health counters derived from tracker and history rows."""
+        rows = [r for r in (history_rows or []) if isinstance(r, dict)]
+        eval_rows = [r for r in rows if r.get("kind") != "adapt_review"]
+        adapt_rows = [r for r in rows if r.get("kind") == "adapt_review"]
+        valid_evals = sum(1 for r in eval_rows if r.get("valid") is True)
+        no_subs = sum(1 for r in eval_rows if r.get("decision") == "no_submission")
+        duplicates = sum(1 for r in eval_rows if r.get("decision") == "duplicate_submission")
+        invalid_evals = sum(
+            1 for r in eval_rows
+            if r.get("valid") is False and r.get("decision") not in ("no_submission", "duplicate_submission")
+        )
+        incomplete_reviews = sum(1 for r in adapt_rows if r.get("decision") == "incomplete")
+        incomplete_with_mut = sum(
+            1 for r in adapt_rows
+            if r.get("decision") == "incomplete" and bool(r.get("incomplete_with_mutations"))
+        )
+        run_meta = getattr(tracker, "run_meta", {}) or {}
+        return {
+            "total_evals": len(eval_rows),
+            "valid_evals": valid_evals,
+            "invalid_evals": invalid_evals,
+            "duplicates": duplicates,
+            "no_submissions": no_subs,
+            "adapt_reviews": len(adapt_rows),
+            "incomplete_reviews": incomplete_reviews,
+            "incomplete_with_mutations": incomplete_with_mut,
+            "plateau_switches": int(getattr(tracker, "plateau_switches", 0) or 0),
+            "orphan_processes_cleaned": int(run_meta.get("orphan_processes_cleaned", 0) or 0),
+            "pi_restarts": int(run_meta.get("pi_restarts", 0) or 0),
+        }
+
     def _write_state_snapshot(
         self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
         staged_files: list[str], tracker: Any, parent: dict[str, Any],
@@ -860,6 +984,23 @@ class CognitivePiAlgorithm(Algorithm):
             "workspace_branches": workspace_branches,
             "draft_backups": draft_backups,
             **({"last_overwritten_draft": last_overwritten_draft} if last_overwritten_draft else {}),
+            "artifact_digest": self._artifact_digest(target_path),
+            "workspace_inventory": self._workspace_inventory(workspace, workspace / "task_files", archive_dir),
+            "run_health": self._run_health_summary(tracker, history_rows),
+            "official_eval_budget": {
+                k: v for k, v in {
+                    "eval_timeout_s": eval_timeout,
+                    "last_official_eval_s": (
+                        (self._compact_eval_summary(latest_eval) or {}).get("metrics", {}).get("elapsed_s")
+                        if isinstance((self._compact_eval_summary(latest_eval) or {}).get("metrics"), dict) else None
+                    ),
+                    "remaining_wall_s": max(0, int(remaining_wall_s)) if remaining_wall_s is not None else None,
+                    "remaining_units": max(0, int(iterations) - int(iteration)),
+                    "remaining_model_calls": max(0, int(remaining_model_calls)) if remaining_model_calls is not None else None,
+                    "host_cpus": hw.get("host_cpus"),
+                    "host_ram_gb": hw.get("host_ram_gb"),
+                }.items() if v is not None
+            },
         }
         rows = self._trajectory_rows(history_rows)
         snapshot["trajectory_rows"] = rows

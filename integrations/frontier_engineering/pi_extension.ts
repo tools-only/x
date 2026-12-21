@@ -277,7 +277,18 @@ export class FrontierPiAdapter implements DomainAdapter {
         remaining_units: state.remaining_units, remaining_model_calls: state.remaining_model_calls,
         remaining_wall_s: state.remaining_wall_s, eval_timeout_s: state.eval_timeout_s ?? latest.eval_timeout_s,
       },
+      ...(state.run_health && typeof state.run_health === "object" ? { run_health: state.run_health } : {}),
+      ...(state.official_eval_budget && typeof state.official_eval_budget === "object" ? { official_eval_budget: state.official_eval_budget } : {}),
     };
+    if (track === "engineering_l1_l3" && state.artifact_digest && typeof state.artifact_digest === "object") {
+      const ad = state.artifact_digest as Record<string, any>;
+      brief.artifact_digest = {
+        path: ad.path, lines: ad.lines, bytes: ad.bytes, sha12: ad.sha12,
+        ...(Array.isArray(ad.imports) ? { imports: ad.imports.slice(0, 8) } : {}),
+        ...(Array.isArray(ad.symbols) ? { symbols: ad.symbols.slice(0, 12) } : {}),
+        ...(ad.parse_error ? { parse_error: ad.parse_error } : {}),
+      };
+    }
     if (track !== "strategy_l4_l5") return brief;
     const rows: Array<Record<string, any>> = Array.isArray(state.trajectory_rows) ? state.trajectory_rows : [];
     const anchors: Array<Record<string, any>> = Array.isArray(state.pareto_anchors) ? state.pareto_anchors : [];

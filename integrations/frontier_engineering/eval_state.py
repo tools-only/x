@@ -1365,9 +1365,10 @@ class FrontierEvalTracker:
                 self.submissions[sha256] = _cfg_get(record, "candidate_path", sha256)
             return retest_plan
         duplicate_of = self.submissions.get(sha256)
-        if duplicate_of is not None and (sha256 == root_sha
-                                         or (self.initial_hash is not None and sha256 == self.initial_hash)):
-            duplicate_of = None  # the root artifact is the baseline, never a duplicate
+        if duplicate_of is not None and self.attempted_iterations == 0 and not self.artifact_scores and (
+            sha256 == root_sha or (self.initial_hash is not None and sha256 == self.initial_hash)
+        ):
+            duplicate_of = None  # only the first baseline evaluation is exempt
         if duplicate_of is not None:
             self._consecutive_duplicates += 1
             self.duplicate_evaluated_candidates += 1
@@ -1660,8 +1661,8 @@ class FrontierEvalTracker:
         self._pin_initial_hash(sha256, baseline=is_initial)
 
         duplicate_of = self.submissions.get(sha256)
-        if duplicate_of is not None and (sha256 == self._root_hash() or is_initial):
-            duplicate_of = None  # root artifact is the baseline, never a duplicate
+        if duplicate_of is not None and is_initial:
+            duplicate_of = None  # only the first baseline evaluation is exempt
         prior_observations = len(self.artifact_scores.get(sha256, []))
         is_confirmation_observation = prior_observations > 0 and not is_retest
         if not is_retest and sha256 not in self.submissions:
@@ -1771,7 +1772,7 @@ class FrontierEvalTracker:
         relative_observations = self.artifact_relative_scores.setdefault(sha256, [])
         observations.append(absolute)
         relative_observations.append(relative)
-        is_root = is_initial or (self._root_hash() is not None and sha256 == self._root_hash())
+        is_root = is_initial
         if sha256 not in self.artifact_records:
             self.unique_evaluated_candidates += 1
             self.artifact_records[sha256] = {
