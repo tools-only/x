@@ -993,6 +993,7 @@ class FrontierEvalTracker:
         max_retests_per_artifact: int = 0,
         plateau_switch_after: int = 2,
         no_progress_stop_rounds: int = 0,
+        max_keep_draft_without_improvement: int = 0,
         block_duplicate_submissions: bool = True,
         max_consecutive_duplicates: int | None = None,
         calibration_mode: bool = False,
@@ -1014,6 +1015,8 @@ class FrontierEvalTracker:
         self.max_retests_per_artifact = _validate_int_rule("max_retests_per_artifact", max_retests_per_artifact)
         self.plateau_switch_after = _validate_int_rule("plateau_switch_after", plateau_switch_after)
         self.no_progress_stop_rounds = _validate_int_rule("no_progress_stop_rounds", no_progress_stop_rounds)
+        self.max_keep_draft_without_improvement = _validate_int_rule(
+            "max_keep_draft_without_improvement", max_keep_draft_without_improvement)
         self.block_duplicate_submissions = bool(block_duplicate_submissions)
         self.calibration_mode = bool(calibration_mode)
         explicit_limit_passed = max_consecutive_duplicates is not None
@@ -1051,6 +1054,7 @@ class FrontierEvalTracker:
         self.archive_dir: Path | None = None
         self.target_name: str | None = None
         self.no_progress_streak = 0
+        self.keep_draft_no_improve_streak = 0
         self.artifact_scores: dict[str, list[float]] = {}
         self.artifact_relative_scores: dict[str, list[float]] = {}
         self.artifact_records: dict[str, dict[str, Any]] = {}
@@ -1126,6 +1130,8 @@ class FrontierEvalTracker:
             "confirmation_evaluations": self.confirmation_evaluations,
             "best_confidence": self.best_confidence,
             "plateau_switches": self.plateau_switches,
+            "plateau_switch_after": self.plateau_switch_after,
+            "plateau_active": self.is_plateau_active(),
             "initial_hash": self.initial_hash,
             "completed": self.completed,
             "stop_reason": self.stop_reason,
@@ -1435,12 +1441,30 @@ class FrontierEvalTracker:
     def pending_retest(self) -> dict[str, Any] | None:
         return dict(self._pending_retest) if self._pending_retest else None
 
+    def is_plateau_active(self) -> bool:
+        return bool(self.plateau_switch_after > 0 and self.no_progress_streak >= self.plateau_switch_after)
+
+    def _update_keep_draft_streak(self, parent_selection: Mapping[str, Any] | None, *, progressed: bool) -> None:
+        if progressed:
+            self.keep_draft_no_improve_streak = 0
+            return
+        if not isinstance(parent_selection, Mapping):
+            return
+        applied = parent_selection.get("applied")
+        if applied in ("keep_draft", "latest"):
+            self.keep_draft_no_improve_streak += 1
+        elif applied not in (None, ""):
+            self.keep_draft_no_improve_streak = 0
+
     def status(self) -> dict[str, Any]:
         return {
             "stop": self.stop_reason,
             "best_score": self.best_score,
             "best_candidate": self.best_candidate,
             "no_progress_streak": self.no_progress_streak,
+            "keep_draft_no_improve_streak": self.keep_draft_no_improve_streak,
+            "plateau_switch_after": self.plateau_switch_after,
+            "plateau_active": self.is_plateau_active(),
             "plateau_switches": self.plateau_switches,
             "evaluated": self.evaluated_candidates,
             "retests": self.artifact_retests,
@@ -1462,27 +1486,43 @@ class FrontierEvalTracker:
         ``algorithm.py``'s dict: ``reason``, ``requested``, ``applied``,
         ``candidate``, ``score``, ``no_progress_streak``, ``switch_index``.
         """
+        plateau_active = self.is_plateau_active()
         if index <= 1:
             return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
-                    "score": None, "no_progress_streak": self.no_progress_streak}
+                    "score": None, "no_progress_streak": self.no_progress_streak,
+                    "plateau_active": plateau_active}
         requested = selection or "best"
         if requested in ("keep_draft", "latest"):
+            if (plateau_active and self.max_keep_draft_without_improvement > 0
+                    and self.keep_draft_no_improve_streak >= self.max_keep_draft_without_improvement):
+                released_streak = self.keep_draft_no_improve_streak
+                self.keep_draft_no_improve_streak = 0
+                switched = self._plateau_parent(requested)
+                switched["plateau_keep_draft_released"] = True
+                switched["released_from"] = requested
+                switched["keep_draft_no_improve_streak"] = released_streak
+                return switched
             # Keep the current workspace draft: no parent sync, the agent keeps
             # building on its own unfinished multi-iteration draft.
-            return {"parent": None, "reason": "keep_draft", "applied": requested,
-                    "candidate": "workspace", "score": None,
-                    "no_progress_streak": self.no_progress_streak, "requested": requested}
-        if requested in ("best", "diverse") and self.plateau_switch_after and \
-                self.no_progress_streak >= self.plateau_switch_after:
+            result = {"parent": None, "reason": "keep_draft", "applied": requested,
+                      "candidate": "workspace", "score": None,
+                      "no_progress_streak": self.no_progress_streak, "requested": requested,
+                      "plateau_active": plateau_active}
+            if plateau_active:
+                result["plateau_suppressed_by"] = requested
+            return result
+        if requested in ("best", "diverse") and plateau_active:
             return self._plateau_parent(requested)
         if self.best_candidate is not None:
             return {"parent": self.best_candidate, "reason": "best", "applied": "best",
                     "candidate": self.best_candidate, "score": self.best_score,
                     "no_progress_streak": self.no_progress_streak,
-                    "requested": requested}
+                    "requested": requested,
+                    "plateau_active": plateau_active}
         return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
                 "score": None, "no_progress_streak": self.no_progress_streak,
-                "requested": requested}
+                "requested": requested,
+                "plateau_active": plateau_active}
 
     def _plateau_parent(self, requested: str = "best") -> dict[str, Any]:
         candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
@@ -1508,22 +1548,44 @@ class FrontierEvalTracker:
             "no_progress_streak": self.no_progress_streak,
             "switch_index": self.plateau_switches - 1,
             "parent_sha256": parent,
+            "plateau_active": True,
         }
         self.last_parent_selection = dict(selection)
         return selection
 
     def plan_parent(self, index: int, *, selection: str = "best") -> dict[str, Any]:
         """Non-mutating preview of the parent for submission ``index``."""
+        plateau_active = self.is_plateau_active()
         if index <= 1:
             return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
-                    "score": None, "no_progress_streak": self.no_progress_streak}
+                    "score": None, "no_progress_streak": self.no_progress_streak,
+                    "plateau_active": plateau_active}
         requested = selection or "best"
         if requested in ("keep_draft", "latest"):
-            return {"parent": None, "reason": "keep_draft", "applied": requested,
-                    "candidate": "workspace", "score": None,
-                    "no_progress_streak": self.no_progress_streak, "requested": requested}
-        if requested in ("best", "diverse") and self.plateau_switch_after and \
-                self.no_progress_streak >= self.plateau_switch_after:
+            if (plateau_active and self.max_keep_draft_without_improvement > 0
+                    and self.keep_draft_no_improve_streak >= self.max_keep_draft_without_improvement):
+                candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
+                for sha, record in sorted(self.artifact_records.items(),
+                                          key=lambda item: (-(item[1].get("score") or 0.0), item[0])):
+                    if sha == self.best_hash:
+                        continue
+                    candidates.append({"candidate": sha, "score": record.get("score"), "kind": "archive"})
+                switch_index = self.plateau_switches
+                chosen = candidates[switch_index % len(candidates)]
+                return {"parent": chosen["candidate"], "reason": "plateau_exploration",
+                        "requested": requested, "applied": chosen["kind"],
+                        "score": chosen["score"], "no_progress_streak": self.no_progress_streak,
+                        "switch_index": switch_index, "plateau_active": True,
+                        "plateau_keep_draft_released": True, "released_from": requested,
+                        "keep_draft_no_improve_streak": self.keep_draft_no_improve_streak}
+            result = {"parent": None, "reason": "keep_draft", "applied": requested,
+                      "candidate": "workspace", "score": None,
+                      "no_progress_streak": self.no_progress_streak, "requested": requested,
+                      "plateau_active": plateau_active}
+            if plateau_active:
+                result["plateau_suppressed_by"] = requested
+            return result
+        if requested in ("best", "diverse") and plateau_active:
             candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
             for sha, record in sorted(self.artifact_records.items(),
                                       key=lambda item: (-(item[1].get("score") or 0.0), item[0])):
@@ -1535,14 +1597,17 @@ class FrontierEvalTracker:
             return {"parent": chosen["candidate"], "reason": "plateau_exploration",
                     "requested": requested, "applied": chosen["kind"],
                     "score": chosen["score"], "no_progress_streak": self.no_progress_streak,
-                    "switch_index": switch_index}
+                    "switch_index": switch_index,
+                    "plateau_active": True}
         if self.best_candidate is not None:
             return {"parent": self.best_candidate, "reason": "best", "applied": "best",
                     "candidate": self.best_candidate, "score": self.best_score,
-                    "no_progress_streak": self.no_progress_streak, "requested": requested}
+                    "no_progress_streak": self.no_progress_streak, "requested": requested,
+                    "plateau_active": plateau_active}
         return {"parent": None, "reason": "root", "applied": "root", "candidate": None,
                 "score": None, "no_progress_streak": self.no_progress_streak,
-                "requested": requested}
+                "requested": requested,
+                "plateau_active": plateau_active}
 
     def record_evaluation(self, record: Mapping[str, Any], sample: EvaluationSample | Mapping[str, Any] | Any,
                           *, parent_selection: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1688,6 +1753,7 @@ class FrontierEvalTracker:
                 entry["no_progress_streak"] = self.no_progress_streak
             elif outcome in ("evaluator",) or sample.outcome is None:
                 self.no_progress_streak += 1
+                self._update_keep_draft_streak(parent_selection, progressed=False)
                 entry["no_progress_streak"] = self.no_progress_streak
             if not is_retest and outcome != "infra_fault" and self._can_retest(sha256) \
                     and sha256 not in self.retests_used:
@@ -1855,6 +1921,7 @@ class FrontierEvalTracker:
         entry["best_score_after"] = self.best_score
         if not is_root and not self._last_counted_for_streak and (confirmed or not prospective):
             self.no_progress_streak += 1
+            self._update_keep_draft_streak(entry.get("parent_selection"), progressed=False)
             self._last_counted_for_streak = True
             entry["no_progress_streak"] = self.no_progress_streak
         self.evaluate_stop(entry)
@@ -1911,6 +1978,41 @@ class FrontierEvalTracker:
             self.rejected_hashes.add(sha256)
         self.evaluate_stop(entry)
         self.write_history(entry)
+        return entry
+
+    def note_no_submission(
+        self,
+        iteration: int,
+        summary: str,
+        diagnostic: str = "",
+        *,
+        parent_selection: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record a unit that ended without a submission and advance no-progress accounting."""
+        self.attempted_iterations += 1
+        self.no_progress_streak += 1
+        self._update_keep_draft_streak(parent_selection, progressed=False)
+        entry: dict[str, Any] = {
+            "iteration": int(iteration),
+            "sha256": None,
+            "parent": (parent_selection.get("parent") if isinstance(parent_selection, Mapping) else None),
+            "decision": "no_submission",
+            "valid": False,
+            "improved": False,
+            "score": None,
+            "relative_score": None,
+            "best_score_before": self.best_score,
+            "best_score_after": self.best_score,
+            "no_progress_streak": self.no_progress_streak,
+            "plateau_active": self.is_plateau_active(),
+            "summary": summary,
+            "validation_diagnostic": diagnostic,
+        }
+        if parent_selection:
+            entry["parent_selection"] = dict(parent_selection)
+        self.evaluate_stop(entry)
+        self.write_history(entry)
+        self._write_result()
         return entry
 
     def evaluate_stop(self, entry: Mapping[str, Any]) -> bool:
@@ -2001,6 +2103,7 @@ class FrontierEvalTracker:
         self.artifact_records.setdefault(sha256, {})["score"] = aggregate
         self.artifact_records[sha256]["metrics"] = dict(sample.metrics or {})
         self.no_progress_streak = 0
+        self.keep_draft_no_improve_streak = 0
         self._publish_best_anchor(sha256)
         self._write_result()
 

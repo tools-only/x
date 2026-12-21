@@ -517,3 +517,304 @@ def test_remaining_turn_budget_reserves_settle_grace_for_long_runs():
     # Long wall limits (e.g. 3600s) reserve WALL_SETTLE_GRACE_S (45s) for final sync/settlement.
     assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3000.0) == 555.0
     assert pi_algorithm._remaining_turn_budget(3600.0, 0.0, now=3590.0) == 15.0
+
+
+def test_complete_adapt_preserves_incomplete_with_mutations(tmp_path):
+    out = tmp_path / "out"
+    state_dir = out / "harness_pi"
+    state_dir.mkdir(parents=True)
+    (state_dir / "evolution-latest.json").write_text(
+        json.dumps(
+            {
+                "decision": "incomplete",
+                "termination_reason": "round_budget",
+                "incomplete_tracks": ["strategy_l4_l5"],
+                "note": "",
+                "mutations": ["reflect_component"],
+                "changed_components": [{"kind": "orchestration", "name": "p1", "version": 1}],
+                "sequence": 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state_dir / "adapt-ack.json").write_text(json.dumps({"ok": True, "controls": {}}), encoding="utf-8")
+
+    class _AckKernel:
+        def send(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            (state_dir / "adapt-ack.json").write_text(json.dumps({"ok": True, "controls": {}}), encoding="utf-8")
+            return {"ok": True, "controls": {}}
+
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.output_dir = out
+    algo._adapt_history_rows = []
+    result = algo._complete_adapt(_AckKernel(), {"adapt_timeout_seconds": 30.0}, iteration=3)
+    assert result["decision"] == "incomplete"
+    assert result["incomplete_with_mutations"] is True
+    assert result["termination_reason"] == "round_budget"
+    assert result["incomplete_tracks"] == ["strategy_l4_l5"]
+    assert result["mutations"] == ["reflect_component"]
+    handoff = json.loads((state_dir / "adapt-handoff.json").read_text(encoding="utf-8"))
+    assert handoff["decision"] == "incomplete"
+    assert handoff["incomplete_with_mutations"] is True
+    assert algo._adapt_history_rows[0]["decision"] == "incomplete"
+    assert algo._adapt_history_rows[0]["incomplete_with_mutations"] is True
+
+
+def test_no_submission_and_keep_draft_plateau_accounting(tmp_path):
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "init.py"
+    target.write_text("def solve(): return 1\n", encoding="utf-8")
+    task_files = tmp_path / "task_files"
+    task_files.mkdir()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=3,
+        plateau_switch_after=2,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=5,
+    )
+    assert tracker.is_plateau_active() is False
+    # Below plateau threshold: keep_draft has no plateau_suppressed_by.
+    early = tracker.select_parent_for_submission(2, selection="keep_draft")
+    assert early["applied"] == "keep_draft"
+    assert early["plateau_active"] is False
+    assert "plateau_suppressed_by" not in early
+
+    e1 = tracker.note_no_submission(1, "turn ended without a submission", "timeout")
+    assert e1["decision"] == "no_submission"
+    assert e1["no_progress_streak"] == 1
+    assert e1["plateau_active"] is False
+    assert tracker.attempted_iterations == 1
+
+    e2 = tracker.note_no_submission(2, "turn ended without a submission", "length", parent_selection=early)
+    assert e2["no_progress_streak"] == 2
+    assert e2["plateau_active"] is True
+    assert tracker.attempted_iterations == 2
+
+    res = json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))
+    assert res["attempted_iterations"] == 2
+    assert res["plateau_switch_after"] == 2
+    assert res["plateau_active"] is True
+    history = [json.loads(line) for line in (tmp_path / "out" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["decision"] for row in history] == ["no_submission", "no_submission"]
+
+    # At/above threshold: keep_draft still preserves the draft, but reports plateau suppression.
+    suppressed = tracker.select_parent_for_submission(3, selection="keep_draft")
+    assert suppressed["applied"] == "keep_draft"
+    assert suppressed["plateau_active"] is True
+    assert suppressed["plateau_suppressed_by"] == "keep_draft"
+    planned = tracker.plan_parent(3, selection="keep_draft")
+    assert planned["applied"] == "keep_draft"
+    assert planned["plateau_active"] is True
+    assert planned["plateau_suppressed_by"] == "keep_draft"
+
+    # State snapshot, runtime env, and prompt facts surface plateau state.
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = types.SimpleNamespace(algorithm={})
+    state_file = ws / ".frontier_state.json"
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="init.py", archive_dir=archive,
+        staged_files=[], tracker=tracker, parent=suppressed, history_row=e2,
+        history_rows=history, iteration=3, iterations=5,
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    assert snap["plateau_active"] is True
+    assert snap["plateau_switch_after"] == 2
+    assert snap["plateau_suppressed_by"] == "keep_draft"
+    env = algo._build_runtime_env(
+        workspace=ws, target_name="init.py", task_files=task_files, archive_dir=archive,
+        state_file=state_file, staged_files=[], tracker=tracker, history_row=e2, iteration=3,
+    )
+    assert env["FRONTIER_NO_PROGRESS_STREAK"] == "2"
+    assert env["FRONTIER_PLATEAU_ACTIVE"] == "true"
+    prompt = algo._prompt_text("solve task", "init.py", tracker, suppressed, e2, 3, 5)
+    assert "plateau_active=true" in prompt
+    assert "plateau_suppressed_by=keep_draft" in prompt
+
+
+def test_frontier_slice2_codeact_env_snapshot_slim_prompt_and_subprocess(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    ws = tmp_path / "ws"
+    work = ws / "work"
+    task_files = ws / "task_files"
+    archive = ws / ".archive"
+    tools_dir = ws / ".harness_tools"
+    for d in (work, task_files, archive, tools_dir):
+        d.mkdir(parents=True)
+    (ws / "init.py").write_text("def solve(): return 1\n", encoding="utf-8")
+    (archive / "best.py").write_text("def solve(): return 1\n", encoding="utf-8")
+    (archive / "last_draft_iter2.py").write_text("def solve(): return 99\n", encoding="utf-8")
+    (work / "parallel_v2.py").write_text("def solve():\n    return 2\n", encoding="utf-8")
+    src_ctx = Path(__file__).resolve().parents[1] / "packages" / "cognitive-harness" / "src" / "harness_ctx.py"
+    shutil.copy2(src_ctx, tools_dir / "harness_ctx.py")
+
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=3,
+        plateau_switch_after=2,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=10,
+    )
+    rows = []
+    for i in range(1, 7):
+        rows.append({
+            "iteration": i, "sha256": f"{i:08x}abcdef", "valid": True,
+            "decision": "accepted", "score": float(i), "relative_score": float(i),
+            "metrics": {"elapsed_s": 12.5, "extra_big": "x" * 100},
+            "validation_diagnostic": "D" * 600,
+        })
+    parent = {"parent": None, "requested": "best", "applied": "best", "candidate": "root"}
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = types.SimpleNamespace(algorithm={})
+    state_file = ws / ".frontier_state.json"
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="init.py", archive_dir=archive,
+        staged_files=["spec.md"], tracker=tracker, parent=parent, history_row=rows[-1],
+        history_rows=rows, iteration=7, iterations=10,
+        last_overwritten_draft="./.archive/last_draft_iter2.py",
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    assert any(b["path"] == "work/parallel_v2.py" for b in snap["workspace_branches"])
+    assert any(d["path"] == "./.archive/last_draft_iter2.py" for d in snap["draft_backups"])
+    assert snap["last_overwritten_draft"] == "./.archive/last_draft_iter2.py"
+
+    env = algo._build_runtime_env(
+        workspace=ws, target_name="init.py", task_files=task_files, archive_dir=archive,
+        state_file=state_file, staged_files=["spec.md"], tracker=tracker, history_row=rows[-1], iteration=7,
+    )
+    assert env["HARNESS_STATE_FILE"] == str(state_file.resolve())
+    assert env["HARNESS_LEDGER_FILE"] == str((work / "experiment_ledger.jsonl").resolve())
+    assert env["HARNESS_BRANCHES_DIR"] == str(work.resolve())
+    assert env["HARNESS_BEST_FILE"] == str((archive / "best.py").resolve())
+    assert str(tools_dir.resolve()) in env["PYTHONPATH"].split(os.pathsep)
+
+    prompt = algo._prompt_text(
+        "Optimize solver", "init.py", tracker, parent, rows[-1], 7, 10,
+        staged_files=["spec.md"], codemode_active=True, history_rows=rows,
+        last_overwritten_draft="./.archive/last_draft_iter2.py",
+    )
+    assert "Previous draft preserved at ./.archive/last_draft_iter2.py." in prompt
+    assert "Recent official ledger:\n" in prompt
+    ledger_section = prompt.split("Recent official ledger:\n", 1)[1].split("\n\n", 1)[0]
+    assert len(ledger_section.splitlines()) <= 3
+    assert "Previous official evaluation: " in prompt
+    prev_section = prompt.split("Previous official evaluation: ", 1)[1].split("\n\n", 1)[0]
+    assert len(prev_section) <= 500
+    for token in ("FRONTIER_TARGET_FILE", "FRONTIER_STATE_FILE", "json.load", "./task_files/", "./.archive/best", "codemode", "submit_candidate", "harness_ctx", "./work/"):
+        assert token in prompt, f"missing expected prompt token: {token}"
+
+    # End-to-end subprocess import & write/read through PYTHONPATH.
+    sub_env = {**os.environ, **env}
+    proc = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import json, harness_ctx as ctx; "
+            "ctx.log_experiment(hypothesis='parallel restart', artifact='work/parallel_v2.py', lever_class='parallel', verdict='improved', conclusion='ok'); "
+            "pv = ctx.plateau_view(); "
+            "print(json.dumps({'count': pv['local_experiments_count'], 'levers': pv['tried_lever_classes'], 'branches': [b['path'] for b in pv['active_branches']]}))",
+        ],
+        cwd=str(ws), env=sub_env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    payload = json.loads(proc.stdout.strip())
+    assert payload == {"count": 1, "levers": ["parallel"], "branches": ["work/parallel_v2.py"]}
+    assert "call submit_candidate once" in prompt
+
+
+def test_keep_draft_bounded_escape_hatch_and_reset(tmp_path):
+    init_file = tmp_path / "init.py"
+    init_file.write_text("def solve(): return 1\n", encoding="utf-8")
+    tracker = eval_state.FrontierEvalTracker(
+        tmp_path / "out",
+        repo_root=tmp_path,
+        target_score=None,
+        paired_evaluation=False,
+        best_confirmation_evaluations=1,
+        max_artifact_retests=0,
+        max_retests_per_artifact=0,
+        max_consecutive_duplicates=5,
+        plateau_switch_after=2,
+        max_keep_draft_without_improvement=3,
+        no_progress_stop_rounds=0,
+        initial_artifact=init_file,
+        model="mock-model",
+        evolution_arm="full",
+        iterations=10,
+    )
+    # Seed baseline best.
+    rec0 = {"sha256": "aaa000", "candidate_path": str(init_file)}
+    tracker.note_submission(rec0)
+    tracker.record_evaluation(rec0, {"valid": True, "score": 10.0, "metrics": {"combined_score": 10.0, "valid": 1.0}})
+
+    # First 3 non-improving keep_draft iterations keep the draft and track streak.
+    for i in range(1, 4):
+        sel = tracker.select_parent_for_submission(i + 1, selection="keep_draft")
+        assert sel["applied"] == "keep_draft"
+        cand = tmp_path / f"d{i}.py"
+        cand.write_text(f"def solve(): return -{i}\n", encoding="utf-8")
+        rec = {"sha256": f"ddd{i:03d}", "candidate_path": str(cand)}
+        tracker.note_submission(rec)
+        tracker.record_evaluation(
+            rec,
+            {"valid": True, "score": 5.0, "metrics": {"combined_score": 5.0, "valid": 1.0}},
+            parent_selection=sel,
+        )
+        assert tracker.keep_draft_no_improve_streak == i
+
+    # Preview reflects release without mutating.
+    preview = tracker.plan_parent(5, selection="keep_draft")
+    assert preview["reason"] == "plateau_exploration"
+    assert preview["plateau_keep_draft_released"] is True
+    assert tracker.plateau_switches == 0
+
+    # Actual selection releases keep_draft to plateau exploration and resets streak.
+    released = tracker.select_parent_for_submission(5, selection="keep_draft")
+    assert released["reason"] == "plateau_exploration"
+    assert released["plateau_keep_draft_released"] is True
+    assert released["released_from"] == "keep_draft"
+    assert released["keep_draft_no_improve_streak"] == 3
+    assert tracker.plateau_switches == 1
+    assert tracker.keep_draft_no_improve_streak == 0
+
+    # Improvement resets keep_draft_no_improve_streak immediately.
+    sel_k = tracker.select_parent_for_submission(6, selection="keep_draft")
+    tracker.note_no_submission(6, "no sub", "", parent_selection=sel_k)
+    assert tracker.keep_draft_no_improve_streak == 1
+    better = tmp_path / "better.py"
+    better.write_text("def solve(): return 100\n", encoding="utf-8")
+    rec_b = {"sha256": "bbb999", "candidate_path": str(better)}
+    tracker.note_submission(rec_b)
+    tracker.record_evaluation(
+        rec_b,
+        {"valid": True, "score": 20.0, "metrics": {"combined_score": 20.0, "valid": 1.0}},
+        parent_selection=sel_k,
+    )
+    assert tracker.keep_draft_no_improve_streak == 0

@@ -157,7 +157,10 @@ export function workspaceDelta(wsRoot: string | undefined, list: (subdir: string
   }
   const scripts = files.filter(rel => /\.(py|sh|ps1|js|ts)$/.test(rel) && !rel.startsWith(".harness_tools/")).slice(0, 12);
   const harnessTools = existsSync(resolve(wsRoot, ".harness_tools"))
-    ? (list(".harness_tools", 40)).filter(rel => rel.endsWith(".py")).map(rel => rel.replace(/^\.harness_tools\//, "").replace(/\.py$/, "")) : [];
+    ? (list(".harness_tools", 40))
+      .filter(rel => rel.endsWith(".py") && !rel.endsWith("/__init__.py") && !rel.endsWith("/harness_ctx.py"))
+      .map(rel => rel.replace(/^\.harness_tools\//, "").replace(/\.py$/, ""))
+    : [];
   let total_bytes = 0;
   for (const rel of files) { try { total_bytes += statSync(resolve(wsRoot, rel)).size; } catch { /* deleted */ } }
   return {
@@ -350,6 +353,10 @@ export function buildCompactDossier(input: Record<string, any>): string {
         last_task_tool_calls: unitToolSummary.calls,
         unknown_duration_tools: unitToolSummary.unknown_duration_tools } : {}),
       tokens_by_actor: tokensByActor,
+      ...(Number(boundary.cadenceSnapshot?.reviews_since_last_improvement ?? 0) > 0
+        ? { reviews_since_last_improvement: Number(boundary.cadenceSnapshot.reviews_since_last_improvement) } : {}),
+      ...(Number(boundary.cadenceSnapshot?.consecutive_incomplete_reviews ?? 0) > 0
+        ? { consecutive_incomplete_reviews: Number(boundary.cadenceSnapshot.consecutive_incomplete_reviews) } : {}),
     }),
     task_anchor: clip(boundary.task?.prompt ?? "", 300),
     cross_track_alert: crossTrackAlert(input),
@@ -417,6 +424,11 @@ export function buildCompactDossier(input: Record<string, any>): string {
         local_ok_official_failed: input.localOkOfficialFailedCount,
       }),
       workspace_delta: input.workspacePolicy ? workspaceDelta(input.workspaceRoot, input.listWorkspaceFiles) : undefined,
+      task_experiments: input.experimentLedger && (
+        input.experimentLedger.local_count > 0
+        || (input.experimentLedger.active_branches?.length ?? 0) > 0
+        || (input.experimentLedger.refuted_directions?.length ?? 0) > 0
+      ) ? omitEmpty(input.experimentLedger) : undefined,
     };
   } else {
     const strategyBrief = brief ?? {};
@@ -496,6 +508,11 @@ export function buildCompactDossier(input: Record<string, any>): string {
         recent_experiments: recentExperiments,
         active_trial_summary: continuity?.capability?.activeTrialSummary,
       }),
+      task_experiments: input.experimentLedger && (
+        input.experimentLedger.local_count > 0
+        || (input.experimentLedger.active_branches?.length ?? 0) > 0
+        || (input.experimentLedger.refuted_directions?.length ?? 0) > 0
+      ) ? omitEmpty(input.experimentLedger) : undefined,
     };
   }
   // Drop keys whose value is entirely empty (e.g. an all-empty recent_failures_and_checks or search_topology).

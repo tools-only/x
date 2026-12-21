@@ -62,9 +62,12 @@ DEFAULTS: dict[str, Any] = {
     "max_retests_per_artifact": 1,
     "max_consecutive_duplicates": 3,
     "plateau_switch_after": 2,
+    "max_keep_draft_without_improvement": 3,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
+    "bash_timeout_seconds": 120,
+    "max_bash_timeout_seconds": 300,
 }
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
@@ -338,22 +341,40 @@ class CognitivePiAlgorithm(Algorithm):
             except (OSError, json.JSONDecodeError):
                 review = {}
         changed = review.get("changed_components") or []
+        raw_decision = str(review.get("decision") or "").strip()
+        if raw_decision == "incomplete":
+            decision = "incomplete"
+        elif changed:
+            decision = "evolved"
+        else:
+            decision = raw_decision or "no_change"
+        incomplete_with_mutations = bool(decision == "incomplete" and changed)
         controls = ack.get("controls") if isinstance(ack, dict) and isinstance(ack.get("controls"), dict) else {}
-        out = {"decision": "evolved" if changed else (review.get("decision") or "no_change"),
+        out: dict[str, Any] = {
+               "decision": decision,
+               "incomplete_with_mutations": incomplete_with_mutations,
                "note": str(review.get("note") or ""),
                "mutations": [str(m) for m in (review.get("mutations") or [])],
                "changed_components": changed,
                "controls": controls,
                "iteration": iteration, "sequence": review.get("sequence"), "ack": ack}
+        if review.get("termination_reason") is not None:
+            out["termination_reason"] = review.get("termination_reason")
+        if review.get("incomplete_tracks") is not None:
+            out["incomplete_tracks"] = list(review.get("incomplete_tracks") or [])
         try:
             (self._state_dir() / "adapt-handoff.json").write_text(json.dumps(out, ensure_ascii=False, default=str), encoding="utf-8")
             (self._state_dir() / "adapt-ack.json").write_text(json.dumps({"ok": True, "decision": out["decision"]}), encoding="utf-8")
         except OSError:
             pass
         rows = getattr(self, "_adapt_history_rows", None)
-        summary = {"iteration": iteration, "round": 0, "kind": "adapt_review",
-                   "decision": out["decision"], "note": out["note"],
-                   "changed_components": changed, "components": changed}
+        summary: dict[str, Any] = {"iteration": iteration, "round": 0, "kind": "adapt_review",
+                   "decision": out["decision"], "incomplete_with_mutations": incomplete_with_mutations,
+                   "note": out["note"], "changed_components": changed, "components": changed}
+        if "termination_reason" in out:
+            summary["termination_reason"] = out["termination_reason"]
+        if "incomplete_tracks" in out:
+            summary["incomplete_tracks"] = out["incomplete_tracks"]
         if isinstance(rows, list):
             rows.append(summary)
         tracker = getattr(self, "_adapt_tracker", None)
@@ -571,22 +592,39 @@ class CognitivePiAlgorithm(Algorithm):
                 target_sha = _sha256_text(target_path.read_text(encoding="utf-8", errors="replace"))[:12]
         except OSError:
             target_sha = ""
+        ws_resolved = workspace.resolve()
+        branches_dir = ws_resolved / "work"
+        ledger_file = branches_dir / "experiment_ledger.jsonl"
+        harness_tools_dir = ws_resolved / ".harness_tools"
+        best_file_resolved = (archive_dir / ("best" + Path(target_name).suffix)).resolve()
+        existing_py_path = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        tools_str = str(harness_tools_dir)
+        merged_py_path = [tools_str, *[p for p in existing_py_path if p != tools_str]]
         env: dict[str, str] = {
-            "FRONTIER_WORKSPACE": str(workspace.resolve()),
+            "FRONTIER_WORKSPACE": str(ws_resolved),
             "FRONTIER_TARGET_FILE": str(target_path.resolve()),
             "FRONTIER_TARGET_SHA": target_sha,
             "FRONTIER_TASK_FILES_DIR": str(task_files.resolve()),
             "FRONTIER_ARCHIVE_DIR": str(archive_dir.resolve()),
-            "FRONTIER_BEST_FILE": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
+            "FRONTIER_BEST_FILE": str(best_file_resolved),
             "FRONTIER_STATE_FILE": str(state_file.resolve()),
             "FRONTIER_STAGED_FILES": json.dumps(staged_files, ensure_ascii=False),
             "FRONTIER_ITERATION": str(iteration),
+            "FRONTIER_NO_PROGRESS_STREAK": str(status.get("no_progress_streak", 0)),
+            "FRONTIER_PLATEAU_ACTIVE": "true" if status.get("plateau_active") else "false",
             "FRONTIER_BEST_SCORE": "" if best is None else str(best),
             "FRONTIER_LAST_SCORE": "" if not eval_summary or eval_summary.get("relative_score", eval_summary.get("score")) is None
             else str(eval_summary.get("relative_score", eval_summary.get("score"))),
             "FRONTIER_LAST_VALID": "" if not eval_summary or eval_summary.get("valid") is None else str(bool(eval_summary.get("valid"))).lower(),
             "FRONTIER_LAST_DECISION": "" if not eval_summary or not eval_summary.get("decision") else str(eval_summary.get("decision")),
             "FRONTIER_LAST_EVAL_JSON": json.dumps(eval_summary or {}, ensure_ascii=False, default=str)[:4000],
+            "HARNESS_WORKSPACE": str(ws_resolved),
+            "HARNESS_STATE_FILE": str(state_file.resolve()),
+            "HARNESS_LEDGER_FILE": str(ledger_file),
+            "HARNESS_BRANCHES_DIR": str(branches_dir),
+            "HARNESS_BEST_FILE": str(best_file_resolved),
+            "HARNESS_ITERATION": str(iteration),
+            "PYTHONPATH": os.pathsep.join(merged_py_path),
         }
         if "host_cpus" in hw:
             env["FRONTIER_HOST_CPUS"] = str(hw["host_cpus"])
@@ -710,6 +748,86 @@ class CognitivePiAlgorithm(Algorithm):
         except OSError:
             target_sha = ""
         eval_timeout = self._eval_timeout_seconds()
+    @staticmethod
+    def _workspace_branch_and_draft_summary(
+        workspace: Path, archive_dir: Path,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Compact summary of resumable ./work branches and ./.archive/last_draft_iter* backups."""
+        branches: list[dict[str, Any]] = []
+        work_dir = workspace / "work"
+        code_suffixes = {".py", ".js", ".ts", ".mjs", ".sh", ".ps1", ".c", ".cc", ".cpp", ".h", ".rs", ".go", ".cu", ".json"}
+        if work_dir.is_dir():
+            candidates: list[tuple[float, Path]] = []
+            for root, dirs, files in os.walk(work_dir):
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "node_modules") and not d.startswith(".")]
+                root_path = Path(root)
+                if len(root_path.relative_to(work_dir).parts) >= 2:
+                    dirs[:] = []
+                for fname in files:
+                    if fname.startswith(".") or fname == "experiment_ledger.jsonl":
+                        continue
+                    fpath = root_path / fname
+                    if fpath.suffix.lower() not in code_suffixes:
+                        continue
+                    try:
+                        candidates.append((fpath.stat().st_mtime, fpath))
+                    except OSError:
+                        continue
+            candidates.sort(key=lambda pair: -pair[0])
+            for _mtime, fpath in candidates[:12]:
+                try:
+                    data = fpath.read_bytes()
+                    branches.append({
+                        "path": fpath.relative_to(workspace).as_posix(),
+                        "sha12": hashlib.sha256(data).hexdigest()[:12],
+                        "bytes": len(data),
+                    })
+                except OSError:
+                    continue
+        drafts: list[dict[str, Any]] = []
+        if archive_dir.is_dir():
+            draft_files: list[tuple[float, Path]] = []
+            for fpath in archive_dir.glob("last_draft_iter*"):
+                if fpath.is_file():
+                    try:
+                        draft_files.append((fpath.stat().st_mtime, fpath))
+                    except OSError:
+                        continue
+            draft_files.sort(key=lambda pair: -pair[0])
+            for _mtime, fpath in draft_files[:5]:
+                try:
+                    data = fpath.read_bytes()
+                    drafts.append({
+                        "path": f"./.archive/{fpath.name}",
+                        "sha12": hashlib.sha256(data).hexdigest()[:12],
+                        "bytes": len(data),
+                    })
+                except OSError:
+                    continue
+        return branches, drafts
+
+    def _write_state_snapshot(
+        self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
+        staged_files: list[str], tracker: Any, parent: dict[str, Any],
+        history_row: dict[str, Any] | None, history_rows: list[dict[str, Any]] | None,
+        iteration: int, iterations: int,
+        remaining_model_calls: int | None = None,
+        remaining_wall_s: float | None = None,
+        last_overwritten_draft: str | None = None,
+    ) -> None:
+        status = tracker.status()
+        eval_rows = [row for row in (history_rows or []) if isinstance(row, dict) and row.get("kind") != "adapt_review"]
+        latest_eval = eval_rows[-1] if eval_rows else history_row
+        hw = self._host_hardware_facts()
+        target_path = workspace / target_name
+        target_sha = ""
+        try:
+            if target_path.is_file():
+                target_sha = _sha256_text(target_path.read_text(encoding="utf-8", errors="replace"))[:12]
+        except OSError:
+            target_sha = ""
+        eval_timeout = self._eval_timeout_seconds()
+        workspace_branches, draft_backups = self._workspace_branch_and_draft_summary(workspace, archive_dir)
         snapshot = {
             "iteration": iteration,
             "iterations": iterations,
@@ -723,6 +841,14 @@ class CognitivePiAlgorithm(Algorithm):
             **({"eval_timeout_s": eval_timeout} if eval_timeout is not None else {}),
             "best_score": status.get("best_score"),
             "no_progress_streak": status.get("no_progress_streak", 0),
+            "plateau_switch_after": status.get("plateau_switch_after", 0),
+            "plateau_active": bool(status.get("plateau_active", False)),
+            "plateau_switches": status.get("plateau_switches", 0),
+            "keep_draft_no_improve_streak": status.get("keep_draft_no_improve_streak", 0),
+            **({"plateau_keep_draft_released": True}
+               if isinstance(parent, dict) and parent.get("plateau_keep_draft_released") else {}),
+            **({"plateau_suppressed_by": parent["plateau_suppressed_by"]}
+               if isinstance(parent, dict) and parent.get("plateau_suppressed_by") else {}),
             "evaluated": status.get("evaluated", 0),
             "parent": parent,
             "last_eval": self._compact_eval_summary(latest_eval),
@@ -731,6 +857,9 @@ class CognitivePiAlgorithm(Algorithm):
             "remaining_units": max(0, int(iterations) - int(iteration)),
             **({"remaining_model_calls": max(0, int(remaining_model_calls))} if remaining_model_calls is not None else {}),
             **({"remaining_wall_s": max(0, int(remaining_wall_s))} if remaining_wall_s is not None else {}),
+            "workspace_branches": workspace_branches,
+            "draft_backups": draft_backups,
+            **({"last_overwritten_draft": last_overwritten_draft} if last_overwritten_draft else {}),
         }
         rows = self._trajectory_rows(history_rows)
         snapshot["trajectory_rows"] = rows
@@ -756,7 +885,8 @@ class CognitivePiAlgorithm(Algorithm):
                      *, staged_files: list[str] | None = None,
                      frontier_root: str | None = None,
                      codemode_active: bool = False,
-                     history_rows: list[dict[str, Any]] | None = None) -> str:
+                     history_rows: list[dict[str, Any]] | None = None,
+                     last_overwritten_draft: str | None = None) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
@@ -772,6 +902,12 @@ class CognitivePiAlgorithm(Algorithm):
             f"no_progress_streak={status.get('no_progress_streak', 0)}",
             f"evaluated={status.get('evaluated', 0)}",
         ]
+        if status.get("plateau_active"):
+            facts.append("plateau_active=true")
+            if isinstance(parent, dict) and parent.get("plateau_suppressed_by"):
+                facts.append(f"plateau_suppressed_by={parent['plateau_suppressed_by']}")
+        if isinstance(parent, dict) and parent.get("plateau_keep_draft_released"):
+            facts.append("plateau_keep_draft_released=true")
         if "host_cpus" in hw:
             facts.append(f"host_cpus={hw['host_cpus']}")
         if "host_ram_gb" in hw:
@@ -782,44 +918,45 @@ class CognitivePiAlgorithm(Algorithm):
         staged_desc = ", ".join(staged) if staged else "(none)"
         has_root = bool(frontier_root if frontier_root is not None else os.environ.get("FRONTIER_ENGINEERING_ROOT"))
         access_line = (
-            "Host benchmark root is exposed in os.environ['FRONTIER_ENGINEERING_ROOT'] "
-            "(read directly from os.environ in Python; do not scan the filesystem)."
+            "Host root: os.environ['FRONTIER_ENGINEERING_ROOT']."
             if has_root else
-            "External benchmark/evaluator files outside this workspace and ./task_files/ are not accessible; "
-            "do not search the filesystem outside the workspace."
+            "Only workspace and ./task_files/ are accessible."
         )
-        batching_line = (
-            "Use `codemode` to batch multiple tools in one turn (JS async body, e.g. "
-            "`const [a, b] = await Promise.all([tools.read({path: '" + target_name + "'}), tools.bash({command: '...'})]); return {a, b}`; "
-            "nested calls do not spend extra unit turns), then call `submit_candidate` separately as the final tool call; "
-            "or combine multi-step checks into one bash/Python script."
+        batch_hint = (
+            "Use `codemode` to batch tool calls, then call `submit_candidate` separately."
             if codemode_active else
-            "Batch related inspection, multi-variant local benchmarks, or edit-and-verify steps into a single bash/Python script "
-            "rather than spending separate turns on tiny commands."
+            "Batch related checks/benchmarks in one script."
         )
         eval_summary = self._compact_eval_summary(history_row)
-        ledger_lines = self._format_official_ledger(history_rows, limit=6)
+        ledger_lines = self._format_official_ledger(history_rows, limit=3)
         parts = [
             QUERY_MARKER,
             task_text.strip(),
             "Facts: " + " | ".join(facts),
         ]
+        if last_overwritten_draft:
+            parts.append(f"Previous draft preserved at {last_overwritten_draft}.")
         if ledger_lines:
             parts.append("Recent official ledger:\n" + "\n".join(ledger_lines))
         if eval_summary is not None:
-            parts.append("Previous official evaluation: " + json.dumps(eval_summary, ensure_ascii=False, default=str)[:2400])
+            compact_prev: dict[str, Any] = {
+                k: eval_summary[k]
+                for k in ("iteration", "valid", "decision", "score", "relative_score")
+                if k in eval_summary and eval_summary[k] is not None
+            }
+            metrics = eval_summary.get("metrics") if isinstance(eval_summary.get("metrics"), dict) else {}
+            if "elapsed_s" in metrics and metrics["elapsed_s"] is not None:
+                compact_prev["elapsed_s"] = metrics["elapsed_s"]
+            diag = str(eval_summary.get("validation_diagnostic") or "").strip()
+            if diag:
+                compact_prev["diagnostic"] = diag[:200]
+            parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:480])
         parts.append(
-            f"You are working in the current directory (.). Target file: {target_name}. "
-            f"Staged public files in ./task_files/: {staged_desc}. {access_line} "
-            "Live task/eval variables in os.environ (updated every iteration): "
-            "FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, "
-            "FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/ledger_lines/staged_files via json.load), "
-            "FRONTIER_LAST_EVAL_JSON (parse via json.loads), and FRONTIER_HOST_CPUS. "
-            "The verified best solution is kept read-only in ./.archive/best" + Path(target_name).suffix
-            + " for comparison; other workspace files persist across iterations. "
-            f"{batching_line} "
-            f"Focus this iteration on a concrete improvement to {target_name} (full rewrites are welcome), "
-            f"then call submit_candidate once (defaults to {target_name}, or pass a workspace path) before your tool budget runs out."
+            f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
+            "CodeAct state: `import harness_ctx as ctx` (`ctx.state()`, `ctx.log_experiment(...)`, `ctx.branches()`, `ctx.plateau_view()`). "
+            "Env: FRONTIER_TARGET_FILE, FRONTIER_STATE_FILE (`json.load` for full history/metrics). "
+            "Keep multi-step rewrites in `./work/<branch>.py` so failed attempts survive parent switches. "
+            f"{batch_hint} call submit_candidate once before budget runs out."
         )
         return "\n\n".join(parts)
 
@@ -833,7 +970,8 @@ class CognitivePiAlgorithm(Algorithm):
                       staged_files: list[str] | None = None,
                       codemode_active: bool | None = None,
                       remaining_model_calls: int | None = None,
-                      remaining_wall_s: float | None = None) -> dict[str, str]:
+                      remaining_wall_s: float | None = None,
+                      last_overwritten_draft: str | None = None) -> dict[str, str]:
         status = tracker.status()
         feedback = dict(tracker.best_metrics or {})
         if history_row:
@@ -852,6 +990,7 @@ class CognitivePiAlgorithm(Algorithm):
             staged_files=staged, tracker=tracker, parent=parent, history_row=history_row,
             history_rows=history_rows, iteration=iteration, iterations=iterations,
             remaining_model_calls=remaining_model_calls, remaining_wall_s=remaining_wall_s,
+            last_overwritten_draft=last_overwritten_draft,
         )
         runtime_env = self._build_runtime_env(
             workspace=workspace, target_name=target_name, task_files=task_files,
@@ -861,6 +1000,10 @@ class CognitivePiAlgorithm(Algorithm):
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         max_wall_s = float(configured_wall) if configured_wall is not None and math.isfinite(float(configured_wall)) else None
         max_model_calls_cfg = int(self.cfg.algorithm.get("max_model_calls") or 500)
+        raw_bash_timeout = options.get("bash_timeout_seconds")
+        bash_timeout_s = float(raw_bash_timeout) if isinstance(raw_bash_timeout, (int, float)) and not isinstance(raw_bash_timeout, bool) and raw_bash_timeout > 0 else None
+        raw_max_bash_timeout = options.get("max_bash_timeout_seconds")
+        max_bash_timeout_s = float(raw_max_bash_timeout) if isinstance(raw_max_bash_timeout, (int, float)) and not isinstance(raw_max_bash_timeout, bool) and raw_max_bash_timeout > 0 else None
         payload = {
             "root": str(state_dir),
             "workspace_root": str(workspace),
@@ -877,6 +1020,8 @@ class CognitivePiAlgorithm(Algorithm):
             "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
             "max_wall_seconds": max_wall_s,
             "max_model_calls": max_model_calls_cfg,
+            "bash_timeout_seconds": bash_timeout_s,
+            "max_bash_timeout_seconds": max_bash_timeout_s,
             "remaining_wall_s": float(remaining_wall_s) if remaining_wall_s is not None and math.isfinite(remaining_wall_s) else None,
             "remaining_model_calls": int(remaining_model_calls) if remaining_model_calls is not None else None,
             "evolution_arm": arm,
@@ -1037,7 +1182,7 @@ class CognitivePiAlgorithm(Algorithm):
         archive_dir = workspace / ".archive"
         harness_tools = workspace / ".harness_tools"
         agent_dir = state_dir / ".pi-agent"
-        for directory in (candidates_dir, state_dir / "components", task_files, archive_dir, harness_tools, agent_dir):
+        for directory in (candidates_dir, state_dir / "components", task_files, archive_dir, harness_tools, agent_dir, workspace / "work"):
             directory.mkdir(parents=True, exist_ok=True)
         config_path = state_dir / "frontier-pi-config.json"
         for stale in (config_path, state_dir / "public-events.jsonl", state_dir / "adapt-ack.json"):
@@ -1078,6 +1223,7 @@ class CognitivePiAlgorithm(Algorithm):
             max_retests_per_artifact=int(options["max_retests_per_artifact"]),
             max_consecutive_duplicates=int(options["max_consecutive_duplicates"]),
             plateau_switch_after=int(options["plateau_switch_after"]),
+            max_keep_draft_without_improvement=int(options["max_keep_draft_without_improvement"]),
             no_progress_stop_rounds=int(options["no_progress_stop_rounds"]),
             initial_artifact=initial_copy, model=model,
             evolution_arm=str(options["evolution_arm"]), iterations=iterations,
@@ -1119,7 +1265,8 @@ class CognitivePiAlgorithm(Algorithm):
             latest_runtime_env: dict[str, str] = {}
 
             def config_args(parent: dict[str, Any], history_row: dict[str, Any] | None,
-                            *, rows: list[dict[str, Any]] | None = None, iteration: int = 0) -> None:
+                            *, rows: list[dict[str, Any]] | None = None, iteration: int = 0,
+                            last_overwritten_draft: str | None = None) -> None:
                 nonlocal latest_runtime_env
                 latest_runtime_env = self._write_config(
                     config_path, state_dir=state_dir, workspace=workspace, task_files=task_files,
@@ -1131,6 +1278,7 @@ class CognitivePiAlgorithm(Algorithm):
                     remaining_model_calls=max(0, call_limit - int(getattr(proxy, "calls", 0))),
                     remaining_wall_s=(max(0.0, wall_limit - (time.monotonic() - started))
                                       if math.isfinite(wall_limit) else None),
+                    last_overwritten_draft=last_overwritten_draft,
                 )
 
             def refresh_snapshot() -> None:
@@ -1200,12 +1348,17 @@ class CognitivePiAlgorithm(Algorithm):
                     selection = "best"
 
             def select_parent_for_control(iteration_idx: int) -> dict[str, Any]:
+                plateau_active = tracker.is_plateau_active()
                 if iteration_idx > 1 and selection == "root":
-                    return {
+                    result: dict[str, Any] = {
                         "parent": None, "reason": "root", "applied": "root",
                         "candidate": None, "score": None,
                         "no_progress_streak": tracker.no_progress_streak, "requested": "root",
+                        "plateau_active": plateau_active,
                     }
+                    if plateau_active:
+                        result["plateau_suppressed_by"] = "root"
+                    return result
                 if iteration_idx > 1 and selection not in ("best", "diverse", "root", "keep_draft", "latest"):
                     matched_sha: str | None = None
                     if selection in tracker.artifact_records:
@@ -1216,13 +1369,17 @@ class CognitivePiAlgorithm(Algorithm):
                             matched_sha = hits[0]
                     if matched_sha is not None:
                         record = tracker.artifact_records.get(matched_sha) or {}
-                        return {
+                        result = {
                             "parent": matched_sha, "reason": "selected", "applied": "archive",
                             "candidate": record.get("candidate") or matched_sha,
                             "score": record.get("score"),
                             "no_progress_streak": tracker.no_progress_streak,
                             "requested": selection,
+                            "plateau_active": plateau_active,
                         }
+                        if plateau_active:
+                            result["plateau_suppressed_by"] = "explicit_parent"
+                        return result
                 return tracker.select_parent_for_submission(iteration_idx, selection=selection)
 
             def resolve_parent_path(parent_info: dict[str, Any]) -> Path:
@@ -1290,11 +1447,14 @@ class CognitivePiAlgorithm(Algorithm):
                 parent = select_parent_for_control(iteration)
                 parent_path = resolve_parent_path(parent)
                 keep_draft = parent.get("applied") in ("keep_draft", "latest")
+                last_overwritten_draft: str | None = None
                 if not keep_draft and parent_path.exists():
                     # Preserve an unfinished workspace draft before a parent switch overwrites it.
                     try:
                         if workspace_target.exists() and workspace_target.read_bytes() != parent_path.read_bytes():
-                            backup_workspace_draft(workspace_target, archive_dir, iteration)
+                            backed_up = backup_workspace_draft(workspace_target, archive_dir, iteration)
+                            if backed_up is not None:
+                                last_overwritten_draft = f"./.archive/{backed_up.name}"
                     except OSError:
                         pass
                     sync_parent_to_workspace(parent_path, workspace_target)
@@ -1305,7 +1465,10 @@ class CognitivePiAlgorithm(Algorithm):
                     except OSError:
                         pass
                 sync_run_meta()
-                config_args(parent, self._last_eval_row(history_rows), rows=history_rows, iteration=iteration)
+                config_args(
+                    parent, self._last_eval_row(history_rows), rows=history_rows,
+                    iteration=iteration, last_overwritten_draft=last_overwritten_draft,
+                )
 
                 # Sequence 2k-1: task input.
                 input_seq = next_sequence()
@@ -1339,7 +1502,8 @@ class CognitivePiAlgorithm(Algorithm):
                 prompt = self._prompt_text(task_text, target_name, tracker, parent,
                                            self._last_eval_row(history_rows), iteration, iterations,
                                            staged_files=staged_files, codemode_active=codemode_active,
-                                           history_rows=history_rows)
+                                           history_rows=history_rows,
+                                           last_overwritten_draft=last_overwritten_draft)
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None
@@ -1469,8 +1633,13 @@ class CognitivePiAlgorithm(Algorithm):
                             complete_adapt(dup_sync)
                     else:
                         no_sub_summary, no_sub_diag = _format_no_submission_summary(all_turn_events)
+                        no_sub_entry = tracker.note_no_submission(
+                            iteration, no_sub_summary, no_sub_diag, parent_selection=parent
+                        )
+                        history_rows.append(no_sub_entry)
                         none_payload: dict[str, Any] = {
                             "status": "unknown", "summary": no_sub_summary,
+                            "no_progress_streak": tracker.no_progress_streak,
                             "valid": False, "improved": False, "episode_complete": True,
                             "run_complete": False, "final": False, "iteration": iteration,
                         }

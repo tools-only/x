@@ -1295,3 +1295,404 @@ test("a protocol-only failure is tagged so the review loop can forgive it", asyn
   assert.equal(Boolean(reserved.isError), true);
   assert.equal((reserved as any).format_error, true, JSON.stringify(reserved));
 });
+
+test("workspacePolicy enforces default and max wall timeouts on bash/powershell calls including nested codemode calls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-shell-timeout-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks } = makeHost({
+    root, workspaceRoot,
+    workspacePolicy: {
+      workspaceRoot,
+      enableWorkTool: false,
+      enablePythonTool: false,
+      defaultShellTimeoutSeconds: 120,
+      maxShellTimeoutSeconds: 300,
+    },
+  });
+  const toolCall = hooks.get("tool_call");
+
+  // Omitted timeout gets patched to defaultShellTimeoutSeconds.
+  const omitted: any = { toolName: "bash", input: { command: "python bench.py" } };
+  assert.equal(await toolCall(omitted), undefined);
+  assert.equal(omitted.input.timeout, 120);
+
+  // Oversized timeout gets clamped to maxShellTimeoutSeconds.
+  const oversized: any = { toolName: "bash", input: { command: "python bench.py", timeout: 9999 } };
+  assert.equal(await toolCall(oversized), undefined);
+  assert.equal(oversized.input.timeout, 300);
+
+  // Reasonable explicit timeout stays untouched.
+  const reasonable: any = { toolName: "bash", input: { command: "echo ok", timeout: 45 } };
+  assert.equal(await toolCall(reasonable), undefined);
+  assert.equal(reasonable.input.timeout, 45);
+
+  // Nested codemode bash call also gets patched.
+  const nested: any = { toolName: "bash", parentToolCallId: "cm-1", input: { command: "python nested.py" } };
+  assert.equal(await toolCall(nested), undefined);
+  assert.equal(nested.input.timeout, 120);
+
+  // powershell also gets patched.
+  const ps: any = { toolName: "powershell", input: { command: "Write-Output ok" } };
+  assert.equal(await toolCall(ps), undefined);
+  assert.equal(ps.input.timeout, 120);
+
+  const audits = readFileSync(join(root, "process-evidence.jsonl"), "utf8")
+    .trim().split("\n").map(line => JSON.parse(line)).filter(e => e.type === "bash_audit");
+  assert.equal(audits.length, 5);
+  assert.equal(audits[0].timeout_s, 120);
+  assert.equal(audits[0].timeout_patched, true);
+  assert.equal(audits[1].timeout_s, 300);
+  assert.equal(audits[1].timeout_patched, true);
+  assert.equal(audits[2].timeout_s, 45);
+  assert.equal(audits[2].timeout_patched, undefined);
+  assert.equal(audits[3].timeout_s, 120);
+  assert.equal(audits[3].timeout_patched, true);
+  assert.equal(audits[4].timeout_s, 120);
+  assert.equal(audits[4].timeout_patched, true);
+
+  // Negative case: when no shell timeout policy is configured, input.timeout is untouched.
+  const rootNoCap = mkdtempSync(join(tmpdir(), "codeact-shell-nocap-"));
+  const wsNoCap = join(rootNoCap, "workspace");
+  mkdirSync(wsNoCap, { recursive: true });
+  const { hooks: hooksNoCap } = makeHost({
+    root: rootNoCap, workspaceRoot: wsNoCap,
+    workspacePolicy: { workspaceRoot: wsNoCap, enableWorkTool: false, enablePythonTool: false },
+  });
+  const untouched: any = { toolName: "bash", input: { command: "echo hi" } };
+  assert.equal(await hooksNoCap.get("tool_call")(untouched), undefined);
+  assert.equal(untouched.input.timeout, undefined);
+});
+
+test("ADAPT preserves incomplete decision when mutations occurred before round exhaustion (single and dual pass)", async () => {
+  const settleHost = async (host: ReturnType<typeof makeHost>, rootDir: string, unit: number, receipt: Record<string, unknown>) => {
+    const seqIn = 2 * unit - 1;
+    const seqRc = 2 * unit;
+    writeInput(rootDir, seqIn, { target: "x.py" });
+    await host.commands.get("_cognitive_sync").handler(String(seqIn));
+    const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(rootDir, seqRc, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(seqRc));
+    return JSON.parse(readFileSync(join(rootDir, `sync-${seqRc}.json`), "utf8"));
+  };
+
+  // Single-pass: round_budget exhausted after publishing a skill -> stays incomplete with flag.
+  const rootSingle = mkdtempSync(join(tmpdir(), "codeact-inc-single-"));
+  const wsSingle = join(rootSingle, "workspace");
+  mkdirSync(wsSingle, { recursive: true });
+  const hostSingle = makeHost({
+    root: rootSingle, workspaceRoot: wsSingle, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 1 },
+    workspacePolicy: { workspaceRoot: wsSingle, enableWorkTool: false, enablePythonTool: false },
+  });
+  const s1 = await settleHost(hostSingle, rootSingle, 1, { status: "rejected", valid: false });
+  assert.equal(s1.adapt_due, true);
+  await hostSingle.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "mut1", name: "reflect_component", arguments: {
+          op: "define", kind: "skill", name: "partial_skill", body: "partial", summary: "partial",
+        } },
+      ] }) }),
+    },
+  });
+  const latestSingle = JSON.parse(readFileSync(join(rootSingle, "evolution-latest.json"), "utf8"));
+  assert.equal(latestSingle.decision, "incomplete");
+  assert.equal(latestSingle.incomplete_with_mutations, true);
+  assert.ok(latestSingle.changed_components.length >= 1);
+
+  // Dual-pass: pass 1 is no_change, pass 2 publishes a component but never calls finish_evolution.
+  const rootDual = mkdtempSync(join(tmpdir(), "codeact-inc-dual-"));
+  const wsDual = join(rootDual, "workspace");
+  mkdirSync(wsDual, { recursive: true });
+  const hostDual = makeHost({
+    root: rootDual, workspaceRoot: wsDual, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 2, strategyEveryN: 2, maxRounds: 1 },
+    workspacePolicy: { workspaceRoot: wsDual, enableWorkTool: false, enablePythonTool: false },
+  });
+  await settleHost(hostDual, rootDual, 1, { status: "executed", improved: true, score: 1 });
+  const s2 = await settleHost(hostDual, rootDual, 2, { status: "executed", improved: true, score: 2 });
+  assert.equal(s2.extra_strategy_pass, true);
+  await hostDual.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const dossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        if (dossier.reflect_track === "engineering_l1_l3") {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p1-fin", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+          ] }) };
+        }
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "p2-mut", name: "reflect_component", arguments: {
+            op: "define", kind: "orchestration", name: "partial_pol",
+            body: JSON.stringify({ policy: { controls: { unitTurnBudget: 10 } } }), summary: "partial pol",
+          } },
+        ] }) };
+      },
+    },
+  });
+  const latestDual = JSON.parse(readFileSync(join(rootDual, "evolution-latest.json"), "utf8"));
+  assert.equal(latestDual.decision, "incomplete");
+  assert.deepEqual(latestDual.incomplete_tracks, ["strategy_l4_l5"]);
+  assert.equal(latestDual.incomplete_with_mutations, true);
+
+  // Negative case: dual-pass where pass 1 completes with a mutation and pass 2 is no_change stays evolved.
+  const rootOk = mkdtempSync(join(tmpdir(), "codeact-inc-ok-"));
+  const wsOk = join(rootOk, "workspace");
+  mkdirSync(wsOk, { recursive: true });
+  const hostOk = makeHost({
+    root: rootOk, workspaceRoot: wsOk, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 2, strategyEveryN: 2, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot: wsOk, enableWorkTool: false, enablePythonTool: false },
+  });
+  await settleHost(hostOk, rootOk, 1, { status: "executed", improved: true, score: 1 });
+  await settleHost(hostOk, rootOk, 2, { status: "executed", improved: true, score: 2 });
+  await hostOk.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const dossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        const toolResults = req.messages.filter((m: any) => m.role === "toolResult").length;
+        if (dossier.reflect_track === "engineering_l1_l3") {
+          if (toolResults === 0) {
+            return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+              { type: "toolCall", id: "ok-mut", name: "reflect_component", arguments: {
+                op: "define", kind: "skill", name: "good_skill", body: "good", summary: "good",
+              } },
+            ] }) };
+          }
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "ok-fin1", name: "finish_evolution", arguments: { decision: "evolved", note: "done" } },
+          ] }) };
+        }
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "ok-fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+        ] }) };
+      },
+    },
+  });
+  const latestOk = JSON.parse(readFileSync(join(rootOk, "evolution-latest.json"), "utf8"));
+  assert.equal(latestOk.decision, "evolved");
+  assert.deepEqual(latestOk.incomplete_tracks, []);
+  assert.equal(latestOk.incomplete_with_mutations, false);
+});
+
+test("host_pi mirrors harness_ctx.py without inflating L1 tool count, injects capped Experiment State card, respects compactMemoryInlineMaxChars, and surfaces task_experiments", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-slice2-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  const branchesDir = join(workspaceRoot, "work");
+  const ledgerPath = join(branchesDir, "experiment_ledger.jsonl");
+  const stateFilePath = join(workspaceRoot, ".frontier_state.json");
+  mkdirSync(branchesDir, { recursive: true });
+  writeFileSync(join(branchesDir, "inc_eval.py"), "def solve():\n    return 2\n");
+  writeFileSync(stateFilePath, JSON.stringify({
+    iteration: 3,
+    no_progress_streak: 2,
+    plateau_active: true,
+    draft_backups: [{ path: "./.archive/last_draft_iter2.py", sha12: "abc123def456", bytes: 40 }],
+  }));
+  writeFileSync(ledgerPath, [
+    JSON.stringify({ experiment_id: "loc-2-1", source: "local_agent", lever_class: "incremental_eval", artifact_ref: "work/inc_eval.py", verdict: "invalid", refuted: true, hypothesis: "naive prefix estimator with very long description " + "x".repeat(120), conclusion: "bound drifted on case 12 " + "y".repeat(120) }),
+    JSON.stringify({ experiment_id: "loc-3-2", source: "local_agent", lever_class: "parallel", verdict: "improved", refuted: false, hypothesis: "multi-start pool " + "z".repeat(120), conclusion: "faster convergence " + "w".repeat(120) }),
+  ].join("\n") + "\n");
+
+  const unitSeq = { n: 1 };
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    dossierMode: "compact_dual_track",
+    defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 2 },
+    workspacePolicy: {
+      workspaceRoot,
+      exportToolsDir: exportDir,
+      experimentLedgerPath: ledgerPath,
+      branchesDir,
+      stateFilePath,
+      compactMemoryInlineMaxChars: 120,
+      enableWorkTool: false,
+      enablePythonTool: false,
+    },
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: unitSeq.n, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: unitSeq.n, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => { const id = unitSeq.n; unitSeq.n++; return { unitId: id, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }; },
+      reviewBrief: () => ({ budget_facts: { iteration: 3, iterations: 10, remaining_units: 7 } }),
+    },
+  });
+
+  // harness_ctx.py mirrored eagerly at init, even with 0 L1 tools published.
+  assert.ok(existsSync(join(exportDir, "harness_ctx.py")));
+  // Seed a long active memory to verify compactMemoryInlineMaxChars truncation.
+  await host.tools.get("reflect_component").execute("m1", {
+    op: "define", kind: "memory", name: "long_note", body: "M".repeat(500), summary: "long note",
+  });
+  const started = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  const prompt = String(started.systemPrompt);
+  assert.match(prompt, /harness_tools=\.\/\.harness_tools \(RO, 0 live L1 tools importable in bash\/python\)/);
+  assert.match(prompt, /codeact_ctx=import harness_ctx as ctx/);
+  const { renderExperimentStateCard } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const expectedCard = renderExperimentStateCard({ ledgerPath, branchesDir, stateFilePath });
+  assert.ok(expectedCard.length <= 820, `Experiment State card exceeded 820 chars: ${expectedCard.length}`);
+  assert.ok(prompt.includes(expectedCard), `Experiment State card missing from prompt: ${prompt.slice(0, 600)}`);
+  assert.match(expectedCard, /work\/inc_eval\.py/);
+  assert.match(expectedCard, /refuted:/);
+  assert.ok(!prompt.includes("M".repeat(300)), "memory body should be truncated by compactMemoryInlineMaxChars");
+
+  // Trigger ADAPT and verify task_experiments is surfaced and harness_ctx is excluded from harness_tools.
+  for (let u = 1; u <= 2; u++) {
+    writeInput(root, 2 * u - 1, { target: "x.py" });
+    await host.commands.get("_cognitive_sync").handler(String(2 * u - 1));
+    const sub = await host.tools.get("submit_candidate").execute(`sx-${u}`, { action: { answer: `v${u}` } });
+    writeReceipt(root, 2 * u, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, status: "executed", valid: true, improved: false, score: 1 });
+    await host.commands.get("_cognitive_sync").handler(String(2 * u));
+  }
+  const dossiers: Array<Record<string, any>> = [];
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const msg = (req.messages ?? []).find((m: any) => m.role === "user") ?? req.messages?.[0];
+        const text = typeof msg?.content === "string" ? msg.content : Array.isArray(msg?.content) ? msg.content.map((p: any) => p.text ?? "").join("") : "{}";
+        dossiers.push(JSON.parse(text));
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin-s2", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+        ] }) };
+      },
+    },
+  });
+  assert.ok(dossiers.length >= 1);
+  assert.equal(dossiers[0].task_experiments.local_count, 2);
+  assert.ok(dossiers[0].task_experiments.active_branches.some((b: any) => b.path === "work/inc_eval.py"));
+  assert.ok(!(dossiers[0].workspace_delta?.harness_tools ?? []).includes("harness_ctx"));
+  // Even alongside a real L1 tool file, workspaceDelta excludes harness_ctx.py and __init__.py.
+  const { workspaceDelta } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
+  writeFileSync(join(exportDir, "real_tool.py"), "def real_tool(args): return args\n");
+  const delta = workspaceDelta(workspaceRoot, () => [
+    ".harness_tools/__init__.py",
+    ".harness_tools/harness_ctx.py",
+    ".harness_tools/real_tool.py",
+  ]);
+  assert.deepEqual(delta?.harness_tools, ["real_tool"]);
+});
+
+test("fitness-aligned ADAPT backoff throttles no_gain and incomplete reviews and resets on improvement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-backoff-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { commands, tools } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    dossierMode: "compact_dual_track",
+    defaultEvolution: {
+      mode: "on_events",
+      onEvents: ["invalid", "duplicate", "no_progress"],
+      minNoProgressStreak: 2,
+      noProgressCooldown: 1,
+      noGainBackoffAfter: 2,
+      noGainCooldownUnits: 3,
+      milestoneEveryN: 0,
+      strategyEveryN: 0,
+      maxRounds: 1,
+    },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const settle = async (unit: number, receipt: Record<string, unknown>) => {
+    const seqIn = 2 * unit - 1;
+    const seqRc = 2 * unit;
+    writeInput(root, seqIn, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(seqIn));
+    const sub = await tools.get("submit_candidate").execute(`sb-${unit}`, { action: { answer: `v${unit}` } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, seqRc, { action_id: sub.details.action_id, episode_complete: true, run_complete: false, ...receipt });
+    await commands.get("_cognitive_sync").handler(String(seqRc));
+    return JSON.parse(readFileSync(join(root, `sync-${seqRc}.json`), "utf8"));
+  };
+  const runAdapt = async (finish: boolean, outDossiers: Array<Record<string, any>>) => {
+    await commands.get("_cognitive_adapt").handler("", {
+      model: { id: "m", provider: "p" },
+      modelRegistry: {
+        streamSimple: (_model: any, req: any) => {
+          const msg = (req.messages ?? []).find((m: any) => m.role === "user") ?? req.messages?.[0];
+          const text = typeof msg?.content === "string" ? msg.content : Array.isArray(msg?.content) ? msg.content.map((p: any) => p.text ?? "").join("") : "{}";
+          outDossiers.push(JSON.parse(text));
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: finish ? [
+            { type: "toolCall", id: `fin-${outDossiers.length}`, name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+          ] : [] }) };
+        },
+      },
+    });
+  };
+  const dossiers: Array<Record<string, any>> = [];
+  // Unit 1: invalid -> triggers review #1 (incomplete).
+  const s1 = await settle(1, { status: "rejected", valid: false, improved: false });
+  assert.equal(s1.adapt_due, true);
+  await runAdapt(false, dossiers);
+
+  // Unit 2: invalid (reviewsSinceLastImprovement=1 < 2 -> not backed off) -> review #2 (incomplete -> consecutiveIncomplete=2!).
+  const s2 = await settle(2, { status: "rejected", valid: false, improved: false });
+  assert.equal(s2.adapt_due, true);
+  assert.equal(s2.reviews_since_last_improvement, 1);
+  await runAdapt(false, dossiers);
+  assert.equal(dossiers[1].cadence_and_budget.reviews_since_last_improvement, 1);
+  assert.equal(dossiers[1].cadence_and_budget.consecutive_incomplete_reviews, 1);
+
+  // Units 3, 4, 5: backoff active with effectiveCooldown = 3 + 1 = 4 (incomplete_review_backoff)!
+  const s3 = await settle(3, { status: "rejected", valid: false, improved: false });
+  assert.equal(s3.adapt_due, false);
+  const s4 = await settle(4, { status: "rejected", duplicate: true, decision: "duplicate_submission", valid: false, improved: false });
+  assert.equal(s4.adapt_due, false);
+  const s5 = await settle(5, { status: "executed", valid: true, improved: false, score: 1 });
+  assert.equal(s5.adapt_due, false);
+  const decisions = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(decisions[2].adapt_throttled, true);
+  assert.equal(decisions[2].throttle_reason, "incomplete_review_backoff");
+  assert.equal(decisions[2].effective_cooldown, 4);
+
+  // Unit 6 (distance 6 - 2 = 4 == effectiveCooldown): allowed again -> complete review resets incomplete streak.
+  const s6 = await settle(6, { status: "rejected", valid: false, improved: false });
+  assert.equal(s6.adapt_due, true);
+  await runAdapt(true, dossiers);
+
+  // Unit 7: still >= 2 reviews without gain, but consecutiveIncompleteReviews is now 0 -> cooldown is 3 (no_official_gain_backoff).
+  const s7 = await settle(7, { status: "rejected", valid: false, improved: false });
+  assert.equal(s7.adapt_due, false);
+  const decisionsAfter = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(decisionsAfter[6].adapt_throttled, true);
+  assert.equal(decisionsAfter[6].throttle_reason, "no_official_gain_backoff");
+  assert.equal(decisionsAfter[6].effective_cooldown, 3);
+
+  // Unit 8: official improvement resets reviewsSinceLastImprovement & clears backoff immediately!
+  const s8 = await settle(8, { status: "executed", valid: true, improved: true, score: 10 });
+  assert.equal(s8.reviews_since_last_improvement, 0);
+  assert.equal(s8.consecutive_incomplete_reviews, 0);
+  const s9 = await settle(9, { status: "rejected", valid: false, improved: false });
+  assert.equal(s9.adapt_due, true);
+});
+
+test("renderExperimentStateCard emits PLATEAU protocol within 820 chars when active and omits when inactive", async () => {
+  const { renderExperimentStateCard } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const root = mkdtempSync(join(tmpdir(), "codeact-plateau-card-"));
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  const ledgerPath = join(work, "experiment_ledger.jsonl");
+  const statePath = join(root, ".frontier_state.json");
+  writeFileSync(ledgerPath, [
+    JSON.stringify({ experiment_id: "loc-1-1", source: "local_agent", lever_class: "neighborhood", verdict: "inconclusive", hypothesis: "swap tuning" }),
+    JSON.stringify({ experiment_id: "loc-2-2", source: "local_agent", lever_class: "parallel", verdict: "refuted", refuted: true, hypothesis: "fork pool", conclusion: "overhead too high" }),
+  ].join("\n") + "\n");
+
+  writeFileSync(statePath, JSON.stringify({ plateau_active: false, no_progress_streak: 1 }));
+  const inactive = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath });
+  assert.ok(!inactive.includes("PLATEAU("));
+  assert.ok(inactive.length <= 700);
+
+  writeFileSync(statePath, JSON.stringify({ plateau_active: true, no_progress_streak: 3, plateau_suppressed_by: "keep_draft" }));
+  const active = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath });
+  assert.ok(active.includes("PLATEAU(streak=3, suppressed_by=keep_draft, tried_levers=[neighborhood,parallel])"));
+  assert.ok(active.includes("ctx.plateau_view()"));
+  assert.ok(active.length <= 820, `active plateau card exceeded 820 chars: ${active.length}`);
+});

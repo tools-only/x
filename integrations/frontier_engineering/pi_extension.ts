@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installPiHost, type PiSubmissionPrepResult, type PiWorkspacePolicy } from "../../packages/cognitive-harness/src/kernel/host_pi.ts";
 import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
@@ -40,6 +40,8 @@ export type FrontierPiConfig = {
   max_turns_per_iteration: number;
   max_wall_seconds?: number | null;
   max_model_calls?: number | null;
+  bash_timeout_seconds?: number | null;
+  max_bash_timeout_seconds?: number | null;
   evolution_arm: "full" | "fixed";
   export_tools_dir: string;
   advisory_trials: boolean;
@@ -59,19 +61,35 @@ export type FrontierPiConfig = {
   runtime_env?: Record<string, string>;
 };
 
-const SAFE_RUNTIME_ENV_PREFIX = "FRONTIER_";
+const SAFE_RUNTIME_ENV_PREFIXES = ["FRONTIER_", "HARNESS_"];
 const BLOCKED_ENV_PATTERNS = /(_API_KEY|_API_TOKEN|_AUTH_TOKEN|_SECRET_KEY|_SECRET|PASSWORD|CREDENTIAL)$/i;
 
-/** Synchronize dynamic FRONTIER_* task/evaluation environment variables into the
- *  live Pi Node process so every subsequent bash/python subprocess reads fresh
- *  task paths and official evaluation feedback directly via os.environ. */
+/** Synchronize dynamic FRONTIER_* / HARNESS_* task/evaluation environment variables
+ *  (and safely merge PYTHONPATH) into the live Pi Node process so every subsequent
+ *  bash/python subprocess reads fresh paths and imports harness_ctx directly. */
 export function syncFrontierEnv(config: FrontierPiConfig): void {
   const entries = config.runtime_env;
-  if (!entries || typeof entries !== "object") return;
-  for (const [key, value] of Object.entries(entries)) {
-    if (!key.startsWith(SAFE_RUNTIME_ENV_PREFIX) || BLOCKED_ENV_PATTERNS.test(key)) continue;
-    if (key === "FRONTIER_PI_CONFIG") continue;
-    if (typeof value === "string") process.env[key] = value;
+  if (entries && typeof entries === "object") {
+    for (const [key, value] of Object.entries(entries)) {
+      if (typeof value !== "string" || BLOCKED_ENV_PATTERNS.test(key)) continue;
+      if (key === "FRONTIER_PI_CONFIG") continue;
+      if (key === "PYTHONPATH") {
+        const incoming = value.split(delimiter).filter(Boolean);
+        const existing = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
+        const merged = [...new Set([...incoming, ...existing])];
+        if (merged.length) process.env.PYTHONPATH = merged.join(delimiter);
+        continue;
+      }
+      if (!SAFE_RUNTIME_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) continue;
+      process.env[key] = value;
+    }
+  }
+  if (config.export_tools_dir) {
+    const toolDir = resolve(config.export_tools_dir);
+    const existing = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
+    if (!existing.includes(toolDir)) {
+      process.env.PYTHONPATH = [toolDir, ...existing].join(delimiter);
+    }
   }
 }
 
@@ -184,7 +202,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   }
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -297,6 +315,12 @@ export class FrontierPiAdapter implements DomainAdapter {
       recent_4_outcomes: rows.slice(-4).map(row => ({ iter: row.iter, valid: row.valid, score: row.score })),
       early_vs_late_gain: { early: earlyGain, late: lateGain },
       workspace_draft_differs_from_best: state.workspace_draft_differs_from_best,
+      plateau_active: Boolean(state.plateau_active),
+      plateau_switch_after: state.plateau_switch_after,
+      plateau_switches: state.plateau_switches,
+      keep_draft_no_improve_streak: state.keep_draft_no_improve_streak,
+      ...(state.plateau_keep_draft_released ? { plateau_keep_draft_released: true } : {}),
+      ...(state.plateau_suppressed_by ? { plateau_suppressed_by: state.plateau_suppressed_by } : {}),
     };
     brief.control_valid_domains = {
       parentSelection: ["best", "diverse", "root", "keep_draft", "latest", ...shaPrefixes],
@@ -323,8 +347,16 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     enablePythonTool: config.enable_python_tool === true,
     codemodeActive: config.enable_codemode === true,
     maxToolCallsPerUnit: config.max_turns_per_iteration,
+    ...(typeof config.bash_timeout_seconds === "number" && config.bash_timeout_seconds > 0
+      ? { defaultShellTimeoutSeconds: config.bash_timeout_seconds } : {}),
+    ...(typeof config.max_bash_timeout_seconds === "number" && config.max_bash_timeout_seconds > 0
+      ? { maxShellTimeoutSeconds: config.max_bash_timeout_seconds } : {}),
     exportToolsDir: config.export_tools_dir,
-    runtimeEnvHint: "Live os.environ vars are available directly in Python: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE (read-only JSON snapshot with last_eval/history_tail/ledger_lines/staged_files/host_cpus), FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    experimentLedgerPath: resolve(config.workspace_root, "work", "experiment_ledger.jsonl"),
+    branchesDir: resolve(config.workspace_root, "work"),
+    stateFilePath: config.state_file,
+    compactMemoryInlineMaxChars: 600,
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
@@ -390,7 +422,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     // immediately after a settled unit when the host reports adapt_due on the sync receipt.
     // The subscription is the one list the harness reads for that default (unit_settlement.ts),
     // so a signal added there reaches this arm without a second place to edit.
-    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     controlBudgets: (() => {
