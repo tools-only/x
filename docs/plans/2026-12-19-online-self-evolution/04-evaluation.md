@@ -776,3 +776,7 @@ fast34重新冻结独立Session：主fcec01f/Linux30b173442947c6c0495e7d92b46f97
 窄修：只在存在同题有效历史评分时，按本题历史最佳公开NMSE计算improved及连续未改善次数；第一轮/换题无有效参照保持不可比较并清零。显式给出比较范围与参照候选，不用跨题全局最优；保留所有退化分支、Pareto和Agent选择，不以未改善自动撤回组件。该信号是评分事实，不裁决探索价值。无新提示、工具、管理轮或方法模板；既有receipt送达TASK、审阅、Workflow并由后继真实评分更新。
 负例覆盖同题持平/退化/改善、换题、缺失及无效评分。随后同条件新快照检验真实状态；若仍零研究/Workflow则完整链继续未通过，不将修复当采用或收益。fast34继续原协议至终态。
 fast35冻结与接线：b1df05d/Linux7207cc2683707d3538a2dfab19643190042396d1/source-runtime42；manifest af4aabeaa82eace2214a3ded0a74fe9f925b659c2614271a2db556f42904fb86，09:54:27+08至10:34:27，review截止10:39:27。8项Python/2项Host进展检查通过；真实Pi+脚本provider同题及换题检查1/1通过（4.56秒）。真实AZ glm-5.3-flash low、hard、4题×3轮、200请求2400秒、空方法初始化；只改变同题进展事实。与fast34尾段并发，不能作延迟收益对照。真实采用和三贡献闭环待验。
+
+### fast35运行中：afterSettle进展契约缺值（实施前）
+代码核对发现Workflow ABI声明improved/noProgress，但Host afterSettle只传valid/score/status；同题进展虽已进入回执，使用outcome.noProgress的Agent流程无法据此分支。fast35尚无Workflow调用，不能归因零采用。修复只转交现有同题可比判定；不可比时字段缺省，无新方法、强制调用或自动价值裁决。用真实Host/脚本Workflow覆盖改善、持平、不可比及无效结算的调度分支，真实采用需另验；不热改fast34/35。
+afterSettle修复验证：node --experimental-transform-types --test tests/kernel_workflow_use_tracking.test.ts，9/9通过。覆盖改善不触发、持平触发、独立输入未知不触发、无效结算不误判改善。仅功能/脚本接线证据。

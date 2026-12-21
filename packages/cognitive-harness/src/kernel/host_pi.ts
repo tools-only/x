@@ -2534,6 +2534,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
                   score: typeof receipt.score === "number" ? receipt.score : null,
+                  ...(progressComparable ? { improved, noProgress: !improved } : {}),
                   summary: String(receipt.status ?? ""),
                 },
                 handlers: {

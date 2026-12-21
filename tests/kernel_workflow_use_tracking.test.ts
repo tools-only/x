@@ -211,6 +211,25 @@ const solveWithEvolvingAfterSettle = [
   "}",
 ].join("\n");
 
+test("afterSettle receives comparable progress and leaves independent progress unknown", async () => {
+  const root = mkdtempSync(join(tmpdir(), "settle-progress-"));
+  const { tools, commands } = makeHost({ root });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false });
+  await publishWorkflow(commands, `// workflow-ts-v1
+export async function afterSettle(outcome, ctx) {
+  if (outcome.noProgress === true && outcome.improved === false) await ctx.evolve();
+}`);
+  for (const [index, receipt, due] of [
+    [2, {status:"executed", progress_comparable:true, improved:true, score:2}, false],
+    [3, {status:"executed", progress_comparable:true, improved:false, score:2}, true],
+    [4, {status:"executed", progress_comparable:false, score:0}, false],
+    [5, {status:"rejected", progress_comparable:true, improved:true, score:3}, true],
+  ] as const) {
+    await unit(tools, commands, root, 2 * index - 1, index, receipt);
+    assert.equal(readJson(join(root, `sync-${2 * index}.json`)).adapt_due, due);
+  }
+});
+
 test("A1/A2: a workflow without afterSettle no longer cancels the default review", async () => {
   const root = mkdtempSync(join(tmpdir(), "a1-missing-"));
   const ws = join(root, "ws");
