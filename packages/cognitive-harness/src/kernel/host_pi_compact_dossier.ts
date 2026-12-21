@@ -433,6 +433,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       return payload.invocations.flatMap((call: any, index: number) => {
         if (!call || typeof call.name !== "string" || typeof call.ok !== "boolean") return [];
         return [{ tool: call.name, ok: call.ok, source_sha256: call.source_sha256, error: call.error,
+          result_text: call.result_text, result_chars: call.result_chars, result_truncated: call.result_truncated,
           parent_call_id: event.call_id, invocation_index: index,
           recovery: { tool: "read_process_evidence", source: "process", event_type: "tool",
             input_sequence: settledInputSequence, offset, limit: 1, raw: true } }];
@@ -441,7 +442,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     return { status: tools.length ? "observed" : "unknown", input_event_sequence: settledInputSequence,
       receipt_event_sequence: boundary.sequence, observed_calls: tools.length, by_tool: [...counts.values()],
       nested_bound_calls: nestedBoundCalls,
-      nested_counting: "Nested bound invocations are included inside outer Python calls, not additional outer calls. Their receipt can fail even when surrounding Python succeeds.",
+      nested_counting: "Nested bound invocations are included inside outer Python calls, not additional outer calls. ok means the function returned JSON without raising, not application success; inspect result_text. Missing legacy results are unknown; truncated results are incomplete. Their receipt can fail even when surrounding Python succeeds.",
       coverage: "Observed process tool records only; logging completeness unknown. Absence is not proof of no call or no equivalent validation inside Python. Success is a tool receipt, not plan execution.",
       recovery: { tool: "read_process_evidence", source: "process", event_type: "tool", input_sequence: settledInputSequence,
         offset: 0, limit: 20, raw: true } };

@@ -23,7 +23,10 @@ def _bound(name, source):
         _invocations.append(evidence)
         try:
             value = function(args)
-            json.dumps(value, allow_nan=False)
+            result_text = json.dumps(value, allow_nan=False, ensure_ascii=True)
+            evidence["result_text"] = result_text[:4000]
+            evidence["result_chars"] = len(result_text)
+            evidence["result_truncated"] = len(result_text) > 4000
             evidence["ok"] = True
             return value
         except BaseException as error:

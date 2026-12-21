@@ -301,7 +301,7 @@ test('shared settled tool facts isolate input and retain objective outcomes with
 test('nested bound receipts remain visible without inflating outer counts',()=>{
  for(const track of tracks){
   const calls=[{name:'loader',ok:false,source_sha256:'a'.repeat(64),error:'not JSON serializable'},
-   {name:'loader',ok:true,source_sha256:'b'.repeat(64)}];
+   {name:'loader',ok:true,source_sha256:'b'.repeat(64),result_text:'{"valid":false}',result_chars:15,result_truncated:false}];
   const event={type:'tool',sequence:3,input_sequence:3,tool:'python',call_id:'parent',ok:true,
    result:{content:[{type:'text',text:JSON.stringify({invocations:calls})}]}};
   const input:any=fixture(track,[event,{...event,input_sequence:1}]);
@@ -315,6 +315,8 @@ test('nested bound receipts remain visible without inflating outer counts',()=>{
   assert.equal(facts.nested_bound_calls[0].parent_call_id,'parent');
   assert.equal(facts.nested_bound_calls[1].source_sha256,'b'.repeat(64));
   assert.equal(facts.nested_bound_calls[1].invocation_index,1);
+  assert.equal(facts.nested_bound_calls[1].result_text,'{"valid":false}');
+  assert.equal(facts.nested_bound_calls[1].result_truncated,false);
   assert.equal(facts.nested_bound_calls[1].recovery.offset,0);
   input.processEvents=[{...event,result:{content:[{type:'text',text:'malformed'}]}}];
   assert.equal(JSON.parse(buildCompactDossier(input)).settled_tool_calls.nested_bound_calls,undefined);

@@ -99,7 +99,16 @@ test("a persistent workspace publishes cross-layer tools, rejects scratch depend
     const helper = await evaluate('def positive(value):\n    return value > 0\n@tool(role="checker")\ndef helper_check(args):\n    return {"ok": positive(args["value"])}\nhelper_check({"value": 3})');
     assert.equal(helper.error, null);
     assert.deepEqual(helper.published, ["helper_check"]);
-    assert.equal((await evaluate('helper_check({"value": -1})')).text, "{'ok': False}");
+    const negative = await evaluate('ignored = helper_check({"value": -1})');
+    assert.equal(negative.invocations?.[0]?.ok, true);
+    assert.equal(negative.invocations?.[0]?.result_text, '{"ok": false}');
+    assert.equal(negative.invocations?.[0]?.result_truncated, false);
+    await evaluate('@tool\ndef large_result(args):\n    return "x" * 5000');
+    const large = await evaluate('ignored = large_result({})');
+    assert.equal(large.error, null, JSON.stringify(large));
+    assert.equal(large.invocations?.[0]?.result_text.length, 4000, JSON.stringify(large));
+    assert.equal(large.invocations?.[0]?.result_chars, 5002);
+    assert.equal(large.invocations?.[0]?.result_truncated, true);
     const leaking = await evaluate('temporary = 3\ndef nested(value):\n    return value + temporary\n@tool\ndef reject_helper(args):\n    return nested(args["value"])');
     assert.match(leaking.error, /unresolved tool dependencies: temporary/);
     assert.equal(store.current("tool", "reject_helper"), undefined);
