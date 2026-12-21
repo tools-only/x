@@ -6,6 +6,7 @@ import test from "node:test";
 import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/host_pi_tool_time.ts";
+import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -1880,4 +1881,96 @@ test("buildCompactDossier emits truncation recovery pointers, note_truncated, an
   assert.ok(Array.isArray(heavyParsed.omitted_sections) && heavyParsed.omitted_sections.length >= 1, JSON.stringify(heavyParsed));
   assert.ok(heavyParsed.review_continuation?.evidence_refs?.includes("file:a.py"));
   assert.equal(heavyParsed.task_experiments?.local_count, 1);
+});
+
+test("Slice 6: buildComponentRegistry emits funnel fields and lifecycle_flag without flagging L2 memory", () => {
+  const { components } = buildComponentRegistry({
+    live: [
+      { kind: "skill", name: "unused_skill", version: 1, summary: "prose", status: "active" },
+      { kind: "orchestration", name: "idle_ctrl", version: 1, summary: "ctrl", status: "active" },
+      { kind: "tool", name: "broken_tool", version: 1, summary: "tool", status: "active" },
+      { kind: "memory", name: "fact_mem", version: 1, summary: "mem", status: "active" },
+    ],
+    attribution: [
+      { ref: "skill/unused_skill@v1", shown: 3, used_explicit: 2, used_automatic: 0, reads: 2, invocations: 0, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 1, score_last: 1, score_delta: 0, elapsed_ms: 10 },
+      { ref: "orchestration/idle_ctrl@v1", shown: 2, used_explicit: 0, used_automatic: 2, reads: 0, invocations: 2, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 1, score_last: 1, score_delta: 0, elapsed_ms: 10 },
+      { ref: "tool/broken_tool@v1", shown: 1, used_explicit: 0, used_automatic: 0, reads: 0, invocations: 0, action_producing: 0, outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null, elapsed_ms: null },
+      { ref: "memory/fact_mem@v1", shown: 4, used_explicit: 3, used_automatic: 0, reads: 3, invocations: 0, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 2, score_last: 2, score_delta: 1, elapsed_ms: 10 },
+    ],
+    componentVersions: [{ component: "tool/broken_tool", version: 1, task_invocation_errors: 2 }],
+    roleOf: () => undefined,
+  });
+  const byId = new Map(components.map(c => [String(c.id), c]));
+  assert.equal(byId.get("skill/unused_skill@v1")?.lifecycle_flag, "read_only_unused");
+  assert.equal(byId.get("skill/unused_skill@v1")?.reads, 2);
+  assert.equal(byId.get("skill/unused_skill@v1")?.invocations, 0);
+  assert.equal(byId.get("orchestration/idle_ctrl@v1")?.lifecycle_flag, "no_action_effect");
+  assert.equal(byId.get("tool/broken_tool@v1")?.lifecycle_flag, "failing");
+  assert.equal(byId.get("memory/fact_mem@v1")?.lifecycle_flag, undefined);
+  assert.equal(byId.get("memory/fact_mem@v1")?.score_delta, 1);
+});
+
+test("Slice 6: hybrid trigger stretches periodic_floor under backoff, fires demand fast-lane, and labels auto-active/callable components", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-slice6-trigger-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const stateFilePath = join(workspaceRoot, ".frontier_state.json");
+  writeFileSync(stateFilePath, JSON.stringify({ task_demands: [] }));
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, noGainBackoffAfter: 1, noGainCooldownUnits: 3, milestoneEveryN: 2, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, stateFilePath, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 5 },
+  });
+  // Publish an auto-active preflight tool and a callable tool to check natural-path grouping.
+  await tools.get("reflect_component").execute("pf", {
+    op: "define", kind: "tool", name: "safe_guard", role: "preflight",
+    body: "def safe_guard(args):\n    return {'ok': True}", summary: "check safety",
+  });
+  await tools.get("reflect_component").execute("ct", {
+    op: "define", kind: "tool", name: "quick_stat",
+    body: "def quick_stat(args):\n    return {'ok': True}", summary: "quick stats",
+  });
+  const startPrompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.match(startPrompt, /Auto-active components:.*tool\/safe_guard@v1/);
+  assert.match(startPrompt, /Callable\/on-demand components:[\s\S]*tool\/quick_stat@v1.*call quick_stat or import quick_stat/);
+
+  // Boundary 1: clean improving -> no trigger.
+  // Boundary 2: periodic_floor fires milestone -> reviewsSinceLastImprovement becomes 1 (backoffActive=true).
+  for (let u = 1; u <= 2; u++) {
+    const inSeq = 2 * u - 1;
+    const rcSeq = 2 * u;
+    writeInput(root, inSeq, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await tools.get("submit_candidate").execute(`s${u}`, { action: { answer: `v${u}` } });
+    writeReceipt(root, rcSeq, {
+      action_id: sub.details.action_id, action: { answer: `v${u}` },
+      status: "executed", improved: true, episode_complete: true, run_complete: false, score: 90 + u,
+    });
+    await commands.get("_cognitive_sync").handler(String(rcSeq));
+  }
+  const s4 = JSON.parse(readFileSync(join(root, "sync-4.json"), "utf8"));
+  assert.equal(s4.adapt_due, true);
+  assert.equal(s4.trigger_mode, "periodic_floor");
+  // Simulate completing ADAPT review without changing improved count (increments reviewsSinceLastImprovement).
+  // Wait: call the registered _complete_adapt handler only if present? Instead check next boundary via no_progress/backoff.
+  const decisions = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(decisions.at(-1).trigger_mode, "periodic_floor");
+
+  // Write an urgent strategy task_demand and verify demand_driven fast-lane triggers on boundary 3 (cooled=1).
+  writeFileSync(stateFilePath, JSON.stringify({
+    task_demands: [{ kind: "eval_wall_crowding", scope: "strategy", urgent: true, fact: "eval_budget_pct=91%" }],
+  }));
+  writeInput(root, 5, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("5");
+  const sub3 = await tools.get("submit_candidate").execute("s3", { action: { answer: "v3" } });
+  writeReceipt(root, 6, {
+    action_id: sub3.details.action_id, action: { answer: "v3" },
+    status: "executed", improved: true, episode_complete: true, run_complete: false, score: 93,
+  });
+  await commands.get("_cognitive_sync").handler("6");
+  const s6 = JSON.parse(readFileSync(join(root, "sync-6.json"), "utf8"));
+  assert.equal(s6.adapt_due, true);
+  assert.equal(s6.trigger_mode, "demand_driven");
+  assert.ok(s6.trigger_signals.includes("task_demand"));
+  assert.equal(s6.reflect_track, "strategy_l4_l5");
 });

@@ -349,3 +349,23 @@ def test_slice5b_profile_and_run_bench(tmp_path, monkeypatch):
 
     # profile + run_bench mentioned in help
     assert "profile" in ctx.help() and "run_bench" in ctx.help()
+
+
+def test_slice6_note_need_and_needs_excluded_from_local_ledger(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_LEDGER_FILE", str(tmp_path / "work" / "experiment_ledger.jsonl"))
+    monkeypatch.setenv("HARNESS_ITERATION", "3")
+    ctx.log_experiment(hypothesis="real exp", verdict="inconclusive", conclusion="ok")
+    row = ctx.note_need("local bench variance too wide", kind="noise", scope="engineering")
+    assert row["entry_type"] == "task_need"
+    assert row["scope"] == "engineering"
+    assert row["iteration"] == 3
+    needs_list = ctx.needs(limit=5)
+    assert len(needs_list) == 1
+    assert needs_list[0]["summary"] == "local bench variance too wide"
+    # task_need rows must not pollute local_ledger() counts
+    local_rows = ctx.local_ledger()
+    assert len(local_rows) == 1
+    assert local_rows[0]["hypothesis"] == "real exp"
+    assert "note_need" in ctx.help()

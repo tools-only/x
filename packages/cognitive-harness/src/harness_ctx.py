@@ -131,7 +131,7 @@ def official_ledger(limit: int | None = None) -> list[dict[str, Any]]:
     return rows
 
 
-def _read_local_rows() -> list[dict[str, Any]]:
+def _read_local_rows(*, include_needs: bool = False) -> list[dict[str, Any]]:
     lp = _ledger_file_path()
     if not lp.is_file():
         return []
@@ -149,8 +149,46 @@ def _read_local_rows() -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
+            if not include_needs and obj.get("entry_type") == "task_need":
+                continue
             obj["source"] = "local_agent"
             rows.append(obj)
+    return rows
+
+
+def note_need(
+    summary: str,
+    *,
+    kind: str = "friction",
+    scope: str = "engineering",
+) -> dict[str, Any]:
+    """Append an optional task-side friction/need fact to the local ledger."""
+    text = str(summary or "").strip()[:240]
+    if not text:
+        raise ValueError("note_need requires a non-empty summary")
+    norm_scope = scope if scope in ("engineering", "strategy") else "engineering"
+    norm_kind = str(kind or "friction").strip()[:48] or "friction"
+    row: dict[str, Any] = {
+        "source": "local_agent",
+        "entry_type": "task_need",
+        "need_kind": norm_kind,
+        "scope": norm_scope,
+        "summary": text,
+        "iteration": _current_iteration(),
+        "ts": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+    lp = _ledger_file_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with lp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
+
+
+def needs(limit: int = 5) -> list[dict[str, Any]]:
+    """Return recent optional task_need entries from the local ledger."""
+    rows = [r for r in _read_local_rows(include_needs=True) if r.get("entry_type") == "task_need"]
+    if limit >= 0:
+        return rows[-limit:] if limit > 0 else []
     return rows
 
 
@@ -1269,5 +1307,6 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.cost_gain_view() -> dict  # per_iter + edit_mix + anchors + spread/breakdown\n"
         "  ctx.profile(target, ...) -> dict  # cProfile top functions (callable or command)\n"
         "  ctx.run_bench(target, repeats=3, ...) -> dict  # median/spread + cases, auto-logs\n"
+        "  ctx.note_need(summary, kind='friction', scope='engineering'|'strategy') / ctx.needs(limit=5)\n"
         "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path"
     )

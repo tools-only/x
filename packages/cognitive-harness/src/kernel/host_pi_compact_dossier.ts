@@ -49,12 +49,30 @@ export function buildComponentRegistry(input: {
   for (const attr of input.attribution) attrById.set(attr.ref, attr);
   const seen = new Set<string>();
   const anyActivity = (attr: ComponentAttribution | undefined) =>
-    Boolean(attr && (attr.shown > 0 || attr.used_explicit > 0 || attr.used_automatic > 0 || attr.trial_status));
+    Boolean(attr && (attr.shown > 0 || (attr.reads ?? 0) > 0 || (attr.invocations ?? 0) > 0 || attr.used_explicit > 0 || attr.used_automatic > 0 || attr.trial_status));
+  const lifecycleFlagFor = (kind: string, shown: number, reads: number, invocations: number, actionProducing: number, errors: number): string | undefined => {
+    if (errors >= 2) return "failing";
+    if (kind !== "memory" && ((shown >= 3 && invocations === 0) || ((kind === "skill" || kind === "tool") && reads >= 2 && invocations === 0))) {
+      return "read_only_unused";
+    }
+    if ((kind === "orchestration" || kind === "tool") && invocations >= 2 && actionProducing === 0) {
+      return "no_action_effect";
+    }
+    return undefined;
+  };
   const build = (item: Record<string, any>): Record<string, unknown> => {
     const id = `${item.kind}/${item.name}@v${item.version}`;
     const attr = attrById.get(id);
     const ver = versions.get(id);
     const role = input.roleOf(item);
+    const shown = attr?.shown ?? 0;
+    const reads = attr?.reads ?? 0;
+    const invocations = attr?.invocations ?? 0;
+    const actionProducing = attr?.action_producing ?? 0;
+    const errors = ver?.task_invocation_errors ?? 0;
+    const scoreDelta = typeof attr?.score_delta === "number" && Number.isFinite(attr.score_delta)
+      ? Number(attr.score_delta.toFixed(4)) : undefined;
+    const lifecycleFlag = lifecycleFlagFor(String(item.kind), shown, reads, invocations, actionProducing, errors);
     return omitEmpty({
       id,
       layer: item.layer ?? defaultLayerForCarrier(item.kind as CarrierKind),
@@ -64,9 +82,14 @@ export function buildComponentRegistry(input: {
       status: item.status,
       verification: item.kind === "memory" ? (item._host?.proof?.outcome ?? "unverified") : undefined,
       trial_status: attr?.trial_status,
-      shown: attr?.shown ?? 0,
+      shown,
       used: (attr?.used_explicit ?? 0) + (attr?.used_automatic ?? 0),
-      errors: ver?.task_invocation_errors ?? 0,
+      ...(reads > 0 ? { reads } : {}),
+      ...(item.kind !== "memory" || invocations > 0 ? { invocations } : {}),
+      ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
+      errors,
+      ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
+      ...(lifecycleFlag ? { lifecycle_flag: lifecycleFlag } : {}),
       used_units: attr?.used_units?.length ? attr.used_units : undefined,
       summary: clip(item.summary, 110),
     }) as Record<string, unknown>;
@@ -91,11 +114,26 @@ export function buildComponentRegistry(input: {
     const [kindName, versionPart] = attr.ref.split("@v");
     const slash = kindName.lastIndexOf("/");
     if (slash < 0) continue;
+    const kind = kindName.slice(0, slash);
+    const reads = attr.reads ?? 0;
+    const invocations = attr.invocations ?? 0;
+    const actionProducing = attr.action_producing ?? 0;
+    const errors = ver?.task_invocation_errors ?? 0;
+    const scoreDelta = typeof attr.score_delta === "number" && Number.isFinite(attr.score_delta)
+      ? Number(attr.score_delta.toFixed(4)) : undefined;
+    const lifecycleFlag = lifecycleFlagFor(kind, attr.shown, reads, invocations, actionProducing, errors);
     seen.add(attr.ref);
     components.push(omitEmpty({
-      id: attr.ref, layer: defaultLayerForCarrier(kindName.slice(0, slash) as CarrierKind), status: "historical",
-      trial_status: attr.trial_status, shown: attr.shown, used: attr.used_explicit + attr.used_automatic,
-      errors: ver?.task_invocation_errors ?? 0, used_units: attr.used_units?.length ? attr.used_units.slice(-1) : undefined,
+      id: attr.ref, layer: defaultLayerForCarrier(kind as CarrierKind), status: "historical",
+      trial_status: attr.trial_status, shown: attr.shown,
+      used: attr.used_explicit + attr.used_automatic,
+      ...(reads > 0 ? { reads } : {}),
+      ...(kind !== "memory" || invocations > 0 ? { invocations } : {}),
+      ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
+      errors,
+      ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
+      ...(lifecycleFlag ? { lifecycle_flag: lifecycleFlag } : {}),
+      used_units: attr.used_units?.length ? attr.used_units.slice(-1) : undefined,
       v: Number(versionPart),
     }) as Record<string, unknown>);
   }
@@ -360,6 +398,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const shared: Record<string, unknown> = {
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
+    ...(typeof input.triggerMode === "string" && input.triggerMode ? { trigger_mode: input.triggerMode } : {}),
+    ...(Array.isArray(brief?.task_demands) && brief.task_demands.length ? { task_demands: brief.task_demands.slice(0, 6) } : {}),
     kernel_cadence: boundary.cadenceSnapshot,
     cadence_and_budget: omitEmpty({
       ...budget,
@@ -631,7 +671,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
-  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments"]);
+  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode"]);
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {

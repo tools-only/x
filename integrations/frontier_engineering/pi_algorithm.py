@@ -1381,6 +1381,113 @@ class CognitivePiAlgorithm(Algorithm):
             "pi_restarts": int(run_meta.get("pi_restarts", 0) or 0),
         }
 
+    @staticmethod
+    def _derive_task_demands(
+        solutions: list[dict[str, Any]],
+        edit_mix: dict[str, Any],
+        radar_frontier: dict[str, Any],
+        run_health: dict[str, Any],
+        ledger_path: Path,
+        eval_rows: list[dict[str, Any]],
+        iteration: int,
+    ) -> list[dict[str, Any]]:
+        """Derive pure factual task_demands from objective state and local ledger (no solver hints)."""
+        demands: list[dict[str, Any]] = []
+        valid_sols = [s for s in solutions if isinstance(s, dict) and s.get("valid") is True]
+        if valid_sols:
+            latest_sol = valid_sols[-1]
+            bpct = latest_sol.get("eval_budget_pct")
+            if isinstance(bpct, (int, float)) and not isinstance(bpct, bool) and bpct >= 85.0:
+                demands.append({
+                    "kind": "eval_wall_crowding",
+                    "scope": "strategy",
+                    "urgent": True,
+                    "fact": f"latest eval_budget_pct={bpct}%, headroom_s={radar_frontier.get('headroom_s')}",
+                })
+            non_init = [
+                s for s in valid_sols
+                if isinstance(s.get("structure_delta"), dict)
+                and s["structure_delta"].get("change_kind") not in (None, "initial")
+            ]
+            if len(non_init) >= 2 and all(
+                s["structure_delta"].get("change_kind") == "constants_only" for s in non_init[-2:]
+            ):
+                last_delta = non_init[-1].get("delta_vs_parent")
+                prev_delta = non_init[-2].get("delta_vs_parent")
+                diminishing = (
+                    isinstance(last_delta, (int, float)) and (
+                        last_delta <= 0.5
+                        or (isinstance(prev_delta, (int, float)) and prev_delta > 0 and last_delta < 0.5 * prev_delta)
+                    )
+                )
+                if diminishing or last_delta is None:
+                    demands.append({
+                        "kind": "constants_only_streak",
+                        "scope": "strategy",
+                        "urgent": True,
+                        "fact": f"last 2 valid edits are constants_only (delta_vs_parent={last_delta})",
+                    })
+        recent_evals = [r for r in eval_rows if isinstance(r, dict)][-2:]
+        if (len(recent_evals) >= 2 and all(r.get("valid") is False for r in recent_evals)) or (
+            int(run_health.get("invalid_evals") or 0) >= 2
+            and recent_evals and recent_evals[-1].get("valid") is False
+        ):
+            demands.append({
+                "kind": "recurring_invalid",
+                "scope": "engineering",
+                "urgent": True,
+                "fact": f"invalid_evals={run_health.get('invalid_evals')}, last_decision={recent_evals[-1].get('decision')}",
+            })
+        if ledger_path.is_file():
+            local_rows: list[dict[str, Any]] = []
+            try:
+                for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        local_rows.append(obj)
+            except OSError:
+                local_rows = []
+            bench_rows = [
+                r for r in local_rows
+                if r.get("entry_type") != "task_need"
+                and isinstance(r.get("bench"), dict)
+                and isinstance((r["bench"].get("score_stats") or {}).get("spread"), (int, float))
+            ]
+            if bench_rows:
+                spread = float(bench_rows[-1]["bench"]["score_stats"]["spread"])
+                latest_delta = valid_sols[-1].get("delta_vs_parent") if valid_sols else None
+                if spread >= 0.3 or (
+                    spread > 0 and isinstance(latest_delta, (int, float)) and spread > abs(float(latest_delta))
+                ):
+                    demands.append({
+                        "kind": "local_bench_high_spread",
+                        "scope": "engineering",
+                        "urgent": False,
+                        "fact": f"local_bench_spread={round(spread, 4)}",
+                    })
+            note_rows = [
+                r for r in local_rows
+                if r.get("entry_type") == "task_need"
+                and (
+                    not isinstance(r.get("iteration"), int)
+                    or r["iteration"] >= max(0, iteration - 1)
+                )
+            ]
+            for nr in note_rows[-2:]:
+                demands.append({
+                    "kind": "task_note_need",
+                    "scope": nr.get("scope") if nr.get("scope") in ("engineering", "strategy") else "engineering",
+                    "urgent": True,
+                    "fact": str(nr.get("summary") or "")[:160],
+                })
+        return demands[:6]
+
     def _write_state_snapshot(
         self, state_file: Path, *, workspace: Path, target_name: str, archive_dir: Path,
         staged_files: list[str], tracker: Any, parent: dict[str, Any],
@@ -1470,6 +1577,15 @@ class CognitivePiAlgorithm(Algorithm):
         if active_pin:
             radar_frontier["active_pin"] = {"id": str(active_pin)}
         snapshot["radar_frontier"] = radar_frontier
+        snapshot["task_demands"] = self._derive_task_demands(
+            solutions,
+            snapshot["edit_mix"],
+            radar_frontier,
+            snapshot["run_health"],
+            workspace / "work" / "experiment_ledger.jsonl",
+            eval_rows,
+            iteration,
+        )
         snapshot["branches_explored"] = self._branches_explored(rows)
         snapshot["workspace_draft_differs_from_best"] = self._workspace_differs_from_best(
             workspace / target_name, archive_dir / ("best" + Path(target_name).suffix))

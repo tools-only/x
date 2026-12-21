@@ -279,6 +279,7 @@ export class FrontierPiAdapter implements DomainAdapter {
       },
       ...(state.run_health && typeof state.run_health === "object" ? { run_health: state.run_health } : {}),
       ...(state.official_eval_budget && typeof state.official_eval_budget === "object" ? { official_eval_budget: state.official_eval_budget } : {}),
+      ...(Array.isArray(state.task_demands) && state.task_demands.length ? { task_demands: state.task_demands.slice(0, 6) } : {}),
     };
     if (track === "engineering_l1_l3" && state.artifact_digest && typeof state.artifact_digest === "object") {
       const ad = state.artifact_digest as Record<string, any>;

@@ -154,3 +154,38 @@ test("scope transition never launders contradicted, quarantined or variant_broke
   assert.equal(store.current("tool", "live_one")?.status, "active");
   for (const [name, status] of statuses) assert.equal(store.current("tool", name)?.status, status);
 });
+
+test("Slice 6: componentAttribution tracks reads, invocations, action_producing, and control_consumption", async () => {
+  const run = core.createSelfEvolutionSystem({
+    adapter: scoredAdapter({ 1: 10, 2: 12, 3: 15 }),
+    runDir: mkdtempSync(join(tmpdir(), "lifecycle-funnel-")),
+  });
+  run.close(1);
+  const skill = await run.publish({ kind: "skill", name: "guide", body: "read-only skill", scope: "run" });
+  const orch = await run.publish({ kind: "orchestration", name: "ctrl", body: JSON.stringify({ policy: { controls: {} } }), scope: "run", legacyOrchestration: true });
+  const tool = await run.publish({ kind: "tool", name: "guard", body: "def guard(args):\n    return {'ok': True}", scope: "run" });
+  run.append([
+    { unitId: 2, actor: "task", kind: "component_exposure", payload: { component: skill } },
+    { unitId: 2, actor: "task", kind: "component_read", payload: { component: skill } },
+    { unitId: 2, actor: "task", kind: "bound_use", payload: { component: tool, ok: true, action_producing: false } },
+    { unitId: 2, actor: "task", kind: "receipt", provenance: "host", payload: { component: orch, control_consumption: true, changed_action: false } },
+    { unitId: 3, actor: "task", kind: "bound_use", payload: { component: tool, ok: true, action_producing: true } },
+    { unitId: 3, actor: "task", kind: "receipt", provenance: "host", payload: { component: orch, control_consumption: true, changed_action: true } },
+  ]);
+  run.close(2);
+  run.close(3);
+  const rows = new Map(run.componentAttribution(10).map(r => [r.ref, r]));
+  const sRow = rows.get(`skill/guide@v${skill.version}`);
+  assert.equal(sRow?.reads, 1);
+  assert.equal(sRow?.invocations, 0);
+  assert.equal(sRow?.action_producing, 0);
+  assert.equal(sRow?.used_explicit, 1);
+  const tRow = rows.get(`tool/guard@v${tool.version}`);
+  assert.equal(tRow?.reads, 0);
+  assert.equal(tRow?.invocations, 2);
+  assert.equal(tRow?.action_producing, 1);
+  const oRow = rows.get(`orchestration/ctrl@v${orch.version}`);
+  assert.equal(oRow?.invocations, 2);
+  assert.equal(oRow?.action_producing, 1);
+  assert.equal(oRow?.used_automatic, 2);
+});

@@ -155,6 +155,24 @@ def load_run(run_dir: Path) -> dict[str, Any]:
     # Scan source files inside the run's work/ tree if present.
     blob = "\n".join(blob_parts)
 
+    # Collect optional component registry snapshots when present.
+    components_dir = root / "components"
+    component_defs: list[dict[str, Any]] = []
+    if components_dir.is_dir():
+        for reg_path in sorted(components_dir.glob("*.json")):
+            data = _read_json(reg_path)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and item.get("kind") and item.get("name"):
+                        component_defs.append(item)
+            elif isinstance(data, dict) and data.get("kind") and data.get("name"):
+                component_defs.append(data)
+            elif isinstance(data, dict) and isinstance(data.get("items"), list):
+                for item in data["items"]:
+                    if isinstance(item, dict) and item.get("kind") and item.get("name"):
+                        component_defs.append(item)
+    events_log = _read_jsonl(root / "events.jsonl")
+
     return {
         "root": str(root),
         "history": history,
@@ -163,6 +181,8 @@ def load_run(run_dir: Path) -> dict[str, Any]:
         "ledger": ledger,
         "decisions": decisions,
         "evidence": evidence,
+        "events_log": events_log,
+        "component_defs": component_defs,
         "blob": blob,
     }
 
@@ -365,6 +385,129 @@ def audit_outcome(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_KIND_TO_LAYER = {
+    "tool": "L1",
+    "memory": "L2",
+    "skill": "L3",
+    "subagent": "L4",
+    "orchestration": "L5",
+}
+
+
+def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
+    """Summarize trigger modes and L1-L5 component funnel from run logs (read-only)."""
+    trigger_modes = {"periodic_floor": 0, "demand_driven": 0, "unknown": 0}
+    task_demands_seen = 0
+    for row in run.get("decisions", []):
+        if not isinstance(row, dict):
+            continue
+        if row.get("adapt_due"):
+            tm = row.get("trigger_mode")
+            if tm in ("periodic_floor", "demand_driven"):
+                trigger_modes[tm] += 1
+            else:
+                trigger_modes["unknown"] += 1
+        td = row.get("task_demands_count")
+        if isinstance(td, int) and td > 0:
+            task_demands_seen += 1
+
+    comp_map: dict[str, dict[str, Any]] = {}
+
+    def ensure(kind: str, name: str, version: Any = None, layer: str | None = None) -> dict[str, Any]:
+        cid = f"{kind}/{name}@v{version}" if version is not None else f"{kind}/{name}"
+        entry = comp_map.get(cid)
+        if entry is None:
+            entry = {
+                "id": cid,
+                "kind": kind,
+                "layer": layer or _KIND_TO_LAYER.get(kind, "L1"),
+                "retired": False,
+                "shown": 0,
+                "reads": 0,
+                "invocations": 0,
+                "action_producing": 0,
+                "errors": 0,
+            }
+            comp_map[cid] = entry
+        return entry
+
+    for item in run.get("component_defs", []):
+        entry = ensure(str(item["kind"]), str(item["name"]), item.get("version"), item.get("layer"))
+        if item.get("retired"):
+            entry["retired"] = True
+
+    events_source = run.get("events_log") or run.get("evidence") or []
+    for ev in events_source:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("actor") == "review":
+            continue
+        ekind = ev.get("kind") or ev.get("type")
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+        ref = payload.get("component") if isinstance(payload.get("component"), dict) else None
+        if ref is None and payload.get("kind") and payload.get("name"):
+            ref = {"kind": payload.get("kind"), "name": payload.get("name"), "version": payload.get("version"), "layer": payload.get("layer")}
+        if not ref or not ref.get("kind") or not ref.get("name"):
+            continue
+        entry = ensure(str(ref["kind"]), str(ref["name"]), ref.get("version"), ref.get("layer"))
+        if ekind == "component_exposure":
+            entry["shown"] += 1
+        elif ekind == "component_read":
+            entry["reads"] += 1
+        elif ekind == "bound_use":
+            if payload.get("ok") is False:
+                entry["errors"] += 1
+            else:
+                entry["invocations"] += 1
+                if payload.get("action_producing") is True:
+                    entry["action_producing"] += 1
+        elif ekind == "receipt" and payload.get("control_consumption") is True:
+            entry["invocations"] += 1
+            if payload.get("changed_action") is True:
+                entry["action_producing"] += 1
+        elif ekind == "control_consumption" and not run.get("events_log"):
+            entry["invocations"] += 1
+            if payload.get("changed_action") is True:
+                entry["action_producing"] += 1
+
+    by_layer: dict[str, dict[str, int]] = {
+        layer: {"defined": 0, "active": 0, "retired": 0, "shown": 0, "reads": 0, "invocations": 0, "action_producing": 0}
+        for layer in ("L1", "L2", "L3", "L4", "L5")
+    }
+    components: list[dict[str, Any]] = []
+    for entry in sorted(comp_map.values(), key=lambda item: (item["layer"], item["id"])):
+        layer = entry["layer"] if entry["layer"] in by_layer else "L1"
+        flag = None
+        if entry["errors"] >= 2:
+            flag = "failing"
+        elif entry["kind"] != "memory" and (
+            (entry["shown"] >= 3 and entry["invocations"] == 0)
+            or (entry["kind"] in ("skill", "tool") and entry["reads"] >= 2 and entry["invocations"] == 0)
+        ):
+            flag = "read_only_unused"
+        elif entry["kind"] in ("orchestration", "tool") and entry["invocations"] >= 2 and entry["action_producing"] == 0:
+            flag = "no_action_effect"
+        out_entry = {**entry, **({"lifecycle_flag": flag} if flag else {})}
+        components.append(out_entry)
+        bucket = by_layer[layer]
+        bucket["defined"] += 1
+        if entry["retired"]:
+            bucket["retired"] += 1
+        else:
+            bucket["active"] += 1
+        bucket["shown"] += entry["shown"]
+        bucket["reads"] += entry["reads"]
+        bucket["invocations"] += entry["invocations"]
+        bucket["action_producing"] += entry["action_producing"]
+
+    return {
+        "trigger_modes": trigger_modes,
+        "decisions_with_task_demands": task_demands_seen,
+        "by_layer": by_layer,
+        "components": components,
+    }
+
+
 def audit_run(run_dir: Path) -> dict[str, Any]:
     run = load_run(Path(run_dir))
     return {
@@ -381,6 +524,7 @@ def audit_run(run_dir: Path) -> dict[str, Any]:
         "adoption": audit_adoption(run),
         "structure": audit_structure(run),
         "outcome": audit_outcome(run),
+        "components_funnel": audit_components_funnel(run),
     }
 
 
@@ -428,6 +572,15 @@ def _format_text(report: dict[str, Any]) -> str:
     lines.append(f"  post_review_gain: count={pr.get('count')} median={pr.get('median')} values={pr.get('values')}")
     lines.append(f"  total_eval_s: {oc.get('total_eval_s')}")
     lines.append(f"  wall_s: {oc.get('wall_s')}")
+    cf = report.get("components_funnel", {})
+    if cf:
+        lines.append("")
+        lines.append("[Components Funnel]")
+        tm = cf.get("trigger_modes", {})
+        lines.append(f"  trigger_modes: periodic_floor={tm.get('periodic_floor', 0)} demand_driven={tm.get('demand_driven', 0)} unknown={tm.get('unknown', 0)} (decisions_with_demands={cf.get('decisions_with_task_demands', 0)})")
+        for layer, stats in cf.get("by_layer", {}).items():
+            if any(stats.values()):
+                lines.append(f"  {layer}: defined={stats['defined']} active={stats['active']} retired={stats['retired']} shown={stats['shown']} reads={stats['reads']} inv={stats['invocations']} act={stats['action_producing']}")
     return "\n".join(lines)
 
 

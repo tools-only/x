@@ -380,6 +380,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Slice 3: hypothesis-grade statistic. A unit whose local verification commands all
   // succeeded before settlement but whose official eval receipt still rejected it.
   let unitHadCleanLocalVerify = false;
+  let unitControlChanged = false;
   let localOkOfficialFailedCount = 0;
   const unitMetaByIndex = new Map<number, { controls: Record<string, unknown>; consults: number }>();
   const unitMetaByUnit = new Map<number, { controls: Record<string, unknown>; consults: number }>();
@@ -532,6 +533,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     loop?: CompiledLoopGraph;
     policy: ReviewPolicy;
     triggerSignals: string[];
+    triggerMode?: "periodic_floor" | "demand_driven";
     reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5";
     extraStrategyPass: boolean;
     /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
@@ -855,6 +857,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const identity = `${syncedSequence}:${source.name}:${source.version}:${source.hash}:${key}:${JSON.stringify(value)}`;
     if (consumedControlKeys.has(identity)) return;
     consumedControlKeys.add(identity);
+    if (changed) unitControlChanged = true;
     const payload = { component: source, control_consumption: true, control: key, effective_value: value,
       intervention: changed, changed_action: changed };
     payload.component = { kind: source.kind, name: source.name, version: source.version, hash: source.hash } as typeof source;
@@ -866,7 +869,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const call of output.invocations ?? []) {
       const entry = components.lineageFor("tool", call.name).find(item => item.body_hash === call.source_sha256);
       const component = entry ? components.read("tool", call.name, entry.version) : undefined;
-      if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use", payload: { component, ok: call.ok } }]);
+      if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use",
+        payload: { component, ok: call.ok, ...(!evolutionController && call.ok ? { action_producing: true } : {}) } }]);
     }
   };
   // A bound Python tool invoked directly (native tool call) or automatically (sensor/checker
@@ -874,9 +878,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // used=0 / no used_units for a tool that actually ran, and can retire it as unused.
   const recordBoundUse = (component: unknown, ok: boolean, extra: Record<string, unknown> = {}) => {
     if (!component || typeof component !== "object") return;
+    const actionProducing = extra.action_producing !== undefined ? Boolean(extra.action_producing) : (!evolutionController && ok && extra.automatic !== true);
     system.append([{ unitId: system.continuity.snapshot().unitId,
       actor: evolutionController ? "review" : "task", kind: "bound_use",
-      payload: { component, ok, ...extra } }]);
+      payload: { component, ok, ...(actionProducing ? { action_producing: true } : {}), ...extra } }]);
   };
   const usageTokens = (usage: unknown) => {
     if (!usage || typeof usage !== "object") return 0;
@@ -1258,6 +1263,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const described = adapterDefaultEvolution();
         return buildCompactDossier({
           passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
+          triggerMode: boundary.triggerMode,
           reviews, checks, processEvents, findings,
           activePolicy, activeDeclaredControls,
           unitMetaByIndex,
@@ -1485,6 +1491,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const feedback = (() => { try { return JSON.parse(passDossier).workflow_use; } catch { return undefined; } })();
       const reviewedPlan = workflowPlans.get(feedback?.last_boundary);
       const includesPlan = reviewedPlan && feedback?.last_boundary === reviewedPlan.inputSequence;
+      const passDemandCount = (() => {
+        try {
+          const parsed = JSON.parse(passDossier) as { task_demands?: unknown };
+          return Array.isArray(parsed.task_demands) ? parsed.task_demands.length : 0;
+        } catch { return 0; }
+      })();
+      const passMaxRounds = (boundary.triggerMode === "periodic_floor" && passDemandCount === 0 && boundary.policy.adapt_rounds > 1)
+        ? Math.max(2, Math.min(boundary.policy.adapt_rounds, Math.ceil(boundary.policy.adapt_rounds / 2)))
+        : boundary.policy.adapt_rounds;
       try {
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
@@ -1501,7 +1516,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...captured,
             }) + "\n", { flag: "a", mode: 0o600 });
           },
-          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: boundary.policy.adapt_rounds, signal: evolutionController.signal, record });
+          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: passMaxRounds, signal: evolutionController.signal, record });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
@@ -1902,7 +1917,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
               async () => ({ error: "bound tools cannot call the host" }), signal)).result);
           if (boundResult.error) throw new Error(boundResult.error);
-          components.recordInvocation("tool", name, cycle, cycle, { ok: true });
+          components.recordInvocation("tool", name, cycle, cycle, { ok: true, action_producing: !evolutionController });
           recordBoundUse(item, true);
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
           return result(boundResult.value);
@@ -2186,7 +2201,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const record = { sequence, memory: item.name, version: item.version, status, witness: witness.slice(0, 500) };
         if (status === "counterexample" || latestCheck?.sequence !== sequence) latestCheck = record;
         writeFileSync(resolve(root, "memory-checks.jsonl"), JSON.stringify(record) + "\n", { flag: "a" });
-        components.recordInvocation("memory", item.name, cycle, cycle, { ok: status === "supported", witness: `${status}: ${witness}` });
+        components.recordInvocation("memory", item.name, cycle, cycle, { ok: status === "supported", action_producing: status === "supported" || status === "counterexample", witness: `${status}: ${witness}` });
         if (status === "counterexample") components.markStatus("memory", item.name, "contradicted");
         else if (status === "supported" && item.status === "probation") components.markStatus("memory", item.name, "confirmed");
       }
@@ -2407,6 +2422,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let afterSettleState: "missing" | "error" | "executed" | undefined;
         let due = false;
         let triggerSignals: string[] = [];
+        let triggerMode: "periodic_floor" | "demand_driven" = "periodic_floor";
+        let stateDemands: Array<Record<string, any>> = [];
+        let urgentDemands: Array<Record<string, any>> = [];
         let adaptThrottled = false;
         let throttleReason: string | undefined;
         let effectiveCooldownValue: number | undefined;
@@ -2452,11 +2470,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             reviewsSinceLastImprovement = 0;
             consecutiveIncompleteReviews = 0;
           }
+          const readStateTaskDemands = (): Array<Record<string, any>> => {
+            const statePath = workspacePolicy?.stateFilePath;
+            if (!statePath || !existsSync(statePath)) return [];
+            try {
+              const parsed = JSON.parse(readFileSync(statePath, "utf8")) as { task_demands?: unknown };
+              return Array.isArray(parsed.task_demands)
+                ? parsed.task_demands.filter((item): item is Record<string, any> => Boolean(item && typeof item === "object"))
+                : [];
+            } catch { return []; }
+          };
+          stateDemands = readStateTaskDemands();
+          urgentDemands = stateDemands.filter(d => d.urgent === true);
           if (defaultEvo?.mode === "on_events") {
             const onEvents = (defaultEvo.onEvents ?? DEFAULT_ON_EVENTS) as readonly string[];
             const minNoProgressStreak = Math.max(1, Number(defaultEvo.minNoProgressStreak ?? 1) || 1);
             const milestoneEveryN = Math.max(0, Number(defaultEvo.milestoneEveryN ?? 0) || 0);
-            const milestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
             const cooldown = typeof defaultEvo.noProgressCooldown === "number"
               ? Math.max(0, defaultEvo.noProgressCooldown)
               : defaultEvo.noProgressCooldown === false ? 0 : Math.max(1, defaultEvo.everyNUnits ?? 1);
@@ -2468,6 +2497,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const effectiveCooldown = backoffActive ? Math.max(cooldown, noGainCooldownUnits + incompletePenalty) : cooldown;
             const backoffCooled = lastAdaptReviewBoundary < 0 || reviewBoundary - lastAdaptReviewBoundary >= effectiveCooldown;
             const throttledByBackoff = backoffActive && !backoffCooled;
+            // Periodic safety floor stretches under backoff instead of shutting off completely.
+            const effectiveMilestoneEveryN = milestoneEveryN > 0
+              ? (backoffActive ? Math.max(milestoneEveryN * 2, milestoneEveryN + 2) : milestoneEveryN)
+              : 0;
+            const unstretchedMilestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
+            const milestoneDue = effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
+            const demandDue = urgentDemands.length > 0 && cooled && !throttledByBackoff;
             const rawImmediate = [
               ...(invalidSignal && onEvents.includes("invalid") ? ["invalid"] : []),
               ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
@@ -2477,7 +2513,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const rawNoProgress = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
             if (throttledByBackoff) {
-              const wouldHaveFired = rawNoProgress || rawImmediate.some(sig => sig === "invalid" || sig === "duplicate");
+              const wouldHaveFired = rawNoProgress
+                || rawImmediate.some(sig => sig === "invalid" || sig === "duplicate")
+                || (unstretchedMilestoneDue && !milestoneDue)
+                || urgentDemands.length > 0;
               if (wouldHaveFired) {
                 adaptThrottled = true;
                 throttleReason = consecutiveIncompleteReviews >= 2 ? "incomplete_review_backoff" : "no_official_gain_backoff";
@@ -2485,7 +2524,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               }
               defaultEvolutionEvents = rawImmediate.filter(sig => sig !== "invalid" && sig !== "duplicate");
             } else {
-              defaultEvolutionEvents = [...rawImmediate, ...(rawNoProgress ? ["no_progress"] : [])];
+              defaultEvolutionEvents = [...rawImmediate, ...(rawNoProgress ? ["no_progress"] : []), ...(demandDue ? ["task_demand"] : [])];
             }
           } else {
             defaultEvolutionEvents = [];
@@ -2634,9 +2673,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ? [...defaultEvolutionEvents]
               : orchestration ? ["orchestration_scheduled"]
               : (policy.adapt_on_failure && failed ? ["invalid"] : ["periodic"]);
-            const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate");
+            const hasNonPeriodicSignal = triggerSignals.some(sig => !["milestone", "periodic", "strategy_l4_l5_overdue"].includes(sig));
+            triggerMode = (hasNonPeriodicSignal || stateDemands.length > 0) ? "demand_driven" : "periodic_floor";
+            const hasStrategyDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "strategy");
+            const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate") || hasStrategyDemand;
             const hasRoutineOrEngSignal = triggerSignals.some(sig =>
-              sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled");
+              sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled" || sig === "task_demand");
             const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN
               && !hasStrategySignal && hasRoutineOrEngSignal;
             if (strategyOverdue) {
@@ -2665,7 +2707,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         const decision = { sequence, cycle, boundary: reviewBoundary, component: orchestration?.name ?? null, version: orchestration?.version ?? null,
           policy, adapt_due: due, settlement: settled ? settledStatus : `skipped:${settledStatus}`,
-          ...(due ? { trigger_signals: triggerSignals, reflect_track: reflectTrack, extra_strategy_pass: extraStrategyPass } : {}),
+          ...(due ? { trigger_signals: triggerSignals, trigger_mode: triggerMode, reflect_track: reflectTrack, extra_strategy_pass: extraStrategyPass } : {}),
+          task_demands_count: stateDemands.length,
           units_since_strategy_review: unitsSinceStrategyReview,
           reviews_since_last_improvement: reviewsSinceLastImprovement,
           consecutive_incomplete_reviews: consecutiveIncompleteReviews,
@@ -2679,14 +2722,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           recordProcess({ type: "workflow_schedule", component: orchestration.name, version: orchestration.version,
             hash: orchestration.hash, boundary: reviewBoundary, after_settle: afterSettleState ?? "absent", due });
         } else if (orchestration) {
-          components.recordInvocation("orchestration", orchestration.name, cycle, cycle, { ok: true, witness: JSON.stringify(decision) });
+          components.recordInvocation("orchestration", orchestration.name, cycle, cycle, { ok: true, action_producing: unitControlChanged, witness: JSON.stringify(decision) });
         }
+        unitControlChanged = false;
         pendingEvolution = undefined;
         if (due) {
           lastAdaptReviewBoundary = reviewBoundary;
           pendingEvolution = { sequence, task: lastTask, receipt: event.receipt ?? event,
             policy,
             triggerSignals,
+            triggerMode,
             reflectTrack,
             trackLabel: reflectTrack,
             extraStrategyPass,
@@ -2702,6 +2747,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ...(pendingEvolution ? {
           adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds,
           trigger_signals: pendingEvolution.triggerSignals,
+          trigger_mode: pendingEvolution.triggerMode,
           reflect_track: pendingEvolution.reflectTrack,
           extra_strategy_pass: pendingEvolution.extraStrategyPass,
         } : {}),
@@ -3027,18 +3073,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }).join("\n");
     const candidates = prime[1] ? active.filter(item => item.kind === "memory" && item.status === "probation")
       .map(item => `MEMORY ${item.name} v${item.version} (candidate, verify against current public evidence before use): ${item.body.slice(0, memCap)}${item.body.length > memCap ? "\n[Truncated; read_component for full body]" : ""}`).join("\n") : "";
-    const index = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item))
-      .map(item => {
-        const role = roleOf(item);
-        const key = `${item.kind}/${item.name}`;
-        const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
-        const mode = item.kind === "tool"
-          ? ` [${toolModeLabel(item, role)}]`
-          : item.kind === "skill"
-            ? (workflowMountedIds.has(key) ? " [workflow-mounted]" : matchedIds.has(key) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]")
-            : "";
-        return `${item.kind}/${item.name}@v${item.version}${mode}${probation}: ${item.summary}`;
-      }).join("\n");
+    const autoActiveRoles = new Set(["preflight", "invariant", "sensor", "digest", "checker"]);
+    const nonPromptActive = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item));
+    const autoActiveList: string[] = [];
+    const callableLines: string[] = [];
+    for (const item of nonPromptActive) {
+      const role = String(roleOf(item) ?? "");
+      const key = `${item.kind}/${item.name}`;
+      const probation = item.status === "probation" ? " [probation: cross-instance, unverified; name it to try it]" : "";
+      if (item.kind === "orchestration" || (item.kind === "tool" && autoActiveRoles.has(role))) {
+        const mode = item.kind === "tool" ? toolModeLabel(item, role) : "active control/schedule";
+        autoActiveList.push(`${item.kind}/${item.name}@v${item.version}[${mode}]${probation}`);
+      } else if (item.kind === "tool") {
+        callableLines.push(`tool/${item.name}@v${item.version} [${toolModeLabel(item, role)}] (call ${item.name} or import ${item.name})${probation}: ${item.summary}`);
+      } else if (item.kind === "skill") {
+        const mode = workflowMountedIds.has(key) ? " [workflow-mounted]" : matchedIds.has(key) ? ` [auto-mounted when=${item.when}]` : " [on-demand: read_component]";
+        callableLines.push(`${item.kind}/${item.name}@v${item.version}${mode}${probation}: ${item.summary}`);
+      } else {
+        callableLines.push(`${item.kind}/${item.name}@v${item.version}${probation}: ${item.summary}`);
+      }
+    }
+    const autoActiveSummary = autoActiveList.join("; ");
+    const index = callableLines.join("\n");
     const latestAdaptPath = resolve(root, "evolution-latest.json");
     const latestAdapt = existsSync(latestAdaptPath) ? JSON.parse(readFileSync(latestAdaptPath, "utf8")) as {
       sequence?: number; decision?: string; note?: string; mutations?: string[];
@@ -3141,7 +3197,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         stateFilePath: workspacePolicy.stateFilePath,
       })
       : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}\n${index ? `Available components (read skills on demand):\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];
@@ -3360,9 +3416,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? `preflight_error (candidate not evaluated; revise or retire preflight ${guard.name}): ${String(guardResult.error).slice(0, 300)}`
           : String(output?.reason ?? output?.error ?? "preflight rejected");
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
-          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, trigger: "automatic", output, error: guardResult.error } },
+          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, trigger: "automatic", action_producing: !valid, output, error: guardResult.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
-        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, witness: guardFailure });
+        components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, action_producing: !valid, witness: guardFailure });
         if (!valid) return result(guardFailure, true);
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);

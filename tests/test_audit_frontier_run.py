@@ -183,3 +183,38 @@ def test_audit_cli_missing_dir_errors(tmp_path: Path) -> None:
         rc = audit.main([str(tmp_path / "does_not_exist")])
     assert rc == 2
     assert "not found" in err.getvalue()
+
+
+def test_audit_components_funnel_and_trigger_modes(tmp_path: Path) -> None:
+    run = tmp_path / "funnel_run"
+    run.mkdir()
+    (run / "orchestration-decisions.jsonl").write_text(
+        json.dumps({"adapt_due": True, "trigger_mode": "periodic_floor", "task_demands_count": 0}) + "\n"
+        + json.dumps({"adapt_due": True, "trigger_mode": "demand_driven", "task_demands_count": 2}) + "\n",
+        encoding="utf-8",
+    )
+    (run / "events.jsonl").write_text(
+        "\n".join([
+            json.dumps({"actor": "task", "kind": "component_exposure", "payload": {"component": {"kind": "skill", "name": "s1", "version": 1}}}),
+            json.dumps({"actor": "task", "kind": "component_read", "payload": {"component": {"kind": "skill", "name": "s1", "version": 1}}}),
+            json.dumps({"actor": "task", "kind": "component_read", "payload": {"component": {"kind": "skill", "name": "s1", "version": 1}}}),
+            json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "tool", "name": "t1", "version": 1}, "ok": True, "action_producing": True}}),
+            json.dumps({"actor": "task", "kind": "receipt", "payload": {"component": {"kind": "orchestration", "name": "o1", "version": 1}, "control_consumption": True, "changed_action": False}}),
+            json.dumps({"actor": "task", "kind": "receipt", "payload": {"component": {"kind": "orchestration", "name": "o1", "version": 1}, "control_consumption": True, "changed_action": False}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    report = audit.audit_run(run)
+    cf = report["components_funnel"]
+    assert cf["trigger_modes"] == {"periodic_floor": 1, "demand_driven": 1, "unknown": 0}
+    assert cf["decisions_with_task_demands"] == 1
+    by_id = {c["id"]: c for c in cf["components"]}
+    assert by_id["skill/s1@v1"]["lifecycle_flag"] == "read_only_unused"
+    assert by_id["tool/t1@v1"]["action_producing"] == 1
+    assert by_id["orchestration/o1@v1"]["lifecycle_flag"] == "no_action_effect"
+    assert cf["by_layer"]["L1"]["invocations"] == 1
+    assert cf["by_layer"]["L3"]["reads"] == 2
+    assert cf["by_layer"]["L5"]["invocations"] == 2
+    rendered = audit._format_text(report)
+    assert "[Components Funnel]" in rendered
+    assert "periodic_floor=1" in rendered

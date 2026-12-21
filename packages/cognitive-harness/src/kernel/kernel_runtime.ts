@@ -58,6 +58,7 @@ export function normalizeCheckVerdict(value: unknown): CheckVerdict {
 }
 export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
+  reads: number; invocations: number; action_producing: number;
   outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
   score_last: number | null; score_delta: number | null; elapsed_ms: number | null;
   used_units?: Array<{ unit: number; valid: boolean; score: number | null; score_delta: number | null }>;
@@ -397,6 +398,7 @@ export function createSelfEvolutionSystem(options: {
       let row = rows.get(key);
       if (!row) {
         row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
+          reads: 0, invocations: 0, action_producing: 0,
           outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
           elapsed_ms: null, _lastSeq: seq, _scores: [], _usedUnitIds: new Set(), _usedUnits: [] };
         rows.set(key, row);
@@ -419,10 +421,24 @@ export function createSelfEvolutionSystem(options: {
         if (event.kind === "component_exposure") {
           const row = rowFor(ref, event.seq, event.ts);
           row.shown++;
-        } else if (event.kind === "component_read" || (event.kind === "bound_use" && event.payload.ok !== false)) {
+        } else if (event.kind === "component_read") {
           const row = rowFor(ref, event.seq, event.ts);
+          row.reads++;
           if (automaticUse(event.payload)) row.used_automatic++;
           else row.used_explicit++;
+          if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
+        } else if (event.kind === "bound_use" && event.payload.ok !== false) {
+          const row = rowFor(ref, event.seq, event.ts);
+          row.invocations++;
+          if (event.payload.action_producing === true) row.action_producing++;
+          if (automaticUse(event.payload)) row.used_automatic++;
+          else row.used_explicit++;
+          if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
+        } else if (event.kind === "receipt" && event.payload.control_consumption === true) {
+          const row = rowFor(ref, event.seq, event.ts);
+          row.invocations++;
+          row.used_automatic++;
+          if (event.payload.changed_action === true) row.action_producing++;
           if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
         }
       }
@@ -458,7 +474,7 @@ export function createSelfEvolutionSystem(options: {
       const existing = rows.get(key);
       if (existing) existing.trial_status = status;
     }
-    const result = [...rows.values()].filter(row => row.shown > 0 || row.used_explicit > 0 || row.used_automatic > 0 || row.trial_status)
+    const result = [...rows.values()].filter(row => row.shown > 0 || row.reads > 0 || row.invocations > 0 || row.used_explicit > 0 || row.used_automatic > 0 || row.trial_status)
       .sort((a, b) => b._lastSeq - a._lastSeq).slice(0, Math.max(0, Math.trunc(limit)));
     return result.map(row => {
       const first = row._scores[0] ?? null;
@@ -472,6 +488,7 @@ export function createSelfEvolutionSystem(options: {
         ? Math.max(0, outcomeTs - row._anchorTs) : null;
       return { ref: row.ref, hash: row._hash || undefined, ...(row.trial_status ? { trial_status: row.trial_status } : {}),
         shown: row.shown, used_explicit: row.used_explicit, used_automatic: row.used_automatic,
+        reads: row.reads, invocations: row.invocations, action_producing: row.action_producing,
         outcomes_after: row.outcomes_after, valid_after: row.valid_after,
         baseline_score: baseline, score_first: first, score_last: last,
         score_delta: baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null, elapsed_ms: elapsed,

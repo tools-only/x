@@ -1100,3 +1100,45 @@ def test_slice5b_ctx_profile_and_run_bench(tmp_path):
     assert "def run_bench(" in text
     assert "cProfile" in text
     assert "median" in text
+
+
+def test_slice6_derive_task_demands(tmp_path):
+    """Function-only: _derive_task_demands produces factual signals without solver hints."""
+    ledger = tmp_path / "work" / "experiment_ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(
+        __import__("json").dumps({
+            "source": "local_agent", "bench": {"score_stats": {"spread": 0.45}},
+        }) + "\n" + __import__("json").dumps({
+            "source": "local_agent", "entry_type": "task_need", "scope": "engineering",
+            "summary": "need faster checker", "iteration": 3,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    solutions = [
+        {"iter": 1, "valid": True, "score": 90.0, "delta_vs_parent": None, "eval_budget_pct": 40.0,
+         "structure_delta": {"change_kind": "initial"}},
+        {"iter": 2, "valid": True, "score": 91.0, "delta_vs_parent": 1.0, "eval_budget_pct": 70.0,
+         "structure_delta": {"change_kind": "constants_only"}},
+        {"iter": 3, "valid": True, "score": 91.2, "delta_vs_parent": 0.2, "eval_budget_pct": 91.5,
+         "structure_delta": {"change_kind": "constants_only"}},
+    ]
+    eval_rows = [
+        {"valid": False, "decision": "invalid_candidate"},
+        {"valid": False, "decision": "invalid_candidate"},
+    ]
+    demands = pi_algorithm.CognitivePiAlgorithm._derive_task_demands(
+        solutions,
+        {"total": {}, "recent_4": {}},
+        {"headroom_s": 51.0},
+        {"invalid_evals": 2},
+        ledger,
+        eval_rows,
+        iteration=3,
+    )
+    kinds = {d["kind"] for d in demands}
+    assert "eval_wall_crowding" in kinds
+    assert "constants_only_streak" in kinds
+    assert "recurring_invalid" in kinds
+    assert "local_bench_high_spread" in kinds
+    assert "task_note_need" in kinds
