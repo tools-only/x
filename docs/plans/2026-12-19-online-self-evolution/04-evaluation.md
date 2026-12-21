@@ -775,3 +775,4 @@ fast34重新冻结独立Session：主fcec01f/Linux30b173442947c6c0495e7d92b46f97
 2026-12-21 09:51+08。fast34前五次提交均有效；action-2与action-3同题同误差，runner仍硬编码progress_comparable=false/no_progress_streak=0。此代码来自独立题协议，候选多轮加入后未适配；因此真实同题停滞不能进入WorldState/Workflow条件。没有consult或Workflow调用，不能声称此错误是零采用的充分原因。
 窄修：只在存在同题有效历史评分时，按本题历史最佳公开NMSE计算improved及连续未改善次数；第一轮/换题无有效参照保持不可比较并清零。显式给出比较范围与参照候选，不用跨题全局最优；保留所有退化分支、Pareto和Agent选择，不以未改善自动撤回组件。该信号是评分事实，不裁决探索价值。无新提示、工具、管理轮或方法模板；既有receipt送达TASK、审阅、Workflow并由后继真实评分更新。
 负例覆盖同题持平/退化/改善、换题、缺失及无效评分。随后同条件新快照检验真实状态；若仍零研究/Workflow则完整链继续未通过，不将修复当采用或收益。fast34继续原协议至终态。
+fast35冻结与接线：b1df05d/Linux7207cc2683707d3538a2dfab19643190042396d1/source-runtime42；manifest af4aabeaa82eace2214a3ded0a74fe9f925b659c2614271a2db556f42904fb86，09:54:27+08至10:34:27，review截止10:39:27。8项Python/2项Host进展检查通过；真实Pi+脚本provider同题及换题检查1/1通过（4.56秒）。真实AZ glm-5.3-flash low、hard、4题×3轮、200请求2400秒、空方法初始化；只改变同题进展事实。与fast34尾段并发，不能作延迟收益对照。真实采用和三贡献闭环待验。
