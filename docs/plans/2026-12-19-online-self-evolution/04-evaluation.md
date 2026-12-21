@@ -755,3 +755,10 @@ input5调用sr_basis_sweep v3（call_a9b0fd51c07749ba863e040e）失败，原因�
 代码核查：candidate_portfolio保留parent_id、单候选误差/复杂度/成本，但无谱系聚合。已有parentSelection及unitTurnBudget可选择起点和调整单元工具额度；不能将固定三轮或未用的旋钮称为自主预算分配。
 窄修预测：从同题已结算候选派生lineages，按Agent声明的祖先汇总候选数、最佳公开NMSE、Pareto候选、已观测请求/墙钟和父子误差差值，显式报告缺失成本与未解析父代。无需新注册表/字段填写/模型轮，沿现有portfolio进入TASK、两轨审阅和consult；保留原候选用于查证。它替代模型手工追踪谱系及相加成本，下一提交自然更新，换题清空。语义继承和方法家族仍未知，不按表达式猜家族；不以这些统计自动分配资源或裁决采用。
 验证：负例覆盖退化分支保留、跨题隔离、缺失成本和未知父代。现有真实Pi脚本检查portfolio进入请求；真实采用仍需新快照。fast31不热改。下一批拟按既定任务选型§5使用预定义hard子集，单列难度变化与此视图变化的混杂，不声称单因素因果收益；空方法Session、原provider与总预算，禁止注入旧工具/方法或强制consult。B/C/D研究及连续性质量待办仍开放。
+谱系切片960e5e8功能检查：python -m pytest tests/test_v015_fast_diagnostic.py -q，7/7通过（0.64秒）；Linux source/runtime40（fa1a82bf2ee8bbc6a98889325309d9c2f6141b61）真实Pi+脚本provider test_same_instance_rounds_real_pi，1/1通过（7.70秒），实际消息portfolio与公开文件一致并隔离跨题。此处provider为脚本，仅证明接线，真实模型选择与净收益未验证。
+
+### fast31终态与fast32运行前决定
+fast31在adapt_12等待RPC时达到冻结墙钟，TimeoutError收尾；实际2368.185秒（freeze至启动耗时计入绝对截止），150准入、1在途完成未知。12/12提交有效并执行隐藏评分；运行状态incomplete，不能把任务全部提交当完整审阅完成。无consult、无workflow_solve_step，parentSelection十二次root，仅action-11声明parent action-10。TASK合计84请求，其余66为审阅/非TASK及未完成请求；美元未知。四题首轮公开NMSE均低于1e-6，最终三次分别0、0、约2.41e-32、0。
+可支持的局部链：sr_basis_sweep v3路径失败→TASK修v4→实际执行；v4病态/重复列→v5去重/forward→input9执行失败于适用性→v6扩频率→input13真实执行遇非基函数残差→memory v5记录诊断分支，后续同题调用。原生工具成功不等于方法正确；工具内部nmse_train以SSE/variance计算，与官方NMSE不可直接比。审阅多次把同题复测当新实例，unit11绕过工具内联求解，boundary22终于用实际调用纠正exp@20的非证据结算。模型公开自述workflow指文字程序，不能计为solveStep。
+四层：局部功能通过；三项完整链未通过；完整自主采用未通过；净收益未验证。工具真实采用与方法局部修订有证，不降格替代原目标。产物/opt/v015/fast-diagnostic-31/runs/S与audit。
+fast32使用960e5e8/source-runtime40，AZ glm-5.3-flash low、seed73418、4题×3轮、200请求/2400秒、原诊断频率、空方法初始化。依据预定义选型淘汰规则采用hard（噪声相对标准差0.005），保留评分阈值/旧样本，不注入研究答案或旧方法。与谱系视图共同改变，作为探索性新条件，不能分离因果；不是普通U或正式B/C。预期检查：谱系真实可见、困难/不确定性是否带来实际诊断分支与研究价值、是否发布执行Workflow及反证修订后执行。零研究/Workflow继续判未闭环，不追加轮次制造成功。
