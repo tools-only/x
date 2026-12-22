@@ -840,6 +840,73 @@ def reenable_archive_methods(archive_dir: Path | str) -> None:
 # FrontierEvalTracker
 # ---------------------------------------------------------------------------
 
+def summarize_usage_cost(
+    usage: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Summarize tokens and cost without masquerading unpriced runs as $0.00."""
+    source_env = os.environ if env is None else env
+
+    def _num(key: str) -> int:
+        val = usage.get(key)
+        return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0 else 0
+
+    input_tokens = _num("prompt_tokens") or _num("input_tokens") or _num("input")
+    output_tokens = _num("completion_tokens") or _num("output_tokens") or _num("output")
+    cached_tokens = _num("cached_tokens") or _num("cache_read_input_tokens") or _num("cacheRead")
+    total_tokens = _num("total_tokens") or _num("totalTokens") or (input_tokens + output_tokens)
+
+    raw_reported = usage.get("reported_cost_usd")
+    if not (isinstance(raw_reported, (int, float)) and not isinstance(raw_reported, bool) and raw_reported > 0):
+        cost_obj = usage.get("cost")
+        raw_reported = cost_obj.get("total") if isinstance(cost_obj, Mapping) else usage.get("cost_usd")
+    reported_cost = (
+        round(float(raw_reported), 6)
+        if isinstance(raw_reported, (int, float)) and not isinstance(raw_reported, bool) and raw_reported > 0
+        else None
+    )
+
+    def _rate(name: str) -> float:
+        raw = source_env.get(name)
+        if not raw:
+            return 0.0
+        try:
+            val = float(raw)
+            return val if val > 0 else 0.0
+        except ValueError:
+            return 0.0
+
+    in_rate = _rate("HARNESS_INPUT_COST_PER_1M")
+    out_rate = _rate("HARNESS_OUTPUT_COST_PER_1M")
+    cache_rate = _rate("HARNESS_CACHED_COST_PER_1M")
+    estimated_cost: float | None = None
+    if reported_cost is not None:
+        status = "reported"
+        effective_cost: float | None = reported_cost
+    elif in_rate > 0 or out_rate > 0 or cache_rate > 0:
+        billable_in = max(0, input_tokens - cached_tokens) if cache_rate > 0 else input_tokens
+        estimated_cost = round(
+            (billable_in * in_rate + cached_tokens * cache_rate + output_tokens * out_rate) / 1_000_000.0, 6
+        )
+        status = "estimated"
+        effective_cost = estimated_cost
+    else:
+        status = "unpriced"
+        effective_cost = None
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "total_tokens": total_tokens,
+        "cost_status": status,
+        "reported_cost_usd": reported_cost,
+        "estimated_cost_usd": estimated_cost,
+        "effective_cost_usd": effective_cost,
+    }
+
+
 def _median(values: Iterable[float]) -> float:
     ordered = sorted(float(v) for v in values)
     if not ordered:
@@ -1141,6 +1208,7 @@ class FrontierEvalTracker:
             "stop_reason": self.stop_reason,
             "stop_detail": self.stop_detail,
             "usage": self.usage,
+            "cost_summary": summarize_usage_cost(self.usage),
             "failed_model_calls": self.failed_model_calls,
             "elapsed_seconds": round(time.time() - self.started_at, 3),
         }
@@ -1185,7 +1253,28 @@ class FrontierEvalTracker:
         if usage:
             for key, value in usage.items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    self.usage[key] = int(self.usage.get(key, 0)) + int(value)
+                    if key in ("cost_usd", "total_cost"):
+                        if value > 0:
+                            self.usage["reported_cost_usd"] = round(
+                                float(self.usage.get("reported_cost_usd", 0.0)) + float(value), 6
+                            )
+                    else:
+                        self.usage[key] = int(self.usage.get(key, 0)) + int(value)
+            prompt_details = usage.get("prompt_tokens_details")
+            if isinstance(prompt_details, Mapping):
+                cached = prompt_details.get("cached_tokens")
+                if isinstance(cached, (int, float)) and not isinstance(cached, bool):
+                    self.usage["cached_tokens"] = int(self.usage.get("cached_tokens", 0)) + int(cached)
+            cache_read = usage.get("cache_read_input_tokens")
+            if isinstance(cache_read, (int, float)) and not isinstance(cache_read, bool):
+                self.usage["cached_tokens"] = int(self.usage.get("cached_tokens", 0)) + int(cache_read)
+            cost_obj = usage.get("cost")
+            if isinstance(cost_obj, Mapping):
+                raw_cost = cost_obj.get("total")
+                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0:
+                    self.usage["reported_cost_usd"] = round(
+                        float(self.usage.get("reported_cost_usd", 0.0)) + float(raw_cost), 6
+                    )
 
     # -- rules -------------------------------------------------------------
     def same_artifact_scores(self, artifact_sha256: str) -> dict[str, Any] | None:

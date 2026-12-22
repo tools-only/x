@@ -7,11 +7,11 @@ import { basename, delimiter, dirname, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
-import { LayeredComponents, normalizeComponentName, type Kind } from "../arc_layered_components.ts";
+import { LayeredComponents, normalizeComponentName, type Component, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
-import { workspacePythonSource } from "../workspace_tool_bridge.ts";
+import { validatePythonTool, workspacePythonSource } from "../workspace_tool_bridge.ts";
 import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { SettledReasoningProjection } from "../arc_layered_reasoning.ts";
 import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../layered_loop.ts";
@@ -71,6 +71,8 @@ export type PiWorkspacePolicy = {
   workspaceRoot: string;
   /** 允许只读但禁止写入/编辑的路径列表（绝对路径）。 */
   readonlyPaths?: string[];
+  /** Files whose bytes must remain unchanged during read-only ADAPT probes. */
+  protectedTargetFiles?: string[];
   /** 禁止读写与 shell 引用的路径列表（绝对路径，如状态目录与外部候选目录）。 */
   denyPaths?: string[];
   /** 成功执行后计入 localVerificationsThisUnit 的工具名，默认 ["python"]。 */
@@ -273,6 +275,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : {}),
   };
   const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
+  let runToolForKernel: ((item: Component, args: unknown) => Promise<unknown>) | undefined;
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
     controlBudgets: options.controlBudgets,
@@ -282,7 +285,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     allowedLayers: options.allowedLayers as CapabilityLayer[] | undefined,
     allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
     advisoryTrials: options.advisoryTrials === true || !verifiedOutcome(), trialWindow: options.trialWindow,
-    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.seedMethodSkill });
+    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.seedMethodSkill,
+    runTool: async (item, args) => {
+      if (!runToolForKernel) throw Error("tool runner unavailable");
+      return await runToolForKernel(item, args);
+    },
+    dryRun: { enabled: true } });
   const components = system.store;
   const historyPath = resolve(root, "public-events.jsonl");
   const processPath = resolve(root, "process-evidence.jsonl");
@@ -423,6 +431,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const formatRejection = (value: unknown) => ({ ...result(value, true), format_error: true });
   const mounted = new Set<string>();
   const exportToolsDir = workspacePolicy?.exportToolsDir ? resolve(workspacePolicy.exportToolsDir) : undefined;
+  const exportToolUseLogPath = exportToolsDir
+    ? (workspacePolicy?.branchesDir
+      ? resolve(workspacePolicy.branchesDir, ".harness_tool_uses.jsonl")
+      : workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_tool_uses.jsonl") : undefined)
+    : undefined;
+  let exportToolUseReadBytes = 0;
+  const buildExportWrapperFooter = (safeName: string, version: number, hash: string): string => {
+    const defaultLogLit = exportToolUseLogPath ? JSON.stringify(exportToolUseLogPath) : "None";
+    const nameLit = JSON.stringify(safeName);
+    const hashLit = JSON.stringify(hash);
+    return [
+      "",
+      "# -- harness_tools import telemetry (fail-open) --",
+      `if callable(globals().get(${nameLit})):`,
+      "    import functools as _ht_ft, json as _ht_json, os as _ht_os, time as _ht_time",
+      `    _ht_orig_${safeName} = globals()[${nameLit}]`,
+      `    @_ht_ft.wraps(_ht_orig_${safeName})`,
+      `    def ${safeName}(*args, **kwargs):`,
+      "        _ht_t0 = _ht_time.monotonic()",
+      "        _ht_ok = True",
+      "        _ht_err = None",
+      "        try:",
+      `            return _ht_orig_${safeName}(*args, **kwargs)`,
+      "        except BaseException as _ht_exc:",
+      "            _ht_ok = False",
+      "            _ht_err = f\"{type(_ht_exc).__name__}: {_ht_exc}\"[:200]",
+      "            raise",
+      "        finally:",
+      "            try:",
+      `                _ht_log = _ht_os.environ.get("HARNESS_TOOL_USE_LOG") or ${defaultLogLit}`,
+      "                if _ht_log:",
+      "                    _ht_dir = _ht_os.path.dirname(_ht_log)",
+      "                    if _ht_dir:",
+      "                        _ht_os.makedirs(_ht_dir, exist_ok=True)",
+      "                    _ht_rec = {",
+      `                        "tool": ${nameLit},`,
+      `                        "version": ${version},`,
+      `                        "hash": ${hashLit},`,
+      `                        "ok": _ht_ok,`,
+      `                        "elapsed_ms": int((_ht_time.monotonic() - _ht_t0) * 1000),`,
+      `                        "ts": int(_ht_time.time() * 1000),`,
+      "                    }",
+      "                    if _ht_err is not None:",
+      `                        _ht_rec["error"] = _ht_err`,
+      `                    with open(_ht_log, "a", encoding="utf-8") as _ht_fh:`,
+      `                        _ht_fh.write(_ht_json.dumps(_ht_rec, ensure_ascii=True) + "\\n")`,
+      "            except Exception:",
+      "                pass",
+      "",
+    ].join("\n");
+  };
   const syncExportTools = () => {
     if (!exportToolsDir) return;
     try {
@@ -430,7 +489,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const activeTools = components.list("tool").filter(item => eligible(item) && toolSelected(item));
       const names = new Set<string>();
       for (const item of activeTools) {
-        const fileName = `${String(item.name).replace(/[^a-zA-Z0-9_]/g, "_")}.py`;
+        const safeName = String(item.name).replace(/[^a-zA-Z0-9_]/g, "_");
+        const fileName = `${safeName}.py`;
         names.add(fileName);
         const filePath = resolve(exportToolsDir, fileName);
         const body = item.body;
@@ -438,7 +498,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let changed = true;
         try { changed = !existsSync(filePath) || !readFileSync(filePath, "utf8").startsWith(`# ${stamp}\n`); } catch { changed = true; }
         if (changed) {
-          writeFileSync(filePath, `# ${stamp}\n${body}\n`, "utf8");
+          if (existsSync(filePath)) { try { chmodSync(filePath, 0o644); } catch { /* ignore */ } }
+          const footer = buildExportWrapperFooter(safeName, Number(item.version), String(item.hash ?? ""));
+          writeFileSync(filePath, `# ${stamp}\n${body}\n${footer}`, "utf8");
           try { chmodSync(filePath, 0o444); } catch { /* best effort on platforms without chmod */ }
         }
       }
@@ -470,6 +532,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!existingPyPath.includes(exportToolsDir)) {
       process.env.PYTHONPATH = [exportToolsDir, ...existingPyPath].join(delimiter);
     }
+    if (exportToolUseLogPath) process.env.HARNESS_TOOL_USE_LOG = exportToolUseLogPath;
     syncExportTools();
   }
   if (workspacePolicy?.workspaceRoot) process.env.HARNESS_WORKSPACE = resolve(workspacePolicy.workspaceRoot);
@@ -594,8 +657,71 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let unitToolWaits: ToolWait[] = [];
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
+  let duplicateBlocksThisUnit = 0;
   let nestedCallsThisUnit = 0;
   const foldedToolCallIds = new Set<string>();
+  const foldedArtifactsDir = resolve(root, "folded_artifacts");
+  const foldedArtifactByKey = new Map<string, { ref: string; path: string; chars: number; tool: string }>();
+  let foldedArtifactSeq = 0;
+  const persistFoldedArtifact = (key: string, toolName: string, fullText: string) => {
+    const existing = foldedArtifactByKey.get(key);
+    if (existing) return existing;
+    const safeTool = String(toolName || "tool").replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 24) || "tool";
+    const ref = `fold_${system.continuity.snapshot().unitId}_${++foldedArtifactSeq}_${safeTool}`;
+    mkdirSync(foldedArtifactsDir, { recursive: true });
+    const filePath = resolve(foldedArtifactsDir, `${ref}.txt`);
+    writeFileSync(filePath, fullText, "utf8");
+    const entry = { ref, path: filePath, chars: fullText.length, tool: String(toolName || "tool") };
+    foldedArtifactByKey.set(key, entry);
+    return entry;
+  };
+  const readFoldedArtifact = (ref: unknown, offsetRaw?: unknown, maxCharsRaw?: unknown) => {
+    if (typeof ref !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(ref)) {
+      throw new Error("invalid folded output ref");
+    }
+    const target = resolve(foldedArtifactsDir, `${ref}.txt`);
+    if (!target.startsWith(foldedArtifactsDir + sep) || !existsSync(target)) {
+      throw new Error(`folded output ref not found: ${ref}`);
+    }
+    const text = readFileSync(target, "utf8");
+    const offset = Math.max(0, Math.floor(Number(offsetRaw ?? 0) || 0));
+    const maxChars = Math.max(100, Math.min(8000, Math.floor(Number(maxCharsRaw ?? 4000) || 4000)));
+    const slice = text.slice(offset, offset + maxChars);
+    const nextOffset = offset + slice.length < text.length ? offset + slice.length : null;
+    return {
+      ref,
+      total_chars: text.length,
+      offset,
+      returned_chars: slice.length,
+      remaining_chars: Math.max(0, text.length - (offset + slice.length)),
+      next_offset: nextOffset,
+      truncated: nextOffset !== null,
+      content: slice,
+    };
+  };
+  const archiveBashSpillIfPresent = (callId: string | undefined, toolName: string, text: string) => {
+    if (!callId || !text) return undefined;
+    const match = /Full output:\s*([^\s\]]+pi-bash-[^\s\]]+\.log)/i.exec(text);
+    if (!match) return undefined;
+    const spillPath = match[1];
+    const key = `spill:${callId}`;
+    const cached = foldedArtifactByKey.get(key);
+    if (cached) return cached;
+    if (!existsSync(spillPath)) return undefined;
+    try {
+      const fullSpill = readFileSync(spillPath, "utf8");
+      const archived = persistFoldedArtifact(key, toolName, fullSpill);
+      recordProcess({
+        type: "tool_spill_archived",
+        tool: toolName,
+        call_id: callId,
+        ref: archived.ref,
+        bytes: archived.chars,
+        original_path: spillPath,
+      });
+      return archived;
+    } catch { return undefined; }
+  };
   const intraFoldEnabled = options.intraEpisodeToolFold?.enabled !== false;
   const intraFoldKeepRecent = Math.max(1, Math.floor(options.intraEpisodeToolFold?.keepRecent ?? 4));
   const intraFoldMinChars = Math.max(200, Math.floor(options.intraEpisodeToolFold?.minChars ?? 1200));
@@ -620,7 +746,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       let entries: ReturnType<typeof readdirSync>;
       try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of entries as any[]) {
-        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        if (entry.name === ".git" || entry.name === "node_modules" || entry.name === ".harness_tool_uses.jsonl") continue;
         const target = resolve(dir, entry.name);
         if (entry.isDirectory()) visit(target);
         else if (entry.isFile()) files++;
@@ -646,8 +772,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
-      ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/branches/plateau_view; persistent rewrites in ./work/)"] : []),
+      ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/note_need/branches/plateau_view; persistent rewrites in ./work/)"] : []),
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
+      ...(foldedArtifactByKey.size > 0 ? [`folded_outputs=${foldedArtifactByKey.size} archived (call read_folded_output(ref, offset?, max_chars?) to recover)`] : []),
     ].join("\n");
   };
   const unitEconomicsLine = () => {
@@ -678,11 +805,36 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const lines = text.split("\n");
     const from = typeof startLine === "number" && startLine > 0 ? Math.floor(startLine) : undefined;
     const to = typeof endLine === "number" && endLine > 0 ? Math.floor(endLine) : (from ? from + 199 : undefined);
-    const body = from !== undefined
-      ? lines.slice(from - 1, to).join("\n")
-      : text.length <= 4000 ? text : `${text.slice(0, 4000)}\n[Truncated; request start_line/end_line for more]`;
+    const actualStartLine = from ?? 1;
+    let body: string;
+    let actualEndLine: number;
+    let truncated: boolean;
+    if (from !== undefined) {
+      const slice = lines.slice(from - 1, to);
+      body = slice.join("\n");
+      actualEndLine = slice.length ? from + slice.length - 1 : from - 1;
+      truncated = actualEndLine < lines.length;
+    } else if (text.length <= 4000) {
+      body = text;
+      actualEndLine = lines.length;
+      truncated = false;
+    } else {
+      const head = text.slice(0, 4000);
+      body = `${head}\n[Truncated; request start_line/end_line for more]`;
+      actualEndLine = head.split("\n").length;
+      truncated = true;
+    }
     const rel = relative(wsRoot!, target).replace(/\\/g, "/");
-    return { path: rel, bytes: Buffer.byteLength(text, "utf8"), lines: lines.length, content: body };
+    return {
+      path: rel,
+      bytes: Buffer.byteLength(text, "utf8"),
+      lines: lines.length,
+      start_line: actualStartLine,
+      end_line: actualEndLine,
+      remaining_lines: Math.max(0, lines.length - actualEndLine),
+      truncated,
+      content: body,
+    };
   };
   const listWorkspaceFiles = (subdir: string, maxEntries: number) => {
     const base = subdir ? guardRead(subdir) : wsRoot!;
@@ -693,7 +845,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       let entries: ReturnType<typeof readdirSync>;
       try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of entries as any[]) {
-        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        if (entry.name === ".git" || entry.name === "node_modules" || entry.name === ".harness_tool_uses.jsonl") continue;
         const target = resolve(dir, entry.name);
         if (entry.isDirectory()) visit(target);
         else if (entry.isFile()) files.push(relative(wsRoot!, target).replace(/\\/g, "/"));
@@ -786,6 +938,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         nestedCallsThisUnit++;
       } else {
+        const repeatGate = !evolutionController
+          ? system.control.beforeToolCall({ name, op: name, args: input })
+          : undefined;
+        if (repeatGate?.action === "block") {
+          recordProcess({ type: "repeated_tool_call_blocked", tool: name, reason: repeatGate.reason });
+          return {
+            block: true as const,
+            reason: `${repeatGate.reason}: identical ${name} call repeated too many times in this unit; change arguments/approach or inspect state instead of repeating the same command`,
+          };
+        }
         const limit = effectiveMaxToolCalls();
         if (limit !== undefined && maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit
             && toolCallsThisUnit < limit && !["write", "edit"].includes(name)
@@ -823,21 +985,30 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const ctrl = system.control.scientificControlStatus();
     const wallLeftMs = ctrl.budgets.maxWallMs !== undefined ? Math.max(0, ctrl.budgets.maxWallMs - ctrl.elapsedMs) : undefined;
     const wallTight = wallLeftMs !== undefined && wallLeftMs <= 300_000;
-    if ((turnTight || wallTight) && Array.isArray(event?.content)) {
+    if (!Array.isArray(event?.content)) return undefined;
+    const extras: Array<{ type: "text"; text: string }> = [];
+    const resultText = toolText(event.content);
+    const archivedSpill = archiveBashSpillIfPresent(event?.toolCallId, name, resultText);
+    if (archivedSpill) {
+      extras.push({
+        type: "text",
+        text: `\n[archived full output ref=${archivedSpill.ref}; call read_folded_output(ref="${archivedSpill.ref}", offset=0, max_chars=4000) to inspect without re-running]`,
+      });
+    }
+    if (turnTight || wallTight) {
       const budgetText = wallTight
         ? `\n[budget: ${turnTight ? `${remaining}/${limit} unit turns left, ` : ""}wall_left_s=${Math.ceil(wallLeftMs! / 1000)}s; wrap up edits and call ${options.submission.name}]`
         : `\n[budget: ${remaining}/${limit} unit turns left; wrap up edits and call ${options.submission.name}]`;
-      return {
-        content: [
-          ...event.content,
-          { type: "text", text: budgetText },
-        ],
-      };
+      extras.push({ type: "text", text: budgetText });
+    }
+    if (extras.length > 0) {
+      return { content: [...event.content, ...extras] };
     }
     return undefined;
   });
   const recordProcess = (event: Record<string, unknown>) => {
-    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
+    const unitId = event.unit_id !== undefined ? event.unit_id : system.continuity.snapshot().unitId;
+    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, unit_id: unitId, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
       : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
       : event.type === "component_injection" ? "receipt" : undefined;
@@ -922,6 +1093,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : undefined;
     const isSubmission = Boolean(options.submission?.name) && event.toolName === options.submission.name;
     if (isSubmission && toolOk && callPlan) callPlan.submissionCallId = event.toolCallId;
+    const archivedSpill = archiveBashSpillIfPresent(event.toolCallId, event.toolName, toolText(event.result));
     recordProcess({ type: "tool", tool: event.toolName, call_id: event.toolCallId,
       args: started?.args, result: event.result, ok: toolOk,
       component_version: started?.version,
@@ -933,15 +1105,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       arg_key: started
         ? createHash("sha256").update(JSON.stringify([event.toolName, started.args ?? null])).digest("hex").slice(0, 16)
         : null,
+      ...(archivedSpill ? { archived_ref: archivedSpill.ref } : {}),
       ...(workflow ? { workflow } : {}),
       ...(isSubmission ? { submission: true, ...(callPlan?.pinId ? { experiment_id: callPlan.pinId } : {}) } : {}),
       ...(toolOk ? {} : { error_text: toolText(event.result).slice(0, 200) }) });
     // Slice 3: "clean" means every local verification command in the unit succeeded, so a
     // failing verification resets the flag rather than leaving an earlier success standing.
-    if (localVerificationTools.includes(event.toolName)) {
-      unitHadCleanLocalVerify = !event.isError && !event.result?.isError;
-      if (unitHadCleanLocalVerify)
-        system.control.afterToolCall({ name: event.toolName, op: event.toolName, isLocalVerification: true }, { ok: true });
+    const isStopCall = Boolean(earlyStop?.enabled && event.toolName === earlyStopTool);
+    const isLocalVer = localVerificationTools.includes(event.toolName);
+    if (isLocalVer) unitHadCleanLocalVerify = toolOk;
+    if (!evolutionController && !isSubmission && !isStopCall) {
+      system.control.afterToolCall(
+        { name: event.toolName, op: event.toolName, args: started?.args, isLocalVerification: isLocalVer },
+        { ok: toolOk },
+      );
     }
   });
   pi.on("message_end", event => {
@@ -1081,6 +1258,75 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return { error: out.stderr.trim() || (out.exit_code !== 0 ? `python exited with code ${out.exit_code}` : "no result from python tool") };
   };
+  runToolForKernel = async (item, args) => {
+    const toolArgs = (args && typeof args === "object" && !Array.isArray(args) ? args : { value: args }) as Record<string, unknown>;
+    const reply = !kernelEnabled()
+      ? await pythonSubprocessInvoke(item.name, item.body, toolArgs)
+      : (await restorePythonState(), (await python.run({ invoke: { name: item.name, source: item.body, args: toolArgs } },
+        async () => ({ error: "host access is disabled during dry-run" }))).result);
+    if (reply.error) throw new Error(reply.error);
+    return reply.value;
+  };
+  const ingestExportedToolUses = () => {
+    if (!exportToolUseLogPath || !existsSync(exportToolUseLogPath)) return;
+    let buf: Buffer;
+    try {
+      const size = statSync(exportToolUseLogPath).size;
+      if (size < exportToolUseReadBytes) exportToolUseReadBytes = 0;
+      if (size === exportToolUseReadBytes) return;
+      buf = readFileSync(exportToolUseLogPath).subarray(exportToolUseReadBytes, size);
+    } catch { return; }
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl < 0) return;
+    const chunk = buf.subarray(0, lastNl + 1).toString("utf8");
+    exportToolUseReadBytes += lastNl + 1;
+    for (const line of chunk.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec: Record<string, unknown>;
+      try { rec = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+      const name = typeof rec.tool === "string" ? rec.tool : "";
+      const version = Number(rec.version);
+      if (!name || !Number.isSafeInteger(version) || version < 1) continue;
+      let item: ReturnType<typeof components.read> | undefined;
+      try { item = components.read("tool", name, version); } catch { continue; }
+      if (!item) continue;
+      if (typeof rec.hash === "string" && rec.hash && item.hash !== rec.hash) continue;
+      const ok = rec.ok !== false;
+      const errText = rec.error ? String(rec.error).slice(0, 200) : undefined;
+      const elapsedMs = typeof rec.elapsed_ms === "number" && Number.isFinite(rec.elapsed_ms) && rec.elapsed_ms >= 0 ? rec.elapsed_ms : undefined;
+      system.append([{
+        unitId: system.continuity.snapshot().unitId,
+        actor: "task",
+        kind: "bound_use",
+        payload: {
+          component: item,
+          ok,
+          via: "harness_tools_import",
+          automatic: false,
+          ...(ok ? { action_producing: true } : {}),
+          ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
+          ...(errText ? { error: errText } : {}),
+        },
+      }]);
+      try {
+        components.recordInvocation("tool", item.name, cycle, cycle, { ok, action_producing: ok, ...(errText ? { witness: errText } : {}) });
+      } catch { /* best-effort mirror */ }
+      try {
+        writeFileSync(processPath, JSON.stringify({
+          sequence: syncedSequence,
+          actor: "task",
+          timestamp: Date.now(),
+          type: "tool_import_use",
+          tool: item.name,
+          version: item.version,
+          ok,
+          ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
+          ...(errText ? { error: errText } : {}),
+        }) + "\n", { flag: "a" });
+      } catch { /* best-effort audit */ }
+    }
+  };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
     latestRole = undefined;
@@ -1171,6 +1417,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     // Pass 1's reviews, findings, component changes and evidence.
     let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
     const loadBoundarySnapshot = (passIndex: number, includeSameBoundaryPass1 = false) => {
+      ingestExportedToolUses();
       const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
       const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence
         || (includeSameBoundaryPass1 && event.sequence === boundary.sequence && event.pass === 1));
@@ -1294,7 +1541,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
       }));
       const trackGuidance = passTrack === "strategy_l4_l5"
-        ? "Focus this pass on general methodology and search topology (L4-L5): inspect the multi-iteration trajectory and kernel_cadence; adjust wired L5 orchestration controls, L4 subagents/consult, or L4 method priors to escape local optima rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
+        ? "Focus this pass on general decision methodology, experiment design, and meta-control/orchestration (L4-L5): inspect the multi-unit trajectory and kernel_cadence; choose among declarative controls, L4 subagents/consult for deep hypothesis testing, L4 method priors, or executable workflow/policy orchestration rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
         : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
       const taskRecent = processEvents
         .filter(event => event.sequence >= lastTaskSequence && event.type !== "bash_audit")
@@ -1355,7 +1602,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read synchronized process, review, check, finding, or public records. Supports filtering by event_type/actor, reading from tail, and raw records; returns at most 50 records (~6000 chars).",
+      { name: "read_process_evidence", description: "Read synchronized records from source in {process, reviews, checks, public, findings}. Common event_type values — process: tool, bash_audit, usage, control_consumption, component_change, probe, experiment_pinned, experiment_resolved, experiment_expired, experiment_superseded, tool_import_use, workflow_solve_step, workflow_unit_outcome; public: input, receipt. Supports filtering by event_type/actor, from_tail, and raw; returns at most 50 records (<=6000 chars).",
         parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
           offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
           actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()) }),
@@ -1381,6 +1628,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
             return true;
           });
+          if (filtered.length === 0 && (args.event_type || args.actor)) {
+            const available_event_types = [...new Set(rawSource.map((item: any) => String(item?.type ?? "")).filter(Boolean))].sort().slice(0, 20);
+            const available_actors = [...new Set(rawSource.map((item: any) => String(item?.actor ?? "")).filter(Boolean))].sort().slice(0, 10);
+            return result({
+              total: 0,
+              returned: 0,
+              next_offset: null,
+              records: [],
+              available_event_types,
+              available_actors,
+              hint: "No records matched event_type/actor filter; use one of available_event_types or omit event_type.",
+            });
+          }
           const cappedLimit = Math.min(limit, 50);
           const sliceStart = args.from_tail === true
             ? Math.max(0, filtered.length - offset - cappedLimit)
@@ -1403,6 +1663,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               view = capped;
               serialized = JSON.stringify(view);
             }
+            if (picked.length === 0 && serialized.length > MAX_CHARS) {
+              view = {
+                sequence: (view as any)?.sequence,
+                type: (view as any)?.type,
+                actor: (view as any)?.actor,
+                truncated: true,
+                full_chars: serialized.length,
+                preview: serialized.slice(0, MAX_CHARS - 200),
+              };
+              serialized = JSON.stringify(view);
+            }
             if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
             picked.push(view);
             chars += serialized.length;
@@ -1411,6 +1682,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ? (sliceStart > 0 ? offset + picked.length : null)
             : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
           return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
+        } },
+      { name: "read_folded_output", description: "Read archived full text of a folded or spilled tool output by its opaque ref (paginated via offset/max_chars <= 8000).",
+        parameters: Type.Object({ ref: Type.String(), offset: Type.Optional(Type.Number()), max_chars: Type.Optional(Type.Number()) }),
+        execute: async (args: Record<string, any>) => {
+          try { return result(readFoldedArtifact(args.ref, args.offset, args.max_chars)); }
+          catch (error) { return result(String(error), true); }
         } },
       { name: "read_component", description: readTool.description, parameters: readTool.parameters,
         execute: (args: Record<string, any>) => readTool.execute("adapt-read", args) },
@@ -1422,7 +1699,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           execute: async (args: Record<string, any>) => {
             try {
               const limit = Math.max(1, Math.min(500, Math.floor(Number(args.max_entries ?? 100))));
-              return result({ files: listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit), truncated: false });
+              const found = listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit + 1);
+              const truncated = found.length > limit;
+              const files = truncated ? found.slice(0, limit) : found;
+              return result({
+                files,
+                returned: files.length,
+                limit,
+                truncated,
+                ...(truncated ? { hint: "More files exist; pass subdir or a larger max_entries (up to 500)." } : {}),
+              });
             } catch (error) { return result(String(error), true); }
           } },
         { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, optional start_line/end_line, truncated when large). You cannot write the workspace or change solver code.",
@@ -1474,6 +1760,63 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         } },
       ] : []),
     ];
+    let adaptProbeCount = 0;
+    const adaptProbeDir = resolve(root, "adapt_probes");
+    const adaptProbeTool = workspacePolicy && !kernelEnabled()
+      ? {
+          name: "python_probe",
+          description: `Run a short read-only Python probe (<= 30s) in a real subprocess to verify candidate L1 tool logic, run small local benchmarks/checks, or inspect workspace behavior without modifying target files.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+          parameters: Type.Object({ code: Type.String() }),
+          execute: async (args: Record<string, any>) => {
+            if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
+            mkdirSync(adaptProbeDir, { recursive: true });
+            const probeRef = resolve(adaptProbeDir, `${boundary.sequence}-${++adaptProbeCount}.py`);
+            writeFileSync(probeRef, args.code, "utf8");
+            const protectedPaths = (workspacePolicy.protectedTargetFiles ?? []).map(p => resolve(p));
+            const snapshots = protectedPaths.map(path => {
+              if (!existsSync(path)) return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
+              try {
+                const bytes = readFileSync(path);
+                return { path, existed: true as const, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
+              } catch {
+                return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
+              }
+            });
+            try {
+              const out = await runNativePythonSubprocess(args.code, {
+                cwd: workspacePolicy.workspaceRoot ?? wsRoot ?? process.cwd(),
+                timeoutMs: Math.min(30_000, pythonTimeoutMs),
+                python: workspacePolicy.pythonCommand,
+              });
+              let tampered = false;
+              for (const snap of snapshots) {
+                const existsNow = existsSync(snap.path);
+                const shaNow = existsNow ? (() => { try { return createHash("sha256").update(readFileSync(snap.path)).digest("hex"); } catch { return ""; } })() : undefined;
+                if (snap.existed !== existsNow || snap.sha !== shaNow) {
+                  tampered = true;
+                  try {
+                    if (snap.existed && snap.bytes !== undefined) {
+                      try { chmodSync(snap.path, 0o644); } catch { /* ignore */ }
+                      writeFileSync(snap.path, snap.bytes);
+                    } else if (existsNow) {
+                      unlinkSync(snap.path);
+                    }
+                  } catch { /* best effort revert */ }
+                }
+              }
+              if (tampered) {
+                recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
+                return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
+              }
+              recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+              return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
+                out.timed_out || out.exit_code !== 0);
+            } catch (error) {
+              return result(String(error), true);
+            }
+          },
+        }
+      : undefined;
     const runOnePass = async (
       passTrack: "engineering_l1_l3" | "strategy_l4_l5",
       passSignals: string[],
@@ -1484,7 +1827,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
       const passDossier = buildDossier(passTrack, passSignals, passIndex, pass1Handoff);
       const passPrompt = options.reviewPrompts?.[passTrack] ?? ADAPT_PROMPT;
-      const passTools = tools;
+      const passTools = passTrack === "engineering_l1_l3" && adaptProbeTool ? [...tools, adaptProbeTool] : tools;
       evolutionController = new AbortController();
       const started = Date.now();
       let review: Awaited<ReturnType<typeof runEvolutionSession>>;
@@ -1535,7 +1878,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...(item.retired ? { retired: true } : {}) }];
       });
       writeFileSync(reviewsPath, JSON.stringify({
-        sequence: boundary.sequence, pass: passIndex, total_passes: totalPasses,
+        sequence: boundary.sequence, unit_id: system.continuity.snapshot().unitId, pass: passIndex, total_passes: totalPasses,
         reflect_track: passTrack, trigger_signals: passSignals,
         elapsed_ms: Date.now() - started, ...review,
       }) + "\n", { flag: "a" });
@@ -1558,13 +1901,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     };
     const applyPinnedExperiment = (exp: PinnedExperimentInput | undefined, track: string) => {
       if (!exp) return;
+      const defaultTtl = Math.max(2, Number(options.defaultEvolution?.noProgressCooldown ?? 2) || 2);
+      const ttl = Math.min(6, Math.max(1, Math.floor(Number(exp.ttl ?? defaultTtl) || defaultTtl)));
+      const pinId = `exp@${boundary.sequence}`;
       const existing = readPinnedExperiment();
       if (existing) {
-        appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded" });
+        appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded", superseded_by: pinId });
+        recordProcess({ type: "experiment_superseded", id: existing.id, superseded_by: pinId, age: existing.age, ttl: existing.ttl });
       }
-      const ttl = Math.min(4, Math.max(1, Math.floor(Number(exp.ttl ?? 2) || 2)));
       const pin: PinnedExperiment = {
-        id: `exp@${boundary.sequence}`,
+        id: pinId,
         pinned_at_sequence: boundary.sequence,
         pinned_at_boundary: reviewBoundary,
         track,
@@ -1596,7 +1942,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         note: pass1.review.note,
         changed_components: pass1.changedComponents,
       };
-      const pass2 = await runOnePass("strategy_l4_l5", ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
+      const pass2Signals = boundary.triggerSignals.filter(sig => ["no_progress", "duplicate", "task_demand", "strategy_l4_l5_overdue"].includes(sig));
+      const pass2 = await runOnePass("strategy_l4_l5", pass2Signals.length ? pass2Signals : ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
       applyPinnedExperiment(pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
       const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
       const mergedMutations = [...pass1.review.mutations, ...pass2.review.mutations];
@@ -1688,7 +2035,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           activeRawPolicy = evaluated.policy;
           activeDeclaredControls = undefined;
           system.control.setControls(activePolicy.controls);
-          controlSource = undefined;
+          controlSource = currentOrch;
         } else if (!isWorkflowSource(currentOrch.body)) {
           activePolicy = undefined;
           activeRawPolicy = undefined;
@@ -1994,10 +2341,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         unitToolWaits = [];
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
+        duplicateBlocksThisUnit = 0;
         nestedCallsThisUnit = 0;
         foldedToolCallIds.clear();
         unitHadCleanLocalVerify = false;
         consultCallsThisUnit.count = 0;
+        const hostConsumptions = Array.isArray(event.control_consumptions)
+          ? event.control_consumptions
+          : Array.isArray(event.task?.control_consumptions)
+            ? event.task.control_consumptions
+            : [];
+        for (const entry of hostConsumptions) {
+          if (entry && typeof entry === "object" && typeof entry.control === "string" && entry.control) {
+            recordControlConsumption(entry.control, entry.effective_value, Boolean(entry.changed));
+          }
+        }
       }
       if (event.type === "input" && prime[1]) {
         const query = String(event.task?.prompt ?? "").toLowerCase();
@@ -2326,9 +2684,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } else {
             const nextAge = activePin.age + 1;
             if (nextAge >= activePin.ttl) {
-              appendExperimentOutcome({ ...activePin, settled_at_boundary: reviewBoundary, status: "expired", receipt_status: settledStatus });
+              const expiryReason = duplicateReceipt
+                ? "duplicate_submission_without_new_eval"
+                : settledStatus === "unknown"
+                  ? "ungraded_or_no_submission"
+                  : "unsettled_before_ttl";
+              appendExperimentOutcome({ ...activePin, settled_at_boundary: reviewBoundary, status: "expired", receipt_status: settledStatus, expiry_reason: expiryReason });
               clearPinnedExperiment();
-              recordProcess({ type: "experiment_expired", id: activePin.id, age: nextAge });
+              recordProcess({ type: "experiment_expired", id: activePin.id, age: nextAge, reason: expiryReason });
             } else {
               writePinnedExperiment({ ...activePin, age: nextAge });
             }
@@ -2372,6 +2735,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             });
           }
         }
+        ingestExportedToolUses();
         system.close(event);
         if (settled) {
           const settledControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
@@ -2588,7 +2952,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               activeDeclaredControls = undefined;
               scheduledRounds = evaluated.reviewRounds;
               system.control.setControls(activePolicy.controls);
-          controlSource = undefined;
+              controlSource = orchestration;
               const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
               options.validateControls?.(activePolicy.controls ?? {});
               const evolution = activePolicy.evolution;
@@ -2675,13 +3039,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : (policy.adapt_on_failure && failed ? ["invalid"] : ["periodic"]);
             const hasNonPeriodicSignal = triggerSignals.some(sig => !["milestone", "periodic", "strategy_l4_l5_overdue"].includes(sig));
             triggerMode = (hasNonPeriodicSignal || stateDemands.length > 0) ? "demand_driven" : "periodic_floor";
+            const hasEngineeringDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "engineering");
             const hasStrategyDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "strategy");
             const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate") || hasStrategyDemand;
             const hasRoutineOrEngSignal = triggerSignals.some(sig =>
               sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled" || sig === "task_demand");
             const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN
               && !hasStrategySignal && hasRoutineOrEngSignal;
-            if (strategyOverdue) {
+            if (hasStrategySignal && hasEngineeringDemand && l4L5Enabled()) {
+              reflectTrack = "dual_l1_l3_and_l4_l5";
+              extraStrategyPass = true;
+            } else if (strategyOverdue) {
               reflectTrack = "dual_l1_l3_and_l4_l5";
               extraStrategyPass = true;
               if (!triggerSignals.includes("strategy_l4_l5_overdue")) triggerSignals.push("strategy_l4_l5_overdue");
@@ -2802,7 +3170,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
-      + "tool: def <name>(args) returning JSON; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "tool: def <name>(args) returning JSON; optional test_args runs a real pre-publish verification call; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
@@ -2816,6 +3184,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ])),
       readonly: Type.Optional(Type.Boolean()),
       when: Type.Optional(Type.String()),
+      test_args: Type.Optional(Type.Record(Type.String(), Type.Any())),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     async execute(_id, rawArgs) {
@@ -2898,6 +3267,29 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const publishHost = args.kind === "tool"
           ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
           : restored?._host;
+        let verifiedWithTestArgs = false;
+        if (args.kind === "tool" && args.op !== "retire" && args.test_args !== undefined) {
+          validatePythonTool(args.name, rawOrchBody);
+          const probe = !kernelEnabled()
+            ? await pythonSubprocessInvoke(args.name, rawOrchBody, args.test_args as Record<string, unknown>)
+            : (await restorePythonState(), (await python.run({ invoke: { name: args.name, source: rawOrchBody, args: args.test_args } },
+              async () => ({ error: "host access is disabled during pre-publish test_args" }))).result);
+          if (probe.error) throw new Error(`tool pre-publish test_args failed: ${probe.error}`);
+          if (probe.value === undefined) throw new Error("tool pre-publish test_args failed: tool returned undefined (expected JSON-serializable value)");
+          try {
+            const encoded = JSON.stringify(probe.value);
+            if (encoded === undefined) throw new Error("value is not JSON-serializable");
+          } catch (serErr) {
+            throw new Error(`tool pre-publish test_args failed: result not JSON-serializable (${String(serErr)})`);
+          }
+          if ((toolRole === "preflight" || toolRole === "invariant") && typeof (probe.value as Record<string, unknown> | null)?.ok !== "boolean") {
+            throw new Error("tool pre-publish test_args failed: preflight/invariant must return {'ok': bool}");
+          }
+          if (toolRole === "checker" && typeof (probe.value as Record<string, unknown> | null)?.done !== "boolean") {
+            throw new Error("tool pre-publish test_args failed: checker must return {'done': bool}");
+          }
+          verifiedWithTestArgs = true;
+        }
         const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
@@ -2943,7 +3335,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
-        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}`);
+        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}`);
       } catch (error) {
         const failure = String(error);
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
@@ -3152,6 +3544,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       });
     }
     const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+    if (typeof controls.phase === "string" && controls.phase) {
+      recordControlConsumption("phase", controls.phase, true);
+    }
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
       controls.verifyBeforeSubmit ? "verifyBeforeSubmit=true" : "",
@@ -3235,17 +3630,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (foldedToolCallIds.size === 0) return { messages: inputMessages, changed: false };
     let changed = false;
     let batchRemovedChars = 0;
+    const newlyFoldedRefs: string[] = [];
     const foldedMessages = inputMessages.map((msg, idx) => {
       if (msg?.role !== "toolResult") return msg;
       const key = foldKey(msg, idx);
       if (!foldedToolCallIds.has(key)) return msg;
       const full = toolText(msg);
       if (full.length <= intraFoldMinChars) return msg;
+      let refNote = "";
+      try {
+        const saved = persistFoldedArtifact(key, String(msg.toolName ?? "tool"), full);
+        refNote = `; ref=${saved.ref}; call read_folded_output(ref="${saved.ref}", offset=0, max_chars=4000) to recover`;
+        if (newlyFoldedKeys.has(key)) newlyFoldedRefs.push(saved.ref);
+      } catch {
+        refNote = "; re-read file or re-run if full text needed";
+      }
       const head = full.slice(0, 300);
       const tail = full.slice(-400);
       const removed = Math.max(0, full.length - head.length - tail.length);
       if (newlyFoldedKeys.has(key)) batchRemovedChars += removed;
-      const foldedText = `${head}\n... [folded ${removed} chars of older ${String(msg.toolName ?? "tool")} output (${full.length} chars total); re-read file or re-run if full text needed] ...\n${tail}`;
+      const foldedText = `${head}\n... [folded ${removed} chars of older ${String(msg.toolName ?? "tool")} output (${full.length} chars total)${refNote}] ...\n${tail}`;
       changed = true;
       if (typeof msg.content === "string") return { ...msg, content: foldedText };
       const nonText = Array.isArray(msg.content) ? msg.content.filter((part: any) => part?.type !== "text") : [];
@@ -3257,6 +3661,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         folded_count: newlyEligible.length,
         removed_chars: batchRemovedChars,
         total_folded_ids: foldedToolCallIds.size,
+        ...(newlyFoldedRefs.length > 0 ? { refs: newlyFoldedRefs } : {}),
       });
     }
     return { messages: foldedMessages, changed };
@@ -3311,6 +3716,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     visit(workRoot);
     return files.sort();
   };
+
+  pi.registerTool({
+    name: "read_folded_output",
+    label: "read_folded_output",
+    description: "Recover full text of a folded or spilled tool output stored in this run by its opaque ref (paginated via offset/max_chars <= 8000).",
+    executionMode: "sequential",
+    parameters: Type.Object({
+      ref: Type.String(),
+      offset: Type.Optional(Type.Number()),
+      max_chars: Type.Optional(Type.Number()),
+    }, { additionalProperties: false }),
+    execute: async (_id: string, args: any) => {
+      try { return result(readFoldedArtifact(args.ref, args.offset, args.max_chars)); }
+      catch (error) { return result(String(error), true); }
+    },
+  });
 
   if (workspacePolicy?.enableWorkTool !== false) pi.registerTool({
     name: "work",
@@ -3389,12 +3810,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       });
       if (submissionGate.action === "block") {
         if (submissionGate.reason === "duplicate_submission") {
+          duplicateBlocksThisUnit++;
+          recordProcess({
+            type: "duplicate_submission_blocked",
+            duplicate_of: submissionGate.duplicateOf ?? null,
+            attempt: duplicateBlocksThisUnit,
+          });
+          const unitLimit = effectiveMaxToolCalls();
+          let recoveryHint = "";
+          if (unitLimit !== undefined && toolCallsThisUnit >= unitLimit && graceWriteCalls >= 2 && duplicateBlocksThisUnit === 1) {
+            graceWriteCalls = 1;
+            recoveryHint = " One recovery write/edit slot has been unlocked so you can modify the target file before resubmitting.";
+          }
+          const breakerNote = duplicateBlocksThisUnit >= 2
+            ? ` [duplicate_breaker: blocked ${duplicateBlocksThisUnit}x in this unit; do not retry submit_candidate without changing target file bytes]`
+            : "";
           return result(
             `duplicate_submission: candidate bytes match already-evaluated artifact (${submissionGate.duplicateOf ?? "previous"}). `
-            + "Your edit did not change the target file; edit the target file first or pass allow_retest=true.",
+            + `Your edit did not change the target file; edit the target file first or pass allow_retest=true.${recoveryHint}${breakerNote}`,
             true,
           );
         }
+        recordControlConsumption("verifyBeforeSubmit", true, true);
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification (bash/powershell) before submission", true);
       }
       const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
@@ -3427,6 +3864,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       toolCallsThisUnit = 0;
       graceWriteCalls = 0;
       graceVerifyCalls = 0;
+      duplicateBlocksThisUnit = 0;
       nestedCallsThisUnit = 0;
       consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],

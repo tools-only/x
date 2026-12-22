@@ -66,6 +66,8 @@ export type EvolutionSessionResult = {
   evidence_refs?: string[];
   /** Partial review findings or final text summary captured when incomplete (omitted when empty). */
   partial_findings?: string[];
+  /** Error detail when termination_reason is error, timeout, or abort. */
+  error_detail?: string;
 };
 
 export async function runEvolutionSession(options: {
@@ -93,6 +95,7 @@ export async function runEvolutionSession(options: {
   const evidenceRefs: string[] = [];
   const partialFindings: string[] = [];
   let lastAssistantText = "";
+  let errorDetail: string | undefined;
   const grace = Math.max(0, options.formatGraceRounds ?? 2);
   let graced = 0;
   let spent = 0;
@@ -226,6 +229,7 @@ export async function runEvolutionSession(options: {
     }
   } catch (error) {
     terminationReason = deadline.terminationReason ?? (terminationReason === "abort" ? "abort" : "error");
+    errorDetail = String(error).slice(0, 500);
     options.record({ type: "error", error: String(error), timed_out: terminationReason === "timeout", termination_reason: terminationReason });
     options.record({ type: "usage", model: options.model.id, provider: options.model.provider, usage: {}, incomplete: true });
   } finally {
@@ -237,7 +241,8 @@ export async function runEvolutionSession(options: {
   const result: EvolutionSessionResult = { decision, mutations, note, termination_reason: terminationReason,
     committed_mutations: [...mutations], ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
     ...(evidenceRefs.length ? { evidence_refs: evidenceRefs } : {}),
-    ...(partialFindings.length ? { partial_findings: partialFindings } : {}) };
+    ...(partialFindings.length ? { partial_findings: partialFindings } : {}),
+    ...(errorDetail ? { error_detail: errorDetail } : {}) };
   options.record({ type: "finish", ...result });
   return result;
 }

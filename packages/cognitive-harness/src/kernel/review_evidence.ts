@@ -66,12 +66,23 @@ export function reviewEvidence(events: Evidence[], checks: Evidence[], reviews: 
     const ownEvents = visibleEvents.filter(event => event.actor === actor && event.sequence > after && event.sequence <= through);
     const usage = ownEvents.filter(event => event.type === "usage");
     const missing = usage.filter(event => !event.usage || Object.keys(event.usage).length === 0 || event.incomplete).length;
+    const totalTokens = sum(usage.map(event => event.usage?.totalTokens ?? event.usage?.total_tokens));
+    const positiveCosts = usage.map(event => {
+      const u = event.usage;
+      const raw = u?.cost?.total ?? u?.cost_usd ?? u?.total_cost;
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null;
+    });
+    const reportedCostUsd = sum(positiveCosts);
     return [actor, {
+      calls: usage.length,
       usage_events: usage.length, missing_usage_events: missing,
       usage_complete: usage.length > 0 && usage.every(event => !event.incomplete
         && Number.isFinite(event.usage?.input) && Number.isFinite(event.usage?.output)),
       input_tokens: sum(usage.map(event => event.usage?.input)), output_tokens: sum(usage.map(event => event.usage?.output)),
-      cached_input_tokens: sum(usage.map(event => event.usage?.cacheRead)), total_tokens: sum(usage.map(event => event.usage?.totalTokens)),
+      cached_input_tokens: sum(usage.map(event => event.usage?.cacheRead)), total_tokens: totalTokens,
+      avg_tokens_per_call: usage.length > 0 && totalTokens !== null ? Math.round(totalTokens / usage.length) : null,
+      cost_reported: reportedCostUsd !== null,
+      reported_cost_usd: reportedCostUsd !== null ? Number(reportedCostUsd.toFixed(6)) : null,
       tool_elapsed_ms: sum(ownEvents.filter(event => event.type === "tool").map(event => event.elapsed_ms)),
       review_elapsed_ms: actor === "adapt" ? sum(visibleReviews.filter(review => review.sequence > after && review.sequence <= through).map(review => review.elapsed_ms)) : null,
     }];

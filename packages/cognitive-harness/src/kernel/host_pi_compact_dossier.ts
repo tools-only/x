@@ -419,7 +419,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       task_anchor_recovery: {
         truncated: true,
         full_chars: rawTaskPrompt.length,
-        recovery: "read_process_evidence(source='events', limit=4, from_tail=true, raw=true)",
+        recovery: "read_process_evidence(source='public', limit=4, from_tail=true, raw=true)",
       },
     } : {}),
     cross_track_alert: crossTrackAlert(input),
@@ -531,6 +531,19 @@ export function buildCompactDossier(input: Record<string, any>): string {
       ledger = foldNonAnchor(index => index < 2 || anchorIters.has(Number(rows[index].iter)) || index >= rows.length - 12);
     }
     const l4Components = components.filter(component => component.layer === "L4" || component.layer === "L5");
+    const activeWorkflow = typeof system.activeWorkflow === "function"
+      ? (() => {
+          const wf = system.activeWorkflow();
+          return wf ? { name: wf.name, version: wf.version, is_default: Boolean(wf.isDefault) } : undefined;
+        })()
+      : undefined;
+    const allLiveItems: Array<Record<string, any>> = system.store.list();
+    const availableSubagents = allLiveItems
+      .filter((item: Record<string, any>) => item.kind === "subagent" && !item.retired && (item.status === "active" || item.status === "probation"))
+      .map((item: Record<string, any>) => ({ id: `subagent/${item.name}@v${item.version}`, summary: clip(item.summary, 80) }));
+    const methodPriors = allLiveItems
+      .filter((item: Record<string, any>) => item.kind === "skill" && item.layer === "L4" && !item.retired && (item.status === "active" || item.status === "probation"))
+      .map((item: Record<string, any>) => ({ id: `skill/${item.name}@v${item.version}`, ...(item.when ? { when: item.when } : {}), summary: clip(item.summary, 80) }));
     const continuity = system.continuity.snapshot();
     const facts = system.facts?.list?.({}) ?? [];
     const confirmed = facts.filter((fact: Record<string, any>) => fact.kind === "confirmed").slice(-4).map((fact: Record<string, any>) => clip(fact.text, 120));
@@ -552,13 +565,26 @@ export function buildCompactDossier(input: Record<string, any>): string {
         })
       : undefined;
     const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
-      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) =>
-          `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${clip(o.test ?? "", 90)}`
-        )
+      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) => {
+          const extra = o.status === "expired" && o.expiry_reason
+            ? ` reason=${clip(o.expiry_reason, 40)}`
+            : o.status === "superseded" && o.superseded_by
+              ? ` superseded_by=${clip(o.superseded_by, 24)}`
+              : "";
+          return `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}${extra}]: ${clip(o.test ?? "", 90)}`;
+        })
       : undefined;
+    const activeOrchTrial = (input.system.trials?.all?.() ?? []).find(
+      (trial: any) => trial?.kind === "orchestration" && trial?.status === "trial" && Number(trial?.remaining ?? 0) > 0,
+    );
+    const unsettledHypothesis = omitEmpty({
+      ...(compactPinnedStrategy ? { pinned_experiment: `${compactPinnedStrategy.id} (age ${compactPinnedStrategy.age ?? 0}/${compactPinnedStrategy.ttl ?? "?"})` } : {}),
+      ...(activeOrchTrial ? { active_trial: `orchestration/${activeOrchTrial.name}@v${activeOrchTrial.version} (remaining=${activeOrchTrial.remaining})` } : {}),
+    });
     dossier = {
       ...shared,
       trajectory_ledger: ledger,
+      domain_strategy_brief: strategyBrief.domain_strategy_brief ? omitEmpty(strategyBrief.domain_strategy_brief) : undefined,
       search_topology: omitEmpty({
         pareto_anchors: anchors.map((anchor: Record<string, any>) => anchor.label ?? anchor),
         branches_explored: topology.branches_explored,
@@ -576,11 +602,15 @@ export function buildCompactDossier(input: Record<string, any>): string {
         effective: effectiveControls,
         valid_domains: strategyBrief.control_valid_domains,
         active_orchestration: orchestrationSummary,
+        active_workflow: activeWorkflow,
+        unsettled_hypothesis: unsettledHypothesis,
         prior_strategy_trials: priorStrategyTrials,
         review_policy: boundary.policy,
       }),
       l4_and_continuity: omitEmpty({
         consults_total: consultsTotal,
+        available_subagents: availableSubagents,
+        method_priors: methodPriors,
         l4_components: l4Components.map(component => ({ id: component.id, layer: component.layer, status: component.status, used: component.used, errors: component.errors })),
         confirmed_facts: confirmed,
         refuted_directions: refuted,
@@ -625,15 +655,53 @@ export function buildCompactDossier(input: Record<string, any>): string {
     output = serialize(clean());
   }
   // 2. fold the middle non-anchor ledger lines of the strategy track (ledger is a string[] array)
+  const collapseLedger = (lines: string[], keepFn: (line: string, index: number) => boolean): string[] => {
+    const out: string[] = [];
+    let foldedRun = 0;
+    const flush = () => {
+      if (foldedRun > 0) {
+        out.push(`... (${foldedRun} middle rows folded)`);
+        foldedRun = 0;
+      }
+    };
+    lines.forEach((line, index) => {
+      if (keepFn(line, index)) {
+        flush();
+        out.push(line);
+      } else {
+        foldedRun++;
+      }
+    });
+    flush();
+    return out;
+  };
+  const isAnchorLine = (line: string, anchorIters: Set<number>) => {
+    const match = /^it(\d+)/.exec(line);
+    return Boolean(match && anchorIters.has(Number(match[1])));
+  };
   if (output.length > limit && Array.isArray(dossier.trajectory_ledger)) {
     const lines = dossier.trajectory_ledger as string[];
     const anchorIters = new Set<number>(((dossier.search_topology as any)?.pareto_anchors ?? [])
       .map((label: unknown) => Number(/(?:^|[\s,(])it(\d+)/.exec(String(label))?.[1] ?? NaN)).filter(Number.isFinite));
     const keep = new Set<number>([0, 1, lines.length - 2, lines.length - 1].filter(index => index >= 0 && index < lines.length));
-    lines.forEach((line, index) => { const match = /^it(\d+)/.exec(line); if (match && anchorIters.has(Number(match[1]))) keep.add(index); });
+    lines.forEach((line, index) => { if (isAnchorLine(line, anchorIters)) keep.add(index); });
     const last14 = Math.max(0, lines.length - 14);
     dossier.trajectory_ledger = lines.map((line, index) => keep.has(index) || index >= last14 ? line : `it${/^it(\d+)/.exec(line)?.[1] ?? "?"} | (folded)`);
     output = serialize(clean());
+  }
+  // 2b. progressive folding of trajectory_ledger before dropping whole sections
+  if (output.length > limit && Array.isArray(dossier.trajectory_ledger) && (dossier.trajectory_ledger as string[]).length > 6) {
+    const rawLines = (dossier.trajectory_ledger as string[]).filter(line => !/^\.\.\.\s*\(\d+ middle rows folded\)$/.test(line) && !/\|\s*\(folded\)$/.test(line));
+    const anchorIters = new Set<number>(((dossier.search_topology as any)?.pareto_anchors ?? [])
+      .map((label: unknown) => Number(/(?:^|[\s,(])it(\d+)/.exec(String(label))?.[1] ?? NaN)).filter(Number.isFinite));
+    if (rawLines.length > 0) {
+      dossier.trajectory_ledger = collapseLedger(rawLines, (line, index) => index === 0 || isAnchorLine(line, anchorIters) || index >= rawLines.length - 6);
+      output = serialize(clean());
+    }
+    if (output.length > limit && rawLines.length > 4) {
+      dossier.trajectory_ledger = collapseLedger(rawLines, (line, index) => isAnchorLine(line, anchorIters) || index >= rawLines.length - 4);
+      output = serialize(clean());
+    }
   }
   // 3. truncate used_units in components (keep the last 2 per component)
   if (output.length > limit) {
@@ -650,7 +718,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       dossier.task_anchor_recovery = {
         truncated: true,
         full_chars: rawTaskPrompt.length,
-        recovery: "read_process_evidence(source='events', limit=4, from_tail=true, raw=true)",
+        recovery: "read_process_evidence(source='public', limit=4, from_tail=true, raw=true)",
       };
     } else {
       dossier.task_anchor = clip(dossier.task_anchor, 160);
@@ -671,7 +739,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
-  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode"]);
+  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger"]);
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
@@ -699,9 +767,27 @@ export function buildCompactDossier(input: Record<string, any>): string {
     output = serialize(minimal);
   }
   if (omittedSections.length > 0) {
+    // Guarantee omitted_sections is never silently dropped: if appending it pushes the dossier
+    // over `limit`, drop the largest remaining non-workflow_use section until the notice fits.
+    let current = clean() as Record<string, unknown>;
+    while (serialize({ ...current, omitted_sections: omittedSections }).length > limit) {
+      const droppable = Object.keys(current)
+        .filter(key => key !== "workflow_use" && key !== "omitted_sections")
+        .sort((a, b) => {
+          const aProt = protectedSections.has(a) ? 1 : 0;
+          const bProt = protectedSections.has(b) ? 1 : 0;
+          if (aProt !== bProt) return aProt - bProt;
+          return serialize(current[b]).length - serialize(current[a]).length;
+        });
+      const victim = droppable[0];
+      if (!victim) break;
+      delete current[victim];
+      if (!omittedSections.includes(victim)) omittedSections.push(victim);
+    }
+    dossier = current;
     const withOmitted = { ...clean(), omitted_sections: omittedSections };
     const candidate = serialize(withOmitted);
-    if (candidate.length <= limit) output = candidate;
+    output = candidate.length <= limit ? candidate : serialize({ omitted_sections: omittedSections });
   }
   return output;
 }

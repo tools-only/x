@@ -38,6 +38,7 @@ export type FrontierPiConfig = {
   enable_consult?: boolean;
   candidate_ids: string[];
   max_turns_per_iteration: number;
+  max_identical_tool_repeats?: number;
   max_wall_seconds?: number | null;
   max_model_calls?: number | null;
   bash_timeout_seconds?: number | null;
@@ -375,6 +376,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
   return {
     workspaceRoot: config.workspace_root,
     readonlyPaths: [config.task_files, config.archive, config.harness_tools, config.state_file].filter(Boolean) as string[],
+    protectedTargetFiles: config.target_name ? [resolve(config.workspace_root, config.target_name)] : [],
     denyPaths: [config.root, resolve(config.output_dir, "candidates")].filter(Boolean),
     localVerificationTools: ["bash", "powershell", "codemode"],
     enableWorkTool: false,
@@ -464,9 +466,13 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         ? Math.floor(config.max_wall_seconds * 1000) : undefined;
       const maxModelCalls = typeof config.max_model_calls === "number" && Number.isFinite(config.max_model_calls) && config.max_model_calls > 0
         ? Math.floor(config.max_model_calls) : undefined;
-      return (maxWallMs !== undefined || maxModelCalls !== undefined)
-        ? { ...(maxWallMs !== undefined ? { maxWallMs } : {}), ...(maxModelCalls !== undefined ? { maxModelCalls } : {}) }
-        : undefined;
+      const maxIdenticalToolRepeats = typeof config.max_identical_tool_repeats === "number" && Number.isFinite(config.max_identical_tool_repeats) && config.max_identical_tool_repeats > 0
+        ? Math.floor(config.max_identical_tool_repeats) : 4;
+      return {
+        ...(maxWallMs !== undefined ? { maxWallMs } : {}),
+        ...(maxModelCalls !== undefined ? { maxModelCalls } : {}),
+        maxIdenticalToolRepeats,
+      };
     })(),
     scopeTransitionMode: "same_scope_local_only",
     allowRetireAnyKind: true,

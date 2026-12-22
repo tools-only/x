@@ -390,17 +390,51 @@ export function createSelfEvolutionSystem(options: {
   };
   const publishRaw = async (candidate: PublishCandidate) => recordPublication(await gate.publish(candidate));
   const componentAttribution = (limit = 8): ComponentAttribution[] => {
-    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[];
+    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _endSeq: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[];
       _usedUnitIds: Set<number>; _usedUnits: NonNullable<ComponentAttribution["used_units"]> };
+    const events = log.list();
+    // Compute per-version active sequence windows [startSeq, endSeq] from publication events so
+    // outcomes occurring after a version is superseded or retired never pollute its score_delta.
+    const windows = new Map<string, { startSeq: number; endSeq: number }>();
+    const openByFamily = new Map<string, string>();
+    for (const event of events) {
+      if (event.kind !== "publication") continue;
+      const p = event.payload as Partial<Component> & { retired?: boolean };
+      if (typeof p?.kind !== "string" || typeof p?.name !== "string" || typeof p?.version !== "number") continue;
+      const key = `${p.kind}/${p.name}@v${p.version}`;
+      const family = `${p.kind}/${p.name}`;
+      if (p.retired === true) {
+        const win = windows.get(key);
+        if (win) win.endSeq = Math.min(win.endSeq, event.seq);
+        else windows.set(key, { startSeq: event.seq, endSeq: event.seq });
+        const openKey = openByFamily.get(family);
+        if (openKey) {
+          const openWin = windows.get(openKey);
+          if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
+          openByFamily.delete(family);
+        }
+      } else {
+        const openKey = openByFamily.get(family);
+        if (openKey && openKey !== key) {
+          const openWin = windows.get(openKey);
+          if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
+        }
+        const existing = windows.get(key);
+        windows.set(key, { startSeq: existing ? Math.min(existing.startSeq, event.seq) : event.seq, endSeq: existing?.endSeq ?? Infinity });
+        openByFamily.set(family, key);
+      }
+    }
     const rows = new Map<string, Row>();
     const rowFor = (ref: Partial<Component>, seq: number, ts: string) => {
       const key = `${String(ref.kind)}/${String(ref.name)}@v${String(ref.version)}`;
       let row = rows.get(key);
       if (!row) {
+        const win = windows.get(key);
         row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
           reads: 0, invocations: 0, action_producing: 0,
           outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
-          elapsed_ms: null, _lastSeq: seq, _scores: [], _usedUnitIds: new Set(), _usedUnits: [] };
+          elapsed_ms: null, _anchorSeq: win?.startSeq, _endSeq: win?.endSeq ?? Infinity,
+          _lastSeq: seq, _scores: [], _usedUnitIds: new Set(), _usedUnits: [] };
         rows.set(key, row);
       }
       if (!row._hash && ref.hash) row._hash = String(ref.hash);
@@ -408,10 +442,11 @@ export function createSelfEvolutionSystem(options: {
       if (row._anchorSeq === undefined || seq < row._anchorSeq) {
         row._anchorSeq = seq;
         row._anchorTs = Date.parse(ts);
+      } else if (row._anchorTs === undefined) {
+        row._anchorTs = Date.parse(ts);
       }
       return row;
     };
-    const events = log.list();
     for (const event of events) {
       if (event.actor === "review") continue;
       const refs = event.payload.component ? [event.payload.component as Partial<Component>]
@@ -453,7 +488,7 @@ export function createSelfEvolutionSystem(options: {
       const valid = payload.valid === true;
       const delta = valid && score !== undefined && latestValidScore !== undefined ? Number((score - latestValidScore).toFixed(6)) : null;
       for (const row of rows.values()) {
-        if (row._usedUnitIds.has(event.unitId)) {
+        if (row._usedUnitIds.has(event.unitId) && event.seq <= row._endSeq) {
           row._usedUnits.push({ unit: event.unitId, valid, score: score ?? null, score_delta: delta });
         }
       }
@@ -462,7 +497,7 @@ export function createSelfEvolutionSystem(options: {
         if (row._anchorSeq === undefined) continue;
         if (event.seq < row._anchorSeq) {
           if (score !== undefined) row._baseline = score;
-        } else {
+        } else if (event.seq <= row._endSeq) {
           row.outcomes_after++;
           if (valid) row.valid_after++;
           if (score !== undefined) row._scores.push(score);
@@ -482,6 +517,7 @@ export function createSelfEvolutionSystem(options: {
       const baseline = row._baseline ?? null;
       const lastEvent = events.find(event => event.seq === row._lastSeq);
       const lastOutcome = [...events].reverse().find(event => event.seq > (row._anchorSeq ?? 0)
+        && event.seq <= row._endSeq
         && event.kind === "unit_outcome" && event.provenance === "evaluator");
       const outcomeTs = lastOutcome ? Date.parse(lastOutcome.ts) : lastEvent ? Date.parse(lastEvent.ts) : undefined;
       const elapsed = row._anchorTs !== undefined && outcomeTs !== undefined && Number.isFinite(outcomeTs - row._anchorTs)

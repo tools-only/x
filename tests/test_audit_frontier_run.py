@@ -199,6 +199,7 @@ def test_audit_components_funnel_and_trigger_modes(tmp_path: Path) -> None:
             json.dumps({"actor": "task", "kind": "component_read", "payload": {"component": {"kind": "skill", "name": "s1", "version": 1}}}),
             json.dumps({"actor": "task", "kind": "component_read", "payload": {"component": {"kind": "skill", "name": "s1", "version": 1}}}),
             json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "tool", "name": "t1", "version": 1}, "ok": True, "action_producing": True}}),
+            json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "tool", "name": "t2", "version": 1}, "ok": True, "via": "harness_tools_import", "action_producing": True}}),
             json.dumps({"actor": "task", "kind": "receipt", "payload": {"component": {"kind": "orchestration", "name": "o1", "version": 1}, "control_consumption": True, "changed_action": False}}),
             json.dumps({"actor": "task", "kind": "receipt", "payload": {"component": {"kind": "orchestration", "name": "o1", "version": 1}, "control_consumption": True, "changed_action": False}}),
         ]) + "\n",
@@ -211,10 +212,54 @@ def test_audit_components_funnel_and_trigger_modes(tmp_path: Path) -> None:
     by_id = {c["id"]: c for c in cf["components"]}
     assert by_id["skill/s1@v1"]["lifecycle_flag"] == "read_only_unused"
     assert by_id["tool/t1@v1"]["action_producing"] == 1
+    assert by_id["tool/t2@v1"]["import_invocations"] == 1
+    assert by_id["tool/t2@v1"]["invocations"] == 1
+    assert by_id["tool/t2@v1"]["action_producing"] == 1
     assert by_id["orchestration/o1@v1"]["lifecycle_flag"] == "no_action_effect"
-    assert cf["by_layer"]["L1"]["invocations"] == 1
+    assert cf["by_layer"]["L1"]["invocations"] == 2
+    assert cf["by_layer"]["L1"]["import_invocations"] == 1
     assert cf["by_layer"]["L3"]["reads"] == 2
     assert cf["by_layer"]["L5"]["invocations"] == 2
     rendered = audit._format_text(report)
     assert "[Components Funnel]" in rendered
     assert "periodic_floor=1" in rendered
+    assert "imp=1" in rendered
+
+
+def test_audit_cost_and_hygiene_unpriced_and_reported(tmp_path: Path) -> None:
+    run = tmp_path / "cost_run"
+    run.mkdir()
+    (run / "process-evidence.jsonl").write_text(
+        "\n".join([
+            json.dumps({"actor": "task", "type": "usage", "usage": {"input": 1000, "output": 200, "totalTokens": 1200, "cost": {"total": 0}}}),
+            json.dumps({"actor": "adapt", "type": "usage", "usage": {"input": 500, "output": 100, "totalTokens": 600}}),
+            json.dumps({"actor": "task", "type": "intra_episode_tool_fold", "folded_count": 3, "removed_chars": 4500}),
+            json.dumps({"actor": "task", "type": "tool_spill_archived", "ref": "fold_1_1_bash"}),
+            json.dumps({"actor": "task", "type": "tool", "tool": "read_folded_output", "ok": True}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    report = audit.audit_run(run)
+    ch = report["cost_and_hygiene"]
+    assert ch["total_calls"] == 2
+    assert ch["total_tokens"] == 1800
+    assert ch["avg_tokens_per_call"] == 900
+    assert ch["cost_status"] == "unpriced"
+    assert ch["reported_cost_usd"] is None
+    assert ch["fold_events"] == 1
+    assert ch["folded_outputs"] == 3
+    assert ch["removed_chars"] == 4500
+    assert ch["spills_archived"] == 1
+    assert ch["folded_recoveries"] == 1
+    rendered = audit._format_text(report)
+    assert "[Cost & Context Hygiene]" in rendered
+    assert "cost_status=unpriced" in rendered
+
+    # Positive reported cost flips status to reported
+    (run / "process-evidence.jsonl").write_text(
+        json.dumps({"actor": "task", "type": "usage", "usage": {"totalTokens": 1000, "cost": {"total": 0.025}}}) + "\n",
+        encoding="utf-8",
+    )
+    ch2 = audit.audit_run(run)["cost_and_hygiene"]
+    assert ch2["cost_status"] == "reported"
+    assert ch2["reported_cost_usd"] == 0.025

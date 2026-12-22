@@ -61,7 +61,8 @@ DEFAULTS: dict[str, Any] = {
     "best_confirmation_evaluations": 1,
     "max_artifact_retests": 1,
     "max_retests_per_artifact": 1,
-    "max_consecutive_duplicates": 3,
+    "max_consecutive_duplicates": 2,
+    "max_identical_tool_repeats": 4,
     "plateau_switch_after": 2,
     "max_keep_draft_without_improvement": 3,
     "allow_agent_stop": False,
@@ -1390,6 +1391,9 @@ class CognitivePiAlgorithm(Algorithm):
         ledger_path: Path,
         eval_rows: list[dict[str, Any]],
         iteration: int,
+        no_progress_streak: int = 0,
+        plateau_switch_after: int = 0,
+        workspace_branches: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Derive pure factual task_demands from objective state and local ledger (no solver hints)."""
         demands: list[dict[str, Any]] = []
@@ -1438,6 +1442,20 @@ class CognitivePiAlgorithm(Algorithm):
                 "urgent": True,
                 "fact": f"invalid_evals={run_health.get('invalid_evals')}, last_decision={recent_evals[-1].get('decision')}",
             })
+        has_recurring_invalid = any(d.get("kind") == "recurring_invalid" for d in demands)
+        plateau_threshold = plateau_switch_after if plateau_switch_after > 0 else 3
+        if not has_recurring_invalid and len(valid_sols) >= 2 and no_progress_streak >= plateau_threshold:
+            latest_delta = valid_sols[-1].get("delta_vs_parent")
+            if latest_delta is None or (isinstance(latest_delta, (int, float)) and not isinstance(latest_delta, bool) and float(latest_delta) <= 0.05):
+                demands.append({
+                    "kind": "plateau_capability_gap",
+                    "scope": "engineering",
+                    "urgent": True,
+                    "fact": (
+                        f"no_progress_streak={no_progress_streak}, valid_solutions={len(valid_sols)}, "
+                        f"latest_delta={latest_delta}, work_branches={len(workspace_branches or [])}"
+                    ),
+                })
         if ledger_path.is_file():
             local_rows: list[dict[str, Any]] = []
             try:
@@ -1462,13 +1480,15 @@ class CognitivePiAlgorithm(Algorithm):
             if bench_rows:
                 spread = float(bench_rows[-1]["bench"]["score_stats"]["spread"])
                 latest_delta = valid_sols[-1].get("delta_vs_parent") if valid_sols else None
-                if spread >= 0.3 or (
-                    spread > 0 and isinstance(latest_delta, (int, float)) and spread > abs(float(latest_delta))
-                ):
+                exceeds_delta = bool(
+                    spread > 0 and isinstance(latest_delta, (int, float)) and not isinstance(latest_delta, bool)
+                    and spread > abs(float(latest_delta))
+                )
+                if spread >= 0.3 or exceeds_delta:
                     demands.append({
                         "kind": "local_bench_high_spread",
                         "scope": "engineering",
-                        "urgent": False,
+                        "urgent": exceeds_delta,
                         "fact": f"local_bench_spread={round(spread, 4)}",
                     })
             note_rows = [
@@ -1585,6 +1605,9 @@ class CognitivePiAlgorithm(Algorithm):
             workspace / "work" / "experiment_ledger.jsonl",
             eval_rows,
             iteration,
+            no_progress_streak=int(status.get("no_progress_streak") or 0),
+            plateau_switch_after=int(status.get("plateau_switch_after") or 0),
+            workspace_branches=workspace_branches,
         )
         snapshot["branches_explored"] = self._branches_explored(rows)
         snapshot["workspace_draft_differs_from_best"] = self._workspace_differs_from_best(
@@ -1680,10 +1703,10 @@ class CognitivePiAlgorithm(Algorithm):
             if isinstance(pb, dict) and pb:
                 compact_prev["public_breakdown_keys"] = sorted(str(k) for k in pb.keys())[:8]
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:520])
-        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...)")
+        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.note_need(summary, scope='engineering')")
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx`; use the codeact APIs in Facts for history analysis, benchmarking and profiling. "
+            "CodeAct state: `import harness_ctx as ctx`; use the codeact APIs in Facts for history analysis, benchmarking and profiling; call `ctx.note_need(summary, scope='engineering')` to request a reusable task-solving tool or local verifier. "
             "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             "Keep multi-step rewrites in `./work/<branch>.py` so failed attempts survive parent switches. "
             f"{batch_hint} call submit_candidate once before budget runs out."
@@ -1748,6 +1771,7 @@ class CognitivePiAlgorithm(Algorithm):
             "candidate_ids": sorted({str(entry.get("sha256")) for entry in (history_rows or [])
                                       if entry and entry.get("sha256")})[:32],
             "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
+            "max_identical_tool_repeats": int(options["max_identical_tool_repeats"]),
             "max_wall_seconds": max_wall_s,
             "max_model_calls": max_model_calls_cfg,
             "bash_timeout_seconds": bash_timeout_s,
@@ -2086,16 +2110,20 @@ class CognitivePiAlgorithm(Algorithm):
             sequence = 0
             pending_receipt: dict[str, Any] | None = None
 
+            parent_control_explicit = False
+
             def apply_controls(sync_out: dict[str, Any]) -> None:
-                nonlocal selection
+                nonlocal selection, parent_control_explicit
                 if not isinstance(sync_out, dict) or not isinstance(sync_out.get("controls"), dict):
                     return
                 controls = sync_out["controls"]
                 raw_sel = controls.get("parentSelection")
                 if isinstance(raw_sel, str) and raw_sel.strip():
                     selection = raw_sel.strip()
+                    parent_control_explicit = True
                 else:
                     selection = "best"
+                    parent_control_explicit = False
 
             def select_parent_for_control(iteration_idx: int) -> dict[str, Any]:
                 plateau_active = tracker.is_plateau_active()
@@ -2222,12 +2250,31 @@ class CognitivePiAlgorithm(Algorithm):
 
                 # Sequence 2k-1: task input.
                 input_seq = next_sequence()
-                self._append_public_events([{
+                input_event: dict[str, Any] = {
                     "sequence": input_seq, "type": "input",
                     "task": {"prompt": task_text[:2000], "iteration": iteration,
                              "facts": {"best_score": tracker.status().get("best_score"),
                                        "parent": parent.get("candidate") or parent.get("parent")}},
-                }])
+                }
+                if parent_control_explicit:
+                    applied_mode = str(parent.get("applied") or selection)
+                    best_cand = tracker.best_candidate
+                    chosen_cand = parent.get("candidate") or parent.get("parent")
+                    parent_changed = bool(
+                        applied_mode != "best"
+                        or (
+                            selection != "best"
+                            and best_cand is not None
+                            and chosen_cand is not None
+                            and str(chosen_cand) != str(best_cand)
+                        )
+                    )
+                    input_event["control_consumptions"] = [{
+                        "control": "parentSelection",
+                        "effective_value": applied_mode if applied_mode == selection else f"{selection}->{applied_mode}",
+                        "changed": parent_changed,
+                    }]
+                self._append_public_events([input_event])
                 sync = self._sync_dict(kernel, input_seq)
                 apply_controls(sync)
                 fresh = bool(sync.get("fresh")) or sync.get("error") == UNKNOWN_SEQUENCE
@@ -2271,7 +2318,16 @@ class CognitivePiAlgorithm(Algorithm):
                     action, action_id, early_stop = _extract_rpc_outcome(turn_events)
                     if action is None and early_stop is None and int(getattr(proxy, "calls", 0)) < call_limit:
                         turn_stop, _, _ = _last_assistant_stop(turn_events)
-                        if turn_stop == "length":
+                        blocked_dup_first = _extract_blocked_duplicate_path(turn_events)
+                        if blocked_dup_first is not None:
+                            nudge_message = (
+                                f"Your previous submit_candidate was blocked as duplicate_submission because {blocked_dup_first} "
+                                f"matches an already-evaluated artifact. Do NOT call submit_candidate again on unchanged bytes: "
+                                f"make a substantive edit to {target_name} first (or pass allow_retest=true only if retesting noise), "
+                                f"then call submit_candidate"
+                                + (" or call stop_search." if options["allow_agent_stop"] else ".")
+                            )
+                        elif turn_stop == "length":
                             nudge_message = (
                                 f"Your previous response hit the output token limit (stopReason=length) before emitting a tool call. "
                                 f"Keep reasoning brief and call submit_candidate once when {target_name} is ready"

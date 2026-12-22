@@ -1142,3 +1142,151 @@ def test_slice6_derive_task_demands(tmp_path):
     assert "recurring_invalid" in kinds
     assert "local_bench_high_spread" in kinds
     assert "task_note_need" in kinds
+
+
+def test_loop1_plateau_capability_gap_and_urgent_spread(tmp_path):
+    """Loop 1: plateau_capability_gap fires on stalled valid runs, suppressed by recurring_invalid; spread > |delta| is urgent."""
+    ledger = tmp_path / "work" / "experiment_ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(
+        __import__("json").dumps({
+            "source": "local_agent", "bench": {"score_stats": {"spread": 0.2}},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    stalled_solutions = [
+        {"iter": 1, "valid": True, "score": 99.90, "delta_vs_parent": None, "eval_budget_pct": 40.0,
+         "structure_delta": {"change_kind": "initial"}},
+        {"iter": 2, "valid": True, "score": 99.94, "delta_vs_parent": 0.04, "eval_budget_pct": 42.0,
+         "structure_delta": {"change_kind": "body_edit"}},
+    ]
+    demands = pi_algorithm.CognitivePiAlgorithm._derive_task_demands(
+        stalled_solutions,
+        {"total": {}, "recent_4": {}},
+        {"headroom_s": 100.0},
+        {"invalid_evals": 0},
+        ledger,
+        [{"valid": True}, {"valid": True}],
+        iteration=4,
+        no_progress_streak=2,
+        plateau_switch_after=2,
+        workspace_branches=[{"path": "work/alt.py"}],
+    )
+    by_kind = {d["kind"]: d for d in demands}
+    assert "plateau_capability_gap" in by_kind
+    assert by_kind["plateau_capability_gap"]["scope"] == "engineering"
+    assert by_kind["plateau_capability_gap"]["urgent"] is True
+    assert "work_branches=1" in by_kind["plateau_capability_gap"]["fact"]
+    assert "local_bench_high_spread" in by_kind
+    assert by_kind["local_bench_high_spread"]["urgent"] is True
+
+    # Negative case 1: recurring_invalid suppresses plateau_capability_gap
+    inv_demands = pi_algorithm.CognitivePiAlgorithm._derive_task_demands(
+        stalled_solutions,
+        {"total": {}, "recent_4": {}},
+        {"headroom_s": 100.0},
+        {"invalid_evals": 2},
+        ledger,
+        [{"valid": False, "decision": "invalid"}, {"valid": False, "decision": "invalid"}],
+        iteration=4,
+        no_progress_streak=2,
+        plateau_switch_after=2,
+    )
+    inv_kinds = {d["kind"] for d in inv_demands}
+    assert "recurring_invalid" in inv_kinds
+    assert "plateau_capability_gap" not in inv_kinds
+
+    # Negative case 2: healthy improving run (no_progress_streak=0) does not fire plateau_capability_gap
+    healthy = pi_algorithm.CognitivePiAlgorithm._derive_task_demands(
+        stalled_solutions,
+        {"total": {}, "recent_4": {}},
+        {"headroom_s": 100.0},
+        {"invalid_evals": 0},
+        ledger,
+        [{"valid": True}, {"valid": True}],
+        iteration=2,
+        no_progress_streak=0,
+        plateau_switch_after=2,
+    )
+    assert "plateau_capability_gap" not in {d["kind"] for d in healthy}
+
+    # Verify _prompt_text exposes ctx.note_need
+    class _FakeTracker:
+        def status(self):
+            return {"best_score": 99.94, "no_progress_streak": 2, "evaluated": 2, "plateau_active": True}
+
+    algo = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = type("Cfg", (), {"algorithm": {}})()
+    algo._eval_timeout_seconds = lambda: 60.0
+    algo._host_hardware_facts = lambda: {}
+    algo._compact_eval_summary = lambda row: None
+    algo._format_official_ledger = lambda rows, limit=3: []
+    prompt = algo._prompt_text("Optimize", "solver.py", _FakeTracker(), {"requested": "best", "applied": "best"}, None, 3, 10)
+    assert "ctx.note_need" in prompt
+
+
+def test_loop2_pi_algorithm_emits_control_consumptions_for_parent_selection():
+    """Loop 2: pi_algorithm attaches control_consumptions when parentSelection is explicitly controlled."""
+    src = Path(pi_algorithm.__file__).read_text(encoding="utf-8")
+    assert 'input_event["control_consumptions"]' in src
+    assert '"control": "parentSelection"' in src
+    assert "parent_control_explicit" in src
+
+
+def test_loop3_defaults_duplicate_recovery_and_l4l5_strategy_prompt():
+    """Loop 3: tightened duplicate breaker, repeat cap, duplicate-specific retry nudge, and 4-lever L4-L5 prompt."""
+    assert pi_algorithm.DEFAULTS["max_consecutive_duplicates"] == 2
+    assert pi_algorithm.DEFAULTS["max_identical_tool_repeats"] == 4
+    algo_src = Path(pi_algorithm.__file__).read_text(encoding="utf-8")
+    assert "blocked_dup_first = _extract_blocked_duplicate_path(turn_events)" in algo_src
+    assert "Do NOT call submit_candidate again on unchanged bytes" in algo_src
+    prompt_path = Path(pi_algorithm.__file__).resolve().parent / "pi_adapt_prompt_strategy.md"
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    assert "4-lever toolbox" in prompt_text
+    for token in ("parentSelection", "subagent", "consult", "method_loop", "workflow-ts-v1", "active_workflow", "available_subagents", "method_priors"):
+        assert token in prompt_text, f"missing {token!r} in pi_adapt_prompt_strategy.md"
+
+
+def test_loop4_summarize_usage_cost_and_nested_cache_tokens(tmp_path):
+    """Loop 4: cost summary never disguises unpriced runs as $0.00; handles reported and estimated modes."""
+    from frontier_engineering import eval_state
+
+    # Unpriced when provider sends no positive cost and no env rates
+    unpriced = eval_state.summarize_usage_cost(
+        {"prompt_tokens": 1000, "completion_tokens": 200, "cached_tokens": 400, "total_tokens": 1200},
+        env={},
+    )
+    assert unpriced["cost_status"] == "unpriced"
+    assert unpriced["reported_cost_usd"] is None
+    assert unpriced["effective_cost_usd"] is None
+
+    # Estimated when env rates are supplied
+    est = eval_state.summarize_usage_cost(
+        {"prompt_tokens": 1_000_000, "completion_tokens": 500_000, "cached_tokens": 200_000, "total_tokens": 1_500_000},
+        env={"HARNESS_INPUT_COST_PER_1M": "1.0", "HARNESS_OUTPUT_COST_PER_1M": "2.0", "HARNESS_CACHED_COST_PER_1M": "0.1"},
+    )
+    assert est["cost_status"] == "estimated"
+    assert est["estimated_cost_usd"] == pytest.approx(0.8 + 0.02 + 1.0, abs=1e-6)
+
+    # Reported when positive cost is present
+    rep = eval_state.summarize_usage_cost(
+        {"prompt_tokens": 100, "completion_tokens": 50, "cost": {"total": 0.0123}},
+        env={},
+    )
+    assert rep["cost_status"] == "reported"
+    assert rep["reported_cost_usd"] == pytest.approx(0.0123, abs=1e-6)
+
+    # record_model_usage accumulates nested cached_tokens and positive cost
+    tracker = eval_state.FrontierEvalTracker(output_dir=tmp_path, max_consecutive_duplicates=2)
+    tracker.record_model_usage(
+        calls=1,
+        usage={
+            "prompt_tokens": 1000,
+            "completion_tokens": 100,
+            "total_tokens": 1100,
+            "prompt_tokens_details": {"cached_tokens": 300},
+            "cost": {"total": 0.005},
+        },
+    )
+    assert tracker.usage["cached_tokens"] == 300
+    assert tracker.usage["reported_cost_usd"] == pytest.approx(0.005, abs=1e-6)

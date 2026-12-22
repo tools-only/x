@@ -42,16 +42,16 @@ export const DEFAULT_LAYER_BY_CARRIER: Record<CarrierKind, CapabilityLayer> = {
 
 export const CAPABILITY_LAYER_DESCRIPTIONS: Record<CapabilityLayer, { title: string; intent: string }> = {
   L1: {
-    title: "Perception & Extraction",
-    intent: "Repeated manual parsing, diffing, or extraction from raw observations or feedback.",
+    title: "Task Instruments & Reusable Computation",
+    intent: "Executable local verification, benchmarking, bottleneck diagnostics, observation extraction, or reusable computation and solving primitives.",
   },
   L2: {
-    title: "State & Progress",
-    intent: "Rediscovering current state, dead ends, invariants, or progress measures across attempts.",
+    title: "State, Invariants & Progress",
+    intent: "Falsifiable task state, invariants, bottlenecks, dead ends, refuted hypotheses, or progress measures across attempts.",
   },
   L3: {
-    title: "Mechanisms & Constraints",
-    intent: "Unclear or unverified causal relationships, constraints, or reusable local procedures.",
+    title: "Mechanisms, Constraints & Procedures",
+    intent: "Verified causal relationships, constraints, or concise reusable local solving and verification procedures.",
   },
   L4: {
     title: "Decision & Experiment Strategy",

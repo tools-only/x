@@ -425,6 +425,7 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
                 "shown": 0,
                 "reads": 0,
                 "invocations": 0,
+                "import_invocations": 0,
                 "action_producing": 0,
                 "errors": 0,
             }
@@ -459,6 +460,8 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
                 entry["errors"] += 1
             else:
                 entry["invocations"] += 1
+                if payload.get("via") == "harness_tools_import":
+                    entry["import_invocations"] += 1
                 if payload.get("action_producing") is True:
                     entry["action_producing"] += 1
         elif ekind == "receipt" and payload.get("control_consumption") is True:
@@ -471,7 +474,7 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
                 entry["action_producing"] += 1
 
     by_layer: dict[str, dict[str, int]] = {
-        layer: {"defined": 0, "active": 0, "retired": 0, "shown": 0, "reads": 0, "invocations": 0, "action_producing": 0}
+        layer: {"defined": 0, "active": 0, "retired": 0, "shown": 0, "reads": 0, "invocations": 0, "import_invocations": 0, "action_producing": 0}
         for layer in ("L1", "L2", "L3", "L4", "L5")
     }
     components: list[dict[str, Any]] = []
@@ -498,6 +501,7 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
         bucket["shown"] += entry["shown"]
         bucket["reads"] += entry["reads"]
         bucket["invocations"] += entry["invocations"]
+        bucket["import_invocations"] += entry["import_invocations"]
         bucket["action_producing"] += entry["action_producing"]
 
     return {
@@ -505,6 +509,86 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
         "decisions_with_task_demands": task_demands_seen,
         "by_layer": by_layer,
         "components": components,
+    }
+
+
+def audit_cost_and_hygiene(run: dict[str, Any]) -> dict[str, Any]:
+    """Summarize tokens/cost by actor plus context folding and recovery telemetry."""
+    by_actor: dict[str, dict[str, Any]] = {}
+    reported_cost_sum = 0.0
+    reported_cost_seen = False
+    fold_events = 0
+    folded_outputs = 0
+    removed_chars = 0
+    spills_archived = 0
+    folded_recoveries = 0
+    for ev in run.get("evidence", []):
+        if not isinstance(ev, dict):
+            continue
+        etype = ev.get("type")
+        if etype == "usage":
+            actor = str(ev.get("actor") or "task")
+            bucket = by_actor.setdefault(actor, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+            bucket["calls"] += 1
+            u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            in_t = u.get("input") or u.get("input_tokens") or u.get("prompt_tokens") or 0
+            out_t = u.get("output") or u.get("output_tokens") or u.get("completion_tokens") or 0
+            tot_t = u.get("totalTokens") or u.get("total_tokens") or ((in_t if isinstance(in_t, (int, float)) else 0) + (out_t if isinstance(out_t, (int, float)) else 0))
+            if isinstance(in_t, (int, float)) and not isinstance(in_t, bool):
+                bucket["input_tokens"] += int(in_t)
+            if isinstance(out_t, (int, float)) and not isinstance(out_t, bool):
+                bucket["output_tokens"] += int(out_t)
+            if isinstance(tot_t, (int, float)) and not isinstance(tot_t, bool):
+                bucket["total_tokens"] += int(tot_t)
+            cost_obj = u.get("cost") if isinstance(u.get("cost"), dict) else {}
+            raw_cost = cost_obj.get("total") if isinstance(cost_obj, dict) else u.get("cost_usd")
+            if raw_cost is None:
+                raw_cost = u.get("cost_usd") or u.get("total_cost")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0:
+                reported_cost_sum += float(raw_cost)
+                reported_cost_seen = True
+        elif etype == "intra_episode_tool_fold":
+            fold_events += 1
+            fc = ev.get("folded_count")
+            rc = ev.get("removed_chars")
+            if isinstance(fc, (int, float)) and not isinstance(fc, bool):
+                folded_outputs += int(fc)
+            if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+                removed_chars += int(rc)
+        elif etype == "tool_spill_archived":
+            spills_archived += 1
+        elif etype == "tool" and ev.get("tool") == "read_folded_output":
+            folded_recoveries += 1
+
+    total_calls = sum(b["calls"] for b in by_actor.values())
+    total_tokens = sum(b["total_tokens"] for b in by_actor.values())
+    result_data = run.get("result") if isinstance(run.get("result"), dict) else {}
+    cost_summary = result_data.get("cost_summary") if isinstance(result_data.get("cost_summary"), dict) else {}
+    if reported_cost_seen:
+        cost_status = "reported"
+        reported_cost_usd: float | None = round(reported_cost_sum, 6)
+        estimated_cost_usd: float | None = None
+    elif cost_summary.get("cost_status") in ("reported", "estimated"):
+        cost_status = str(cost_summary["cost_status"])
+        reported_cost_usd = cost_summary.get("reported_cost_usd")
+        estimated_cost_usd = cost_summary.get("estimated_cost_usd")
+    else:
+        cost_status = "unpriced"
+        reported_cost_usd = None
+        estimated_cost_usd = None
+    return {
+        "total_calls": total_calls,
+        "total_tokens": total_tokens,
+        "avg_tokens_per_call": round(total_tokens / total_calls) if total_calls > 0 else None,
+        "by_actor": by_actor,
+        "cost_status": cost_status,
+        "reported_cost_usd": reported_cost_usd,
+        "estimated_cost_usd": estimated_cost_usd,
+        "fold_events": fold_events,
+        "folded_outputs": folded_outputs,
+        "removed_chars": removed_chars,
+        "spills_archived": spills_archived,
+        "folded_recoveries": folded_recoveries,
     }
 
 
@@ -525,6 +609,7 @@ def audit_run(run_dir: Path) -> dict[str, Any]:
         "structure": audit_structure(run),
         "outcome": audit_outcome(run),
         "components_funnel": audit_components_funnel(run),
+        "cost_and_hygiene": audit_cost_and_hygiene(run),
     }
 
 
@@ -580,7 +665,22 @@ def _format_text(report: dict[str, Any]) -> str:
         lines.append(f"  trigger_modes: periodic_floor={tm.get('periodic_floor', 0)} demand_driven={tm.get('demand_driven', 0)} unknown={tm.get('unknown', 0)} (decisions_with_demands={cf.get('decisions_with_task_demands', 0)})")
         for layer, stats in cf.get("by_layer", {}).items():
             if any(stats.values()):
-                lines.append(f"  {layer}: defined={stats['defined']} active={stats['active']} retired={stats['retired']} shown={stats['shown']} reads={stats['reads']} inv={stats['invocations']} act={stats['action_producing']}")
+                imp = f" imp={stats['import_invocations']}" if stats.get("import_invocations") else ""
+                lines.append(f"  {layer}: defined={stats['defined']} active={stats['active']} retired={stats['retired']} shown={stats['shown']} reads={stats['reads']} inv={stats['invocations']}{imp} act={stats['action_producing']}")
+    ch = report.get("cost_and_hygiene", {})
+    if ch:
+        lines.append("")
+        lines.append("[Cost & Context Hygiene]")
+        lines.append(
+            f"  tokens: total={ch.get('total_tokens', 0)} calls={ch.get('total_calls', 0)} "
+            f"avg_per_call={ch.get('avg_tokens_per_call')} cost_status={ch.get('cost_status')} "
+            f"reported_usd={ch.get('reported_cost_usd')} estimated_usd={ch.get('estimated_cost_usd')}"
+        )
+        lines.append(
+            f"  folding: events={ch.get('fold_events', 0)} outputs={ch.get('folded_outputs', 0)} "
+            f"removed_chars={ch.get('removed_chars', 0)} spills_archived={ch.get('spills_archived', 0)} "
+            f"recoveries={ch.get('folded_recoveries', 0)}"
+        )
     return "\n".join(lines)
 
 

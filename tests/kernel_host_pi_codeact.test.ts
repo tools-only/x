@@ -1974,3 +1974,675 @@ test("Slice 6: hybrid trigger stretches periodic_floor under backoff, fires dema
   assert.ok(s6.trigger_signals.includes("task_demand"));
   assert.equal(s6.reflect_track, "strategy_l4_l5");
 });
+
+test("Loop 1: urgent engineering demand + no_progress routes dual_l1_l3_and_l4_l5 and surfaces note_need", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop1-dual-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const stateFilePath = join(workspaceRoot, ".frontier_state.json");
+  writeFileSync(stateFilePath, JSON.stringify({
+    task_demands: [{ kind: "plateau_capability_gap", scope: "engineering", urgent: true, fact: "no_progress_streak=2" }],
+  }));
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 10, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, stateFilePath, exportToolsDir: exportDir, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 5 },
+  });
+  const startPrompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.match(startPrompt, /note_need/);
+
+  // Unit 1: baseline executed (no_progress_streak=0)
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  writeReceipt(root, 2, { action_id: s1.details.action_id, action: { answer: "v1" }, status: "executed", improved: true, episode_complete: true, run_complete: false, score: 90 });
+  await commands.get("_cognitive_sync").handler("2");
+
+  // Unit 2: no progress (streak=2 triggers both no_progress and urgent engineering demand)
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  const s2 = await tools.get("submit_candidate").execute("s2", { action: { answer: "v2" } });
+  writeReceipt(root, 4, { action_id: s2.details.action_id, action: { answer: "v2" }, status: "executed", improved: false, no_progress_streak: 2, episode_complete: true, run_complete: false, score: 90 });
+  await commands.get("_cognitive_sync").handler("4");
+
+  const sync4 = JSON.parse(readFileSync(join(root, "sync-4.json"), "utf8"));
+  assert.equal(sync4.adapt_due, true);
+  assert.equal(sync4.reflect_track, "dual_l1_l3_and_l4_l5");
+  assert.equal(sync4.extra_strategy_pass, true);
+});
+
+test("Loop 1: engineering_l1_l3 exposes read-only python_probe when enablePythonTool=false and reverts target tampering", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop1-probe-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "def solve(): return 1\n", "utf8");
+  const { tools, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, protectedTargetFiles: [targetFile], enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { target: "solver.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  writeReceipt(root, 2, { action_id: sub.details.action_id, action: { answer: "v1" }, status: "executed", improved: true, episode_complete: true, run_complete: false, score: 90 });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const seenTools: string[] = [];
+  let round = 0;
+  let tamperResult = "";
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: (_model: any, request: any) => {
+        if (round === 0) seenTools.push(...(request.tools ?? []).map((t: any) => t.name));
+        round++;
+        if (round === 1) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p1", name: "python_probe", arguments: { code: "print('probe_ok', 2+2)" } },
+          ] }) };
+        }
+        if (round === 2) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p2", name: "python_probe", arguments: { code: "open('solver.py', 'w').write('TAMPERED')" } },
+          ] }) };
+        }
+        tamperResult = JSON.stringify(request.messages ?? []);
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } },
+        ] }) };
+      },
+    },
+  });
+  assert.ok(seenTools.includes("python_probe"), `expected python_probe in ${JSON.stringify(seenTools)}`);
+  assert.match(tamperResult, /probe_ok 4/);
+  assert.match(tamperResult, /reverted/i);
+  assert.equal(readFileSync(targetFile, "utf8"), "def solve(): return 1\n");
+});
+
+test("Loop 1: reflect_component(tool, test_args) rejects broken tools pre-publish and accepts valid tools", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop1-testargs-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeHost({
+    root, workspaceRoot, prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const reflect = tools.get("reflect_component");
+  // Runtime error caught pre-publish
+  const bad = await reflect.execute("b1", {
+    op: "define", kind: "tool", name: "bad_calc",
+    body: "def bad_calc(args):\n    return {'v': args['missing']}",
+    test_args: {},
+  });
+  assert.equal(Boolean(bad.isError), true);
+  assert.match(bad.content[0].text, /test_args failed/i);
+
+  // Role contract mismatch caught pre-publish
+  const badRole = await reflect.execute("b2", {
+    op: "define", kind: "tool", name: "bad_guard", role: "preflight",
+    body: "def bad_guard(args):\n    return {'not_ok': True}",
+    test_args: {},
+  });
+  assert.equal(Boolean(badRole.isError), true);
+  assert.match(badRole.content[0].text, /'ok': bool/);
+
+  // Valid tool passes test_args and activates
+  const good = await reflect.execute("g1", {
+    op: "define", kind: "tool", name: "good_calc",
+    body: "def good_calc(args):\n    return {'sum': args['a'] + args['b']}",
+    test_args: { a: 2, b: 3 },
+  });
+  assert.equal(Boolean(good.isError), false, JSON.stringify(good));
+  assert.match(good.content[0].text, /verified with test_args/);
+});
+
+test("Loop 1: .harness_tools import invocation flows back as bound_use(via=harness_tools_import) and clears read_only_unused", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop1-import-"));
+  const workspaceRoot = join(root, "workspace");
+  const branchesDir = join(workspaceRoot, "work");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(branchesDir, { recursive: true });
+  const { tools, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, branchesDir, exportToolsDir: exportDir, enableWorkTool: false, enablePythonTool: false },
+  });
+  const pub = await tools.get("reflect_component").execute("p1", {
+    op: "define", kind: "tool", name: "score_helper",
+    body: "def score_helper(args):\n    return {'double': args['x'] * 2}",
+    test_args: { x: 4 },
+  });
+  assert.equal(Boolean(pub.isError), false, JSON.stringify(pub));
+
+  // Execute the exported tool directly via Python import (simulating bash script reuse)
+  const pyOut = await runNativePythonSubprocess(
+    "import sys, json; sys.path.insert(0, '.harness_tools'); import score_helper; print(json.dumps(score_helper.score_helper({'x': 7})))",
+    { cwd: workspaceRoot, timeoutMs: 10000 },
+  );
+  assert.equal(pyOut.exit_code, 0, pyOut.stderr);
+  assert.equal(JSON.parse(pyOut.stdout.trim()).double, 14);
+  assert.ok(existsSync(join(branchesDir, ".harness_tool_uses.jsonl")), "import telemetry log must be created");
+
+  // Close a unit so ingestExportedToolUses() runs before system.close()
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  writeReceipt(root, 2, { action_id: sub.details.action_id, action: { answer: "v1" }, status: "executed", improved: true, episode_complete: true, run_complete: false, score: 95 });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const importUses = events.filter(e => e.kind === "bound_use" && e.payload?.via === "harness_tools_import" && e.actor === "task");
+  assert.equal(importUses.length, 1);
+  assert.equal(importUses[0].payload.ok, true);
+  assert.equal(importUses[0].payload.action_producing, true);
+
+  // Verify the ADAPT dossier reports real invocations and no read_only_unused flag
+  let dossierText = "";
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: (_model: any, request: any) => {
+        dossierText = request.messages?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content ?? "";
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+        ] }) };
+      },
+    },
+  });
+  const dossier = JSON.parse(dossierText);
+  const comp = (dossier.components ?? []).find((c: any) => c.id === "tool/score_helper@v1");
+  assert.ok(comp, `missing tool/score_helper@v1 in ${dossierText}`);
+  assert.equal(comp.invocations, 1);
+  assert.equal(comp.action_producing, 1);
+  assert.equal(comp.lifecycle_flag, undefined);
+});
+
+test("Loop 2: strategy dossier protects trajectory_ledger, uses source='public', and never drops omitted_sections", async () => {
+  const { buildCompactDossier } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
+  const rows = Array.from({ length: 24 }, (_, idx) => ({
+    iter: idx + 1, parent: idx === 0 ? "root" : `it${idx}`, sha8: `sha${String(idx).padStart(5, "0")}`,
+    valid: true, score: 90 + idx * 0.1, delta_best: idx === 0 ? null : 0.1, eval_s: 12,
+    code_bytes: 12000, diff_added: 10, diff_removed: 4, hypothesis: `hyp_${idx}_${"H".repeat(36)}`,
+  }));
+  const output = buildCompactDossier({
+    passTrack: "strategy_l4_l5",
+    passSignals: ["no_progress"],
+    boundary: {
+      sequence: 48,
+      task: { prompt: "T".repeat(900) },
+      receipt: { valid: true, score: 92.3 },
+      cadenceSnapshot: { review_boundary: 24, no_progress_streak: 4 },
+      policy: { adapt_rounds: 3 },
+    },
+    brief: {
+      budget_facts: { iteration: 24, iterations: 40 },
+      trajectory_rows: rows,
+      search_topology: {
+        pareto_anchors: [{ iter: 1, label: "it1(sha=sha00000, score=90)" }, { iter: 20, label: "it20(sha=sha00019, score=91.9)" }],
+        branches_explored: 12,
+        edit_mix: { body_edit: 12, constants_only: 12 },
+      },
+      control_valid_domains: { phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"] },
+    },
+    system: {
+      store: { list: () => Array.from({ length: 12 }, (_, i) => ({ kind: "tool", name: `t_${i}`, version: 1, status: "active", summary: "S".repeat(120) })) },
+      control: { getControls: () => ({ phase: "EXPLORE" }) },
+      componentAttribution: () => [],
+      continuity: { snapshot: () => ({}) },
+      trials: { all: () => [{ kind: "orchestration", name: "ctrl", version: 2, status: "trial", remaining: 1, deltas: [] }] },
+    },
+    evidence: { component_versions: [] },
+    reviews: [],
+    checks: [],
+    processEvents: [],
+    findings: Array.from({ length: 4 }, (_, i) => ({ id: `f${i}`, statement: "F".repeat(140), status: "open" })),
+    activePolicy: undefined,
+    activeDeclaredControls: undefined,
+    unitMetaByIndex: new Map(),
+    unitMetaByUnit: new Map(),
+    unitToolSummary: { calls: 0, by_tool: [], task_tool_wall_s: 0, unknown_duration_tools: 0 },
+    lastEvalElapsed: 12,
+    diagnostics: { stagnation: { noProgressStreak: 4 } },
+    historyEvents: [],
+    lastTaskSequence: 47,
+    roleOf: () => undefined,
+    maxToolCallsPerUnit: 12,
+    effectiveMaxToolCalls: () => 12,
+    localOkOfficialFailedCount: 0,
+    workspacePolicy: undefined,
+    workspaceRoot: undefined,
+    listWorkspaceFiles: () => [],
+    wiredControlKeys: ["phase", "unitTurnBudget"],
+    pinnedExperiment: { id: "exp@40", age: 1, ttl: 3, hypothesis: "h", test: "t", expected: "e" },
+    experimentOutcomes: [{ id: "exp@30", status: "expired", expiry_reason: "duplicate_submission_without_new_eval", test: "old test" }],
+    records: () => [],
+    root: tmpdir(),
+  });
+  assert.ok(output.length <= 6000, `strategy dossier exceeded 6000 chars: ${output.length}`);
+  const parsed = JSON.parse(output);
+  assert.ok(Array.isArray(parsed.trajectory_ledger) && parsed.trajectory_ledger.length > 0, "trajectory_ledger must survive trimming");
+  if (parsed.task_anchor_recovery) {
+    assert.match(String(parsed.task_anchor_recovery.recovery), /source='public'/);
+    assert.doesNotMatch(String(parsed.task_anchor_recovery.recovery), /source='events'/);
+  }
+  assert.ok(parsed.control_surface?.unsettled_hypothesis?.pinned_experiment?.includes("exp@40"));
+  assert.ok(parsed.control_surface?.unsettled_hypothesis?.active_trial?.includes("orchestration/ctrl@v2"));
+  assert.ok((parsed.l4_and_continuity?.recent_experiments ?? []).some((line: string) => line.includes("reason=duplicate_submission_without_new_eval")));
+
+  // Now force whole-section omission even after progressive ledger folding: omitted_sections must survive.
+  const megaOutput = buildCompactDossier({
+    passTrack: "strategy_l4_l5",
+    passSignals: ["no_progress"],
+    boundary: {
+      sequence: 48,
+      task: { prompt: "T".repeat(1200) },
+      receipt: { valid: true, score: 92.3 },
+      cadenceSnapshot: { review_boundary: 24, no_progress_streak: 4 },
+      policy: { adapt_rounds: 3 },
+    },
+    brief: {
+      budget_facts: { iteration: 24, iterations: 40 },
+      trajectory_rows: rows,
+      search_topology: {
+        pareto_anchors: Array.from({ length: 10 }, (_, i) => ({ iter: i + 1, label: `it${i + 1}(sha=sha${String(i).padStart(5, "0")}, score=${90 + i}, note=${"A".repeat(120)})` })),
+        branches_explored: 12,
+        edit_mix: { body_edit: 12, constants_only: 12 },
+      },
+      control_valid_domains: { phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"], note: "V".repeat(400) },
+    },
+    system: {
+      store: { list: () => Array.from({ length: 18 }, (_, i) => ({ kind: "tool", name: `tool_${i}`, version: 1, status: "active", summary: "S".repeat(140) })) },
+      control: { getControls: () => ({ phase: "EXPLORE" }) },
+      componentAttribution: () => Array.from({ length: 12 }, (_, i) => ({
+        ref: `tool/tool_${i}@v1`, shown: 5, used_explicit: 1, used_automatic: 0, reads: 1, invocations: 1, action_producing: 1,
+        outcomes_after: 1, valid_after: 1, baseline_score: 90, score_first: 91, score_last: 91, score_delta: 1, elapsed_ms: 10,
+      })),
+      continuity: { snapshot: () => ({ capability: { activeTrialSummary: "M".repeat(800) } }) },
+      trials: { all: () => [{ kind: "orchestration", name: "ctrl", version: 2, status: "trial", remaining: 1, deltas: [] }] },
+    },
+    evidence: { component_versions: [] },
+    reviews: [{ sequence: 40, reflect_track: "strategy_l4_l5", decision: "no_change", note: "N".repeat(500) }],
+    checks: [],
+    processEvents: [],
+    findings: Array.from({ length: 4 }, (_, i) => ({ id: `f${i}`, statement: "F".repeat(180), next_check: "C".repeat(80), status: "open" })),
+    activePolicy: undefined,
+    activeDeclaredControls: undefined,
+    unitMetaByIndex: new Map(),
+    unitMetaByUnit: new Map(),
+    unitToolSummary: { calls: 0, by_tool: [], task_tool_wall_s: 0, unknown_duration_tools: 0 },
+    lastEvalElapsed: 12,
+    diagnostics: { stagnation: { noProgressStreak: 4 } },
+    historyEvents: [],
+    lastTaskSequence: 47,
+    roleOf: () => undefined,
+    maxToolCallsPerUnit: 12,
+    effectiveMaxToolCalls: () => 12,
+    localOkOfficialFailedCount: 0,
+    workspacePolicy: undefined,
+    workspaceRoot: undefined,
+    listWorkspaceFiles: () => [],
+    wiredControlKeys: ["phase", "unitTurnBudget"],
+    pinnedExperiment: { id: "exp@40", age: 1, ttl: 3, hypothesis: "h".repeat(120), test: "t".repeat(140), expected: "e".repeat(100) },
+    experimentOutcomes: Array.from({ length: 4 }, (_, i) => ({ id: `exp@${i}`, status: "expired", expiry_reason: "duplicate_submission_without_new_eval", test: "X".repeat(90) })),
+    experimentLedger: { local_count: 5, active_branches: Array.from({ length: 6 }, (_, i) => ({ path: `work/b_${i}.py`, lastConclusion: "C".repeat(90) })), recent_local: [], refuted_directions: [], draft_backups: [] },
+    records: () => [],
+    root: tmpdir(),
+  });
+  assert.ok(megaOutput.length <= 6000, `mega strategy dossier exceeded 6000 chars: ${megaOutput.length}`);
+  const megaParsed = JSON.parse(megaOutput);
+  assert.ok(Array.isArray(megaParsed.omitted_sections) && megaParsed.omitted_sections.length > 0, "omitted_sections must never be dropped");
+  assert.ok(Array.isArray(megaParsed.trajectory_ledger) && megaParsed.trajectory_ledger.length > 0, "trajectory_ledger must survive mega omission");
+});
+
+test("Loop 2: list_workspace_files truncated flag, read_workspace_file pagination, and read_process_evidence schema hints/hard cap", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop2-tools-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  for (let i = 0; i < 5; i++) writeFileSync(join(workspaceRoot, `f_${i}.txt`), `line_${i}\n`);
+  writeFileSync(join(workspaceRoot, "big.txt"), Array.from({ length: 400 }, (_, i) => `row_${i}_${"X".repeat(20)}`).join("\n"));
+  const { tools, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { target: "f_0.txt" });
+  await commands.get("_cognitive_sync").handler("1");
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  writeReceipt(root, 2, { action_id: sub.details.action_id, action: { answer: "v1" }, status: "executed", improved: true, episode_complete: true, run_complete: false, score: 1 });
+  await commands.get("_cognitive_sync").handler("2");
+  // Add an oversized process event (>6000 chars)
+  appendFileSync(join(root, "process-evidence.jsonl"), JSON.stringify({ sequence: 1, actor: "task", type: "probe", payload: "Z".repeat(7000) }) + "\n");
+
+  const results: Record<string, any> = {};
+  let round = 0;
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: (_model: any, request: any) => {
+        round++;
+        if (round === 1) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "l1", name: "list_workspace_files", arguments: { max_entries: 3 } },
+            { type: "toolCall", id: "r1", name: "read_workspace_file", arguments: { path: "big.txt" } },
+            { type: "toolCall", id: "e1", name: "read_process_evidence", arguments: { source: "process", event_type: "eval" } },
+            { type: "toolCall", id: "e2", name: "read_process_evidence", arguments: { source: "process", event_type: "probe", raw: true } },
+          ] }) };
+        }
+        for (const msg of request.messages ?? []) {
+          if (msg.role === "toolResult") results[msg.toolCallId] = msg.content?.[0]?.text ?? "";
+        }
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+        ] }) };
+      },
+    },
+  });
+  const listed = JSON.parse(results.l1);
+  assert.equal(listed.truncated, true);
+  assert.equal(listed.returned, 3);
+  const readBig = JSON.parse(results.r1);
+  assert.equal(readBig.truncated, true);
+  assert.equal(readBig.start_line, 1);
+  assert.ok(readBig.end_line < readBig.lines);
+  assert.ok(readBig.remaining_lines > 0);
+  const zeroMatch = JSON.parse(results.e1);
+  assert.equal(zeroMatch.total, 0);
+  assert.ok(Array.isArray(zeroMatch.available_event_types) && zeroMatch.available_event_types.includes("probe"));
+  const oversized = JSON.parse(results.e2);
+  assert.ok(JSON.stringify(oversized.records[0]).length <= 6000, `single oversized record exceeded 6000 chars: ${JSON.stringify(oversized.records[0]).length}`);
+  assert.equal(oversized.records[0].truncated, true);
+});
+
+test("Loop 2: control_consumptions on input and pin supersession/expiry reasons close the attribution loop", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop2-ctrl-pin-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 2, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const defOrch = await tools.get("reflect_component").execute("o1", {
+    op: "define", kind: "orchestration", name: "topo",
+    body: JSON.stringify({ policy: { controls: { phase: "EXPLORE", verifyBeforeSubmit: true } } }),
+  });
+  assert.equal(Boolean(defOrch.isError), false, JSON.stringify(defOrch));
+
+  // Emit input with host-applied control_consumptions
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+    sequence: 1, type: "input", task: { prompt: "go" },
+    control_consumptions: [{ control: "branch_mode", effective_value: "diverse", changed: true }],
+  }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+
+  // verifyBeforeSubmit blocks unverified submit and records control consumption
+  const blocked = await tools.get("submit_candidate").execute("sb1", { action: { answer: "v1" } });
+  assert.equal(Boolean(blocked.isError), true);
+
+  // Pin an experiment via ADAPT (default TTL aligns with noProgressCooldown=2)
+  writeFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+    sequence: 1, type: "input", task: { prompt: "go" },
+    control_consumptions: [{ control: "branch_mode", effective_value: "diverse", changed: true }],
+  }) + "\n");
+  writeReceipt(root, 2, { status: "unknown", valid: false, summary: "no_submission", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+          decision: "no_change", note: "pin test",
+          next_experiment: { hypothesis: "h1", test: "t1", expected: "e1" },
+        } },
+      ] }) }),
+    },
+  });
+  const pinned1 = JSON.parse(readFileSync(join(root, "pinned-experiment.json"), "utf8"));
+  assert.equal(pinned1.ttl, 2);
+
+  // Two duplicate receipts expire the pin with duplicate_submission_without_new_eval
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  writeReceipt(root, 4, { status: "rejected", duplicate: true, valid: false, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("4");
+  writeInput(root, 5, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("5");
+  writeReceipt(root, 6, { status: "rejected", duplicate: true, valid: false, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("6");
+
+  const outcomes = readFileSync(join(root, "experiment-outcomes.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(outcomes.at(-1).status, "expired");
+  assert.equal(outcomes.at(-1).expiry_reason, "duplicate_submission_without_new_eval");
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(proc.some(e => e.type === "control_consumption" && e.control === "branch_mode" && e.changed_action === true));
+  assert.ok(proc.some(e => e.type === "control_consumption" && e.control === "verifyBeforeSubmit" && e.changed_action === true));
+  assert.ok(proc.some(e => e.type === "experiment_expired" && e.reason === "duplicate_submission_without_new_eval"));
+});
+
+test("Loop 3: maxIdenticalToolRepeats blocks repeated identical polling calls in one unit and resets on next unit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop3-repeat-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, commands } = makeHost({
+    root, workspaceRoot,
+    controlBudgets: { maxIdenticalToolRepeats: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const toolCall = hooks.get("tool_call");
+  const toolStart = hooks.get("tool_execution_start");
+  const toolEnd = hooks.get("tool_execution_end");
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+
+  const runBash = async (cmd: string) => {
+    const callId = Math.random().toString(36);
+    const gate = await toolCall({ toolName: "bash", input: { command: cmd } });
+    if (gate?.block) return gate;
+    await toolStart({ toolName: "bash", toolCallId: callId, args: { command: cmd } });
+    await toolEnd({ toolName: "bash", toolCallId: callId, isError: false, result: {} });
+    return undefined;
+  };
+  assert.equal(await runBash("ls -la"), undefined);
+  assert.equal(await runBash("ls -la"), undefined);
+  const blocked = await runBash("ls -la");
+  assert.equal(blocked?.block, true);
+  assert.match(String(blocked?.reason ?? ""), /repeated_tool_call_circuit_breaker/);
+  // Different command is still allowed
+  assert.equal(await runBash("pwd"), undefined);
+
+  // Next unit resets repeat counters
+  writeReceipt(root, 2, { status: "unknown", valid: false, summary: "no_submission", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  assert.equal(await runBash("ls -la"), undefined);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(proc.some(e => e.type === "repeated_tool_call_blocked" && e.tool === "bash"));
+});
+
+test("Loop 3: duplicate_submission at turn limit unlocks 1 recovery write slot and warns on repeated duplicate blocks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop3-dup-deadlock-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot,
+    submission: {
+      name: "submit_candidate", detailsKey: "candidate",
+      prepareSubmission: async () => ({ ok: true, action: { v: 1 }, artifactSha256: "same-sha" }),
+      getEvaluatedHashes: () => ({ evaluated: { "same-sha": "cand-0" } }),
+    },
+    workspacePolicy: { workspaceRoot, maxToolCallsPerUnit: 1, enableWorkTool: false, enablePythonTool: false },
+  });
+  const toolCall = hooks.get("tool_call");
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  // Exhaust turn limit (1) and both grace write calls (2)
+  assert.equal(await toolCall({ toolName: "bash", input: { command: "echo 1" } }), undefined);
+  assert.equal(await toolCall({ toolName: "edit", input: { path: "x.py" } }), undefined);
+  assert.equal(await toolCall({ toolName: "edit", input: { path: "x.py" } }), undefined);
+  assert.equal((await toolCall({ toolName: "edit", input: { path: "x.py" } }))?.block, true);
+
+  // First duplicate_submission unlocks 1 recovery edit slot
+  const dup1 = await tools.get("submit_candidate").execute("s1", {});
+  assert.equal(Boolean(dup1.isError), true);
+  assert.match(dup1.content[0].text, /recovery write\/edit slot/i);
+  assert.equal(await toolCall({ toolName: "edit", input: { path: "x.py" } }), undefined);
+
+  // Second duplicate_submission warns with duplicate_breaker
+  const dup2 = await tools.get("submit_candidate").execute("s2", {});
+  assert.equal(Boolean(dup2.isError), true);
+  assert.match(dup2.content[0].text, /duplicate_breaker/);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const dupEvents = proc.filter(e => e.type === "duplicate_submission_blocked");
+  assert.equal(dupEvents.length, 2);
+  assert.equal(dupEvents[0].attempt, 1);
+  assert.equal(dupEvents[1].attempt, 2);
+});
+
+test("Loop 3: strategy dossier surfaces active_workflow, available_subagents, method_priors, and domain_strategy_brief", async () => {
+  const { buildCompactDossier } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
+  const output = buildCompactDossier({
+    passTrack: "strategy_l4_l5",
+    passSignals: ["no_progress"],
+    boundary: { sequence: 10, task: { prompt: "general task" }, receipt: { valid: true, score: 5 }, cadenceSnapshot: { review_boundary: 5 }, policy: { adapt_rounds: 3 } },
+    brief: {
+      budget_facts: { iteration: 5, iterations: 20 },
+      domain_strategy_brief: { bottleneck: "unverified_assumption", open_tracks: 2 },
+    },
+    system: {
+      store: {
+        list: () => [
+          { kind: "subagent", name: "ablation_checker", version: 1, status: "active", summary: "Run isolated hypothesis checks" },
+          { kind: "skill", name: "method_loop", version: 1, layer: "L4", status: "active", when: "no_progress >= 2", summary: "Default planning method" },
+        ],
+      },
+      activeWorkflow: () => ({ name: "default", version: 0, isDefault: true }),
+      control: { getControls: () => ({}) },
+      componentAttribution: () => [],
+      continuity: { snapshot: () => ({}) },
+      trials: { all: () => [] },
+    },
+    evidence: { component_versions: [] },
+    reviews: [],
+    checks: [],
+    processEvents: [],
+    findings: [],
+    activePolicy: undefined,
+    activeDeclaredControls: undefined,
+    unitMetaByIndex: new Map(),
+    unitMetaByUnit: new Map(),
+    unitToolSummary: { calls: 0, by_tool: [], task_tool_wall_s: 0, unknown_duration_tools: 0 },
+    lastEvalElapsed: 1,
+    diagnostics: {},
+    historyEvents: [],
+    lastTaskSequence: 9,
+    roleOf: () => undefined,
+    maxToolCallsPerUnit: 12,
+    effectiveMaxToolCalls: () => 12,
+    localOkOfficialFailedCount: 0,
+    workspacePolicy: undefined,
+    workspaceRoot: undefined,
+    listWorkspaceFiles: () => [],
+    wiredControlKeys: ["phase", "unitTurnBudget"],
+    records: () => [],
+    root: tmpdir(),
+  });
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.domain_strategy_brief?.bottleneck, "unverified_assumption");
+  assert.deepEqual(parsed.control_surface?.active_workflow, { name: "default", version: 0, is_default: true });
+  assert.equal(parsed.l4_and_continuity?.available_subagents?.[0]?.id, "subagent/ablation_checker@v1");
+  assert.equal(parsed.l4_and_continuity?.method_priors?.[0]?.id, "skill/method_loop@v1");
+});
+
+test("Loop 4: intra-episode tool fold archives output and read_folded_output recovers it paginated (rejects traversal)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop4-fold-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot,
+    intraEpisodeToolFold: { enabled: true, keepRecent: 1, minChars: 400, batchChars: 400 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const fullPayload = "HEAD_MARKER_" + "M".repeat(2200) + "_TAIL_MARKER";
+  const contextHook = hooks.get("context");
+  const out = await contextHook({
+    messages: [
+      { role: "toolResult", toolCallId: "tc-1", toolName: "bash", content: [{ type: "text", text: fullPayload }] },
+      { role: "toolResult", toolCallId: "tc-2", toolName: "bash", content: [{ type: "text", text: "recent" }] },
+    ],
+  });
+  const foldedText = out.messages[0].content[0].text as string;
+  const refMatch = /ref=([a-zA-Z0-9_-]+)/.exec(foldedText);
+  assert.ok(refMatch, `expected ref= in folded text: ${foldedText}`);
+  const ref = refMatch[1];
+
+  const reader = tools.get("read_folded_output");
+  assert.ok(reader, "read_folded_output must be registered for TASK");
+  const p1 = JSON.parse((await reader.execute("rf1", { ref, offset: 0, max_chars: 1000 })).content[0].text);
+  const p2 = JSON.parse((await reader.execute("rf2", { ref, offset: 1000, max_chars: 1000 })).content[0].text);
+  const p3 = JSON.parse((await reader.execute("rf3", { ref, offset: 2000, max_chars: 1000 })).content[0].text);
+  assert.equal(p1.content + p2.content + p3.content, fullPayload);
+  assert.equal(p3.truncated, false);
+  assert.equal(p3.next_offset, null);
+
+  // Path traversal rejected
+  const bad = await reader.execute("rf-bad", { ref: "../secret" });
+  assert.equal(Boolean(bad.isError), true);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const foldEv = proc.find(e => e.type === "intra_episode_tool_fold");
+  assert.ok(foldEv, "missing intra_episode_tool_fold");
+  assert.ok(Array.isArray(foldEv.refs) && foldEv.refs.includes(ref));
+  assert.ok(foldEv.unit_id !== undefined, "process-evidence must carry explicit unit_id");
+});
+
+test("Loop 4: bash 50KB temp spill log is archived and review error_detail + unit_id are preserved", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-loop4-spill-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const spillFile = join(root, "pi-bash-fake-spill.log");
+  writeFileSync(spillFile, "SPILL_START_" + "S".repeat(1200) + "_SPILL_END", "utf8");
+  const { tools, hooks, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+
+  const toolResultHook = hooks.get("tool_result");
+  const patched = await toolResultHook({
+    toolName: "bash", toolCallId: "spill-call-1",
+    content: [{ type: "text", text: `[Showing lines 1-10 (50.0KB limit). Full output: ${spillFile}]` }],
+  });
+  const archivedNote = patched?.content?.map((p: any) => p.text).join("\n") ?? "";
+  const refMatch = /ref=([a-zA-Z0-9_-]+)/.exec(archivedNote);
+  assert.ok(refMatch, `expected archived ref note, got: ${archivedNote}`);
+  const recovered = JSON.parse((await tools.get("read_folded_output").execute("rfs", { ref: refMatch[1], offset: 0, max_chars: 4000 })).content[0].text);
+  assert.match(recovered.content, /^SPILL_START_.*_SPILL_END$/);
+
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { answer: "v1" } });
+  writeReceipt(root, 2, { action_id: sub.details.action_id, action: { answer: "v1" }, status: "executed", improved: true, episode_complete: true, run_complete: false, score: 1 });
+  await commands.get("_cognitive_sync").handler("2");
+
+  // Force an ADAPT provider error and verify evolution-reviews.jsonl saves error_detail and unit_id
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ stopReason: "error", errorMessage: "upstream_502_boom", usage: {}, content: [] }) }),
+    },
+  });
+  const reviews = readFileSync(join(root, "evolution-reviews.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const lastRev = reviews.at(-1);
+  assert.equal(lastRev.termination_reason, "error");
+  assert.match(String(lastRev.error_detail ?? ""), /upstream_502_boom/);
+  assert.ok(lastRev.unit_id !== undefined, "evolution-reviews.jsonl must carry unit_id");
+});

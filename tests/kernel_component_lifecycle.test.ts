@@ -189,3 +189,34 @@ test("Slice 6: componentAttribution tracks reads, invocations, action_producing,
   assert.equal(oRow?.action_producing, 1);
   assert.equal(oRow?.used_automatic, 2);
 });
+
+test("Loop 2: componentAttribution isolates score_delta and outcomes_after per component version window", async () => {
+  const run = core.createSelfEvolutionSystem({ adapter: scoredAdapter({ 1: 10, 2: 12, 3: 20 }),
+    runDir: mkdtempSync(join(tmpdir(), "lifecycle-version-window-")) });
+  run.close(1); // baseline score 10
+  const v1 = await run.publish({ kind: "orchestration", name: "ctrl", body: '{"policy":{"controls":{"phase":"EXPLORE"}}}', scope: "run", legacyOrchestration: true });
+  run.append([{ unitId: 2, actor: "task", kind: "receipt", provenance: "host", payload: { component: v1, control_consumption: true, changed_action: true } }]);
+  run.close(2); // v1 active -> score 12 (+2)
+
+  const v2 = await run.publish({ kind: "orchestration", name: "ctrl", body: '{"policy":{"controls":{"phase":"EXPLOIT"}}}', scope: "run", legacyOrchestration: true });
+  run.append([{ unitId: 3, actor: "task", kind: "receipt", provenance: "host", payload: { component: v2, control_consumption: true, changed_action: true } }]);
+  run.close(3); // v2 active -> score 20 (+8 over v1's 12)
+
+  const v3 = await run.publish({ kind: "orchestration", name: "ctrl", body: '{"policy":{"controls":{"phase":"VERIFY"}}}', scope: "run", legacyOrchestration: true });
+  run.append([{ unitId: 4, actor: "task", kind: "component_exposure", payload: { component: v3 } }]);
+  // No outcome settled after v3 yet
+
+  const rows = new Map(run.componentAttribution(10).map(r => [r.ref, r]));
+  const r1 = rows.get(`orchestration/ctrl@v${v1.version}`);
+  const r2 = rows.get(`orchestration/ctrl@v${v2.version}`);
+  const r3 = rows.get(`orchestration/ctrl@v${v3.version}`);
+  assert.equal(r1?.outcomes_after, 1);
+  assert.equal(r1?.score_delta, 2);
+  assert.equal(r1?.score_last, 12);
+  assert.equal(r2?.outcomes_after, 1);
+  assert.equal(r2?.baseline_score, 12);
+  assert.equal(r2?.score_delta, 8);
+  assert.equal(r2?.score_last, 20);
+  assert.equal(r3?.outcomes_after, 0);
+  assert.equal(r3?.score_delta, null);
+});
