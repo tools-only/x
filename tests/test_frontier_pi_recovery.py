@@ -1546,4 +1546,128 @@ def test_dir2_state_snapshot_recent_score_deltas_and_review_mode(tmp_path, monke
     assert snap["run_health"]["timeout_invalids"] == 1
     assert snap["recent_score_deltas"][-1]["abs_delta"] == 25.0
     assert snap["recent_score_deltas"][-1]["rel_delta"] == 0.25
+    assert snap["recent_trajectory_stats"]["window"] == 3
+    assert snap["recent_trajectory_stats"]["distinct_scores"] == 2
+    assert snap["recent_trajectory_stats"]["score_span"] == 25.0
+
+
+def test_phase3_complete_adapt_native_turn_flow(tmp_path):
+    out = tmp_path / "out"
+    state_dir = out / "harness_pi"
+    state_dir.mkdir(parents=True)
+    calls: list[tuple[str, str]] = []
+
+    class _NativeKernel:
+        def send(self, command: str, **kwargs: Any) -> dict[str, Any]:
+            msg = str(kwargs.get("message") or "")
+            calls.append((command, msg[:40]))
+            if msg.startswith("/_cognitive_adapt_begin"):
+                (state_dir / "adapt-begin.json").write_text(
+                    json.dumps({"ok": True, "sequence": 4, "prompt_message": '{"reflect_track":"unified"}'}),
+                    encoding="utf-8",
+                )
+            elif msg.startswith("/_cognitive_adapt_end"):
+                (state_dir / "evolution-latest.json").write_text(
+                    json.dumps({
+                        "sequence": 4,
+                        "decision": "evolved",
+                        "termination_reason": "explicit_finish",
+                        "mode": "native_turn",
+                        "mutations": ["reflect_component"],
+                        "changed_components": [{"kind": "tool", "name": "helper_t", "version": 1}],
+                    }),
+                    encoding="utf-8",
+                )
+                (state_dir / "adapt-ack.json").write_text(
+                    json.dumps({"ok": True, "decision": "evolved", "controls": {}}),
+                    encoding="utf-8",
+                )
+            return {"ok": True}
+
+        def wait_for_agent_events(self, **kwargs: Any) -> list[dict[str, Any]]:
+            assert kwargs.get("stop_after_progress_tools") == {"finish_evolution"}
+            calls.append(("wait_for_agent_events", ""))
+            return [{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}}]
+
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.output_dir = out
+    res = algo._complete_adapt(
+        _NativeKernel(),
+        {"sequence": 4, "adapt_mode": "native_turn", "adapt_timeout_seconds": 60.0},
+        iteration=2,
+        wait_budget=180.0,
+    )
+    assert res["decision"] == "evolved"
+    assert res["termination_reason"] == "explicit_finish"
+    assert [c[0] for c in calls] == ["prompt", "prompt", "wait_for_agent_events", "prompt"]
+    assert calls[0][1].startswith("/_cognitive_adapt_begin")
+    assert calls[1][1].startswith('{"reflect_track":"unified"}')
+    assert calls[3][1].startswith("/_cognitive_adapt_end")
+
+
+def test_route_a_public_breakdown_values_everywhere(tmp_path):
+    # Scalar metrics (excluding meta/sensitive keys) preserved on BOTH valid and invalid evals.
+    raw = {
+        "metrics": {
+            "combined_score": 126.0,
+            "valid": False,
+            "elapsed_s": 4.2,
+            "time_score": 2.058,
+            "max_voltage": 4.251,
+            "traceback_count": 999,
+        },
+        "artifacts": {"constraint_margin": -0.001, "stdout": "ignored"},
+    }
+    from types import SimpleNamespace
+    raw_obj = SimpleNamespace(metrics=raw["metrics"], artifacts=raw["artifacts"])
+    pb = pi_algorithm._extract_public_breakdown(raw_obj, raw_obj.metrics)
+    assert pb == {"time_score": 2.058, "max_voltage": 4.251, "artifacts": {"constraint_margin": -0.001}}
+
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    class _Task:
+        def evaluate_program(self, _path):
+            return raw_obj
+    cand = tmp_path / "cand.py"
+    cand.write_text("x = 1\n", encoding="utf-8")
+    algo._eval_timeout_seconds = lambda: 60.0
+    ev = algo._evaluate(_Task(), cand)
+    assert ev["valid"] is False
+    assert ev["public_breakdown"]["max_voltage"] == 4.251
+    assert ev["public_breakdown"]["artifacts"]["constraint_margin"] == -0.001
+
+    receipt = algo._receipt_for(ev, "deadbeef", iteration=2, no_progress_streak=1)
+    assert receipt["public_breakdown"]["time_score"] == 2.058
+
+    # _prompt_text includes actual public_breakdown values (not just keys).
+    class _FakeTracker:
+        def status(self):
+            return {"best_score": 126.0, "no_progress_streak": 1, "evaluated": 2}
+    algo._host_hardware_facts = lambda: {}
+    prompt = algo._prompt_text(
+        "optimize", "solver.py", _FakeTracker(), {"candidate": "initial"},
+        {"iteration": 2, "valid": True, "score": 126.0, "public_breakdown": pb, "metrics": {"elapsed_s": 1.2}},
+        2, 10,
+    )
+    assert '"public_breakdown":' in prompt
+    assert "4.251" in prompt and "2.058" in prompt
+
+    # _write_state_snapshot emits last_eval.public_breakdown and best_public_breakdown.
+    state_file = tmp_path / "state.json"
+    ws = tmp_path / "ws"
+    arch = tmp_path / "arch"
+    ws.mkdir()
+    arch.mkdir()
+    (ws / "solver.py").write_text("x = 1\n", encoding="utf-8")
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="solver.py", archive_dir=arch,
+        staged_files=[], tracker=_FakeTracker(), parent={}, history_row=None,
+        history_rows=[
+            {"iteration": 1, "valid": True, "score": 126.0, "public_breakdown": {"time_score": 2.1, "max_voltage": 4.24}, "metrics": {"elapsed_s": 1.0}},
+            {"iteration": 2, "valid": True, "score": 120.0, "public_breakdown": {"time_score": 1.8, "max_voltage": 4.20}, "metrics": {"elapsed_s": 1.0}},
+        ],
+        iteration=2, iterations=10,
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    assert snap["last_eval"]["public_breakdown"] == {"time_score": 1.8, "max_voltage": 4.20}
+    assert snap["best_public_breakdown"] == {"time_score": 2.1, "max_voltage": 4.24}
 

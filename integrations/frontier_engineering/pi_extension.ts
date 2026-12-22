@@ -296,6 +296,11 @@ export class FrontierPiAdapter implements DomainAdapter {
       ...(state.run_health && typeof state.run_health === "object" ? { run_health: state.run_health } : {}),
       ...(state.official_eval_budget && typeof state.official_eval_budget === "object" ? { official_eval_budget: state.official_eval_budget } : {}),
       ...(Array.isArray(state.recent_score_deltas) && state.recent_score_deltas.length ? { recent_score_deltas: state.recent_score_deltas.slice(-5) } : {}),
+      ...(state.recent_trajectory_stats && typeof state.recent_trajectory_stats === "object" ? { recent_trajectory_stats: state.recent_trajectory_stats } : {}),
+      ...(state.last_eval && typeof state.last_eval === "object" && state.last_eval.public_breakdown && typeof state.last_eval.public_breakdown === "object" && Object.keys(state.last_eval.public_breakdown).length
+        ? { latest_public_breakdown: state.last_eval.public_breakdown } : {}),
+      ...(state.best_public_breakdown && typeof state.best_public_breakdown === "object" && Object.keys(state.best_public_breakdown).length
+        ? { best_public_breakdown: state.best_public_breakdown } : {}),
       ...(track !== "unified" && Array.isArray(state.task_demands) && state.task_demands.length ? { task_demands: state.task_demands.slice(0, 6) } : {}),
     };
     if ((track === "engineering_l1_l3" || track === "unified") && state.artifact_digest && typeof state.artifact_digest === "object") {
@@ -445,15 +450,20 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
   // extension, so wrapping installPiHost's `pi` would miss the command
   // handler; register the bridge directly on the real API instead.
   const full = config.evolution_arm !== "fixed";
-  const wrappedPi = { ...pi } as ExtensionAPI;
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<unknown> | unknown }>();
   const originalRegister = pi.registerCommand?.bind(pi);
-  if (originalRegister) {
-    wrappedPi.registerCommand = ((name: string, command: { handler: (args: string, ctx: unknown) => Promise<unknown> | unknown }) => {
-      commands.set(name, command);
-      return originalRegister(name, command);
-    }) as typeof pi.registerCommand;
-  }
+  const wrappedPi = new Proxy(pi, {
+    get(target, prop, receiver) {
+      if (prop === "registerCommand" && originalRegister) {
+        return (name: string, command: { handler: (args: string, ctx: unknown) => Promise<unknown> | unknown }) => {
+          commands.set(name, command);
+          return originalRegister(name, command);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ExtensionAPI;
   const readLatestConfig = (): FrontierPiConfig => {
     const configPath = process.env.FRONTIER_PI_CONFIG;
     if (!configPath || !existsSync(configPath)) return config;
@@ -599,13 +609,22 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         const inner = commands.get(name);
         if (!inner) throw Error(`unknown cognitive command: ${name}`);
         await inner.handler(String(rawArgs ?? ""), ctx);
-        const path = resolve(config.root, file === "adapt" ? "adapt-ack.json" : `sync-${String(rawArgs ?? "").trim()}.json`);
+        const path = resolve(
+          config.root,
+          file === "adapt" || file === "adapt_end"
+            ? "adapt-ack.json"
+            : file === "adapt_begin"
+              ? "adapt-begin.json"
+              : `sync-${String(rawArgs ?? "").trim()}.json`,
+        );
         return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { ok: true };
       },
     });
   };
   registerWrapper("_cognitive_sync", "sync");
   registerWrapper("_cognitive_adapt", "adapt");
+  registerWrapper("_cognitive_adapt_begin", "adapt_begin");
+  registerWrapper("_cognitive_adapt_end", "adapt_end");
   return;
 }
 

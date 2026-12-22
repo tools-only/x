@@ -444,6 +444,9 @@ export function buildCompactDossier(input: Record<string, any>): string {
       eval_timeout_s: typeof budget.eval_timeout_s === "number" && Number.isFinite(budget.eval_timeout_s) ? budget.eval_timeout_s : null,
       recent_abs_deltas: recentDeltasRaw.slice(-5).map(d => (typeof d?.abs_delta === "number" ? d.abs_delta : null)),
       recent_rel_deltas: recentDeltasRaw.slice(-5).map(d => (typeof d?.rel_delta === "number" ? d.rel_delta : null)),
+      recent_distinct_scores: Number((brief?.recent_trajectory_stats as Record<string, any> | undefined)?.distinct_scores ?? 0),
+      recent_score_span: Number((brief?.recent_trajectory_stats as Record<string, any> | undefined)?.score_span ?? 0),
+      recent_median_diff_lines: Number((brief?.recent_trajectory_stats as Record<string, any> | undefined)?.median_diff_lines ?? 0),
     },
     trials: {
       active_with_predicate: allTrials.filter(t => t.status === "trial" && Boolean(t.predicate)).length,
@@ -519,6 +522,24 @@ export function buildCompactDossier(input: Record<string, any>): string {
       const sha = typeof receipt.sha256 === "string" ? receipt.sha256 : undefined;
       const diff = receipt.diff_added !== undefined || receipt.diff_removed !== undefined
         ? `${receipt.diff_added ?? 0}/-${receipt.diff_removed ?? 0}` : undefined;
+      const compactBreakdown = (raw: unknown, maxChars = 600): Record<string, unknown> | undefined => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+        const entries = Object.entries(raw as Record<string, unknown>);
+        if (!entries.length) return undefined;
+        const out: Record<string, unknown> = {};
+        let used = 0;
+        for (const [k, v] of entries) {
+          const piece = JSON.stringify({ [k]: v });
+          if (Object.keys(out).length > 0 && used + piece.length > maxChars) {
+            out.truncated = true;
+            break;
+          }
+          if (typeof v === "string") out[k] = clip(v, 80);
+          else out[k] = v;
+          used += piece.length;
+        }
+        return Object.keys(out).length ? out : undefined;
+      };
       const rawDiagnostic = String(receipt.error ?? receipt.diagnostic ?? receipt.failure ?? receipt.message ?? metrics.error ?? "");
       return omitEmpty({
         iter: receiptIter,
@@ -531,6 +552,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         eval_s: lastEvalElapsed,
         code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
         diff,
+        public_breakdown: compactBreakdown(receipt.public_breakdown ?? brief?.latest_public_breakdown, 600),
         hypothesis: receipt.hypothesis ?? task?.hypothesis,
         diagnostic: clip(rawDiagnostic, 400),
         ...(rawDiagnostic.length > 400 ? {
@@ -676,6 +698,24 @@ export function buildCompactDossier(input: Record<string, any>): string {
         evidence_and_noise: topology.evidence_and_noise,
         plateau_active: topology.plateau_active,
         plateau_suppressed_by: topology.plateau_suppressed_by,
+        best_public_breakdown: (() => {
+          const raw = brief?.best_public_breakdown;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+          const entries = Object.entries(raw as Record<string, unknown>);
+          if (!entries.length) return undefined;
+          const out: Record<string, unknown> = {};
+          let used = 0;
+          for (const [k, v] of entries) {
+            const piece = JSON.stringify({ [k]: v });
+            if (Object.keys(out).length > 0 && used + piece.length > 600) {
+              out.truncated = true;
+              break;
+            }
+            out[k] = typeof v === "string" ? clip(v, 80) : v;
+            used += piece.length;
+          }
+          return Object.keys(out).length ? out : undefined;
+        })(),
       }),
       control_surface: omitEmpty({
         wired_keys: input.wiredControlKeys,

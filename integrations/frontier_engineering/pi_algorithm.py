@@ -321,23 +321,36 @@ def _extract_public_breakdown(raw: Any, metrics: dict[str, Any]) -> dict[str, An
         return None
 
     if isinstance(metrics, dict):
+        _excluded_meta = (
+            "elapsed_s", "noise", "saturation", "valid",
+            "combined_score", "score", "relative_score",
+            "baseline_score", "baseline", "failure_kind", "timed_out",
+        )
         for key, value in metrics.items():
-            if key in ("elapsed_s", "noise", "saturation", "valid"):
+            ks = str(key)
+            if ks in _excluded_meta or any(tok in ks.lower() for tok in _PUBLIC_BREAKDOWN_SENSITIVE):
                 continue
             if isinstance(value, (dict, list, tuple)):
                 cv = _clean(value)
                 if cv:
-                    out[str(key)] = cv
-    if isinstance(raw, dict) and isinstance(raw.get("artifacts"), dict):
+                    out[ks] = cv
+            elif isinstance(value, bool):
+                out[ks] = value
+            elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+                out[ks] = value
+    raw_artifacts = raw.get("artifacts") if isinstance(raw, dict) else getattr(raw, "artifacts", None)
+    if isinstance(raw_artifacts, dict):
         artifacts: dict[str, Any] = {}
-        for key, value in raw["artifacts"].items():
+        for key, value in raw_artifacts.items():
             if any(tok in str(key).lower() for tok in _PUBLIC_BREAKDOWN_SENSITIVE):
                 continue
             if isinstance(value, (dict, list, tuple)):
                 cv = _clean(value)
                 if cv:
                     artifacts[str(key)] = cv
-            elif isinstance(value, (bool, int, float)):
+            elif isinstance(value, bool):
+                artifacts[str(key)] = value
+            elif isinstance(value, (int, float)) and math.isfinite(float(value)):
                 artifacts[str(key)] = value
         if artifacts:
             out["artifacts"] = artifacts
@@ -708,18 +721,85 @@ class CognitivePiAlgorithm(Algorithm):
                 pass
         return response
 
-    def _complete_adapt(self, kernel: Any, sync_out: dict[str, Any], iteration: int) -> dict[str, Any]:
+    def _complete_adapt(self, kernel: Any, sync_out: dict[str, Any], iteration: int,
+                        *, wait_budget: float | None = None) -> dict[str, Any]:
         """Run the host's model-driven ADAPT review for a pending episode.
 
-        Invokes the ``_cognitive_adapt`` extension command through Pi RPC; the
-        host runs ADAPT against the same model (tools include
-        ``finish_evolution``), publishes any revised components and writes
-        ``evolution-latest.json`` / ``adapt-ack.json``.  The review is recorded
-        as a history row so later prompts and artifacts see it.
+        In ``native_turn`` mode (default when Pi supports ``setActiveTools``),
+        drives ADAPT through the exact same Pi agent turn mechanism as Task
+        turns (``_cognitive_adapt_begin`` -> ``prompt`` / ``wait_for_agent_events``
+        -> ``_cognitive_adapt_end``) so ADAPT natively reuses ``codemode``,
+        ``read``/``bash``, managed async jobs, context folding, and the unit
+        tool budget. Falls back to the ``_cognitive_adapt`` RPC command for
+        dual-pass reviews and legacy/mock kernels.
         """
         base_timeout = float(sync_out.get("adapt_timeout_seconds") or 120.0)
         timeout = (base_timeout * 2.0 + 15.0) if sync_out.get("extra_strategy_pass") else (base_timeout + 10.0)
-        ack = self._adapt(kernel, timeout)
+        state_dir = self._state_dir()
+        ack: dict[str, Any]
+        if (
+            sync_out.get("adapt_mode") == "native_turn"
+            and not sync_out.get("extra_strategy_pass")
+            and hasattr(kernel, "wait_for_agent_events")
+        ):
+            begin_path = state_dir / "adapt-begin.json"
+            ack_path = state_dir / "adapt-ack.json"
+            for p in (begin_path, ack_path):
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            begin_resp = self._command(kernel, "_cognitive_adapt_begin", "", timeout=30.0)
+            begin_data: dict[str, Any] = {}
+            if begin_path.exists():
+                try:
+                    begin_data = json.loads(begin_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    begin_data = {}
+            elif isinstance(begin_resp, dict):
+                begin_data = begin_resp
+            if begin_data.get("ok") and begin_data.get("prompt_message"):
+                end_meta: dict[str, Any] = {}
+                turn_timeout = float(wait_budget) if (wait_budget is not None and math.isfinite(wait_budget)) else max(base_timeout, 300.0)
+                turn_timeout = max(30.0, turn_timeout)
+                try:
+                    kernel.send("prompt", message=str(begin_data["prompt_message"]), response_timeout=60.0)
+                    turn_events = kernel.wait_for_agent_events(
+                        timeout=turn_timeout,
+                        watchdog=None,
+                        stop_after_progress_tools={"finish_evolution"},
+                    )
+                    last_text = ""
+                    for ev in reversed(turn_events):
+                        msg = ev.get("message") if isinstance(ev, dict) else None
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            parts = msg.get("content")
+                            if isinstance(parts, list):
+                                txt = " ".join(str(part.get("text") or "") for part in parts if isinstance(part, dict) and part.get("type") == "text").strip()
+                                if txt:
+                                    last_text = txt[:500]
+                                    break
+                    if last_text:
+                        end_meta["assistant_text"] = last_text
+                except TimeoutError as exc:
+                    end_meta["timed_out"] = True
+                    end_meta["error"] = str(exc)[:500]
+                except Exception as exc:  # noqa: BLE001 - ensure _cognitive_adapt_end always runs
+                    end_meta["error"] = str(exc)[:500]
+                finally:
+                    end_resp = self._command(kernel, "_cognitive_adapt_end", json.dumps(end_meta), timeout=30.0)
+                if ack_path.exists():
+                    try:
+                        ack = json.loads(ack_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        ack = end_resp if isinstance(end_resp, dict) else {}
+                else:
+                    ack = end_resp if isinstance(end_resp, dict) else {}
+            else:
+                ack = self._adapt(kernel, timeout)
+        else:
+            ack = self._adapt(kernel, timeout)
         review: dict[str, Any] = {}
         latest = self._state_dir() / "evolution-latest.json"
         if latest.exists():
@@ -873,6 +953,9 @@ class CognitivePiAlgorithm(Algorithm):
         for extra_key in ("sha256", "code_bytes", "diff_added", "diff_removed"):
             if history_row.get(extra_key) is not None:
                 out[extra_key] = history_row[extra_key]
+        pb = history_row.get("public_breakdown")
+        if isinstance(pb, dict) and pb:
+            out["public_breakdown"] = pb
         return out
 
     @staticmethod
@@ -1718,6 +1801,43 @@ class CognitivePiAlgorithm(Algorithm):
                 })
                 prev_valid_score = fsc
         snapshot["recent_score_deltas"] = valid_delta_rows[-5:]
+        recent_rows = rows[-5:]
+        recent_valid_scores = [
+            float(r["score"]) for r in recent_rows
+            if r.get("valid") is True and isinstance(r.get("score"), (int, float))
+            and not isinstance(r.get("score"), bool) and math.isfinite(float(r["score"]))
+        ]
+        recent_diff_lines = sorted(
+            int(r.get("diff_added") or 0) + int(r.get("diff_removed") or 0)
+            for r in recent_rows
+            if isinstance(r.get("diff_added"), (int, float)) or isinstance(r.get("diff_removed"), (int, float))
+        )
+        if recent_diff_lines:
+            mid = len(recent_diff_lines) // 2
+            median_diff = (
+                recent_diff_lines[mid] if len(recent_diff_lines) % 2 == 1
+                else round((recent_diff_lines[mid - 1] + recent_diff_lines[mid]) / 2.0, 2)
+            )
+        else:
+            median_diff = 0
+        snapshot["recent_trajectory_stats"] = {
+            "window": len(recent_rows),
+            "distinct_scores": len(set(recent_valid_scores)),
+            "score_span": round(max(recent_valid_scores) - min(recent_valid_scores), 6) if len(recent_valid_scores) >= 2 else 0.0,
+            "median_diff_lines": median_diff,
+        }
+        best_pb_row = None
+        best_pb_score = None
+        for row in eval_rows:
+            if row.get("valid") is not True or not isinstance(row.get("public_breakdown"), dict) or not row.get("public_breakdown"):
+                continue
+            sc = row.get("relative_score", row.get("score"))
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc)):
+                if best_pb_score is None or float(sc) > best_pb_score:
+                    best_pb_score = float(sc)
+                    best_pb_row = row
+        if best_pb_row is not None:
+            snapshot["best_public_breakdown"] = best_pb_row["public_breakdown"]
         snapshot["edit_mix"] = self._edit_mix_summary(solutions)
         radar_frontier = self._radar_frontier(solutions, history_rows, eval_timeout)
         active_pin = parent.get("review_pin_ref") if isinstance(parent, dict) and parent.get("review_pin_ref") else None
@@ -1828,8 +1948,17 @@ class CognitivePiAlgorithm(Algorithm):
                 compact_prev["host_load"] = [load.get("load_1m_before"), load.get("load_1m_after")]
             pb = eval_summary.get("public_breakdown")
             if isinstance(pb, dict) and pb:
-                compact_prev["public_breakdown_keys"] = sorted(str(k) for k in pb.keys())[:8]
-            parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:520])
+                pb_compact: dict[str, Any] = {}
+                pb_chars = 0
+                for k, v in pb.items():
+                    piece = json.dumps({str(k): v}, ensure_ascii=False, default=str)
+                    if pb_compact and pb_chars + len(piece) > 550:
+                        pb_compact["truncated"] = True
+                        break
+                    pb_compact[str(k)] = v
+                    pb_chars += len(piece)
+                compact_prev["public_breakdown"] = pb_compact
+            parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
         facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.note_need(summary, scope='engineering')")
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
@@ -2022,10 +2151,9 @@ class CognitivePiAlgorithm(Algorithm):
                 "metrics": {**metrics, "elapsed_s": elapsed, **({"failure_kind": failure_kind, "timed_out": is_timeout} if failure_kind is not None else {})},
                 "eval_host_load": eval_host_load,
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
-        if valid:
-            breakdown = _extract_public_breakdown(raw, metrics)
-            if breakdown is not None:
-                result["public_breakdown"] = breakdown
+        breakdown = _extract_public_breakdown(raw, metrics)
+        if breakdown is not None:
+            result["public_breakdown"] = breakdown
         return result
 
     def _receipt_for(self, entry: dict[str, Any], sha256: str, iteration: int | None = None,
@@ -2055,7 +2183,7 @@ class CognitivePiAlgorithm(Algorithm):
             receipt["no_progress_streak"] = int(no_progress_streak)
         if iteration is not None:
             receipt["iteration"] = iteration
-        for extra_key in ("code_bytes", "diff_added", "diff_removed", "failure_kind", "timed_out"):
+        for extra_key in ("code_bytes", "diff_added", "diff_removed", "failure_kind", "timed_out", "public_breakdown"):
             val = entry.get(extra_key)
             if val is None and extra_key in ("failure_kind", "timed_out"):
                 val = (entry.get("metrics") or {}).get(extra_key)
@@ -2226,7 +2354,10 @@ class CognitivePiAlgorithm(Algorithm):
 
             def complete_adapt(sync_out: dict[str, Any]) -> None:
                 refresh_snapshot()
-                apply_controls(self._complete_adapt(kernel, sync_out, iteration))
+                apply_controls(self._complete_adapt(
+                    kernel, sync_out, iteration,
+                    wait_budget=_remaining_turn_budget(wall_limit, started),
+                ))
 
             def launch() -> Any:
                 nonlocal kernel, isolated

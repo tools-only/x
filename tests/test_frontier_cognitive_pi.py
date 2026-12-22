@@ -870,6 +870,10 @@ def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
     assert reviews[0]["decision"] == "evolved", f"maxRounds=6 must let 3-round ADAPT finish cleanly: {reviews[0]}"
     assert all(r.get("reflect_track") == "unified" and isinstance(r.get("trigger_signals"), list) for r in reviews)
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
+    adapt_tools = _tool_names(adapt_reqs[0])
+    assert "codemode" in adapt_tools, f"native ADAPT on Pi 1.10 must include codemode: {adapt_tools}"
+    assert "read" in adapt_tools and "bash" in adapt_tools and "reflect_component" in adapt_tools, adapt_tools
+    assert "write" not in adapt_tools and "edit" not in adapt_tools and "submit_candidate" not in adapt_tools, adapt_tools
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
     for field in ("trigger_signals", "reflect_track", "kernel_cadence"):
         assert field in adapt_blob, f"ADAPT request missing {field}"

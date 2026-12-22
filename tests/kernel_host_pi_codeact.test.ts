@@ -1531,9 +1531,13 @@ test("host_pi mirrors harness_ctx.py without inflating L1 tool count, injects ca
 
   // harness_ctx.py mirrored eagerly at init, even with 0 L1 tools published.
   assert.ok(existsSync(join(exportDir, "harness_ctx.py")));
-  // Seed a long active memory to verify compactMemoryInlineMaxChars truncation.
+  // Seed a long verified memory (with check:tool) to verify compactMemoryInlineMaxChars truncation,
+  // plus an unverified plain-text memory to verify epistemic tiering keeps it on-demand.
   await host.tools.get("reflect_component").execute("m1", {
-    op: "define", kind: "memory", name: "long_note", body: "M".repeat(500), summary: "long note",
+    op: "define", kind: "memory", name: "long_note", body: "check:tool:noop_chk\n" + "M".repeat(500), summary: "long note",
+  });
+  await host.tools.get("reflect_component").execute("m2", {
+    op: "define", kind: "memory", name: "unverified_claim", body: "UNVERIFIED_BODY_TOKEN local boundary looks flat", summary: "unverified note",
   });
   const started = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
   const prompt = String(started.systemPrompt);
@@ -1546,6 +1550,9 @@ test("host_pi mirrors harness_ctx.py without inflating L1 tool count, injects ca
   assert.match(expectedCard, /work\/inc_eval\.py/);
   assert.match(expectedCard, /refuted:/);
   assert.ok(!prompt.includes("M".repeat(300)), "memory body should be truncated by compactMemoryInlineMaxChars");
+  assert.ok(prompt.includes("MEMORY long_note"), "verified memory with check:tool must inject inline");
+  assert.ok(!prompt.includes("UNVERIFIED_BODY_TOKEN"), "unverified plain-text memory must not inject inline");
+  assert.match(prompt, /memory\/unverified_claim@v1 \[on-demand: read_component, unverified\]/);
 
   // Trigger ADAPT and verify task_experiments is surfaced and harness_ctx is excluded from harness_tools.
   for (let u = 1; u <= 2; u++) {
@@ -2926,4 +2933,183 @@ test("Direction 2: reviewMode=unified runs single unbiased pass with objective_f
   for (const c of capturedDossier.components ?? []) {
     assert.equal(c.lifecycle_flag, undefined);
   }
+});
+
+test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors unit budget, reverts tampered targets, and restores active tools", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-p3-native-adapt-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "def solve(): return 1\n", "utf8");
+
+  const tools = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let activeTools = ["read", "grep", "bash", "codemode", "write", "edit", "submit_candidate"];
+  const pi: any = {
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (names: string[]) => { activeTools = [...names]; },
+  };
+  installPiHost(pi, {
+    root,
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: true } }],
+      closeUnit: () => ({ unitId: 1, valid: true, done: false, failures: 0, provenance: "evaluator", score: 10, summary: "ok" }),
+    },
+    reviewPrompt: "NATIVE ADAPT PROMPT",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    reviewPrompts: { unified: "UNIFIED NATIVE PROMPT" },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 1, maxRounds: 6 },
+    submission: { name: "submit_candidate", detailsKey: "candidate" },
+    queryMarker: "## Current task query",
+    workspacePolicy: { workspaceRoot, protectedTargetFiles: [targetFile], maxToolCallsPerUnit: 2, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  // session_start ensures ADAPT-only tools are never active during Task turns.
+  hooks.get("session_start")?.();
+  assert.ok(!activeTools.includes("finish_evolution"));
+  assert.ok(!activeTools.includes("read_process_evidence"));
+
+  writeInput(root, 1, { target: "solver.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = await tools.get("submit_candidate").execute("s1", { action: { v: 1 } });
+  writeReceipt(root, 2, { action_id: s1.details.action_id, status: "executed", valid: true, improved: true, score: 10, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const sync2 = JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8"));
+  assert.equal(sync2.adapt_due, true);
+  assert.equal(sync2.adapt_mode, "native_turn");
+
+  await commands.get("_cognitive_adapt_begin").handler("");
+  const begin = JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8"));
+  assert.equal(begin.ok, true);
+  assert.equal(begin.reflect_track, "unified");
+  assert.ok(activeTools.includes("codemode"));
+  assert.ok(activeTools.includes("bash"));
+  assert.ok(activeTools.includes("read_process_evidence"));
+  assert.ok(activeTools.includes("finish_evolution"));
+  assert.ok(!activeTools.includes("write"));
+  assert.ok(!activeTools.includes("edit"));
+  assert.ok(!activeTools.includes("submit_candidate"));
+
+  // before_agent_start serves the clean ADAPT system prompt.
+  const startedPrompt = await hooks.get("before_agent_start")({ systemPrompt: "TASK" }, {});
+  assert.equal(startedPrompt.systemPrompt, "UNIFIED NATIVE PROMPT");
+
+  // context slices to the ADAPT dossier user message.
+  const ctxRes = hooks.get("context")({
+    messages: [
+      { role: "user", content: [{ type: "text", text: "old task turn" }] },
+      { role: "user", content: [{ type: "text", text: begin.prompt_message }] },
+      { role: "assistant", content: [{ type: "text", text: "thinking" }] },
+    ],
+  });
+  assert.equal(ctxRes.messages.length, 2);
+  assert.equal(ctxRes.messages[0].content[0].text, begin.prompt_message);
+
+  // Defense-in-depth tool_call guards block mutating task tools during ADAPT.
+  assert.equal((hooks.get("tool_call")({ toolName: "write", input: { path: targetFile } })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "edit", input: { path: targetFile } })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "submit_candidate", input: {} })).block, true);
+
+  // Reuses maxToolCallsPerUnit=2 (allows 2 tool calls, blocks the 3rd, still exempts finish_evolution).
+  assert.equal(hooks.get("tool_call")({ toolName: "read", input: { path: targetFile } }), undefined);
+  assert.equal(hooks.get("tool_call")({ toolName: "reflect_component", input: {} }), undefined);
+  const thirdBlock = hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } });
+  assert.equal(thirdBlock.block, true);
+  assert.match(thirdBlock.reason, /tool call limit reached/);
+  assert.equal(hooks.get("tool_call")({ toolName: "finish_evolution", input: {} }), undefined);
+
+  // Publish an L1 tool during ADAPT, tamper protected target, then call finish_evolution.
+  const pubRes = await tools.get("reflect_component").execute("pub", {
+    op: "define", kind: "tool", name: "diag_helper",
+    body: "def diag_helper(args):\n    return {'ok': True}\n",
+    summary: "diagnostic helper",
+  });
+  assert.equal(Boolean(pubRes.isError), false, JSON.stringify(pubRes));
+  writeFileSync(targetFile, "def solve(): return 999\n", "utf8");
+
+  const finRes = await tools.get("finish_evolution").execute("fin", {
+    decision: "evolved",
+    note: "added diag_helper",
+    next_experiment: { hypothesis: "h1", test: "t1", expected: "e1" },
+  });
+  assert.equal(finRes.terminate, true);
+  assert.equal(finRes.evidence.arc_action_boundary, true);
+
+  await commands.get("_cognitive_adapt_end").handler("");
+  const ack = JSON.parse(readFileSync(join(root, "adapt-ack.json"), "utf8"));
+  assert.equal(ack.ok, true);
+  assert.equal(ack.decision, "evolved");
+  assert.equal(readFileSync(targetFile, "utf8"), "def solve(): return 1\n", "tampered target file must be reverted");
+  assert.ok(activeTools.includes("write") && activeTools.includes("edit") && activeTools.includes("submit_candidate"));
+  assert.ok(activeTools.includes("diag_helper"), "newly published L1 tool must be active after ADAPT");
+  assert.ok(!activeTools.includes("finish_evolution"));
+  assert.ok(!activeTools.includes("read_process_evidence"));
+
+  const latest = JSON.parse(readFileSync(join(root, "evolution-latest.json"), "utf8"));
+  assert.equal(latest.mode, "native_turn");
+  assert.equal(latest.decision, "evolved");
+  assert.equal(latest.termination_reason, "explicit_finish");
+  assert.ok(latest.changed_components.some((c: any) => c.name === "diag_helper"));
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(proc.some(e => e.type === "adapt_target_tampered"));
+});
+
+test("Route A: public_breakdown raw values surface in unified dossier latest_receipt and search_topology", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-routea-pb-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const stateFilePath = join(workspaceRoot, ".frontier_state.json");
+  writeFileSync(stateFilePath, JSON.stringify({
+    last_eval: { iteration: 2, valid: true, score: 126.0, public_breakdown: { time_score: 2.05, max_voltage: 4.2499 } },
+    best_public_breakdown: { time_score: 2.1, max_voltage: 4.248 },
+    trajectory_rows: [{ iter: 1, valid: true, score: 126.0 }],
+  }));
+  const { tools, commands } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 1, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, stateFilePath, enableWorkTool: false, enablePythonTool: false },
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: true } }],
+      closeUnit: () => ({ unitId: 1, valid: true, done: false, failures: 0, provenance: "evaluator", score: 126.0, summary: "ok" }),
+      reviewBrief: () => ({
+        latest_public_breakdown: { time_score: 2.05, max_voltage: 4.2499 },
+        best_public_breakdown: { time_score: 2.1, max_voltage: 4.248 },
+        trajectory_rows: [{ iter: 1, valid: true, score: 126.0 }],
+      }),
+    },
+  });
+  writeInput(root, 1, { target: "solver.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = await tools.get("submit_candidate").execute("s1", { action: { v: 1 } });
+  writeReceipt(root, 2, {
+    action_id: s1.details.action_id, status: "executed", valid: true, improved: true, score: 126.0,
+    public_breakdown: { time_score: 2.05, max_voltage: 4.2499 }, episode_complete: true, run_complete: false,
+  });
+  await commands.get("_cognitive_sync").handler("2");
+  let capturedDossier: any;
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        capturedDossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } },
+        ] }) };
+      },
+    },
+  });
+  assert.deepEqual(capturedDossier.latest_receipt.public_breakdown, { time_score: 2.05, max_voltage: 4.2499 });
+  assert.deepEqual(capturedDossier.search_topology.best_public_breakdown, { time_score: 2.1, max_voltage: 4.248 });
 });

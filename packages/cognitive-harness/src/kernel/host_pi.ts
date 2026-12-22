@@ -565,6 +565,32 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   if (workspacePolicy?.branchesDir) process.env.HARNESS_BRANCHES_DIR = resolve(workspacePolicy.branchesDir);
   let consultContext: any;
   let evolutionController: AbortController | undefined;
+  type AdaptBoundary = NonNullable<typeof pendingEvolution>;
+  type ProtectedSnap = { path: string; existed: boolean; bytes?: Buffer; sha?: string };
+  type AdaptActiveTurn = {
+    boundary: AdaptBoundary;
+    track: "engineering_l1_l3" | "strategy_l4_l5" | "unified";
+    systemPrompt: string;
+    userPrompt: string;
+    beforeSnapshot: Map<string, { version: number; hash: string; retired: boolean }>;
+    protectedSnapshots: ProtectedSnap[];
+    toolsBeforeAdapt: string[];
+    startedAt: number;
+    mutations: string[];
+    finished?: { decision: string; note: string; next_experiment?: PinnedExperimentInput };
+    toolCallsHitLimit?: boolean;
+  };
+  let activeAdaptTurn: AdaptActiveTurn | undefined;
+  const isAdaptActive = () => Boolean(evolutionController || activeAdaptTurn);
+  const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect"]);
+  const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool]);
+  const stripAdaptOnlyTools = () => {
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+    const current = pi.getActiveTools();
+    if (!Array.isArray(current)) return;
+    const next = current.filter(name => !ADAPT_ONLY_TOOLS.has(name));
+    if (next.length !== current.length) pi.setActiveTools(next);
+  };
   type PolicyControls = NonNullable<EffectivePolicy["controls"]>;
   // Declarative orchestration bodies ("{...}" / key: value lines) may carry a `policy.controls`
   // object (e.g. unitTurnBudget). It is parsed here so a declarative policy can steer the same
@@ -763,7 +789,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         });
         system.append([{
           unitId: system.continuity.snapshot().unitId,
-          actor: evolutionController ? "review" : "task",
+          actor: isAdaptActive() ? "review" : "task",
           kind: ev.kind,
           payload: { ...ev.job, ...(ev.reason ? { reason: ev.reason } : {}) },
         }]);
@@ -955,7 +981,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const input = (event?.input ?? {}) as Record<string, unknown>;
     const isStop = earlyStop?.enabled && name === earlyStopTool;
     const isSubmit = name === options.submission.name;
-    if (!evolutionController && providerCircuitTripped && !isStop) {
+    const isFinishAdapt = Boolean(activeAdaptTurn && name === "finish_evolution");
+    if (activeAdaptTurn && ADAPT_BLOCKED_TASK_TOOLS().has(name)) {
+      return {
+        block: true as const,
+        reason: "ADAPT review is read-only for task workspace/submission; use reflect_component to evolve components or finish_evolution to conclude",
+      };
+    }
+    if (!isAdaptActive() && providerCircuitTripped && !isStop) {
       return {
         block: true as const,
         reason: "provider_error_circuit_breaker: consecutive upstream provider errors exceeded threshold; stop issuing tools in this unit",
@@ -1014,7 +1047,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               }
             }
           }
-          writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(),
+          writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, actor: isAdaptActive() ? "adapt" : "task", timestamp: Date.now(),
             type: "bash_audit", tool: name, command: String(input.command ?? ""), mentions_denied_path: commandMentionsDeny(input.command),
             ...(input.timeout !== undefined ? { timeout_s: input.timeout } : {}),
             ...(timeoutPatched ? { timeout_patched: true } : {}) }) + "\n", { flag: "a" });
@@ -1022,7 +1055,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return blockReasonOf(error); }
     }
     let consumedExtendedBudget: number | undefined;
-    if (!isSubmit && !isStop) {
+    if (!isSubmit && !isStop && !isFinishAdapt) {
       const isNested = Boolean(event?.parentToolCallId);
       if (isNested) {
         // Nested tool calls inside codemode share the outer codemode turn's budget
@@ -1033,7 +1066,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         nestedCallsThisUnit++;
       } else {
         const isJobPollTool = Boolean(jobManager && (name === "wait_job" || name === "get_job"));
-        const repeatGate = !evolutionController && !isJobPollTool
+        const repeatGate = !isAdaptActive() && !isJobPollTool
           ? system.control.beforeToolCall({ name, op: name, args: normalizeToolArgsForRepeat(name, input) })
           : undefined;
         if (repeatGate?.action === "block") {
@@ -1052,6 +1085,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               && !(graceWriteCalls > 0 && graceVerifyCalls < 1 && ["read", "bash", "powershell"].includes(name)))
             consumedExtendedBudget = limit;
           if (limit !== undefined && toolCallsThisUnit >= limit) {
+            if (activeAdaptTurn) {
+              activeAdaptTurn.toolCallsHitLimit = true;
+              return { block: true as const, reason: `tool call limit reached (${limit}) for this review; call finish_evolution to conclude` };
+            }
             // Reserve up to 2 grace write/edit calls plus 1 follow-up read/bash verification
             // so the agent can finalize and verify its target file instead of deadlocking or submitting unmodified bytes.
             if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
@@ -1114,13 +1151,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
   const recordProcess = (event: Record<string, unknown>) => {
     const unitId = event.unit_id !== undefined ? event.unit_id : system.continuity.snapshot().unitId;
-    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, unit_id: unitId, actor: evolutionController ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
+    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, unit_id: unitId, actor: isAdaptActive() ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
       : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
       : event.type === "component_injection" ? "receipt" : undefined;
     if (kind) {
       const component = event.kind && event.name && event.version ? components.read(event.kind as Kind, String(event.name), Number(event.version)) : undefined;
-      system.append([{ unitId: system.continuity.snapshot().unitId, actor: event.actor === "task_child" ? "task_child" : evolutionController ? "review" : "task",
+      system.append([{ unitId: system.continuity.snapshot().unitId, actor: event.actor === "task_child" ? "task_child" : isAdaptActive() ? "review" : "task",
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
@@ -1210,7 +1247,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   const recordControlConsumption = (key: string, value: unknown, changed: boolean) => {
     const source = controlSourcesByKey.get(key) ?? controlSource;
-    if (evolutionController || !source || !eligible(source) || isWorkflowSource(source.body)) return;
+    if (isAdaptActive() || !source || !eligible(source) || isWorkflowSource(source.body)) return;
     const identity = `${syncedSequence}:${source.name}:${source.version}:${source.hash}:${key}:${JSON.stringify(value)}`;
     if (consumedControlKeys.has(identity)) return;
     consumedControlKeys.add(identity);
@@ -1226,8 +1263,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const call of output.invocations ?? []) {
       const entry = components.lineageFor("tool", call.name).find(item => item.body_hash === call.source_sha256);
       const component = entry ? components.read("tool", call.name, entry.version) : undefined;
-      if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: evolutionController ? "review" : "task", kind: "bound_use",
-        payload: { component, ok: call.ok, ...(!evolutionController && call.ok ? { action_producing: true } : {}) } }]);
+      if (component) system.append([{ unitId: system.continuity.snapshot().unitId, actor: isAdaptActive() ? "review" : "task", kind: "bound_use",
+        payload: { component, ok: call.ok, ...(!isAdaptActive() && call.ok ? { action_producing: true } : {}) } }]);
     }
   };
   // A bound Python tool invoked directly (native tool call) or automatically (sensor/checker
@@ -1235,9 +1272,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // used=0 / no used_units for a tool that actually ran, and can retire it as unused.
   const recordBoundUse = (component: unknown, ok: boolean, extra: Record<string, unknown> = {}) => {
     if (!component || typeof component !== "object") return;
-    const actionProducing = extra.action_producing !== undefined ? Boolean(extra.action_producing) : (!evolutionController && ok && extra.automatic !== true);
+    const actionProducing = extra.action_producing !== undefined ? Boolean(extra.action_producing) : (!isAdaptActive() && ok && extra.automatic !== true);
     system.append([{ unitId: system.continuity.snapshot().unitId,
-      actor: evolutionController ? "review" : "task", kind: "bound_use",
+      actor: isAdaptActive() ? "review" : "task", kind: "bound_use",
       payload: { component, ok, ...(actionProducing ? { action_producing: true } : {}), ...extra } }]);
   };
   const usageTokens = (usage: unknown) => {
@@ -1258,14 +1295,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   pi.on("tool_execution_start", event => {
     runningTools.set(event.toolCallId, { started: Date.now(), args: event.args,
       version: components.current("tool", event.toolName)?.version, plan: activeWorkflowPlan,
-      inputSequence: lastTaskSequence, task: !evolutionController });
+      inputSequence: lastTaskSequence, task: !isAdaptActive() });
   });
   pi.on("tool_execution_end", event => {
     const started = runningTools.get(event.toolCallId);
     runningTools.delete(event.toolCallId);
     const endedAt = Date.now();
     const toolOk = !event.isError && !event.result?.isError;
-    if (!evolutionController && event.toolName !== options.submission.name
+    if (!isAdaptActive() && event.toolName !== options.submission.name
       && (!started || (started.task && started.inputSequence === lastTaskSequence))) {
       unitToolWaits.push({ tool: event.toolName, start_ms: started?.started ?? null, end_ms: endedAt });
     }
@@ -1300,7 +1337,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const isStopCall = Boolean(earlyStop?.enabled && event.toolName === earlyStopTool);
     const isLocalVer = localVerificationTools.includes(event.toolName);
     if (isLocalVer) unitHadCleanLocalVerify = toolOk;
-    if (!evolutionController && !isSubmission && !isStopCall && !(jobManager && (event.toolName === "wait_job" || event.toolName === "get_job"))) {
+    if (!isAdaptActive() && !isSubmission && !isStopCall && !(jobManager && (event.toolName === "wait_job" || event.toolName === "get_job"))) {
       system.control.afterToolCall(
         { name: event.toolName, op: event.toolName, args: normalizeToolArgsForRepeat(event.toolName, started?.args), isLocalVerification: isLocalVer },
         { ok: toolOk },
@@ -1581,6 +1618,434 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(latestRole) + "\n", { flag: "a" });
     }
   };
+  const compactPreview = (value: unknown, limit = 160): string | undefined => {
+    if (value === undefined || value === null) return undefined;
+    const raw = typeof value === "string" ? value : JSON.stringify(value);
+    if (!raw) return undefined;
+    return raw.length <= limit ? raw : `${raw.slice(0, limit)}...(${raw.length} chars)`;
+  };
+  const compactProcessEvent = (event: Record<string, any>) => {
+    const { args, arguments: arguments_, result: rawResult, ...rest } = event;
+    if (event.type !== "tool") return rest;
+    const resObj = rawResult && typeof rawResult === "object" ? rawResult as Record<string, any> : undefined;
+    const contentText = Array.isArray(resObj?.content)
+      ? resObj.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).filter(Boolean).join("\n")
+      : typeof rawResult === "string" ? rawResult : undefined;
+    const argsCompact = (() => {
+      if (!args || typeof args !== "object") return compactPreview(args, 120);
+      const slim: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
+        if (k === "content" || k === "code" || k === "oldText" || k === "newText") {
+          const s = typeof v === "string" ? v : JSON.stringify(v ?? "");
+          slim[`${k}_bytes`] = Buffer.byteLength(s, "utf8");
+        } else {
+          slim[k] = typeof v === "string" && v.length > 140 ? compactPreview(v, 140) : v;
+        }
+      }
+      return slim;
+    })();
+    const rawResultBytes = rawResult !== undefined ? Buffer.byteLength(JSON.stringify(rawResult), "utf8") : 0;
+    return {
+      ...rest,
+      ...(argsCompact !== undefined ? { args_summary: argsCompact } : {}),
+      ...(contentText ? { result_preview: compactPreview(contentText, 180) } : {}),
+      ...(rawResultBytes > 0 ? { result_bytes: rawResultBytes } : {}),
+    };
+  };
+  const readProcessEvidenceParams = Type.Object({
+    source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
+    offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
+    actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()),
+  });
+  const readProcessEvidenceDesc = "Read synchronized records from source in {process, reviews, checks, public, findings}. Common event_type values — process: tool, bash_audit, usage, control_consumption, component_change, probe, experiment_pinned, experiment_resolved, experiment_expired, experiment_superseded, tool_import_use, workflow_solve_step, workflow_unit_outcome; public: input, receipt. Supports filtering by event_type/actor, from_tail, and raw; returns at most 50 records (<=6000 chars).";
+  const executeReadProcessEvidence = async (boundarySequence: number, args: Record<string, any>) => {
+    const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
+    const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1)
+      return result("offset must be nonnegative and limit positive integers", true);
+    const rawSource = args.source === "process" ? records(processPath).filter(event => event.sequence <= boundarySequence)
+      : args.source === "reviews" ? records(reviewsPath).filter(event => event.sequence < boundarySequence
+          || (event.sequence === boundarySequence && (event.pass === 1 || event.pass === 2)))
+      : args.source === "checks" ? ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
+          .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundarySequence).map(event => ({ source: file, ...event })))
+          .sort((left, right) => left.sequence - right.sequence)
+      : args.source === "findings" ? records(findingsPath).filter(item => item.sequence <= boundarySequence)
+      : args.source === "public" ? history().filter(event => event.sequence <= boundarySequence)
+      : undefined;
+    if (!rawSource) return result("unknown evidence source", true);
+    const filtered = rawSource.filter((item: any) => {
+      if (typeof args.event_type === "string" && args.event_type && String(item?.type ?? "") !== args.event_type) return false;
+      if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
+      return true;
+    });
+    if (filtered.length === 0 && (args.event_type || args.actor)) {
+      const available_event_types = [...new Set(rawSource.map((item: any) => String(item?.type ?? "")).filter(Boolean))].sort().slice(0, 20);
+      const available_actors = [...new Set(rawSource.map((item: any) => String(item?.actor ?? "")).filter(Boolean))].sort().slice(0, 10);
+      return result({
+        total: 0,
+        returned: 0,
+        next_offset: null,
+        records: [],
+        available_event_types,
+        available_actors,
+        hint: "No records matched event_type/actor filter; use one of available_event_types or omit event_type.",
+      });
+    }
+    const cappedLimit = Math.min(limit, 50);
+    const sliceStart = args.from_tail === true
+      ? Math.max(0, filtered.length - offset - cappedLimit)
+      : offset;
+    const sliceEnd = args.from_tail === true
+      ? Math.max(0, filtered.length - offset)
+      : offset + cappedLimit;
+    const picked: any[] = [];
+    let chars = 0;
+    const MAX_CHARS = 6000;
+    const MAX_RECORD_CHARS = 1200;
+    for (const rec of filtered.slice(sliceStart, sliceEnd)) {
+      let view = args.raw === true ? rec : args.source === "process" ? compactProcessEvent(rec) : rec;
+      let serialized = JSON.stringify(view);
+      if (serialized.length > MAX_RECORD_CHARS) {
+        const capped: any = { ...view, truncated: true };
+        if (typeof capped.task?.prompt === "string") capped.task = { ...capped.task, prompt: capped.task.prompt.slice(0, MAX_RECORD_CHARS) };
+        if (typeof capped.receipt?.observation === "string") capped.receipt = { ...capped.receipt, observation: capped.receipt.observation.slice(0, MAX_RECORD_CHARS) };
+        if (typeof capped.text === "string") capped.text = capped.text.slice(0, MAX_RECORD_CHARS);
+        view = capped;
+        serialized = JSON.stringify(view);
+      }
+      if (picked.length === 0 && serialized.length > MAX_CHARS) {
+        view = {
+          sequence: (view as any)?.sequence,
+          type: (view as any)?.type,
+          actor: (view as any)?.actor,
+          truncated: true,
+          full_chars: serialized.length,
+          preview: serialized.slice(0, MAX_CHARS - 200),
+        };
+        serialized = JSON.stringify(view);
+      }
+      if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
+      picked.push(view);
+      chars += serialized.length;
+    }
+    const nextOffset = args.from_tail === true
+      ? (sliceStart > 0 ? offset + picked.length : null)
+      : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
+    return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
+  };
+  const executePythonInspect = async (args: Record<string, any>, signal?: AbortSignal) => {
+    const before = components.list().map(item => `${item.kind}/${item.name}@${item.version}`).join("|");
+    await restorePythonState();
+    const cell = await python.run({ code: args.code, bindings: pythonBindings() }, async (request: KernelRequest) => {
+      if (request.t === "publish_tool") {
+        if (!prime[0]) return { error: "automatic tool publication requires P1" };
+        const name = String(request.name);
+        try {
+          if (reserved.includes(name)) throw new Error("reserved tool name");
+          const previous = components.current("tool", name);
+          if (previous) throw new Error("revise existing tools with reflect_component in ADAPT");
+          const role = request.role == null ? undefined : String(request.role);
+          if (role && !(TOOL_ROLES as readonly string[]).includes(role)) throw new Error("invalid tool role");
+          const item = await system.publishWorkspace(request);
+          components.recordChange("tool", name, cycle, cycle);
+          recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: "define" });
+          mountTool(name);
+          syncExportTools();
+          return { result: { version: item.version } };
+        } catch (error) {
+          components.recordPublishFailure(name, cycle, cycle, String(error));
+          return { error: String(error) };
+        }
+      }
+      if (request.t === "harness" && ["overview", "search", "get"].includes(String(request.op)))
+        return handleHarness(request);
+      return { error: "host mutation and consult are disabled during ADAPT" };
+    }, signal);
+    recordBoundUses(cell.result);
+    system.activate();
+    const output: ReturnType<typeof result> & { mutated?: boolean } = result(cell.result, Boolean(cell.result.error));
+    if (before !== components.list().map(item => `${item.kind}/${item.name}@${item.version}`).join("|")) {
+      output.content[0].text += "\n[ADAPT component publication recorded]";
+      output.mutated = true;
+    }
+    return output;
+  };
+  const snapshotProtectedTargets = (): ProtectedSnap[] => {
+    const protectedPaths = (workspacePolicy?.protectedTargetFiles ?? []).map(p => resolve(p));
+    return protectedPaths.map(path => {
+      if (!existsSync(path)) return { path, existed: false };
+      try {
+        const bytes = readFileSync(path);
+        return { path, existed: true, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
+      } catch {
+        return { path, existed: false };
+      }
+    });
+  };
+  const verifyAndRevertProtectedTargets = (snapshots: ProtectedSnap[]): boolean => {
+    let tampered = false;
+    for (const snap of snapshots) {
+      const existsNow = existsSync(snap.path);
+      const shaNow = existsNow ? (() => { try { return createHash("sha256").update(readFileSync(snap.path)).digest("hex"); } catch { return ""; } })() : undefined;
+      if (snap.existed !== existsNow || snap.sha !== shaNow) {
+        tampered = true;
+        try {
+          if (snap.existed && snap.bytes !== undefined) {
+            try { chmodSync(snap.path, 0o644); } catch { /* ignore */ }
+            writeFileSync(snap.path, snap.bytes);
+          } else if (existsNow) {
+            unlinkSync(snap.path);
+          }
+        } catch { /* best effort revert */ }
+      }
+    }
+    return tampered;
+  };
+  const diffChangedComponents = (beforeSnapshot: Map<string, { version: number; hash: string; retired: boolean }>) =>
+    components.list().flatMap(item => {
+      const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
+      if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
+      const role = roleOf(item);
+      return [{ kind: item.kind, name: item.name, version: item.version,
+        ...(role ? { role: String(role) } : {}),
+        summary: (item.summary ?? "").slice(0, 120),
+        ...(item.retired ? { retired: true } : {}) }];
+    });
+  const parseNextExperiment = (rawExp: unknown): PinnedExperimentInput | undefined => {
+    if (!rawExp || typeof rawExp !== "object" || Array.isArray(rawExp)) return undefined;
+    const obj = rawExp as Record<string, unknown>;
+    const hypothesis = String(obj.hypothesis ?? "").trim();
+    const test = String(obj.test ?? "").trim();
+    const expected = String(obj.expected ?? "").trim();
+    if (!hypothesis || !test || !expected) return undefined;
+    const rawFalsifier = typeof obj.falsifier === "string" ? obj.falsifier.trim() : "";
+    const hasExplicitTtl = obj.ttl !== undefined && obj.ttl !== null && Number.isFinite(Number(obj.ttl));
+    const ttl = hasExplicitTtl ? Math.min(6, Math.max(1, Math.floor(Number(obj.ttl)))) : undefined;
+    return {
+      hypothesis, test, expected,
+      ...(rawFalsifier ? { falsifier: rawFalsifier } : {}),
+      ...(ttl !== undefined ? { ttl } : {}),
+    };
+  };
+  const refreshActivePolicyAfterAdapt = async () => {
+    if (!prime[2]) return;
+    const currentOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+    if (currentOrch && eligible(currentOrch) && isExecutablePolicy(currentOrch.body)) {
+      const { refs, view } = buildExecutablePolicyView(false, false);
+      const evaluated = await system.evaluatePolicy({ kind: "activated", id: 0 }, {
+        source: currentOrch,
+        view,
+        bounds: {
+          nativeAllowed: [], nativeRequired: [],
+          componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+          maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
+        },
+      });
+      activePolicy = evaluated.effective;
+      activeRawPolicy = evaluated.policy;
+      recomputeControls({ execPolicy: activePolicy, execSource: currentOrch });
+    } else {
+      activePolicy = undefined;
+      activeRawPolicy = undefined;
+      recomputeControls();
+    }
+  };
+  const applyPinnedExperiment = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
+    if (!exp) return;
+    const defaultTtl = Math.max(2, Number(options.defaultEvolution?.noProgressCooldown ?? 2) || 2);
+    const ttl = Math.min(6, Math.max(1, Math.floor(Number(exp.ttl ?? defaultTtl) || defaultTtl)));
+    const pinId = `exp@${boundarySequence}`;
+    const existing = readPinnedExperiment();
+    if (existing) {
+      appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded", superseded_by: pinId });
+      recordProcess({ type: "experiment_superseded", id: existing.id, superseded_by: pinId, age: existing.age, ttl: existing.ttl });
+    }
+    const pin: PinnedExperiment = {
+      id: pinId,
+      pinned_at_sequence: boundarySequence,
+      pinned_at_boundary: reviewBoundary,
+      track,
+      hypothesis: exp.hypothesis,
+      test: exp.test,
+      expected: exp.expected,
+      ...(exp.falsifier ? { falsifier: exp.falsifier } : {}),
+      ttl,
+      age: 0,
+    };
+    writePinnedExperiment(pin);
+    recordProcess({
+      type: "experiment_pinned",
+      id: pin.id,
+      track,
+      hypothesis: pin.hypothesis,
+      test: pin.test,
+      expected: pin.expected,
+      ttl,
+    });
+  };
+  const currentControls = () => ({ ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) });
+  const buildBoundaryDossier = (
+    boundary: AdaptBoundary,
+    passTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified",
+    passSignals: string[],
+    passIndex: number,
+    pass1Handoff?: {
+      pass: number;
+      reflect_track: string;
+      decision: string;
+      note: string;
+      changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
+    },
+  ) => {
+    ingestExportedToolUses();
+    const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
+    const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence
+      || (Boolean(pass1Handoff) && event.sequence === boundary.sequence && event.pass === 1));
+    const checks = ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
+      .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
+      .sort((left, right) => left.sequence - right.sequence);
+    const findingsSnap = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
+    const evidence = reviewEvidence(processEvents, checks, reviews, findingsSnap, boundary.sequence);
+    let reviewNoChangeStreak = 0;
+    for (let index = reviews.length - 1; index >= 0 && reviews[index].decision !== "evolved"; index--) reviewNoChangeStreak++;
+    const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
+    let failedReceiptStreak = 0;
+    for (let index = pastReceipts.length - 1; index >= 0; index--) {
+      const status = settlementOf(pastReceipts[index].receipt ?? pastReceipts[index]);
+      if (status.failed) failedReceiptStreak++;
+      else break;
+    }
+    const decisionFacts = {
+      reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
+      reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
+      consecutive_reviews_without_change: reviewNoChangeStreak,
+      consecutive_failed_public_receipts: failedReceiptStreak,
+      open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
+      ...(() => {
+        const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
+        const last = changes.at(-1);
+        if (!last) return {};
+        const revisions = changes.slice().reverse().findIndex(event => event.name !== last.name);
+        const consecutive = revisions < 0 ? changes.length : revisions;
+        const otherMechanisms = processEvents.some(event => event.sequence >= (changes.at(-consecutive)?.sequence ?? 0)
+          && event.type === "component_change" && event.kind !== "memory");
+        return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
+      })(),
+    };
+    const unitToolSummary = (() => {
+      const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
+      const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
+      const unitTools = processEvents.filter(event => event.type === "tool" && event.actor === "task"
+        && event.tool !== options.submission.name
+        && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput
+        && (event.input_sequence === undefined || event.input_sequence === receiptInput));
+      const toolTime = summarizeToolWaits(unitTools);
+      const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
+      for (const event of unitTools) {
+        const name = String(event.tool ?? "unknown");
+        const entry = byTool.get(name) ?? { calls: 0, elapsed_ms: 0, failures: 0 };
+        entry.calls++;
+        entry.elapsed_ms += Number(event.elapsed_ms ?? 0);
+        if (!event.ok) entry.failures++;
+        byTool.set(name, entry);
+      }
+      return { calls: unitTools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })), ...toolTime };
+    })();
+    const lastEvalElapsed = (() => {
+      const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
+      if (typeof receipt?.elapsed_ms === "number") return receipt.elapsed_ms / 1000;
+      if (typeof receipt?.elapsed_s === "number") return receipt.elapsed_s;
+      const metrics = (receipt?.metrics ?? receipt?.result) as Record<string, unknown> | undefined;
+      if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
+      return null;
+    })();
+    const wiredControls = currentControls();
+    if (options.dossierMode !== "legacy") {
+      const brief = (() => {
+        try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5" | "unified") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
+        catch { return {}; }
+      })();
+      const described = adapterDefaultEvolution();
+      return buildCompactDossier({
+        passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
+        triggerMode: boundary.triggerMode,
+        reviews, checks, processEvents, findings: findingsSnap,
+        activePolicy, activeDeclaredControls,
+        effectiveControlSources: controlSourcesByKey.size > 0
+          ? Object.fromEntries([...controlSourcesByKey.entries()].map(([k, v]) => [k, `orchestration/${v.name}@v${v.version}`]))
+          : undefined,
+        controlConflicts: activeControlConflicts.length > 0 ? activeControlConflicts : undefined,
+        unitMetaByIndex,
+        unitMetaByUnit,
+        unitToolSummary, lastEvalElapsed,
+        diagnostics: system.diagnostics(),
+        historyEvents: history(),
+        lastTaskSequence,
+        roleOf,
+        maxToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
+        localOkOfficialFailedCount,
+        workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
+        experimentLedger: (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir)
+          ? summarizeExperimentLedger({
+            ledgerPath: workspacePolicy.experimentLedgerPath,
+            branchesDir: workspacePolicy.branchesDir,
+            stateFilePath: workspacePolicy.stateFilePath,
+          })
+          : undefined,
+        wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
+        pinnedExperiment: readPinnedExperiment(),
+        experimentOutcomes: readExperimentOutcomes().slice(-4),
+        reviewContinuation: readReviewContinuation(),
+        records, root,
+      });
+    }
+    const liveComponents = components.list().map(item => ({
+      kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
+    }));
+    const trackGuidance = passTrack === "strategy_l4_l5"
+      ? "Focus this pass on general decision methodology, experiment design, and meta-control/orchestration (L4-L5): inspect the multi-unit trajectory and kernel_cadence; choose among declarative controls, L4 subagents/consult for deep hypothesis testing, L4 method priors, or executable workflow/policy orchestration rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
+      : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
+    const taskRecent = processEvents
+      .filter(event => event.sequence >= lastTaskSequence && event.type !== "bash_audit")
+      .map(compactProcessEvent);
+    const recentEvents = processEvents
+      .filter(event => event.sequence < lastTaskSequence && event.type !== "bash_audit")
+      .slice(-24)
+      .map(({ args, arguments: arguments_, result, ...facts }) => facts);
+    const currentPromptText = typeof (boundary.task as any)?.prompt === "string" ? String((boundary.task as any).prompt) : "";
+    const compactPublicEvents = boundary.recent.map((ev: any) => {
+      if (ev?.type === "input" && ev?.task && typeof ev.task.prompt === "string") {
+        const p = ev.task.prompt as string;
+        if (p.length > 300 && p === currentPromptText) {
+          const { prompt: _omitted, ...restTask } = ev.task;
+          return { ...ev, task: { ...restTask, prompt_omitted: "same_as_completed_task" } };
+        }
+      }
+      return ev;
+    });
+    return JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
+      trigger_signals: passSignals,
+      reflect_track: passTrack,
+      pass_index: passIndex,
+      reflect_track_guidance: trackGuidance,
+      kernel_cadence: boundary.cadenceSnapshot,
+      component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
+      ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
+      last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
+      unit_tool_summary: unitToolSummary,
+      wired_controls: wiredControls, wired_l5_controls: wiredControls,
+      active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
+      decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
+      ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
+      process_evidence: { task_recent: taskRecent,
+        ...evidence,
+        recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
+        totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
+        history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
+        limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
+      previous_review: existsSync(resolve(root, "evolution-latest.json"))
+        ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
+  };
   const runPendingEvolution = async (ctx: any): Promise<{ ok: boolean; error?: string; controls?: Record<string, unknown> }> => {
     const boundary = pendingEvolution;
     pendingEvolution = undefined;
@@ -1599,216 +2064,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (item.type === "usage") writeFileSync(resolve(root, "child-usage.jsonl"),
         JSON.stringify({ model: auditModel.id, provider: auditModel.provider, usage: item.usage ?? {} }) + "\n", { flag: "a" });
     };
-    const compactPreview = (value: unknown, limit = 160): string | undefined => {
-      if (value === undefined || value === null) return undefined;
-      const raw = typeof value === "string" ? value : JSON.stringify(value);
-      if (!raw) return undefined;
-      return raw.length <= limit ? raw : `${raw.slice(0, limit)}...(${raw.length} chars)`;
-    };
-    const compactProcessEvent = (event: Record<string, any>) => {
-      const { args, arguments: arguments_, result: rawResult, ...rest } = event;
-      if (event.type !== "tool") return rest;
-      const resObj = rawResult && typeof rawResult === "object" ? rawResult as Record<string, any> : undefined;
-      const contentText = Array.isArray(resObj?.content)
-        ? resObj.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).filter(Boolean).join("\n")
-        : typeof rawResult === "string" ? rawResult : undefined;
-      // Omit large args/code bodies and duplicate structuredContent; keep compact previews & byte size.
-      const argsCompact = (() => {
-        if (!args || typeof args !== "object") return compactPreview(args, 120);
-        const slim: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
-          if (k === "content" || k === "code" || k === "oldText" || k === "newText") {
-            const s = typeof v === "string" ? v : JSON.stringify(v ?? "");
-            slim[`${k}_bytes`] = Buffer.byteLength(s, "utf8");
-          } else {
-            slim[k] = typeof v === "string" && v.length > 140 ? compactPreview(v, 140) : v;
-          }
-        }
-        return slim;
-      })();
-      const rawResultBytes = rawResult !== undefined ? Buffer.byteLength(JSON.stringify(rawResult), "utf8") : 0;
-      return {
-        ...rest,
-        ...(argsCompact !== undefined ? { args_summary: argsCompact } : {}),
-        ...(contentText ? { result_preview: compactPreview(contentText, 180) } : {}),
-        ...(rawResultBytes > 0 ? { result_bytes: rawResultBytes } : {}),
-      };
-    };
-    // Re-read synchronized telemetry at the start of each pass so Pass 2 sees
-    // Pass 1's reviews, findings, component changes and evidence.
-    let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
-    const loadBoundarySnapshot = (passIndex: number, includeSameBoundaryPass1 = false) => {
-      ingestExportedToolUses();
-      const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
-      const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence
-        || (includeSameBoundaryPass1 && event.sequence === boundary.sequence && event.pass === 1));
-      const checks = ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
-        .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
-        .sort((left, right) => left.sequence - right.sequence);
-      const findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
-      const evidence = reviewEvidence(processEvents, checks, reviews, findings, boundary.sequence);
-      let reviewNoChangeStreak = 0;
-      for (let index = reviews.length - 1; index >= 0 && reviews[index].decision !== "evolved"; index--) reviewNoChangeStreak++;
-      const pastReceipts = history().filter(event => event.type === "receipt" && event.sequence <= boundary.sequence);
-      let failedReceiptStreak = 0;
-      for (let index = pastReceipts.length - 1; index >= 0; index--) {
-        const status = settlementOf(pastReceipts[index].receipt ?? pastReceipts[index]);
-        if (status.failed) failedReceiptStreak++;
-        else break;
-      }
-      const decisionFacts = {
-        reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
-        reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
-        consecutive_reviews_without_change: reviewNoChangeStreak,
-        consecutive_failed_public_receipts: failedReceiptStreak,
-        open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
-        ...(() => {
-          const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
-          const last = changes.at(-1);
-          if (!last) return {};
-          const revisions = changes.slice().reverse().findIndex(event => event.name !== last.name);
-          const consecutive = revisions < 0 ? changes.length : revisions;
-          const otherMechanisms = processEvents.some(event => event.sequence >= (changes.at(-consecutive)?.sequence ?? 0)
-            && event.type === "component_change" && event.kind !== "memory");
-          return consecutive >= 3 && !otherMechanisms ? { repeated_state_churn: { name: last.name, revisions_without_mechanism: consecutive } } : {};
-        })(),
-      };
-      const unitToolSummary = (() => {
-        // Tool events are stamped with the input sequence (2k-1) of the unit they
-        // belong to; the receipt of that unit sits at 2k. Cutting at the previous
-        // receipt's sequence therefore captures exactly this unit's tool calls
-        // (previously `>= boundary.sequence` excluded them all).
-        const since = Number(pastReceipts.at(-2)?.sequence ?? 0);
-        const receiptInput = Number((history().filter(event => event.type === "input").at(-1) as { sequence?: number } | undefined)?.sequence ?? 0);
-        const tools = processEvents.filter(event => event.type === "tool" && event.actor === "task"
-          && event.tool !== options.submission.name
-          && event.sequence > since && event.sequence <= boundary.sequence && event.sequence >= receiptInput
-          && (event.input_sequence === undefined || event.input_sequence === receiptInput));
-        const toolTime = summarizeToolWaits(tools);
-        const byTool = new Map<string, { calls: number; elapsed_ms: number; failures: number }>();
-        for (const event of tools) {
-          const name = String(event.tool ?? "unknown");
-          const entry = byTool.get(name) ?? { calls: 0, elapsed_ms: 0, failures: 0 };
-          entry.calls++;
-          entry.elapsed_ms += Number(event.elapsed_ms ?? 0);
-          if (!event.ok) entry.failures++;
-          byTool.set(name, entry);
-        }
-        return { calls: tools.length, by_tool: [...byTool.entries()].map(([tool, stat]) => ({ tool, ...stat })), ...toolTime };
-      })();
-      const lastEvalElapsed = (() => {
-        const receipt = boundary.receipt as { elapsed_ms?: unknown; elapsed_s?: unknown } | undefined;
-        if (typeof receipt?.elapsed_ms === "number") return receipt.elapsed_ms / 1000;
-        if (typeof receipt?.elapsed_s === "number") return receipt.elapsed_s;
-        const metrics = (receipt?.metrics ?? receipt?.result) as Record<string, unknown> | undefined;
-        if (metrics && typeof metrics.elapsed_s === "number") return metrics.elapsed_s;
-        return null;
-      })();
-      return { processEvents, reviews, checks, findings, evidence, decisionFacts, unitToolSummary, lastEvalElapsed };
-    };
-    type PassHandoff = {
-      pass: number;
-      reflect_track: string;
-      decision: string;
-      note: string;
-      changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
-    };
     const buildDossier = (
       passTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified",
       passSignals: string[],
       passIndex: number,
-      pass1Handoff?: PassHandoff,
-    ) => {
-      const snapshot = loadBoundarySnapshot(passIndex, Boolean(pass1Handoff));
-      let { processEvents, reviews, checks, findings, evidence, decisionFacts, unitToolSummary, lastEvalElapsed } = snapshot;
-      const wiredControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) };
-      // Compact dual-track dossier is the default projection; dossierMode:"legacy" keeps the pre-Slice-3 JSON shape as a one-word rollback.
-      if (options.dossierMode !== "legacy") {
-        const brief = (() => {
-          try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5" | "unified") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
-          catch { return {}; }
-        })();
-        const described = adapterDefaultEvolution();
-        return buildCompactDossier({
-          passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
-          triggerMode: boundary.triggerMode,
-          reviews, checks, processEvents, findings,
-          activePolicy, activeDeclaredControls,
-          effectiveControlSources: controlSourcesByKey.size > 0
-            ? Object.fromEntries([...controlSourcesByKey.entries()].map(([k, v]) => [k, `orchestration/${v.name}@v${v.version}`]))
-            : undefined,
-          controlConflicts: activeControlConflicts.length > 0 ? activeControlConflicts : undefined,
-          unitMetaByIndex,
-          unitMetaByUnit,
-          unitToolSummary, lastEvalElapsed,
-          diagnostics: system.diagnostics(),
-          historyEvents: history(),
-          lastTaskSequence,
-          roleOf,
-          maxToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
-          localOkOfficialFailedCount,
-          workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
-          experimentLedger: (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir)
-            ? summarizeExperimentLedger({
-              ledgerPath: workspacePolicy.experimentLedgerPath,
-              branchesDir: workspacePolicy.branchesDir,
-              stateFilePath: workspacePolicy.stateFilePath,
-            })
-            : undefined,
-          wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
-          pinnedExperiment: readPinnedExperiment(),
-          experimentOutcomes: readExperimentOutcomes().slice(-4),
-          reviewContinuation: readReviewContinuation(),
-          records, root,
-        });
-      }
-      const liveComponents = components.list().map(item => ({
-        kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
-      }));
-      const trackGuidance = passTrack === "strategy_l4_l5"
-        ? "Focus this pass on general decision methodology, experiment design, and meta-control/orchestration (L4-L5): inspect the multi-unit trajectory and kernel_cadence; choose among declarative controls, L4 subagents/consult for deep hypothesis testing, L4 method priors, or executable workflow/policy orchestration rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
-        : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
-      const taskRecent = processEvents
-        .filter(event => event.sequence >= lastTaskSequence && event.type !== "bash_audit")
-        .map(compactProcessEvent);
-      const recentEvents = processEvents
-        .filter(event => event.sequence < lastTaskSequence && event.type !== "bash_audit")
-        .slice(-24)
-        .map(({ args, arguments: arguments_, result, ...facts }) => facts);
-      const currentPromptText = typeof (boundary.task as any)?.prompt === "string" ? String((boundary.task as any).prompt) : "";
-      const compactPublicEvents = boundary.recent.map((ev: any) => {
-        if (ev?.type === "input" && ev?.task && typeof ev.task.prompt === "string") {
-          const p = ev.task.prompt as string;
-          if (p.length > 300 && p === currentPromptText) {
-            const { prompt: _omitted, ...restTask } = ev.task;
-            return { ...ev, task: { ...restTask, prompt_omitted: "same_as_completed_task" } };
-          }
-        }
-        return ev;
-      });
-      return JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
-        trigger_signals: passSignals,
-        reflect_track: passTrack,
-        pass_index: passIndex,
-        reflect_track_guidance: trackGuidance,
-        kernel_cadence: boundary.cadenceSnapshot,
-        component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
-        ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
-        last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
-        unit_tool_summary: unitToolSummary,
-        wired_controls: wiredControls, wired_l5_controls: wiredControls,
-        active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
-        decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
-        ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
-        process_evidence: { task_recent: taskRecent,
-          ...evidence,
-          recent_events: recentEvents, recent_reviews: reviews.slice(-8), recent_checks: checks.slice(-24),
-          totals: { process_events: processEvents.length, reviews: reviews.length, checks: checks.length },
-          history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
-          limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
-        previous_review: existsSync(resolve(root, "evolution-latest.json"))
-          ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
-    };
+      pass1Handoff?: {
+        pass: number;
+        reflect_track: string;
+        decision: string;
+        note: string;
+        changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
+      },
+    ) => buildBoundaryDossier(boundary, passTrack, passSignals, passIndex, pass1Handoff);
+    let findings = [...new Map(records(findingsPath).filter(item => item.sequence <= boundary.sequence).map(item => [item.id, item])).values()];
     const tools = [
       { name: "review_finding", description: "Create or revise your own unresolved finding, or explicitly close it with a reason. Open findings persist across reviews; observations never automatically close them.",
         parameters: Type.Object({ id: Type.String(), statement: Type.Optional(Type.String()),
@@ -1827,87 +2095,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           writeFileSync(findingsPath, JSON.stringify(finding) + "\n", { flag: "a" });
           return result(finding);
         } },
-      { name: "read_process_evidence", description: "Read synchronized records from source in {process, reviews, checks, public, findings}. Common event_type values — process: tool, bash_audit, usage, control_consumption, component_change, probe, experiment_pinned, experiment_resolved, experiment_expired, experiment_superseded, tool_import_use, workflow_solve_step, workflow_unit_outcome; public: input, receipt. Supports filtering by event_type/actor, from_tail, and raw; returns at most 50 records (<=6000 chars).",
-        parameters: Type.Object({ source: Type.Union([Type.Literal("process"), Type.Literal("reviews"), Type.Literal("checks"), Type.Literal("public"), Type.Literal("findings")]),
-          offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()), event_type: Type.Optional(Type.String()),
-          actor: Type.Optional(Type.String()), from_tail: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Boolean()) }),
-        execute: async (args: Record<string, any>) => {
-          const offset = Number.isSafeInteger(args.offset) ? Number(args.offset) : 0;
-          const limit = Number.isSafeInteger(args.limit) ? Number(args.limit) : 20;
-          if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1)
-            return result("offset must be nonnegative and limit positive integers", true);
-          // Re-read from disk on every call so records written by an earlier pass of
-          // the same evolution run are visible, still capped at this boundary.
-          const rawSource = args.source === "process" ? records(processPath).filter(event => event.sequence <= boundary.sequence)
-            : args.source === "reviews" ? records(reviewsPath).filter(event => event.sequence < boundary.sequence
-                || (event.sequence === boundary.sequence && (event.pass === 1 || event.pass === 2)))
-            : args.source === "checks" ? ["memory-checks.jsonl", "role-checks.jsonl", "loop-methods.jsonl", "loop-checks.jsonl", "orchestration-decisions.jsonl"]
-                .flatMap(file => records(resolve(root, file)).filter(event => event.sequence <= boundary.sequence).map(event => ({ source: file, ...event })))
-                .sort((left, right) => left.sequence - right.sequence)
-            : args.source === "findings" ? records(findingsPath).filter(item => item.sequence <= boundary.sequence)
-            : args.source === "public" ? history().filter(event => event.sequence <= boundary.sequence)
-            : undefined;
-          if (!rawSource) return result("unknown evidence source", true);
-          const filtered = rawSource.filter((item: any) => {
-            if (typeof args.event_type === "string" && args.event_type && String(item?.type ?? "") !== args.event_type) return false;
-            if (typeof args.actor === "string" && args.actor && String(item?.actor ?? "") !== args.actor) return false;
-            return true;
-          });
-          if (filtered.length === 0 && (args.event_type || args.actor)) {
-            const available_event_types = [...new Set(rawSource.map((item: any) => String(item?.type ?? "")).filter(Boolean))].sort().slice(0, 20);
-            const available_actors = [...new Set(rawSource.map((item: any) => String(item?.actor ?? "")).filter(Boolean))].sort().slice(0, 10);
-            return result({
-              total: 0,
-              returned: 0,
-              next_offset: null,
-              records: [],
-              available_event_types,
-              available_actors,
-              hint: "No records matched event_type/actor filter; use one of available_event_types or omit event_type.",
-            });
-          }
-          const cappedLimit = Math.min(limit, 50);
-          const sliceStart = args.from_tail === true
-            ? Math.max(0, filtered.length - offset - cappedLimit)
-            : offset;
-          const sliceEnd = args.from_tail === true
-            ? Math.max(0, filtered.length - offset)
-            : offset + cappedLimit;
-          const picked: any[] = [];
-          let chars = 0;
-          const MAX_CHARS = 6000;
-          const MAX_RECORD_CHARS = 1200;
-          for (const rec of filtered.slice(sliceStart, sliceEnd)) {
-            let view = args.raw === true ? rec : args.source === "process" ? compactProcessEvent(rec) : rec;
-            let serialized = JSON.stringify(view);
-            if (serialized.length > MAX_RECORD_CHARS) {
-              const capped: any = { ...view, truncated: true };
-              if (typeof capped.task?.prompt === "string") capped.task = { ...capped.task, prompt: capped.task.prompt.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.receipt?.observation === "string") capped.receipt = { ...capped.receipt, observation: capped.receipt.observation.slice(0, MAX_RECORD_CHARS) };
-              if (typeof capped.text === "string") capped.text = capped.text.slice(0, MAX_RECORD_CHARS);
-              view = capped;
-              serialized = JSON.stringify(view);
-            }
-            if (picked.length === 0 && serialized.length > MAX_CHARS) {
-              view = {
-                sequence: (view as any)?.sequence,
-                type: (view as any)?.type,
-                actor: (view as any)?.actor,
-                truncated: true,
-                full_chars: serialized.length,
-                preview: serialized.slice(0, MAX_CHARS - 200),
-              };
-              serialized = JSON.stringify(view);
-            }
-            if (picked.length > 0 && chars + serialized.length > MAX_CHARS) break;
-            picked.push(view);
-            chars += serialized.length;
-          }
-          const nextOffset = args.from_tail === true
-            ? (sliceStart > 0 ? offset + picked.length : null)
-            : (sliceStart + picked.length < filtered.length ? sliceStart + picked.length : null);
-          return result({ total: filtered.length, returned: picked.length, next_offset: nextOffset, records: picked });
-        } },
+      { name: "read_process_evidence", description: readProcessEvidenceDesc,
+        parameters: readProcessEvidenceParams,
+        execute: async (args: Record<string, any>) => executeReadProcessEvidence(boundary.sequence, args) },
       { name: "read_folded_output", description: "Read archived full text of a folded or spilled tool output by its opaque ref (paginated via offset/max_chars <= 8000).",
         parameters: Type.Object({ ref: Type.String(), offset: Type.Optional(Type.Number()), max_chars: Type.Optional(Type.Number()) }),
         execute: async (args: Record<string, any>) => {
@@ -1946,43 +2136,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(kernelEnabled() ? [
       { name: "python_inspect", description: "Analyze synchronized inputs and receipts in persistent Python via public_events. Define @tool to publish reusable computation when justified. Environment actions are disabled.",
         parameters: Type.Object({ code: Type.String() }),
-        execute: async (args: Record<string, any>) => {
-          const before = components.list().map(item => `${item.kind}/${item.name}@${item.version}`).join("|");
-          await restorePythonState();
-          const cell = await python.run({ code: args.code, bindings: pythonBindings() }, async (request: KernelRequest) => {
-            if (request.t === "publish_tool") {
-              if (!prime[0]) return { error: "automatic tool publication requires P1" };
-              const name = String(request.name);
-              try {
-                if (reserved.includes(name)) throw new Error("reserved tool name");
-                const previous = components.current("tool", name);
-                if (previous) throw new Error("revise existing tools with reflect_component in ADAPT");
-                const role = request.role == null ? undefined : String(request.role);
-                if (role && !(TOOL_ROLES as readonly string[]).includes(role)) throw new Error("invalid tool role");
-                const item = await system.publishWorkspace(request);
-                components.recordChange("tool", name, cycle, cycle);
-                recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: "define" });
-                mountTool(name);
-                syncExportTools();
-                return { result: { version: item.version } };
-              } catch (error) {
-                components.recordPublishFailure(name, cycle, cycle, String(error));
-                return { error: String(error) };
-              }
-            }
-            if (request.t === "harness" && ["overview", "search", "get"].includes(String(request.op)))
-              return handleHarness(request);
-            return { error: "host mutation and consult are disabled during ADAPT" };
-          }, evolutionController?.signal);
-          recordBoundUses(cell.result);
-          system.activate();
-          const output: ReturnType<typeof result> & { mutated?: boolean } = result(cell.result, Boolean(cell.result.error));
-          if (before !== components.list().map(item => `${item.kind}/${item.name}@${item.version}`).join("|")) {
-            output.content[0].text += "\n[ADAPT component publication recorded]";
-            output.mutated = true;
-          }
-          return output;
-        } },
+        execute: async (args: Record<string, any>) => executePythonInspect(args, evolutionController?.signal) },
       ] : []),
     ];
     let adaptProbeCount = 0;
@@ -2065,7 +2219,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           return Array.isArray(parsed.task_demands) ? parsed.task_demands.length : 0;
         } catch { return 0; }
       })();
-      const passMaxRounds = (boundary.triggerMode === "periodic_floor" && passDemandCount === 0 && boundary.policy.adapt_rounds > 1)
+      const passMaxRounds = (passTrack !== "unified" && boundary.triggerMode === "periodic_floor" && passDemandCount === 0 && boundary.policy.adapt_rounds > 1)
         ? Math.max(2, Math.min(boundary.policy.adapt_rounds, Math.ceil(boundary.policy.adapt_rounds / 2)))
         : boundary.policy.adapt_rounds;
       try {
@@ -2124,39 +2278,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }]);
       return { review, changedComponents };
     };
-    const applyPinnedExperiment = (exp: PinnedExperimentInput | undefined, track: string) => {
-      if (!exp) return;
-      const defaultTtl = Math.max(2, Number(options.defaultEvolution?.noProgressCooldown ?? 2) || 2);
-      const ttl = Math.min(6, Math.max(1, Math.floor(Number(exp.ttl ?? defaultTtl) || defaultTtl)));
-      const pinId = `exp@${boundary.sequence}`;
-      const existing = readPinnedExperiment();
-      if (existing) {
-        appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded", superseded_by: pinId });
-        recordProcess({ type: "experiment_superseded", id: existing.id, superseded_by: pinId, age: existing.age, ttl: existing.ttl });
-      }
-      const pin: PinnedExperiment = {
-        id: pinId,
-        pinned_at_sequence: boundary.sequence,
-        pinned_at_boundary: reviewBoundary,
-        track,
-        hypothesis: exp.hypothesis,
-        test: exp.test,
-        expected: exp.expected,
-        ...(exp.falsifier ? { falsifier: exp.falsifier } : {}),
-        ttl,
-        age: 0,
-      };
-      writePinnedExperiment(pin);
-      recordProcess({
-        type: "experiment_pinned",
-        id: pin.id,
-        track,
-        hypothesis: pin.hypothesis,
-        test: pin.test,
-        expected: pin.expected,
-        ttl,
-      });
-    };
+
     if (boundary.extraStrategyPass) {
       const pass1Signals = boundary.triggerSignals.filter(sig => sig !== "strategy_l4_l5_overdue");
       const pass1 = await runOnePass("engineering_l1_l3", pass1Signals.length ? pass1Signals : ["milestone"], 1, 2);
@@ -2169,7 +2291,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       };
       const pass2Signals = boundary.triggerSignals.filter(sig => ["no_progress", "duplicate", "task_demand", "strategy_l4_l5_overdue"].includes(sig));
       const pass2 = await runOnePass("strategy_l4_l5", pass2Signals.length ? pass2Signals : ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
-      applyPinnedExperiment(pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
+      applyPinnedExperiment(boundary.sequence, pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
       const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
       const mergedMutations = [...pass1.review.mutations, ...pass2.review.mutations];
       const mergedNote = [pass1.review.note, pass2.review.note].filter(Boolean).join(" | ");
@@ -2216,7 +2338,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ? "unified"
         : boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
       const pass = await runOnePass(singleTrack, boundary.triggerSignals, 1, 1);
-      applyPinnedExperiment(pass.review.next_experiment, singleTrack);
+      applyPinnedExperiment(boundary.sequence, pass.review.next_experiment, singleTrack);
       writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({
         sequence: boundary.sequence,
         ...pass.review,
@@ -2244,29 +2366,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         clearReviewContinuation();
       }
     }
-    if (prime[2]) {
-      const currentOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-      if (currentOrch && eligible(currentOrch) && isExecutablePolicy(currentOrch.body)) {
-        const { refs, view } = buildExecutablePolicyView(false, false);
-        const evaluated = await system.evaluatePolicy({ kind: "activated", id: 0 }, {
-          source: currentOrch,
-          view,
-          bounds: {
-            nativeAllowed: [], nativeRequired: [],
-            componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
-            maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
-          },
-        });
-        activePolicy = evaluated.effective;
-        activeRawPolicy = evaluated.policy;
-        recomputeControls({ execPolicy: activePolicy, execSource: currentOrch });
-      } else {
-        activePolicy = undefined;
-        activeRawPolicy = undefined;
-        recomputeControls();
-      }
-    }
-    return { ok: true, controls: { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } };
+    await refreshActivePolicyAfterAdapt();
+    return { ok: true, controls: currentControls() };
   };
   const restorePythonState = async () => {
     if (!kernelEnabled() || python.alive || !syncedSequence) return false;
@@ -2485,7 +2586,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
               async () => ({ error: "bound tools cannot call the host" }), signal)).result);
           if (boundResult.error) throw new Error(boundResult.error);
-          components.recordInvocation("tool", name, cycle, cycle, { ok: true, action_producing: !evolutionController });
+          components.recordInvocation("tool", name, cycle, cycle, { ok: true, action_producing: !isAdaptActive() });
           recordBoundUse(item, true);
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
           return result(boundResult.value);
@@ -3338,7 +3439,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             reviews_since_last_improvement: reviewsSinceLastImprovement,
             consecutive_incomplete_reviews: consecutiveIncompleteReviews,
           };
-          if (due && (reflectTrack === "strategy_l4_l5" || extraStrategyPass)) {
+          if (due && (reflectTrack === "unified" || reflectTrack === "strategy_l4_l5" || extraStrategyPass)) {
             unitsSinceStrategyReview = 0;
           }
         }
@@ -3382,6 +3483,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       writeFileSync(resolve(root, `sync-${sequence}.json`), JSON.stringify({
         sequence, ok: true, adapt_due: Boolean(pendingEvolution),
         ...(pendingEvolution ? {
+          adapt_mode: (!pendingEvolution.extraStrategyPass && typeof pi.setActiveTools === "function" && typeof pi.getActiveTools === "function") ? "native_turn" : "command",
           adapt_timeout_seconds: pendingEvolution.policy.adapt_timeout_seconds,
           trigger_signals: pendingEvolution.triggerSignals,
           trigger_mode: pendingEvolution.triggerMode,
@@ -3436,6 +3538,226 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
     },
   });
+  pi.registerCommand?.("_cognitive_adapt_begin", {
+    description: "Enter a native Pi agent turn for ADAPT review using default Pi tools and budgets.",
+    handler: async () => {
+      try {
+        const boundary = pendingEvolution;
+        pendingEvolution = undefined;
+        if (!boundary) {
+          writeFileSync(resolve(root, "adapt-begin.json"), JSON.stringify({ ok: false, error: "no pending evolution boundary" }));
+          return;
+        }
+        const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified" = boundary.reflectTrack === "unified"
+          ? "unified"
+          : boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
+        const passDossier = buildBoundaryDossier(boundary, singleTrack, boundary.triggerSignals, 1);
+        const passPrompt = options.reviewPrompts?.[singleTrack] ?? ADAPT_PROMPT;
+        const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
+        const protectedSnapshots = snapshotProtectedTargets();
+        toolCallsThisUnit = 0;
+        nestedCallsThisUnit = 0;
+        graceWriteCalls = 0;
+        graceVerifyCalls = 0;
+        jobWaitCallsThisUnit = 0;
+        foldedToolCallIds.clear();
+        const toolsBeforeAdapt = typeof pi.getActiveTools === "function" ? [...(pi.getActiveTools() ?? [])] : [];
+        if (typeof pi.setActiveTools === "function" && toolsBeforeAdapt.length > 0) {
+          const blocked = ADAPT_BLOCKED_TASK_TOOLS();
+          const adaptSet = new Set(toolsBeforeAdapt.filter(name => !blocked.has(name)));
+          adaptSet.add("read_process_evidence");
+          adaptSet.add("finish_evolution");
+          if (kernelEnabled()) adaptSet.add("python_inspect");
+          pi.setActiveTools([...adaptSet]);
+        }
+        activeAdaptTurn = {
+          boundary,
+          track: singleTrack,
+          systemPrompt: passPrompt,
+          userPrompt: passDossier,
+          beforeSnapshot,
+          protectedSnapshots,
+          toolsBeforeAdapt,
+          startedAt: Date.now(),
+          mutations: [],
+        };
+        writeFileSync(resolve(root, "adapt-begin.json"), JSON.stringify({
+          ok: true,
+          sequence: boundary.sequence,
+          reflect_track: singleTrack,
+          trigger_signals: boundary.triggerSignals,
+          prompt_message: passDossier,
+        }));
+      } catch (error) {
+        activeAdaptTurn = undefined;
+        writeFileSync(resolve(root, "adapt-begin.json"), JSON.stringify({ ok: false, error: String(error) }));
+      }
+    },
+  });
+  pi.registerCommand?.("_cognitive_adapt_end", {
+    description: "Finalize a native Pi ADAPT review turn and restore Task tools.",
+    handler: async (rawArgs: string) => {
+      try {
+        const turn = activeAdaptTurn;
+        if (!turn) {
+          writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: true, decision: "no_change", controls: currentControls() }));
+          return;
+        }
+        let meta: { error?: string; timed_out?: boolean; assistant_text?: string } = {};
+        if (rawArgs && rawArgs.trim()) {
+          try { meta = JSON.parse(rawArgs) as typeof meta; } catch { /* ignore malformed meta */ }
+        }
+        const tampered = verifyAndRevertProtectedTargets(turn.protectedSnapshots);
+        if (tampered) {
+          recordProcess({ type: "adapt_target_tampered", actor: "adapt", sequence: turn.boundary.sequence, target_tampered: true });
+        }
+        const changedComponents = diffChangedComponents(turn.beforeSnapshot);
+        const hasMutations = turn.mutations.length > 0 || changedComponents.length > 0;
+        let decision: string;
+        let terminationReason: string;
+        let note: string;
+        let nextExperiment: PinnedExperimentInput | undefined;
+        if (turn.finished) {
+          terminationReason = "explicit_finish";
+          decision = hasMutations ? "evolved" : "no_change";
+          note = turn.finished.note;
+          nextExperiment = turn.finished.next_experiment;
+        } else {
+          decision = "incomplete";
+          terminationReason = meta.timed_out ? "timeout"
+            : meta.error ? "error"
+            : turn.toolCallsHitLimit ? "round_budget"
+            : "text_exit";
+          note = String(meta.assistant_text ?? meta.error ?? "");
+        }
+        const reviewSummary: Record<string, unknown> = {
+          sequence: turn.boundary.sequence,
+          decision,
+          mutations: [...turn.mutations],
+          committed_mutations: [...turn.mutations],
+          note,
+          termination_reason: terminationReason,
+          reflect_track: turn.track,
+          trigger_signals: turn.boundary.triggerSignals,
+          changed_components: changedComponents,
+          incomplete_with_mutations: decision === "incomplete" && changedComponents.length > 0,
+          mode: "native_turn",
+          ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
+          ...(meta.error ? { error_detail: String(meta.error).slice(0, 500) } : {}),
+        };
+        applyPinnedExperiment(turn.boundary.sequence, nextExperiment, turn.track);
+        writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify(reviewSummary));
+        writeFileSync(reviewsPath, JSON.stringify({
+          sequence: turn.boundary.sequence,
+          pass: 1,
+          total_passes: 1,
+          elapsed_ms: Date.now() - turn.startedAt,
+          trigger_mode: turn.boundary.triggerMode,
+          reflect_track: turn.track,
+          trigger_signals: turn.boundary.triggerSignals,
+          decision,
+          termination_reason: terminationReason,
+          mutations: [...turn.mutations],
+          changed_components: changedComponents,
+          incomplete_with_mutations: decision === "incomplete" && changedComponents.length > 0,
+          mode: "native_turn",
+          ...(meta.error ? { error_detail: String(meta.error).slice(0, 500) } : {}),
+        }) + "\n", { flag: "a" });
+        reviewsSinceLastImprovement++;
+        consecutiveIncompleteReviews = decision === "incomplete" ? consecutiveIncompleteReviews + 1 : 0;
+        if (decision === "incomplete") {
+          writeReviewContinuation({
+            sequence: turn.boundary.sequence,
+            reflect_track: turn.track,
+            termination_reason: terminationReason,
+            decision: "incomplete",
+            committed_mutations: [...turn.mutations],
+            changed_components: changedComponents.slice(0, 6),
+          });
+        } else {
+          clearReviewContinuation();
+        }
+        await refreshActivePolicyAfterAdapt();
+        if (typeof pi.setActiveTools === "function" && turn.toolsBeforeAdapt.length > 0) {
+          const restored = new Set(turn.toolsBeforeAdapt.filter(name => !ADAPT_ONLY_TOOLS.has(name)));
+          for (const ch of changedComponents) {
+            if (ch.kind === "tool" && !ch.retired && !ch.role) restored.add(ch.name);
+          }
+          pi.setActiveTools([...restored]);
+        }
+        activeAdaptTurn = undefined;
+        writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: true, decision, controls: currentControls() }));
+      } catch (error) {
+        const turn = activeAdaptTurn;
+        if (turn && typeof pi.setActiveTools === "function" && turn.toolsBeforeAdapt.length > 0) {
+          pi.setActiveTools(turn.toolsBeforeAdapt.filter(name => !ADAPT_ONLY_TOOLS.has(name)));
+        }
+        activeAdaptTurn = undefined;
+        writeFileSync(resolve(root, "adapt-ack.json"), JSON.stringify({ ok: false, error: String(error) }));
+      }
+    },
+  });
+  if (options.evolutionEnabled && typeof pi.setActiveTools === "function") {
+    pi.on("session_start", () => {
+      if (!activeAdaptTurn) stripAdaptOnlyTools();
+    });
+    pi.registerTool({
+      name: "read_process_evidence",
+      label: "read_process_evidence",
+      executionMode: "sequential",
+      description: readProcessEvidenceDesc,
+      parameters: readProcessEvidenceParams,
+      execute: async (_id: string, args: Record<string, any>) =>
+        executeReadProcessEvidence(activeAdaptTurn?.boundary.sequence ?? syncedSequence, args),
+    });
+    if (kernelEnabled()) {
+      pi.registerTool({
+        name: "python_inspect",
+        label: "python_inspect",
+        executionMode: "sequential",
+        description: "Analyze synchronized inputs and receipts in persistent Python via public_events. Define @tool to publish reusable computation when justified. Environment actions are disabled.",
+        parameters: Type.Object({ code: Type.String() }),
+        execute: async (_id: string, args: Record<string, any>) => executePythonInspect(args),
+      });
+    }
+    pi.registerTool({
+      name: "finish_evolution",
+      label: "finish_evolution",
+      executionMode: "sequential",
+      description: "End the current ADAPT review and return to the task.",
+      parameters: Type.Object({
+        decision: Type.Union([Type.Literal("evolved"), Type.Literal("no_change"), Type.Literal("applied")]),
+        note: Type.String(),
+        mutations: Type.Optional(Type.Array(Type.String())),
+        changed_components: Type.Optional(Type.Array(Type.String())),
+        next_experiment: Type.Optional(Type.Object({
+          hypothesis: Type.String(),
+          test: Type.String(),
+          expected: Type.String(),
+          falsifier: Type.Optional(Type.String()),
+          ttl: Type.Optional(Type.Number()),
+        })),
+      }),
+      execute: async (_id: string, args: Record<string, any>) => {
+        if (!activeAdaptTurn) {
+          return result("finish_evolution is only valid during an active ADAPT review", true);
+        }
+        const nextExperiment = parseNextExperiment(args?.next_experiment);
+        const decision = (activeAdaptTurn.mutations.length > 0) ? "evolved" : "no_change";
+        activeAdaptTurn.finished = {
+          decision,
+          note: String(args?.note ?? ""),
+          ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
+        };
+        return {
+          content: [{ type: "text", text: `review finished: ${decision}${nextExperiment ? " (pinned next_experiment)" : ""}` }],
+          details: { arc_action_boundary: true, finish_evolution: true },
+          evidence: { arc_action_boundary: true },
+          terminate: true,
+        };
+      },
+    });
+  }
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
@@ -3444,7 +3766,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
+      + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -3647,6 +3970,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
+        if (activeAdaptTurn) activeAdaptTurn.mutations.push("reflect_component");
         return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}`);
       } catch (error) {
         const failure = String(error);
@@ -3724,16 +4048,35 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
   pi.on("before_agent_start", async (event, ctx) => {
     consultContext = ctx;
+    if (activeAdaptTurn) {
+      return { systemPrompt: activeAdaptTurn.systemPrompt };
+    }
+    stripAdaptOnlyTools();
     const active = components.list();
     const ws = system.worldState();
     const matchedSkills = system.matchedComponents("skill", ws);
     const matchedPrompts = system.matchedComponents("prompt", ws);
     const matchedIds = new Set([...matchedSkills, ...matchedPrompts].map(item => `${item.kind}/${item.name}`));
+    const memoryChecksAll = records(resolve(root, "memory-checks.jsonl"));
+    const trialListAll = typeof system.trials?.all === "function" ? system.trials.all() : [];
+    const isVerifiedMemory = (item: any): boolean => {
+      if (item.kind !== "memory") return false;
+      if (item.status === "confirmed") return true;
+      const hasCheckTool = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.test(String(item.body ?? ""));
+      if (hasCheckTool) {
+        const latestForItem = [...memoryChecksAll].reverse().find(rec => rec.memory === item.name && rec.version === item.version);
+        if (latestForItem?.status !== "counterexample") return true;
+      }
+      return trialListAll.some((t: any) =>
+        t?.kind === "memory" && t?.name === item.name && t?.version === item.version
+        && t?.status === "promoted" && Boolean(t?.predicate));
+    };
     const baseInjected = active.filter(item =>
-      (item.kind === "prompt" || prime[1] && item.kind === "memory")
+      (item.kind === "prompt" || (prime[1] && item.kind === "memory"))
       && eligible(item)
       && item.status !== "probation"
       && !item.when
+      && (item.kind !== "memory" || isVerifiedMemory(item) || Boolean(activePolicy && activePolicy.use.memory.some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)))
       && (!activePolicy || (item.kind === "memory" ? activePolicy.use.memory : activePolicy.use.prompt)
         .some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash)));
     const injectedMap = new Map([...baseInjected, ...matchedSkills, ...matchedPrompts].map(item => [`${item.kind}/${item.name}`, item]));
@@ -3782,6 +4125,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const nonPromptActive = active.filter(item => item.kind !== "memory" && item.kind !== "prompt" && eligible(item));
     const autoActiveList: string[] = [];
     const callableLines: string[] = [];
+    if (prime[1]) {
+      for (const item of active) {
+        if (item.kind !== "memory" || !eligible(item) || item.status === "probation") continue;
+        const key = `${item.kind}/${item.name}`;
+        if (injectedMap.has(key)) continue;
+        callableLines.push(`memory/${item.name}@v${item.version} [on-demand: read_component, unverified]: ${item.summary}`);
+      }
+    }
     for (const item of nonPromptActive) {
       const role = String(roleOf(item) ?? "");
       const key = `${item.kind}/${item.name}`;
@@ -3983,6 +4334,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return { messages: foldedMessages, changed };
   };
   pi.on("context", event => {
+    if (activeAdaptTurn) {
+      const marker = activeAdaptTurn.userPrompt;
+      const idx = event.messages.findLastIndex(message => message.role === "user" &&
+        (typeof message.content === "string" ? message.content === marker
+          : Array.isArray(message.content) && message.content.some(part =>
+            part.type === "text" && part.text === marker)));
+      const adaptSource = idx > 0 ? event.messages.slice(idx) : event.messages;
+      const folded = intraFoldEnabled ? foldIntraEpisodeToolResults(adaptSource) : { messages: adaptSource, changed: false };
+      return (idx > 0 || folded.changed) ? { messages: folded.messages } : undefined;
+    }
     // Only trim at a known public episode boundary. The current query contains the
     // last feedback; the episode index and component evidence remain in the system prompt.
     const settled = episodes.list().at(-1);
