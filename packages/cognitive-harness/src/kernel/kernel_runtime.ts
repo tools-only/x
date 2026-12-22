@@ -7,7 +7,7 @@ import { FactLedger } from "../fact_ledger.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { LayeredComponents, type Component, type Kind, type ProofResult } from "../arc_layered_components.ts";
 import { EvolutionGate, type PublishCandidate } from "./evolution_gate.ts";
-import { TrialController, type TrialState } from "./trial_controller.ts";
+import { TrialController, type PredicateEvaluation, type ProvisionalComparison, type SuccessPredicate, type TrialState } from "./trial_controller.ts";
 import { PolicyEngine, type PolicyEvent } from "./policy_engine.ts";
 import { defaultPolicy } from "./default_policy.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
@@ -60,7 +60,13 @@ export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
   reads: number; invocations: number; action_producing: number;
   outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
-  score_last: number | null; score_delta: number | null; elapsed_ms: number | null;
+  score_last: number | null; score_delta: number | null;
+  best_before: number | null; best_after: number | null; best_delta: number | null;
+  rel_best_delta: number | null; rel_score_delta: number | null;
+  predicate_declared?: boolean;
+  predicate_evaluation?: PredicateEvaluation;
+  provisional_comparison?: ProvisionalComparison;
+  elapsed_ms: number | null;
   used_units?: Array<{ unit: number; valid: boolean; score: number | null; score_delta: number | null }>;
 };
 
@@ -242,11 +248,21 @@ export function createSelfEvolutionSystem(options: {
     };
   };
   const activate = () => {
+    const validScores = log.list()
+      .filter(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.valid === true)
+      .map(event => event.payload.score)
+      .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    const bestBefore = validScores.length > 0 ? Math.max(...validScores) : undefined;
     for (const item of pending) {
       const head = store.current(item.kind, item.name);
       if (head?.version !== item.version || head.hash !== item.hash) continue;
       const score = options.trialBaselineScore ?? continuity.snapshot().operational.latestAuthoritativeOutcome?.score;
-      const trial = trials.activate(item, continuity.snapshot().unitId, { baselineScore: typeof score === "number" ? score : undefined });
+      const predicate = item._host?.success_predicate as SuccessPredicate | undefined;
+      const trial = trials.activate(item, continuity.snapshot().unitId, {
+        baselineScore: typeof score === "number" ? score : undefined,
+        bestBefore,
+        ...(predicate ? { predicate } : {}),
+      });
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "activation", payload: { component: item, superseded: trial.status === "superseded" } }]);
     }
     pending = [];
@@ -290,7 +306,7 @@ export function createSelfEvolutionSystem(options: {
     append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...result.item } }]);
     if (!result.item.retired && result.item._host?.auto_scope?.role)
       trials.resetUnused(result.item.kind, result.item.name);
-    if (!result.item.retired && automaticComponent(result.item)) pending.push(result.item);
+    if (!result.item.retired && (automaticComponent(result.item) || Boolean(result.item._host?.success_predicate))) pending.push(result.item);
     if (!result.item.retired && result.item.scope === "library" && !automaticComponent(result.item) && library && library.root !== store.root)
       store.promoteToLibrary(result.item.kind, result.item.name, result.item.version, result.item.hash, library);
     persistTrial(); syncCapabilities();
@@ -390,7 +406,7 @@ export function createSelfEvolutionSystem(options: {
   };
   const publishRaw = async (candidate: PublishCandidate) => recordPublication(await gate.publish(candidate));
   const componentAttribution = (limit = 8): ComponentAttribution[] => {
-    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _endSeq: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _first?: number; _scores: number[];
+    type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _endSeq: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _bestBefore?: number; _bestAfter?: number; _first?: number; _scores: number[];
       _usedUnitIds: Set<number>; _usedUnits: NonNullable<ComponentAttribution["used_units"]> };
     const events = log.list();
     // Compute per-version active sequence windows [startSeq, endSeq] from publication events so
@@ -433,6 +449,7 @@ export function createSelfEvolutionSystem(options: {
         row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
           reads: 0, invocations: 0, action_producing: 0,
           outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
+          best_before: null, best_after: null, best_delta: null, rel_best_delta: null, rel_score_delta: null,
           elapsed_ms: null, _anchorSeq: win?.startSeq, _endSeq: win?.endSeq ?? Infinity,
           _lastSeq: seq, _scores: [], _usedUnitIds: new Set(), _usedUnits: [] };
         rows.set(key, row);
@@ -496,18 +513,29 @@ export function createSelfEvolutionSystem(options: {
       for (const row of rows.values()) {
         if (row._anchorSeq === undefined) continue;
         if (event.seq < row._anchorSeq) {
-          if (score !== undefined) row._baseline = score;
+          if (score !== undefined) {
+            row._baseline = score;
+            if (valid) row._bestBefore = row._bestBefore === undefined ? score : Math.max(row._bestBefore, score);
+          }
         } else if (event.seq <= row._endSeq) {
           row.outcomes_after++;
           if (valid) row.valid_after++;
-          if (score !== undefined) row._scores.push(score);
+          if (score !== undefined) {
+            row._scores.push(score);
+            if (valid) row._bestAfter = row._bestAfter === undefined ? score : Math.max(row._bestAfter, score);
+          }
         }
       }
     }
-    const trialByKey = new Map(trials.all().map(trial => [`${trial.kind}/${trial.name}@v${trial.version}`, trial.status]));
-    for (const [key, status] of trialByKey) {
+    const trialByKey = new Map(trials.all().map(trial => [`${trial.kind}/${trial.name}@v${trial.version}`, trial]));
+    for (const [key, trial] of trialByKey) {
       const existing = rows.get(key);
-      if (existing) existing.trial_status = status;
+      if (existing) {
+        existing.trial_status = trial.status;
+        if (trial.predicate) existing.predicate_declared = true;
+        if (trial.predicateEvaluation) existing.predicate_evaluation = trial.predicateEvaluation;
+        if (trial.provisionalComparison) existing.provisional_comparison = trial.provisionalComparison;
+      }
     }
     const result = [...rows.values()].filter(row => row.shown > 0 || row.reads > 0 || row.invocations > 0 || row.used_explicit > 0 || row.used_automatic > 0 || row.trial_status)
       .sort((a, b) => b._lastSeq - a._lastSeq).slice(0, Math.max(0, Math.trunc(limit)));
@@ -515,6 +543,12 @@ export function createSelfEvolutionSystem(options: {
       const first = row._scores[0] ?? null;
       const last = row._scores.at(-1) ?? null;
       const baseline = row._baseline ?? null;
+      const bestBefore = row._bestBefore ?? null;
+      const bestAfter = row._bestAfter ?? null;
+      const scoreDelta = baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null;
+      const bestDelta = bestBefore !== null && bestAfter !== null ? Number((bestAfter - bestBefore).toFixed(6)) : null;
+      const relScoreDelta = scoreDelta !== null && baseline !== null && baseline !== 0 ? Number((scoreDelta / Math.abs(baseline)).toFixed(6)) : null;
+      const relBestDelta = bestDelta !== null && bestBefore !== null && bestBefore !== 0 ? Number((bestDelta / Math.abs(bestBefore)).toFixed(6)) : null;
       const lastEvent = events.find(event => event.seq === row._lastSeq);
       const lastOutcome = [...events].reverse().find(event => event.seq > (row._anchorSeq ?? 0)
         && event.seq <= row._endSeq
@@ -523,11 +557,17 @@ export function createSelfEvolutionSystem(options: {
       const elapsed = row._anchorTs !== undefined && outcomeTs !== undefined && Number.isFinite(outcomeTs - row._anchorTs)
         ? Math.max(0, outcomeTs - row._anchorTs) : null;
       return { ref: row.ref, hash: row._hash || undefined, ...(row.trial_status ? { trial_status: row.trial_status } : {}),
+        ...(row.predicate_declared ? { predicate_declared: true } : {}),
+        ...(row.predicate_evaluation ? { predicate_evaluation: row.predicate_evaluation } : {}),
+        ...(row.provisional_comparison ? { provisional_comparison: row.provisional_comparison } : {}),
         shown: row.shown, used_explicit: row.used_explicit, used_automatic: row.used_automatic,
         reads: row.reads, invocations: row.invocations, action_producing: row.action_producing,
         outcomes_after: row.outcomes_after, valid_after: row.valid_after,
         baseline_score: baseline, score_first: first, score_last: last,
-        score_delta: baseline !== null && last !== null ? Number((last - baseline).toFixed(6)) : null, elapsed_ms: elapsed,
+        score_delta: scoreDelta,
+        best_before: bestBefore, best_after: bestAfter, best_delta: bestDelta,
+        rel_best_delta: relBestDelta, rel_score_delta: relScoreDelta,
+        elapsed_ms: elapsed,
         ...(row._usedUnits.length ? { used_units: row._usedUnits.slice(-6) } : {}) };
     });
   };

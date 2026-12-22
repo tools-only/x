@@ -79,6 +79,7 @@ const SLEEP_UNIT_MULT: Record<string, number> = {
 
 const POSIX_SLEEP_CMD_RE = /(?:^|[;&|()]\s*|\b(?:timeout\s+(?:-\S+\s+)*\S+)\s+)sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b/gi;
 const PS_SLEEP_CMD_RE = /(?:^|[;&|()]\s*)start-sleep\s+(?:(?:-s(?:econds)?\s+)?(\d+(?:\.\d+)?)|-m(?:illiseconds)?\s+(\d+(?:\.\d+)?))\b/gi;
+const PY_INLINE_SLEEP_RE = /\bpython(?:3(?:\.\d+)?)?\b[^\n]*?\s-c\s+(?:"[^"]*\b(?:time\.)?sleep\(\s*(\d+(?:\.\d+)?)\s*\)[^"]*"|'[^']*\b(?:time\.)?sleep\(\s*(\d+(?:\.\d+)?)\s*\)[^']*')/gi;
 
 function stripCommentLines(command: string): string {
   return command
@@ -98,8 +99,9 @@ export function detectLongBlockingSleep(
   command: string,
   maxSleepSeconds = 60,
 ): { detected: boolean; maxSeconds: number } {
-  const active = stripQuotedText(stripCommentLines(String(command ?? "")));
-  if (!active.trim()) return { detected: false, maxSeconds: 0 };
+  const uncommented = stripCommentLines(String(command ?? ""));
+  const active = stripQuotedText(uncommented);
+  if (!uncommented.trim()) return { detected: false, maxSeconds: 0 };
   let maxSeconds = 0;
 
   POSIX_SLEEP_CMD_RE.lastIndex = 0;
@@ -116,6 +118,14 @@ export function detectLongBlockingSleep(
   PS_SLEEP_CMD_RE.lastIndex = 0;
   while ((match = PS_SLEEP_CMD_RE.exec(active)) !== null) {
     const seconds = match[1] !== undefined ? Number(match[1]) : Number(match[2]) / 1000;
+    if (Number.isFinite(seconds) && seconds > maxSeconds) {
+      maxSeconds = seconds;
+    }
+  }
+
+  PY_INLINE_SLEEP_RE.lastIndex = 0;
+  while ((match = PY_INLINE_SLEEP_RE.exec(uncommented)) !== null) {
+    const seconds = Number(match[1] ?? match[2]);
     if (Number.isFinite(seconds) && seconds > maxSeconds) {
       maxSeconds = seconds;
     }
@@ -141,7 +151,8 @@ export function normalizeToolArgsForRepeat(toolName: string, args: unknown): unk
   const hasSleep = POSIX_SLEEP_CMD_RE.test(active) || PS_SLEEP_CMD_RE.test(active);
   POSIX_SLEEP_CMD_RE.lastIndex = 0;
   PS_SLEEP_CMD_RE.lastIndex = 0;
-  const isPollingLoop = hasSleep || (POLL_INSPECT_RE.test(active) && WAIT_LOOP_RE.test(active));
+  const isStandalonePoll = /^\s*(?:tail|head)\b/i.test(active) || /\b(?:ps|pgrep)\b[^\n]*\|\s*grep\b/i.test(active);
+  const isPollingLoop = hasSleep || isStandalonePoll || (POLL_INSPECT_RE.test(active) && WAIT_LOOP_RE.test(active));
   if (!isPollingLoop) return args;
 
   const normalizedCommand = rawCommand

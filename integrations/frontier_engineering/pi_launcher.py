@@ -897,6 +897,7 @@ def cleanup_descendant_processes(
     *,
     grace_seconds: float = 0.5,
     run_scope: str | None = None,
+    exclude_cmdline_substrings: tuple[str, ...] = (),
 ) -> int:
     """Terminate lingering descendant and run-scoped orphan processes without harming ``root_pid`` or self.
 
@@ -913,10 +914,19 @@ def cleanup_descendant_processes(
     if has_root:
         exclude.add(int(root_pid))  # type: ignore[arg-type]
     scoped = _collect_scoped_pids(scope, _linux_proc_environ_map(exclude), exclude_pids=exclude) if scope else []
+    needles = tuple(s for s in exclude_cmdline_substrings if s)
     targets: list[int] = []
     seen: set[int] = set(exclude)
     for pid in (*descendants, *scoped):
         if pid > 1 and pid not in seen:
+            if needles:
+                try:
+                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+                    if any(needle in cmdline for needle in needles):
+                        seen.add(pid)
+                        continue
+                except (OSError, PermissionError):
+                    pass
             seen.add(pid)
             targets.append(pid)
     if not targets:

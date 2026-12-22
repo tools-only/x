@@ -54,6 +54,7 @@ def _remaining_turn_budget(wall_limit: float, started: float, *, now: float | No
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
     "evolution_arm": "full",
+    "review_mode": "dual_track",
     "max_turns_per_iteration": 25,
     "isolation_mode": "container",
     "enable_python_tool": False,
@@ -219,9 +220,28 @@ def _resolve_resource_quota(options: Mapping[str, Any]) -> tuple[int | None, int
     cpu_quota = _parse_positive_int_opt(options.get("cpu_quota"))
     if cpu_quota is None:
         cpu_quota = _parse_positive_int_opt(os.environ.get("FRONTIER_CPU_QUOTA"))
-    blas_threads = _parse_positive_int_opt(options.get("blas_threads"))
-    if blas_threads is None:
-        blas_threads = _parse_positive_int_opt(os.environ.get("FRONTIER_BLAS_THREADS"))
+    host_cpus = os.cpu_count() or 1
+    if cpu_quota is None:
+        workers = _parse_positive_int_opt(os.environ.get("FRONTIER_CONCURRENCY"))
+        if workers is None:
+            workers = _parse_positive_int_opt(os.environ.get("FRONTIER_QUEUE_WORKERS"))
+        if workers is not None:
+            cpu_quota = max(2, host_cpus // workers)
+
+    raw_blas_opt = options.get("blas_threads")
+    raw_blas_env = os.environ.get("FRONTIER_BLAS_THREADS")
+    blas_explicit_disabled = (
+        (raw_blas_opt is not None and str(raw_blas_opt).strip() == "0")
+        or (raw_blas_opt is None and raw_blas_env is not None and raw_blas_env.strip() == "0")
+    )
+    if blas_explicit_disabled:
+        blas_threads: int | None = None
+    else:
+        blas_threads = _parse_positive_int_opt(raw_blas_opt)
+        if blas_threads is None:
+            blas_threads = _parse_positive_int_opt(raw_blas_env)
+        if blas_threads is None and cpu_quota is None and host_cpus >= 8:
+            blas_threads = 4
     return cpu_quota, blas_threads
 
 
@@ -697,7 +717,8 @@ class CognitivePiAlgorithm(Algorithm):
         ``evolution-latest.json`` / ``adapt-ack.json``.  The review is recorded
         as a history row so later prompts and artifacts see it.
         """
-        timeout = float(sync_out.get("adapt_timeout_seconds") or 120.0)
+        base_timeout = float(sync_out.get("adapt_timeout_seconds") or 120.0)
+        timeout = (base_timeout * 2.0 + 15.0) if sync_out.get("extra_strategy_pass") else (base_timeout + 10.0)
         ack = self._adapt(kernel, timeout)
         review: dict[str, Any] = {}
         latest = self._state_dir() / "evolution-latest.json"
@@ -706,6 +727,15 @@ class CognitivePiAlgorithm(Algorithm):
                 review = json.loads(latest.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 review = {}
+        expected_seq = sync_out.get("sequence")
+        if isinstance(expected_seq, int) and review.get("sequence") != expected_seq:
+            review = {
+                "sequence": expected_seq,
+                "decision": "incomplete",
+                "termination_reason": "adapt_rpc_timeout_or_stale",
+                "note": "ADAPT did not produce evolution-latest.json for this boundary",
+                "changed_components": [],
+            }
         changed = review.get("changed_components") or []
         raw_decision = str(review.get("decision") or "").strip()
         if raw_decision == "incomplete":
@@ -1432,6 +1462,15 @@ class CognitivePiAlgorithm(Algorithm):
             1 for r in eval_rows
             if r.get("valid") is False and r.get("decision") not in ("no_submission", "duplicate_submission")
         )
+        timeout_invalids = sum(
+            1 for r in eval_rows
+            if r.get("valid") is False
+            and (
+                r.get("failure_kind") == "timeout"
+                or r.get("timed_out") is True
+                or bool((r.get("metrics") or {}).get("timed_out"))
+            )
+        )
         incomplete_reviews = sum(1 for r in adapt_rows if r.get("decision") == "incomplete")
         incomplete_with_mut = sum(
             1 for r in adapt_rows
@@ -1442,6 +1481,7 @@ class CognitivePiAlgorithm(Algorithm):
             "total_evals": len(eval_rows),
             "valid_evals": valid_evals,
             "invalid_evals": invalid_evals,
+            "timeout_invalids": timeout_invalids,
             "duplicates": duplicates,
             "no_submissions": no_subs,
             "adapt_reviews": len(adapt_rows),
@@ -1661,6 +1701,23 @@ class CognitivePiAlgorithm(Algorithm):
         snapshot["trajectory_rows"] = rows
         snapshot["pareto_anchors"] = anchors
         snapshot["solutions"] = solutions
+        valid_delta_rows: list[dict[str, Any]] = []
+        prev_valid_score: float | None = None
+        for r in rows:
+            sc = r.get("score")
+            if r.get("valid") is True and isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc)):
+                fsc = float(sc)
+                abs_d = round(fsc - prev_valid_score, 6) if prev_valid_score is not None else None
+                rel_d = round(abs_d / abs(prev_valid_score), 6) if (abs_d is not None and prev_valid_score not in (None, 0.0)) else None
+                valid_delta_rows.append({
+                    "iter": r.get("iter"),
+                    "score": fsc,
+                    "abs_delta": abs_d,
+                    "rel_delta": rel_d,
+                    "eval_s": r.get("eval_s"),
+                })
+                prev_valid_score = fsc
+        snapshot["recent_score_deltas"] = valid_delta_rows[-5:]
         snapshot["edit_mix"] = self._edit_mix_summary(solutions)
         radar_frontier = self._radar_frontier(solutions, history_rows, eval_timeout)
         active_pin = parent.get("review_pin_ref") if isinstance(parent, dict) and parent.get("review_pin_ref") else None
@@ -1859,6 +1916,7 @@ class CognitivePiAlgorithm(Algorithm):
             "remaining_wall_s": float(remaining_wall_s) if remaining_wall_s is not None and math.isfinite(remaining_wall_s) else None,
             "remaining_model_calls": int(remaining_model_calls) if remaining_model_calls is not None else None,
             "evolution_arm": arm,
+            "review_mode": "unified" if str(options.get("review_mode") or "dual_track") == "unified" else "dual_track",
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
             "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill", True)),
@@ -1948,13 +2006,20 @@ class CognitivePiAlgorithm(Algorithm):
         score = metrics.get("combined_score", metrics.get("score", metrics.get("relative_score")))
         valid = bool(metrics.get("valid", score is not None)) and score is not None
         diagnostic = self._extract_evaluation_diagnostic(raw, metrics, valid)
+        eval_timeout = self._eval_timeout_seconds()
+        is_timeout = (not valid) and bool(
+            (eval_timeout is not None and eval_timeout > 0 and elapsed >= float(eval_timeout) * 0.95)
+            or ("timeout" in diagnostic.lower() or "timed out" in diagnostic.lower())
+        )
+        failure_kind = None if valid else ("timeout" if is_timeout else "evaluator_error")
         result: dict[str, Any] = {"valid": valid,
                 "score": score, "baseline": metrics.get("baseline_score", metrics.get("baseline")),
                 "evaluation_source": "frontier_evaluator",
                 "outcome": None if valid else "evaluator",
                 "decision": "evaluated" if valid else "invalid_candidate",
+                **({"failure_kind": failure_kind, "timed_out": is_timeout} if failure_kind is not None else {}),
                 "diagnostic": diagnostic,
-                "metrics": {**metrics, "elapsed_s": elapsed},
+                "metrics": {**metrics, "elapsed_s": elapsed, **({"failure_kind": failure_kind, "timed_out": is_timeout} if failure_kind is not None else {})},
                 "eval_host_load": eval_host_load,
                 "noise": bool(metrics.get("noise", False)), "saturation": bool(metrics.get("saturation", False))}
         if valid:
@@ -1990,9 +2055,12 @@ class CognitivePiAlgorithm(Algorithm):
             receipt["no_progress_streak"] = int(no_progress_streak)
         if iteration is not None:
             receipt["iteration"] = iteration
-        for extra_key in ("code_bytes", "diff_added", "diff_removed"):
-            if entry.get(extra_key) is not None:
-                receipt[extra_key] = entry[extra_key]
+        for extra_key in ("code_bytes", "diff_added", "diff_removed", "failure_kind", "timed_out"):
+            val = entry.get(extra_key)
+            if val is None and extra_key in ("failure_kind", "timed_out"):
+                val = (entry.get("metrics") or {}).get(extra_key)
+            if val is not None:
+                receipt[extra_key] = val
         return receipt
 
     # -- wiring helpers -----------------------------------------------------
@@ -2077,6 +2145,7 @@ class CognitivePiAlgorithm(Algorithm):
             run_meta={"frontier_pi": True, "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
                       "enable_python_tool": bool(options["enable_python_tool"]),
                       "enable_codemode": bool(options["enable_codemode"]),
+                      "review_mode": "unified" if str(options.get("review_mode") or "dual_track") == "unified" else "dual_track",
                       "advisory_trials": bool(options["advisory_trials"]),
                       "trial_window": int(options["trial_window"]), "target": target_name})
         # Enabling. L5 primitives: keep ./.archive/best<ext> in sync with every committed best
@@ -2539,9 +2608,11 @@ class CognitivePiAlgorithm(Algorithm):
                 # Reap any lingering background/orphaned child processes spawned by bash
                 # (including reparented nohup processes matching run_scope) before official
                 # evaluation starts so CPUs are uncontested.
+                exclude_markers = ("pi_task_python_kernel.py",) if bool(options["enable_python_tool"]) else ()
                 cleaned = cleanup_descendant_processes(
                     getattr(getattr(kernel, "process", None), "pid", None),
                     run_scope=run_scope,
+                    exclude_cmdline_substrings=exclude_markers,
                 )
                 if cleaned:
                     tracker.run_meta["orphan_processes_cleaned"] = int(tracker.run_meta.get("orphan_processes_cleaned", 0)) + cleaned
@@ -2584,11 +2655,11 @@ class CognitivePiAlgorithm(Algorithm):
                         no_sub_summary, no_sub_diag = _format_no_submission_summary(all_turn_events)
                         if infra_err and not no_sub_diag:
                             no_sub_diag = infra_detail
-                        no_sub_entry = tracker.note_no_submission(
-                            iteration, no_sub_summary, no_sub_diag, parent_selection=parent
-                        )
-                        history_rows.append(no_sub_entry)
                         if infra_err:
+                            no_sub_entry = tracker.note_infra_error(
+                                iteration, no_sub_summary, no_sub_diag, parent_selection=parent
+                            )
+                            history_rows.append(no_sub_entry)
                             none_payload: dict[str, Any] = {
                                 "status": "environment_error", "infra_error": True,
                                 "summary": no_sub_summary,
@@ -2597,6 +2668,10 @@ class CognitivePiAlgorithm(Algorithm):
                                 "run_complete": False, "final": False, "iteration": iteration,
                             }
                         else:
+                            no_sub_entry = tracker.note_no_submission(
+                                iteration, no_sub_summary, no_sub_diag, parent_selection=parent
+                            )
+                            history_rows.append(no_sub_entry)
                             none_payload = {
                                 "status": "unknown", "summary": no_sub_summary,
                                 "no_progress_streak": tracker.no_progress_streak,

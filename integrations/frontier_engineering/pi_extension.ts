@@ -50,6 +50,7 @@ export type FrontierPiConfig = {
   max_job_wait_seconds?: number | null;
   block_long_sleep_seconds?: number | null;
   evolution_arm: "full" | "fixed";
+  review_mode?: "dual_track" | "unified";
   export_tools_dir: string;
   advisory_trials: boolean;
   trial_window: number;
@@ -276,7 +277,7 @@ export class FrontierPiAdapter implements DomainAdapter {
     return { relative_score: feedback.relative_score, measurement_interval: feedback.measurement_interval ?? "unreported" };
   }
   /** Slice 3: compact, domain-specific briefing facts for ADAPT tracks (read live from the state snapshot). */
-  reviewBrief(track: "engineering_l1_l3" | "strategy_l4_l5"): Record<string, unknown> {
+  reviewBrief(track: "engineering_l1_l3" | "strategy_l4_l5" | "unified"): Record<string, unknown> {
     const readJson = (path: string | undefined): Record<string, any> | undefined => {
       if (!path || !existsSync(path)) return undefined;
       try { return JSON.parse(readFileSync(path, "utf8")) as Record<string, any>; } catch { return undefined; }
@@ -294,9 +295,10 @@ export class FrontierPiAdapter implements DomainAdapter {
       },
       ...(state.run_health && typeof state.run_health === "object" ? { run_health: state.run_health } : {}),
       ...(state.official_eval_budget && typeof state.official_eval_budget === "object" ? { official_eval_budget: state.official_eval_budget } : {}),
-      ...(Array.isArray(state.task_demands) && state.task_demands.length ? { task_demands: state.task_demands.slice(0, 6) } : {}),
+      ...(Array.isArray(state.recent_score_deltas) && state.recent_score_deltas.length ? { recent_score_deltas: state.recent_score_deltas.slice(-5) } : {}),
+      ...(track !== "unified" && Array.isArray(state.task_demands) && state.task_demands.length ? { task_demands: state.task_demands.slice(0, 6) } : {}),
     };
-    if (track === "engineering_l1_l3" && state.artifact_digest && typeof state.artifact_digest === "object") {
+    if ((track === "engineering_l1_l3" || track === "unified") && state.artifact_digest && typeof state.artifact_digest === "object") {
       const ad = state.artifact_digest as Record<string, any>;
       brief.artifact_digest = {
         path: ad.path, lines: ad.lines, bytes: ad.bytes, sha12: ad.sha12,
@@ -305,7 +307,7 @@ export class FrontierPiAdapter implements DomainAdapter {
         ...(ad.parse_error ? { parse_error: ad.parse_error } : {}),
       };
     }
-    if (track !== "strategy_l4_l5") return brief;
+    if (track !== "strategy_l4_l5" && track !== "unified") return brief;
     const rows: Array<Record<string, any>> = Array.isArray(state.trajectory_rows) ? state.trajectory_rows : [];
     const anchors: Array<Record<string, any>> = Array.isArray(state.pareto_anchors) ? state.pareto_anchors : [];
     const fmtAnchor = (anchor: Record<string, any>) => ({
@@ -464,9 +466,11 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     adapter,
     reviewPrompt: readFileSync(new URL("./pi_adapt_prompt.md", import.meta.url), "utf8"),
     dossierMode: "compact_dual_track",
+    reviewMode: config.review_mode === "unified" ? "unified" : "dual_track",
     reviewPrompts: {
       engineering_l1_l3: readFileSync(new URL("./pi_adapt_prompt_engineering.md", import.meta.url), "utf8"),
       strategy_l4_l5: readFileSync(new URL("./pi_adapt_prompt_strategy.md", import.meta.url), "utf8"),
+      unified: readFileSync(new URL("./pi_adapt_prompt_unified.md", import.meta.url), "utf8"),
     },
     prime: [1, 2, 3, 4].map(() => full),
     projectionThreshold: 12000,

@@ -5,8 +5,8 @@ import { resolve } from "node:path";
 import { defaultLayerForCarrier, type CarrierKind } from "../capability_model.ts";
 import type { ComponentAttribution } from "./kernel_runtime.ts";
 
-export type Track = "engineering_l1_l3" | "strategy_l4_l5";
-export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000 };
+export type Track = "engineering_l1_l3" | "strategy_l4_l5" | "unified";
+export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000, unified: 10000 };
 
 const ZERO_OMIT_KEYS = new Set(["repeated_ops", "failures", "failure_signatures", "local_ok_official_failed",
   "open_findings", "prior_strategy_trials", "refuted_directions"]);
@@ -38,6 +38,7 @@ export function buildComponentRegistry(input: {
   attribution: ComponentAttribution[];
   componentVersions: Array<Record<string, any>> | undefined;
   roleOf: (item: Record<string, any>) => unknown;
+  omitLifecycleFlags?: boolean;
 }): { components: Array<Record<string, unknown>>; attrById: Map<string, ComponentAttribution> } {
   const versions = new Map<string, Record<string, any>>();
   for (const version of input.componentVersions ?? []) {
@@ -72,7 +73,13 @@ export function buildComponentRegistry(input: {
     const errors = ver?.task_invocation_errors ?? 0;
     const scoreDelta = typeof attr?.score_delta === "number" && Number.isFinite(attr.score_delta)
       ? Number(attr.score_delta.toFixed(4)) : undefined;
-    const lifecycleFlag = lifecycleFlagFor(String(item.kind), shown, reads, invocations, actionProducing, errors);
+    const bestDelta = typeof attr?.best_delta === "number" && Number.isFinite(attr.best_delta)
+      ? Number(attr.best_delta.toFixed(4)) : undefined;
+    const relBestDelta = typeof attr?.rel_best_delta === "number" && Number.isFinite(attr.rel_best_delta)
+      ? Number(attr.rel_best_delta.toFixed(6)) : undefined;
+    const lifecycleFlag = input.omitLifecycleFlags
+      ? undefined
+      : lifecycleFlagFor(String(item.kind), shown, reads, invocations, actionProducing, errors);
     return omitEmpty({
       id,
       layer: item.layer ?? defaultLayerForCarrier(item.kind as CarrierKind),
@@ -82,6 +89,8 @@ export function buildComponentRegistry(input: {
       status: item.status,
       verification: item.kind === "memory" ? (item._host?.proof?.outcome ?? "unverified") : undefined,
       trial_status: attr?.trial_status,
+      ...(attr?.predicate_declared ? { predicate_declared: true } : {}),
+      ...(attr?.provisional_comparison ? { provisional: true } : {}),
       shown,
       used: (attr?.used_explicit ?? 0) + (attr?.used_automatic ?? 0),
       ...(reads > 0 ? { reads } : {}),
@@ -89,6 +98,8 @@ export function buildComponentRegistry(input: {
       ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
       errors,
       ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
+      ...(bestDelta !== undefined ? { best_delta: bestDelta } : {}),
+      ...(relBestDelta !== undefined ? { rel_best_delta: relBestDelta } : {}),
       ...(lifecycleFlag ? { lifecycle_flag: lifecycleFlag } : {}),
       used_units: attr?.used_units?.length ? attr.used_units : undefined,
       summary: clip(item.summary, 110),
@@ -121,17 +132,28 @@ export function buildComponentRegistry(input: {
     const errors = ver?.task_invocation_errors ?? 0;
     const scoreDelta = typeof attr.score_delta === "number" && Number.isFinite(attr.score_delta)
       ? Number(attr.score_delta.toFixed(4)) : undefined;
-    const lifecycleFlag = lifecycleFlagFor(kind, attr.shown, reads, invocations, actionProducing, errors);
+    const bestDelta = typeof attr.best_delta === "number" && Number.isFinite(attr.best_delta)
+      ? Number(attr.best_delta.toFixed(4)) : undefined;
+    const relBestDelta = typeof attr.rel_best_delta === "number" && Number.isFinite(attr.rel_best_delta)
+      ? Number(attr.rel_best_delta.toFixed(6)) : undefined;
+    const lifecycleFlag = input.omitLifecycleFlags
+      ? undefined
+      : lifecycleFlagFor(kind, attr.shown, reads, invocations, actionProducing, errors);
     seen.add(attr.ref);
     components.push(omitEmpty({
       id: attr.ref, layer: defaultLayerForCarrier(kind as CarrierKind), status: "historical",
-      trial_status: attr.trial_status, shown: attr.shown,
+      trial_status: attr.trial_status,
+      ...(attr.predicate_declared ? { predicate_declared: true } : {}),
+      ...(attr.provisional_comparison ? { provisional: true } : {}),
+      shown: attr.shown,
       used: attr.used_explicit + attr.used_automatic,
       ...(reads > 0 ? { reads } : {}),
       ...(kind !== "memory" || invocations > 0 ? { invocations } : {}),
       ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
       errors,
       ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
+      ...(bestDelta !== undefined ? { best_delta: bestDelta } : {}),
+      ...(relBestDelta !== undefined ? { rel_best_delta: relBestDelta } : {}),
       ...(lifecycleFlag ? { lifecycle_flag: lifecycleFlag } : {}),
       used_units: attr.used_units?.length ? attr.used_units.slice(-1) : undefined,
       v: Number(versionPart),
@@ -600,6 +622,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
       control_surface: omitEmpty({
         wired_keys: input.wiredControlKeys,
         effective: effectiveControls,
+        effective_sources: input.effectiveControlSources,
+        control_conflicts: input.controlConflicts,
         valid_domains: strategyBrief.control_valid_domains,
         active_orchestration: orchestrationSummary,
         active_workflow: activeWorkflow,

@@ -31,4 +31,4 @@ Use `read_process_evidence`, `read_component`, or `read_workspace_file` only if 
 
 ## Output
 
-Make at most one high-leverage loop-bound change (or retire stale components) via `reflect_component`, optionally pin `next_experiment`, then call `finish_evolution(decision, note)` with a concise evidence-backed rationale.
+Make at most one high-leverage loop-bound change (or retire stale components) via `reflect_component` (optionally attaching `success_predicate: {metric, direction, compare?, threshold?, min_rel_delta?, window?, require_adoption?}` for mechanical retain/rollback when its validation window closes; without one, the host records only a `provisional` comparison), optionally pin `next_experiment`, then call `finish_evolution(decision, note)` with a concise evidence-backed rationale.

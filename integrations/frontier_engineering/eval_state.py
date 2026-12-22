@@ -259,7 +259,7 @@ class StreamingBudgetProxy:
                 self.rejected += 1
                 self.last_reject_reason = "wall_clock_budget_exhausted"
                 return False, self.last_reject_reason
-            if self.max_model_calls and self.calls + self.reserved >= self.max_model_calls:
+            if self.max_model_calls and self.calls >= self.max_model_calls:
                 self.rejected += 1
                 self.last_reject_reason = "model_call_budget_exhausted"
                 return False, self.last_reject_reason
@@ -349,12 +349,13 @@ class StreamingBudgetProxy:
         return self.deadline - time.monotonic()
 
     def _open_upstream(self, method: str, path: str, headers: Mapping[str, str],
-                       body: bytes) -> http.client.HTTPConnection:
+                       body: bytes, *, max_wait: float | None = None) -> http.client.HTTPConnection:
         parsed = urlsplit(self.upstream_base)
         connection_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         remaining = self._remaining_seconds()
-        eff_connect = max(0.5, min(self.connect_timeout, remaining)) if remaining > 0 else 0.5
-        eff_read = max(1.0, min(self.timeout, remaining)) if remaining > 0 else 1.0
+        budget = remaining if max_wait is None else min(remaining, max_wait)
+        eff_connect = max(0.5, min(self.connect_timeout, budget)) if budget > 0 else 0.5
+        eff_read = max(1.0, min(self.timeout, budget)) if budget > 0 else 1.0
         connection = connection_cls(
             parsed.hostname,
             parsed.port or (443 if parsed.scheme == "https" else 80),
@@ -508,12 +509,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     ) -> tuple[http.client.HTTPConnection | None, http.client.HTTPResponse | None, Exception | None, int, float]:
         proxy = self.proxy
         started = time.monotonic()
+        request_deadline = min(proxy.deadline, started + proxy.timeout) if proxy.timeout > 0 else proxy.deadline
         retries_done = 0
         last_error: Exception | None = None
         for attempt in range(proxy.max_retries + 1):
             upstream: http.client.HTTPConnection | None = None
             try:
-                upstream = proxy._open_upstream(method, self.path, self.headers, request_body)
+                per_attempt_budget = max(0.5, request_deadline - time.monotonic()) if math.isfinite(request_deadline) else None
+                upstream = proxy._open_upstream(method, self.path, self.headers, request_body, max_wait=per_attempt_budget)
                 response = upstream.getresponse()
             except (OSError, http.client.HTTPException) as error:
                 if upstream is not None:
@@ -524,7 +527,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 last_error = error
                 if attempt < proxy.max_retries:
                     backoff = min(10.0, proxy.retry_backoff_base * (2 ** attempt))
-                    remaining = proxy._remaining_seconds()
+                    remaining = min(proxy._remaining_seconds(), request_deadline - time.monotonic()) if math.isfinite(request_deadline) else proxy._remaining_seconds()
                     if remaining > backoff + 0.5:
                         if backoff > 0:
                             time.sleep(backoff)
@@ -536,7 +539,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             ttfb_ms = round((time.monotonic() - started) * 1000.0, 2)
             if response.status in _RETRYABLE_UPSTREAM_STATUSES and attempt < proxy.max_retries:
                 backoff = min(10.0, proxy.retry_backoff_base * (2 ** attempt))
-                remaining = proxy._remaining_seconds()
+                remaining = min(proxy._remaining_seconds(), request_deadline - time.monotonic()) if math.isfinite(request_deadline) else proxy._remaining_seconds()
                 if remaining > backoff + 0.5:
                     try:
                         response.read()
@@ -2370,6 +2373,38 @@ class FrontierEvalTracker:
         if parent_selection:
             entry["parent_selection"] = dict(parent_selection)
         self.evaluate_stop(entry)
+        self.write_history(entry)
+        self._write_result()
+        return entry
+
+    def note_infra_error(
+        self,
+        iteration: int,
+        summary: str,
+        diagnostic: str = "",
+        *,
+        parent_selection: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record an upstream/provider infra failure without advancing task progress or iteration counters."""
+        entry: dict[str, Any] = {
+            "iteration": int(iteration),
+            "sha256": None,
+            "parent": (parent_selection.get("parent") if isinstance(parent_selection, Mapping) else None),
+            "decision": "environment_error",
+            "infra_error": True,
+            "valid": False,
+            "improved": False,
+            "score": None,
+            "relative_score": None,
+            "best_score_before": self.best_score,
+            "best_score_after": self.best_score,
+            "no_progress_streak": self.no_progress_streak,
+            "plateau_active": self.is_plateau_active(),
+            "summary": summary,
+            "validation_diagnostic": diagnostic,
+        }
+        if parent_selection:
+            entry["parent_selection"] = dict(parent_selection)
         self.write_history(entry)
         self._write_result()
         return entry

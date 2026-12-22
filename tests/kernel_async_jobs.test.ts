@@ -321,3 +321,56 @@ test("bash long sleep blocked, normalized poll repeats trip breaker, wait_job ex
   assert.ok(proc.some(e => e.type === "blocking_sleep_blocked"));
   assert.ok(proc.some(e => e.type === "job_canceled" && e.reason === "unit_submitted"));
 });
+
+test("Direction 1: inline python sleep blocked, standalone tail/ps|grep normalized, bounded getJob tail read, and verifyBeforeSubmit respects localVerificationTools", async () => {
+  // Inline python sleep detection.
+  assert.deepEqual(detectLongBlockingSleep('python -c "import time; time.sleep(300)"', 60), { detected: true, maxSeconds: 300 });
+  assert.deepEqual(detectLongBlockingSleep("python3 -c 'from time import sleep; sleep(120)'", 60), { detected: true, maxSeconds: 120 });
+  assert.equal(detectLongBlockingSleep('python -c "import time; time.sleep(5)"', 60).detected, false);
+  assert.equal(detectLongBlockingSleep('echo "sleep 300"', 60).detected, false);
+  assert.equal(detectLongBlockingSleep('python -c "asleep_300 = 1"', 60).detected, false);
+
+  // Standalone tail and ps | grep normalization collapse without affecting normal python runs.
+  const t1 = normalizeToolArgsForRepeat("bash", { command: "tail -n 20 work/log.txt" });
+  const t2 = normalizeToolArgsForRepeat("bash", { command: "tail -n 30 work/log.txt" });
+  assert.deepEqual(t1, t2);
+  const p1 = normalizeToolArgsForRepeat("bash", { command: "ps aux | grep solver" });
+  const p2 = normalizeToolArgsForRepeat("bash", { command: "ps aux | grep solver", timeout: 120 });
+  assert.deepEqual(p1, p2);
+  const s1 = normalizeToolArgsForRepeat("bash", { command: "python bench.py --seed 1" });
+  const s2 = normalizeToolArgsForRepeat("bash", { command: "python bench.py --seed 2" });
+  assert.notDeepEqual(s1, s2);
+
+  // verifyBeforeSubmit must NOT be satisfied by a succeeded job when bash/powershell is not in localVerificationTools.
+  const root = mkdtempSync(join(tmpdir(), "async-job-verify-gate-"));
+  const workspaceRoot = join(root, "ws");
+  const { tools, commands } = makeAsyncHost({
+    root,
+    workspaceRoot,
+    workspacePolicy: {
+      workspaceRoot,
+      enableWorkTool: false,
+      enablePythonTool: false,
+      localVerificationTools: ["python"],
+      asyncJobs: { enabled: true, maxConcurrentJobs: 2, maxJobWallSeconds: 20, maxWaitSeconds: 60 },
+    },
+  });
+  await tools.get("reflect_component").execute("vgate", {
+    op: "define",
+    kind: "orchestration",
+    name: "verify_gate",
+    body: JSON.stringify({ policy: { controls: { verifyBeforeSubmit: true } } }),
+  });
+  writeInput(root, 1);
+  await commands.get("_cognitive_sync").handler("1");
+  const job = parseToolJson(await tools.get("start_job").execute("s1", {
+    label: "echo_ok",
+    command: `node -e "console.log('line1\\n'.repeat(3000) + 'TAIL_END_MARKER')"`,
+  }));
+  await tools.get("wait_job").execute("w1", { job_ids: [job.job_id], timeout_s: 5 });
+  const info = parseToolJson(await tools.get("get_job").execute("g1", { job_id: job.job_id, tail_lines: 3 }));
+  assert.match(info.tail, /TAIL_END_MARKER/);
+  const blocked = await tools.get("submit_candidate").execute("sub", { action: { ok: true } });
+  assert.equal(Boolean(blocked.isError), true);
+  assert.match(blocked.content[0].text, /verifyBeforeSubmit/);
+});

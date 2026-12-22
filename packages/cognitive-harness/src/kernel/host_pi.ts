@@ -9,6 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { LayeredComponents, normalizeComponentName, type Component, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
+import { normalizeSuccessPredicate, type SuccessPredicate } from "./trial_controller.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
 import { validatePythonTool, workspacePythonSource } from "../workspace_tool_bridge.ts";
@@ -179,8 +180,10 @@ export type PiHostOptions = {
   wiredControlKeys?: readonly string[];
   /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
   dossierMode?: "legacy" | "compact_dual_track";
+  /** Review dispatch mode: dual_track (default baseline) or unified (single unbiased L1-L5 view). */
+  reviewMode?: "dual_track" | "unified";
   /** Optional per-track review prompts keyed by reflect track. */
-  reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5", string>>;
+  reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5" | "unified", string>>;
   scopeTransitionMode?: "cross_scope" | "same_scope_local_only";
   /** Optional per-kind body length caps for this Pi host. */
   componentLimits?: Partial<Record<Kind, number | null>>;
@@ -278,7 +281,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ...(baseAdapter.workspaceContext ? { workspaceContext: () => baseAdapter.workspaceContext!() } : {}),
     ...(baseAdapter.objectiveContext ? { objectiveContext: () => baseAdapter.objectiveContext!() } : {}),
     ...(baseAdapter.reviewBrief
-      ? { reviewBrief: (track: "engineering_l1_l3" | "strategy_l4_l5") => baseAdapter.reviewBrief!(track) }
+      ? { reviewBrief: (track: "engineering_l1_l3" | "strategy_l4_l5" | "unified") => (baseAdapter.reviewBrief as any)(track) }
       : {}),
     ...(baseAdapter.validateCandidate
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
@@ -382,6 +385,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const settledToolCalls = new Set<string>();
   let loop: CompiledLoopGraph | undefined;
   let loopComponentName: string | undefined;
+  const orchestrationOrder: string[] = [];
+  type ControlConflict = {
+    key: string;
+    previous_source: string;
+    previous_value: unknown;
+    effective_source: string;
+    effective_value: unknown;
+  };
+  let controlSourcesByKey = new Map<string, NonNullable<ReturnType<typeof components.current>>>();
+  let activeControlConflicts: ControlConflict[] = [];
+  let providerCircuitTripped = false;
   let reviewBoundary = 0;
   let unitsSinceStrategyReview = 0;
   let unitsSinceL4L5Action = 0;
@@ -607,7 +621,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     policy: ReviewPolicy;
     triggerSignals: string[];
     triggerMode?: "periodic_floor" | "demand_driven";
-    reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5";
+    reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5" | "unified";
     extraStrategyPass: boolean;
     /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
     trackLabel?: string;
@@ -666,6 +680,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let toolCallsThisUnit = 0;
   let jobWaitCallsThisUnit = 0;
   let consecutiveIdleJobWaits = 0;
+  const verifiedJobIdsThisUnit = new Set<string>();
   let unitToolWaits: ToolWait[] = [];
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
@@ -788,7 +803,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Without a configured maxToolCallsPerUnit it is ignored.
   const effectiveMaxToolCalls = () => {
     if (maxToolCallsPerUnit === undefined) return undefined;
-    const controls = { ...system.control.getControls(), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+    const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const raw = Number(controls.unitTurnBudget);
     if (!Number.isFinite(raw)) return maxToolCallsPerUnit;
     const cap = Math.max(1, Math.floor(maxToolCallsPerUnit * 2));
@@ -940,6 +955,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const input = (event?.input ?? {}) as Record<string, unknown>;
     const isStop = earlyStop?.enabled && name === earlyStopTool;
     const isSubmit = name === options.submission.name;
+    if (!evolutionController && providerCircuitTripped && !isStop) {
+      return {
+        block: true as const,
+        reason: "provider_error_circuit_breaker: consecutive upstream provider errors exceeded threshold; stop issuing tools in this unit",
+      };
+    }
     if (workspacePolicy) {
       try {
         if (["read", "grep", "find", "ls"].includes(name)) {
@@ -1106,10 +1127,90 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let controlSource: ReturnType<typeof components.current>;
   let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
   const consumedControlKeys = new Set<string>();
+  const recomputeControls = (opts?: {
+    execPolicy?: EffectivePolicy;
+    execSource?: ReturnType<typeof components.current>;
+    recordEvent?: boolean;
+  }) => {
+    const merged: Record<string, unknown> = {};
+    const nextSources = new Map<string, NonNullable<ReturnType<typeof components.current>>>();
+    const conflicts: ControlConflict[] = [];
+    const activeDecl = components.list("orchestration")
+      .filter(item => eligible(item) && !isExecutablePolicy(item.body) && !isWorkflowSource(item.body));
+    const orderIdx = (name: string) => orchestrationOrder.indexOf(name);
+    activeDecl.sort((a, b) => {
+      const ia = orderIdx(a.name);
+      const ib = orderIdx(b.name);
+      if (ia === -1 && ib === -1) return a.name.localeCompare(b.name);
+      if (ia === -1) return -1;
+      if (ib === -1) return 1;
+      return ia - ib;
+    });
+    let lastDeclSource: ReturnType<typeof components.current>;
+    for (const item of activeDecl) {
+      const declared = declarativeControls(item.body);
+      if (!declared) continue;
+      try {
+        options.validateControls?.(declared);
+      } catch (error) {
+        recordProcess({ type: "orchestration_error", component: item.name, error: String(error) });
+        continue;
+      }
+      for (const [key, val] of Object.entries(declared)) {
+        const prev = nextSources.get(key);
+        if (prev && prev.name !== item.name) {
+          conflicts.push({
+            key,
+            previous_source: `orchestration/${prev.name}@v${prev.version}`,
+            previous_value: merged[key],
+            effective_source: `orchestration/${item.name}@v${item.version}`,
+            effective_value: val,
+          });
+        }
+        merged[key] = val;
+        nextSources.set(key, item);
+      }
+      lastDeclSource = item;
+    }
+    activeDeclaredControls = Object.keys(merged).length > 0 ? merged : undefined;
+    const effective: Record<string, unknown> = { ...merged };
+    const execControls = opts?.execPolicy?.controls as Record<string, unknown> | undefined;
+    if (execControls && opts?.execSource) {
+      for (const [key, val] of Object.entries(execControls)) {
+        const prev = nextSources.get(key);
+        if (prev && prev.name !== opts.execSource.name) {
+          conflicts.push({
+            key,
+            previous_source: `orchestration/${prev.name}@v${prev.version}`,
+            previous_value: effective[key],
+            effective_source: `orchestration/${opts.execSource.name}@v${opts.execSource.version}`,
+            effective_value: val,
+          });
+        }
+        effective[key] = val;
+        nextSources.set(key, opts.execSource);
+      }
+    }
+    controlSourcesByKey = nextSources;
+    activeControlConflicts = conflicts;
+    controlSource = opts?.execSource ?? lastDeclSource;
+    system.control.setControls(Object.keys(effective).length > 0 ? effective : undefined);
+    if (opts?.recordEvent) {
+      const sources = Object.fromEntries(
+        [...nextSources.entries()].map(([k, v]) => [k, `orchestration/${v.name}@v${v.version}`]),
+      );
+      recordProcess({
+        type: "control_merge",
+        effective,
+        sources,
+        ...(conflicts.length > 0 ? { conflicts } : {}),
+      });
+    }
+    return effective;
+  };
   const recordControlConsumption = (key: string, value: unknown, changed: boolean) => {
-    if (evolutionController || !loopComponentName) return;
-    const source = controlSource;
-    if (!source || !eligible(source) || isWorkflowSource(source.body)) return;
+    const source = controlSourcesByKey.get(key) ?? controlSource;
+    if (evolutionController || !source || !eligible(source) || isWorkflowSource(source.body)) return;
     const identity = `${syncedSequence}:${source.name}:${source.version}:${source.hash}:${key}:${JSON.stringify(value)}`;
     if (consumedControlKeys.has(identity)) return;
     consumedControlKeys.add(identity);
@@ -1234,12 +1335,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           scope: "task",
         });
         if (gate.action === "pause" && gate.reason === "provider_error_circuit_breaker") {
+          providerCircuitTripped = true;
           recordProcess({
             type: "provider_error_circuit_breaker",
             checkpoint: gate.checkpoint ?? null,
           });
         }
       } else {
+        providerCircuitTripped = false;
         recordProcess({ type: "usage", usage: event.message.usage ?? null });
         system.control.recordModelOutcome({ ok: true, tokens: usageTokens(event.message.usage) });
       }
@@ -1611,7 +1714,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
     };
     const buildDossier = (
-      passTrack: "engineering_l1_l3" | "strategy_l4_l5",
+      passTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified",
       passSignals: string[],
       passIndex: number,
       pass1Handoff?: PassHandoff,
@@ -1622,7 +1725,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       // Compact dual-track dossier is the default projection; dossierMode:"legacy" keeps the pre-Slice-3 JSON shape as a one-word rollback.
       if (options.dossierMode !== "legacy") {
         const brief = (() => {
-          try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
+          try { return (system.adapter as { reviewBrief?: (track: "engineering_l1_l3" | "strategy_l4_l5" | "unified") => Record<string, unknown> }).reviewBrief?.(passTrack) ?? {}; }
           catch { return {}; }
         })();
         const described = adapterDefaultEvolution();
@@ -1631,6 +1734,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           triggerMode: boundary.triggerMode,
           reviews, checks, processEvents, findings,
           activePolicy, activeDeclaredControls,
+          effectiveControlSources: controlSourcesByKey.size > 0
+            ? Object.fromEntries([...controlSourcesByKey.entries()].map(([k, v]) => [k, `orchestration/${v.name}@v${v.version}`]))
+            : undefined,
+          controlConflicts: activeControlConflicts.length > 0 ? activeControlConflicts : undefined,
           unitMetaByIndex,
           unitMetaByUnit,
           unitToolSummary, lastEvalElapsed,
@@ -1936,7 +2043,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
       : undefined;
     const runOnePass = async (
-      passTrack: "engineering_l1_l3" | "strategy_l4_l5",
+      passTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified",
       passSignals: string[],
       passIndex: number,
       totalPasses: number,
@@ -1945,7 +2052,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const beforeSnapshot = new Map(components.list().map(item => [`${item.kind}/${item.name}`, { version: item.version, hash: item.hash, retired: Boolean(item.retired) }]));
       const passDossier = buildDossier(passTrack, passSignals, passIndex, pass1Handoff);
       const passPrompt = options.reviewPrompts?.[passTrack] ?? ADAPT_PROMPT;
-      const passTools = passTrack === "engineering_l1_l3" && adaptProbeTool ? [...tools, adaptProbeTool] : tools;
+      const passTools = (passTrack === "engineering_l1_l3" || passTrack === "unified") && adaptProbeTool ? [...tools, adaptProbeTool] : tools;
       evolutionController = new AbortController();
       const started = Date.now();
       let review: Awaited<ReturnType<typeof runEvolutionSession>>;
@@ -2088,7 +2195,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         incomplete_with_mutations: incompleteTracks.length > 0 && mergedChanged.length > 0,
       }));
       reviewsSinceLastImprovement++;
-      consecutiveIncompleteReviews = mergedDecision === "incomplete" ? consecutiveIncompleteReviews + 1 : 0;
+      consecutiveIncompleteReviews = incompleteTracks.length > 0 ? consecutiveIncompleteReviews + 1 : 0;
       if (incompleteTracks.length > 0) {
         const evidenceRefs = [...new Set([...(pass1.review.evidence_refs ?? []), ...(pass2.review.evidence_refs ?? [])])].slice(0, 8);
         const partialFindings = [...new Set([...(pass1.review.partial_findings ?? []), ...(pass2.review.partial_findings ?? [])])].slice(0, 4);
@@ -2105,7 +2212,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         clearReviewContinuation();
       }
     } else {
-      const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" = boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
+      const singleTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified" = boundary.reflectTrack === "unified"
+        ? "unified"
+        : boundary.reflectTrack === "strategy_l4_l5" ? "strategy_l4_l5" : "engineering_l1_l3";
       const pass = await runOnePass(singleTrack, boundary.triggerSignals, 1, 1);
       applyPinnedExperiment(pass.review.next_experiment, singleTrack);
       writeFileSync(resolve(root, "evolution-latest.json"), JSON.stringify({
@@ -2135,32 +2244,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         clearReviewContinuation();
       }
     }
-    if (prime[2] && loopComponentName) {
-      const currentOrch = components.current("orchestration", loopComponentName);
-      if (currentOrch && eligible(currentOrch)) {
-        if (isExecutablePolicy(currentOrch.body)) {
-          const { refs, view } = buildExecutablePolicyView(false, false);
-          const evaluated = await system.evaluatePolicy({ kind: "activated", id: 0 }, {
-            source: currentOrch,
-            view,
-            bounds: {
-              nativeAllowed: [], nativeRequired: [],
-              componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
-              maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
-            },
-          });
-          activePolicy = evaluated.effective;
-          activeRawPolicy = evaluated.policy;
-          activeDeclaredControls = undefined;
-          system.control.setControls(activePolicy.controls);
-          controlSource = currentOrch;
-        } else if (!isWorkflowSource(currentOrch.body)) {
-          activePolicy = undefined;
-          activeRawPolicy = undefined;
-          activeDeclaredControls = declarativeControls(currentOrch.body);
-          system.control.setControls(activeDeclaredControls);
-          controlSource = currentOrch;
-        }
+    if (prime[2]) {
+      const currentOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+      if (currentOrch && eligible(currentOrch) && isExecutablePolicy(currentOrch.body)) {
+        const { refs, view } = buildExecutablePolicyView(false, false);
+        const evaluated = await system.evaluatePolicy({ kind: "activated", id: 0 }, {
+          source: currentOrch,
+          view,
+          bounds: {
+            nativeAllowed: [], nativeRequired: [],
+            componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+            maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
+          },
+        });
+        activePolicy = evaluated.effective;
+        activeRawPolicy = evaluated.policy;
+        recomputeControls({ execPolicy: activePolicy, execSource: currentOrch });
+      } else {
+        activePolicy = undefined;
+        activeRawPolicy = undefined;
+        recomputeControls();
       }
     }
     return { ok: true, controls: { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } };
@@ -2458,6 +2561,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         toolCallsThisUnit = 0;
         jobWaitCallsThisUnit = 0;
         consecutiveIdleJobWaits = 0;
+        verifiedJobIdsThisUnit.clear();
+        providerCircuitTripped = false;
         jobManager?.cancelAllRunning("new_unit_started");
         unitToolWaits = [];
         graceWriteCalls = 0;
@@ -2859,7 +2964,42 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
         }
         ingestExportedToolUses();
+        const beforeTrials = new Map(system.trials.all().map(t => [`${t.kind}/${t.name}@v${t.version}`, t.status]));
         system.close(event);
+        let orchestrationRolledBack = false;
+        let toolRolledBack = false;
+        for (const trial of system.trials.all()) {
+          const ref = `${trial.kind}/${trial.name}@v${trial.version}`;
+          if (beforeTrials.get(ref) !== "trial" || trial.status === "trial") continue;
+          if (trial.predicate) {
+            recordProcess({
+              type: "predicate_window_settled",
+              component: ref,
+              verdict: trial.status,
+              evaluation: trial.predicateEvaluation ?? null,
+            });
+          } else if (trial.provisionalComparison) {
+            recordProcess({
+              type: "provisional_window_settled",
+              component: ref,
+              verdict: trial.status,
+              provisional_comparison: trial.provisionalComparison,
+            });
+          }
+          if (trial.status === "rolled_back") {
+            if (trial.kind === "orchestration") {
+              orchestrationRolledBack = true;
+              if (loopComponentName === trial.name) {
+                activePolicy = undefined;
+                activeRawPolicy = undefined;
+              }
+            } else if (trial.kind === "tool") {
+              toolRolledBack = true;
+            }
+          }
+        }
+        if (orchestrationRolledBack) recomputeControls({ recordEvent: true });
+        if (toolRolledBack) syncExportTools();
         if (settled) {
           const settledControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
           unitMetaByIndex.set(reviewBoundary + 1, { controls: settledControls, consults: Math.max(0, receiptConsults) });
@@ -2883,10 +3023,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         );
         latestRole = undefined;
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
+          const deadIdx = orchestrationOrder.indexOf(loopComponentName);
+          if (deadIdx !== -1) orchestrationOrder.splice(deadIdx, 1);
           loop = undefined;
-          loopComponentName = undefined;
           latestCompletion = undefined;
           latestMethod = undefined;
+          const remaining = orchestrationOrder.slice().reverse()
+            .find(name => eligible(components.current("orchestration", name)));
+          loopComponentName = remaining
+            ?? components.list("orchestration").filter(item => eligible(item)).at(-1)?.name;
         }
         const candidate = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
         let orchestration = candidate && eligible(candidate) ? candidate : undefined;
@@ -2915,7 +3060,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let adaptThrottled = false;
         let throttleReason: string | undefined;
         let effectiveCooldownValue: number | undefined;
-        let reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5" = "engineering_l1_l3";
+        let reflectTrack: "engineering_l1_l3" | "strategy_l4_l5" | "dual_l1_l3_and_l4_l5" | "unified" = "engineering_l1_l3";
         let extraStrategyPass = false;
         let cadenceSnapshot = {
           review_boundary: reviewBoundary,
@@ -3001,7 +3146,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : 0;
             const unstretchedMilestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
             const milestoneDue = effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
-            const demandDue = urgentDemands.length > 0 && cooled && !throttledByBackoff;
+            const demandDue = options.reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
             const rawImmediate = [
               ...(invalidSignal && onEvents.includes("invalid") ? ["invalid"] : []),
               ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
@@ -3083,10 +3228,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
               activePolicy = evaluated.effective;
               activeRawPolicy = evaluated.policy;
-              activeDeclaredControls = undefined;
               scheduledRounds = evaluated.reviewRounds;
-              system.control.setControls(activePolicy.controls);
-              controlSource = orchestration;
+              recomputeControls({ execPolicy: activePolicy, execSource: orchestration });
               const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
               options.validateControls?.(activePolicy.controls ?? {});
               const evolution = activePolicy.evolution;
@@ -3102,36 +3245,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } catch (error) {
               activePolicy = undefined;
               activeRawPolicy = undefined;
-              activeDeclaredControls = undefined;
-              system.control.setControls(undefined);
-              controlSource = undefined;
+              recomputeControls();
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
           } else if (orchestration) {
-            // Declarative orchestration body: reviewPolicy() parsed adapt_* fields above; carry its
-            // optional policy.controls (e.g. unitTurnBudget) into the same control surface the
-            // executable branch uses, so ADAPT-published controls take effect next iteration.
+            // Declarative orchestration body: reviewPolicy() parsed adapt_* fields above; merge all
+            // active declarative orchestrations field-by-field so sibling controls are preserved.
             activePolicy = undefined;
             activeRawPolicy = undefined;
-            const declared = declarativeControls(orchestration.body);
-            try {
-              options.validateControls?.(declared ?? {});
-              activeDeclaredControls = declared;
-              system.control.setControls(declared);
-              controlSource = orchestration;
-              if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: declared });
-            } catch (error) {
-              activeDeclaredControls = undefined;
-              system.control.setControls(undefined);
-              controlSource = undefined;
-              recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
-            }
+            const declared = !isWorkflowSource(orchestration.body) ? declarativeControls(orchestration.body) : undefined;
+            const mergedControls = recomputeControls();
+            if (declared) recordProcess({ type: "control_set", sequence, component: orchestration.name, controls: mergedControls });
           } else {
             activePolicy = undefined;
             activeRawPolicy = undefined;
-            activeDeclaredControls = undefined;
-            system.control.setControls(undefined);
-              controlSource = undefined;
+            recomputeControls();
           }
           if (!receipt.run_complete && options.evolutionEnabled) {
             const defaultDue = () => defaultEvo?.mode === "on_events"
@@ -3172,25 +3300,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : orchestration ? ["orchestration_scheduled"]
               : (policy.adapt_on_failure && failed ? ["invalid"] : ["periodic"]);
             const hasNonPeriodicSignal = triggerSignals.some(sig => !["milestone", "periodic", "strategy_l4_l5_overdue"].includes(sig));
-            triggerMode = (hasNonPeriodicSignal || stateDemands.length > 0) ? "demand_driven" : "periodic_floor";
-            const hasEngineeringDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "engineering");
-            const hasStrategyDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "strategy");
-            const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate") || hasStrategyDemand;
-            const hasRoutineOrEngSignal = triggerSignals.some(sig =>
-              sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled" || sig === "task_demand");
-            const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN
-              && !hasStrategySignal && hasRoutineOrEngSignal;
-            if (hasStrategySignal && hasEngineeringDemand && l4L5Enabled()) {
-              reflectTrack = "dual_l1_l3_and_l4_l5";
-              extraStrategyPass = true;
-            } else if (strategyOverdue) {
-              reflectTrack = "dual_l1_l3_and_l4_l5";
-              extraStrategyPass = true;
-              if (!triggerSignals.includes("strategy_l4_l5_overdue")) triggerSignals.push("strategy_l4_l5_overdue");
-            } else if (hasStrategySignal && l4L5Enabled()) {
-              reflectTrack = "strategy_l4_l5";
+            if (options.reviewMode === "unified") {
+              triggerMode = hasNonPeriodicSignal ? "demand_driven" : "periodic_floor";
+              reflectTrack = "unified";
+              extraStrategyPass = false;
             } else {
-              reflectTrack = "engineering_l1_l3";
+              triggerMode = (hasNonPeriodicSignal || stateDemands.length > 0) ? "demand_driven" : "periodic_floor";
+              const hasEngineeringDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "engineering");
+              const hasStrategyDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "strategy");
+              const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate") || hasStrategyDemand;
+              const hasRoutineOrEngSignal = triggerSignals.some(sig =>
+                sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled" || sig === "task_demand");
+              const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN
+                && !hasStrategySignal && hasRoutineOrEngSignal;
+              if (hasStrategySignal && hasEngineeringDemand && l4L5Enabled()) {
+                reflectTrack = "dual_l1_l3_and_l4_l5";
+                extraStrategyPass = true;
+              } else if (strategyOverdue) {
+                reflectTrack = "dual_l1_l3_and_l4_l5";
+                extraStrategyPass = true;
+                if (!triggerSignals.includes("strategy_l4_l5_overdue")) triggerSignals.push("strategy_l4_l5_overdue");
+              } else if (hasStrategySignal && l4L5Enabled()) {
+                reflectTrack = "strategy_l4_l5";
+              } else {
+                reflectTrack = "engineering_l1_l3";
+              }
             }
           }
           cadenceSnapshot = {
@@ -3320,6 +3454,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       readonly: Type.Optional(Type.Boolean()),
       when: Type.Optional(Type.String()),
       test_args: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      success_predicate: Type.Optional(Type.Object({
+        metric: Type.Union([Type.Literal("score"), Type.Literal("valid_rate"), Type.Literal("failures"), Type.Literal("interventions")]),
+        direction: Type.Union([Type.Literal("increase"), Type.Literal("decrease"), Type.Literal("at_least"), Type.Literal("at_most")]),
+        compare: Type.Optional(Type.Union([Type.Literal("vs_baseline"), Type.Literal("vs_best"), Type.Literal("window_end")])),
+        threshold: Type.Optional(Type.Number()),
+        min_rel_delta: Type.Optional(Type.Number()),
+        window: Type.Optional(Type.Number()),
+        require_adoption: Type.Optional(Type.Boolean()),
+      })),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     async execute(_id, rawArgs) {
@@ -3399,9 +3542,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? (Object.hasOwn(args, "readonly") ? (args.readonly === true ? true : undefined) : toolPreviousHost?.auto_scope?.readonly)
           : undefined;
         const { role: _prevRole, readonly: _prevReadonly, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
-        const publishHost = args.kind === "tool"
+        const normalizedPredicate: SuccessPredicate | undefined = args.op !== "retire"
+          ? normalizeSuccessPredicate(args.success_predicate)
+          : undefined;
+        const baseHost = args.kind === "tool"
           ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
           : restored?._host;
+        const publishHost = normalizedPredicate
+          ? { ...(baseHost ?? {}), success_predicate: normalizedPredicate }
+          : baseHost;
         let verifiedWithTestArgs = false;
         if (args.kind === "tool" && args.op !== "retire" && args.test_args !== undefined) {
           validatePythonTool(args.name, rawOrchBody);
@@ -3437,7 +3586,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const readonlyFlag = Object.hasOwn(args, "readonly")
             ? (args.readonly === true ? true : undefined)
             : previousHost?.auto_scope?.readonly;
-          components.refreshHostMeta("tool", item.name, { ...previousHost, binding_state: "bound",
+          components.refreshHostMeta("tool", item.name, { ...previousHost,
+            ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
+            binding_state: "bound",
             binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
             auto_scope: { ...previousHost?.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } });
         }
@@ -3446,26 +3597,51 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           unitsSinceL4L5Action = 0;
         }
         recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
+        if (normalizedPredicate && args.op !== "retire") {
+          recordProcess({
+            type: "predicate_declared",
+            component: `${item.kind}/${item.name}@v${item.version}`,
+            predicate: normalizedPredicate,
+          });
+        }
         if (item.kind === "memory" && latestCheck?.memory === item.name) latestCheck = undefined;
-        if (item.kind === "orchestration" && (!item.retired || loopComponentName === item.name)) {
-          latestCompletion = undefined;
-          latestMethod = undefined;
-          loop = item.retired ? undefined : (isExecutablePolicy(item.body) || isWorkflowSource(item.body)) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
-          loopComponentName = item.retired ? undefined : item.name;
+        if (item.kind === "orchestration") {
+          const prevIdx = orchestrationOrder.indexOf(item.name);
           if (item.retired) {
-            activePolicy = undefined;
-            activeRawPolicy = undefined;
-            activeDeclaredControls = undefined;
-            system.control.setControls(undefined);
-              controlSource = undefined;
-          } else if (!isExecutablePolicy(item.body) && !isWorkflowSource(item.body)) {
-            activePolicy = undefined;
-            activeRawPolicy = undefined;
-            activeDeclaredControls = declarativeControls(item.body);
-            system.control.setControls(activeDeclaredControls);
-            controlSource = item;
+            if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
+            if (loopComponentName === item.name) {
+              latestCompletion = undefined;
+              latestMethod = undefined;
+              activePolicy = undefined;
+              activeRawPolicy = undefined;
+              const remaining = orchestrationOrder.slice().reverse()
+                .find(name => eligible(components.current("orchestration", name)));
+              loopComponentName = remaining
+                ?? components.list("orchestration").filter(orch => eligible(orch)).at(-1)?.name;
+              const nextOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+              loop = nextOrch && !isExecutablePolicy(nextOrch.body) && !isWorkflowSource(nextOrch.body)
+                ? compileLoopGraph(parseLoopSpec(nextOrch.body), undefined) : undefined;
+            }
+            const activeExecOrch = activePolicy && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+            recomputeControls({ execPolicy: activePolicy, execSource: activeExecOrch, recordEvent: true });
+          } else {
+            if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
+            orchestrationOrder.push(item.name);
+            latestCompletion = undefined;
+            latestMethod = undefined;
+            if (isWorkflowSource(item.body) || !isExecutablePolicy(item.body)) {
+              if (loopComponentName === item.name) {
+                activePolicy = undefined;
+                activeRawPolicy = undefined;
+              }
+              loop = isWorkflowSource(item.body) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
+              loopComponentName = item.name;
+              recomputeControls({ recordEvent: true });
+            } else {
+              loopComponentName = item.name;
+            }
           }
-        } else if (item.kind !== "orchestration") {
+        } else {
           refreshActivePolicyRef(item, Boolean(item.retired));
         }
         if (item.kind === "tool") mountTool(item.name);
@@ -3681,7 +3857,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     if (typeof controls.phase === "string" && controls.phase) {
-      recordControlConsumption("phase", controls.phase, true);
+      recordControlConsumption("phase", controls.phase, false);
     }
     const controlHints = [
       controls.phase ? `phase=${controls.phase}` : "",
@@ -3925,7 +4101,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } else {
             consecutiveIdleJobWaits = 0;
           }
-          if (outcome.completed_now.some(job => job.state === "succeeded")) {
+          const shellIsLocalVerify = localVerificationTools.some(t => t === "bash" || t === "powershell");
+          const newlyVerifiedJobs = shellIsLocalVerify
+            ? outcome.completed_now.filter(job => job.state === "succeeded" && !verifiedJobIdsThisUnit.has(job.job_id))
+            : [];
+          if (newlyVerifiedJobs.length > 0) {
+            for (const job of newlyVerifiedJobs) verifiedJobIdsThisUnit.add(job.job_id);
             unitHadCleanLocalVerify = true;
             system.control.afterToolCall(
               { name: "wait_job", op: "wait_job", args: { completed: true }, isLocalVerification: true },
@@ -3959,7 +4140,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             job_id: args.job_id,
             tail_lines: args.tail_lines,
           });
-          if (info.job?.state === "succeeded") {
+          const shellIsLocalVerify = localVerificationTools.some(t => t === "bash" || t === "powershell");
+          if (shellIsLocalVerify && info.job?.state === "succeeded" && !verifiedJobIdsThisUnit.has(info.job.job_id)) {
+            verifiedJobIdsThisUnit.add(info.job.job_id);
             unitHadCleanLocalVerify = true;
             system.control.afterToolCall(
               { name: "get_job", op: "get_job", args: { job_id: info.job.job_id }, isLocalVerification: true },
@@ -4123,6 +4306,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       toolCallsThisUnit = 0;
       jobWaitCallsThisUnit = 0;
       consecutiveIdleJobWaits = 0;
+      verifiedJobIdsThisUnit.clear();
       graceWriteCalls = 0;
       graceVerifyCalls = 0;
       duplicateBlocksThisUnit = 0;

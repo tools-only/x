@@ -2686,3 +2686,119 @@ test("Phase 0: message_end records provider_error + circuit breaker and infra_er
   assert.equal(proc.filter(e => e.type === "provider_error_circuit_breaker").length, 1);
   assert.equal(proc.filter(e => e.type === "infra_error_isolated").length, 1);
 });
+
+test("Direction 1: multi-orchestration field-level merge, conflict tracking, retire fallback, and workflow isolation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-dir1-orch-merge-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 2, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, maxToolCallsPerUnit: 12, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  // Publish A with unitTurnBudget: 20, then B with phase: "REFRAME" -> both merge cleanly!
+  await tools.get("reflect_component").execute("oA", {
+    op: "define", kind: "orchestration", name: "budget_policy",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 20 } } }),
+  });
+  await tools.get("reflect_component").execute("oB", {
+    op: "define", kind: "orchestration", name: "phase_policy",
+    body: JSON.stringify({ policy: { controls: { phase: "REFRAME" } } }),
+  });
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = JSON.parse(readFileSync(join(root, "sync-1.json"), "utf8"));
+  assert.equal(s1.controls.unitTurnBudget, 20);
+  assert.equal(s1.controls.phase, "REFRAME");
+
+  // Publish C overriding phase -> newer wins, conflict is explicitly logged, unitTurnBudget still preserved!
+  await tools.get("reflect_component").execute("oC", {
+    op: "define", kind: "orchestration", name: "phase_override",
+    body: JSON.stringify({ policy: { controls: { phase: "EXPLORE" } } }),
+  });
+  const procAfterC = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const mergeEvent = procAfterC.filter(e => e.type === "control_merge").at(-1);
+  assert.equal(mergeEvent.effective.unitTurnBudget, 20);
+  assert.equal(mergeEvent.effective.phase, "EXPLORE");
+  assert.equal(mergeEvent.sources.unitTurnBudget, "orchestration/budget_policy@v1");
+  assert.equal(mergeEvent.sources.phase, "orchestration/phase_override@v1");
+  assert.ok(Array.isArray(mergeEvent.conflicts) && mergeEvent.conflicts.some((c: any) => c.key === "phase" && c.previous_source === "orchestration/phase_policy@v1" && c.effective_source === "orchestration/phase_override@v1"));
+
+  // Injecting phase in before_agent_start must NOT fabricate changed_action: true!
+  await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  const procAfterStart = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const phaseConsumption = procAfterStart.filter(e => e.type === "control_consumption" && e.control === "phase").at(-1);
+  assert.ok(phaseConsumption, "phase consumption should still be recorded");
+  assert.equal(phaseConsumption.changed_action, false);
+  assert.equal(phaseConsumption.component.name, "phase_override");
+
+  // Retire C -> falls back to B's phase=REFRAME and retains A's unitTurnBudget=20!
+  await tools.get("reflect_component").execute("rC", {
+    op: "retire", kind: "orchestration", name: "phase_override",
+  });
+  const procAfterRetire = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const mergeAfterRetire = procAfterRetire.filter(e => e.type === "control_merge").at(-1);
+  assert.equal(mergeAfterRetire.effective.unitTurnBudget, 20);
+  assert.equal(mergeAfterRetire.effective.phase, "REFRAME");
+
+  // Republish B as workflow-ts-v1 -> B's old declarative phase control is dropped while A's unitTurnBudget remains!
+  const wfRes = await tools.get("reflect_component").execute("wfB", {
+    op: "redefine", kind: "orchestration", name: "phase_policy",
+    body: '// workflow-ts-v1\nexport async function solveStep(ctx){return await ctx.step({instruction:"continue"});}\n',
+  });
+  assert.equal(Boolean(wfRes.isError), false, JSON.stringify(wfRes));
+  const procAfterWf = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const mergeAfterWf = procAfterWf.filter(e => e.type === "control_merge").at(-1);
+  assert.equal(mergeAfterWf.effective.unitTurnBudget, 20);
+  assert.equal(mergeAfterWf.effective.phase, undefined);
+});
+
+test("Direction 1: provider_error_circuit_breaker blocks subsequent tool_call and next_experiment ttl honors noProgressCooldown", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-dir1-cb-ttl-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    controlBudgets: { maxConsecutiveProviderErrors: 2 },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 5, milestoneEveryN: 1, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const messageEnd = hooks.get("message_end");
+  await messageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "502 fail 1", usage: {} } });
+  await messageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "502 fail 2", usage: {} } });
+
+  const blockedTool = await hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } });
+  assert.equal(blockedTool?.block, true);
+  assert.match(String(blockedTool?.reason ?? ""), /provider_error_circuit_breaker/);
+
+  // Successful assistant message clears tripped circuit breaker.
+  await messageEnd({ message: { role: "assistant", stopReason: "stop", usage: { input: 10, output: 5 } } });
+  assert.equal(await hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } }), undefined);
+
+  // next_experiment without ttl aligns to noProgressCooldown=5 (no longer clamped to 2 by evolution_session.ts).
+  writeReceipt(root, 2, { status: "unknown", valid: false, summary: "no_submission", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+          decision: "no_change", note: "ttl align",
+          next_experiment: { hypothesis: "h", test: "t", expected: "e" },
+        } },
+      ] }) }),
+    },
+  });
+  const pinned = JSON.parse(readFileSync(join(root, "pinned-experiment.json"), "utf8"));
+  assert.equal(pinned.ttl, 5);
+});

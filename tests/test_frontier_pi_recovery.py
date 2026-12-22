@@ -1402,3 +1402,78 @@ def test_run_sync_writes_async_job_config_defaults_and_overrides(tmp_path, monke
     assert cfg_override["enable_async_jobs"] is False
     assert cfg_override["max_concurrent_jobs"] == 3
 
+
+def test_dir1_complete_adapt_dual_pass_timeout_and_stale_sequence_guard(tmp_path):
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    state_dir = tmp_path / "harness_pi"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    algo._state_dir = lambda: state_dir
+    algo._adapt_history_rows = []
+    algo._adapt_tracker = None
+
+    # Write stale evolution-latest.json from sequence 2 while current boundary is sequence 4.
+    (state_dir / "evolution-latest.json").write_text(json.dumps({
+        "sequence": 2,
+        "decision": "evolved",
+        "note": "stale note",
+        "changed_components": [{"kind": "skill", "name": "old", "version": 1}],
+    }), encoding="utf-8")
+
+    seen_timeouts: list[float] = []
+    def _fake_adapt(_kernel: Any, timeout: float):
+        seen_timeouts.append(timeout)
+        return {"ok": True, "controls": {}}
+    algo._adapt = _fake_adapt
+
+    res = algo._complete_adapt(object(), {"sequence": 4, "adapt_timeout_seconds": 60.0, "extra_strategy_pass": True}, iteration=2)
+    assert seen_timeouts == [135.0]
+    assert res["decision"] == "incomplete"
+    assert res["termination_reason"] == "adapt_rpc_timeout_or_stale"
+    assert res["changed_components"] == []
+
+
+def test_dir1_resolve_resource_quota_defaults(monkeypatch):
+    import os
+    monkeypatch.delenv("FRONTIER_CPU_QUOTA", raising=False)
+    monkeypatch.delenv("FRONTIER_BLAS_THREADS", raising=False)
+    monkeypatch.delenv("FRONTIER_CONCURRENCY", raising=False)
+    monkeypatch.delenv("FRONTIER_QUEUE_WORKERS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+
+    q, b = pi_algorithm._resolve_resource_quota({})
+    assert q is None
+    assert b == 4
+
+    monkeypatch.setenv("FRONTIER_CONCURRENCY", "4")
+    q2, b2 = pi_algorithm._resolve_resource_quota({})
+    assert q2 == 16
+    assert b2 is None
+
+    # Explicit opt-out with blas_threads=0 disables default capping.
+    monkeypatch.delenv("FRONTIER_CONCURRENCY", raising=False)
+    q3, b3 = pi_algorithm._resolve_resource_quota({"blas_threads": 0})
+    assert q3 is None
+    assert b3 is None
+
+
+def test_dir1_run_sync_infra_error_exempts_tracker_counters(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "502 upstream_unreachable"}},
+        ]],
+        sync_adapt_due=False,
+    )
+    algo._run_sync(task)
+    history_lines = [json.loads(line) for line in (out / "history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    infra_rows = [r for r in history_lines if r.get("infra_error") is True]
+    assert len(infra_rows) >= 1
+    assert infra_rows[0]["decision"] == "environment_error"
+    assert infra_rows[0]["no_progress_streak"] == 0
+    public_events = [json.loads(line) for line in (out / "harness_pi" / "public-events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    receipts = [ev for ev in public_events if ev.get("type") == "receipt"]
+    assert receipts and receipts[-1]["no_progress_streak"] == 0
+    result_disk = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result_disk.get("evaluated_candidates", 0) == 0
+

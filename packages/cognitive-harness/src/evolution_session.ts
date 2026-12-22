@@ -155,14 +155,14 @@ export async function runEvolutionSession(options: {
             const expected = String(rawExp.expected ?? "").trim();
             if (hypothesis && test && expected) {
               const rawFalsifier = typeof rawExp.falsifier === "string" ? rawExp.falsifier.trim() : "";
-              const rawTtl = Number(rawExp.ttl);
-              const ttl = Number.isFinite(rawTtl) ? Math.min(4, Math.max(1, Math.floor(rawTtl))) : 2;
+              const hasExplicitTtl = rawExp.ttl !== undefined && rawExp.ttl !== null && Number.isFinite(Number(rawExp.ttl));
+              const ttl = hasExplicitTtl ? Math.min(6, Math.max(1, Math.floor(Number(rawExp.ttl)))) : undefined;
               nextExperiment = {
                 hypothesis,
                 test,
                 expected,
                 ...(rawFalsifier ? { falsifier: rawFalsifier } : {}),
-                ttl,
+                ...(ttl !== undefined ? { ttl } : {}),
               };
             }
           }

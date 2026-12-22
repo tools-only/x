@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isTerminalJobState, type AsyncJobState, type AsyncJobSummary } from "./async_job_contract.ts";
 
@@ -87,6 +87,21 @@ function previewTail(buffer: string, maxChars = 220): string {
   const flat = buffer.replace(/\s+/g, " ").trim();
   if (!flat) return "";
   return flat.length <= maxChars ? flat : `...${flat.slice(-(maxChars - 3))}`;
+}
+
+function readTailUtf8(filePath: string, maxBytes = 65536): string {
+  const size = statSync(filePath).size;
+  if (size <= 0) return "";
+  const len = Math.min(size, maxBytes);
+  const start = size - len;
+  const buf = Buffer.allocUnsafe(len);
+  const fd = openSync(filePath, "r");
+  try {
+    const read = readSync(fd, buf, 0, len, start);
+    return buf.subarray(0, read).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export class ManagedJobManager {
@@ -363,7 +378,7 @@ export class ManagedJobManager {
     let tail = "";
     try {
       if (existsSync(record.logPath)) {
-        tail = lastLines(readFileSync(record.logPath, "utf8"), tailCount);
+        tail = lastLines(readTailUtf8(record.logPath), tailCount);
       }
     } catch {
       tail = lastLines(record.tailBuffer, tailCount);

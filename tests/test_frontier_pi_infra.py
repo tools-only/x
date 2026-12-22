@@ -1351,6 +1351,45 @@ def test_collect_scoped_pids_finds_reparented_orphans_and_excludes_self():
     assert matched == [100, 200]
 
 
+def test_proxy_try_acquire_does_not_double_count_inflight_reserved():
+    proxy = eval_state.StreamingBudgetProxy("http://127.0.0.1:9", "k", max_model_calls=2)
+    assert proxy._try_acquire() == (True, None)
+    assert proxy.calls == 1 and proxy.reserved == 1
+    # Second concurrent in-flight request must be allowed when max_model_calls=2.
+    assert proxy._try_acquire() == (True, None)
+    assert proxy.calls == 2 and proxy.reserved == 2
+    assert proxy._try_acquire()[0] is False
+    proxy._release()
+    proxy._release()
+
+
+def test_proxy_retry_bounded_by_single_request_timeout():
+    with _SequenceUpstream([502, 502, 502]) as upstream:
+        with eval_state.StreamingBudgetProxy(
+            upstream.base, "k", max_model_calls=5, timeout=1.0, max_retries=2, retry_backoff_base=0.8,
+        ) as proxy:
+            started = time.monotonic()
+            status, _, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []}, timeout=5.0)
+            elapsed = time.monotonic() - started
+            assert status == 502
+            assert elapsed < 2.2
+            assert proxy.upstream_retries < 2
+
+
+def test_tracker_note_infra_error_preserves_progress_and_iterations(tmp_path):
+    tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
+                             no_progress_stop_rounds=0, plateau_switch_after=2)
+    _eval(tracker, "root", "root", 100.0)
+    assert tracker.attempted_iterations == 0
+    assert tracker.no_progress_streak == 0
+    entry = tracker.note_infra_error(1, "502 upstream_unreachable", "502 timeout")
+    assert entry["decision"] == "environment_error"
+    assert entry["infra_error"] is True
+    assert tracker.attempted_iterations == 0
+    assert tracker.no_progress_streak == 0
+    assert tracker.stop_reason is None
+
+
 
 
 
