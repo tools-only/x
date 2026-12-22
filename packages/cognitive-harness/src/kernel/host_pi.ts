@@ -180,7 +180,7 @@ export type PiHostOptions = {
   wiredControlKeys?: readonly string[];
   /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
   dossierMode?: "legacy" | "compact_dual_track";
-  /** Review dispatch mode: dual_track (default baseline) or unified (single unbiased L1-L5 view). */
+  /** Review dispatch mode: unified (default single unbiased L1-L5 view) or dual_track (explicit fallback comparator). */
   reviewMode?: "dual_track" | "unified";
   /** Optional per-track review prompts keyed by reflect track. */
   reviewPrompts?: Partial<Record<"engineering_l1_l3" | "strategy_l4_l5" | "unified", string>>;
@@ -3146,7 +3146,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : 0;
             const unstretchedMilestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
             const milestoneDue = effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
-            const demandDue = options.reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
+            const reviewMode = options.reviewMode ?? "unified";
+            const demandDue = reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
             const rawImmediate = [
               ...(invalidSignal && onEvents.includes("invalid") ? ["invalid"] : []),
               ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
@@ -3159,7 +3160,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               const wouldHaveFired = rawNoProgress
                 || rawImmediate.some(sig => sig === "invalid" || sig === "duplicate")
                 || (unstretchedMilestoneDue && !milestoneDue)
-                || urgentDemands.length > 0;
+                || (reviewMode !== "unified" && urgentDemands.length > 0);
               if (wouldHaveFired) {
                 adaptThrottled = true;
                 throttleReason = consecutiveIncompleteReviews >= 2 ? "incomplete_review_backoff" : "no_official_gain_backoff";
@@ -3300,7 +3301,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               : orchestration ? ["orchestration_scheduled"]
               : (policy.adapt_on_failure && failed ? ["invalid"] : ["periodic"]);
             const hasNonPeriodicSignal = triggerSignals.some(sig => !["milestone", "periodic", "strategy_l4_l5_overdue"].includes(sig));
-            if (options.reviewMode === "unified") {
+            if ((options.reviewMode ?? "unified") === "unified") {
               triggerMode = hasNonPeriodicSignal ? "demand_driven" : "periodic_floor";
               reflectTrack = "unified";
               extraStrategyPass = false;

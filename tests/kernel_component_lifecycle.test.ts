@@ -220,3 +220,86 @@ test("Loop 2: componentAttribution isolates score_delta and outcomes_after per c
   assert.equal(r3?.outcomes_after, 0);
   assert.equal(r3?.score_delta, null);
 });
+
+test("Direction 2: agent-declared success_predicate mechanically promotes/rolls back even with advisoryTrials=true", async () => {
+  const run = core.createSelfEvolutionSystem({
+    adapter: scoredAdapter({ 1: 100, 2: 105, 3: 105.001, 4: 110 }),
+    runDir: mkdtempSync(join(tmpdir(), "lifecycle-predicate-")),
+    advisoryTrials: true,
+    trialWindow: 1,
+  });
+  run.close(1); // bestBefore = 100
+
+  // 1) Satisfied predicate promotes v1 even though host advisoryTrials=true.
+  const p1 = await run.publish({
+    kind: "skill",
+    name: "pred_skill",
+    body: "use structured search",
+    scope: "run",
+    host: { success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.02, window: 1, require_adoption: true } },
+  });
+  run.activate();
+  run.append([{ unitId: 2, actor: "task", kind: "component_read", payload: { component: p1 } }]);
+  run.close(2); // score=105 (+5% >= 2%) -> promoted
+  assert.equal(run.trials.current("other")?.status, "promoted");
+  assert.equal(run.trials.current("other")?.predicateEvaluation?.satisfied, true);
+  assert.equal(run.store.current("skill", "pred_skill")?.status, "active");
+  const attr1 = run.componentAttribution(10).find(r => r.ref === `skill/pred_skill@v${p1.version}`);
+  assert.equal(attr1?.best_before, 100);
+  assert.equal(attr1?.best_after, 105);
+  assert.equal(attr1?.best_delta, 5);
+  assert.equal(attr1?.rel_best_delta, 0.05);
+  assert.equal(attr1?.predicate_declared, true);
+
+  // 2) Tiny gain below agent's min_rel_delta=0.02 rolls back v2 to v1!
+  const p2 = await run.publish({
+    kind: "skill",
+    name: "pred_skill",
+    body: "tiny tweak",
+    scope: "run",
+    host: { success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.02, window: 1, require_adoption: true } },
+  });
+  run.activate();
+  run.append([{ unitId: 3, actor: "task", kind: "component_read", payload: { component: p2 } }]);
+  run.close(3); // score=105.001 -> rel delta ~9.5e-6 < 0.02 -> rolled_back
+  assert.equal(run.trials.current("other")?.status, "rolled_back");
+  assert.equal(run.store.current("skill", "pred_skill")?.hash, p1.hash);
+  assert.equal(run.store.current("skill", "pred_skill")?.body, p1.body);
+
+  // 3) require_adoption=true rolls back an unused v3 even though score jumped to 110!
+  const p3 = await run.publish({
+    kind: "skill",
+    name: "pred_skill",
+    body: "unused candidate",
+    scope: "run",
+    host: { success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.01, window: 1, require_adoption: true } },
+  });
+  run.activate();
+  // No component_read in unit 4!
+  run.close(4);
+  assert.equal(run.trials.current("other")?.status, "rolled_back");
+  assert.equal(run.trials.current("other")?.predicateEvaluation?.reason, "not_adopted_in_window");
+  assert.equal(run.store.current("skill", "pred_skill")?.hash, p1.hash);
+});
+
+test("Direction 2: without success_predicate under advisoryTrials=true, trial stays inconclusive with provisionalComparison", async () => {
+  const run = core.createSelfEvolutionSystem({
+    adapter: scoredAdapter({ 1: 10, 2: 5 }),
+    runDir: mkdtempSync(join(tmpdir(), "lifecycle-provisional-")),
+    advisoryTrials: true,
+    trialWindow: 1,
+  });
+  run.close(1);
+  const prompt = await run.publish({ kind: "prompt", name: "no_pred", body: "advisory prompt", scope: "run" });
+  run.activate();
+  run.append([{ unitId: 2, actor: "task", kind: "receipt", payload: { component: prompt, intervention: true } }]);
+  run.close(2);
+  const trial = run.trials.current("prompt");
+  assert.equal(trial?.status, "inconclusive");
+  assert.equal(trial?.provisionalComparison?.provisional, true);
+  assert.equal(trial?.provisionalComparison?.abs_delta_vs_best, -5);
+  assert.equal(trial?.provisionalComparison?.rel_delta_vs_best, -0.5);
+  // Must NOT auto-rollback when no agent predicate was declared!
+  assert.equal(run.store.current("prompt", "no_pred")?.hash, prompt.hash);
+  assert.equal(run.store.current("prompt", "no_pred")?.retired, undefined);
+});

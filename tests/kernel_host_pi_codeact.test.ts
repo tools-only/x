@@ -641,7 +641,7 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   const wsA = join(rootA, "workspace");
   mkdirSync(wsA, { recursive: true });
   const hostA = makeHost({
-    root: rootA, workspaceRoot: wsA, evolutionEnabled: true, prime: [true, true, true, true],
+    root: rootA, workspaceRoot: wsA, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot: wsA, enableWorkTool: false, enablePythonTool: false },
   });
@@ -754,7 +754,7 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   const wsB = join(rootB, "workspace");
   mkdirSync(wsB, { recursive: true });
   const hostB = makeHost({
-    root: rootB, workspaceRoot: wsB, evolutionEnabled: true, prime: [true, true, true, true],
+    root: rootB, workspaceRoot: wsB, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot: wsB, enableWorkTool: false, enablePythonTool: false },
   });
@@ -775,7 +775,7 @@ test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 a
   const wsC = join(rootC, "workspace");
   mkdirSync(wsC, { recursive: true });
   const hostC = makeHost({
-    root: rootC, workspaceRoot: wsC, evolutionEnabled: true, prime: [true, true, true, true],
+    root: rootC, workspaceRoot: wsC, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     allowedLayers: ["L1", "L2", "L3"],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "duplicate", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot: wsC, enableWorkTool: false, enablePythonTool: false },
@@ -795,6 +795,7 @@ test("compact_dual_track dossier: size gates, omit-when-empty, used_units attrib
   const host = makeHost({
     root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
     dossierMode: "compact_dual_track",
+    reviewMode: "dual_track",
     defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, localVerificationTools: ["bash"] },
     adapter: {
@@ -894,6 +895,7 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
   const host = makeHost({
     root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
     dossierMode: "compact_dual_track",
+    reviewMode: "dual_track",
     defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
     adapter: {
@@ -976,6 +978,7 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
   const host = makeHost({
     root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
     dossierMode: "compact_dual_track",
+    reviewMode: "dual_track",
     defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
     adapter: {
@@ -1409,7 +1412,7 @@ test("ADAPT preserves incomplete decision when mutations occurred before round e
   const wsDual = join(rootDual, "workspace");
   mkdirSync(wsDual, { recursive: true });
   const hostDual = makeHost({
-    root: rootDual, workspaceRoot: wsDual, evolutionEnabled: true, prime: [true, true, true, true],
+    root: rootDual, workspaceRoot: wsDual, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 2, strategyEveryN: 2, maxRounds: 1 },
     workspacePolicy: { workspaceRoot: wsDual, enableWorkTool: false, enablePythonTool: false },
   });
@@ -1445,7 +1448,7 @@ test("ADAPT preserves incomplete decision when mutations occurred before round e
   const wsOk = join(rootOk, "workspace");
   mkdirSync(wsOk, { recursive: true });
   const hostOk = makeHost({
-    root: rootOk, workspaceRoot: wsOk, evolutionEnabled: true, prime: [true, true, true, true],
+    root: rootOk, workspaceRoot: wsOk, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 2, strategyEveryN: 2, maxRounds: 2 },
     workspacePolicy: { workspaceRoot: wsOk, enableWorkTool: false, enablePythonTool: false },
   });
@@ -1917,7 +1920,7 @@ test("Slice 6: hybrid trigger stretches periodic_floor under backoff, fires dema
   const stateFilePath = join(workspaceRoot, ".frontier_state.json");
   writeFileSync(stateFilePath, JSON.stringify({ task_demands: [] }));
   const { tools, hooks, commands } = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    root, workspaceRoot, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, noGainBackoffAfter: 1, noGainCooldownUnits: 3, milestoneEveryN: 2, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, stateFilePath, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 5 },
   });
@@ -1985,7 +1988,7 @@ test("Loop 1: urgent engineering demand + no_progress routes dual_l1_l3_and_l4_l
     task_demands: [{ kind: "plateau_capability_gap", scope: "engineering", urgent: true, fact: "no_progress_streak=2" }],
   }));
   const { tools, hooks, commands } = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    root, workspaceRoot, evolutionEnabled: true, reviewMode: "dual_track", prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 10, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, stateFilePath, exportToolsDir: exportDir, enableWorkTool: false, enablePythonTool: false, maxToolCallsPerUnit: 5 },
   });
@@ -2801,4 +2804,126 @@ test("Direction 1: provider_error_circuit_breaker blocks subsequent tool_call an
   });
   const pinned = JSON.parse(readFileSync(join(root, "pinned-experiment.json"), "utf8"));
   assert.equal(pinned.ttl, 5);
+});
+
+test("Direction 2: orchestration success_predicate rolls back controls immediately on unsatisfied window", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-dir2-pred-orch-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  let unitSeq = 1;
+  const { tools, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    advisoryTrials: true,
+    prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 2, milestoneEveryN: 10, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, maxToolCallsPerUnit: 12, enableWorkTool: false, enablePythonTool: false },
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: unitSeq, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: unitSeq, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => {
+        const rec = raw.receipt ?? raw;
+        return { unitId: unitSeq++, valid: rec.status === "executed", done: false, failures: 0, score: rec.score, provenance: "evaluator", summary: "settled" };
+      },
+    },
+  });
+
+  // Baseline unit 1 establishes score=100.
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = await tools.get("submit_candidate").execute("s1", { action: { v: 1 } });
+  writeReceipt(root, 2, { action_id: s1.details.action_id, status: "executed", valid: true, improved: true, score: 100, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  // Publish orchestration with agent-declared predicate requiring >= 5% increase in 1 unit.
+  const defRes = await tools.get("reflect_component").execute("pred-o1", {
+    op: "define",
+    kind: "orchestration",
+    name: "pred_budget",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 22 } } }),
+    success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.05, window: 1 },
+  });
+  assert.equal(Boolean(defRes.isError), false, JSON.stringify(defRes));
+
+  // Unit 2 only achieves score=100.01 (0.01% < 5%) -> predicate fails -> orchestration retired & control cleared!
+  writeInput(root, 3, { target: "x.py" });
+  const sync3Before = JSON.parse(readFileSync((await commands.get("_cognitive_sync").handler("3"), join(root, "sync-3.json")), "utf8"));
+  assert.equal(sync3Before.controls.unitTurnBudget, 22);
+  const s2 = await tools.get("submit_candidate").execute("s2", { action: { v: 2 } });
+  writeReceipt(root, 4, { action_id: s2.details.action_id, status: "executed", valid: true, improved: true, score: 100.01, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("4");
+  const sync4 = JSON.parse(readFileSync(join(root, "sync-4.json"), "utf8"));
+  assert.equal(sync4.controls.unitTurnBudget, undefined);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(proc.some(e => e.type === "predicate_declared" && e.component === "orchestration/pred_budget@v1"));
+  assert.ok(proc.some(e => e.type === "predicate_window_settled" && e.verdict === "rolled_back"));
+});
+
+test("Direction 2: reviewMode=unified runs single unbiased pass with objective_facts (zeros preserved), trial_windows, and python_probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-dir2-unified-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const stateFilePath = join(workspaceRoot, ".frontier_state.json");
+  writeFileSync(stateFilePath, JSON.stringify({
+    task_demands: [{ kind: "plateau_capability_gap", scope: "engineering", urgent: true, fact: "should not route or show in unified mode" }],
+    recent_score_deltas: [{ iter: 1, score: 10, abs_delta: null, rel_delta: null, eval_s: 2 }],
+  }));
+  const { tools, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 1, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, stateFilePath, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  // Publish a skill with no predicate so it enters a provisional trial window.
+  await tools.get("reflect_component").execute("sk1", {
+    op: "define", kind: "skill", name: "sample_skill", body: "check residuals", summary: "sample",
+    success_predicate: { metric: "score", direction: "increase", compare: "vs_best", window: 2 },
+  });
+
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const s1 = await tools.get("submit_candidate").execute("s1", { action: { v: 1 } });
+  writeReceipt(root, 2, { action_id: s1.details.action_id, status: "executed", valid: true, improved: true, score: 10, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const sync2 = JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8"));
+  assert.equal(sync2.adapt_due, true);
+  assert.equal(sync2.reflect_track, "unified");
+  assert.equal(sync2.extra_strategy_pass, false);
+
+  let capturedDossier: any;
+  let capturedTools: string[] = [];
+  await commands.get("_cognitive_adapt").handler("", {
+    model: { id: "fixture", provider: "fixture" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        capturedTools = (req.tools ?? []).map((t: any) => t.name);
+        capturedDossier = JSON.parse(req.messages?.[0]?.content?.[0]?.text ?? "{}");
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "reviewed facts" } },
+        ] }) };
+      },
+    },
+  });
+  assert.equal(capturedDossier.reflect_track, "unified");
+  assert.equal(capturedDossier.task_demands, undefined);
+  assert.equal(capturedDossier.cross_track_alert, undefined);
+  assert.ok(capturedTools.includes("python_probe"), "unified mode must expose python_probe alongside L1-L5 tools");
+  // Fixed-structure objective_facts preserves zero counts verbatim.
+  assert.equal(capturedDossier.objective_facts.process.repeated_tool_blocks, 0);
+  assert.equal(capturedDossier.objective_facts.process.blocking_sleep_blocks, 0);
+  assert.equal(capturedDossier.objective_facts.deliverable.timeout_invalids, 0);
+  assert.equal(capturedDossier.objective_facts.trials.active_with_predicate, 1);
+  assert.ok(Array.isArray(capturedDossier.trial_windows) && capturedDossier.trial_windows.length >= 1);
+  // Unified mode must NOT inject host lifecycle_flag labels on components.
+  for (const c of capturedDossier.components ?? []) {
+    assert.equal(c.lifecycle_flag, undefined);
+  }
 });

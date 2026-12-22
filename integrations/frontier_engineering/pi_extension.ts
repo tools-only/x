@@ -466,7 +466,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     adapter,
     reviewPrompt: readFileSync(new URL("./pi_adapt_prompt.md", import.meta.url), "utf8"),
     dossierMode: "compact_dual_track",
-    reviewMode: config.review_mode === "unified" ? "unified" : "dual_track",
+    reviewMode: config.review_mode === "dual_track" ? "dual_track" : "unified",
     reviewPrompts: {
       engineering_l1_l3: readFileSync(new URL("./pi_adapt_prompt_engineering.md", import.meta.url), "utf8"),
       strategy_l4_l5: readFileSync(new URL("./pi_adapt_prompt_strategy.md", import.meta.url), "utf8"),

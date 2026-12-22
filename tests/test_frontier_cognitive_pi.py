@@ -494,16 +494,16 @@ def test_scenario_3_meta_evolution_full_triggers_adapt(tmp_path):
     tracks = [d.get("reflect_track") for d in dossiers]
     # One subscription (kernel/unit_settlement.ts DEFAULT_ON_EVENTS) drives every boundary, and
     # `improved` is excluded so gains keep running until stall or milestone: the first review
-    # fires at boundary 4 on `no_progress` (strategy track) after iterations 3-4 stall.
-    assert tracks[0] == "strategy_l4_l5", tracks
+    # fires at boundary 4 on `no_progress` (unified track by default) after iterations 3-4 stall.
+    assert tracks[0] == "unified", tracks
     assert "no_progress" in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
     assert "improved" not in (dossiers[0].get("trigger_signals") or []), dossiers[0].get("trigger_signals")
-    strategy = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
-    assert strategy, tracks
-    for dossier in strategy:
-        for required in ("components", "trajectory_ledger", "control_surface"):
-            assert required in dossier, f"strategy ADAPT dossier missing {required}"
-        assert "unit_friction" not in dossier, "strategy track must not carry engineering-only unit_friction"
+    unified = [d for d in dossiers if d.get("reflect_track") == "unified"]
+    assert unified, tracks
+    for dossier in unified:
+        for required in ("components", "trajectory_ledger", "control_surface", "objective_facts"):
+            assert required in dossier, f"unified ADAPT dossier missing {required}"
+        assert "task_demands" not in dossier, "unified track must not carry host task_demands routing labels"
 
     out = result["out"]
     task_reqs = [r for r in result["sse"].requests if "finish_evolution" not in _tool_names(r)]
@@ -632,16 +632,17 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
     assert task_reqs
     assert adapt_reqs
     dossiers = [_adapt_dossier(r) for r in adapt_reqs]
-    assert any(d.get("reflect_track") == "strategy_l4_l5" for d in dossiers), [d.get("reflect_track") for d in dossiers]
-    strategy_dossiers = [d for d in dossiers if d.get("reflect_track") == "strategy_l4_l5"]
-    for dossier in strategy_dossiers:
+    assert any(d.get("reflect_track") == "unified" for d in dossiers), [d.get("reflect_track") for d in dossiers]
+    unified_dossiers = [d for d in dossiers if d.get("reflect_track") == "unified"]
+    for dossier in unified_dossiers:
         assert "no_progress" in (dossier.get("trigger_signals") or []) or "duplicate" in (dossier.get("trigger_signals") or []), \
             dossier.get("trigger_signals")
         assert "control_surface" in dossier
         assert "trajectory_ledger" in dossier, list(dossier)
         assert "search_topology" in dossier, list(dossier)
+        assert "objective_facts" in dossier, list(dossier)
         assert "valid_domains" in dossier["control_surface"], list(dossier["control_surface"])
-        assert "unit_friction" not in dossier, "strategy pass must not carry engineering-only unit_friction"
+        assert "task_demands" not in dossier, "unified pass must not carry host task_demands routing labels"
         cadence = dossier.get("cadence_and_budget") or {}
         assert "remaining_units" in cadence, cadence
         ledger_text = dossier.get("trajectory_ledger") if isinstance(dossier.get("trajectory_ledger"), str) else "\n".join(dossier.get("trajectory_ledger") or [])
@@ -657,8 +658,8 @@ def test_scenario_6_native_contract_and_adapt_review(tmp_path):
         assert anchors, dossier.get("search_topology")
         for anchor in anchors:
             assert _re.match(r"it\d+\(sha=[0-9a-f]+, score=[-\d.einf]+, eval=[\d.einf]+s, \d+KB\)$", str(anchor)), anchor
-    assert dossiers[0].get("reflect_track") == "strategy_l4_l5", dossiers[0].get("reflect_track")
-    assert "strategy_l4_l5" in json.dumps(adapt_reqs[0], ensure_ascii=False)
+    assert dossiers[0].get("reflect_track") == "unified", dossiers[0].get("reflect_track")
+    assert "unified" in json.dumps(adapt_reqs[0], ensure_ascii=False)
 
     prompt = _prompt_blob(task_reqs[0])
     assert "FRONTIER_TARGET_FILE" in prompt and "FRONTIER_STATE_FILE" in prompt
@@ -867,7 +868,7 @@ def test_pi_110_max_wall_none_duplicate_and_repeated_adapt(tmp_path):
     reviews = [json.loads(line) for line in (out / "harness_pi" / "evolution-reviews.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(reviews) >= 2, f"expected >=2 ADAPT reviews (second after L5 policy + duplicate), got {reviews}"
     assert reviews[0]["decision"] == "evolved", f"maxRounds=6 must let 3-round ADAPT finish cleanly: {reviews[0]}"
-    assert all(r.get("reflect_track") in ("engineering_l1_l3", "strategy_l4_l5") and isinstance(r.get("trigger_signals"), list) for r in reviews)
+    assert all(r.get("reflect_track") == "unified" and isinstance(r.get("trigger_signals"), list) for r in reviews)
     adapt_reqs = [r for r in result["sse"].requests if "finish_evolution" in _tool_names(r)]
     adapt_blob = json.dumps(adapt_reqs[0], ensure_ascii=False)
     for field in ("trigger_signals", "reflect_track", "kernel_cadence"):

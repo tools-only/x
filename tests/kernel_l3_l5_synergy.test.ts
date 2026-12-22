@@ -55,6 +55,7 @@ function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceR
     prime: [true, true, true, true],
     evolutionEnabled: true,
     dossierMode: "compact_dual_track",
+    reviewMode: "dual_track",
     submission: { name: "submit_candidate", detailsKey: "candidate" },
     queryMarker: "## Current task query",
     ...(workspaceRoot ? { workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false } } : {}),

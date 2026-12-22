@@ -326,6 +326,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     attribution: system.componentAttribution(20),
     componentVersions: evidence?.component_versions,
     roleOf: input.roleOf,
+    omitLifecycleFlags: passTrack === "unified",
   });
   // Recent per-unit metadata aligned by unit index (itN).
   const metaForIter = (iter: number) => unitMetaByIndex.get(iter) ?? unitMetaByUnit?.get(iter);
@@ -417,11 +418,57 @@ export function buildCompactDossier(input: Record<string, any>): string {
     });
   })();
   const rawTaskPrompt = String(boundary.task?.prompt ?? "");
+  const allTrials: Array<Record<string, any>> = typeof system.trials?.all === "function" ? system.trials.all() : [];
+  const rawProcEvents: Array<Record<string, any>> = Array.isArray(processEvents) ? processEvents : [];
+  const rawHistoryEvents: Array<Record<string, any>> = Array.isArray(input.historyEvents) ? input.historyEvents : [];
+  const receiptEvents = rawHistoryEvents.filter(ev => ev && ev.type === "receipt" && ev.sequence <= boundary.sequence);
+  const runHealthObj = (brief?.run_health && typeof brief.run_health === "object") ? brief.run_health as Record<string, any> : {};
+  const recentDeltasRaw: Array<Record<string, any>> = Array.isArray(brief?.recent_score_deltas)
+    ? brief.recent_score_deltas as Array<Record<string, any>>
+    : [];
+  const objectiveFacts = {
+    process: {
+      tool_calls: rawProcEvents.filter(ev => ev.type === "tool" && ev.actor === "task").length,
+      tool_failures: rawProcEvents.filter(ev => ev.type === "tool" && ev.actor === "task" && ev.ok === false).length,
+      repeated_tool_blocks: rawProcEvents.filter(ev => ev.type === "repeated_tool_call_blocked").length,
+      blocking_sleep_blocks: rawProcEvents.filter(ev => ev.type === "blocking_sleep_blocked").length,
+      provider_errors: rawProcEvents.filter(ev => ev.type === "provider_error").length,
+      folded_outputs: rawProcEvents.filter(ev => ev.type === "intra_episode_tool_fold" || ev.type === "tool_spill_archived").length,
+    },
+    deliverable: {
+      valid_units: Number(runHealthObj.valid_evals ?? receiptEvents.filter(ev => (ev.receipt ?? ev).valid === true).length),
+      invalid_units: Number(runHealthObj.invalid_evals ?? receiptEvents.filter(ev => (ev.receipt ?? ev).valid === false && !(ev.receipt ?? ev).duplicate).length),
+      timeout_invalids: Number(runHealthObj.timeout_invalids ?? receiptEvents.filter(ev => (ev.receipt ?? ev).failure_kind === "timeout" || (ev.receipt ?? ev).timed_out === true).length),
+      duplicate_units: Number(runHealthObj.duplicates ?? receiptEvents.filter(ev => Boolean((ev.receipt ?? ev).duplicate)).length),
+      last_eval_s: typeof lastEvalElapsed === "number" && Number.isFinite(lastEvalElapsed) ? Number(lastEvalElapsed.toFixed(2)) : null,
+      eval_timeout_s: typeof budget.eval_timeout_s === "number" && Number.isFinite(budget.eval_timeout_s) ? budget.eval_timeout_s : null,
+      recent_abs_deltas: recentDeltasRaw.slice(-5).map(d => (typeof d?.abs_delta === "number" ? d.abs_delta : null)),
+      recent_rel_deltas: recentDeltasRaw.slice(-5).map(d => (typeof d?.rel_delta === "number" ? d.rel_delta : null)),
+    },
+    trials: {
+      active_with_predicate: allTrials.filter(t => t.status === "trial" && Boolean(t.predicate)).length,
+      active_provisional: allTrials.filter(t => t.status === "trial" && !t.predicate).length,
+      promoted: allTrials.filter(t => t.status === "promoted").length,
+      rolled_back: allTrials.filter(t => t.status === "rolled_back").length,
+      provisional_inconclusive: allTrials.filter(t => t.status === "inconclusive" && !t.predicate).length,
+    },
+  };
+  const trialWindows = [
+    ...allTrials.filter(t => t.status === "trial"),
+    ...allTrials.filter(t => t.status !== "trial").slice(-3),
+  ].map(t => omitEmpty({
+    ref: `${t.kind}/${t.name}@v${t.version}`,
+    status: t.status,
+    remaining: t.status === "trial" ? t.remaining : undefined,
+    ...(t.predicate ? { predicate: t.predicate } : { provisional: true }),
+    ...(t.predicateEvaluation ? { evaluation: t.predicateEvaluation } : {}),
+    ...(t.provisionalComparison ? { comparison: t.provisionalComparison } : {}),
+  })).filter(Boolean);
   const shared: Record<string, unknown> = {
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
     ...(typeof input.triggerMode === "string" && input.triggerMode ? { trigger_mode: input.triggerMode } : {}),
-    ...(Array.isArray(brief?.task_demands) && brief.task_demands.length ? { task_demands: brief.task_demands.slice(0, 6) } : {}),
+    ...(passTrack !== "unified" && Array.isArray(brief?.task_demands) && brief.task_demands.length ? { task_demands: brief.task_demands.slice(0, 6) } : {}),
     kernel_cadence: boundary.cadenceSnapshot,
     cadence_and_budget: omitEmpty({
       ...budget,
@@ -444,7 +491,9 @@ export function buildCompactDossier(input: Record<string, any>): string {
         recovery: "read_process_evidence(source='public', limit=4, from_tail=true, raw=true)",
       },
     } : {}),
-    cross_track_alert: crossTrackAlert(input),
+    ...(passTrack !== "unified" ? { cross_track_alert: crossTrackAlert(input) } : {}),
+    objective_facts: objectiveFacts,
+    ...(trialWindows.length > 0 ? { trial_windows: trialWindows } : {}),
     components,
     open_findings: openFindings,
     workflow_use: workflowUse,
@@ -456,7 +505,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   };
   let dossier: Record<string, unknown> = shared;
   const diagnosticsSnapshot = diagnostics;
-  if (passTrack === "engineering_l1_l3") {
+  const buildEngineeringFields = () => {
     const latestTaskEvents = processEvents.filter((event: Record<string, any>) => event.sequence >= input.lastTaskSequence && event.sequence < input.boundary.sequence);
     const friction = unitFrictionFrom(latestTaskEvents.length ? latestTaskEvents : processEvents.slice(-40));
     const latestReceipt = (() => {
@@ -476,7 +525,10 @@ export function buildCompactDossier(input: Record<string, any>): string {
         parent: receipt.parent ?? boundary.cadenceSnapshot?.parent ?? task?.facts?.parent,
         sha8: sha ? sha.slice(0, 8) : undefined,
         valid: receipt.valid, score: receipt.score ?? (receipt as Record<string, unknown>)["relative" + "_score"] ?? metrics.score ?? receipt.official_score,
-        decision: receipt.decision, eval_s: lastEvalElapsed,
+        decision: receipt.decision,
+        failure_kind: receipt.failure_kind ?? metrics.failure_kind,
+        timed_out: receipt.timed_out === true || metrics.timed_out === true ? true : undefined,
+        eval_s: lastEvalElapsed,
         code_bytes: metrics.code_bytes ?? receipt.code_bytes ?? receipt.code_size,
         diff,
         hypothesis: receipt.hypothesis ?? task?.hypothesis,
@@ -504,8 +556,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
           expected: clip(input.pinnedExperiment.expected, 100),
         })
       : undefined;
-    dossier = {
-      ...shared,
+    return {
       latest_receipt: latestReceipt,
       pinned_experiment: compactPinned,
       unit_friction: omitEmpty({
@@ -526,6 +577,12 @@ export function buildCompactDossier(input: Record<string, any>): string {
         || (input.experimentLedger.active_branches?.length ?? 0) > 0
         || (input.experimentLedger.refuted_directions?.length ?? 0) > 0
       ) ? omitEmpty(input.experimentLedger) : undefined,
+    };
+  };
+  if (passTrack === "engineering_l1_l3") {
+    dossier = {
+      ...shared,
+      ...buildEngineeringFields(),
     };
   } else {
     const strategyBrief = brief ?? {};
@@ -605,6 +662,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     });
     dossier = {
       ...shared,
+      ...(passTrack === "unified" ? buildEngineeringFields() : {}),
       trajectory_ledger: ledger,
       domain_strategy_brief: strategyBrief.domain_strategy_brief ? omitEmpty(strategyBrief.domain_strategy_brief) : undefined,
       search_topology: omitEmpty({
@@ -651,6 +709,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   }
   // Drop keys whose value is entirely empty (e.g. an all-empty recent_failures_and_checks or search_topology).
   for (const key of Object.keys(dossier)) {
+    if (key === "objective_facts") continue;
     const value = dossier[key];
     if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0
       && Object.values(value).every(child => child === undefined || child === null || child === "")) {
@@ -658,7 +717,12 @@ export function buildCompactDossier(input: Record<string, any>): string {
     }
   }
   // ---- hard budget guard: trim in order diagnostic -> fold non-anchor ledger -> truncate used_units ----
-  const clean = () => omitEmpty(dossier) ?? {};
+  // Preserve objective_facts verbatim (including zero-valued categories per Constitution Article 4).
+  const clean = () => {
+    const out = (omitEmpty(dossier) ?? {}) as Record<string, unknown>;
+    if (dossier.objective_facts !== undefined) out.objective_facts = dossier.objective_facts;
+    return out;
+  };
   const serialize = (value: unknown) => JSON.stringify(value);
   let output = serialize(clean());
   if (output.length <= limit) return output;
@@ -763,7 +827,21 @@ export function buildCompactDossier(input: Record<string, any>): string {
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
-  const protectedSections = new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger"]);
+  const protectedSections = passTrack === "unified"
+    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows"])
+    : new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "control_surface", "l4_and_continuity"]);
+  // In compact dual_track passes under tight 6000-char caps, shed redundant objective_facts/trial_windows
+  // before dropping control_surface or l4_and_continuity (unified mode keeps them protected).
+  if (output.length > limit && passTrack !== "unified") {
+    for (const redundant of ["objective_facts", "trial_windows"]) {
+      if (output.length <= limit) break;
+      if (dossier[redundant] !== undefined) {
+        delete dossier[redundant];
+        omittedSections.push(redundant);
+        output = serialize(clean());
+      }
+    }
+  }
   if (output.length > limit) {
     const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
     for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {

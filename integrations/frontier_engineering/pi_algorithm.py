@@ -54,7 +54,7 @@ def _remaining_turn_budget(wall_limit: float, started: float, *, now: float | No
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
     "evolution_arm": "full",
-    "review_mode": "dual_track",
+    "review_mode": "unified",
     "max_turns_per_iteration": 25,
     "isolation_mode": "container",
     "enable_python_tool": False,
@@ -1916,7 +1916,7 @@ class CognitivePiAlgorithm(Algorithm):
             "remaining_wall_s": float(remaining_wall_s) if remaining_wall_s is not None and math.isfinite(remaining_wall_s) else None,
             "remaining_model_calls": int(remaining_model_calls) if remaining_model_calls is not None else None,
             "evolution_arm": arm,
-            "review_mode": "unified" if str(options.get("review_mode") or "dual_track") == "unified" else "dual_track",
+            "review_mode": "dual_track" if str(options.get("review_mode") or "unified") == "dual_track" else "unified",
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
             "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill", True)),
@@ -2145,7 +2145,7 @@ class CognitivePiAlgorithm(Algorithm):
             run_meta={"frontier_pi": True, "max_turns_per_iteration": int(options["max_turns_per_iteration"]),
                       "enable_python_tool": bool(options["enable_python_tool"]),
                       "enable_codemode": bool(options["enable_codemode"]),
-                      "review_mode": "unified" if str(options.get("review_mode") or "dual_track") == "unified" else "dual_track",
+                      "review_mode": "dual_track" if str(options.get("review_mode") or "unified") == "dual_track" else "unified",
                       "advisory_trials": bool(options["advisory_trials"]),
                       "trial_window": int(options["trial_window"]), "target": target_name})
         # Enabling. L5 primitives: keep ./.archive/best<ext> in sync with every committed best

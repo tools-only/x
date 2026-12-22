@@ -1477,3 +1477,73 @@ def test_dir1_run_sync_infra_error_exempts_tracker_counters(tmp_path, monkeypatc
     result_disk = json.loads((out / "result.json").read_text(encoding="utf-8"))
     assert result_disk.get("evaluated_candidates", 0) == 0
 
+
+def test_dir2_evaluate_classifies_timeout_vs_evaluator_error(tmp_path):
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo._eval_timeout_seconds = lambda: 100.0
+    algo._extract_evaluation_diagnostic = lambda raw, metrics, valid: str(metrics.get("diagnostic") or "")
+
+    class _Task:
+        def __init__(self, res):
+            self._res = res
+        def evaluate_program(self, _cand):
+            return self._res
+
+    cand = tmp_path / "c.py"
+    cand.write_text("x = 1\n", encoding="utf-8")
+
+    timeout_out = algo._evaluate(_Task({"valid": False, "diagnostic": "candidate timed out after 100s"}), cand)
+    assert timeout_out["failure_kind"] == "timeout"
+    assert timeout_out["timed_out"] is True
+    assert timeout_out["metrics"]["failure_kind"] == "timeout"
+
+    err_out = algo._evaluate(_Task({"valid": False, "diagnostic": "SyntaxError: bad indent"}), cand)
+    assert err_out["failure_kind"] == "evaluator_error"
+    assert err_out["timed_out"] is False
+
+
+def test_dir2_state_snapshot_recent_score_deltas_and_review_mode(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}},
+        ]],
+    )
+    algo._run_sync(task)
+    cfg_default = json.loads((out / "harness_pi" / "frontier-pi-config.json").read_text(encoding="utf-8"))
+    assert cfg_default["review_mode"] == "unified"
+
+    algo.cfg.algorithm["review_mode"] = "dual_track"
+    algo._run_sync(task)
+    cfg_dual = json.loads((out / "harness_pi" / "frontier-pi-config.json").read_text(encoding="utf-8"))
+    assert cfg_dual["review_mode"] == "dual_track"
+    run_meta = json.loads((out / "run_meta.json").read_text(encoding="utf-8"))
+    assert run_meta["review_mode"] == "dual_track"
+
+    # Verify _write_state_snapshot emits recent_score_deltas and run_health.timeout_invalids.
+    class _FakeTracker:
+        def status(self):
+            return {"best_score": 126.01, "no_progress_streak": 2, "plateau_active": True, "evaluated": 3}
+    state_file = tmp_path / "state.json"
+    ws = tmp_path / "ws"
+    arch = tmp_path / "arch"
+    ws.mkdir(exist_ok=True)
+    arch.mkdir(exist_ok=True)
+    target = ws / "solver.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="solver.py", archive_dir=arch,
+        staged_files=[], tracker=_FakeTracker(), parent={}, history_row=None,
+        history_rows=[
+            {"iteration": 1, "valid": True, "score": 100.0, "metrics": {"elapsed_s": 2.0}},
+            {"iteration": 2, "valid": True, "score": 125.0, "metrics": {"elapsed_s": 3.0}},
+            {"iteration": 3, "valid": False, "decision": "invalid_candidate", "failure_kind": "timeout", "timed_out": True, "metrics": {"elapsed_s": 60.0}},
+        ],
+        iteration=3, iterations=10,
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    assert snap["run_health"]["timeout_invalids"] == 1
+    assert snap["recent_score_deltas"][-1]["abs_delta"] == 25.0
+    assert snap["recent_score_deltas"][-1]["rel_delta"] == 0.25
+
