@@ -41,8 +41,14 @@ export type FrontierPiConfig = {
   max_identical_tool_repeats?: number;
   max_wall_seconds?: number | null;
   max_model_calls?: number | null;
+  max_consecutive_provider_errors?: number | null;
   bash_timeout_seconds?: number | null;
   max_bash_timeout_seconds?: number | null;
+  enable_async_jobs?: boolean;
+  max_concurrent_jobs?: number | null;
+  max_job_wall_seconds?: number | null;
+  max_job_wait_seconds?: number | null;
+  block_long_sleep_seconds?: number | null;
   evolution_arm: "full" | "fixed";
   export_tools_dir: string;
   advisory_trials: boolean;
@@ -63,6 +69,14 @@ export type FrontierPiConfig = {
 };
 
 const SAFE_RUNTIME_ENV_PREFIXES = ["FRONTIER_", "HARNESS_"];
+const SAFE_THREAD_CAP_VARS = new Set([
+  "OMP_NUM_THREADS",
+  "OPENBLAS_NUM_THREADS",
+  "MKL_NUM_THREADS",
+  "NUMEXPR_NUM_THREADS",
+  "VECLIB_MAXIMUM_THREADS",
+  "RAYON_NUM_THREADS",
+]);
 const BLOCKED_ENV_PATTERNS = /(_API_KEY|_API_TOKEN|_AUTH_TOKEN|_SECRET_KEY|_SECRET|PASSWORD|CREDENTIAL)$/i;
 
 /** Synchronize dynamic FRONTIER_* / HARNESS_* task/evaluation environment variables
@@ -81,7 +95,7 @@ export function syncFrontierEnv(config: FrontierPiConfig): void {
         if (merged.length) process.env.PYTHONPATH = merged.join(delimiter);
         continue;
       }
-      if (!SAFE_RUNTIME_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) continue;
+      if (!SAFE_RUNTIME_ENV_PREFIXES.some(prefix => key.startsWith(prefix)) && !SAFE_THREAD_CAP_VARS.has(key)) continue;
       process.env[key] = value;
     }
   }
@@ -387,6 +401,15 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
       ? { defaultShellTimeoutSeconds: config.bash_timeout_seconds } : {}),
     ...(typeof config.max_bash_timeout_seconds === "number" && config.max_bash_timeout_seconds > 0
       ? { maxShellTimeoutSeconds: config.max_bash_timeout_seconds } : {}),
+    ...(config.enable_async_jobs !== false ? {
+      asyncJobs: {
+        enabled: true,
+        ...(typeof config.max_concurrent_jobs === "number" && config.max_concurrent_jobs > 0 ? { maxConcurrentJobs: Math.floor(config.max_concurrent_jobs) } : {}),
+        ...(typeof config.max_job_wall_seconds === "number" && config.max_job_wall_seconds > 0 ? { maxJobWallSeconds: Math.floor(config.max_job_wall_seconds) } : {}),
+        ...(typeof config.max_job_wait_seconds === "number" && config.max_job_wait_seconds > 0 ? { maxWaitSeconds: Math.floor(config.max_job_wait_seconds) } : {}),
+        ...(typeof config.block_long_sleep_seconds === "number" && config.block_long_sleep_seconds > 0 ? { blockLongSleepSeconds: Math.floor(config.block_long_sleep_seconds) } : {}),
+      },
+    } : {}),
     exportToolsDir: config.export_tools_dir,
     experimentLedgerPath: resolve(config.workspace_root, "work", "experiment_ledger.jsonl"),
     branchesDir: resolve(config.workspace_root, "work"),
@@ -468,9 +491,17 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         ? Math.floor(config.max_model_calls) : undefined;
       const maxIdenticalToolRepeats = typeof config.max_identical_tool_repeats === "number" && Number.isFinite(config.max_identical_tool_repeats) && config.max_identical_tool_repeats > 0
         ? Math.floor(config.max_identical_tool_repeats) : 4;
+      const maxConsecutiveProviderErrors = config.max_consecutive_provider_errors === 0
+        ? undefined
+        : typeof config.max_consecutive_provider_errors === "number"
+          && Number.isFinite(config.max_consecutive_provider_errors)
+          && config.max_consecutive_provider_errors > 0
+          ? Math.floor(config.max_consecutive_provider_errors)
+          : 5;
       return {
         ...(maxWallMs !== undefined ? { maxWallMs } : {}),
         ...(maxModelCalls !== undefined ? { maxModelCalls } : {}),
+        ...(maxConsecutiveProviderErrors !== undefined ? { maxConsecutiveProviderErrors } : {}),
         maxIdenticalToolRepeats,
       };
     })(),

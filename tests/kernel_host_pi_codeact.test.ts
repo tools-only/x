@@ -2646,3 +2646,43 @@ test("Loop 4: bash 50KB temp spill log is archived and review error_detail + uni
   assert.match(String(lastRev.error_detail ?? ""), /upstream_502_boom/);
   assert.ok(lastRev.unit_id !== undefined, "evolution-reviews.jsonl must carry unit_id");
 });
+
+test("Phase 0: message_end records provider_error + circuit breaker and infra_error isolates ADAPT", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-phase0-infra-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    controlBudgets: { maxConsecutiveProviderErrors: 2 },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 1, noProgressCooldown: 0, maxRounds: 3 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  // Two consecutive assistant errors must trip provider_error_circuit_breaker.
+  const messageEnd = hooks.get("message_end");
+  await messageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "502 upstream_unreachable", usage: { input: 0, output: 0 } } });
+  await messageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "502 upstream_unreachable", usage: { input: 0, output: 0 } } });
+
+  // Infra error receipt must NOT trigger ADAPT or advance noProgressStreak/reviewBoundary.
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  writeReceipt(root, 2, { status: "environment_error", infra_error: true, valid: false, improved: false, summary: "502 timeout", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const sync2 = JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8"));
+  assert.equal(sync2.adapt_due, false);
+  assert.equal(sync2.no_progress_streak, 0);
+
+  const decisions = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(decisions.at(-1).adapt_throttled, true);
+  assert.equal(decisions.at(-1).throttle_reason, "infra_error_isolated");
+  assert.equal(decisions.at(-1).boundary, 0);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(proc.filter(e => e.type === "provider_error").length, 2);
+  assert.equal(proc.filter(e => e.type === "provider_error_circuit_breaker").length, 1);
+  assert.equal(proc.filter(e => e.type === "infra_error_isolated").length, 1);
+});

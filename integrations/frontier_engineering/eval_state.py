@@ -103,6 +103,29 @@ def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(ordered[0], 2)
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    low = int(math.floor(rank))
+    high = int(math.ceil(rank))
+    if low == high:
+        return round(ordered[low], 2)
+    weight = rank - low
+    return round(ordered[low] + (ordered[high] - ordered[low]) * weight, 2)
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+    return isinstance(error, (TimeoutError, socket.timeout)) or "timed out" in str(error).lower()
+
+
+_RETRYABLE_UPSTREAM_STATUSES = frozenset({502, 503, 504})
+_MAX_LATENCY_SAMPLES = 500
+
+
 class StreamingBudgetProxy:
     """Local OpenAI-compatible proxy that enforces model-call and wall-clock budgets.
 
@@ -120,6 +143,11 @@ class StreamingBudgetProxy:
         deadline: float | None = None,
         host: str = "127.0.0.1",
         timeout: float = 120.0,
+        connect_timeout: float | None = None,
+        max_retries: int = 0,
+        retry_backoff_base: float = 1.5,
+        circuit_breaker_threshold: int = 0,
+        circuit_breaker_cooldown: float = 30.0,
         inject_stream_usage: bool = True,
         upstream_headers: Mapping[str, str] | None = None,
     ) -> None:
@@ -132,6 +160,13 @@ class StreamingBudgetProxy:
         self.deadline = float(deadline) if deadline is not None else float("inf")
         self.host = host
         self.timeout = float(timeout)
+        self.connect_timeout = (
+            min(15.0, self.timeout) if connect_timeout is None else max(0.5, float(connect_timeout))
+        )
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_base = max(0.0, float(retry_backoff_base))
+        self.circuit_breaker_threshold = max(0, int(circuit_breaker_threshold))
+        self.circuit_breaker_cooldown = max(0.0, float(circuit_breaker_cooldown))
         self.inject_stream_usage = bool(inject_stream_usage)
         self.upstream_headers = dict(upstream_headers or {})
 
@@ -139,12 +174,19 @@ class StreamingBudgetProxy:
         self.calls = 0
         self.reserved = 0
         self.rejected = 0
+        self.refunded_calls = 0
         self.bytes_upstream = 0
         self.bytes_client = 0
         self.usage: list[dict[str, Any]] = []
         self.stream_requests = 0
         self.non_stream_requests = 0
         self.upstream_errors = 0
+        self.upstream_timeouts = 0
+        self.upstream_5xx = 0
+        self.upstream_retries = 0
+        self.consecutive_upstream_errors = 0
+        self._circuit_open_until = 0.0
+        self.call_latencies: list[dict[str, Any]] = []
         self.injected_usage_failed = False
         self._usage_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -229,39 +271,125 @@ class StreamingBudgetProxy:
         with self._lock:
             self.reserved = max(0, self.reserved - 1)
 
+    def _refund_call(self) -> None:
+        with self._lock:
+            self.calls = max(0, self.calls - 1)
+            self.refunded_calls += 1
+
+    def _record_upstream_success(self) -> None:
+        with self._lock:
+            self.consecutive_upstream_errors = 0
+            self._circuit_open_until = 0.0
+
+    def _record_upstream_failure(self, *, is_timeout: bool = False, is_5xx: bool = False) -> None:
+        with self._lock:
+            self.upstream_errors += 1
+            if is_timeout:
+                self.upstream_timeouts += 1
+            if is_5xx:
+                self.upstream_5xx += 1
+            self.consecutive_upstream_errors += 1
+            if (
+                self.circuit_breaker_threshold > 0
+                and self.consecutive_upstream_errors >= self.circuit_breaker_threshold
+            ):
+                self._circuit_open_until = time.monotonic() + self.circuit_breaker_cooldown
+
+    @property
+    def circuit_open(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._circuit_open_until
+
     def _record_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
         with self._usage_lock:
             self.usage.append(dict(usage))
 
+    def _record_latency(self, entry: Mapping[str, Any]) -> None:
+        with self._usage_lock:
+            self.call_latencies.append(dict(entry))
+            if len(self.call_latencies) > _MAX_LATENCY_SAMPLES:
+                del self.call_latencies[:-_MAX_LATENCY_SAMPLES]
+
+    def telemetry_summary(self) -> dict[str, Any]:
+        with self._usage_lock:
+            samples = list(self.call_latencies)
+        ttfb_vals = [
+            float(item["ttfb_ms"]) for item in samples
+            if isinstance(item.get("ttfb_ms"), (int, float)) and math.isfinite(float(item["ttfb_ms"]))
+        ]
+        total_vals = [
+            float(item["total_ms"]) for item in samples
+            if isinstance(item.get("total_ms"), (int, float)) and math.isfinite(float(item["total_ms"]))
+        ]
+        with self._lock:
+            return {
+                "calls": self.calls,
+                "rejected": self.rejected,
+                "refunded_calls": self.refunded_calls,
+                "upstream_errors": self.upstream_errors,
+                "upstream_timeouts": self.upstream_timeouts,
+                "upstream_5xx": self.upstream_5xx,
+                "upstream_retries": self.upstream_retries,
+                "stream_requests": self.stream_requests,
+                "non_stream_requests": self.non_stream_requests,
+                "circuit_open": time.monotonic() < self._circuit_open_until,
+                "latency_samples": len(samples),
+                "ttfb_ms_p50": _percentile(ttfb_vals, 50.0),
+                "ttfb_ms_p90": _percentile(ttfb_vals, 90.0),
+                "total_ms_p50": _percentile(total_vals, 50.0),
+                "total_ms_p90": _percentile(total_vals, 90.0),
+            }
+
     # -- upstream ----------------------------------------------------------
+    def _remaining_seconds(self) -> float:
+        if not math.isfinite(self.deadline):
+            return self.timeout
+        return self.deadline - time.monotonic()
+
     def _open_upstream(self, method: str, path: str, headers: Mapping[str, str],
                        body: bytes) -> http.client.HTTPConnection:
         parsed = urlsplit(self.upstream_base)
         connection_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        connection = connection_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
-                                    timeout=self.timeout)
-        prefix = parsed.path.rstrip("/")
-        connection.putrequest(method, f"{prefix}{path}", skip_host=True)
-        forward_headers = {
-            "Host": parsed.netloc,
-            "Content-Length": str(len(body)),
-            **self.upstream_headers,
-        }
-        for name, value in headers.items():
-            lower = name.lower()
-            if lower in ("host", "authorization", "content-length", "accept-encoding", "connection"):
-                continue
-            forward_headers[name] = value
-        if self._api_key:
-            forward_headers["Authorization"] = f"Bearer {self._api_key}"
-        for name, value in forward_headers.items():
-            connection.putheader(name, value)
-        connection.endheaders()
-        if body:
-            connection.send(body)
-        return connection
+        remaining = self._remaining_seconds()
+        eff_connect = max(0.5, min(self.connect_timeout, remaining)) if remaining > 0 else 0.5
+        eff_read = max(1.0, min(self.timeout, remaining)) if remaining > 0 else 1.0
+        connection = connection_cls(
+            parsed.hostname,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            timeout=eff_connect,
+        )
+        try:
+            connection.connect()
+            if connection.sock is not None:
+                connection.sock.settimeout(eff_read)
+            prefix = parsed.path.rstrip("/")
+            connection.putrequest(method, f"{prefix}{path}", skip_host=True)
+            forward_headers = {
+                "Host": parsed.netloc,
+                "Content-Length": str(len(body)),
+                **self.upstream_headers,
+            }
+            for name, value in headers.items():
+                lower = name.lower()
+                if lower in ("host", "authorization", "content-length", "accept-encoding", "connection"):
+                    continue
+                forward_headers[name] = value
+            if self._api_key:
+                forward_headers["Authorization"] = f"Bearer {self._api_key}"
+            for name, value in forward_headers.items():
+                connection.putheader(name, value)
+            connection.endheaders()
+            if body:
+                connection.send(body)
+            return connection
+        except Exception:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
 
 class _ProxyHandler(BaseHTTPRequestHandler):
@@ -352,13 +480,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             payload = None
         streaming = bool(payload and payload.get("stream") is True)
 
+        if proxy.circuit_open:
+            self._send_json(503, _error_body("upstream_circuit_open", "upstream_error", 503))
+            return
+
         allowed, reason = proxy._try_acquire()
         if not allowed:
-            if payload is not None and payload.get("stream") is True:
-                self._send_json(429, _error_body(reason or "budget_exhausted", "rate_limit_exceeded", 429))
-            else:
-                self._send_json(429, _error_body(reason or "budget_exhausted", "rate_limit_exceeded", 429))
-            proxy._release()
+            self._send_json(429, _error_body(reason or "budget_exhausted", "rate_limit_exceeded", 429))
             return
 
         try:
@@ -373,22 +501,108 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         finally:
             proxy._release()
 
+    def _open_with_retry(
+        self,
+        method: str,
+        request_body: bytes,
+    ) -> tuple[http.client.HTTPConnection | None, http.client.HTTPResponse | None, Exception | None, int, float]:
+        proxy = self.proxy
+        started = time.monotonic()
+        retries_done = 0
+        last_error: Exception | None = None
+        for attempt in range(proxy.max_retries + 1):
+            upstream: http.client.HTTPConnection | None = None
+            try:
+                upstream = proxy._open_upstream(method, self.path, self.headers, request_body)
+                response = upstream.getresponse()
+            except (OSError, http.client.HTTPException) as error:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                last_error = error
+                if attempt < proxy.max_retries:
+                    backoff = min(10.0, proxy.retry_backoff_base * (2 ** attempt))
+                    remaining = proxy._remaining_seconds()
+                    if remaining > backoff + 0.5:
+                        if backoff > 0:
+                            time.sleep(backoff)
+                        with proxy._lock:
+                            proxy.upstream_retries += 1
+                        retries_done += 1
+                        continue
+                break
+            ttfb_ms = round((time.monotonic() - started) * 1000.0, 2)
+            if response.status in _RETRYABLE_UPSTREAM_STATUSES and attempt < proxy.max_retries:
+                backoff = min(10.0, proxy.retry_backoff_base * (2 ** attempt))
+                remaining = proxy._remaining_seconds()
+                if remaining > backoff + 0.5:
+                    try:
+                        response.read()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        upstream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if backoff > 0:
+                        time.sleep(backoff)
+                    with proxy._lock:
+                        proxy.upstream_retries += 1
+                    retries_done += 1
+                    continue
+            return upstream, response, None, retries_done, ttfb_ms
+        ttfb_ms = round((time.monotonic() - started) * 1000.0, 2)
+        return None, None, last_error, retries_done, ttfb_ms
+
     # -- non-streaming -----------------------------------------------------
     def _handle_non_streaming(self, method: str, body: bytes) -> None:
         proxy = self.proxy
+        started = time.monotonic()
+        upstream, response, error, retries_done, ttfb_ms = self._open_with_retry(method, body)
+        if error is not None or upstream is None or response is None:
+            err = error if error is not None else OSError("upstream_unavailable")
+            total_ms = round((time.monotonic() - started) * 1000.0, 2)
+            proxy._refund_call()
+            proxy._record_upstream_failure(is_timeout=_is_timeout_error(err))
+            proxy._record_latency({
+                "streaming": False, "status": 502, "ttfb_ms": ttfb_ms,
+                "total_ms": total_ms, "retries": retries_done, "error": type(err).__name__,
+            })
+            self._send_json(502, _error_body(f"upstream_unreachable: {type(err).__name__}", "upstream_error", 502))
+            return
         try:
-            upstream = proxy._open_upstream(method, self.path, self.headers, body)
-            response = upstream.getresponse()
             raw = response.read()
-        except (OSError, http.client.HTTPException) as error:
-            proxy.upstream_errors += 1
-            self._send_json(502, _error_body(f"upstream_unreachable: {type(error).__name__}", "upstream_error", 502))
+        except (OSError, http.client.HTTPException) as read_error:
+            total_ms = round((time.monotonic() - started) * 1000.0, 2)
+            proxy._refund_call()
+            proxy._record_upstream_failure(is_timeout=_is_timeout_error(read_error))
+            proxy._record_latency({
+                "streaming": False, "status": 502, "ttfb_ms": ttfb_ms,
+                "total_ms": total_ms, "retries": retries_done, "error": type(read_error).__name__,
+            })
+            self._send_json(502, _error_body(f"upstream_unreachable: {type(read_error).__name__}", "upstream_error", 502))
             return
         finally:
             try:
-                upstream.close()  # type: ignore[possibly-undefined]
+                upstream.close()
             except Exception:  # noqa: BLE001
                 pass
+        total_ms = round((time.monotonic() - started) * 1000.0, 2)
+        if response.status >= 500:
+            proxy._refund_call()
+            proxy._record_upstream_failure(is_5xx=True)
+            proxy._record_latency({
+                "streaming": False, "status": response.status, "ttfb_ms": ttfb_ms,
+                "total_ms": total_ms, "retries": retries_done, "error": f"http_{response.status}",
+            })
+        else:
+            proxy._record_upstream_success()
+            proxy._record_latency({
+                "streaming": False, "status": response.status, "ttfb_ms": ttfb_ms,
+                "total_ms": total_ms, "retries": retries_done,
+            })
         try:
             decoded = json.loads(raw.decode("utf-8")) if raw else None
         except (UnicodeDecodeError, ValueError):
@@ -405,6 +619,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # -- streaming ---------------------------------------------------------
     def _handle_streaming(self, method: str, payload: dict[str, Any], raw_body: bytes) -> None:
         proxy = self.proxy
+        started = time.monotonic()
         request_body = raw_body
         header_present = False
         if proxy.inject_stream_usage and not proxy.injected_usage_failed:
@@ -418,14 +633,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 header_present = True
 
         attempted = False
+        total_retries = 0
+        upstream: http.client.HTTPConnection | None = None
+        response: http.client.HTTPResponse | None = None
+        ttfb_ms = 0.0
         while True:
             attempted = True
-            try:
-                upstream = proxy._open_upstream(method, self.path, self.headers, request_body)
-                response = upstream.getresponse()
-            except (OSError, http.client.HTTPException) as error:
-                proxy.upstream_errors += 1
-                self._send_json(502, _error_body(f"upstream_unreachable: {type(error).__name__}",
+            upstream, response, error, retries_done, ttfb_ms = self._open_with_retry(method, request_body)
+            total_retries += retries_done
+            if error is not None or upstream is None or response is None:
+                err = error if error is not None else OSError("upstream_unavailable")
+                total_ms = round((time.monotonic() - started) * 1000.0, 2)
+                proxy._refund_call()
+                proxy._record_upstream_failure(is_timeout=_is_timeout_error(err))
+                proxy._record_latency({
+                    "streaming": True, "status": 502, "ttfb_ms": ttfb_ms,
+                    "total_ms": total_ms, "retries": total_retries, "error": type(err).__name__,
+                })
+                self._send_json(502, _error_body(f"upstream_unreachable: {type(err).__name__}",
                                                  "upstream_error", 502))
                 return
             if response.status == 400 and header_present and not proxy.injected_usage_failed:
@@ -443,7 +668,29 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 header_present = False
                 continue
             break
-        self._stream_response(response, upstream)
+        if response.status >= 500:
+            proxy._refund_call()
+            proxy._record_upstream_failure(is_5xx=True)
+        else:
+            proxy._record_upstream_success()
+        stream_failed, stream_error_name = self._stream_response(
+            response, upstream, started=started, ttfb_ms=ttfb_ms, retries_done=total_retries,
+        )
+        if stream_failed and response.status < 500:
+            proxy._record_latency({
+                "streaming": True, "status": response.status, "ttfb_ms": ttfb_ms,
+                "total_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "retries": total_retries, "error": stream_error_name,
+            })
+        else:
+            entry: dict[str, Any] = {
+                "streaming": True, "status": response.status, "ttfb_ms": ttfb_ms,
+                "total_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "retries": total_retries,
+            }
+            if response.status >= 500:
+                entry["error"] = f"http_{response.status}"
+            proxy._record_latency(entry)
         try:
             upstream.close()
         except Exception:  # noqa: BLE001
@@ -451,8 +698,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if not attempted:  # pragma: no cover - defensive
             self._send_json(500, _error_body("streaming_not_attempted", "proxy_error", 500))
 
-    def _stream_response(self, response: http.client.HTTPResponse,
-                         upstream: http.client.HTTPConnection) -> None:
+    def _stream_response(
+        self,
+        response: http.client.HTTPResponse,
+        upstream: http.client.HTTPConnection,
+        *,
+        started: float | None = None,
+        ttfb_ms: float | None = None,
+        retries_done: int = 0,
+    ) -> tuple[bool, str]:
+        del started, ttfb_ms, retries_done
         proxy = self.proxy
         self.send_response(response.status)
         for name, value in response.getheaders():
@@ -476,13 +731,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            return
+            return False, ""
         sse_data_lines: list[str] = []
+        got_any_chunk = False
         try:
             while True:
                 line = response.readline()
                 if not line:
                     break
+                got_any_chunk = True
                 proxy.bytes_upstream += len(line)
                 # Forward immediately, before any parsing, to preserve latency.
                 try:
@@ -515,8 +772,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         chunk = None
                     if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
                         proxy._record_usage(chunk["usage"])
-        except (OSError, http.client.HTTPException):
-            pass
+            return False, ""
+        except (OSError, http.client.HTTPException) as stream_err:
+            if not got_any_chunk:
+                proxy._refund_call()
+            proxy._record_upstream_failure(is_timeout=_is_timeout_error(stream_err))
+            return True, type(stream_err).__name__
 
 
 def _error_body(message: str, error_type: str, status: int) -> dict[str, Any]:

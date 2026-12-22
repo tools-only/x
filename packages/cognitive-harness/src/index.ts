@@ -41,3 +41,5 @@ export * from "./kernel/fact_projection.ts";
 export { DEFAULT_WORKFLOW_V0, applyWorkflowPatch, compileWorkflow, executeWorkflow, workflowBudgetMs, type CompiledWorkflow, type WorkflowSnapshot, type WorkflowHandlers, type WorkflowOpRecord, type RpcHandlerResult } from "./kernel/workflow_runtime.ts";
 export { compactPriorMessages, extractWorkingTrace, type EpisodeWorkingTrace } from "./kernel/context_compiler.ts";
 export * from "./kernel/workflow_trial.ts";
+export * from "./kernel/async_job_contract.ts";
+export * from "./kernel/host_pi_jobs.ts";

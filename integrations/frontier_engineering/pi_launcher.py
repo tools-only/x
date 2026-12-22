@@ -127,7 +127,53 @@ _PASSTHROUGH_ENV = frozenset({
     "LD_LIBRARY_PATH", "CPATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CC", "CXX",
     "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
     "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "RAYON_NUM_THREADS",
+    "FRONTIER_RUN_SCOPE", "FRONTIER_CPU_QUOTA", "FRONTIER_BLAS_THREADS",
 })
+THREAD_CAP_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "RAYON_NUM_THREADS",
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit() and int(stripped) > 0:
+            return int(stripped)
+    return None
+
+
+def build_resource_quota_env(
+    *,
+    cpu_quota: int | None = None,
+    blas_threads: int | None = None,
+    run_scope: str | None = None,
+) -> dict[str, str]:
+    """Return environment overrides for run scope isolation and CPU/BLAS thread caps."""
+    env: dict[str, str] = {}
+    if run_scope and str(run_scope).strip():
+        env["FRONTIER_RUN_SCOPE"] = str(run_scope).strip()
+    quota = _positive_int(cpu_quota)
+    explicit_threads = _positive_int(blas_threads)
+    if quota is not None:
+        env["FRONTIER_CPU_QUOTA"] = str(quota)
+    threads = explicit_threads if explicit_threads is not None else (
+        max(1, min(4, quota)) if quota is not None else None
+    )
+    if threads is not None:
+        env["FRONTIER_BLAS_THREADS"] = str(threads)
+        for name in THREAD_CAP_ENV_VARS:
+            env[name] = str(threads)
+    return env
 _HOME_VARS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "USER", "USERNAME")
 _INJECTED_ENV = ("PI_CODING_AGENT_DIR", "FRONTIER_PI_CONFIG")
 
@@ -807,26 +853,89 @@ def _linux_proc_ppid_map() -> dict[int, int]:
     return ppids
 
 
-def cleanup_descendant_processes(root_pid: int | None, *, grace_seconds: float = 0.5) -> int:
-    """Terminate lingering descendant processes of ``root_pid`` without harming ``root_pid``.
+def _collect_scoped_pids(
+    scope_token: str,
+    environ_map: Mapping[int, bytes],
+    *,
+    exclude_pids: set[int] | frozenset[int] = frozenset(),
+) -> list[int]:
+    """Return sorted PIDs whose NUL-delimited environ contains exact ``FRONTIER_RUN_SCOPE=<token>``."""
+    token = str(scope_token or "").strip()
+    if not token:
+        return []
+    needle = f"FRONTIER_RUN_SCOPE={token}".encode("utf-8")
+    matched: list[int] = []
+    for pid, raw_env in environ_map.items():
+        if pid <= 1 or pid in exclude_pids:
+            continue
+        if needle in raw_env.split(b"\x00"):
+            matched.append(pid)
+    matched.sort()
+    return matched
 
-    Used right after a task turn completes (before official evaluation starts) so
-    stray background/orphaned local benchmark workers cannot contend for CPUs.
+
+def _linux_proc_environ_map(exclude_pids: set[int] | frozenset[int] = frozenset()) -> dict[int, bytes]:
+    environs: dict[int, bytes] = {}
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return environs
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid in exclude_pids:
+            continue
+        try:
+            environs[pid] = (entry / "environ").read_bytes()
+        except (OSError, PermissionError):
+            continue
+    return environs
+
+
+def cleanup_descendant_processes(
+    root_pid: int | None,
+    *,
+    grace_seconds: float = 0.5,
+    run_scope: str | None = None,
+) -> int:
+    """Terminate lingering descendant and run-scoped orphan processes without harming ``root_pid`` or self.
+
+    Used right after a task turn completes (before official evaluation starts) and on run
+    shutdown so stray background/orphaned (including ``nohup`` reparented) local benchmark
+    workers cannot contend for CPUs.
     """
-    if not root_pid or root_pid <= 0 or not sys.platform.startswith("linux"):
+    has_root = bool(root_pid and root_pid > 0)
+    scope = str(run_scope or "").strip()
+    if not sys.platform.startswith("linux") or (not has_root and not scope):
         return 0
-    descendants = _collect_descendant_pids(root_pid, _linux_proc_ppid_map())
-    if not descendants:
+    descendants = _collect_descendant_pids(root_pid, _linux_proc_ppid_map()) if has_root else []
+    exclude: set[int] = {os.getpid()}
+    if has_root:
+        exclude.add(int(root_pid))  # type: ignore[arg-type]
+    scoped = _collect_scoped_pids(scope, _linux_proc_environ_map(exclude), exclude_pids=exclude) if scope else []
+    targets: list[int] = []
+    seen: set[int] = set(exclude)
+    for pid in (*descendants, *scoped):
+        if pid > 1 and pid not in seen:
+            seen.add(pid)
+            targets.append(pid)
+    if not targets:
         return 0
+    safe_pgids: set[int] = set()
     try:
-        root_pgid = os.getpgid(root_pid)
+        safe_pgids.add(os.getpgid(os.getpid()))
     except OSError:
-        root_pgid = None
+        pass
+    if has_root:
+        try:
+            safe_pgids.add(os.getpgid(int(root_pid)))  # type: ignore[arg-type]
+        except OSError:
+            pass
     pgids_to_kill: set[int] = set()
-    for pid in descendants:
+    for pid in targets:
         try:
             pgid = os.getpgid(pid)
-            if root_pgid is None or pgid != root_pgid:
+            if pgid not in safe_pgids:
                 pgids_to_kill.add(pgid)
         except OSError:
             pass
@@ -835,7 +944,7 @@ def cleanup_descendant_processes(root_pid: int | None, *, grace_seconds: float =
             os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    for pid in descendants:
+    for pid in targets:
         try:
             os.kill(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
@@ -844,18 +953,18 @@ def cleanup_descendant_processes(root_pid: int | None, *, grace_seconds: float =
         import time as _time
         deadline = _time.monotonic() + grace_seconds
         while _time.monotonic() < deadline:
-            alive = [pid for pid in descendants if Path(f"/proc/{pid}").exists()]
+            alive = [pid for pid in targets if Path(f"/proc/{pid}").exists()]
             if not alive:
-                return len(descendants)
+                return len(targets)
             _time.sleep(0.05)
     for pgid in pgids_to_kill:
         try:
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    for pid in descendants:
+    for pid in targets:
         try:
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    return len(descendants)
+    return len(targets)

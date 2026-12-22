@@ -1168,6 +1168,190 @@ def test_tracker_duplicate_increments_no_progress_and_triggers_plateau_switch(tm
     assert selection["applied"] == "root"
 
 
+# ---------------------------------------------------------------------------
+# Phase 0: proxy retry/refund/circuit breaker, telemetry, quota, orphan scope
+# ---------------------------------------------------------------------------
+
+class _SequenceUpstream:
+    """Mock upstream that responds with a scripted sequence of HTTP statuses or socket drops."""
+
+    def __init__(self, statuses: list[int | str]) -> None:
+        self.statuses = list(statuses)
+        self.calls = 0
+        self.lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_SequenceUpstream":
+        upstream = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                with upstream.lock:
+                    idx = upstream.calls
+                    upstream.calls += 1
+                action = upstream.statuses[idx] if idx < len(upstream.statuses) else 200
+                if action == "drop":
+                    self.connection.close()
+                    return
+                if isinstance(action, int) and action >= 400:
+                    data = json.dumps({"error": {"message": f"http_{action}"}}).encode()
+                    self.send_response(action)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                data = json.dumps({
+                    "id": "seq",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+
+def test_proxy_retries_transient_502_and_succeeds():
+    with _SequenceUpstream([502, 200]) as upstream:
+        with eval_state.StreamingBudgetProxy(
+            upstream.base, "k", max_model_calls=2, max_retries=1, retry_backoff_base=0.0,
+        ) as proxy:
+            status, raw, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            assert status == 200
+            assert json.loads(raw)["choices"][0]["message"]["content"] == "ok"
+            assert upstream.calls == 2
+            assert proxy.calls == 1
+            assert proxy.upstream_retries == 1
+            assert proxy.upstream_errors == 0
+            assert proxy.refunded_calls == 0
+
+
+def test_proxy_refunds_budget_and_counts_upstream_errors_on_exhausted_502():
+    with _SequenceUpstream([502, 502, 200, 200]) as upstream:
+        with eval_state.StreamingBudgetProxy(
+            upstream.base, "k", max_model_calls=2, max_retries=1, retry_backoff_base=0.0,
+        ) as proxy:
+            status1, _, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            assert status1 == 502
+            assert proxy.calls == 0
+            assert proxy.refunded_calls == 1
+            assert proxy.upstream_errors == 1
+            assert proxy.upstream_5xx == 1
+            assert proxy.upstream_retries == 1
+            # Both budgeted slots remain available after the refunded 502.
+            status2, _, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            status3, _, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            assert status2 == 200 and status3 == 200
+            assert proxy.calls == 2
+            # Third successful call exceeds max_model_calls=2 -> 429 (without corrupting reserved).
+            status4, _, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            assert status4 == 429
+            assert proxy.reserved == 0
+
+
+def test_proxy_circuit_breaker_fast_fails_without_consuming_budget():
+    with _SequenceUpstream([502, 502, 200]) as upstream:
+        with eval_state.StreamingBudgetProxy(
+            upstream.base, "k",
+            max_model_calls=5,
+            max_retries=0,
+            circuit_breaker_threshold=2,
+            circuit_breaker_cooldown=10.0,
+        ) as proxy:
+            assert _post(proxy.port, "/v1/chat/completions", {"messages": []})[0] == 502
+            assert _post(proxy.port, "/v1/chat/completions", {"messages": []})[0] == 502
+            assert proxy.circuit_open is True
+            calls_before_open = upstream.calls
+            status, raw, _ = _post(proxy.port, "/v1/chat/completions", {"messages": []})
+            assert status == 503
+            assert b"upstream_circuit_open" in raw
+            assert upstream.calls == calls_before_open
+            assert proxy.calls == 0
+            assert proxy.refunded_calls == 2
+
+
+def test_proxy_telemetry_summary_reports_ttfb_and_total_ms():
+    with _SequenceUpstream([200, 502]) as upstream:
+        with eval_state.StreamingBudgetProxy(
+            upstream.base, "k", max_model_calls=5, max_retries=0,
+        ) as proxy:
+            assert _post(proxy.port, "/v1/chat/completions", {"messages": []})[0] == 200
+            assert _post(proxy.port, "/v1/chat/completions", {"messages": []})[0] == 502
+            summary = proxy.telemetry_summary()
+            assert summary["latency_samples"] == 2
+            assert summary["upstream_errors"] == 1
+            assert summary["upstream_5xx"] == 1
+            assert summary["refunded_calls"] == 1
+            assert isinstance(summary["ttfb_ms_p50"], float)
+            assert isinstance(summary["ttfb_ms_p90"], float)
+            assert isinstance(summary["total_ms_p50"], float)
+            assert isinstance(summary["total_ms_p90"], float)
+
+
+def test_build_resource_quota_env_sets_thread_caps_and_scope(tmp_path):
+    quota_env = pi_launcher.build_resource_quota_env(cpu_quota=16, blas_threads=None, run_scope="scope-abc")
+    assert quota_env["FRONTIER_RUN_SCOPE"] == "scope-abc"
+    assert quota_env["FRONTIER_CPU_QUOTA"] == "16"
+    assert quota_env["FRONTIER_BLAS_THREADS"] == "4"
+    for var in pi_launcher.THREAD_CAP_ENV_VARS:
+        assert quota_env[var] == "4"
+    explicit = pi_launcher.build_resource_quota_env(cpu_quota=16, blas_threads=2, run_scope="scope-xyz")
+    assert explicit["OMP_NUM_THREADS"] == "2"
+    clean = pi_launcher.build_clean_env(
+        agent_dir=tmp_path / "agent",
+        config_path=tmp_path / "cfg.json",
+        inherit_non_secret=False,
+        extra=explicit,
+        source={"PATH": "/usr/bin", "OMP_NUM_THREADS": "192", "OPENAI_API_KEY": "secret"},
+    )
+    assert clean["OMP_NUM_THREADS"] == "2"
+    assert clean["FRONTIER_RUN_SCOPE"] == "scope-xyz"
+    assert "OPENAI_API_KEY" not in clean
+
+
+def test_collect_scoped_pids_finds_reparented_orphans_and_excludes_self():
+    environ_map = {
+        1: b"FRONTIER_RUN_SCOPE=run-1\x00PATH=/bin\x00",
+        100: b"FRONTIER_RUN_SCOPE=run-1\x00HOME=/root\x00",
+        200: b"PATH=/usr/bin\x00FRONTIER_RUN_SCOPE=run-1\x00",
+        300: b"FRONTIER_RUN_SCOPE=run-12\x00",  # prefix mismatch must NOT match
+        400: b"FRONTIER_RUN_SCOPE=run-1\x00",   # excluded (self/root)
+        500: b"OTHER=run-1\x00",
+    }
+    matched = pi_launcher._collect_scoped_pids("run-1", environ_map, exclude_pids={400})
+    assert matched == [200, 100] or matched == [100, 200]
+    assert matched == [100, 200]
+
+
+
 
 
 

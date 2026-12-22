@@ -19,12 +19,14 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from frontier_eval.algorithms.base import Algorithm
 from frontier_eval.tasks.base import Task
@@ -68,8 +70,19 @@ DEFAULTS: dict[str, Any] = {
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
+    "llm_timeout_seconds": 180.0,
+    "proxy_max_retries": 2,
+    "proxy_circuit_breaker_threshold": 5,
+    "max_consecutive_provider_errors": 5,
+    "cpu_quota": None,
+    "blas_threads": None,
     "bash_timeout_seconds": 120,
     "max_bash_timeout_seconds": 300,
+    "enable_async_jobs": True,
+    "max_concurrent_jobs": 2,
+    "max_job_wall_seconds": 600,
+    "max_job_wait_seconds": 60,
+    "block_long_sleep_seconds": 60,
 }
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
@@ -169,6 +182,47 @@ def _last_assistant_stop(events: list[dict[str, Any]]) -> tuple[str | None, str 
                     if extracted is not None:
                         return extracted
     return None, None, None
+
+
+_INFRA_ERROR_RE = re.compile(
+    r"502|503|504|upstream_unreachable|upstream_circuit_open|upstream_error"
+    r"|timed?\s*out|econnreset|etimedout|fetch failed|connection refused"
+    r"|bad gateway|service unavailable",
+    re.IGNORECASE,
+)
+
+
+def _is_provider_infra_error(events: list[dict[str, Any]], *, failed_delta: int = 0) -> tuple[bool, str]:
+    """Return ``(True, detail)`` when a no-submission turn failed due to transient provider/infra error."""
+    stop_reason, err_msg, _ = _last_assistant_stop(events)
+    if stop_reason == "error" and (failed_delta > 0 or bool(err_msg and _INFRA_ERROR_RE.search(err_msg))):
+        detail = f"stopReason=error: {err_msg[:160]}" if err_msg else "stopReason=error (upstream_error)"
+        return True, detail
+    if stop_reason is None and failed_delta > 0 and not events:
+        return True, f"upstream_error (failed_delta={failed_delta})"
+    return False, ""
+
+
+def _parse_positive_int_opt(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(float(value)) and value > 0:
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit() and int(stripped) > 0:
+            return int(stripped)
+    return None
+
+
+def _resolve_resource_quota(options: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    cpu_quota = _parse_positive_int_opt(options.get("cpu_quota"))
+    if cpu_quota is None:
+        cpu_quota = _parse_positive_int_opt(os.environ.get("FRONTIER_CPU_QUOTA"))
+    blas_threads = _parse_positive_int_opt(options.get("blas_threads"))
+    if blas_threads is None:
+        blas_threads = _parse_positive_int_opt(os.environ.get("FRONTIER_BLAS_THREADS"))
+    return cpu_quota, blas_threads
 
 
 def _format_no_submission_summary(events: list[dict[str, Any]]) -> tuple[str, str]:
@@ -892,6 +946,9 @@ class CognitivePiAlgorithm(Algorithm):
         self, *, workspace: Path, target_name: str, task_files: Path, archive_dir: Path,
         state_file: Path, staged_files: list[str], tracker: Any,
         history_row: dict[str, Any] | None, iteration: int,
+        cpu_quota: int | None = None,
+        blas_threads: int | None = None,
+        run_scope: str | None = None,
     ) -> dict[str, str]:
         status = tracker.status()
         best = status.get("best_score")
@@ -939,9 +996,22 @@ class CognitivePiAlgorithm(Algorithm):
             "PYTHONPATH": os.pathsep.join(merged_py_path),
         }
         if "host_cpus" in hw:
-            env["FRONTIER_HOST_CPUS"] = str(hw["host_cpus"])
+            physical_cpus = int(hw["host_cpus"])
+            if cpu_quota is not None and cpu_quota > 0:
+                env["FRONTIER_PHYSICAL_CPUS"] = str(physical_cpus)
+                env["FRONTIER_HOST_CPUS"] = str(min(physical_cpus, int(cpu_quota)))
+            else:
+                env["FRONTIER_HOST_CPUS"] = str(physical_cpus)
         if "host_ram_gb" in hw:
             env["FRONTIER_HOST_RAM_GB"] = str(hw["host_ram_gb"])
+        if cpu_quota is not None or blas_threads is not None or run_scope:
+            from .pi_launcher import build_resource_quota_env
+
+            env.update(build_resource_quota_env(
+                cpu_quota=cpu_quota,
+                blas_threads=blas_threads,
+                run_scope=run_scope,
+            ))
         eval_timeout = self._eval_timeout_seconds()
         if eval_timeout is not None:
             env["FRONTIER_EVAL_TIMEOUT_S"] = str(eval_timeout)
@@ -1724,7 +1794,10 @@ class CognitivePiAlgorithm(Algorithm):
                       codemode_active: bool | None = None,
                       remaining_model_calls: int | None = None,
                       remaining_wall_s: float | None = None,
-                      last_overwritten_draft: str | None = None) -> dict[str, str]:
+                      last_overwritten_draft: str | None = None,
+                      cpu_quota: int | None = None,
+                      blas_threads: int | None = None,
+                      run_scope: str | None = None) -> dict[str, str]:
         status = tracker.status()
         feedback = dict(tracker.best_metrics or {})
         if history_row:
@@ -1749,6 +1822,7 @@ class CognitivePiAlgorithm(Algorithm):
             workspace=workspace, target_name=target_name, task_files=task_files,
             archive_dir=archive_dir, state_file=state_file, staged_files=staged,
             tracker=tracker, history_row=history_row, iteration=iteration,
+            cpu_quota=cpu_quota, blas_threads=blas_threads, run_scope=run_scope,
         )
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         max_wall_s = float(configured_wall) if configured_wall is not None and math.isfinite(float(configured_wall)) else None
@@ -1774,8 +1848,14 @@ class CognitivePiAlgorithm(Algorithm):
             "max_identical_tool_repeats": int(options["max_identical_tool_repeats"]),
             "max_wall_seconds": max_wall_s,
             "max_model_calls": max_model_calls_cfg,
+            "max_consecutive_provider_errors": int(options["max_consecutive_provider_errors"]),
             "bash_timeout_seconds": bash_timeout_s,
             "max_bash_timeout_seconds": max_bash_timeout_s,
+            "enable_async_jobs": bool(options.get("enable_async_jobs", True)),
+            "max_concurrent_jobs": int(options.get("max_concurrent_jobs", 2)),
+            "max_job_wall_seconds": int(options.get("max_job_wall_seconds", 600)),
+            "max_job_wait_seconds": int(options.get("max_job_wait_seconds", 60)),
+            "block_long_sleep_seconds": int(options.get("block_long_sleep_seconds", 60)),
             "remaining_wall_s": float(remaining_wall_s) if remaining_wall_s is not None and math.isfinite(remaining_wall_s) else None,
             "remaining_model_calls": int(remaining_model_calls) if remaining_model_calls is not None else None,
             "evolution_arm": arm,
@@ -2004,11 +2084,30 @@ class CognitivePiAlgorithm(Algorithm):
         tracker.archive_dir = archive_dir
         tracker.target_name = target_name
 
+        run_scope = f"frontier-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        cpu_quota, blas_threads = _resolve_resource_quota(options)
+        tracker.run_meta.update({
+            "run_scope": run_scope,
+            "cpu_quota": cpu_quota,
+            "blas_threads": blas_threads,
+        })
+        raw_llm_timeout = None
+        llm_cfg = getattr(self.cfg, "llm", None)
+        if llm_cfg is not None:
+            raw_llm_timeout = llm_cfg.get("timeout") if hasattr(llm_cfg, "get") else getattr(llm_cfg, "timeout", None)
+        if isinstance(raw_llm_timeout, (int, float)) and not isinstance(raw_llm_timeout, bool) and math.isfinite(float(raw_llm_timeout)) and float(raw_llm_timeout) > 0:
+            llm_timeout = float(raw_llm_timeout)
+        else:
+            llm_timeout = float(options["llm_timeout_seconds"])
+
         started = time.monotonic()
         proxy = StreamingBudgetProxy(
             upstream_base=str(self.cfg.llm.api_base), api_key=str(self.cfg.llm.api_key),
             max_model_calls=call_limit,
-            deadline=(started + wall_limit) if math.isfinite(wall_limit) else None)
+            deadline=(started + wall_limit) if math.isfinite(wall_limit) else None,
+            timeout=llm_timeout,
+            max_retries=int(options["proxy_max_retries"]),
+            circuit_breaker_threshold=int(options["proxy_circuit_breaker_threshold"]))
         proxy.start()
         kernel: Any = None
         isolated: Any = None
@@ -2046,6 +2145,9 @@ class CognitivePiAlgorithm(Algorithm):
                     remaining_wall_s=(max(0.0, wall_limit - (time.monotonic() - started))
                                       if math.isfinite(wall_limit) else None),
                     last_overwritten_draft=last_overwritten_draft,
+                    cpu_quota=cpu_quota,
+                    blas_threads=blas_threads,
+                    run_scope=run_scope,
                 )
 
             def refresh_snapshot() -> None:
@@ -2106,9 +2208,39 @@ class CognitivePiAlgorithm(Algorithm):
             self._adapt_history_rows = history_rows
             self._adapt_tracker = tracker
             model_calls_before = int(getattr(proxy, "calls", 0))
+            upstream_errors_before = int(getattr(proxy, "upstream_errors", 0))
             usage_before = len(getattr(proxy, "usage", []))
             sequence = 0
             pending_receipt: dict[str, Any] | None = None
+
+            def sync_proxy_accounting() -> None:
+                nonlocal model_calls_before, upstream_errors_before, usage_before
+                calls_now = int(getattr(proxy, "calls", 0))
+                errors_now = int(getattr(proxy, "upstream_errors", 0))
+                calls_delta = max(0, calls_now - model_calls_before)
+                failed_delta = max(0, errors_now - upstream_errors_before)
+                proxy_usages = list(getattr(proxy, "usage", []))
+                new_usages = proxy_usages[usage_before:]
+                usage_before = len(proxy_usages)
+                telemetry_fn = getattr(proxy, "telemetry_summary", None)
+                if callable(telemetry_fn):
+                    tracker.run_meta["proxy_telemetry"] = telemetry_fn()
+                if calls_delta > 0 or new_usages or failed_delta > 0:
+                    if new_usages:
+                        for idx_u, u_item in enumerate(new_usages):
+                            tracker.record_model_usage(
+                                calls=calls_delta if idx_u == 0 else 0,
+                                usage=u_item if isinstance(u_item, dict) else None,
+                                failed=failed_delta if idx_u == 0 else 0,
+                            )
+                    else:
+                        tracker.record_model_usage(calls=calls_delta, failed=failed_delta)
+                    model_calls_before = calls_now
+                    upstream_errors_before = errors_now
+                    if callable(getattr(tracker, "_write_result", None)):
+                        tracker._write_result()
+                    if callable(getattr(tracker, "_write_run_meta", None)):
+                        tracker._write_run_meta()
 
             parent_control_explicit = False
 
@@ -2316,7 +2448,12 @@ class CognitivePiAlgorithm(Algorithm):
                         stop_after_progress_tools={"submit_candidate", "stop_search"},
                     )
                     action, action_id, early_stop = _extract_rpc_outcome(turn_events)
-                    if action is None and early_stop is None and int(getattr(proxy, "calls", 0)) < call_limit:
+                    if (
+                        action is None
+                        and early_stop is None
+                        and int(getattr(proxy, "calls", 0)) < call_limit
+                        and not bool(getattr(proxy, "circuit_open", False))
+                    ):
                         turn_stop, _, _ = _last_assistant_stop(turn_events)
                         blocked_dup_first = _extract_blocked_duplicate_path(turn_events)
                         if blocked_dup_first is not None:
@@ -2400,8 +2537,12 @@ class CognitivePiAlgorithm(Algorithm):
                 if kernel is None:
                     break
                 # Reap any lingering background/orphaned child processes spawned by bash
-                # before official evaluation starts so CPUs are uncontested.
-                cleaned = cleanup_descendant_processes(getattr(getattr(kernel, "process", None), "pid", None))
+                # (including reparented nohup processes matching run_scope) before official
+                # evaluation starts so CPUs are uncontested.
+                cleaned = cleanup_descendant_processes(
+                    getattr(getattr(kernel, "process", None), "pid", None),
+                    run_scope=run_scope,
+                )
                 if cleaned:
                     tracker.run_meta["orphan_processes_cleaned"] = int(tracker.run_meta.get("orphan_processes_cleaned", 0)) + cleaned
 
@@ -2438,17 +2579,30 @@ class CognitivePiAlgorithm(Algorithm):
                         if dup_sync.get("adapt_due") and not tracker.stop_reason:
                             complete_adapt(dup_sync)
                     else:
+                        turn_failed_delta = max(0, int(getattr(proxy, "upstream_errors", 0)) - upstream_errors_before)
+                        infra_err, infra_detail = _is_provider_infra_error(all_turn_events, failed_delta=turn_failed_delta)
                         no_sub_summary, no_sub_diag = _format_no_submission_summary(all_turn_events)
+                        if infra_err and not no_sub_diag:
+                            no_sub_diag = infra_detail
                         no_sub_entry = tracker.note_no_submission(
                             iteration, no_sub_summary, no_sub_diag, parent_selection=parent
                         )
                         history_rows.append(no_sub_entry)
-                        none_payload: dict[str, Any] = {
-                            "status": "unknown", "summary": no_sub_summary,
-                            "no_progress_streak": tracker.no_progress_streak,
-                            "valid": False, "improved": False, "episode_complete": True,
-                            "run_complete": False, "final": False, "iteration": iteration,
-                        }
+                        if infra_err:
+                            none_payload: dict[str, Any] = {
+                                "status": "environment_error", "infra_error": True,
+                                "summary": no_sub_summary,
+                                "no_progress_streak": tracker.no_progress_streak,
+                                "valid": False, "improved": False, "episode_complete": True,
+                                "run_complete": False, "final": False, "iteration": iteration,
+                            }
+                        else:
+                            none_payload = {
+                                "status": "unknown", "summary": no_sub_summary,
+                                "no_progress_streak": tracker.no_progress_streak,
+                                "valid": False, "improved": False, "episode_complete": True,
+                                "run_complete": False, "final": False, "iteration": iteration,
+                            }
                         if no_sub_diag:
                             none_payload["diagnostic"] = no_sub_diag
                         none_sync = emit_receipt(none_payload, iteration=iteration)
@@ -2552,22 +2706,7 @@ class CognitivePiAlgorithm(Algorithm):
                     apply_controls(sync)
                     if sync.get("adapt_due") and not tracker.stop_reason:
                         complete_adapt(sync)
-                calls_now = int(getattr(proxy, "calls", 0))
-                proxy_usages = list(getattr(proxy, "usage", []))
-                new_usages = proxy_usages[usage_before:]
-                usage_before = len(proxy_usages)
-                if calls_now > model_calls_before or new_usages:
-                    if new_usages:
-                        for idx_u, u_item in enumerate(new_usages):
-                            tracker.record_model_usage(
-                                calls=(calls_now - model_calls_before) if idx_u == 0 else 0,
-                                usage=u_item if isinstance(u_item, dict) else None,
-                            )
-                    else:
-                        tracker.record_model_usage(calls=calls_now - model_calls_before)
-                    model_calls_before = calls_now
-                    if callable(getattr(tracker, "_write_result", None)):
-                        tracker._write_result()
+                sync_proxy_accounting()
                 if entry is not None and tracker.evaluate_stop(entry):
                     break
                 if tracker.stop_reason:
@@ -2587,6 +2726,14 @@ class CognitivePiAlgorithm(Algorithm):
                     kernel.close()
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                cleanup_descendant_processes(None, run_scope=run_scope)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                sync_proxy_accounting()
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 proxy.stop()
             except Exception:  # noqa: BLE001

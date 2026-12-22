@@ -27,6 +27,14 @@ import { renderWorldState } from "./world_state.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { renderExperimentStateCard, summarizeExperimentLedger } from "./experiment_ledger.ts";
+import {
+  detectLongBlockingSleep,
+  formatBackgroundJobsBlock,
+  formatJobCompletionNotice,
+  normalizeToolArgsForRepeat,
+  type AsyncJobPolicy,
+} from "./async_job_contract.ts";
+import { ManagedJobManager } from "./host_pi_jobs.ts";
 
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
@@ -91,6 +99,8 @@ export type PiWorkspacePolicy = {
   defaultShellTimeoutSeconds?: number;
   /** Maximum allowed wall timeout (seconds) for bash/powershell calls; also clamped to remaining run wall time. */
   maxShellTimeoutSeconds?: number;
+  /** Optional host-managed background job primitives (start_job/wait_job/get_job/cancel_job). */
+  asyncJobs?: AsyncJobPolicy;
   /** 可选只读镜像目录：自动同步活跃 L1 tool 源码与 __init__.py 供终端脚本 import。 */
   exportToolsDir?: string;
   /** Optional append-only local experiment ledger JSONL path (CodeAct harness_ctx). */
@@ -654,6 +664,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
   };
   let toolCallsThisUnit = 0;
+  let jobWaitCallsThisUnit = 0;
+  let consecutiveIdleJobWaits = 0;
   let unitToolWaits: ToolWait[] = [];
   let graceWriteCalls = 0;
   let graceVerifyCalls = 0;
@@ -699,6 +711,50 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       content: slice,
     };
   };
+  const asyncJobCfg = workspacePolicy?.asyncJobs;
+  const maxWaitCallsPerUnit = Math.max(0, Math.floor(asyncJobCfg?.maxWaitCallsPerUnit ?? 8));
+  const maxConsecutiveIdleWaits = Math.max(1, Math.floor(asyncJobCfg?.maxConsecutiveIdleWaits ?? 3));
+  const blockLongSleepSeconds = Math.max(1, Math.floor(asyncJobCfg?.blockLongSleepSeconds ?? 60));
+  const jobManager = asyncJobCfg?.enabled === true && wsRoot
+    ? new ManagedJobManager({
+      cwd: wsRoot,
+      logsDir: foldedArtifactsDir,
+      resolveCwd: (rawCwd: unknown) => {
+        if (typeof rawCwd === "string" && rawCwd.trim()) return guardRead(rawCwd);
+        return wsRoot;
+      },
+      getEnv: () => process.env,
+      maxConcurrentJobs: asyncJobCfg.maxConcurrentJobs,
+      defaultJobWallSeconds: asyncJobCfg.defaultJobWallSeconds,
+      maxJobWallSeconds: asyncJobCfg.maxJobWallSeconds,
+      maxWaitSeconds: asyncJobCfg.maxWaitSeconds,
+      remainingWallSeconds: () => {
+        const ctrl = system.control.scientificControlStatus();
+        return ctrl.budgets.maxWallMs !== undefined
+          ? Math.max(0, (ctrl.budgets.maxWallMs - ctrl.elapsedMs) / 1000)
+          : undefined;
+      },
+      onEvent: ev => {
+        recordProcess({
+          type: ev.kind,
+          job_id: ev.job.job_id,
+          label: ev.job.label,
+          state: ev.job.state,
+          exit_code: ev.job.exit_code,
+          elapsed_s: ev.job.elapsed_s,
+          log_ref: ev.job.log_ref,
+          log_bytes: ev.job.log_bytes,
+          ...(ev.reason ? { reason: ev.reason } : {}),
+        });
+        system.append([{
+          unitId: system.continuity.snapshot().unitId,
+          actor: evolutionController ? "review" : "task",
+          kind: ev.kind,
+          payload: { ...ev.job, ...(ev.reason ? { reason: ev.reason } : {}) },
+        }]);
+      },
+    })
+    : undefined;
   const archiveBashSpillIfPresent = (callId: string | undefined, toolName: string, text: string) => {
     if (!callId || !text) return undefined;
     const match = /Full output:\s*([^\s\]]+pi-bash-[^\s\]]+\.log)/i.exec(text);
@@ -774,6 +830,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
       ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/note_need/branches/plateau_view; persistent rewrites in ./work/)"] : []),
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
+      ...(jobManager ? [`async_jobs=start_job/wait_job(<=${jobManager.maxWaitSeconds}s)/get_job/cancel_job (max_concurrent=${jobManager.maxConcurrentJobs}; logs readable via read_folded_output(ref); auto-canceled on ${options.submission.name})`] : []),
       ...(foldedArtifactByKey.size > 0 ? [`folded_outputs=${foldedArtifactByKey.size} archived (call read_folded_output(ref, offset?, max_chars?) to recover)`] : []),
     ].join("\n");
   };
@@ -897,6 +954,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           // Wave 1 (bash-denylist-removal): a denylist over shell command text only blocks
           // legitimate work while never stopping a determined command, so shell calls are
           // recorded instead of refused.  read/write/edit remain guarded above.
+          if (jobManager) {
+            const sleepCheck = detectLongBlockingSleep(String(input.command ?? ""), blockLongSleepSeconds);
+            if (sleepCheck.detected) {
+              recordProcess({
+                type: "blocking_sleep_blocked",
+                tool: name,
+                max_sleep_s: sleepCheck.maxSeconds,
+                limit_s: blockLongSleepSeconds,
+                command_preview: String(input.command ?? "").slice(0, 160),
+              });
+              return {
+                block: true as const,
+                reason: `blocking sleep (${sleepCheck.maxSeconds}s > ${blockLongSleepSeconds}s) is disabled when managed async jobs are active. Use start_job(command=...) to run long computations in the background and wait_job(job_ids=[...], timeout_s<=${jobManager.maxWaitSeconds}) or get_job(job_id=...) to check progress.`,
+              };
+            }
+          }
           let timeoutPatched = false;
           const defaultSec = workspacePolicy.defaultShellTimeoutSeconds;
           const maxSec = workspacePolicy.maxShellTimeoutSeconds;
@@ -938,8 +1011,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         nestedCallsThisUnit++;
       } else {
-        const repeatGate = !evolutionController
-          ? system.control.beforeToolCall({ name, op: name, args: input })
+        const isJobPollTool = Boolean(jobManager && (name === "wait_job" || name === "get_job"));
+        const repeatGate = !evolutionController && !isJobPollTool
+          ? system.control.beforeToolCall({ name, op: name, args: normalizeToolArgsForRepeat(name, input) })
           : undefined;
         if (repeatGate?.action === "block") {
           recordProcess({ type: "repeated_tool_call_blocked", tool: name, reason: repeatGate.reason });
@@ -948,23 +1022,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             reason: `${repeatGate.reason}: identical ${name} call repeated too many times in this unit; change arguments/approach or inspect state instead of repeating the same command`,
           };
         }
-        const limit = effectiveMaxToolCalls();
-        if (limit !== undefined && maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit
-            && toolCallsThisUnit < limit && !["write", "edit"].includes(name)
-            && !(graceWriteCalls > 0 && graceVerifyCalls < 1 && ["read", "bash", "powershell"].includes(name)))
-          consumedExtendedBudget = limit;
-        if (limit !== undefined && toolCallsThisUnit >= limit) {
-          // Reserve up to 2 grace write/edit calls plus 1 follow-up read/bash verification
-          // so the agent can finalize and verify its target file instead of deadlocking or submitting unmodified bytes.
-          if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
-            graceWriteCalls++;
-          } else if (["read", "bash", "powershell"].includes(name) && graceWriteCalls > 0 && graceVerifyCalls < 1) {
-            graceVerifyCalls++;
-          } else {
-            return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
-          }
+        if (isJobPollTool && jobWaitCallsThisUnit < maxWaitCallsPerUnit) {
+          jobWaitCallsThisUnit++;
         } else {
-          toolCallsThisUnit++;
+          const limit = effectiveMaxToolCalls();
+          if (limit !== undefined && maxToolCallsPerUnit !== undefined && toolCallsThisUnit >= maxToolCallsPerUnit
+              && toolCallsThisUnit < limit && !["write", "edit"].includes(name)
+              && !(graceWriteCalls > 0 && graceVerifyCalls < 1 && ["read", "bash", "powershell"].includes(name)))
+            consumedExtendedBudget = limit;
+          if (limit !== undefined && toolCallsThisUnit >= limit) {
+            // Reserve up to 2 grace write/edit calls plus 1 follow-up read/bash verification
+            // so the agent can finalize and verify its target file instead of deadlocking or submitting unmodified bytes.
+            if (["write", "edit"].includes(name) && graceWriteCalls < 2) {
+              graceWriteCalls++;
+            } else if (["read", "bash", "powershell"].includes(name) && graceWriteCalls > 0 && graceVerifyCalls < 1) {
+              graceVerifyCalls++;
+            } else {
+              return { block: true as const, reason: `tool call limit reached (${limit}) for this submission cycle; finalize your edit if needed and call ${options.submission.name}` };
+            }
+          } else {
+            toolCallsThisUnit++;
+          }
         }
       }
     }
@@ -995,10 +1073,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         text: `\n[archived full output ref=${archivedSpill.ref}; call read_folded_output(ref="${archivedSpill.ref}", offset=0, max_chars=4000) to inspect without re-running]`,
       });
     }
+    if (jobManager && name !== "wait_job" && name !== "get_job" && name !== "cancel_job") {
+      const newlyCompleted = jobManager.drainUnreadCompleted();
+      if (newlyCompleted.length > 0) {
+        extras.push({ type: "text", text: formatJobCompletionNotice(newlyCompleted) });
+      }
+    }
     if (turnTight || wallTight) {
+      const runningNote = jobManager?.hasRunningJobs() ? " running background jobs remain (cancel_job or finalize before submitting);" : "";
       const budgetText = wallTight
-        ? `\n[budget: ${turnTight ? `${remaining}/${limit} unit turns left, ` : ""}wall_left_s=${Math.ceil(wallLeftMs! / 1000)}s; wrap up edits and call ${options.submission.name}]`
-        : `\n[budget: ${remaining}/${limit} unit turns left; wrap up edits and call ${options.submission.name}]`;
+        ? `\n[budget: ${turnTight ? `${remaining}/${limit} unit turns left, ` : ""}wall_left_s=${Math.ceil(wallLeftMs! / 1000)}s;${runningNote} wrap up edits and call ${options.submission.name}]`
+        : `\n[budget: ${remaining}/${limit} unit turns left;${runningNote} wrap up edits and call ${options.submission.name}]`;
       extras.push({ type: "text", text: budgetText });
     }
     if (extras.length > 0) {
@@ -1114,17 +1199,50 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const isStopCall = Boolean(earlyStop?.enabled && event.toolName === earlyStopTool);
     const isLocalVer = localVerificationTools.includes(event.toolName);
     if (isLocalVer) unitHadCleanLocalVerify = toolOk;
-    if (!evolutionController && !isSubmission && !isStopCall) {
+    if (!evolutionController && !isSubmission && !isStopCall && !(jobManager && (event.toolName === "wait_job" || event.toolName === "get_job"))) {
       system.control.afterToolCall(
-        { name: event.toolName, op: event.toolName, args: started?.args, isLocalVerification: isLocalVer },
+        { name: event.toolName, op: event.toolName, args: normalizeToolArgsForRepeat(event.toolName, started?.args), isLocalVerification: isLocalVer },
         { ok: toolOk },
       );
     }
   });
   pi.on("message_end", event => {
     if (event.message.role === "assistant") {
-      recordProcess({ type: "usage", usage: event.message.usage ?? null });
-      system.control.recordModelOutcome({ ok: true, tokens: usageTokens(event.message.usage) });
+      const msg = event.message as Record<string, any>;
+      const stopReason = typeof msg.stopReason === "string"
+        ? msg.stopReason
+        : typeof msg.stop_reason === "string" ? msg.stop_reason : undefined;
+      const errorMessage = typeof msg.errorMessage === "string"
+        ? msg.errorMessage
+        : typeof msg.error_message === "string" ? msg.error_message : undefined;
+      const isError = stopReason === "error" || Boolean(errorMessage && errorMessage.trim());
+      if (isError) {
+        const errorSignature = String(errorMessage?.trim() || stopReason || "assistant_error").slice(0, 120);
+        recordProcess({
+          type: "provider_error",
+          stop_reason: stopReason ?? "error",
+          error_message: errorSignature,
+          usage: event.message.usage ?? null,
+        });
+        system.control.recordModelOutcome({
+          ok: false,
+          tokens: usageTokens(event.message.usage),
+          errorSignature,
+        });
+        const gate = system.control.beforeModelCall({
+          model: String(msg.model ?? "unknown"),
+          scope: "task",
+        });
+        if (gate.action === "pause" && gate.reason === "provider_error_circuit_breaker") {
+          recordProcess({
+            type: "provider_error_circuit_breaker",
+            checkpoint: gate.checkpoint ?? null,
+          });
+        }
+      } else {
+        recordProcess({ type: "usage", usage: event.message.usage ?? null });
+        system.control.recordModelOutcome({ ok: true, tokens: usageTokens(event.message.usage) });
+      }
     }
   });
   let pythonTool: any;
@@ -2338,6 +2456,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         lastTask = event.task ?? {};
         lastTaskSequence = sequence;
         toolCallsThisUnit = 0;
+        jobWaitCallsThisUnit = 0;
+        consecutiveIdleJobWaits = 0;
+        jobManager?.cancelAllRunning("new_unit_started");
         unitToolWaits = [];
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
@@ -2366,8 +2487,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "receipt") {
         const receipt = event.receipt ?? event;
         const isUncommittedDuplicate = Boolean((receipt as { duplicate?: unknown }).duplicate) && !receipt.action_id && !pendingAction;
+        const isUncommittedInfraError = (receipt as { infra_error?: unknown }).infra_error === true
+          && receipt.status === "environment_error" && !receipt.action_id && !pendingAction;
         const proposal = [...completedActions.values()].find(item => item.id === receipt.action_id);
-        if (!proposal && (pendingAction || (receipt.status !== "unknown" && !isUncommittedDuplicate))) throw new Error("receipt does not match a submitted proposal");
+        if (!proposal && (pendingAction || (receipt.status !== "unknown" && !isUncommittedDuplicate && !isUncommittedInfraError))) throw new Error("receipt does not match a submitted proposal");
         if (pendingAction && receipt.action_id !== pendingAction.id) throw new Error("receipt does not match the pending proposal");
         if (!isReceiptStatus(receipt.status)) throw new Error("unknown receipt status");
         if (receipt.status === "executed" && proposal) {
@@ -2804,8 +2927,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           reviews_since_last_improvement: reviewsSinceLastImprovement,
           consecutive_incomplete_reviews: consecutiveIncompleteReviews,
         };
+        const isInfraError = (receipt as { infra_error?: unknown }).infra_error === true;
         if (!settled) {
           recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
+        } else if (isInfraError) {
+          due = false;
+          adaptThrottled = true;
+          throttleReason = "infra_error_isolated";
+          recordProcess({
+            type: "infra_error_isolated",
+            sequence,
+            status: settledStatus,
+            summary: String((receipt as { summary?: unknown }).summary ?? ""),
+          });
         } else {
           reviewBoundary++;
           unitsSinceStrategyReview++;
@@ -3152,6 +3286,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       activeWorkflowPlan = undefined;
     }
     workflowPlans.clear();
+    jobManager?.cancelAllRunning("session_shutdown");
     evolutionController?.abort();
     python.close();
   });
@@ -3358,6 +3493,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           return result(`early stop not allowed yet: no_progress_streak=${noProgressStreak} < required ${minStreak}`, true);
         }
         const evidence = typeof args.evidence === "string" ? args.evidence : "";
+        jobManager?.cancelAllRunning("early_stop");
         recordProcess({ type: "early_stop", reason: args.reason, evidence, no_progress_streak: noProgressStreak });
         return { content: [{ type: "text", text: `Stopped: ${args.reason}` }],
           details: { early_stop: { reason: args.reason, evidence } },
@@ -3554,6 +3690,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ].filter(Boolean);
     const executionSurface = executionSurfaceLines();
     const unitEconomics = executionSurface ? unitEconomicsLine() : "";
+    const backgroundJobsBlock = jobManager
+      ? formatBackgroundJobsBlock(jobManager.listSummaries(), jobManager.peekUnreadCompleted())
+      : "";
     const activePin = readPinnedExperiment();
     const pinnedExperimentBlock = activePin
       ? [
@@ -3592,7 +3731,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         stateFilePath: workspacePolicy.stateFilePath,
       })
       : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];
@@ -3733,6 +3872,125 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   });
 
+  if (jobManager) {
+    pi.registerTool({
+      name: "start_job",
+      label: "start_job",
+      description: `Start a managed background shell job instead of using nohup/sleep. Returns job_id and log_ref immediately (max_concurrent=${jobManager.maxConcurrentJobs}, logs readable via read_folded_output). Auto-canceled when submitting.`,
+      executionMode: "sequential",
+      parameters: Type.Object({
+        command: Type.String(),
+        label: Type.Optional(Type.String()),
+        max_wall_s: Type.Optional(Type.Number()),
+        cwd: Type.Optional(Type.String()),
+      }, { additionalProperties: false }),
+      execute: async (_id: string, args: any) => {
+        try {
+          recordProcess({
+            type: "job_audit",
+            command: String(args.command ?? ""),
+            label: typeof args.label === "string" ? args.label : null,
+            mentions_denied_path: commandMentionsDeny(args.command),
+          });
+          const summary = jobManager.startJob({
+            command: args.command,
+            label: args.label,
+            max_wall_s: args.max_wall_s,
+            cwd: args.cwd,
+            unitId: system.continuity.snapshot().unitId,
+          });
+          return result(summary);
+        } catch (error) {
+          return result(String(error), true);
+        }
+      },
+    });
+    pi.registerTool({
+      name: "wait_job",
+      label: "wait_job",
+      description: `Wait up to ${jobManager.maxWaitSeconds}s for one or more background jobs to finish (timeout returns state="running" without killing the job).`,
+      executionMode: "sequential",
+      parameters: Type.Object({
+        job_ids: Type.Optional(Type.Array(Type.String())),
+        timeout_s: Type.Optional(Type.Number()),
+      }, { additionalProperties: false }),
+      execute: async (_id: string, args: any) => {
+        try {
+          const outcome = await jobManager.waitJobs({
+            job_ids: args.job_ids,
+            timeout_s: args.timeout_s,
+          });
+          if (outcome.timed_out_wait && outcome.new_bytes_total === 0) {
+            consecutiveIdleJobWaits++;
+          } else {
+            consecutiveIdleJobWaits = 0;
+          }
+          if (outcome.completed_now.some(job => job.state === "succeeded")) {
+            unitHadCleanLocalVerify = true;
+            system.control.afterToolCall(
+              { name: "wait_job", op: "wait_job", args: { completed: true }, isLocalVerification: true },
+              { ok: true },
+            );
+          }
+          const payload = consecutiveIdleJobWaits >= maxConsecutiveIdleWaits
+            ? {
+              ...outcome,
+              idle_wait_warning: `${consecutiveIdleJobWaits} consecutive wait_job calls returned no new output; inspect progress or consider cancel_job to free CPU and turn budget.`,
+            }
+            : outcome;
+          return result(payload);
+        } catch (error) {
+          return result(String(error), true);
+        }
+      },
+    });
+    pi.registerTool({
+      name: "get_job",
+      label: "get_job",
+      description: "Non-blocking status check for one managed background job (with tail_lines) or all jobs when job_id is omitted.",
+      executionMode: "sequential",
+      parameters: Type.Object({
+        job_id: Type.Optional(Type.String()),
+        tail_lines: Type.Optional(Type.Number()),
+      }, { additionalProperties: false }),
+      execute: async (_id: string, args: any) => {
+        try {
+          const info = jobManager.getJob({
+            job_id: args.job_id,
+            tail_lines: args.tail_lines,
+          });
+          if (info.job?.state === "succeeded") {
+            unitHadCleanLocalVerify = true;
+            system.control.afterToolCall(
+              { name: "get_job", op: "get_job", args: { job_id: info.job.job_id }, isLocalVerification: true },
+              { ok: true },
+            );
+          }
+          return result(info);
+        } catch (error) {
+          return result(String(error), true);
+        }
+      },
+    });
+    pi.registerTool({
+      name: "cancel_job",
+      label: "cancel_job",
+      description: "Terminate a managed background job and its process tree, immediately freeing its concurrency slot and CPU.",
+      executionMode: "sequential",
+      parameters: Type.Object({
+        job_id: Type.String(),
+        reason: Type.Optional(Type.String()),
+      }, { additionalProperties: false }),
+      execute: async (_id: string, args: any) => {
+        try {
+          return result(jobManager.cancelJob(args.job_id, args.reason));
+        } catch (error) {
+          return result(String(error), true);
+        }
+      },
+    });
+  }
+
   if (workspacePolicy?.enableWorkTool !== false) pi.registerTool({
     name: "work",
     label: "work",
@@ -3859,9 +4117,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (!valid) return result(guardFailure, true);
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
+      jobManager?.cancelAllRunning("unit_submitted");
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
       completedActions.set(toolCallId, pendingAction);
       toolCallsThisUnit = 0;
+      jobWaitCallsThisUnit = 0;
+      consecutiveIdleJobWaits = 0;
       graceWriteCalls = 0;
       graceVerifyCalls = 0;
       duplicateBlocksThisUnit = 0;

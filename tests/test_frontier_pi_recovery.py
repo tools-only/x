@@ -1290,3 +1290,115 @@ def test_loop4_summarize_usage_cost_and_nested_cache_tokens(tmp_path):
     )
     assert tracker.usage["cached_tokens"] == 300
     assert tracker.usage["reported_cost_usd"] == pytest.approx(0.005, abs=1e-6)
+
+
+def test_run_sync_syncs_proxy_upstream_errors_into_failed_model_calls(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "502 upstream_unreachable"}},
+        ]],
+    )
+    orig_make = eval_state.StreamingBudgetProxy
+
+    def _erroring_proxy(**kwargs: Any):
+        proxy = orig_make(**kwargs)
+        proxy.upstream_errors = 0
+        proxy.telemetry_summary = lambda: {
+            "calls": proxy.calls, "refunded_calls": 1, "upstream_errors": proxy.upstream_errors,
+            "upstream_timeouts": 0, "upstream_5xx": proxy.upstream_errors, "upstream_retries": 2,
+        }
+        return proxy
+
+    monkeypatch.setattr(eval_state, "StreamingBudgetProxy", _erroring_proxy)
+
+    orig_kernel_cls = pi_algorithm._make_kernel_class()
+
+    class _ErrKernel(orig_kernel_cls):
+        def wait_for_agent_events(self, **kw: Any):
+            if recorded["proxy"] is not None:
+                recorded["proxy"].upstream_errors += 1
+            return super().wait_for_agent_events(**kw)
+
+    monkeypatch.setattr(pi_algorithm, "_make_kernel_class", lambda: _ErrKernel)
+
+    algo._run_sync(task)
+    result_disk = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result_disk["failed_model_calls"] >= 1
+    run_meta = json.loads((out / "run_meta.json").read_text(encoding="utf-8"))
+    assert run_meta["proxy_telemetry"]["upstream_errors"] >= 1
+    assert run_meta["proxy_telemetry"]["upstream_retries"] == 2
+
+
+def test_run_sync_isolates_provider_502_as_environment_error(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "502 upstream_unreachable"}},
+        ]],
+        sync_adapt_due=False,
+    )
+    algo._run_sync(task)
+    public_events = [
+        json.loads(line)
+        for line in (out / "harness_pi" / "public-events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    receipts = [ev for ev in public_events if ev.get("type") == "receipt"]
+    assert receipts
+    last = receipts[-1]
+    assert last["status"] == "environment_error"
+    assert last["infra_error"] is True
+    assert "502" in last.get("diagnostic", "")
+
+
+def test_run_sync_passes_run_scope_and_cpu_quota_to_runtime_env(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}},
+        ]],
+    )
+    algo.cfg.algorithm["cpu_quota"] = 8
+    algo.cfg.algorithm["blas_threads"] = 2
+    algo._run_sync(task)
+    cfg_payload = json.loads((out / "harness_pi" / "frontier-pi-config.json").read_text(encoding="utf-8"))
+    rt_env = cfg_payload["runtime_env"]
+    assert rt_env["FRONTIER_RUN_SCOPE"].startswith("frontier-")
+    assert rt_env["FRONTIER_CPU_QUOTA"] == "8"
+    assert rt_env["FRONTIER_BLAS_THREADS"] == "2"
+    assert rt_env["OMP_NUM_THREADS"] == "2"
+    assert int(rt_env["FRONTIER_HOST_CPUS"]) <= 8
+    assert cfg_payload["max_consecutive_provider_errors"] == 5
+    run_meta = json.loads((out / "run_meta.json").read_text(encoding="utf-8"))
+    assert run_meta["run_scope"] == rt_env["FRONTIER_RUN_SCOPE"]
+    assert run_meta["cpu_quota"] == 8
+    assert run_meta["blas_threads"] == 2
+
+
+def test_run_sync_writes_async_job_config_defaults_and_overrides(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}},
+        ]],
+    )
+    algo._run_sync(task)
+    cfg_payload = json.loads((out / "harness_pi" / "frontier-pi-config.json").read_text(encoding="utf-8"))
+    assert cfg_payload["enable_async_jobs"] is True
+    assert cfg_payload["max_concurrent_jobs"] == 2
+    assert cfg_payload["max_job_wall_seconds"] == 600
+    assert cfg_payload["max_job_wait_seconds"] == 60
+    assert cfg_payload["block_long_sleep_seconds"] == 60
+
+    algo.cfg.algorithm["enable_async_jobs"] = False
+    algo.cfg.algorithm["max_concurrent_jobs"] = 3
+    algo._run_sync(task)
+    cfg_override = json.loads((out / "harness_pi" / "frontier-pi-config.json").read_text(encoding="utf-8"))
+    assert cfg_override["enable_async_jobs"] is False
+    assert cfg_override["max_concurrent_jobs"] == 3
+
