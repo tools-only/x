@@ -963,6 +963,80 @@ def stage_workspace(bundle: TaskBundle, workspace_dir: Path | str,
     return task_files
 
 
+def build_clean_slate_stub(initial_path: Path | str) -> str:
+    """Build an interface-only stub from ``initial_path``.
+
+    Extracts only top-level ``def``/``async def``/``class`` signatures (and
+    their docstrings) via stdlib ``ast``, stripping incumbent implementation
+    bodies, module-level constants/arrays, and incumbent helper imports.
+    Falls back to a minimal comment stub for non-Python or unparseable files.
+    """
+    path = Path(initial_path)
+    if path.suffix != ".py" or not path.exists():
+        return "# Clean-slate stub: implement a new formulation from the task specification and ./task_files/.\n"
+    import ast
+    import copy
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except Exception:  # noqa: BLE001
+        return "# Clean-slate stub: implement a new formulation from the task specification and ./task_files/.\n"
+
+    stub_nodes: list[ast.stmt] = []
+
+    def _stub_body(orig_body: list[ast.stmt]) -> list[ast.stmt]:
+        body: list[ast.stmt] = []
+        if orig_body and isinstance(orig_body[0], ast.Expr) and isinstance(orig_body[0].value, ast.Constant) and isinstance(orig_body[0].value.value, str):
+            body.append(copy.deepcopy(orig_body[0]))
+        body.append(ast.Raise(
+            exc=ast.Call(
+                func=ast.Name(id="NotImplementedError", ctx=ast.Load()),
+                args=[ast.Constant(value="implement clean-slate formulation")],
+                keywords=[],
+            ),
+            cause=None,
+        ))
+        return body
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("_"):
+                continue
+            fn_copy = copy.deepcopy(node)
+            fn_copy.body = _stub_body(node.body)
+            fn_copy.decorator_list = []
+            stub_nodes.append(fn_copy)
+        elif isinstance(node, ast.ClassDef):
+            if node.name.startswith("_"):
+                continue
+            cls_copy = copy.deepcopy(node)
+            cls_copy.decorator_list = []
+            cls_body: list[ast.stmt] = []
+            if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str):
+                cls_body.append(copy.deepcopy(node.body[0]))
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name.startswith("_") and not (item.name.startswith("__") and item.name.endswith("__")):
+                        continue
+                    m_copy = copy.deepcopy(item)
+                    m_copy.body = _stub_body(item.body)
+                    m_copy.decorator_list = []
+                    cls_body.append(m_copy)
+            if not cls_body:
+                cls_body.append(ast.Pass())
+            cls_copy.body = cls_body
+            stub_nodes.append(cls_copy)
+
+    if not stub_nodes:
+        return "# Clean-slate stub: implement a new formulation from the task specification and ./task_files/.\n"
+    header = (
+        "# Interface-only clean-slate stub generated from the initial artifact.\n"
+        "# Incumbent implementation bodies and constants were intentionally omitted.\n"
+        "# Implement a fresh formulation from the task specification and ./task_files/.\n\n"
+    )
+    return header + ast.unparse(ast.Module(body=stub_nodes, type_ignores=[])) + "\n"
+
+
 def sync_parent_to_workspace(parent_path: Path | str, workspace_target: Path | str) -> Path:
     """Copy ``parent_path`` onto ``workspace_target`` only (never deletes others)."""
     source = Path(parent_path)

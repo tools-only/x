@@ -308,6 +308,7 @@ test("Frontier policy accepts keep_draft/latest parents and a bounded unitTurnBu
     parentSelection: "keep_draft", unitTurnBudget: 3, phase: "EXPLORE", allowConsult: true,
   }, null, []));
   assert.doesNotThrow(() => validateFrontierPiControls({ parentSelection: "latest", unitTurnBudget: 1 }, null, []));
+  assert.doesNotThrow(() => validateFrontierPiControls({ parentSelection: "clean_slate", unitTurnBudget: 2 }, null, []));
   assert.doesNotThrow(() => validateFrontierPiControls({ unitTurnBudget: 2 }, ["checker"], ["cand-a"]));
   for (const bad of [
     { unitTurnBudget: 0 }, { unitTurnBudget: 0.5 }, { unitTurnBudget: 1.5 },

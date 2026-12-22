@@ -1671,3 +1671,47 @@ def test_route_a_public_breakdown_values_everywhere(tmp_path):
     assert snap["last_eval"]["public_breakdown"] == {"time_score": 1.8, "max_voltage": 4.20}
     assert snap["best_public_breakdown"] == {"time_score": 2.1, "max_voltage": 4.24}
 
+
+def test_route_b_build_clean_slate_stub_and_prompt(tmp_path):
+    init_py = tmp_path / "solver.py"
+    init_py.write_text(
+        "import magic_incumbent\n"
+        "SECRET_TEMPLATE = [1, 2, 3, 4, 5, 6, 7, 8]\n"
+        "def _private_helper(x):\n"
+        "    return x * 2\n"
+        "def solve(cfg, steps: int = 8) -> dict:\n"
+        "    \"\"\"Return a valid schedule dict.\"\"\"\n"
+        "    return {'vals': SECRET_TEMPLATE, 'n': steps}\n"
+        "class Policy:\n"
+        "    \"\"\"Policy interface.\"\"\"\n"
+        "    def act(self, obs: dict) -> float:\n"
+        "        return 0.42\n",
+        encoding="utf-8",
+    )
+    stub = eval_state.build_clean_slate_stub(init_py)
+    assert "def solve(cfg, steps: int=8) -> dict:" in stub or "def solve(cfg, steps: int = 8) -> dict:" in stub
+    assert "Return a valid schedule dict." in stub
+    assert "class Policy:" in stub
+    assert "def act(self, obs: dict) -> float:" in stub
+    assert "NotImplementedError" in stub
+    assert "SECRET_TEMPLATE" not in stub
+    assert "magic_incumbent" not in stub
+    assert "_private_helper" not in stub
+    assert "0.42" not in stub
+
+    non_py = tmp_path / "solver.cpp"
+    non_py.write_text("int main() { return 0; }\n", encoding="utf-8")
+    assert "Clean-slate stub" in eval_state.build_clean_slate_stub(non_py)
+
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    class _FakeTracker:
+        def status(self):
+            return {"best_score": 126.0, "no_progress_streak": 3, "evaluated": 5}
+    algo._host_hardware_facts = lambda: {}
+    algo._eval_timeout_seconds = lambda: 60.0
+    prompt = algo._prompt_text(
+        "optimize", "solver.py", _FakeTracker(), {"applied": "clean_slate", "requested": "clean_slate"},
+        None, 4, 10,
+    )
+    assert "clean_slate stub" in prompt and "./.archive/best.py" in prompt
+

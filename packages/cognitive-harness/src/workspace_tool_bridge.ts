@@ -36,9 +36,24 @@ const PYTHON_TOOL_AST_CHECK = [
   "    sys.exit(1)",
 ].join("\n");
 
-export function validatePythonTool(name: string, source: string): void {
+const PYTHON_LIBRARY_AST_CHECK = [
+  "import ast, sys",
+  "name = sys.argv[1]",
+  "try:",
+  "    tree = ast.parse(sys.stdin.read())",
+  "except SyntaxError as exc:",
+  "    sys.stderr.write(f'invalid Python library {name!r}: SyntaxError at line {exc.lineno}: {exc.msg}\\n')",
+  "    sys.exit(1)",
+  "public = [node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith('_')]",
+  "if not public:",
+  "    sys.stderr.write(f'invalid Python library {name!r}: must define at least one public top-level function or class\\n')",
+  "    sys.exit(1)",
+].join("\n");
+
+export function validatePythonTool(name: string, source: string, role?: string): void {
+  const script = role === "library" ? PYTHON_LIBRARY_AST_CHECK : PYTHON_TOOL_AST_CHECK;
   for (const bin of ["python", "python3"]) {
-    const checked = spawnSync(bin, ["-I", "-c", PYTHON_TOOL_AST_CHECK, name],
+    const checked = spawnSync(bin, ["-I", "-c", script, name],
       { input: source, encoding: "utf8", timeout: 5000, windowsHide: true });
     if ((checked.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
     if (checked.status !== 0) {

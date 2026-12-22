@@ -292,7 +292,7 @@ export class EvolutionGate {
         && this.store.list("orchestration").some(item => !item.retired && isWorkflowSource(item.body)))
       throw new Error("static JSON LoopSpec cannot be added while a workflow is active");
     if (!candidate.body.trim()) throw new Error("component body is required");
-    if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body);
+    if (candidate.kind === "tool") validatePythonTool(candidate.name, candidate.body, candidate.host?.auto_scope?.role as string | undefined);
     if (candidate.when !== undefined) {
       const checkedWhen = validateWhenExpr(candidate.when);
       if (!checkedWhen.ok) throw new Error(`invalid when condition: ${checkedWhen.reason}`);

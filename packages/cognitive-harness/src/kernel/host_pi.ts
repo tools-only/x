@@ -461,10 +461,58 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_tool_uses.jsonl") : undefined)
     : undefined;
   let exportToolUseReadBytes = 0;
-  const buildExportWrapperFooter = (safeName: string, version: number, hash: string): string => {
+  const buildExportWrapperFooter = (safeName: string, version: number, hash: string, role?: unknown): string => {
     const defaultLogLit = exportToolUseLogPath ? JSON.stringify(exportToolUseLogPath) : "None";
     const nameLit = JSON.stringify(safeName);
     const hashLit = JSON.stringify(hash);
+    if (role === "library") {
+      return [
+        "",
+        "# -- harness_tools library import telemetry (fail-open) --",
+        "import functools as _ht_ft, json as _ht_json, os as _ht_os, time as _ht_time",
+        "def _ht_wrap_lib(_ht_fn, _ht_fn_name):",
+        "    @_ht_ft.wraps(_ht_fn)",
+        "    def _ht_wrapped(*args, **kwargs):",
+        "        _ht_t0 = _ht_time.monotonic()",
+        "        _ht_ok = True",
+        "        _ht_err = None",
+        "        try:",
+        "            return _ht_fn(*args, **kwargs)",
+        "        except BaseException as _ht_exc:",
+        "            _ht_ok = False",
+        "            _ht_err = f\"{type(_ht_exc).__name__}: {_ht_exc}\"[:200]",
+        "            raise",
+        "        finally:",
+        "            try:",
+        `                _ht_log = _ht_os.environ.get("HARNESS_TOOL_USE_LOG") or ${defaultLogLit}`,
+        "                if _ht_log:",
+        "                    _ht_dir = _ht_os.path.dirname(_ht_log)",
+        "                    if _ht_dir:",
+        "                        _ht_os.makedirs(_ht_dir, exist_ok=True)",
+        "                    _ht_rec = {",
+        `                        "tool": ${nameLit},`,
+        `                        "version": ${version},`,
+        `                        "hash": ${hashLit},`,
+        "                        \"fn\": _ht_fn_name,",
+        "                        \"ok\": _ht_ok,",
+        "                        \"elapsed_ms\": int((_ht_time.monotonic() - _ht_t0) * 1000),",
+        "                        \"ts\": int(_ht_time.time() * 1000),",
+        "                    }",
+        "                    if _ht_err is not None:",
+        "                        _ht_rec[\"error\"] = _ht_err",
+        "                    with open(_ht_log, \"a\", encoding=\"utf-8\") as _ht_fh:",
+        "                        _ht_fh.write(_ht_json.dumps(_ht_rec, ensure_ascii=True) + \"\\n\")",
+        "            except Exception:",
+        "                pass",
+        "    return _ht_wrapped",
+        "for _ht_k, _ht_v in list(globals().items()):",
+        "    if _ht_k.startswith('_'):",
+        "        continue",
+        "    if callable(_ht_v) and not isinstance(_ht_v, type) and getattr(_ht_v, '__module__', None) == __name__:",
+        "        globals()[_ht_k] = _ht_wrap_lib(_ht_v, _ht_k)",
+        "",
+      ].join("\n");
+    }
     return [
       "",
       "# -- harness_tools import telemetry (fail-open) --",
@@ -523,7 +571,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         try { changed = !existsSync(filePath) || !readFileSync(filePath, "utf8").startsWith(`# ${stamp}\n`); } catch { changed = true; }
         if (changed) {
           if (existsSync(filePath)) { try { chmodSync(filePath, 0o644); } catch { /* ignore */ } }
-          const footer = buildExportWrapperFooter(safeName, Number(item.version), String(item.hash ?? ""));
+          const footer = buildExportWrapperFooter(safeName, Number(item.version), String(item.hash ?? ""), roleOf(item));
           writeFileSync(filePath, `# ${stamp}\n${body}\n${footer}`, "utf8");
           try { chmodSync(filePath, 0o444); } catch { /* best effort on platforms without chmod */ }
         }
@@ -1403,6 +1451,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     isSensorRole(role) || role === "digest" ? "auto on eval receipt"
       : isInvariantRole(role) || role === "preflight" ? `auto before ${options.submission.name}`
       : role === "probe" ? "callable in python"
+      : role === "library" ? `Python module: import ${item.name} from .harness_tools`
       : `direct tool + .harness_tools/${item.name}.py`;
   const buildExecutablePolicyView = (failedFlag: boolean, completedFlag: boolean): { refs: ExactRef[]; view: LoopView } => {
     const refs: ExactRef[] = components.list().filter(item => eligible(item)).map(item => ({
@@ -2447,36 +2496,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let probeCount = 0;
         const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
         const verifyTools = [
+          { name: "list_workspace_files", description: "List files inside the read-only workspace view (excluding denied paths).",
+            parameters: Type.Object({ subdir: Type.Optional(Type.String()), max_entries: Type.Optional(Type.Number()) }),
+            execute: async (args: Record<string, any>) => {
+              try {
+                const limit = Math.max(1, Math.min(500, Math.floor(Number(args.max_entries ?? 100))));
+                const found = listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit + 1);
+                const truncated = found.length > limit;
+                const files = truncated ? found.slice(0, limit) : found;
+                return result({ files, returned: files.length, limit, truncated });
+              } catch (error) { return result(String(error), true); }
+            } },
           { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, start_line?, end_line?). Never writes.",
             parameters: Type.Object({ path: Type.String(), start_line: Type.Optional(Type.Number()), end_line: Type.Optional(Type.Number()) }),
             execute: async (args: Record<string, any>) => {
               try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
               catch (error) { return result(String(error), true); }
             } },
+          { name: "read_process_evidence", description: readProcessEvidenceDesc,
+            parameters: readProcessEvidenceParams,
+            execute: async (args: Record<string, any>) => executeReadProcessEvidence(syncedSequence, args) },
           { name: "python_probe", description: `Run a short Python probe (<= 60s, read-only) in a real subprocess for a counterexample check or small comparison. Return a concise result; source is persisted and referenced by probe_ref.${envHint}`,
             parameters: Type.Object({ code: Type.String() }),
             execute: async (args: Record<string, any>) => {
               if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
               const probeRef = resolve(probeDir, `${syncedSequence}-${++probeCount}.py`);
               writeFileSync(probeRef, args.code, "utf8");
+              const snapshots = snapshotProtectedTargets();
               try {
                 const out = await runNativePythonSubprocess(args.code, {
                   cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
                   timeoutMs: 60_000,
                   python: workspacePolicy?.pythonCommand,
                 });
+                if (verifyAndRevertProtectedTargets(snapshots)) {
+                  recordProcess({ type: "probe", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
+                  return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
+                }
                 recordProcess({ type: "probe", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
                 return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
                   out.timed_out || out.exit_code !== 0);
               } catch (error) { return result(String(error), true); }
             } },
         ];
+        const maxVerifyRounds = consultPolicy.maxVerifyRounds ?? 4;
+        const verifyTimeoutMs = Math.min(300_000, Math.max(120_000, maxVerifyRounds * 30_000));
         const session = await runEvolutionSession({
           model: ctx.model, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: slicedPrompt,
           dossier: JSON.stringify({ question }),
-          tools: verifyTools, signal, timeoutMs: 120000, maxRounds: consultPolicy.maxVerifyRounds ?? 4,
+          tools: verifyTools, signal, timeoutMs: verifyTimeoutMs, maxRounds: maxVerifyRounds,
           record: item => {
             if (item.type === "usage") {
               recordChildUsage(item.usage);
@@ -2568,6 +2638,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     } catch (error) { return { error: String(error) }; }
   };
   const mountTool = (name: string) => {
+    const current = components.current("tool", name);
+    if (roleOf(current ?? {}) === "library") return;
     if (mounted.has(name)) return;
     mounted.add(name);
     pi.registerTool({
@@ -3762,7 +3834,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
-      + "tool: def <name>(args) returning JSON; optional test_args runs a real pre-publish verification call; preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "tool: def <name>(args) returning JSON (or role='library' for a reusable multi-function/class Python module exported to .harness_tools/<name>.py); optional test_args runs a real pre-publish verification call (for role='library': {code} or {fn, args?, kwargs?}); preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
@@ -3773,7 +3845,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       role: Type.Optional(Type.Union([
         Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"),
         Type.Literal("sensor"), Type.Literal("invariant"), Type.Literal("probe"),
-        Type.Literal(""), Type.Null(),
+        Type.Literal("library"), Type.Literal(""), Type.Null(),
       ])),
       readonly: Type.Optional(Type.Boolean()),
       when: Type.Optional(Type.String()),
@@ -3877,24 +3949,51 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           : baseHost;
         let verifiedWithTestArgs = false;
         if (args.kind === "tool" && args.op !== "retire" && args.test_args !== undefined) {
-          validatePythonTool(args.name, rawOrchBody);
-          const probe = !kernelEnabled()
-            ? await pythonSubprocessInvoke(args.name, rawOrchBody, args.test_args as Record<string, unknown>)
-            : (await restorePythonState(), (await python.run({ invoke: { name: args.name, source: rawOrchBody, args: args.test_args } },
-              async () => ({ error: "host access is disabled during pre-publish test_args" }))).result);
-          if (probe.error) throw new Error(`tool pre-publish test_args failed: ${probe.error}`);
-          if (probe.value === undefined) throw new Error("tool pre-publish test_args failed: tool returned undefined (expected JSON-serializable value)");
-          try {
-            const encoded = JSON.stringify(probe.value);
-            if (encoded === undefined) throw new Error("value is not JSON-serializable");
-          } catch (serErr) {
-            throw new Error(`tool pre-publish test_args failed: result not JSON-serializable (${String(serErr)})`);
-          }
-          if ((toolRole === "preflight" || toolRole === "invariant") && typeof (probe.value as Record<string, unknown> | null)?.ok !== "boolean") {
-            throw new Error("tool pre-publish test_args failed: preflight/invariant must return {'ok': bool}");
-          }
-          if (toolRole === "checker" && typeof (probe.value as Record<string, unknown> | null)?.done !== "boolean") {
-            throw new Error("tool pre-publish test_args failed: checker must return {'done': bool}");
+          validatePythonTool(args.name, rawOrchBody, toolRole);
+          if (toolRole === "library") {
+            const ta = args.test_args as Record<string, unknown>;
+            let testScript: string;
+            if (typeof ta.code === "string" && ta.code.trim()) {
+              testScript = `${rawOrchBody}\n\n${ta.code}\n`;
+            } else if (typeof ta.fn === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ta.fn)) {
+              const fnArgs = Array.isArray(ta.args) ? ta.args : [];
+              const fnKwargs = ta.kwargs && typeof ta.kwargs === "object" && !Array.isArray(ta.kwargs) ? ta.kwargs : {};
+              testScript = [
+                rawOrchBody,
+                "import json as _lib_json",
+                `_lib_res = ${ta.fn}(*_lib_json.loads(${JSON.stringify(JSON.stringify(fnArgs))}), **_lib_json.loads(${JSON.stringify(JSON.stringify(fnKwargs))}))`,
+                "print(_lib_json.dumps(_lib_res, default=str))",
+              ].join("\n");
+            } else {
+              throw new Error("library pre-publish test_args must specify either {code: '...'} or {fn: '<name>', args?: [...], kwargs?: {...}}");
+            }
+            const out = await runNativePythonSubprocess(testScript, {
+              cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
+              timeoutMs: Math.min(30_000, pythonTimeoutMs),
+              python: workspacePolicy?.pythonCommand,
+            });
+            if (out.timed_out || out.exit_code !== 0) {
+              throw new Error(`library pre-publish test_args failed: ${(out.stderr || out.stdout || "non-zero exit").trim().slice(0, 400)}`);
+            }
+          } else {
+            const probe = !kernelEnabled()
+              ? await pythonSubprocessInvoke(args.name, rawOrchBody, args.test_args as Record<string, unknown>)
+              : (await restorePythonState(), (await python.run({ invoke: { name: args.name, source: rawOrchBody, args: args.test_args } },
+                async () => ({ error: "host access is disabled during pre-publish test_args" }))).result);
+            if (probe.error) throw new Error(`tool pre-publish test_args failed: ${probe.error}`);
+            if (probe.value === undefined) throw new Error("tool pre-publish test_args failed: tool returned undefined (expected JSON-serializable value)");
+            try {
+              const encoded = JSON.stringify(probe.value);
+              if (encoded === undefined) throw new Error("value is not JSON-serializable");
+            } catch (serErr) {
+              throw new Error(`tool pre-publish test_args failed: result not JSON-serializable (${String(serErr)})`);
+            }
+            if ((toolRole === "preflight" || toolRole === "invariant") && typeof (probe.value as Record<string, unknown> | null)?.ok !== "boolean") {
+              throw new Error("tool pre-publish test_args failed: preflight/invariant must return {'ok': bool}");
+            }
+            if (toolRole === "checker" && typeof (probe.value as Record<string, unknown> | null)?.done !== "boolean") {
+              throw new Error("tool pre-publish test_args failed: checker must return {'done': bool}");
+            }
           }
           verifiedWithTestArgs = true;
         }
@@ -4140,6 +4239,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (item.kind === "orchestration" || (item.kind === "tool" && autoActiveRoles.has(role))) {
         const mode = item.kind === "tool" ? toolModeLabel(item, role) : "active control/schedule";
         autoActiveList.push(`${item.kind}/${item.name}@v${item.version}[${mode}]${probation}`);
+      } else if (item.kind === "tool" && role === "library") {
+        callableLines.push(`tool/${item.name}@v${item.version} [${toolModeLabel(item, role)}]${probation}: ${item.summary}`);
       } else if (item.kind === "tool") {
         callableLines.push(`tool/${item.name}@v${item.version} [${toolModeLabel(item, role)}] (call ${item.name} or import ${item.name})${probation}: ${item.summary}`);
       } else if (item.kind === "skill") {

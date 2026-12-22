@@ -1929,6 +1929,8 @@ class CognitivePiAlgorithm(Algorithm):
         ]
         if last_overwritten_draft:
             parts.append(f"Previous draft preserved at {last_overwritten_draft}.")
+        if isinstance(parent, dict) and parent.get("applied") == "clean_slate":
+            parts.append(f"Workspace target has been reset to an interface-only clean_slate stub; ./.archive/best{Path(target_name).suffix} remains safely archived.")
         if ledger_lines:
             parts.append("Recent official ledger:\n" + "\n".join(ledger_lines))
         if eval_summary is not None:
@@ -2211,7 +2213,7 @@ class CognitivePiAlgorithm(Algorithm):
     def _run_sync(self, task: Task) -> None:
         self._ensure_relative_package()
         from .eval_state import (FrontierEvalTracker, StreamingBudgetProxy, backup_workspace_draft,
-                                 extract_task_bundle, mirror_archive, stage_workspace,
+                                 build_clean_slate_stub, extract_task_bundle, mirror_archive, stage_workspace,
                                  sync_parent_to_workspace, write_best_anchor)
         from .pi_launcher import (_configured_thinking, build_isolated_command, cleanup_descendant_processes,
                                   pi_base_command, resolve_pi_cli)
@@ -2469,7 +2471,17 @@ class CognitivePiAlgorithm(Algorithm):
                     if plateau_active:
                         result["plateau_suppressed_by"] = "root"
                     return result
-                if iteration_idx > 1 and selection not in ("best", "diverse", "root", "keep_draft", "latest"):
+                if iteration_idx > 1 and selection == "clean_slate":
+                    result = {
+                        "parent": "clean_slate", "reason": "clean_slate", "applied": "clean_slate",
+                        "candidate": "clean_slate", "score": None,
+                        "no_progress_streak": tracker.no_progress_streak, "requested": "clean_slate",
+                        "plateau_active": plateau_active,
+                    }
+                    if plateau_active:
+                        result["plateau_suppressed_by"] = "clean_slate"
+                    return result
+                if iteration_idx > 1 and selection not in ("best", "diverse", "root", "keep_draft", "latest", "clean_slate"):
                     matched_sha: str | None = None
                     if selection in tracker.artifact_records:
                         matched_sha = selection
@@ -2493,9 +2505,14 @@ class CognitivePiAlgorithm(Algorithm):
                 return tracker.select_parent_for_submission(iteration_idx, selection=selection)
 
             def resolve_parent_path(parent_info: dict[str, Any]) -> Path:
+                if parent_info.get("applied") == "clean_slate":
+                    stub_path = candidates_dir / f"clean_slate_stub{initial.suffix}"
+                    stub_path.parent.mkdir(parents=True, exist_ok=True)
+                    stub_path.write_text(build_clean_slate_stub(initial_copy), encoding="utf-8")
+                    return stub_path
                 if parent_info.get("applied") == "root" or parent_info.get("parent") is None:
                     return initial_copy
-                if selection not in ("best", "diverse", "root", "keep_draft", "latest"):
+                if selection not in ("best", "diverse", "root", "keep_draft", "latest", "clean_slate"):
                     if len(selection) >= 7:
                         hits = [sha for sha in tracker.artifact_records if sha.startswith(selection)]
                         if len(hits) == 1:

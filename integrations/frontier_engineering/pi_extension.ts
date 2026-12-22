@@ -10,7 +10,7 @@ import { isPrecheckEvidence, normalizeFailureSignature, validateFrontierCheckerC
 const MAX_CANDIDATE_BYTES = 1024 * 1024;
 const ALLOWED_CONTROL_KEYS = ["parentSelection", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus", "unitTurnBudget"];
 /** parentSelection modes that are not candidate ids. */
-const PARENT_SELECTION_MODES = ["best", "diverse", "root", "keep_draft", "latest"];
+const PARENT_SELECTION_MODES = ["best", "diverse", "root", "keep_draft", "latest", "clean_slate"];
 const DIAGNOSTIC_LENSES = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
 const PHASES = ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"];
 
@@ -379,7 +379,7 @@ export class FrontierPiAdapter implements DomainAdapter {
       radar_frontier: radar,
     };
     brief.control_valid_domains = {
-      parentSelection: ["best", "diverse", "root", "keep_draft", "latest", ...shaPrefixes],
+      parentSelection: ["best", "diverse", "root", "keep_draft", "latest", "clean_slate", ...shaPrefixes],
       phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"],
       unitTurnBudget: [maxToolCalls, 2 * maxToolCalls],
       allowConsult: (latest.enable_consult ?? this.config.enable_consult) !== false,
@@ -599,7 +599,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
       }
     },
     workspacePolicy: buildWorkspacePolicy(config),
-    consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 4 },
+    consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 10 },
   });
   const registerWrapper = (name: string, file: string) => {
     pi.registerCommand?.(name, {

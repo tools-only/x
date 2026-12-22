@@ -3,7 +3,7 @@ import type { Json, ExactRef, ActionGuards, EvolutionControl, Policy, PolicyResu
 
 export const POLICY_FORMAT = "loop-policy-ts-v1";
 export const WORKFLOW_FORMAT = "workflow-ts-v1";
-export const TOOL_ROLES = ["digest", "checker", "preflight", "sensor", "invariant", "probe"] as const;
+export const TOOL_ROLES = ["digest", "checker", "preflight", "sensor", "invariant", "probe", "library"] as const;
 export type ToolRole = (typeof TOOL_ROLES)[number];
 export function isWorkflowSource(body: string): boolean { return body.trimStart().startsWith(`// ${WORKFLOW_FORMAT}`); }
 export function isSensorRole(role: unknown): boolean { return role === "sensor" || role === "digest"; }

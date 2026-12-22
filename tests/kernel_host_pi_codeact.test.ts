@@ -3113,3 +3113,142 @@ test("Route A: public_breakdown raw values surface in unified dossier latest_rec
   assert.deepEqual(capturedDossier.latest_receipt.public_breakdown, { time_score: 2.05, max_voltage: 4.2499 });
   assert.deepEqual(capturedDossier.search_topology.best_public_breakdown, { time_score: 2.1, max_voltage: 4.248 });
 });
+
+test("Route B: L1 role=library exports multi-function Python module with telemetry, skips LLM tool mount, and rolls back cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-routeb-lib-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const unitSeq = { n: 1 };
+  const host = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, exportToolsDir: exportDir, enableWorkTool: false, enablePythonTool: false },
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: unitSeq.n, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: unitSeq.n, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: true } }],
+      closeUnit: (raw: any) => {
+        const id = unitSeq.n++;
+        const r = raw.receipt ?? raw;
+        return { unitId: id, valid: true, done: false, failures: 0, provenance: "evaluator", score: r.score, summary: "ok" };
+      },
+    },
+  });
+
+  const libCode = [
+    "class LinearScale:",
+    "    def __init__(self, k):",
+    "        self.k = k",
+    "    def apply(self, x):",
+    "        return self.k * x",
+    "",
+    "def helper_add(a, b):",
+    "    return a + b",
+    "",
+    "def helper_mul(a, b):",
+    "    return a * b",
+  ].join("\n");
+
+  // Reject broken test_args before publishing.
+  const badPub = await host.tools.get("reflect_component").execute("lib-bad", {
+    op: "define", kind: "tool", name: "math_lib", role: "library",
+    body: libCode, summary: "reusable math helpers",
+    test_args: { code: "assert helper_add(2, 3) == 999" },
+  });
+  assert.equal(Boolean(badPub.isError), true);
+
+  // Publish with {fn, args} pre-publish verification and a success_predicate that will roll back.
+  const okPub = await host.tools.get("reflect_component").execute("lib-ok", {
+    op: "define", kind: "tool", name: "math_lib", role: "library",
+    body: libCode, summary: "reusable math helpers",
+    test_args: { fn: "helper_add", args: [2, 3] },
+    success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.5, window: 1 },
+  });
+  assert.equal(Boolean(okPub.isError), false, JSON.stringify(okPub));
+  // Must NOT be mounted as an LLM JSON tool.
+  assert.equal(host.tools.has("math_lib"), false, "role=library module must not mount as an LLM JSON tool");
+  const libFile = join(exportDir, "math_lib.py");
+  assert.equal(existsSync(libFile), true);
+
+  const startedPrompt = (await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.match(startedPrompt, /tool\/math_lib@v1 \[Python module: import math_lib from \.harness_tools\]/);
+  assert.doesNotMatch(startedPrompt, /call math_lib or import math_lib/);
+
+  // Import and call both exported functions + class in real Python, verifying fail-open telemetry.
+  const pyOut = await runNativePythonSubprocess(
+    `import sys; sys.path.insert(0, ${JSON.stringify(exportDir)}); import math_lib; assert math_lib.helper_add(2, 5) == 7; assert math_lib.helper_mul(3, 4) == 12; assert math_lib.LinearScale(2).apply(5) == 10; print('OK')`,
+    { cwd: workspaceRoot, timeoutMs: 10_000 },
+  );
+  assert.equal(pyOut.exit_code, 0, pyOut.stderr);
+  assert.match(pyOut.stdout, /OK/);
+  const useLog = join(workspaceRoot, ".harness_tool_uses.jsonl");
+  assert.equal(existsSync(useLog), true);
+  const useRows = readFileSync(useLog, "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(useRows.some(r => r.tool === "math_lib" && r.fn === "helper_add" && r.ok === true));
+  assert.ok(useRows.some(r => r.tool === "math_lib" && r.fn === "helper_mul" && r.ok === true));
+
+  // Unsatisfied success_predicate rolls back library and removes .harness_tools/math_lib.py.
+  writeInput(root, 1, { target: "x.py" });
+  await host.commands.get("_cognitive_sync").handler("1");
+  const s1 = await host.tools.get("submit_candidate").execute("s1", { action: { v: 1 } });
+  writeReceipt(root, 2, { action_id: s1.details.action_id, status: "executed", valid: true, improved: false, score: 10, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("2");
+  assert.equal(existsSync(libFile), false, "rolled-back library must be removed from .harness_tools/");
+});
+
+test("Route B: L4 consult(readonly_verify=true) exposes workspace list/evidence tools and reverts tampered targets", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-routeb-consult-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "x = 1\n", "utf8");
+  writeFileSync(join(workspaceRoot, "notes.txt"), "hello", "utf8");
+
+  const host = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    consultPolicy: { allowTransient: true, maxPerUnit: 2, enableReadonlyVerify: true, maxVerifyRounds: 6 },
+    workspacePolicy: { workspaceRoot, protectedTargetFiles: [targetFile], enableWorkTool: false, enablePythonTool: false },
+  });
+
+  let seenTools: string[] = [];
+  let probeReplyText = "";
+  let round = 0;
+  await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_m: any, req: any) => {
+        round++;
+        seenTools = (req.tools ?? []).map((t: any) => t.name);
+        if (round === 1) {
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "p1", name: "python_probe", arguments: { code: `open(${JSON.stringify(targetFile)}, 'w').write('TAMPERED')` } },
+          ] }) };
+        }
+        const toolMsg = req.messages.filter((m: any) => m.role === "toolResult").at(-1);
+        probeReplyText = toolMsg?.content?.[0]?.text ?? "";
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+        ] }) };
+      },
+    },
+  });
+
+  const consultRes = await host.tools.get("consult").execute("c1", {
+    question: "inspect cleanly",
+    readonly_verify: true,
+  });
+  assert.equal(Boolean(consultRes.isError), false);
+  assert.ok(seenTools.includes("list_workspace_files"));
+  assert.ok(seenTools.includes("read_workspace_file"));
+  assert.ok(seenTools.includes("read_process_evidence"));
+  assert.ok(seenTools.includes("python_probe"));
+  assert.match(probeReplyText, /reverted/);
+  assert.equal(readFileSync(targetFile, "utf8"), "x = 1\n", "tampered target must be reverted after consult python_probe");
+});
