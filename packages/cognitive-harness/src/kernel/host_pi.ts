@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { buildCompactDossier, omitEmpty } from "./host_pi_compact_dossier.ts";
+import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -4432,9 +4432,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const recentExperimentsBlock = recentExpOutcomes.length
       ? [
           "[Recent Experiment Outcomes]",
-          ...recentExpOutcomes.map((o: Record<string, any>) =>
-            `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}]: ${String(o.test ?? "").slice(0, 90)}`
-          ),
+          ...recentExpOutcomes.map((o: Record<string, any>) => formatExperimentOutcome(o)),
         ].join("\n")
       : "";
     const workflowPlanBlock = activeWorkflowPlan && (

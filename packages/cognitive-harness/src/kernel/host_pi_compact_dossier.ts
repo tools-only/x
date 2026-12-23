@@ -33,6 +33,36 @@ const clip = (value: unknown, max: number) => {
   return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
 };
 
+/** Format one experiment outcome as runtime facts shared by TASK and ADAPT.
+ *  A resolved outcome is attributed to the receipt that settled it: its header
+ *  carries the receipt verdict/score, and the submitted hypothesis text is shown
+ *  beside the pinned plan. Whether the hypothesis held stays the reader's call.
+ *  Expired/superseded pins keep their existing single-line status form. */
+export function formatExperimentOutcome(o: Record<string, any>): string {
+  const id = o.id ?? "exp";
+  const status = o.status ?? "?";
+  const evalPart = typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : "";
+  if (status !== "resolved") {
+    const extra = status === "expired" && o.expiry_reason
+      ? ` reason=${clip(o.expiry_reason, 40)}`
+      : status === "superseded" && o.superseded_by
+        ? ` superseded_by=${clip(o.superseded_by, 24)}`
+        : "";
+    return `${id} [${status}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${evalPart}${extra}]: ${clip(o.test ?? "", 90)}`;
+  }
+  const valid = o.valid === true ? "valid" : o.valid === false ? "invalid" : "unknown";
+  const scorePart = typeof o.score === "number" ? `, score=${o.score}` : "";
+  const planned = typeof o.test === "string" && o.test.trim() ? clip(o.test, 90) : "(not recorded)";
+  const submitted = typeof o.submitted_hypothesis === "string" && o.submitted_hypothesis.trim()
+    ? clip(o.submitted_hypothesis, 120)
+    : "unknown (submitted=unknown)";
+  return [
+    `${id} [receipt: ${valid}${scorePart}${typeof o.eval_s === "number" ? `, eval=${Math.round(o.eval_s)}s` : ""}]`,
+    `Planned: ${planned}`,
+    `Submitted: ${submitted}`,
+  ].join("\n");
+}
+
 export function buildComponentRegistry(input: {
   live: Array<Record<string, any>>;
   attribution: ComponentAttribution[];
@@ -668,14 +698,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         })
       : undefined;
     const recentExperiments = Array.isArray(input.experimentOutcomes) && input.experimentOutcomes.length
-      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) => {
-          const extra = o.status === "expired" && o.expiry_reason
-            ? ` reason=${clip(o.expiry_reason, 40)}`
-            : o.status === "superseded" && o.superseded_by
-              ? ` superseded_by=${clip(o.superseded_by, 24)}`
-              : "";
-          return `${o.id ?? "exp"} [${o.status ?? "?"}${o.valid === true ? " valid" : o.valid === false ? " invalid" : ""}${typeof o.score === "number" ? ` score=${o.score}` : ""}${typeof o.eval_s === "number" ? ` eval=${Math.round(o.eval_s)}s` : ""}${extra}]: ${clip(o.test ?? "", 90)}`;
-        })
+      ? input.experimentOutcomes.slice(-4).map((o: Record<string, any>) => formatExperimentOutcome(o))
       : undefined;
     const activeOrchTrial = (input.system.trials?.all?.() ?? []).find(
       (trial: any) => trial?.kind === "orchestration" && trial?.status === "trial" && Number(trial?.remaining ?? 0) > 0,
