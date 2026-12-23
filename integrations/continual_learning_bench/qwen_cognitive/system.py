@@ -243,6 +243,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             "CLBENCH_REASONING_PROJECTION": "1",
             "CLBENCH_ACTION_CYCLE_SETTLEMENT": "1",
             "CLBENCH_EVOLUTION": "1" if self.evolution_enabled else "0",
+            "CLBENCH_EVOLUTION_MODE": os.environ.get("CLBENCH_EVOLUTION_MODE", "on_events"),
             **{f"CLBENCH_PRIME_P{number}": "1" for number in range(1, 5)},
         })
         expected_cli = self.project_root / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js"

@@ -124,3 +124,26 @@ test("a bare ok without a witness stays a local signal rather than a verdict", a
   assert.equal(belief.checks?.[0]?.result, "unknown");
   assert.equal(belief.coverage?.complete, false);
 });
+
+test("normalizeCheckVerdict supports string verdicts and string-array witnesses without weakening negative cases", () => {
+  assert.deepEqual(core.normalizeCheckVerdict("supported"), { status: "supported", explicit: true });
+  assert.deepEqual(core.normalizeCheckVerdict("counterexample: dup 7/9"), {
+    status: "counterexample", witness: "dup 7/9", explicit: true, note: "normalized from string verdict",
+  });
+  assert.deepEqual(core.normalizeCheckVerdict("  PASS  "), {
+    status: "supported", explicit: true, note: 'normalized from "PASS"',
+  });
+  assert.deepEqual(core.normalizeCheckVerdict({ verdict: "counterexample", problems: ["dup 7/9", "missing 30"] }), {
+    status: "counterexample", witness: "dup 7/9; missing 30", explicit: true,
+  });
+  assert.deepEqual(core.normalizeCheckVerdict({ status: "counterexample", issues: ["bad row"] }), {
+    status: "counterexample", witness: "bad row", explicit: true,
+  });
+  assert.deepEqual(core.normalizeCheckVerdict({ verdict: "supported", problems: [] }), {
+    status: "supported", witness: undefined, explicit: true,
+  });
+  assert.equal(core.normalizeCheckVerdict("not a verdict").explicit, false);
+  assert.equal(core.normalizeCheckVerdict({ done: true, issues: [] }).explicit, false);
+  assert.equal(core.normalizeCheckVerdict({ ok: true, problems: [] }).explicit, false);
+  assert.equal(core.normalizeCheckVerdict({ ok: true, problems: [] }).status, "unknown");
+});

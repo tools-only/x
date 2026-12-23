@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { EpisodeStore } from "../packages/cognitive-harness/src/episodic_store.ts";
+import { buildCompactDossier } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 import install from "../integrations/continual_learning_bench/extension.ts";
 const policy = `// loop-policy-ts-v1
 import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
@@ -234,6 +235,348 @@ export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult
     const submitted = await tools.get("submit_response").execute("verified", { action: { answer: 2 } });
     assert.notEqual(submitted.isError, true);
     assert.deepEqual(submitted.details?.clbench_action, { answer: 2 });
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL executable L5 treats maxRounds=0 as uncapped instead of disabling ADAPT", async () => {
+  const cases: Array<{
+    label: string;
+    evolution: string;
+    units: number;
+    expectedDue: boolean[];
+    withContradiction?: boolean;
+    checkAdaptRoundsZero?: boolean;
+  }> = [
+    { label: "everyNUnits=1", evolution: "{everyNUnits:1,maxRounds:0}", units: 2, expectedDue: [true, true], checkAdaptRoundsZero: true },
+    { label: "everyNUnits=3", evolution: "{everyNUnits:3,maxRounds:0}", units: 3, expectedDue: [false, false, true] },
+    { label: "onEvents=contradiction", evolution: '{everyNUnits:0,onEvents:["contradiction"],maxRounds:0}', units: 1, expectedDue: [true], withContradiction: true },
+    { label: "idle everyNUnits=0", evolution: "{everyNUnits:0,maxRounds:0}", units: 1, expectedDue: [false] },
+  ];
+  for (const item of cases) {
+    const root = mkdtempSync(join(tmpdir(), "cl-maxrounds-zero-"));
+    const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2", "CLBENCH_PRIME_P3"].map(k => [k, process.env[k]]));
+    Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "1", CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P2: "1", CLBENCH_PRIME_P3: "1" });
+    const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+    try {
+      install({
+        registerTool: (tool: any) => tools.set(tool.name, tool),
+        registerCommand: (name: string, command: any) => commands.set(name, command),
+        on: (name: string, hook: any) => hooks.set(name, hook),
+      } as any);
+      if (item.withContradiction) {
+        const authored = await tools.get("python").execute("", { code: "@tool\ndef check_contra(args):\n    return 'counterexample: mismatch'" });
+        assert.equal(authored.isError, false, authored.content[0].text);
+        const mem = await tools.get("reflect_component").execute("", { op: "define", kind: "memory", name: "rule", body: "Rule\ncheck:tool:check_contra" });
+        assert.equal(mem.isError, false, mem.content[0].text);
+      }
+      const body = `// loop-policy-ts-v1
+import type {LoopEvent,LoopView,PolicyResult} from "@harness/orchestration";
+export function initialState(){return null;}
+export function reduce(_event:LoopEvent,_state:null,_view:LoopView):PolicyResult{return {state:null,policy:{use:{},flow:{onSettle:"inherit"},evolution:${item.evolution}}};}`;
+      const published = await tools.get("reflect_component").execute("", { op: "define", kind: "orchestration", name: "policy", body });
+      assert.equal(published.isError, false, `${item.label}: ${published.content[0].text}`);
+      const observedDue: boolean[] = [];
+      for (let u = 1; u <= item.units; u++) {
+        const action = await tools.get("submit_response").execute(`a${u}`, { action: { answer: u } });
+        appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+          sequence: u, type: "receipt",
+          receipt: { action_id: action.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+        }) + "\n");
+        await commands.get("_cognitive_sync").handler(String(u));
+        const sync = JSON.parse(readFileSync(join(root, `sync-${u}.json`), "utf8"));
+        assert.equal(sync.ok, true, `${item.label} unit ${u}: ${sync.error}`);
+        observedDue.push(Boolean(sync.adapt_due));
+      }
+      assert.deepEqual(observedDue, item.expectedDue, item.label);
+      if (item.checkAdaptRoundsZero) {
+        const decisions = readFileSync(join(root, "orchestration-decisions.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert.ok(decisions.length >= 2);
+        for (const decision of decisions) {
+          assert.equal(decision.adapt_due, true, item.label);
+          assert.equal(decision.policy?.adapt_rounds, 0, item.label);
+        }
+      }
+    } finally {
+      hooks.get("session_shutdown")?.();
+      for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+    }
+  }
+});
+
+test("CL memory check:tool normalizes verdict synonyms, strings, and array witnesses", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-memcheck-norm-"));
+  const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P2", "CLBENCH_PRIME_P3"].map(k => [k, process.env[k]]));
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "0", CLBENCH_PRIME_P1: "1", CLBENCH_PRIME_P2: "1", CLBENCH_PRIME_P3: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    const code = [
+      "@tool",
+      "def chk_verdict_ok(args): return {'verdict': 'supported', 'problems': []}",
+      "@tool",
+      "def chk_verdict_bad(args): return {'verdict': 'counterexample', 'problems': ['dup 7/9']}",
+      "@tool",
+      "def chk_str_ok(args): return 'supported'",
+      "@tool",
+      "def chk_str_bad(args): return 'counterexample: dup 7/9'",
+      "@tool",
+      "def chk_done_only(args): return {'done': True, 'issues': []}",
+      "@tool",
+      "def chk_bare_ok(args): return {'ok': True}",
+    ].join("\n");
+    const authored = await tools.get("python").execute("", { code });
+    assert.equal(authored.isError, false, authored.content[0].text);
+    const bindings: Array<[string, string]> = [
+      ["m_verdict_ok", "chk_verdict_ok"],
+      ["m_verdict_bad", "chk_verdict_bad"],
+      ["m_str_ok", "chk_str_ok"],
+      ["m_str_bad", "chk_str_bad"],
+      ["m_done_only", "chk_done_only"],
+      ["m_bare_ok", "chk_bare_ok"],
+    ];
+    for (const [memName, toolName] of bindings) {
+      const def = await tools.get("reflect_component").execute("", { op: "define", kind: "memory", name: memName, body: `Rule\ncheck:tool:${toolName}` });
+      assert.equal(def.isError, false, def.content[0].text);
+    }
+    const action = await tools.get("submit_response").execute("a1", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: 1, type: "receipt",
+      receipt: { action_id: action.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const byMem = new Map<string, any>(
+      readFileSync(join(root, "memory-checks.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).map(row => [row.memory, row]),
+    );
+    assert.equal(byMem.get("m_verdict_ok")?.status, "supported");
+    assert.equal(byMem.get("m_verdict_bad")?.status, "counterexample");
+    assert.equal(byMem.get("m_verdict_bad")?.witness, "dup 7/9");
+    assert.equal(byMem.get("m_str_ok")?.status, "supported");
+    assert.equal(byMem.get("m_str_bad")?.status, "counterexample");
+    assert.equal(byMem.get("m_str_bad")?.witness, "dup 7/9");
+    assert.equal(byMem.get("m_done_only")?.status, "error");
+    assert.match(byMem.get("m_done_only")?.witness ?? "", /\{"status":"supported"\|"counterexample"\|"unknown","witness":"\.\.\."\}/);
+    assert.equal(byMem.get("m_bare_ok")?.status, "error");
+    assert.match(byMem.get("m_bare_ok")?.witness ?? "", /\{"status":"supported"\|"counterexample"\|"unknown","witness":"\.\.\."\}/);
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL persistent python -I preloads harness_ctx derived cache and persists across restarts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-ctx-cache-"));
+  const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "HARNESS_CACHE_DIR", "HARNESS_WORKSPACE"].map(k => [k, process.env[k]]));
+  delete process.env.HARNESS_CACHE_DIR;
+  delete process.env.HARNESS_WORKSPACE;
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "0", CLBENCH_PRIME_P1: "1" });
+  const tools = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: () => {},
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    const writeRes = await tools.get("python").execute("w1", {
+      code: [
+        "import harness_ctx as ctx",
+        "k = ctx.cache_key({'scan': 1})",
+        "put = ctx.cache_put('obs', k, {'bands': [1, 2]}, meta={'src': 'unit'})",
+        "put",
+      ].join("\n"),
+    });
+    assert.equal(writeRes.isError, false, writeRes.content[0].text);
+    hooks.get("session_shutdown")?.();
+
+    // Restart a fresh host pointing at the same run root and verify cached state survives.
+    tools.clear();
+    hooks.clear();
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: () => {},
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    const readRes = await tools.get("python").execute("r1", {
+      code: [
+        "import json, harness_ctx as ctx",
+        "k = ctx.cache_key({'scan': 1})",
+        "got = ctx.cache_get('obs', k)",
+        "json.dumps({'hit': got['hit'], 'value': got['value'], 'count': len(ctx.cache_list('obs'))})",
+      ].join("\n"),
+    });
+    assert.equal(readRes.isError, false, readRes.content[0].text);
+    const outer = JSON.parse(readRes.content[0].text);
+    const encoded = typeof outer.result === "string" ? outer.result : typeof outer.value === "string" ? outer.value : typeof outer.text === "string" ? outer.text : readRes.content[0].text;
+    const parsed = JSON.parse(encoded.startsWith("'") && encoded.endsWith("'") ? encoded.slice(1, -1) : encoded);
+    assert.equal(parsed.hit, true, readRes.content[0].text);
+    assert.deepEqual(parsed.value, { bands: [1, 2] });
+    assert.equal(parsed.count, 1);
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL decision_facts and compact objective_facts expose feedback_grounding and cache_state", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-facts-grounding-"));
+  const saved = new Map(["CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_PRIME_P1", "HARNESS_CACHE_DIR", "HARNESS_WORKSPACE"].map(k => [k, process.env[k]]));
+  delete process.env.HARNESS_CACHE_DIR;
+  delete process.env.HARNESS_WORKSPACE;
+  Object.assign(process.env, { CLBENCH_RUN_ROOT: root, CLBENCH_EVOLUTION: "1", CLBENCH_PRIME_P1: "1" });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    const cached = await tools.get("python").execute("c1", {
+      code: "import harness_ctx as ctx\nctx.cache_put('state', 'latest', {'step': 1})",
+    });
+    assert.equal(cached.isError, false, cached.content[0].text);
+    const a1 = await tools.get("submit_response").execute("a1", { action: { answer: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: 1, type: "receipt",
+      receipt: { action_id: a1.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    let capturedDossier: any;
+    await commands.get("_cognitive_adapt").handler("", {
+      model: { id: "fixture", provider: "fixture" },
+      modelRegistry: {
+        streamSimple: (_m: any, req: any) => {
+          capturedDossier = JSON.parse(req.messages[0].content[0].text);
+          return {
+            result: async () => ({
+              stopReason: "toolUse",
+              usage: {},
+              content: [{ type: "toolCall", id: "fin-1", name: "finish_evolution", arguments: { decision: "no_change", note: "ok" } }],
+            }),
+          };
+        },
+      },
+    });
+    assert.deepEqual(capturedDossier.decision_facts.feedback_grounding, {
+      scored_units: 0,
+      rejected_or_error_units: 0,
+      executed_unscored_units: 1,
+    });
+    assert.deepEqual(capturedDossier.decision_facts.cache_state.namespaces, ["state"]);
+    assert.equal(capturedDossier.decision_facts.cache_state.total_entries, 1);
+    assert.ok(typeof capturedDossier.decision_facts.cache_state.last_updated_at === "string");
+
+    const compactText = buildCompactDossier({
+      passTrack: "unified",
+      passSignals: ["milestone"],
+      boundary: { sequence: 1, task: { prompt: "test" }, receipt: { status: "executed" }, cadenceSnapshot: {} },
+      brief: {},
+      system: {
+        control: { getControls: () => ({}) },
+        store: { list: () => [] },
+        componentAttribution: () => [],
+        trials: { list: () => [] },
+        continuity: { snapshot: () => ({}) },
+        adapter: {},
+      },
+      evidence: { component_versions: [] },
+      reviews: [],
+      checks: [],
+      processEvents: [],
+      findings: [],
+      unitMetaByIndex: new Map(),
+      lastTaskSequence: 0,
+      historyEvents: [],
+      roleOf: () => undefined,
+      feedbackGrounding: { scored_units: 0, rejected_or_error_units: 0, executed_unscored_units: 1 },
+      cacheState: { namespaces: ["state"], total_entries: 1, last_updated_at: "2026-12-23T00:00:00.000Z" },
+      records: () => [],
+      root,
+    });
+    const compact = JSON.parse(compactText);
+    assert.deepEqual(compact.objective_facts.feedback_grounding, {
+      scored_units: 0,
+      rejected_or_error_units: 0,
+      executed_unscored_units: 1,
+    });
+    assert.deepEqual(compact.objective_facts.cache_state, {
+      namespaces: ["state"],
+      total_entries: 1,
+      last_updated_at: "2026-12-23T00:00:00.000Z",
+    });
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes on invalid, tool_error, or milestone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-on-events-warmup-"));
+  const saved = new Map([
+    "CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_EVOLUTION_MODE",
+    "CLBENCH_WARMUP_UNITS", "CLBENCH_MILESTONE_EVERY_N", "CLBENCH_PRIME_P1",
+  ].map(k => [k, process.env[k]]));
+  Object.assign(process.env, {
+    CLBENCH_RUN_ROOT: root,
+    CLBENCH_EVOLUTION: "1",
+    CLBENCH_EVOLUTION_MODE: "on_events",
+    CLBENCH_WARMUP_UNITS: "3",
+    CLBENCH_MILESTONE_EVERY_N: "4",
+    CLBENCH_PRIME_P1: "1",
+  });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    let seq = 0;
+    const settle = async (status = "executed") => {
+      seq++;
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+        sequence: seq, type: "input", task: { prompt: `ep ${seq}` },
+      }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(seq));
+      const a = await tools.get("submit_response").execute(`a-${seq}`, { action: { answer: seq } });
+      seq++;
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+        sequence: seq, type: "receipt",
+        receipt: { action_id: a.details.action_id, status, episode_complete: true, run_complete: false },
+      }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(seq));
+      return JSON.parse(readFileSync(join(root, `sync-${seq}.json`), "utf8"));
+    };
+    // Warmup episodes 1-3: healthy executed receipts stay quiet.
+    assert.equal((await settle("executed")).adapt_due, false);
+    assert.equal((await settle("executed")).adapt_due, false);
+    assert.equal((await settle("executed")).adapt_due, false);
+    // Episode 4: milestoneEveryN=4 fires after warmup.
+    assert.equal((await settle("executed")).adapt_due, true);
+    // Episode 5: rejected wakes immediately.
+    assert.equal((await settle("rejected")).adapt_due, true);
+    // Episode 6: task tool error wakes immediately even on executed receipt.
+    seq++;
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: seq, type: "input", task: { prompt: `ep ${seq}` },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler(String(seq));
+    const hookEnd = hooks.get("tool_execution_end");
+    assert.ok(hookEnd);
+    await hookEnd({ toolName: "python", toolCallId: "err-1", isError: true, result: { content: [{ type: "text", text: "boom" }] } });
+    const a6 = await tools.get("submit_response").execute(`a-${seq}`, { action: { answer: 6 } });
+    seq++;
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: seq, type: "receipt",
+      receipt: { action_id: a6.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler(String(seq));
+    assert.equal(JSON.parse(readFileSync(join(root, `sync-${seq}.json`), "utf8")).adapt_due, true);
   } finally {
     hooks.get("session_shutdown")?.();
     for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;

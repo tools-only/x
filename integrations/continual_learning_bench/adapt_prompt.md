@@ -24,13 +24,13 @@ A layer names the cognitive capability being improved (L1–L5). A carrier (`too
 - L4 Decision & Experiment Strategy: untested assumptions, weak experiment selection, or unresolved competing explanations.
 - L5 Meta-Control & Orchestration: repeated stalls, poor budget/cadence allocation, or findings that never enter verification.
 
-`decision_facts` in the dossier reports mechanical counts for these patterns: the receipt-failure streak, the review-no-change streak, and open findings without a follow-up check. Weigh the layer patterns against those observed values; the same values can support a change at any layer or `no_change`.
+`decision_facts` in the dossier reports mechanical counts for these patterns: the receipt-failure streak, the review-no-change streak, open findings without a follow-up check, `feedback_grounding` (`scored_units`, `rejected_or_error_units`, `executed_unscored_units`), and `cache_state` (persistent workspace `ctx.cache_*` entries). When `scored_units` is 0, favor low-bias data, cache, and schema tools plus cross-episode consistency checks over locking unverified heuristics into hard gates; restore or retire components that raise errors or turns. Weigh the layer patterns against those observed values; the same values can support a change at any layer or `no_change`.
 
 ## Evolution Path
 
 Start with an observed error, repeated effort, or a finding that did not carry into a later decision. Check whether an existing component already covers it. If a change is worth making, choose its form and identify what it could change on the next relevant TASK turn. Use canonical `scope="run"` (legacy `scope="game"` accepted) for reuse across episodes in this run and `scope="local"` (legacy `level`/`episode`) for episode-local material. A Python decorator uses `scope="run"` or `scope="local"` (`episode` accepted).
 
-- Memory and prompt enter later TASK context subject to lifecycle status. A memory can bind a public evidence check with `check:tool:<name>`.
+- Memory and prompt enter later TASK context subject to lifecycle status. A memory can bind a public evidence check with `check:tool:<name>` (receives `{task, receipt, sequence}` and returns `{"status": "supported"|"counterexample"|"unknown", "witness": "..."}`).
 - A Python tool takes one JSON object and can be called by name in TASK. For a justified automatic public-input/receipt summary or draft check, declare `role="digest"` or `role="checker"` respectively. When practical, try the function on a small public sample.
 - A skill can be read by name. For executable reuse, give it exactly one `tool:<name>` reference and identify its TASK caller, such as `harness.run_skill` or an orchestration method.
 - A subagent role is available to TASK via `consult` when enabled. Consult is unavailable in ADAPT.

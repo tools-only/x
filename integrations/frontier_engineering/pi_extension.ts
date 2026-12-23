@@ -420,9 +420,10 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     exportToolsDir: config.export_tools_dir,
     experimentLedgerPath: resolve(config.workspace_root, "work", "experiment_ledger.jsonl"),
     branchesDir: resolve(config.workspace_root, "work"),
+    cacheDir: resolve(config.workspace_root, ".harness_cache"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(); cache: ctx.cache_key/put/get/list/delete (HARNESS_CACHE_DIR, persists across clean_slate/parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.

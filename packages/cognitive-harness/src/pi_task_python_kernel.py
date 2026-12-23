@@ -39,6 +39,26 @@ def _load_runtime():
 
 RUNTIME = _load_runtime()
 
+
+def _preload_harness_ctx():
+    if "harness_ctx" in sys.modules:
+        return
+    if not (os.environ.get("HARNESS_CACHE_DIR") or os.environ.get("HARNESS_WORKSPACE")):
+        return
+    try:
+        path = Path(__file__).with_name("harness_ctx.py")
+        if not path.is_file():
+            return
+        spec = importlib.util.spec_from_file_location("harness_ctx", path)
+        if spec is None or spec.loader is None:
+            return
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["harness_ctx"] = module
+    except Exception:
+        pass
+
+
 class CellTimeoutError(BaseException):
     """Soft compute timeout delivered to the active Python worker thread."""
 
@@ -166,6 +186,7 @@ class Kernel:
 
     def run(self):
         error = None
+        _preload_harness_ctx()
         self.worker_tid = threading.get_ident()
         namespace = {"__name__": "__main__", "_rpc": self.rpc}
         rpc = self.rpc

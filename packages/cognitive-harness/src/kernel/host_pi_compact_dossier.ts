@@ -455,6 +455,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
       rolled_back: allTrials.filter(t => t.status === "rolled_back").length,
       provisional_inconclusive: allTrials.filter(t => t.status === "inconclusive" && !t.predicate).length,
     },
+    ...(input.feedbackGrounding ? { feedback_grounding: input.feedbackGrounding } : {}),
+    ...(input.cacheState ? { cache_state: input.cacheState } : {}),
   };
   const trialWindows = [
     ...allTrials.filter(t => t.status === "trial"),

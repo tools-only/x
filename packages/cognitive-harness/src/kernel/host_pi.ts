@@ -110,6 +110,8 @@ export type PiWorkspacePolicy = {
   branchesDir?: string;
   /** Optional read-only host state snapshot JSON path (read by harness_ctx & state card). */
   stateFilePath?: string;
+  /** Optional persistent derived cache directory (HARNESS_CACHE_DIR; defaults to <workspace>/.harness_cache). */
+  cacheDir?: string;
   /** Optional cap for inline memory/state blocks in before_agent_start (reduces plain-text tax). */
   compactMemoryInlineMaxChars?: number;
   /** 真实子进程执行器（python_probe 等）使用的 Python 解释器命令，默认 PYTHON 环境变量或宿主机 python3/python。 */
@@ -157,6 +159,7 @@ export type PiHostOptions = {
     everyNUnits?: number;
     onEvents?: string[];
     maxRounds?: number;
+    warmupUnits?: number;
     noProgressCooldown?: boolean | number;
     minNoProgressStreak?: number;
     milestoneEveryN?: number;
@@ -608,9 +611,51 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     syncExportTools();
   }
   if (workspacePolicy?.workspaceRoot) process.env.HARNESS_WORKSPACE = resolve(workspacePolicy.workspaceRoot);
+  else if (!process.env.HARNESS_WORKSPACE) process.env.HARNESS_WORKSPACE = resolve(root);
   if (workspacePolicy?.stateFilePath) process.env.HARNESS_STATE_FILE = resolve(workspacePolicy.stateFilePath);
   if (workspacePolicy?.experimentLedgerPath) process.env.HARNESS_LEDGER_FILE = resolve(workspacePolicy.experimentLedgerPath);
   if (workspacePolicy?.branchesDir) process.env.HARNESS_BRANCHES_DIR = resolve(workspacePolicy.branchesDir);
+  const harnessCacheDir = resolve(
+    workspacePolicy?.cacheDir
+      ?? (workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_cache") : resolve(root, ".harness_cache")),
+  );
+  process.env.HARNESS_CACHE_DIR = harnessCacheDir;
+  const readCacheStateSummary = (dir: string): { namespaces: string[]; total_entries: number; last_updated_at: string | null } => {
+    const empty = { namespaces: [] as string[], total_entries: 0, last_updated_at: null as string | null };
+    try {
+      if (!existsSync(dir)) return empty;
+      const namespaces: string[] = [];
+      let totalEntries = 0;
+      let latestMs = -1;
+      for (const nsName of readdirSync(dir).sort().slice(0, 64)) {
+        if (nsName.startsWith(".tmp_")) continue;
+        const nsPath = resolve(dir, nsName);
+        let nsStat;
+        try { nsStat = statSync(nsPath); } catch { continue; }
+        if (!nsStat.isDirectory()) continue;
+        let nsCount = 0;
+        for (const fileName of readdirSync(nsPath)) {
+          if (!fileName.endsWith(".json") || fileName.startsWith(".tmp_")) continue;
+          nsCount++;
+          totalEntries++;
+          if (totalEntries <= 2000) {
+            try {
+              const mtimeMs = statSync(resolve(nsPath, fileName)).mtimeMs;
+              if (mtimeMs > latestMs) latestMs = mtimeMs;
+            } catch { /* deleted concurrently */ }
+          }
+        }
+        if (nsCount > 0) namespaces.push(nsName);
+      }
+      return {
+        namespaces,
+        total_entries: totalEntries,
+        last_updated_at: latestMs >= 0 ? new Date(latestMs).toISOString() : null,
+      };
+    } catch {
+      return empty;
+    }
+  };
   let consultContext: any;
   let evolutionController: AbortController | undefined;
   type AdaptBoundary = NonNullable<typeof pendingEvolution>;
@@ -917,7 +962,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "workspace=. (RW, persistent across iterations; local bench/helper/build files survive parent switches)",
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
-      ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/note_need/branches/plateau_view; persistent rewrites in ./work/)"] : []),
+      ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/note_need/branches/plateau_view/cache_*; persistent rewrites in ./work/)"] : []),
       ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
       ...(jobManager ? [`async_jobs=start_job/wait_job(<=${jobManager.maxWaitSeconds}s)/get_job/cancel_job (max_concurrent=${jobManager.maxConcurrentJobs}; logs readable via read_folded_output(ref); auto-canceled on ${options.submission.name})`] : []),
       ...(foldedArtifactByKey.size > 0 ? [`folded_outputs=${foldedArtifactByKey.size} archived (call read_folded_output(ref, offset?, max_chars?) to recover)`] : []),
@@ -1964,12 +2009,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (status.failed) failedReceiptStreak++;
       else break;
     }
+    const feedbackGrounding = (() => {
+      let scoredUnits = 0;
+      let rejectedOrErrorUnits = 0;
+      let executedUnscoredUnits = 0;
+      for (const ev of pastReceipts) {
+        const rec = (ev.receipt ?? ev) as Record<string, unknown>;
+        const status = settlementOf(rec);
+        const hasScore = typeof rec.score === "number" && Number.isFinite(rec.score);
+        if (status.failed) rejectedOrErrorUnits++;
+        else if (hasScore) scoredUnits++;
+        else if (status.valid) executedUnscoredUnits++;
+      }
+      return {
+        scored_units: scoredUnits,
+        rejected_or_error_units: rejectedOrErrorUnits,
+        executed_unscored_units: executedUnscoredUnits,
+      };
+    })();
+    const cacheState = readCacheStateSummary(harnessCacheDir);
     const decisionFacts = {
       reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
       reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
       consecutive_reviews_without_change: reviewNoChangeStreak,
       consecutive_failed_public_receipts: failedReceiptStreak,
       open_findings_without_followup_check: evidence.open_findings.filter(item => item.followup_check_count === 0).length,
+      feedback_grounding: feedbackGrounding,
+      cache_state: cacheState,
       ...(() => {
         const changes = processEvents.filter(event => event.type === "component_change" && event.kind === "memory");
         const last = changes.at(-1);
@@ -2027,6 +2093,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         unitMetaByIndex,
         unitMetaByUnit,
         unitToolSummary, lastEvalElapsed,
+        feedbackGrounding,
+        cacheState,
         diagnostics: system.diagnostics(),
         historyEvents: history(),
         lastTaskSequence,
@@ -2952,10 +3020,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : (await python.run({ invoke: { name: tool.name, source: tool.body, args: memoryArgs } },
               async () => ({ error: "host access is disabled during memory check" }))).result;
           if (memoryResult.error) witness = memoryResult.error;
-          else if (["supported", "counterexample", "unknown"].includes(memoryResult.value?.status)) {
-            status = memoryResult.value.status;
-            witness = String(memoryResult.value.witness ?? "");
-          } else witness = "check must return supported, counterexample, or unknown";
+          else {
+            const verdict = normalizeCheckVerdict(memoryResult.value);
+            if (verdict.explicit) {
+              status = verdict.status;
+              witness = String(verdict.witness ?? "");
+            } else {
+              const expected = 'check must return {"status":"supported"|"counterexample"|"unknown","witness":"..."}';
+              witness = verdict.witness ? `${verdict.witness}; ${expected}` : expected;
+            }
+          }
         }
         const record = { sequence, memory: item.name, version: item.version, status, witness: witness.slice(0, 500) };
         if (status === "counterexample" || latestCheck?.sequence !== sequence) latestCheck = record;
@@ -3221,6 +3295,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
         const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
         let scheduledRounds: number | undefined;
+        let policyDue = false;
         // A1/A2: "the entrypoint did not run" is not "it ran and asked for nothing". `missing`
         // (no such entrypoint) and `error` (it threw) both defer to the default event/cooldown path;
         // only `executed` lets a custom hook's silence suppress the default review.
@@ -3321,14 +3396,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const milestoneDue = effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
             const reviewMode = options.reviewMode ?? "unified";
             const demandDue = reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
+            const warmupUnits = Math.max(0, Number(defaultEvo.warmupUnits ?? 0) || 0);
+            const inWarmup = warmupUnits > 0 && reviewBoundary <= warmupUnits;
+            const unitToolFailures = onEvents.includes("tool_error")
+              ? (() => {
+                const hist = history();
+                const prevReceiptSeq = Number(hist.filter(ev => ev.type === "receipt" && ev.sequence < sequence).at(-1)?.sequence ?? 0);
+                const currentInputSeq = Number(hist.filter(ev => ev.type === "input" && ev.sequence <= sequence).at(-1)?.sequence ?? 0);
+                return records(processPath).filter(ev => {
+                  if (ev.type !== "tool" || ev.actor !== "task" || ev.ok !== false) return false;
+                  if (typeof ev.input_sequence === "number" && currentInputSeq > 0) return ev.input_sequence === currentInputSeq;
+                  return ev.sequence > prevReceiptSeq && ev.sequence <= sequence;
+                }).length;
+              })()
+              : 0;
             const rawImmediate = [
               ...(invalidSignal && onEvents.includes("invalid") ? ["invalid"] : []),
               ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
+              ...(contradicted && onEvents.includes("contradiction") ? ["contradiction"] : []),
+              ...(unitToolFailures > 0 && onEvents.includes("tool_error") ? ["tool_error"] : []),
               ...(improved && onEvents.includes("improved") ? ["improved"] : []),
               ...(milestoneDue ? ["milestone"] : []),
             ];
             const rawNoProgress = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
+            const failureSignals = new Set(["invalid", "contradiction", "tool_error"]);
             if (throttledByBackoff) {
               const wouldHaveFired = rawNoProgress
                 || rawImmediate.some(sig => sig === "invalid" || sig === "duplicate")
@@ -3340,6 +3432,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 effectiveCooldownValue = effectiveCooldown;
               }
               defaultEvolutionEvents = rawImmediate.filter(sig => sig !== "invalid" && sig !== "duplicate");
+            } else if (inWarmup) {
+              defaultEvolutionEvents = rawImmediate.filter(sig => failureSignals.has(sig));
             } else {
               defaultEvolutionEvents = [...rawImmediate, ...(rawNoProgress ? ["no_progress"] : []), ...(demandDue ? ["task_demand"] : [])];
             }
@@ -3402,6 +3496,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0 } });
               activePolicy = evaluated.effective;
               activeRawPolicy = evaluated.policy;
+              policyDue = Boolean(evaluated.due);
               scheduledRounds = evaluated.reviewRounds;
               recomputeControls({ execPolicy: activePolicy, execSource: orchestration });
               const mode = activePolicy.controls?.phase ?? activePolicy.controls?.mode;
@@ -3419,6 +3514,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } catch (error) {
               activePolicy = undefined;
               activeRawPolicy = undefined;
+              policyDue = false;
               recomputeControls();
               recordProcess({ type: "orchestration_error", component: orchestration.name, error: String(error) });
             }
@@ -3445,7 +3541,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               due = afterSettleState === "executed" ? (scheduledRounds ?? 0) > 0 : defaultDue();
               if (due && (!policy.adapt_rounds || policy.adapt_rounds < 1)) policy.adapt_rounds = defaultEvo?.maxRounds ?? 6;
             } else if (orchestration && isExecutablePolicy(orchestration.body)) {
-              if ((scheduledRounds ?? 0) > 0) due = true;
+              if (policyDue || (scheduledRounds ?? 0) > 0) due = true;
               else if (activePolicy?.evolution?.everyNUnits === 0 && !activePolicy?.evolution?.onEvents?.length && defaultEvo?.mode === "on_events") {
                 due = defaultEvolutionEvents.length > 0;
               }

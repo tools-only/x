@@ -42,11 +42,26 @@ const VERDICT_SYNONYMS: Record<string, "supported" | "counterexample" | "unknown
  * deciding to say "true".
  */
 export function normalizeCheckVerdict(value: unknown): CheckVerdict {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const direct = VERDICT_SYNONYMS[trimmed.toLowerCase()];
+    if (direct) return { status: direct, explicit: true, ...(trimmed.toLowerCase() !== direct ? { note: `normalized from ${JSON.stringify(trimmed)}` } : {}) };
+    const prefixed = /^([a-z_]+)\s*[:\-]\s*(.+)$/is.exec(trimmed);
+    const mapped = prefixed ? VERDICT_SYNONYMS[prefixed[1].toLowerCase()] : undefined;
+    if (prefixed && mapped) return { status: mapped, witness: prefixed[2].trim(), explicit: true, note: "normalized from string verdict" };
+    return { status: "unknown", explicit: false };
+  }
   if (!value || typeof value !== "object" || Array.isArray(value)) return { status: "unknown", explicit: false };
   const record = value as Record<string, unknown>;
+  const listWitness = (rawList: unknown): string | undefined => {
+    if (!Array.isArray(rawList)) return undefined;
+    const parts = rawList.filter((item): item is string => typeof item === "string").map(item => item.trim()).filter(Boolean);
+    return parts.length ? parts.join("; ") : undefined;
+  };
   const witness = typeof record.witness === "string" && record.witness.trim() ? record.witness
     : typeof record.reason === "string" && record.reason.trim() ? record.reason
-      : typeof record.error === "string" && record.error.trim() ? record.error : undefined;
+      : typeof record.error === "string" && record.error.trim() ? record.error
+        : listWitness(record.problems) ?? listWitness(record.issues) ?? listWitness(record.violations);
   const raw = record.status ?? record.verdict ?? record.result ?? record.outcome;
   const declared = typeof raw === "string" ? VERDICT_SYNONYMS[raw.trim().toLowerCase()] : undefined;
   if (declared) return { status: declared, witness, explicit: true, ...(typeof raw === "string" && raw.trim().toLowerCase() !== declared ? { note: `normalized from ${JSON.stringify(raw)}` } : {}) };

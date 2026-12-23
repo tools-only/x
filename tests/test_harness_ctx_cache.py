@@ -1,0 +1,140 @@
+"""Unit tests for harness_ctx derived cache (atomic, run-scoped, provenance, TTL)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CTX_PATH = ROOT / "packages" / "cognitive-harness" / "src" / "harness_ctx.py"
+for _p in (ROOT / "src", ROOT / "integrations"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+def _load_ctx():
+    spec = importlib.util.spec_from_file_location("harness_ctx_cache_test", CTX_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cache_key_deterministic():
+    ctx = _load_ctx()
+    assert ctx.cache_key({"b": 2, "a": 1}) == ctx.cache_key({"a": 1, "b": 2})
+    assert ctx.cache_key("abc") == ctx.cache_key(b"abc")
+    assert ctx.cache_key({"a": 1}) != ctx.cache_key({"a": 2})
+
+
+def test_cache_put_get_list_delete_summary_and_provenance(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    cache_dir = tmp_path / ".harness_cache"
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("HARNESS_ITERATION", "3")
+
+    missing = ctx.cache_get("schedules", "missing", default="fallback")
+    assert missing["hit"] is False
+    assert missing["expired"] is False
+    assert missing["value"] == "fallback"
+
+    key = ctx.cache_key({"instance": "abz7", "seed": 1})
+    put = ctx.cache_put(
+        "schedules",
+        key,
+        {"makespan": 656, "ops": [1, 2, 3]},
+        meta={"solver": "cp_sat", "valid_local": True},
+        ledger_ref="exp-003",
+        receipt_ref="iter-3",
+        source_artifact="work/cp_sat_abz7.py",
+        version=2,
+    )
+    assert put["ok"] is True
+    assert put["scope"] == "run"
+    assert put["provenance"]["ledger_ref"] == "exp-003"
+    assert put["provenance"]["receipt_ref"] == "iter-3"
+    assert put["provenance"]["iteration"] == 3
+
+    got = ctx.cache_get("schedules", key)
+    assert got["hit"] is True
+    assert got["value"] == {"makespan": 656, "ops": [1, 2, 3]}
+    assert got["meta"]["solver"] == "cp_sat"
+    created_at = got["created_at"]
+
+    # Overwrite keeps created_at and replaces value atomically.
+    ctx.cache_put("schedules", key, {"makespan": 654, "ops": [1, 3, 2]}, meta={"solver": "cp_sat"})
+    got2 = ctx.cache_get("schedules", key)
+    assert got2["hit"] is True
+    assert got2["value"]["makespan"] == 654
+    assert got2["created_at"] == created_at
+
+    listed = ctx.cache_list("schedules", prefix=key[:8])
+    assert len(listed) == 1
+    assert "value" not in listed[0]
+    assert listed[0]["key"] == key
+    assert listed[0]["expired"] is False
+
+    summary = ctx.cache_summary()
+    assert summary["namespaces"] == ["schedules"]
+    assert summary["total_entries"] == 1
+    assert summary["expired_entries"] == 0
+    assert summary["last_updated_at"] is not None
+
+    assert ctx.cache_delete("schedules", key) is True
+    assert ctx.cache_delete("schedules", key) is False
+    assert ctx.cache_get("schedules", key)["hit"] is False
+
+
+def test_cache_ttl_expiration(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(tmp_path / ".harness_cache"))
+
+    ctx.cache_put("trials", "short", {"x": 1}, ttl_s=0.05)
+    assert ctx.cache_get("trials", "short")["hit"] is True
+    time.sleep(0.08)
+    expired = ctx.cache_get("trials", "short", default=None)
+    assert expired["hit"] is False
+    assert expired["expired"] is True
+    assert expired["value"] is None
+    assert ctx.cache_list("trials") == []
+    assert len(ctx.cache_list("trials", include_expired=True)) == 1
+    assert ctx.cache_summary()["expired_entries"] == 1
+
+
+def test_cache_rejects_path_traversal(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(tmp_path / ".harness_cache"))
+
+    for bad_ns in ("", "../escape", "a/b", "a\\b"):
+        with pytest.raises(ValueError):
+            ctx.cache_put(bad_ns, "k", 1)
+    for bad_key in ("", "../escape", "a/b", "a\\b"):
+        with pytest.raises(ValueError):
+            ctx.cache_put("ns", bad_key, 1)
+
+
+def test_clean_slate_stub_preserves_harness_cache(tmp_path, monkeypatch):
+    from integrations.frontier_engineering import eval_state
+
+    ctx = _load_ctx()
+    cache_dir = tmp_path / ".harness_cache"
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(cache_dir))
+
+    ctx.cache_put("solutions", "best_sub", {"score": 126.0124}, source_artifact="work/quant_result.json")
+    init_file = tmp_path / "init.py"
+    init_file.write_text('def solve(x):\n    """Solve problem."""\n    return x + 42\n', encoding="utf-8")
+
+    stub = eval_state.build_clean_slate_stub(init_file)
+    assert "def solve(x):" in stub
+    assert "42" not in stub
+    got = ctx.cache_get("solutions", "best_sub")
+    assert got["hit"] is True
+    assert got["value"]["score"] == 126.0124

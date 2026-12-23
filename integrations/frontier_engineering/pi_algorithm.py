@@ -1104,6 +1104,7 @@ class CognitivePiAlgorithm(Algorithm):
             "HARNESS_STATE_FILE": str(state_file.resolve()),
             "HARNESS_LEDGER_FILE": str(ledger_file),
             "HARNESS_BRANCHES_DIR": str(branches_dir),
+            "HARNESS_CACHE_DIR": str((ws_resolved / ".harness_cache").resolve()),
             "HARNESS_BEST_FILE": str(best_file_resolved),
             "HARNESS_ITERATION": str(iteration),
             "PYTHONPATH": os.pathsep.join(merged_py_path),
@@ -1961,7 +1962,7 @@ class CognitivePiAlgorithm(Algorithm):
                     pb_chars += len(piece)
                 compact_prev["public_breakdown"] = pb_compact
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
-        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.note_need(summary, scope='engineering')")
+        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.cache_key/cache_put/cache_get/cache_list/cache_delete, ctx.note_need(summary, scope='engineering')")
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
             "CodeAct state: `import harness_ctx as ctx`; use the codeact APIs in Facts for history analysis, benchmarking and profiling; call `ctx.note_need(summary, scope='engineering')` to request a reusable task-solving tool or local verifier. "

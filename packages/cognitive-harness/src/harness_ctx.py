@@ -15,6 +15,7 @@ import difflib
 import hashlib
 import json
 import os
+import re as _re
 import statistics as _statistics
 import subprocess as _subprocess
 import sys as _sys
@@ -31,7 +32,9 @@ _CODE_SUFFIXES = frozenset({
     ".cu", ".cuh", ".sql", ".json", ".toml", ".yaml", ".yml", ".md", ".txt",
 })
 _DEFAULT_LEDGER_NAME = "experiment_ledger.jsonl"
+_DEFAULT_CACHE_NAME = ".harness_cache"
 _MAX_DIFF_BYTES = 512 * 1024
+_SAFE_PART_RE = _re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _workspace_dir() -> Path:
@@ -1286,6 +1289,277 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
     return result
 
 
+def _cache_dir() -> Path:
+    raw = os.environ.get("HARNESS_CACHE_DIR") or ""
+    if raw.strip():
+        return Path(raw.strip())
+    return _workspace_dir() / _DEFAULT_CACHE_NAME
+
+
+def _safe_cache_part(raw: str, label: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"{label} must be a non-empty string")
+    if ".." in text or "/" in text or "\\" in text:
+        raise ValueError(f"{label} must not contain path separators or '..': {text!r}")
+    if _SAFE_PART_RE.match(text) and len(text) <= 96 and text not in (".", ".."):
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+    prefix = _re.sub(r"[^A-Za-z0-9_-]", "_", text)[:32].strip("_") or label
+    return f"{prefix}_{digest}"
+
+
+def _cache_entry_path(ns: str, key: str) -> Path:
+    base = _cache_dir().resolve()
+    ns_dir = (base / _safe_cache_part(ns, "namespace")).resolve()
+    entry_path = (ns_dir / f"{_safe_cache_part(key, 'key')}.json").resolve()
+    if base not in entry_path.parents:
+        raise ValueError("cache path escaped cache root")
+    return entry_path
+
+
+def _is_cache_expired(env: dict[str, Any], now_epoch: float | None = None) -> bool:
+    ttl = env.get("ttl_s")
+    if ttl is None:
+        return False
+    try:
+        ttl_val = float(ttl)
+        updated_epoch = float(env.get("updated_epoch", 0.0))
+    except (TypeError, ValueError):
+        return False
+    if ttl_val < 0:
+        return False
+    now = _time.time() if now_epoch is None else now_epoch
+    return (now - updated_epoch) > ttl_val
+
+
+def cache_key(value: Any) -> str:
+    """Compute a deterministic SHA-256 cache key for bytes, str, or JSON data."""
+    if isinstance(value, (bytes, bytearray)):
+        payload = bytes(value)
+    elif isinstance(value, str):
+        payload = value.encode("utf-8")
+    else:
+        payload = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def cache_put(
+    ns: str,
+    key: str,
+    value: Any,
+    *,
+    meta: dict[str, Any] | None = None,
+    ttl_s: float | None = None,
+    ledger_ref: str | None = None,
+    receipt_ref: str | None = None,
+    source_artifact: str | None = None,
+    version: str | int | None = None,
+    scope: str = "run",
+) -> dict[str, Any]:
+    """Atomically store a derived cache entry with provenance under HARNESS_CACHE_DIR."""
+    if ttl_s is not None and (not isinstance(ttl_s, (int, float)) or isinstance(ttl_s, bool) or ttl_s < 0):
+        raise ValueError("ttl_s must be a non-negative number or None")
+    entry_path = _cache_entry_path(ns, key)
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    now_epoch = _time.time()
+    now_iso = _dt.datetime.fromtimestamp(now_epoch, tz=_dt.timezone.utc).isoformat(timespec="seconds")
+    created_at = now_iso
+    if entry_path.is_file():
+        try:
+            old = json.loads(entry_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(old, dict) and isinstance(old.get("created_at"), str):
+                created_at = old["created_at"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    norm_scope = str(scope or "run").strip() or "run"
+    provenance = {
+        "ledger_ref": ledger_ref,
+        "receipt_ref": receipt_ref,
+        "source_artifact": source_artifact,
+        "version": version,
+        "iteration": _current_iteration(),
+    }
+    envelope: dict[str, Any] = {
+        "ns": str(ns),
+        "key": str(key),
+        "value": value,
+        "meta": dict(meta) if isinstance(meta, dict) else {},
+        "scope": norm_scope,
+        "provenance": provenance,
+        "created_at": created_at,
+        "updated_at": now_iso,
+        "updated_epoch": now_epoch,
+        "ttl_s": float(ttl_s) if ttl_s is not None else None,
+    }
+    encoded = json.dumps(envelope, ensure_ascii=False, allow_nan=False, default=str).encode("utf-8")
+    fd, tmp_name = _tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(entry_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+        os.replace(tmp_name, entry_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return {
+        "ok": True,
+        "ns": str(ns),
+        "key": str(key),
+        "path": _relative_posix(entry_path, _workspace_dir()),
+        "scope": norm_scope,
+        "meta": envelope["meta"],
+        "provenance": provenance,
+        "updated_at": now_iso,
+        "ttl_s": envelope["ttl_s"],
+        "bytes": len(encoded),
+    }
+
+
+def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
+    """Read a derived cache entry envelope; expired or missing entries return hit=False."""
+    entry_path = _cache_entry_path(ns, key)
+    if not entry_path.is_file():
+        return {
+            "hit": False,
+            "expired": False,
+            "ns": str(ns),
+            "key": str(key),
+            "value": default,
+            "meta": None,
+            "provenance": None,
+        }
+    try:
+        env = json.loads(entry_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "hit": False,
+            "expired": False,
+            "ns": str(ns),
+            "key": str(key),
+            "value": default,
+            "meta": None,
+            "provenance": None,
+        }
+    if not isinstance(env, dict):
+        return {
+            "hit": False,
+            "expired": False,
+            "ns": str(ns),
+            "key": str(key),
+            "value": default,
+            "meta": None,
+            "provenance": None,
+        }
+    if _is_cache_expired(env):
+        return {
+            "hit": False,
+            "expired": True,
+            "ns": str(env.get("ns", ns)),
+            "key": str(env.get("key", key)),
+            "value": default,
+            "meta": env.get("meta"),
+            "provenance": env.get("provenance"),
+            "updated_at": env.get("updated_at"),
+        }
+    return {
+        "hit": True,
+        "expired": False,
+        "ns": str(env.get("ns", ns)),
+        "key": str(env.get("key", key)),
+        "value": env.get("value", default),
+        "meta": env.get("meta"),
+        "provenance": env.get("provenance"),
+        "scope": env.get("scope", "run"),
+        "created_at": env.get("created_at"),
+        "updated_at": env.get("updated_at"),
+        "ttl_s": env.get("ttl_s"),
+    }
+
+
+def cache_list(
+    ns: str | None = None,
+    *,
+    prefix: str | None = None,
+    include_expired: bool = False,
+) -> list[dict[str, Any]]:
+    """List cache entry metadata (without loading values into the result)."""
+    base = _cache_dir()
+    if not base.is_dir():
+        return []
+    if ns is not None:
+        ns_dirs = [base / _safe_cache_part(ns, "namespace")]
+    else:
+        ns_dirs = [p for p in sorted(base.iterdir()) if p.is_dir() and not p.name.startswith(".tmp_")]
+    now_epoch = _time.time()
+    items: list[dict[str, Any]] = []
+    for ns_dir in ns_dirs:
+        if not ns_dir.is_dir():
+            continue
+        for fp in sorted(ns_dir.glob("*.json")):
+            if fp.name.startswith(".tmp_"):
+                continue
+            try:
+                raw_bytes = fp.stat().st_size
+                env = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(env, dict):
+                continue
+            entry_ns = str(env.get("ns", ns_dir.name))
+            entry_key = str(env.get("key", fp.stem))
+            if prefix is not None and not entry_key.startswith(prefix):
+                continue
+            expired = _is_cache_expired(env, now_epoch)
+            if expired and not include_expired:
+                continue
+            items.append({
+                "ns": entry_ns,
+                "key": entry_key,
+                "meta": env.get("meta") if isinstance(env.get("meta"), dict) else {},
+                "provenance": env.get("provenance") if isinstance(env.get("provenance"), dict) else {},
+                "scope": env.get("scope", "run"),
+                "updated_at": env.get("updated_at"),
+                "expired": expired,
+                "bytes": raw_bytes,
+            })
+    items.sort(key=lambda r: (r["ns"], r["key"]))
+    return items
+
+
+def cache_delete(ns: str, key: str) -> bool:
+    """Delete a cache entry if present; returns True when removed."""
+    entry_path = _cache_entry_path(ns, key)
+    if not entry_path.is_file():
+        return False
+    try:
+        entry_path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def cache_summary() -> dict[str, Any]:
+    """Return a compact summary of the workspace derived cache."""
+    entries = cache_list(include_expired=True)
+    namespaces = sorted({e["ns"] for e in entries})
+    expired_entries = sum(1 for e in entries if e["expired"])
+    active_entries = len(entries) - expired_entries
+    timestamps = [e["updated_at"] for e in entries if isinstance(e.get("updated_at"), str)]
+    return {
+        "cache_dir": str(_cache_dir()),
+        "namespaces": namespaces,
+        "total_entries": active_entries,
+        "expired_entries": expired_entries,
+        "last_updated_at": max(timestamps) if timestamps else None,
+    }
+
+
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
     return (
@@ -1308,5 +1582,6 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.profile(target, ...) -> dict  # cProfile top functions (callable or command)\n"
         "  ctx.run_bench(target, repeats=3, ...) -> dict  # median/spread + cases, auto-logs\n"
         "  ctx.note_need(summary, kind='friction', scope='engineering'|'strategy') / ctx.needs(limit=5)\n"
+        "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=..., ledger_ref=..., receipt_ref=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
         "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path"
     )
