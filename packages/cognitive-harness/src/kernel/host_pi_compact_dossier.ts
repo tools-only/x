@@ -647,6 +647,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         input.experimentLedger.local_count > 0
         || (input.experimentLedger.active_branches?.length ?? 0) > 0
         || (input.experimentLedger.refuted_directions?.length ?? 0) > 0
+        || (input.experimentLedger.agent_requests?.length ?? 0) > 0
       ) ? omitEmpty(input.experimentLedger) : undefined,
     };
   };
@@ -786,6 +787,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
         input.experimentLedger.local_count > 0
         || (input.experimentLedger.active_branches?.length ?? 0) > 0
         || (input.experimentLedger.refuted_directions?.length ?? 0) > 0
+        || (input.experimentLedger.agent_requests?.length ?? 0) > 0
       ) ? omitEmpty(input.experimentLedger) : undefined,
     };
   }

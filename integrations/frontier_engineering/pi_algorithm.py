@@ -1685,9 +1685,18 @@ class CognitivePiAlgorithm(Algorithm):
                         "urgent": exceeds_delta,
                         "fact": f"local_bench_spread={round(spread, 4)}",
                     })
+            resolved_need_ids = {
+                str(r.get(key) or "").strip()
+                for r in local_rows
+                if r.get("entry_type") != "task_need"
+                for key in ("resolved_need", "resolves_need", "need_ref")
+                if str(r.get(key) or "").strip()
+            }
             note_rows = [
                 r for r in local_rows
                 if r.get("entry_type") == "task_need"
+                and not r.get("resolved")
+                and str(r.get("id") or "").strip() not in resolved_need_ids
                 and (
                     not isinstance(r.get("iteration"), int)
                     or r["iteration"] >= max(0, iteration - 1)

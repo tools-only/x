@@ -361,6 +361,7 @@ def test_slice6_note_need_and_needs_excluded_from_local_ledger(tmp_path, monkeyp
     assert row["entry_type"] == "task_need"
     assert row["scope"] == "engineering"
     assert row["iteration"] == 3
+    assert row["id"].startswith("need-3-")
     needs_list = ctx.needs(limit=5)
     assert len(needs_list) == 1
     assert needs_list[0]["summary"] == "local bench variance too wide"
@@ -368,4 +369,11 @@ def test_slice6_note_need_and_needs_excluded_from_local_ledger(tmp_path, monkeyp
     local_rows = ctx.local_ledger()
     assert len(local_rows) == 1
     assert local_rows[0]["hypothesis"] == "real exp"
+    # A need resolved by a later experiment disappears from active needs.
+    second = ctx.note_need("second need", kind="friction", scope="strategy")
+    assert second["id"] != row["id"]
+    ctx.log_experiment(hypothesis="resolve second", verdict="inconclusive", conclusion="done", resolved_need=second["id"])
+    remaining = ctx.needs(limit=5)
+    assert [n["id"] for n in remaining] == [row["id"]]
+    assert len(ctx.local_ledger()) == 2
     assert "note_need" in ctx.help()

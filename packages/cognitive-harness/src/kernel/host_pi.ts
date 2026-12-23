@@ -27,7 +27,7 @@ import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRo
 import { renderWorldState } from "./world_state.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
-import { renderExperimentStateCard, summarizeExperimentLedger } from "./experiment_ledger.ts";
+import { renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
 import {
   detectLongBlockingSleep,
   formatBackgroundJobsBlock,
@@ -656,42 +656,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ?? (workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_cache") : resolve(root, ".harness_cache")),
   );
   process.env.HARNESS_CACHE_DIR = harnessCacheDir;
-  const readCacheStateSummary = (dir: string): { namespaces: string[]; total_entries: number; last_updated_at: string | null } => {
-    const empty = { namespaces: [] as string[], total_entries: 0, last_updated_at: null as string | null };
-    try {
-      if (!existsSync(dir)) return empty;
-      const namespaces: string[] = [];
-      let totalEntries = 0;
-      let latestMs = -1;
-      for (const nsName of readdirSync(dir).sort().slice(0, 64)) {
-        if (nsName.startsWith(".tmp_")) continue;
-        const nsPath = resolve(dir, nsName);
-        let nsStat;
-        try { nsStat = statSync(nsPath); } catch { continue; }
-        if (!nsStat.isDirectory()) continue;
-        let nsCount = 0;
-        for (const fileName of readdirSync(nsPath)) {
-          if (!fileName.endsWith(".json") || fileName.startsWith(".tmp_")) continue;
-          nsCount++;
-          totalEntries++;
-          if (totalEntries <= 2000) {
-            try {
-              const mtimeMs = statSync(resolve(nsPath, fileName)).mtimeMs;
-              if (mtimeMs > latestMs) latestMs = mtimeMs;
-            } catch { /* deleted concurrently */ }
-          }
-        }
-        if (nsCount > 0) namespaces.push(nsName);
-      }
-      return {
-        namespaces,
-        total_entries: totalEntries,
-        last_updated_at: latestMs >= 0 ? new Date(latestMs).toISOString() : null,
-      };
-    } catch {
-      return empty;
-    }
-  };
   let consultContext: any;
   let evolutionController: AbortController | undefined;
   type AdaptBoundary = NonNullable<typeof pendingEvolution>;
@@ -2064,7 +2028,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         executed_unscored_units: executedUnscoredUnits,
       };
     })();
-    const cacheState = readCacheStateSummary(harnessCacheDir);
+    const cacheState = summarizeDerivedCache(harnessCacheDir);
     const decisionFacts = {
       reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
       reviews_with_changes: reviews.filter(review => review.decision === "evolved").length,
@@ -2144,6 +2108,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ledgerPath: workspacePolicy.experimentLedgerPath,
             branchesDir: workspacePolicy.branchesDir,
             stateFilePath: workspacePolicy.stateFilePath,
+            cacheDir: harnessCacheDir,
           })
           : undefined,
         wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
@@ -4501,6 +4466,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ledgerPath: workspacePolicy.experimentLedgerPath,
         branchesDir: workspacePolicy.branchesDir,
         stateFilePath: workspacePolicy.stateFilePath,
+        cacheDir: harnessCacheDir,
       })
       : "";
     return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };

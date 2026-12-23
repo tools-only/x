@@ -171,13 +171,20 @@ def note_need(
         raise ValueError("note_need requires a non-empty summary")
     norm_scope = scope if scope in ("engineering", "strategy") else "engineering"
     norm_kind = str(kind or "friction").strip()[:48] or "friction"
+    existing_needs = [
+        r for r in _read_local_rows(include_needs=True)
+        if r.get("entry_type") == "task_need"
+    ]
+    iteration = _current_iteration()
+    iter_tag = str(iteration) if iteration is not None else "0"
     row: dict[str, Any] = {
+        "id": f"need-{iter_tag}-{len(existing_needs) + 1}",
         "source": "local_agent",
         "entry_type": "task_need",
         "need_kind": norm_kind,
         "scope": norm_scope,
         "summary": text,
-        "iteration": _current_iteration(),
+        "iteration": iteration,
         "ts": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds"),
     }
     lp = _ledger_file_path()
@@ -187,9 +194,28 @@ def note_need(
     return row
 
 
+def _resolved_need_ids(rows: list[dict[str, Any]] | None = None) -> set[str]:
+    resolved: set[str] = set()
+    for r in (rows if rows is not None else _read_local_rows(include_needs=True)):
+        if r.get("entry_type") == "task_need":
+            continue
+        for key in ("resolved_need", "resolves_need", "need_ref"):
+            val = r.get(key)
+            if isinstance(val, str) and val.strip():
+                resolved.add(val.strip())
+    return resolved
+
+
 def needs(limit: int = 5) -> list[dict[str, Any]]:
-    """Return recent optional task_need entries from the local ledger."""
-    rows = [r for r in _read_local_rows(include_needs=True) if r.get("entry_type") == "task_need"]
+    """Return recent unresolved optional task_need entries from the local ledger."""
+    all_rows = _read_local_rows(include_needs=True)
+    resolved = _resolved_need_ids(all_rows)
+    rows = [
+        r for r in all_rows
+        if r.get("entry_type") == "task_need"
+        and not r.get("resolved")
+        and str(r.get("id") or "").strip() not in resolved
+    ]
     if limit >= 0:
         return rows[-limit:] if limit > 0 else []
     return rows
@@ -254,6 +280,7 @@ def log_experiment(
     refuted: bool = False,
     next_step: str = "",
     parent_sha: str | None = None,
+    resolved_need: str | None = None,
     **_ignored: Any,
 ) -> dict[str, Any]:
     """Append one local experiment record (always forced to source='local_agent')."""
@@ -305,6 +332,8 @@ def log_experiment(
         "conclusion": str(conclusion or "")[:240],
         "next_step": str(next_step or "")[:200],
     }
+    if isinstance(resolved_need, str) and resolved_need.strip():
+        record["resolved_need"] = resolved_need.strip()[:64]
     if _ignored.get("bench") is not None:
         record["bench"] = _ignored["bench"]
         record["auto_logged"] = True
@@ -1568,7 +1597,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.official_ledger(limit=None) -> list[dict]  # source='official'\n"
         "  ctx.local_ledger(limit=None, branch=None, verdict=None, lever_class=None)\n"
         "  ctx.ledger(limit=None, source=None, branch=None, lever_class=None)\n"
-        "  ctx.log_experiment(hypothesis=..., artifact=..., lever_class=..., metrics=..., verdict=..., conclusion=..., refuted=False, next_step=...)\n"
+        "  ctx.log_experiment(hypothesis=..., artifact=..., lever_class=..., metrics=..., verdict=..., conclusion=..., refuted=False, next_step=..., resolved_need=None)\n"
         "  ctx.branches() -> list[dict]  # ./work branches + diff_vs_best + draft_backups\n"
         "  ctx.refuted_directions(limit=10) -> list[dict]\n"
         "  ctx.artifact_digest(path=None) -> dict  # AST signatures/imports/constants/lines/sha12\n"
@@ -1581,7 +1610,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.cost_gain_view() -> dict  # per_iter + edit_mix + anchors + spread/breakdown\n"
         "  ctx.profile(target, ...) -> dict  # cProfile top functions (callable or command)\n"
         "  ctx.run_bench(target, repeats=3, ...) -> dict  # median/spread + cases, auto-logs\n"
-        "  ctx.note_need(summary, kind='friction', scope='engineering'|'strategy') / ctx.needs(limit=5)\n"
+        "  ctx.note_need(summary, kind='friction', scope='engineering'|'strategy') -> row with id; resolve via log_experiment(resolved_need=id) / ctx.needs(limit=5)\n"
         "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=..., ledger_ref=..., receipt_ref=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
         "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path"
     )

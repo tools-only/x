@@ -1794,6 +1794,82 @@ test("renderExperimentStateCard emits PLATEAU protocol within 820 chars when act
   assert.ok(active.length <= 820, `active plateau card exceeded 820 chars: ${active.length}`);
 });
 
+test("renderExperimentStateCard reuses prioritized derived cache refs and summarize surfaces unresolved agent needs", async () => {
+  const { renderExperimentStateCard, summarizeExperimentLedger, summarizeDerivedCache } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const root = mkdtempSync(join(tmpdir(), "codeact-cache-card-"));
+  const workspaceRoot = join(root, "workspace");
+  const work = join(workspaceRoot, "work");
+  const cacheDir = join(workspaceRoot, ".harness_cache");
+  const nsDir = join(cacheDir, "branch");
+  mkdirSync(work, { recursive: true });
+  mkdirSync(nsDir, { recursive: true });
+  const ledgerPath = join(work, "experiment_ledger.jsonl");
+  const statePath = join(workspaceRoot, ".frontier_state.json");
+  const nowEpoch = Date.now() / 1000;
+  const putCache = (key: string, provenance: Record<string, unknown>, updatedAt: string, ttl: number | null, epoch: number) => {
+    writeFileSync(join(nsDir, `${key}.json`), JSON.stringify({
+      ns: "branch", key, value: { secret_payload: `VALUE_${key}` }, meta: {}, scope: "run",
+      provenance, updated_at: updatedAt, updated_epoch: epoch, ttl_s: ttl,
+    }));
+  };
+  putCache("eval_branch", { source_artifact: "work/branch_a.py", ledger_ref: "loc-3-2", version: 2 }, "2026-12-23T00:00:00.000Z", 3600, nowEpoch);
+  putCache("recent_one", {}, "2026-12-23T00:00:01.000Z", 3600, nowEpoch);
+  putCache("recent_two", {}, "2026-12-23T00:00:02.000Z", 3600, nowEpoch);
+  putCache("recent_three", {}, "2026-12-23T00:00:03.000Z", 3600, nowEpoch);
+  putCache("expired_branch", { source_artifact: "work/branch_a.py" }, "2026-12-23T00:00:09.000Z", 1, nowEpoch - 100);
+  writeFileSync(ledgerPath, [
+    JSON.stringify({ experiment_id: "loc-2-1", source: "local_agent", lever_class: "incremental_eval", artifact_ref: "work/branch_a.py", branch: "work/branch_a.py", verdict: "invalid", refuted: true, hypothesis: "branch a failed", conclusion: "drift" }),
+    JSON.stringify({ entry_type: "task_need", id: "need-1-1", need_kind: "friction", scope: "engineering", summary: "stale need", iteration: 1 }),
+    JSON.stringify({ experiment_id: "loc-3-2", source: "local_agent", lever_class: "parallel", artifact_ref: "work/branch_a.py", verdict: "improved", refuted: false, hypothesis: "branch a tuned", conclusion: "faster" }),
+    JSON.stringify({ entry_type: "task_need", id: "need-3-1", need_kind: "friction", scope: "engineering", summary: "current need", iteration: 3 }),
+    JSON.stringify({ entry_type: "task_need", id: "need-3-2", need_kind: "friction", scope: "engineering", summary: "resolved need", iteration: 3 }),
+    JSON.stringify({ entry_type: "task_need", id: "need-3-3", need_kind: "noise", scope: "strategy", summary: "latest need", iteration: 3 }),
+    JSON.stringify({ experiment_id: "loc-3-3", source: "local_agent", verdict: "inconclusive", hypothesis: "resolved need experiment", resolved_need: "need-3-2" }),
+  ].join("\n") + "\n");
+  const stateFor = (target: string, parentCandidate?: string) => JSON.stringify({
+    iteration: 3,
+    workspace: workspaceRoot,
+    target_file: join(workspaceRoot, "work", target),
+    workspace_branches: [{ path: `work/${target}` }],
+    ...(parentCandidate ? { parent: { candidate: parentCandidate } } : {}),
+  });
+  writeFileSync(statePath, stateFor("branch_a.py"));
+  const card = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath, cacheDir });
+  assert.ok(card.length <= 850, `card exceeded budget: ${card.length}`);
+  assert.match(card, /reusable:/);
+  assert.match(card, /branch\/eval_branch \| source=work\/branch_a\.py \| exp=loc-3-2 \| v=2/);
+  assert.match(card, /branch\/recent_three/);
+  assert.match(card, /branch\/recent_two/);
+  assert.ok(!card.includes("recent_one"), "lower-priority unassociated ref should be dropped at the cap");
+  assert.ok(!card.includes("expired_branch"), "expired cache entries must not be shown");
+  assert.ok(!card.includes("VALUE_"), "card must show metadata only, not cached values");
+  assert.match(card, /refuted: \[loc-2-1@branch_a\.py\]/);
+
+  const summary = summarizeExperimentLedger({ ledgerPath, branchesDir: work, stateFilePath: statePath, cacheDir });
+  assert.equal(summary.local_count, 3);
+  assert.deepEqual(summary.agent_requests, [
+    { iteration: 3, summary: "current need", kind: "friction", scope: "engineering", id: "need-3-1" },
+    { iteration: 3, summary: "latest need", kind: "noise", scope: "strategy", id: "need-3-3" },
+  ]);
+  assert.equal(summary.refuted_directions[0]?.id, "loc-2-1");
+  assert.equal(summary.refuted_directions[0]?.branch, "work/branch_a.py");
+
+  const cacheSummary = summarizeDerivedCache(cacheDir);
+  assert.deepEqual(cacheSummary, {
+    namespaces: ["branch"],
+    total_entries: 4,
+    expired_entries: 1,
+    last_updated_at: "2026-12-23T00:00:09.000Z",
+  });
+
+  // Switching parent re-reads cache metadata from disk and restores the new branch's reusable ref.
+  putCache("eval_b", { source_artifact: "work/branch_b.py", version: 3 }, "2026-12-23T00:00:04.000Z", 3600, nowEpoch);
+  writeFileSync(statePath, stateFor("branch_b.py", join(workspaceRoot, "work", "branch_b.py")));
+  const cardAfterSwitch = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath, cacheDir });
+  assert.match(cardAfterSwitch, /branch\/eval_b \| source=work\/branch_b\.py/);
+  assert.ok(!cardAfterSwitch.includes("expired_branch"));
+});
+
 test("incomplete review persists review-continuation.json with evidence_refs/partial_findings, injects into next dossier, and clears on clean finish", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-cont-"));
   const workspaceRoot = join(root, "workspace");
@@ -2976,13 +3052,20 @@ test("Direction 2: reviewMode=unified runs single unbiased pass with objective_f
     task_demands: [{ kind: "plateau_capability_gap", scope: "engineering", urgent: true, fact: "should not route or show in unified mode" }],
     recent_score_deltas: [{ iter: 1, score: 10, abs_delta: null, rel_delta: null, eval_s: 2 }],
   }));
+  const branchesDir = join(workspaceRoot, "work");
+  mkdirSync(branchesDir, { recursive: true });
+  const ledgerPath = join(branchesDir, "experiment_ledger.jsonl");
+  writeFileSync(ledgerPath, JSON.stringify({
+    entry_type: "task_need", id: "need-1-1", need_kind: "friction", scope: "engineering",
+    summary: "unified dossier agent request", iteration: 1,
+  }) + "\n");
   const { tools, commands } = makeHost({
     root,
     workspaceRoot,
     evolutionEnabled: true,
     prime: [true, true, true, true],
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 1, maxRounds: 4 },
-    workspacePolicy: { workspaceRoot, stateFilePath, enableWorkTool: false, enablePythonTool: false },
+    workspacePolicy: { workspaceRoot, stateFilePath, experimentLedgerPath: ledgerPath, branchesDir, enableWorkTool: false, enablePythonTool: false },
   });
 
   // Publish a skill with no predicate so it enters a provisional trial window.
@@ -3019,6 +3102,8 @@ test("Direction 2: reviewMode=unified runs single unbiased pass with objective_f
   assert.equal(capturedDossier.reflect_track, "unified");
   assert.equal(capturedDossier.task_demands, undefined);
   assert.equal(capturedDossier.cross_track_alert, undefined);
+  assert.equal(capturedDossier.task_experiments?.agent_requests?.[0]?.summary, "unified dossier agent request");
+  assert.equal(capturedDossier.task_experiments?.agent_requests?.[0]?.id, "need-1-1");
   assert.ok(capturedTools.includes("python_probe"), "unified mode must expose python_probe alongside L1-L5 tools");
   // Fixed-structure objective_facts preserves zero counts verbatim.
   assert.equal(capturedDossier.objective_facts.process.repeated_tool_blocks, 0);

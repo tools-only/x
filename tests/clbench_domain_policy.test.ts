@@ -437,7 +437,7 @@ test("CL decision_facts and compact objective_facts expose feedback_grounding an
       on: (name: string, hook: any) => hooks.set(name, hook),
     } as any);
     const cached = await tools.get("python").execute("c1", {
-      code: "import harness_ctx as ctx\nctx.cache_put('state', 'latest', {'step': 1})",
+      code: "import harness_ctx as ctx, time\nctx.cache_put('state', 'latest', {'step': 1})\nctx.cache_put('state', 'stale', {'step': 0}, ttl_s=0.001)\ntime.sleep(0.01)",
     });
     assert.equal(cached.isError, false, cached.content[0].text);
     const a1 = await tools.get("submit_response").execute("a1", { action: { answer: 1 } });
@@ -469,6 +469,7 @@ test("CL decision_facts and compact objective_facts expose feedback_grounding an
     });
     assert.deepEqual(capturedDossier.decision_facts.cache_state.namespaces, ["state"]);
     assert.equal(capturedDossier.decision_facts.cache_state.total_entries, 1);
+    assert.equal(capturedDossier.decision_facts.cache_state.expired_entries, 1);
     assert.ok(typeof capturedDossier.decision_facts.cache_state.last_updated_at === "string");
 
     const compactText = buildCompactDossier({
@@ -494,7 +495,7 @@ test("CL decision_facts and compact objective_facts expose feedback_grounding an
       historyEvents: [],
       roleOf: () => undefined,
       feedbackGrounding: { scored_units: 0, rejected_or_error_units: 0, executed_unscored_units: 1 },
-      cacheState: { namespaces: ["state"], total_entries: 1, last_updated_at: "2026-12-23T00:00:00.000Z" },
+      cacheState: { namespaces: ["state"], total_entries: 1, expired_entries: 1, last_updated_at: "2026-12-23T00:00:00.000Z" },
       records: () => [],
       root,
     });
@@ -507,6 +508,7 @@ test("CL decision_facts and compact objective_facts expose feedback_grounding an
     assert.deepEqual(compact.objective_facts.cache_state, {
       namespaces: ["state"],
       total_entries: 1,
+      expired_entries: 1,
       last_updated_at: "2026-12-23T00:00:00.000Z",
     });
   } finally {
