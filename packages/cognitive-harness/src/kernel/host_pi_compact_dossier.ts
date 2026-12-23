@@ -76,6 +76,21 @@ export function buildComponentRegistry(input: {
     const versionNo = Number(version.version);
     versions.set(`${raw}@v${versionNo}`, version);
   }
+  const reportedFields = (ver: Record<string, any> | undefined): {
+    reported_ok_false?: number; reported_stage?: Record<string, number>;
+  } => {
+    const reportedOkFalse = Number(ver?.reported_ok_false ?? 0) || 0;
+    const stageCounts: Record<string, number> = {};
+    if (ver?.reported_stage && typeof ver.reported_stage === "object" && !Array.isArray(ver.reported_stage)) {
+      for (const [stage, count] of Object.entries(ver.reported_stage)) {
+        if (typeof count === "number" && Number.isFinite(count) && count > 0) stageCounts[stage] = count;
+      }
+    }
+    return {
+      ...(reportedOkFalse > 0 ? { reported_ok_false: reportedOkFalse } : {}),
+      ...(Object.keys(stageCounts).length ? { reported_stage: stageCounts } : {}),
+    };
+  };
   const attrById = new Map<string, ComponentAttribution>();
   for (const attr of input.attribution) attrById.set(attr.ref, attr);
   const seen = new Set<string>();
@@ -127,6 +142,7 @@ export function buildComponentRegistry(input: {
       ...(item.kind !== "memory" || invocations > 0 ? { invocations } : {}),
       ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
       errors,
+      ...reportedFields(ver),
       ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
       ...(bestDelta !== undefined ? { best_delta: bestDelta } : {}),
       ...(relBestDelta !== undefined ? { rel_best_delta: relBestDelta } : {}),
@@ -143,7 +159,7 @@ export function buildComponentRegistry(input: {
       // Retired historical versions only take space in the first package when they carry activity/errors.
       const attr = attrById.get(id);
       const ver = versions.get(id);
-      if (!anyActivity(attr) && !(ver?.task_invocation_errors > 0)) continue;
+      if (!anyActivity(attr) && !(ver?.task_invocation_errors > 0) && !reportedFields(ver).reported_ok_false) continue;
     }
     seen.add(id);
     components.push(build(item));
@@ -181,6 +197,7 @@ export function buildComponentRegistry(input: {
       ...(kind !== "memory" || invocations > 0 ? { invocations } : {}),
       ...(invocations > 0 || actionProducing > 0 ? { action_producing: actionProducing } : {}),
       errors,
+      ...reportedFields(ver),
       ...(scoreDelta !== undefined ? { score_delta: scoreDelta } : {}),
       ...(bestDelta !== undefined ? { best_delta: bestDelta } : {}),
       ...(relBestDelta !== undefined ? { rel_best_delta: relBestDelta } : {}),

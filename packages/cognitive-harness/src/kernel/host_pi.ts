@@ -452,11 +452,47 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Distinguishes several workflow preparations inside one unit by call identity, not by recency.
   let workflowCallsThisUnit = 0;
   const componentKinds = Type.Union([Type.Literal("memory"), Type.Literal("skill"), Type.Literal("prompt"), Type.Literal("subagent"), Type.Literal("tool"), Type.Literal("orchestration")]);
-  const result = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details: {}, isError });
+  const result = (value: unknown, isError = false, details: Record<string, unknown> = {}) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }], details, isError });
   /** A rejection about how a request was spelled or enveloped, not about what it meant:
    *  ADAPT does not pay a thinking round for these (see runEvolutionSession formatGraceRounds). */
   const formatRejection = (value: unknown) => ({ ...result(value, true), format_error: true });
   const mounted = new Set<string>();
+  const mountedDescriptions = new Map<string, string>();
+  const boundToolSamples = new Map<string, { version: number; example: string }>();
+  const conciseJson = (value: unknown, limit: number): string => {
+    let text: string;
+    try { text = JSON.stringify(value); } catch { text = String(value); }
+    if (text === undefined) text = String(value);
+    return text.length > limit ? `${text.slice(0, Math.max(0, limit - 3))}...` : text;
+  };
+  const boundToolDocstring = (body: string, name: string): string | undefined => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = body.match(new RegExp(
+      `def[ \\t]+${escaped}[ \\t]*\\([^\\n]*\\)[ \\t]*:[ \\t\\r\\n]*(?:[rRuUbBfF]{0,2})(?:\"\"\"([\\s\\S]*?)\"\"\"|'''([\\s\\S]*?)''')`));
+    if (!match) return undefined;
+    const compact = (match[1] ?? match[2] ?? "").trim().split(/\r?\n/).map(line => line.trim())
+      .filter(Boolean).join(" ");
+    if (!compact) return undefined;
+    return compact.length > 240 ? `${compact.slice(0, 237)}...` : compact;
+  };
+  const reportedFieldsFromValue = (value: unknown): { reported_ok?: boolean; reported_stage?: string } => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const record = value as Record<string, unknown>;
+    const stage = typeof record.stage === "string" ? record.stage.trim().slice(0, 64) : "";
+    return {
+      ...(typeof record.ok === "boolean" ? { reported_ok: record.ok } : {}),
+      ...(stage ? { reported_stage: stage } : {}),
+    };
+  };
+  const boundedReportedFields = (details: unknown): { reported_ok?: boolean; reported_stage?: string } => {
+    if (!details || typeof details !== "object" || Array.isArray(details)) return {};
+    const record = details as Record<string, unknown>;
+    const stage = typeof record.reported_stage === "string" ? record.reported_stage.trim().slice(0, 64) : "";
+    return {
+      ...(typeof record.reported_ok === "boolean" ? { reported_ok: record.reported_ok } : {}),
+      ...(stage ? { reported_stage: stage } : {}),
+    };
+  };
   const exportToolsDir = workspacePolicy?.exportToolsDir ? resolve(workspacePolicy.exportToolsDir) : undefined;
   const exportToolUseLogPath = exportToolsDir
     ? (workspacePolicy?.branchesDir
@@ -1412,6 +1448,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const archivedSpill = archiveBashSpillIfPresent(event.toolCallId, event.toolName, toolText(event.result));
     recordProcess({ type: "tool", tool: event.toolName, call_id: event.toolCallId,
       args: started?.args, result: event.result, ok: toolOk,
+      ...boundedReportedFields(event.result?.details),
       component_version: started?.version,
       elapsed_ms: started ? Math.max(0, endedAt - started.started) : null,
       start_ms: started?.started ?? null, end_ms: started ? endedAt : null,
@@ -2708,11 +2745,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const mountTool = (name: string) => {
     const current = components.current("tool", name);
     if (roleOf(current ?? {}) === "library") return;
-    if (mounted.has(name)) return;
+    const base = `Agent-authored Python tool ${name}(args). Takes one JSON object and returns a JSON-compatible value.`;
+    const doc = current?.body ? boundToolDocstring(current.body, name) : undefined;
+    const sampleEntry = current ? boundToolSamples.get(name) : undefined;
+    const sample = sampleEntry && current && sampleEntry.version === current.version ? sampleEntry.example : undefined;
+    const description = doc ? `${base} Docstring: ${doc}` : sample ? `${base} Example: ${sample}` : base;
+    if (mounted.has(name) && mountedDescriptions.get(name) === description) return;
     mounted.add(name);
+    mountedDescriptions.set(name, description);
     pi.registerTool({
       name, label: name, executionMode: "sequential",
-      description: `Agent-authored Python tool ${name}(args). Takes one JSON object and returns a JSON-compatible value.`,
+      description,
       parameters: Type.Object({ args: Type.Record(Type.String(), Type.Any()) }),
       async execute(_id, args, signal) {
         let item: ReturnType<typeof components.current> | undefined;
@@ -2726,10 +2769,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
               async () => ({ error: "bound tools cannot call the host" }), signal)).result);
           if (boundResult.error) throw new Error(boundResult.error);
+          const reported = reportedFieldsFromValue(boundResult.value);
           components.recordInvocation("tool", name, cycle, cycle, { ok: true, action_producing: !isAdaptActive() });
-          recordBoundUse(item, true);
+          recordBoundUse(item, true, reported);
+          if (reported.reported_ok !== false && item) {
+            boundToolSamples.set(name, { version: item.version,
+              example: `${name}(${conciseJson({ args: args.args }, 120)}) -> ${conciseJson(boundResult.value, 120)}` });
+            mountTool(name);
+          }
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
-          return result(boundResult.value);
+          return result(boundResult.value, false, reported);
         } catch (error) {
           components.recordInvocation("tool", name, cycle, cycle, { ok: false, witness: String(error).slice(0, 300) });
           recordBoundUse(item, false, { error: String(error).slice(0, 300) });

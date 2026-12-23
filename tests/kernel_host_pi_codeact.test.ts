@@ -1203,6 +1203,92 @@ test("bound_use recorded for direct mounted tool calls and automatic sensor role
   assert.ok((sensorRow!.used ?? 0) >= 1, `sensor_probe must show used>=1: ${JSON.stringify(sensorRow)}`);
 });
 
+test("bound tool reported result is outcome evidence, not an invocation failure, and the next call learns a successful sample", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-tool-reported-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({ root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    dossierMode: "compact_dual_track",
+    defaultEvolution: { mode: "on_events", onEvents: ["no_progress"], minNoProgressStreak: 2, noProgressCooldown: 1, milestoneEveryN: 1, strategyEveryN: 0, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true },
+  });
+  writeInput(root, 1, { target: "x.py" });
+  await host.commands.get("_cognitive_sync").handler("1");
+  const reflect = host.tools.get("reflect_component");
+  const body = 'def preflight_probe(args):\n'
+    + '    if args.get("empty"):\n'
+    + '        return {"ok": False, "stage": "empty_source"}\n'
+    + '    return {"ok": True, "stage": "compile", "value": args.get("value")}\n';
+  const def = await reflect.execute("t1", { op: "define", kind: "tool", name: "preflight_probe", layer: "L3",
+    body, summary: "preflight probe" });
+  assert.equal(Boolean(def.isError), false, JSON.stringify(def));
+  assert.doesNotMatch(host.tools.get("preflight_probe").description, /Example:/);
+  const run = async (id: string, args: Record<string, unknown>) => {
+    host.hooks.get("tool_execution_start")?.({ toolCallId: id, toolName: "preflight_probe", args: { args } });
+    const outcome = await host.tools.get("preflight_probe").execute(id, { args });
+    host.hooks.get("tool_execution_end")?.({ toolCallId: id, toolName: "preflight_probe", args: { args }, result: outcome, isError: Boolean(outcome.isError) });
+    return outcome;
+  };
+  const reportedFailure = await run("r1", { empty: true });
+  assert.equal(Boolean(reportedFailure.isError), false, JSON.stringify(reportedFailure));
+  assert.deepEqual(reportedFailure.details, { reported_ok: false, reported_stage: "empty_source" });
+  assert.doesNotMatch(host.tools.get("preflight_probe").description, /Example:/,
+    "a reported_ok=false result is not a successful call sample");
+  const reportedSuccess = await run("r2", { value: 7 });
+  assert.equal(Boolean(reportedSuccess.isError), false, JSON.stringify(reportedSuccess));
+  assert.deepEqual(reportedSuccess.details, { reported_ok: true, reported_stage: "compile" });
+  assert.match(host.tools.get("preflight_probe").description,
+    /Example: preflight_probe\(\{"args":\{"value":7\}\}\) -> \{"ok":true,"stage":"compile","value":7\}/);
+
+  const boundUses = readFileSync(join(root, "events.jsonl"), "utf8").trim().split(/\r?\n/).filter(Boolean)
+    .map((line: string) => JSON.parse(line)).filter((event: any) => event.kind === "bound_use"
+      && event.payload.component?.name === "preflight_probe");
+  assert.equal(boundUses.length, 2);
+  assert.equal(boundUses[0].payload.ok, true);
+  assert.equal(boundUses[0].payload.reported_ok, false);
+  assert.equal(boundUses[0].payload.reported_stage, "empty_source");
+  assert.equal(boundUses[1].payload.reported_ok, true);
+  assert.equal(boundUses[1].payload.reported_stage, "compile");
+  const processTools = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split(/\r?\n/).filter(Boolean)
+    .map((line: string) => JSON.parse(line)).filter((event: any) => event.type === "tool" && event.tool === "preflight_probe");
+  assert.equal(processTools.length, 2);
+  assert.equal(processTools[0].ok, true);
+  assert.equal(processTools[0].reported_ok, false);
+  assert.equal(processTools[0].reported_stage, "empty_source");
+
+  const seqIn = 2, seqRc = 3;
+  writeInput(root, seqIn, { target: "x.py" });
+  await host.commands.get("_cognitive_sync").handler(String(seqIn));
+  const sub = await host.tools.get("submit_candidate").execute("s-reported", { action: { answer: "x" } });
+  assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+  writeReceipt(root, seqRc, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler(String(seqRc));
+
+  const dossiers: Array<{ track: string; text: string }> = [];
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const text = req.messages?.[0]?.content?.[0]?.text ?? "{}";
+        dossiers.push({ track: JSON.parse(text).reflect_track, text });
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin-reported", name: "finish_evolution", arguments: { decision: "no_change", note: "reported outcome coverage" } },
+        ] }) };
+      },
+    },
+  });
+  assert.equal(dossiers.length, 1, JSON.stringify(dossiers.map(d => d.track)));
+  const dossier = JSON.parse(dossiers[0].text);
+  const row = ((dossier.components ?? []) as Array<Record<string, any>>)
+    .find(item => String(item.id).includes("tool/preflight_probe@"));
+  assert.ok(row, `preflight_probe missing from dossier components: ${JSON.stringify(dossier.components)}`);
+  assert.equal(row!.invocations, 2);
+  assert.equal(row!.errors, 0);
+  assert.equal(row!.reported_ok_false, 1);
+  assert.deepEqual(row!.reported_stage, { empty_source: 1, compile: 1 });
+  assert.notEqual(row!.lifecycle_flag, "failing");
+});
+
 test("cross-track alert shows one factual line from the other layer and nothing otherwise", async () => {
   const { crossTrackAlert } = await import("../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts");
   // Strategy pass: engineering trouble is the only thing it can see.
@@ -1899,15 +1985,21 @@ test("Slice 6: buildComponentRegistry emits funnel fields and lifecycle_flag wit
       { kind: "skill", name: "unused_skill", version: 1, summary: "prose", status: "active" },
       { kind: "orchestration", name: "idle_ctrl", version: 1, summary: "ctrl", status: "active" },
       { kind: "tool", name: "broken_tool", version: 1, summary: "tool", status: "active" },
+      { kind: "tool", name: "reported_tool", version: 1, summary: "tool", status: "active" },
       { kind: "memory", name: "fact_mem", version: 1, summary: "mem", status: "active" },
     ],
     attribution: [
       { ref: "skill/unused_skill@v1", shown: 3, used_explicit: 2, used_automatic: 0, reads: 2, invocations: 0, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 1, score_last: 1, score_delta: 0, elapsed_ms: 10 },
       { ref: "orchestration/idle_ctrl@v1", shown: 2, used_explicit: 0, used_automatic: 2, reads: 0, invocations: 2, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 1, score_last: 1, score_delta: 0, elapsed_ms: 10 },
       { ref: "tool/broken_tool@v1", shown: 1, used_explicit: 0, used_automatic: 0, reads: 0, invocations: 0, action_producing: 0, outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null, elapsed_ms: null },
+      { ref: "tool/reported_tool@v1", shown: 1, used_explicit: 0, used_automatic: 46, reads: 0, invocations: 46, action_producing: 46, outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null, elapsed_ms: null },
       { ref: "memory/fact_mem@v1", shown: 4, used_explicit: 3, used_automatic: 0, reads: 3, invocations: 0, action_producing: 0, outcomes_after: 2, valid_after: 2, baseline_score: 1, score_first: 2, score_last: 2, score_delta: 1, elapsed_ms: 10 },
     ],
-    componentVersions: [{ component: "tool/broken_tool", version: 1, task_invocation_errors: 2 }],
+    componentVersions: [
+      { component: "tool/broken_tool", version: 1, task_invocation_errors: 2 },
+      { component: "tool/reported_tool", version: 1, task_invocation_errors: 0, reported_ok_false: 27,
+        reported_stage: { empty_source: 23, compile: 4 } },
+    ],
     roleOf: () => undefined,
   });
   const byId = new Map(components.map(c => [String(c.id), c]));
@@ -1916,6 +2008,11 @@ test("Slice 6: buildComponentRegistry emits funnel fields and lifecycle_flag wit
   assert.equal(byId.get("skill/unused_skill@v1")?.invocations, 0);
   assert.equal(byId.get("orchestration/idle_ctrl@v1")?.lifecycle_flag, "no_action_effect");
   assert.equal(byId.get("tool/broken_tool@v1")?.lifecycle_flag, "failing");
+  assert.equal(byId.get("tool/broken_tool@v1")?.reported_ok_false, undefined);
+  assert.equal(byId.get("tool/reported_tool@v1")?.errors, 0);
+  assert.equal(byId.get("tool/reported_tool@v1")?.reported_ok_false, 27);
+  assert.deepEqual(byId.get("tool/reported_tool@v1")?.reported_stage, { empty_source: 23, compile: 4 });
+  assert.equal(byId.get("tool/reported_tool@v1")?.lifecycle_flag, undefined);
   assert.equal(byId.get("memory/fact_mem@v1")?.lifecycle_flag, undefined);
   assert.equal(byId.get("memory/fact_mem@v1")?.score_delta, 1);
 });

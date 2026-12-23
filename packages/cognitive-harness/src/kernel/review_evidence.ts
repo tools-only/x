@@ -32,6 +32,7 @@ export function reviewEvidence(events: Evidence[], checks: Evidence[], reviews: 
     component: string; version: number; publication_sequence: number | null; operation?: string;
     last_change_sequence?: number; last_task_invocation?: { sequence: number; ok: boolean };
     task_exposures: number; task_reads: number; task_invocations: number; task_invocation_errors: number;
+    reported_ok_false: number; reported_stage: Record<string, number>;
     checks: Array<{ sequence: number; status: string; source?: string }>; semantic_effect: "unverified";
   }>();
   for (const event of [...visibleEvents, ...visibleChecks]) {
@@ -42,7 +43,7 @@ export function reviewEvidence(events: Evidence[], checks: Evidence[], reviews: 
     if (!component || !Number.isSafeInteger(version)) continue;
     const key = `${component}@${version}`;
     const entry: NonNullable<ReturnType<typeof versions.get>> = versions.get(key) ?? { component, version, publication_sequence: null, task_exposures: 0, task_reads: 0,
-      task_invocations: 0, task_invocation_errors: 0, checks: [], semantic_effect: "unverified" };
+      task_invocations: 0, task_invocation_errors: 0, reported_ok_false: 0, reported_stage: {}, checks: [], semantic_effect: "unverified" };
     if (event.type === "component_change") {
       entry.publication_sequence ??= event.sequence;
       entry.operation = event.op;
@@ -53,6 +54,12 @@ export function reviewEvidence(events: Evidence[], checks: Evidence[], reviews: 
     if (isCall) {
       entry.task_invocations++;
       if (event.ok === false) entry.task_invocation_errors++;
+      // Reported outcome is an objective fact from the tool's JSON value, not an invocation failure.
+      if (event.reported_ok === false) entry.reported_ok_false++;
+      if (typeof event.reported_stage === "string" && event.reported_stage.trim()) {
+        const stage = event.reported_stage.trim().slice(0, 64);
+        entry.reported_stage[stage] = (entry.reported_stage[stage] ?? 0) + 1;
+      }
       if (typeof event.ok === "boolean") entry.last_task_invocation = { sequence: event.sequence, ok: event.ok };
     }
     if (typeof event.status === "string") entry.checks.push({ sequence: event.sequence, status: event.status, source: event.source });

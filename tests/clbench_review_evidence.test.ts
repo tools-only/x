@@ -23,6 +23,21 @@ test("version evidence keeps publication, task adoption and author checks separa
   assert.ok(legacy.component_versions.every(entry => entry.check_count === 0));
 });
 
+test("reported tool outcomes stay separate from invocation failures and stage counts", () => {
+  const summary = reviewEvidence([
+    { sequence: 1, actor: "task", type: "tool", tool: "preflight", component_version: 1, ok: true, reported_ok: false, reported_stage: "empty_source" },
+    { sequence: 2, actor: "task", type: "tool", tool: "preflight", component_version: 1, ok: true, reported_ok: false, reported_stage: " compile " },
+    { sequence: 3, actor: "task", type: "tool", tool: "preflight", component_version: 1, ok: true, reported_ok: true, reported_stage: "empty_source" },
+    { sequence: 4, actor: "task", type: "tool", tool: "preflight", component_version: 1, ok: false },
+  ], [], [], [], 4);
+  const version = summary.component_versions[0];
+  assert.equal(version.task_invocations, 4);
+  assert.equal(version.task_invocation_errors, 1);
+  assert.equal(version.reported_ok_false, 2);
+  assert.deepEqual(version.reported_stage, { empty_source: 2, compile: 1 });
+  assert.equal(version.last_task_invocation?.ok, false);
+});
+
 test("resource accounting retains missing usage and separates TASK from ADAPT", () => {
   const summary = reviewEvidence([
     { sequence: 1, actor: "task", type: "usage", usage: { input: 10, output: 2, cacheRead: 3 } },
