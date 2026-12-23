@@ -2,6 +2,33 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { projectServeHistory as projectFrontierHistory, type ServeMessage as FrontierMessage } from "../packages/cognitive-harness/src/kernel/reasoning_projection.ts";
 
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
+
+test("Frontier reviewBrief forwards recorded structure facts without host demands", () => {
+  const root = mkdtempSync(join(tmpdir(), "frontier-structure-"));
+  const stateFile = join(root, "state.json");
+  writeFileSync(stateFile, JSON.stringify({
+    task_demands: ["host diagnosis"],
+    trajectory_rows: [
+      { iter: 1, change_kind: "initial", structure_delta_summary: "initial" },
+      { iter: 2, change_kind: "structural_edit", structure_delta_summary: "added symbol" },
+      { iter: 3, change_kind: "body_edit", structure_delta_summary: "changed body" },
+    ],
+  }));
+  const adapter = new FrontierPiAdapter({ state_file: stateFile } as ConstructorParameters<typeof FrontierPiAdapter>[0]);
+  const brief = adapter.reviewBrief("unified");
+  assert.equal("task_demands" in brief, false);
+  assert.deepEqual((brief.search_topology as any).structure_counts, { initial: 1, structural_edit: 1, body_edit: 1 });
+  assert.deepEqual((brief.search_topology as any).recent_structure, [
+    { iter: 1, kind: "initial", delta: "initial" },
+    { iter: 2, kind: "structural_edit", delta: "added symbol" },
+    { iter: 3, kind: "body_edit", delta: "changed body" },
+  ]);
+});
+
 test("valid cycles batch-project plaintext while preserving canonical, recent and failed work", () => {
   const history: FrontierMessage[] = [];
   for (let index = 0; index < 5; index++) {

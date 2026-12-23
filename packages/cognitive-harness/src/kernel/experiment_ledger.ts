@@ -88,7 +88,7 @@ export type LocalTrendSummary = {
 export type ExperimentLedgerSummary = {
   local_count: number;
   active_branches: Array<{ path: string; last_verdict?: string; last_conclusion?: string; local_trend?: LocalTrendSummary; seconds?: number | null }>;
-  recent_local: Array<{ id?: string; verdict: string; lever_class?: string; hypothesis: string; conclusion?: string }>;
+  recent_local: Array<{ id?: string; verdict: string; lever_class?: string; hypothesis: string; conclusion?: string; next_step?: string }>;
   refuted_directions: Array<{ hypothesis: string; lever_class?: string; conclusion?: string; id?: string; branch?: string }>;
   draft_backups: DraftBackupSummary[];
   agent_requests?: AgentRequestSummary[];
@@ -530,7 +530,9 @@ function selectReusableCacheEntries(
 
 function reusableCacheLine(entry: DerivedCacheEntry): string {
   const prov = entry.provenance;
-  const parts = [`${clip(entry.ns, 16)}/${clip(entry.key, 30)}`];
+  // The reference itself must be lossless: cache_get(ns, key) cannot resolve a clipped hash.
+  // Metadata can be shortened, and the caller can use cache_list(ns) for other entries.
+  const parts = [`${entry.ns}/${entry.key}`];
   if (typeof prov.source_artifact === "string" && prov.source_artifact.trim()) {
     parts.push(`source=${clip(prov.source_artifact, 28)}`);
   }
@@ -541,7 +543,7 @@ function reusableCacheLine(entry: DerivedCacheEntry): string {
   if (version !== undefined && version !== null && String(version).trim()) {
     parts.push(`v=${clip(version, 12)}`);
   }
-  return `- ${clip(parts.join(" | "), 112)}`;
+  return `- ${parts.join(" | ")}`;
 }
 
 export function summarizeExperimentLedger(options: ExperimentLedgerOptions): ExperimentLedgerSummary {
@@ -570,6 +572,7 @@ export function summarizeExperimentLedger(options: ExperimentLedgerOptions): Exp
       ...(row.lever_class ? { lever_class: clip(row.lever_class, 32) } : {}),
       hypothesis: clip(row.hypothesis, 80),
       ...(row.conclusion ? { conclusion: clip(row.conclusion, 72) } : {}),
+      ...(row.next_step ? { next_step: clip(row.next_step, 100) } : {}),
     })),
     refuted_directions: refuted,
     draft_backups: drafts,
@@ -601,6 +604,8 @@ export function renderExperimentStateCard(options: ExperimentLedgerOptions): str
   const cacheDir = resolveCacheDir(options, snap);
   const cacheEntries = cacheDir ? readDerivedCacheEntries(cacheDir) : [];
   const reusable = selectReusableCacheEntries(cacheEntries, snap, options, rows);
+  const agentRequests = activeAgentRequests(rawRows, snap);
+  const pendingNextStep = [...rows].reverse().find(row => typeof row.next_step === "string" && row.next_step.trim())?.next_step;
 
   const triedLevers: string[] = [];
   for (const row of rows) {
@@ -621,7 +626,7 @@ export function renderExperimentStateCard(options: ExperimentLedgerOptions): str
   const solutions = Array.isArray(snap.solutions) ? snap.solutions : [];
   const hasRadar = snap.radar_frontier !== null && typeof snap.radar_frontier === "object"
     && Object.keys(snap.radar_frontier).length > 0 && solutions.length > 0;
-  if (rows.length === 0 && branches.length === 0 && drafts.length === 0 && !plateauActive && !hasRadar && reusable.length === 0) {
+  if (rows.length === 0 && branches.length === 0 && drafts.length === 0 && !plateauActive && !hasRadar && reusable.length === 0 && agentRequests.length === 0) {
     const empty = "[Experiment State] empty; use `import harness_ctx as ctx` (ctx.state(), ctx.log_experiment(...), ctx.branches(), ctx.plateau_view()) and keep multi-step rewrites in ./work/.";
     return empty.length <= maxChars ? empty : empty.slice(0, maxChars);
   }
@@ -659,9 +664,28 @@ export function renderExperimentStateCard(options: ExperimentLedgerOptions): str
       lines.push(`exp: [${verdict}${lc}] ${hyp}${conc}`);
     }
   }
+  if (pendingNextStep) lines.push(`next_step: ${clip(pendingNextStep, 110)}`);
+  for (const need of agentRequests) {
+    lines.push(`agent_need${need.id ? `(${clip(need.id, 30)})` : ""}: ${clip(need.summary, 85)}`);
+  }
   if (reusable.length > 0) {
-    lines.push("reusable:");
-    for (const entry of reusable) lines.push(reusableCacheLine(entry));
+    let refsShown = 0;
+    for (const entry of reusable) {
+      const ref = `${entry.ns}/${entry.key}`;
+      const line = reusableCacheLine(entry);
+      // Reserve room for the whole reference before adding optional metadata.
+      const capacity = maxChars - lines.join("\n").length - (refsShown ? 1 : "\nreusable:".length) - 1
+        - (plateauActive ? buildPlateauLine().length + 1 : 0);
+      if (line.length <= capacity) {
+        if (!refsShown) lines.push("reusable:");
+        lines.push(line);
+        refsShown++;
+      } else if (ref.length + 2 <= capacity) {
+        if (!refsShown) lines.push("reusable:");
+        lines.push(`- ${ref}`);
+        refsShown++;
+      } else break;
+    }
   }
   if (refuted.length > 0) {
     const refText = refuted.map(item => {
@@ -670,17 +694,30 @@ export function renderExperimentStateCard(options: ExperimentLedgerOptions): str
         : "";
       return `${tag}${clip(item.hypothesis, 40)}`;
     }).join("; ");
-    lines.push(`refuted: ${clip(refText, 160)}`);
+    const refLine = `refuted: ${clip(refText, 160)}`;
+    if (lines.join("\n").length + refLine.length + 1 + (plateauActive ? buildPlateauLine().length + 1 : 0) <= maxChars) lines.push(refLine);
   }
   const plateauLine = plateauActive ? buildPlateauLine() : undefined;
-  if (plateauLine) {
-    const body = lines.join("\n");
-    const bodyBudget = maxChars - plateauLine.length - 1;
-    if (body.length <= bodyBudget) return `${body}\n${plateauLine}`;
-    if (bodyBudget <= 0) return plateauLine.length <= maxChars ? plateauLine : `${plateauLine.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
-    return `${body.slice(0, Math.max(0, bodyBudget - 3)).trimEnd()}...\n${plateauLine}`;
+  const bodyBudget = maxChars - (plateauLine ? plateauLine.length + 1 : 0);
+  if (bodyBudget <= 0) return plateauLine ? clip(plateauLine, maxChars) : "";
+  // Select whole lines so no cache reference or Agent-authored continuation is cut mid-value.
+  // Preserve display order after reserving space for the most actionable existing facts.
+  const selected = new Set<number>();
+  let used = 0;
+  const priority = [0, ...lines.map((_, i) => i).filter(i => i > 0 &&
+    (lines[i].startsWith("next_step:") || lines[i].startsWith("agent_need"))),
+    ...lines.map((_, i) => i).filter(i => i > 0 && lines[i].startsWith("- ")),
+    ...lines.map((_, i) => i).filter(i => i > 0 && lines[i] !== "reusable:")];
+  for (const i of priority) {
+    if (selected.has(i)) continue;
+    const refHeader = lines[i].startsWith("- ") ? lines.indexOf("reusable:") : -1;
+    const needsHeader = refHeader >= 0 && !selected.has(refHeader);
+    const cost = lines[i].length + (selected.size ? 1 : 0) + (needsHeader ? lines[refHeader].length + 1 : 0);
+    if (used + cost > bodyBudget) continue;
+    if (needsHeader) selected.add(refHeader);
+    selected.add(i);
+    used += cost;
   }
-  const joined = lines.join("\n");
-  if (joined.length <= maxChars) return joined;
-  return `${joined.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+  const body = lines.filter((_, i) => selected.has(i)).join("\n");
+  return plateauLine ? `${body}\n${plateauLine}` : body;
 }

@@ -2103,11 +2103,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         maxToolCallsPerUnit, effectiveMaxToolCalls: () => effectiveMaxToolCalls(),
         localOkOfficialFailedCount,
         workspacePolicy, workspaceRoot: wsRoot, listWorkspaceFiles,
-        experimentLedger: (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir)
+        experimentLedger: (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir || existsSync(resolve(root, "work", "experiment_ledger.jsonl")))
           ? summarizeExperimentLedger({
-            ledgerPath: workspacePolicy.experimentLedgerPath,
-            branchesDir: workspacePolicy.branchesDir,
-            stateFilePath: workspacePolicy.stateFilePath,
+            ledgerPath: workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl"),
+            branchesDir: workspacePolicy?.branchesDir ?? resolve(root, "work"),
+            stateFilePath: workspacePolicy?.stateFilePath,
             cacheDir: harnessCacheDir,
           })
           : undefined,
@@ -4394,7 +4394,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (role && change.kind !== "tool") parts.push(`role=${role}`);
       return `${change.kind}/${change.name}@v${change.version}[${parts.join(", ")}]${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`;
     };
-    const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0)
+    const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
       ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
         latestAdapt.note ? `note=${latestAdapt.note.slice(0, 240)}` : "",
         ...adaptChanges.map(handoffChangeLabel),
@@ -4461,11 +4461,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const experimentStateBlock = (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir)
+    const experimentStateBlock = (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir || existsSync(resolve(root, "work", "experiment_ledger.jsonl")))
       ? renderExperimentStateCard({
-        ledgerPath: workspacePolicy.experimentLedgerPath,
-        branchesDir: workspacePolicy.branchesDir,
-        stateFilePath: workspacePolicy.stateFilePath,
+        ledgerPath: workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl"),
+        branchesDir: workspacePolicy?.branchesDir ?? resolve(root, "work"),
+        stateFilePath: workspacePolicy?.stateFilePath,
         cacheDir: harnessCacheDir,
       })
       : "";

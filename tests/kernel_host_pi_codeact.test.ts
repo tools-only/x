@@ -915,6 +915,8 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
           ],
           branches_explored: 3, recent_4_outcomes: [{ iter: 24, valid: true, score: 0.73 }],
           early_vs_late_gain: { early: 0.08, late: 0.05 }, workspace_draft_differs_from_best: true,
+          structure_counts: { structural_edit: 2, body_edit: 1 },
+          recent_structure: [{ iter: 24, kind: "structural_edit", delta: "one function added" }],
         },
         control_valid_domains: {
           parentSelection: ["best", "diverse", "root", "keep_draft", "latest", "abcd0023", "abcd0011"],
@@ -965,6 +967,9 @@ test("compact_dual_track strategy dossier: reviewBrief wiring, ledger folding, c
     `early gain must be non-zero when early valid scores improve: ${JSON.stringify(json.search_topology.early_vs_late_gain)}`);
   assert.equal(json.search_topology.branches_explored, 3);
   assert.equal(json.search_topology.workspace_draft_differs_from_best, true);
+  assert.deepEqual(json.search_topology.structure_counts, { structural_edit: 2, body_edit: 1 });
+  assert.deepEqual(json.search_topology.recent_structure, [{ iter: 24, kind: "structural_edit", delta: "one function added" }]);
+  assert.equal("task_demands" in json, false);
   assert.ok(json.control_surface.valid_domains.parentSelection.includes("abcd0023"));
   assert.equal("unit_friction" in json, false);
 });
@@ -1868,6 +1873,46 @@ test("renderExperimentStateCard reuses prioritized derived cache refs and summar
   const cardAfterSwitch = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath, cacheDir });
   assert.match(cardAfterSwitch, /branch\/eval_b \| source=work\/branch_b\.py/);
   assert.ok(!cardAfterSwitch.includes("expired_branch"));
+});
+
+test("host reads the default run ledger without workspace policy and exposes a no-change ADAPT note", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-default-ledger-"));
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(work, "experiment_ledger.jsonl"), JSON.stringify({
+    experiment_id: "loc-1", hypothesis: "reuse previous work", next_step: "read the saved branch", verdict: "inconclusive",
+  }) + "\n");
+  writeFileSync(join(root, "evolution-latest.json"), JSON.stringify({ sequence: 2, decision: "no_change", note: "No change was warranted" }));
+  const { hooks } = makeHost({ root });
+  const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.match(prompt, /next_step: read the saved branch/);
+  assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=No change was warranted/);
+});
+
+test("Experiment State retains complete cache keys and agent continuity within its cap", async () => {
+  const { renderExperimentStateCard, summarizeExperimentLedger } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const root = mkdtempSync(join(tmpdir(), "codeact-continuity-"));
+  const work = join(root, "work");
+  const nsDir = join(root, ".harness_cache", "results");
+  mkdirSync(work, { recursive: true });
+  mkdirSync(nsDir, { recursive: true });
+  const ledgerPath = join(work, "experiment_ledger.jsonl");
+  const key = "0123456789abcdef".repeat(4);
+  writeFileSync(join(nsDir, `${key}.json`), JSON.stringify({
+    ns: "results", key, value: { private_content: "DO_NOT_INLINE" }, meta: {}, scope: "run",
+    provenance: {}, updated_at: new Date().toISOString(), updated_epoch: Date.now() / 1000, ttl_s: 3600,
+  }));
+  writeFileSync(ledgerPath, [
+    JSON.stringify({ experiment_id: "loc-1", verdict: "inconclusive", hypothesis: "try a variant", next_step: "compare the saved candidate" }),
+    JSON.stringify({ entry_type: "task_need", id: "need-1", iteration: 1, summary: "Agent-authored unresolved friction" }),
+  ].join("\n") + "\n");
+  const card = renderExperimentStateCard({ ledgerPath, branchesDir: work, cacheDir: join(root, ".harness_cache") });
+  assert.ok(card.length <= 850);
+  assert.match(card, /next_step: compare the saved candidate/);
+  assert.match(card, /agent_need\(need-1\): Agent-authored unresolved friction/);
+  assert.ok(card.includes(`results/${key}`), "reference must be usable with cache_get, never a clipped key");
+  assert.ok(!card.includes("DO_NOT_INLINE"));
+  assert.equal(summarizeExperimentLedger({ ledgerPath }).recent_local[0]?.next_step, "compare the saved candidate");
 });
 
 test("incomplete review persists review-continuation.json with evidence_refs/partial_findings, injects into next dossier, and clears on clean finish", async () => {

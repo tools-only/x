@@ -342,6 +342,17 @@ export class FrontierPiAdapter implements DomainAdapter {
       : [];
     const radar = state.radar_frontier && typeof state.radar_frontier === "object" ? state.radar_frontier as Record<string, any> : {};
     const editMix = state.edit_mix && typeof state.edit_mix === "object" ? state.edit_mix : undefined;
+    // Count the already-recorded structure deltas without assigning a direction or selecting a parent.
+    const structureCounts: Record<string, number> = {};
+    for (const row of rows) {
+      if (typeof row.change_kind === "string" && row.change_kind) {
+        structureCounts[row.change_kind] = (structureCounts[row.change_kind] ?? 0) + 1;
+      }
+    }
+    const recentStructure = rows.slice(-4).filter(row => row.change_kind).map(row => ({
+      iter: row.iter, kind: row.change_kind,
+      ...(row.structure_delta_summary ? { delta: String(row.structure_delta_summary).slice(0, 80) } : {}),
+    }));
     const recentEvalBudget = rows
       .filter(row => typeof row.eval_budget_pct === "number")
       .slice(-4)
@@ -374,6 +385,7 @@ export class FrontierPiAdapter implements DomainAdapter {
       ...(state.plateau_keep_draft_released ? { plateau_keep_draft_released: true } : {}),
       ...(state.plateau_suppressed_by ? { plateau_suppressed_by: state.plateau_suppressed_by } : {}),
       ...(editMix ? { edit_mix: editMix } : {}),
+      ...(Object.keys(structureCounts).length ? { structure_counts: structureCounts, recent_structure: recentStructure } : {}),
       cost_gain_summary: costGainSummary,
       evidence_and_noise: evidenceAndNoise,
       radar_frontier: radar,

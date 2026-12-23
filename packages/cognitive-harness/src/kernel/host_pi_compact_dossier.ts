@@ -737,6 +737,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
         early_vs_late_gain: topology.early_vs_late_gain,
         workspace_draft_differs_from_best: topology.workspace_draft_differs_from_best,
         edit_mix: topology.edit_mix,
+        structure_counts: topology.structure_counts,
+        recent_structure: topology.recent_structure,
         cost_gain_summary: topology.cost_gain_summary,
         evidence_and_noise: topology.evidence_and_noise,
         plateau_active: topology.plateau_active,
