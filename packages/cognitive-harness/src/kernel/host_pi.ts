@@ -412,6 +412,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let reviewsSinceLastImprovement = 0;
   let consecutiveIncompleteReviews = 0;
   let noProgressStreak = 0;
+  let smallPositiveGainStreak = 0;
+  let slowingSignalSent = false;
   // Slice 3: hypothesis-grade statistic. A unit whose local verification commands all
   // succeeded before settlement but whose official eval receipt still rejected it.
   let unitHadCleanLocalVerify = false;
@@ -2408,7 +2410,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         note: pass1.review.note,
         changed_components: pass1.changedComponents,
       };
-      const pass2Signals = boundary.triggerSignals.filter(sig => ["no_progress", "duplicate", "task_demand", "strategy_l4_l5_overdue"].includes(sig));
+      const pass2Signals = boundary.triggerSignals.filter(sig => ["no_progress", "progress_slowing", "duplicate", "task_demand", "strategy_l4_l5_overdue"].includes(sig));
       const pass2 = await runOnePass("strategy_l4_l5", pass2Signals.length ? pass2Signals : ["strategy_l4_l5_overdue"], 2, 2, pass1Handoff);
       applyPinnedExperiment(boundary.sequence, pass2.review.next_experiment ?? pass1.review.next_experiment, pass2.review.next_experiment ? "strategy_l4_l5" : "engineering_l1_l3");
       const mergedChanged = [...new Map([...pass1.changedComponents, ...pass2.changedComponents].map(item => [`${item.kind}/${item.name}@${item.version}`, item])).values()];
@@ -3375,6 +3377,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             reviewsSinceLastImprovement = 0;
             consecutiveIncompleteReviews = 0;
           }
+          // Evaluator-supplied gain against the selected parent, not a host interpretation
+          // of the task. Missing/invalid outcomes break the consecutive streak.
+          const parentDelta = (receipt as { delta_vs_parent?: unknown }).delta_vs_parent;
+          smallPositiveGainStreak = settlement.valid && typeof parentDelta === "number" && Number.isFinite(parentDelta)
+            && parentDelta > 0 && parentDelta <= 0.05 ? smallPositiveGainStreak + 1 : 0;
+          if (smallPositiveGainStreak === 0) slowingSignalSent = false;
           const readStateTaskDemands = (): Array<Record<string, any>> => {
             const statePath = workspacePolicy?.stateFilePath;
             if (!statePath || !existsSync(statePath)) return [];
@@ -3434,9 +3442,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ];
             const rawNoProgress = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
+            const rawProgressSlowing = onEvents.includes("progress_slowing") && smallPositiveGainStreak >= 2
+              && !slowingSignalSent && noProgressStreak === 0 && cooled;
             const failureSignals = new Set(["invalid", "contradiction", "tool_error"]);
             if (throttledByBackoff) {
-              const wouldHaveFired = rawNoProgress
+              const wouldHaveFired = rawNoProgress || rawProgressSlowing
                 || rawImmediate.some(sig => sig === "invalid" || sig === "duplicate")
                 || (unstretchedMilestoneDue && !milestoneDue)
                 || (reviewMode !== "unified" && urgentDemands.length > 0);
@@ -3449,7 +3459,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } else if (inWarmup) {
               defaultEvolutionEvents = rawImmediate.filter(sig => failureSignals.has(sig));
             } else {
-              defaultEvolutionEvents = [...rawImmediate, ...(rawNoProgress ? ["no_progress"] : []), ...(demandDue ? ["task_demand"] : [])];
+              defaultEvolutionEvents = [...rawImmediate, ...(rawNoProgress ? ["no_progress"] : []),
+                ...(rawProgressSlowing ? ["progress_slowing"] : []), ...(demandDue ? ["task_demand"] : [])];
+              if (rawProgressSlowing) slowingSignalSent = true;
             }
           } else {
             defaultEvolutionEvents = [];
@@ -3592,7 +3604,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               triggerMode = (hasNonPeriodicSignal || stateDemands.length > 0) ? "demand_driven" : "periodic_floor";
               const hasEngineeringDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "engineering");
               const hasStrategyDemand = triggerSignals.includes("task_demand") && urgentDemands.some(d => d.scope === "strategy");
-              const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate") || hasStrategyDemand;
+              const hasStrategySignal = triggerSignals.some(sig => sig === "no_progress" || sig === "duplicate" || sig === "progress_slowing") || hasStrategyDemand;
               const hasRoutineOrEngSignal = triggerSignals.some(sig =>
                 sig === "milestone" || sig === "invalid" || sig === "periodic" || sig === "orchestration_scheduled" || sig === "task_demand");
               const strategyOverdue = l4L5Enabled() && strategyEveryN > 0 && unitsSinceStrategyReview >= strategyEveryN

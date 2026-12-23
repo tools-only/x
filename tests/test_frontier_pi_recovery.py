@@ -81,6 +81,16 @@ class AttrDict(dict):
 # ---------------------------------------------------------------------------
 
 
+def test_receipt_exposes_evaluated_parent_gain_only():
+    algorithm = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    entry = {"valid": True, "decision": "accepted", "relative_score": 1.02,
+             "parent_score": 1.0, "metrics": {}}
+    receipt = algorithm._receipt_for(entry, "sha", 2)
+    assert receipt["delta_vs_parent"] == pytest.approx(0.02)
+    assert "delta_vs_parent" not in algorithm._receipt_for({**entry, "parent_score": None}, "sha", 3)
+    assert "delta_vs_parent" not in algorithm._receipt_for({**entry, "valid": False}, "sha", 4)
+
+
 def test_resolve_model_max_tokens_defaults_and_overrides():
     assert pi_algorithm._resolve_model_max_tokens(AttrDict(algorithm=AttrDict(), llm=AttrDict())) == 16384
     assert pi_algorithm._resolve_model_max_tokens(AttrDict(algorithm=AttrDict(), llm=AttrDict(max_tokens=None))) == 16384

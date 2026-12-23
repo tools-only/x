@@ -2201,6 +2201,10 @@ class CognitivePiAlgorithm(Algorithm):
                 val = (entry.get("metrics") or {}).get(extra_key)
             if val is not None:
                 receipt[extra_key] = val
+        if valid and isinstance(score, (int, float)) and not isinstance(score, bool):
+            parent_score = entry.get("parent_score")
+            if isinstance(parent_score, (int, float)) and not isinstance(parent_score, bool):
+                receipt["delta_vs_parent"] = round(float(score) - float(parent_score), 6)
         return receipt
 
     # -- wiring helpers -----------------------------------------------------

@@ -635,6 +635,65 @@ test("ADAPT stays alive after orchestration publication, unsubmitted turns prese
   assert.equal(s6.adapt_due, true);
 });
 
+test("opt-in progress_slowing fires once on consecutive small positive parent gains before plateau", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-slowing-"));
+  const ws = join(root, "workspace");
+  mkdirSync(ws, { recursive: true });
+  const host = makeHost({ root, workspaceRoot: ws, evolutionEnabled: true, reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["progress_slowing"], noProgressCooldown: 1,
+      minNoProgressStreak: 3, milestoneEveryN: 0, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot: ws, enableWorkTool: false, enablePythonTool: false } });
+  const settle = async (unit: number, receipt: Record<string, unknown>) => {
+    writeInput(root, 2 * unit - 1);
+    await host.commands.get("_cognitive_sync").handler(String(2 * unit - 1));
+    const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, 2 * unit, { action_id: sub.details.action_id, episode_complete: true,
+      run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(2 * unit));
+    return JSON.parse(readFileSync(join(root, `sync-${2 * unit}.json`), "utf8"));
+  };
+  assert.equal((await settle(1, { status: "executed", improved: true, score: 1, delta_vs_parent: 0.01,
+    no_progress_streak: 0 })).adapt_due, false);
+  const slow = await settle(2, { status: "executed", improved: true, score: 1.01,
+    delta_vs_parent: 0.01, no_progress_streak: 0 });
+  assert.equal(slow.adapt_due, true);
+  assert.deepEqual(slow.trigger_signals, ["progress_slowing"]);
+  assert.equal(slow.reflect_track, "unified");
+  assert.equal(slow.no_progress_streak, 0);
+  assert.equal((await settle(3, { status: "executed", improved: true, score: 1.02,
+    delta_vs_parent: 0.01, no_progress_streak: 0 })).adapt_due, false, "one wake per consecutive streak");
+  assert.equal((await settle(4, { status: "rejected", valid: false, improved: false })).adapt_due, false);
+  assert.equal((await settle(5, { status: "executed", improved: true, score: 1.1,
+    delta_vs_parent: 0.01, no_progress_streak: 0 })).adapt_due, false);
+  assert.equal((await settle(6, { status: "executed", improved: true, score: 1.2,
+    delta_vs_parent: 0.2, no_progress_streak: 0 })).adapt_due, false, "large gain resets streak");
+  assert.equal((await settle(7, { status: "executed", improved: true, score: 1.21,
+    delta_vs_parent: 0.01, no_progress_streak: 0 })).adapt_due, false);
+  assert.equal((await settle(8, { status: "executed", improved: true, score: 1.22,
+    delta_vs_parent: 0.01, no_progress_streak: 0 })).adapt_due, true);
+});
+
+test("progress_slowing is not enabled by the default event subscription", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-slow-default-"));
+  const ws = join(root, "workspace");
+  mkdirSync(ws, { recursive: true });
+  const host = makeHost({ root, workspaceRoot: ws, evolutionEnabled: true, reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress"],
+      minNoProgressStreak: 3, noProgressCooldown: 1, milestoneEveryN: 0, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot: ws, enableWorkTool: false, enablePythonTool: false } });
+  for (let unit = 1; unit <= 2; unit++) {
+    writeInput(root, 2 * unit - 1);
+    await host.commands.get("_cognitive_sync").handler(String(2 * unit - 1));
+    const sub = await host.tools.get("submit_candidate").execute(`s-${unit}`, { action: { answer: `v${unit}` } });
+    writeReceipt(root, 2 * unit, { action_id: sub.details.action_id, status: "executed", improved: true,
+      score: 1 + unit / 100, delta_vs_parent: 0.01, no_progress_streak: 0, episode_complete: true });
+    await host.commands.get("_cognitive_sync").handler(String(2 * unit));
+    const sync = JSON.parse(readFileSync(join(root, `sync-${2 * unit}.json`), "utf8"));
+    assert.equal(sync.adapt_due, false);
+  }
+});
+
 test("dual-track ADAPT cadence: milestoneEveryN=4 runs L1-L3, strategyEveryN=8 appends extra L4-L5 pass, and earlier strategy review resets counter", async () => {
   // Part A: 8 strictly-improving units (no no_progress/duplicate) -> unit 4 runs 1 L1-L3 pass, unit 8 runs 2 passes (L1-L3 then L4-L5).
   const rootA = mkdtempSync(join(tmpdir(), "codeact-dual-a-"));

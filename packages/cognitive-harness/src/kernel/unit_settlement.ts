@@ -21,12 +21,13 @@ export const isReceiptStatus = (value: unknown): value is ReceiptStatus =>
 /** `on_events` signals a review schedule may subscribe to, in report order.
  * A launcher written in another language cannot import this file, so it restates the list;
  * `tests/kernel_unit_settlement.test.ts` fails if the copies diverge. */
-export const UNIT_SIGNALS = ["invalid", "improved", "no_progress", "duplicate", "model_failure"] as const;
+export const UNIT_SIGNALS = ["invalid", "improved", "no_progress", "progress_slowing", "duplicate", "model_failure"] as const;
 export type UnitSignal = (typeof UNIT_SIGNALS)[number];
 /** The default event-driven subscription: a failed unit, a stalled streak, a repeated
  * submission, or a model failure are each worth a review; score improvements keep running
  * until milestone or stall rather than interrupting momentum. */
 export const DEFAULT_ON_EVENTS: readonly UnitSignal[] = ["invalid", "no_progress", "duplicate", "model_failure"];
+// `progress_slowing` is opt-in: review cost is not incurred by existing schedules.
 
 export type Settlement = {
   /** Receipt status, with unrecognized spellings folded to `unknown`. */

@@ -820,7 +820,44 @@ def test_tracker_plateau_switch_back_to_root(tmp_path):
     assert selection2["parent"] == "h2"
 
 
-def test_tracker_plateau_switch_disabled(tmp_path):
+def test_diverse_parent_uses_structure_not_score_or_source_hash(tmp_path):
+    tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
+                            plateau_switch_after=1, no_progress_stop_rounds=0)
+    structures = {
+        "root": {"imports": [], "constants": {}, "symbols": []},
+        "best": {"imports": ["os"], "constants": {"LIMIT": "1"},
+                 "symbols": [{"kind": "def", "name": "solve", "sig": "(x)"}]},
+        "near": {"imports": ["os"], "constants": {"LIMIT": "2"},
+                 "symbols": [{"kind": "def", "name": "solve", "sig": "(x)"}]},
+        "far": {"imports": ["math"], "constants": {},
+                "symbols": [{"kind": "class", "name": "Solver", "sig": "", "methods": ["run"]}]},
+    }
+    for sha, name, score in [("root", "root", 100), ("best", "best", 130),
+                             ("near", "near", 120), ("far", "far", 105)]:
+        record = {"sha256": sha, "candidate": name, "structure": structures[sha]}
+        tracker.note_submission(record)
+        tracker.record_evaluation(record, _sample(score, baseline=100))
+    assert tracker.is_plateau_active()
+    preview = tracker.plan_parent(5, selection="diverse")
+    assert preview["parent"] == "far"
+    assert preview["reason"] == "structural_diversity"
+    assert tracker.plateau_switches == 0
+    selected = tracker.select_parent_for_submission(5, selection="diverse")
+    assert selected == preview
+    assert tracker.plateau_switches == 0
+    assert tracker.select_parent_for_submission(5, selection="best")["reason"] == "plateau_exploration"
+
+
+def test_diverse_parent_falls_back_when_structure_unavailable(tmp_path):
+    tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
+                            plateau_switch_after=0, no_progress_stop_rounds=0)
+    _eval(tracker, "root", "root", 100)
+    _eval(tracker, "best", "best", 130)
+    _eval(tracker, "other", "other", 120)
+    assert tracker.plan_parent(4, selection="diverse")["parent"] == "best"
+    assert tracker.select_parent_for_submission(4, selection="diverse")["parent"] == "best"
+
+
     tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
                              plateau_switch_after=0, no_progress_stop_rounds=0)
     _eval(tracker, "root", "root", 100.0)

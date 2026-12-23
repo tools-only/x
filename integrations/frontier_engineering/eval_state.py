@@ -93,6 +93,21 @@ _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens", "input_toke
                "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
+def _structure_features(snapshot: Mapping[str, Any]) -> set[str]:
+    """Comparable AST features; ignore line numbers, body hashes and scalar values."""
+    features = {f"import:{name}" for name in snapshot.get("imports", []) if isinstance(name, str)}
+    features.update(f"constant:{name}" for name in snapshot.get("constants", {}) if isinstance(name, str))
+    for symbol in snapshot.get("symbols", []):
+        if not isinstance(symbol, Mapping):
+            continue
+        kind, name = symbol.get("kind"), symbol.get("name")
+        if isinstance(kind, str) and isinstance(name, str):
+            features.add(f"symbol:{kind}:{name}:{symbol.get('sig', '')}")
+            if kind == "class":
+                features.update(f"method:{name}:{method}" for method in symbol.get("methods", []) if isinstance(method, str))
+    return features
+
+
 def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
@@ -1904,6 +1919,40 @@ class FrontierEvalTracker:
             "model_calls": self.model_calls,
         }
 
+    def _diverse_parent(self, *, plateau_active: bool) -> dict[str, Any] | None:
+        """Select an evaluated alternative by structural distance from the best.
+
+        Missing/unparseable snapshots are not treated as novel. The caller
+        retains the existing best/plateau behavior if no comparable archive
+        candidate exists. This operator only runs when the Agent asks for it.
+        """
+        best = self.artifact_records.get(self.best_hash or "", {})
+        best_struct = best.get("structure")
+        if not isinstance(best_struct, Mapping) or "parse_error" in best_struct or "symbols" not in best_struct:
+            return None
+        best_features = _structure_features(best_struct)
+        alternatives = []
+        for sha, record in self.artifact_records.items():
+            if sha == self.best_hash or record.get("score") is None:
+                continue
+            struct = record.get("structure")
+            if not isinstance(struct, Mapping) or "parse_error" in struct or "symbols" not in struct:
+                continue
+            features = _structure_features(struct)
+            union = features | best_features
+            distance = 1 - len(features & best_features) / len(union) if union else 0.0
+            if distance > 0:
+                alternatives.append((distance, float(record["score"]), sha, record))
+        if not alternatives:
+            return None
+        distance, _, sha, record = sorted(alternatives, key=lambda item: (-item[0], -item[1], item[2]))[0]
+        result = {"parent": sha, "reason": "structural_diversity", "requested": "diverse",
+                  "applied": "archive", "candidate": record.get("candidate") or sha,
+                  "score": record["score"], "structure_distance": round(distance, 3),
+                  "no_progress_streak": self.no_progress_streak, "plateau_active": plateau_active,
+                  "parent_sha256": sha}
+        return result
+
     def select_parent_for_submission(self, index: int,
                                      *, selection: str | None = "best") -> dict[str, Any]:
         """Parent selection with plateau switching.
@@ -1943,6 +1992,11 @@ class FrontierEvalTracker:
             if plateau_active:
                 result["plateau_suppressed_by"] = requested
             return result
+        if requested == "diverse":
+            diverse = self._diverse_parent(plateau_active=plateau_active)
+            if diverse is not None:
+                self.last_parent_selection = dict(diverse)
+                return diverse
         if requested in ("best", "diverse") and plateau_active:
             return self._plateau_parent(requested)
         if self.best_candidate is not None:
@@ -2017,6 +2071,10 @@ class FrontierEvalTracker:
             if plateau_active:
                 result["plateau_suppressed_by"] = requested
             return result
+        if requested == "diverse":
+            diverse = self._diverse_parent(plateau_active=plateau_active)
+            if diverse is not None:
+                return diverse
         if requested in ("best", "diverse") and plateau_active:
             candidates: list[dict[str, Any]] = [{"candidate": None, "score": None, "kind": "root"}]
             for sha, record in sorted(self.artifact_records.items(),
@@ -2217,9 +2275,12 @@ class FrontierEvalTracker:
                 "metrics": dict(sample.metrics or {}),
                 "sha256": sha256,
                 "parent": entry["parent"],
+                "structure": _cfg_get(record, "structure", None),
             }
         else:
             self.artifact_records[sha256]["metrics"] = dict(sample.metrics or {})
+            if self.artifact_records[sha256].get("structure") is None:
+                self.artifact_records[sha256]["structure"] = _cfg_get(record, "structure", None)
         self.evaluated_hashes.setdefault(sha256, entry["candidate"])
         if is_confirmation_observation:
             self.confirmation_evaluations += 1
