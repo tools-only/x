@@ -48,6 +48,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
         onEvents: ["invalid", "tool_error", "contradiction"],
         warmupUnits: Number(process.env.CLBENCH_WARMUP_UNITS ?? 3),
         milestoneEveryN: Number(process.env.CLBENCH_MILESTONE_EVERY_N ?? 10),
+        milestoneRequiresScoredFeedback: true,
         maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
       },
     } : {}),

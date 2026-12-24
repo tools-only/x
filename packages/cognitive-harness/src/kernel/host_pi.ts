@@ -199,6 +199,10 @@ export type PiHostOptions = {
     strategyEveryN?: number;
     noGainBackoffAfter?: number;
     noGainCooldownUnits?: number;
+    /** When true, the periodic milestone floor requires at least one scored receipt
+     *  (feedback_grounding.scored_units > 0); blind executed receipts stay quiet unless a
+     *  failure signal or an explicit agent-declared schedule wakes ADAPT. Default false. */
+    milestoneRequiresScoredFeedback?: boolean;
   };
   workspacePolicy?: PiWorkspacePolicy;
   earlyStop?: {
@@ -834,17 +838,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (["policy", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(values, key))) return body;
     return JSON.stringify({ policy: { controls } });
   };
-  const hasDeclarativeAdaptSchedule = (body: string): boolean => {
+  // Only an explicit `adapt_every` in a declarative body overrides the host's default
+  // on_events schedule. `adapt_on_failure` alone must not silently fall back to
+  // reviewPolicy()'s legacy adapt_every=1 (every-boundary) cadence under on_events.
+  const hasExplicitDeclarativeAdaptEvery = (body: string): boolean => {
     const trimmed = body.trim();
     if (trimmed.startsWith("{")) {
       try {
         const values = JSON.parse(trimmed) as Record<string, unknown>;
-        return Object.hasOwn(values, "adapt_every") || Object.hasOwn(values, "adapt_on_failure");
+        return Object.hasOwn(values, "adapt_every");
       } catch {
         return false;
       }
     }
-    return body.split(/\r?\n/).some(line => /^adapt_(?:every|on_failure)\s*:/.test(line));
+    return body.split(/\r?\n/).some(line => /^adapt_every\s*:/.test(line));
   };
   let pendingEvolution: {
     sequence: number;
@@ -2757,6 +2764,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
   };
   const currentControls = () => ({ ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) });
+  const feedbackGroundingOf = (receiptEvents: Array<Record<string, any>>) => {
+    let scoredUnits = 0;
+    let rejectedOrErrorUnits = 0;
+    let executedUnscoredUnits = 0;
+    for (const ev of receiptEvents) {
+      const rec = (ev.receipt ?? ev) as Record<string, unknown>;
+      const status = settlementOf(rec);
+      const hasScore = typeof rec.score === "number" && Number.isFinite(rec.score);
+      if (status.failed) rejectedOrErrorUnits++;
+      else if (hasScore) scoredUnits++;
+      else if (status.valid) executedUnscoredUnits++;
+    }
+    return {
+      scored_units: scoredUnits,
+      rejected_or_error_units: rejectedOrErrorUnits,
+      executed_unscored_units: executedUnscoredUnits,
+    };
+  };
   const buildBoundaryDossier = (
     boundary: AdaptBoundary,
     passTrack: "engineering_l1_l3" | "strategy_l4_l5" | "unified",
@@ -2788,24 +2813,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (status.failed) failedReceiptStreak++;
       else break;
     }
-    const feedbackGrounding = (() => {
-      let scoredUnits = 0;
-      let rejectedOrErrorUnits = 0;
-      let executedUnscoredUnits = 0;
-      for (const ev of pastReceipts) {
-        const rec = (ev.receipt ?? ev) as Record<string, unknown>;
-        const status = settlementOf(rec);
-        const hasScore = typeof rec.score === "number" && Number.isFinite(rec.score);
-        if (status.failed) rejectedOrErrorUnits++;
-        else if (hasScore) scoredUnits++;
-        else if (status.valid) executedUnscoredUnits++;
-      }
-      return {
-        scored_units: scoredUnits,
-        rejected_or_error_units: rejectedOrErrorUnits,
-        executed_unscored_units: executedUnscoredUnits,
-      };
-    })();
+    const feedbackGrounding = feedbackGroundingOf(pastReceipts);
     const cacheState = summarizeDerivedCache(harnessCacheDir);
     const decisionFacts = {
       reviews_completed: reviews.filter(review => review.decision !== "incomplete").length,
@@ -4328,12 +4336,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const effectiveMilestoneEveryN = milestoneEveryN > 0
               ? (backoffActive ? Math.max(milestoneEveryN * 2, milestoneEveryN + 2) : milestoneEveryN)
               : 0;
-            const unstretchedMilestoneDue = milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
-            const milestoneDue = effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
-            const reviewMode = options.reviewMode ?? "unified";
-            const demandDue = reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
             const warmupUnits = Math.max(0, Number(defaultEvo.warmupUnits ?? 0) || 0);
             const inWarmup = warmupUnits > 0 && reviewBoundary <= warmupUnits;
+            // Blind feedback (executed receipts without any numeric score) cannot ground a
+            // periodic boundary review when the adapter opts in; failure signals or an
+            // agent-declared schedule may still wake ADAPT until a scored receipt exists.
+            const boundaryGrounding = feedbackGroundingOf(events.filter(item => item.type === "receipt" && item.sequence <= sequence));
+            const milestoneGrounded = defaultEvo.milestoneRequiresScoredFeedback !== true || boundaryGrounding.scored_units > 0;
+            const unstretchedMilestoneDue = milestoneGrounded && milestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % milestoneEveryN === 0;
+            const milestoneDue = milestoneGrounded && effectiveMilestoneEveryN > 0 && reviewBoundary > 0 && reviewBoundary % effectiveMilestoneEveryN === 0;
+            const reviewMode = options.reviewMode ?? "unified";
+            const demandDue = reviewMode !== "unified" && urgentDemands.length > 0 && cooled && !throttledByBackoff;
             const unitToolFailures = onEvents.includes("tool_error")
               ? (() => {
                 const hist = history();
@@ -4486,7 +4499,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 due = defaultEvolutionEvents.length > 0;
               }
             } else if (orchestration) {
-              if (hasDeclarativeAdaptSchedule(orchestration.body)) {
+              if (hasExplicitDeclarativeAdaptEvery(orchestration.body)) {
                 due = (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0) || (policy.adapt_on_failure && failed);
               } else if (defaultEvo?.mode === "on_events") {
                 due = defaultEvolutionEvents.length > 0;
