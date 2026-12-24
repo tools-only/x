@@ -29,8 +29,9 @@ import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
 import {
-  activeProposals, appendProposal, mergeTaskState, normalizeTaskStatePatch, readProposals, readTaskState,
-  renderSignalSummary, renderTaskStateBlock, transitionProposal, writeTaskState, type TaskState,
+  activeProposals, appendProposal, filterTaskStatePatch, mergeTaskState, normalizeTaskStatePatch, readProposals,
+  readTaskState, renderSharedTaskStateBlock, summarizeProposalFunnel, taskStateView,
+  transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
 import {
   detectLongBlockingSleep,
@@ -339,6 +340,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   type PinnedExperiment = PinnedExperimentInput & {
     id: string;
+    proposal_id?: string;
     pinned_at_sequence: number;
     pinned_at_boundary: number;
     track: string;
@@ -392,8 +394,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let lastTaskSequence = 0;
   const publicReceipts: unknown[] = [];
   let kernelGeneration = 0;
-  let pendingAction: { id: string; cycle: number; toolCallId: string } | undefined;
-  const completedActions = new Map<string, { id: string; cycle: number; toolCallId: string }>();
+  let pendingAction: { id: string; cycle: number; toolCallId: string; proposal_id?: string } | undefined;
+  const completedActions = new Map<string, { id: string; cycle: number; toolCallId: string; proposal_id?: string }>();
+  /** Mechanical action_id -> accepted proposal id link set at submission time. */
+  const actionProposalLinks = new Map<string, string>();
   const settledToolCalls = new Set<string>();
   let loop: CompiledLoopGraph | undefined;
   let loopComponentName: string | undefined;
@@ -1931,10 +1935,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const rawFalsifier = typeof obj.falsifier === "string" ? obj.falsifier.trim() : "";
     const hasExplicitTtl = obj.ttl !== undefined && obj.ttl !== null && Number.isFinite(Number(obj.ttl));
     const ttl = hasExplicitTtl ? Math.min(6, Math.max(1, Math.floor(Number(obj.ttl)))) : undefined;
+    const recommended = Array.isArray(obj.recommended_components)
+      ? obj.recommended_components.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .slice(0, 6).map(item => item.trim().slice(0, 80))
+      : [];
     return {
       hypothesis, test, expected,
       ...(rawFalsifier ? { falsifier: rawFalsifier } : {}),
       ...(ttl !== undefined ? { ttl } : {}),
+      ...(recommended.length ? { recommended_components: recommended } : {}),
     };
   };
   const refreshActivePolicyAfterAdapt = async () => {
@@ -1961,60 +1970,100 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
   };
   const proposalIdForPin = (pinId: string) => pinId.replace(/^exp@/, "prop@");
-  const recordProposalForPin = (pin: PinnedExperiment, status: "proposed" = "proposed") => {
-    const id = proposalIdForPin(pin.id);
-    const existing = readProposalsSafe().find(item => item.id === id);
-    appendProposal(proposalsPath, {
-      id,
-      boundary_sequence: pin.pinned_at_sequence,
-      status,
-      hypothesis: pin.hypothesis,
-      test: pin.test,
-      expected: pin.expected,
-      ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
-      ttl: pin.ttl,
-      age: pin.age ?? 0,
-      ...(existing?.reason ? { reason: existing.reason } : {}),
-      ...(existing?.outcome ? { outcome: existing.outcome } : {}),
-      ...(existing?.evidence_refs ? { evidence_refs: existing.evidence_refs } : {}),
-      updated_at: new Date().toISOString(),
+  const pinIdForProposal = (proposalId: string) => proposalId.replace(/^prop@/, "exp@");
+  const activeProposalStatuses = new Set(["proposed", "accepted", "deferred"]);
+  const transitionProposalWith = (id: string, patch: Partial<TaskProposal>) =>
+    transitionProposal(proposalsPath, id, patch);
+  const recordStateUpdate = (actor: TaskStateActor, acceptedFields: string[], ignoredFields: string[] = [], evidenceRefs: string[] = []) => {
+    recordProcess({
+      type: "state_update",
+      actor,
+      fields: acceptedFields,
+      ...(ignoredFields.length ? { ignored_fields: ignoredFields } : {}),
+      ...(evidenceRefs.length ? { evidence_refs: evidenceRefs.slice(0, 8) } : {}),
     });
   };
-  const applyPinnedExperiment = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
-    if (!exp) return;
+  const recordTaskStateFromTask = (
+    patch: TaskStatePatch,
+    actor: TaskStateActor = "task",
+    opts: { evidence_refs?: string[] } = {},
+  ) => {
+    const { accepted, acceptedFields, ignoredFields } = filterTaskStatePatch(patch, actor);
+    const merged = mergeTaskState(readTaskStateSafe(), accepted, actor, currentUnitNumber());
+    if (acceptedFields.length > 0) writeTaskState(taskStatePath, merged);
+    recordStateUpdate(actor, acceptedFields, ignoredFields, opts.evidence_refs ?? []);
+    return { state: merged, accepted_fields: acceptedFields, ignored_fields: ignoredFields };
+  };
+  const createProposalFromAdapt = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
+    if (!exp) return undefined;
     const defaultTtl = Math.max(2, Number(options.defaultEvolution?.noProgressCooldown ?? 2) || 2);
     const ttl = Math.min(6, Math.max(1, Math.floor(Number(exp.ttl ?? defaultTtl) || defaultTtl)));
-    const pinId = `exp@${boundarySequence}`;
-    const existing = readPinnedExperiment();
-    if (existing) {
-      appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded", superseded_by: pinId });
-      recordProcess({ type: "experiment_superseded", id: existing.id, superseded_by: pinId, age: existing.age, ttl: existing.ttl });
-      const oldProp = readProposalsSafe().find(item => item.id === proposalIdForPin(existing.id));
-      if (oldProp && ["proposed", "accepted", "deferred"].includes(oldProp.status)) transitionProposal(proposalsPath, oldProp.id, { status: "superseded", reason: `superseded_by ${pinId}` });
+    const id = `prop@${boundarySequence}`;
+    for (const prior of readProposalsSafe()) {
+      if (prior.id !== id && (prior.status === "proposed" || prior.status === "deferred")) {
+        transitionProposalWith(prior.id, { status: "superseded", reason: `superseded_by ${id}`, superseded_by: id });
+        recordProcess({ type: "proposal_superseded", id: prior.id, superseded_by: id, proposal_id: prior.id });
+      }
     }
-    const pin: PinnedExperiment = {
-      id: pinId,
-      pinned_at_sequence: boundarySequence,
-      pinned_at_boundary: reviewBoundary,
-      track,
+    const proposer = activeAdaptTurn ? "adapt" : "adapt";
+    const existing = readProposalsSafe().find(item => item.id === id);
+    const proposal: TaskProposal = {
+      id,
+      boundary_sequence: boundarySequence,
+      status: "proposed",
       hypothesis: exp.hypothesis,
       test: exp.test,
       expected: exp.expected,
       ...(exp.falsifier ? { falsifier: exp.falsifier } : {}),
+      ...(exp.recommended_components?.length ? { recommended_components: exp.recommended_components.slice(0, 6) } : {}),
       ttl,
       age: 0,
-    };
-    writePinnedExperiment(pin);
-    recordProposalForPin(pin, "proposed");
-    recordProcess({
-      type: "experiment_pinned",
-      id: pin.id,
       track,
-      hypothesis: pin.hypothesis,
-      test: pin.test,
-      expected: pin.expected,
+      ...(existing?.reason ? { reason: existing.reason } : {}),
+      ...(existing?.outcome ? { outcome: existing.outcome } : {}),
+      ...(existing?.evidence_refs ? { evidence_refs: existing.evidence_refs } : {}),
+      ...(existing?.created_at ? { created_at: existing.created_at } : {}),
+      created_at: existing?.created_at ?? new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    appendProposal(proposalsPath, proposal);
+    recordProcess({
+      type: "proposal_created",
+      proposal_id: id,
+      id,
+      proposer,
+      track,
+      hypothesis: proposal.hypothesis,
+      test: proposal.test,
+      expected: proposal.expected,
+      ...(proposal.recommended_components ? { recommended_components: proposal.recommended_components } : {}),
       ttl,
     });
+    return proposal;
+  };
+  /** ADAPT's next_experiment only records a `proposed` proposal. TASK's explicit
+   *  respond_proposal(accept) is what activates an experiment (pinned-experiment.json). */
+  const applyPinnedExperiment = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) =>
+    createProposalFromAdapt(boundarySequence, exp, track);
+  const activePinForProposal = (id: string, pin = readPinnedExperiment()) => {
+    if (!pin) return undefined;
+    const pinProposal = pin.proposal_id ?? proposalIdForPin(pin.id);
+    return pinProposal === id ? pin : undefined;
+  };
+  const retirePin = (
+    pin: PinnedExperiment,
+    status: "superseded" | "expired",
+    detail: { superseded_by?: string; receipt_status?: string; expiry_reason?: string; atBoundary: number },
+  ) => {
+    appendExperimentOutcome({
+      ...pin,
+      settled_at_boundary: detail.atBoundary,
+      status,
+      ...(detail.superseded_by ? { superseded_by: detail.superseded_by } : {}),
+      ...(detail.receipt_status ? { receipt_status: detail.receipt_status } : {}),
+      ...(detail.expiry_reason ? { expiry_reason: detail.expiry_reason } : {}),
+    });
+    clearPinnedExperiment();
   };
   const readTaskSignals = (): Record<string, unknown> => {
     const receipts = publicReceipts as Array<Record<string, any>>;
@@ -2063,22 +2112,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       best_ref: bestRef,
     };
   };
-  const taskStateBlock = (opts: { charLimit?: number } = {}) => {
+  const experimentOutcomeLines = (limit = 2) =>
+    readExperimentOutcomes().slice(-limit).map((outcome: Record<string, any>) => formatExperimentOutcome(outcome));
+  const activeExperimentView = () => {
+    const pin = readPinnedExperiment();
+    if (!pin) return undefined;
+    return {
+      id: pin.id,
+      proposal_id: pin.proposal_id ?? proposalIdForPin(pin.id),
+      age: pin.age,
+      ttl: pin.ttl,
+      hypothesis: pin.hypothesis,
+      test: pin.test,
+      expected: pin.expected,
+      ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
+    };
+  };
+  const taskStateBlock = (opts: { charLimit?: number; includeSignals?: boolean } = {}) => {
     const state = readTaskStateSafe();
     const proposals = readProposalsSafe();
-    const parts: string[] = [];
-    if (Object.keys(state).length || activeProposals(proposals).length) {
-      parts.push(renderTaskStateBlock(state, proposals, { currentUnit: currentUnitNumber(), charLimit: opts.charLimit }));
-    }
-    const signals = renderSignalSummary(readTaskSignals());
-    if (signals) parts.push(signals);
-    return parts.filter(Boolean).join("\n");
-  };
-  const recordTaskStateFromTask = (patch: Partial<TaskState>, actor: "task" | "adapt" = "task") => {
-    const merged = mergeTaskState(readTaskStateSafe(), patch, actor, currentUnitNumber());
-    writeTaskState(taskStatePath, merged);
-    recordProcess({ type: "task_state_update", actor, fields: Object.keys(patch) });
-    return merged;
+    const signals = readTaskSignals();
+    return renderSharedTaskStateBlock(state, proposals, {
+      currentUnit: currentUnitNumber(),
+      charLimit: opts.charLimit,
+      activeExperiment: activeExperimentView(),
+      experimentOutcomeLines: experimentOutcomeLines(2),
+      signalSummary: opts.includeSignals === false ? undefined : signals,
+    });
   };
   const respondToProposal = (args: Record<string, any>, actor: "task" = "task") => {
     const id = String(args.id ?? "").trim();
@@ -2087,18 +2147,238 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!["accept", "reject", "defer"].includes(decision)) throw new Error("decision must be accept, reject, or defer");
     const current = readProposalsSafe().find(item => item.id === id);
     if (!current) throw new Error(`unknown proposal: ${id}`);
-    if (!["proposed", "accepted", "deferred"].includes(current.status)) throw new Error(`proposal ${id} is already ${current.status}`);
+    if (!activeProposalStatuses.has(current.status)) throw new Error(`proposal ${id} is already ${current.status}`);
+    if (decision === "accept" && current.status === "accepted" && activePinForProposal(id)) throw new Error(`proposal ${id} is already accepted with an active experiment`);
     const nextStatus = decision === "accept" ? "accepted" : decision === "reject" ? "rejected" : "deferred";
     const reason = typeof args.reason === "string" && args.reason.trim() ? args.reason.trim().slice(0, 240) : undefined;
+    const now = new Date().toISOString();
     const updated = transitionProposal(proposalsPath, id, {
-      status: nextStatus, ...(reason ? { reason } : {}),
+      status: nextStatus,
+      ...(reason ? { reason, response_reason: reason } : {}),
+      responded_by: actor,
+      responded_at: now,
     });
-    if (nextStatus === "rejected") {
-      const pin = readPinnedExperiment();
-      if (pin && proposalIdForPin(pin.id) === id) clearPinnedExperiment();
+    const existingPin = readPinnedExperiment();
+    const matchingPin = existingPin && (existingPin.proposal_id ?? proposalIdForPin(existingPin.id)) === id ? existingPin : undefined;
+    if (nextStatus === "accepted") {
+      if (matchingPin) {
+        writePinnedExperiment({ ...matchingPin, age: matchingPin.age, pinned_at_boundary: reviewBoundary });
+      } else {
+        if (existingPin) {
+          const oldProposal = existingPin.proposal_id ?? proposalIdForPin(existingPin.id);
+          retirePin(existingPin, "superseded", { superseded_by: `exp@${current.boundary_sequence}`, atBoundary: reviewBoundary });
+          recordProcess({ type: "experiment_superseded", id: existingPin.id, superseded_by: `exp@${current.boundary_sequence}`, age: existingPin.age, ttl: existingPin.ttl });
+          if (oldProposal !== id) {
+            const oldTracked = readProposalsSafe().find(item => item.id === oldProposal);
+            if (oldTracked && activeProposalStatuses.has(oldTracked.status)) {
+              transitionProposalWith(oldProposal, { status: "superseded", reason: `superseded_by ${id}`, superseded_by: id });
+              recordProcess({ type: "proposal_superseded", id: oldProposal, superseded_by: id, proposal_id: oldProposal });
+            }
+          }
+        }
+        const pinId = pinIdForProposal(id);
+        const ttl = Math.max(1, Math.min(6, Math.floor(Number(current.ttl ?? 2) || 2)));
+        writePinnedExperiment({
+          id: pinId,
+          proposal_id: id,
+          pinned_at_sequence: current.boundary_sequence,
+          pinned_at_boundary: reviewBoundary,
+          track: current.track ?? "task_accept",
+          hypothesis: current.hypothesis,
+          test: current.test,
+          expected: current.expected,
+          ...(current.falsifier ? { falsifier: current.falsifier } : {}),
+          ttl,
+          age: 0,
+        });
+        recordProcess({ type: "experiment_activated", id: pinId, proposal_id: id, track: current.track ?? "task_accept", ttl });
+      }
+      const nextWorkingSet = [...new Set([...(readTaskStateSafe().task?.working_set ?? []), ...(current.recommended_components ?? [])])].slice(0, 6);
+      recordTaskStateFromTask({
+        active_proposal: id,
+        ...(nextWorkingSet.length ? { working_set: nextWorkingSet } : {}),
+      }, "task", { evidence_refs: [`proposal:${id}`] });
+    } else if (nextStatus === "rejected") {
+      if (matchingPin) {
+        retirePin(matchingPin, "expired", { expiry_reason: "rejected_by_task", atBoundary: reviewBoundary });
+        recordProcess({ type: "experiment_expired", id: matchingPin.id, proposal_id: id, age: matchingPin.age, reason: "rejected_by_task" });
+      }
+      if (readTaskStateSafe().task?.active_proposal === id) recordTaskStateFromTask({ active_proposal: "" }, "task", { evidence_refs: [`proposal:${id}`] });
     }
-    recordProcess({ type: "proposal_response", actor, id, decision: nextStatus, ...(reason ? { reason } : {}) });
+    recordProcess({
+      type: "proposal_responded",
+      actor,
+      id,
+      proposal_id: id,
+      decision: nextStatus,
+      status: nextStatus,
+      ...(reason ? { reason } : {}),
+      ...(nextStatus === "accepted" ? { experiment_id: pinIdForProposal(id) } : {}),
+    });
     return updated;
+  };
+  const evaluationImproved = (settledReceipt: Record<string, unknown>, settlement: { valid: boolean }): boolean => {
+    if (typeof settledReceipt.improved === "boolean") return settlement.valid && settledReceipt.improved === true;
+    const score = typeof settledReceipt.score === "number" && Number.isFinite(settledReceipt.score) ? settledReceipt.score : undefined;
+    if (score === undefined) return false;
+    const priorScores = publicReceipts.slice(0, -1)
+      .map(item => item && typeof item === "object" ? (item as Record<string, unknown>).score : undefined)
+      .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    return settlement.valid && (priorScores.length === 0 || score > Math.max(...priorScores));
+  };
+  const resolveExperimentPin = (
+    pin: PinnedExperiment,
+    proposal: TaskProposal | undefined,
+    settledReceipt: Record<string, unknown>,
+    settlement: { valid: boolean },
+    settledStatus: string,
+    sequence: number,
+    actionId: string | undefined,
+  ) => {
+    const rawScore = settledReceipt.score;
+    const score = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore : null;
+    const rawMs = settledReceipt.elapsed_ms;
+    const rawS = (settledReceipt as { elapsed_s?: unknown; metrics?: { elapsed_s?: unknown } }).elapsed_s
+      ?? (settledReceipt as { metrics?: { elapsed_s?: unknown } }).metrics?.elapsed_s;
+    const evalS = typeof rawMs === "number" && Number.isFinite(rawMs) ? rawMs / 1000
+      : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
+    const submittedHyp = typeof settledReceipt.hypothesis === "string" ? settledReceipt.hypothesis.slice(0, 120) : undefined;
+    const diag = typeof settledReceipt.diagnostic === "string" ? settledReceipt.diagnostic.slice(0, 180) : undefined;
+    const improved = evaluationImproved(settledReceipt, settlement);
+    appendExperimentOutcome({
+      id: pin.id,
+      ...(proposal ? { proposal_id: proposal.id } : {}),
+      pinned_at_boundary: pin.pinned_at_boundary,
+      settled_at_boundary: reviewBoundary + 1,
+      status: "resolved",
+      hypothesis: pin.hypothesis,
+      test: pin.test,
+      expected: pin.expected,
+      ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
+      receipt_status: settledStatus,
+      valid: settlement.valid,
+      score,
+      improved,
+      ...(evalS !== undefined ? { eval_s: evalS } : {}),
+      ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
+      ...(diag ? { diagnostic: diag } : {}),
+    });
+    clearPinnedExperiment();
+    recordProcess({
+      type: "experiment_resolved", id: pin.id, ...(proposal ? { proposal_id: proposal.id } : {}),
+      ...(actionId ? { action_id: actionId } : {}), valid: settlement.valid, score, improved,
+    });
+    if (proposal) {
+      const now = new Date().toISOString();
+      transitionProposalWith(proposal.id, {
+        status: "evaluated",
+        outcome: improved ? "improved" : "no_improvement",
+        hypothesis_status: "unverified",
+        evaluated_at: now,
+        reason: `resolved at unit receipt (${settledStatus})`,
+        evidence_refs: [`seq:${sequence}`, ...(actionId ? [`action:${actionId}`] : [])],
+      });
+      recordProcess({
+        type: "proposal_evaluated",
+        proposal_id: proposal.id,
+        id: proposal.id,
+        ...(actionId ? { action_id: actionId } : {}),
+        sequence,
+        outcome: improved ? "improved" : "no_improvement",
+        hypothesis_status: "unverified",
+        score,
+        receipt_status: settledStatus,
+      });
+      if (readTaskStateSafe().task?.active_proposal === proposal.id) {
+        recordTaskStateFromTask({ active_proposal: "" }, "task", { evidence_refs: [`proposal:${proposal.id}`] });
+      }
+    }
+  };
+  const expireProposal = (proposal: TaskProposal, reason: string, sequence: number) => {
+    const now = new Date().toISOString();
+    transitionProposalWith(proposal.id, {
+      status: "expired",
+      reason,
+      expired_at: now,
+      evidence_refs: [`seq:${sequence}`],
+    });
+    recordProcess({
+      type: "proposal_expired",
+      proposal_id: proposal.id,
+      id: proposal.id,
+      reason,
+      age: proposal.age ?? 0,
+      ttl: proposal.ttl,
+      sequence,
+    });
+    if (readTaskStateSafe().task?.active_proposal === proposal.id) {
+      recordTaskStateFromTask({ active_proposal: "" }, "task", { evidence_refs: [`proposal:${proposal.id}`] });
+    }
+  };
+  /** Advance proposal state on one unit receipt. Only a receipt for a submission linked to
+   *  an accepted proposal evaluates it; unrelated settled receipts never do. */
+  const advanceProposalsOnReceipt = (
+    sequence: number,
+    settledReceipt: Record<string, unknown>,
+    settlement: { settled: boolean; valid: boolean; duplicate: boolean },
+    settledStatus: string,
+  ) => {
+    const proposals = readProposalsSafe();
+    const actionId = typeof settledReceipt.action_id === "string" ? settledReceipt.action_id : undefined;
+    const linkedProposalId = actionId ? actionProposalLinks.get(actionId) : undefined;
+    const activePin = readPinnedExperiment();
+    const pinProposalId = activePin ? (activePin.proposal_id ?? proposalIdForPin(activePin.id)) : undefined;
+    const legacyPin = activePin && !proposals.some(item => item.id === pinProposalId) ? activePin : undefined;
+    if (legacyPin) {
+      if (settlement.settled && !settlement.duplicate && settledStatus !== "unknown") {
+        resolveExperimentPin(legacyPin, undefined, settledReceipt, settlement, settledStatus, sequence, actionId);
+      } else {
+        const nextAge = legacyPin.age + 1;
+        if (nextAge >= legacyPin.ttl) {
+          const expiryReason = settlement.duplicate ? "duplicate_submission_without_new_eval"
+            : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
+          retirePin(legacyPin, "expired", { receipt_status: settledStatus, expiry_reason: expiryReason, atBoundary: reviewBoundary });
+          recordProcess({ type: "experiment_expired", id: legacyPin.id, age: nextAge, reason: expiryReason });
+        } else writePinnedExperiment({ ...legacyPin, age: nextAge });
+      }
+    }
+    for (const proposal of proposals) {
+      if (!activeProposalStatuses.has(proposal.status)) continue;
+      if (proposal.status === "accepted") {
+        const pin = activePin && pinProposalId === proposal.id ? activePin : readPinnedExperiment();
+        const matchingPin = pin && (pin.proposal_id ?? proposalIdForPin(pin.id)) === proposal.id ? pin : undefined;
+        const isLinkedSettlement = matchingPin && linkedProposalId === proposal.id
+          && settlement.settled && !settlement.duplicate && settledStatus !== "unknown";
+        if (isLinkedSettlement) {
+          resolveExperimentPin(matchingPin, proposal, settledReceipt, settlement, settledStatus, sequence, actionId);
+          continue;
+        }
+        const ttl = Math.max(1, Math.floor(Number(proposal.ttl ?? matchingPin?.ttl ?? 2) || 2));
+        const nextAge = (proposal.age ?? 0) + 1;
+        if (nextAge >= ttl) {
+          const hasLinked = (proposal.linked_submissions?.length ?? 0) > 0;
+          const expiryReason = settlement.duplicate ? "duplicate_submission_without_new_eval"
+            : !hasLinked ? "not_attempted"
+              : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
+          if (matchingPin) {
+            retirePin(matchingPin, "expired", { receipt_status: settledStatus, expiry_reason: expiryReason, atBoundary: reviewBoundary });
+            recordProcess({ type: "experiment_expired", id: matchingPin.id, proposal_id: proposal.id, age: nextAge, reason: expiryReason });
+          }
+          expireProposal({ ...proposal, age: nextAge }, expiryReason, sequence);
+        } else {
+          if (matchingPin) writePinnedExperiment({ ...matchingPin, age: nextAge });
+          transitionProposalWith(proposal.id, { age: nextAge });
+        }
+        continue;
+      }
+      const ttl = Math.max(1, Math.floor(Number(proposal.ttl ?? 2) || 2));
+      const nextAge = (proposal.age ?? 0) + 1;
+      if (nextAge >= ttl) {
+        expireProposal({ ...proposal, age: nextAge }, "unanswered", sequence);
+      } else {
+        transitionProposalWith(proposal.id, { age: nextAge });
+      }
+    }
   };
   const currentControls = () => ({ ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) });
   const buildBoundaryDossier = (
@@ -2236,9 +2516,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
         pinnedExperiment: readPinnedExperiment(),
         experimentOutcomes: readExperimentOutcomes().slice(-4),
-        taskState: readTaskStateSafe(),
+        taskState: taskStateView(readTaskStateSafe()),
         proposals: readProposalsSafe(),
+        proposalFunnel: summarizeProposalFunnel(readProposalsSafe(), processEvents),
         taskSignals: readTaskSignals(),
+        recentStateUpdates: processEvents
+          .filter(event => event.type === "state_update" || event.type === "task_state_update")
+          .slice(-8)
+          .map(event => ({
+            sequence: event.sequence,
+            actor: event.actor,
+            fields: event.fields,
+            ...(Array.isArray(event.ignored_fields) && event.ignored_fields.length ? { ignored_fields: event.ignored_fields } : {}),
+            ...(Array.isArray(event.evidence_refs) && event.evidence_refs.length ? { evidence_refs: event.evidence_refs } : {}),
+          })),
         reviewContinuation: readReviewContinuation(),
         records, root,
       });
@@ -2280,8 +2571,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       wired_controls: wiredControls, wired_l5_controls: wiredControls,
       active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
       decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
-      ...(Object.keys(readTaskStateSafe()).length ? { task_state: readTaskStateSafe() } : {}),
+      ...(Object.keys(readTaskStateSafe()).length ? { task_state: taskStateView(readTaskStateSafe()) } : {}),
       ...(readProposalsSafe().length ? { proposals: readProposalsSafe().slice(-8) } : {}),
+      ...(() => {
+        const funnel = summarizeProposalFunnel(readProposalsSafe(), processEvents);
+        const orient = processEvents.filter(event => event.type === "orient_decision").slice(-6)
+          .map(event => ({ sequence: event.sequence, actor: event.actor, decision: event.decision,
+            reason: event.reason ? String(event.reason).slice(0, 120) : undefined, proposal_id: event.proposal_id }));
+        const probes = processEvents.filter(event => event.type === "probe" && event.actor !== "adapt").slice(-4)
+          .map(event => ({ sequence: event.sequence, tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
+        return {
+          proposal_funnel: funnel,
+          ...(orient.length ? { orient_decisions: orient } : {}),
+          ...(probes.length ? { probe_usage: { count: processEvents.filter(event => event.type === "probe" && event.actor !== "adapt").length, recent: probes } } : {}),
+        };
+      })(),
+      recent_state_updates: processEvents
+        .filter(event => event.type === "state_update" || event.type === "task_state_update").slice(-8)
+        .map(event => ({ sequence: event.sequence, actor: event.actor, fields: event.fields,
+          ...(Array.isArray(event.ignored_fields) && event.ignored_fields.length ? { ignored_fields: event.ignored_fields } : {}),
+          ...(Array.isArray(event.evidence_refs) && event.evidence_refs.length ? { evidence_refs: event.evidence_refs } : {}) })),
       task_signals: readTaskSignals(),
       ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
       process_evidence: { task_recent: taskRecent,
@@ -2385,7 +2694,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         parameters: Type.Object({ code: Type.String() }),
         execute: async (args: Record<string, any>) => executePythonInspect(args, evolutionController?.signal) },
       ] : []),
-      { name: "update_task_state", description: "Update the shared TASK/ADAPT task state.",
+      { name: "update_task_state", description: "Update the shared task state's ADAPT-owned fields (bottlenecks, tried, observations). TASK-owned fields (hypothesis, next_step, working_set) are ignored for ADAPT; propose experiments with finish_evolution(next_experiment) instead.",
         parameters: Type.Object({
           hypothesis: Type.Optional(Type.String()), next_step: Type.Optional(Type.String()),
           working_set: Type.Optional(Type.Array(Type.String())),
@@ -2398,11 +2707,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             strategy: Type.String(), outcome: Type.Optional(Type.String()),
             evidence_refs: Type.Optional(Type.Array(Type.String())),
           }))),
+          observations: Type.Optional(Type.Array(Type.String())),
+          evidence_refs: Type.Optional(Type.Array(Type.String())),
           stale_after_unit: Type.Optional(Type.Number()),
         }),
         execute: async (args: Record<string, any>) => {
-          try { return result(recordTaskStateFromTask(normalizeTaskStatePatch(args as Record<string, unknown>), "adapt")); }
-          catch (error) { return result(String(error), true); }
+          try {
+            const evidenceRefs = Array.isArray(args?.evidence_refs)
+              ? args.evidence_refs.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 8)
+              : [];
+            return result(recordTaskStateFromTask(normalizeTaskStatePatch(args as Record<string, unknown>), "adapt", { evidence_refs: evidenceRefs }));
+          } catch (error) { return result(String(error), true); }
         } },
     ];
     let adaptProbeCount = 0;
@@ -3284,68 +3599,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const validUnit = settlement.valid;
         const duplicateReceipt = settlement.duplicate;
         const activePin = readPinnedExperiment();
-        if (activePin) {
-          if (settled && !duplicateReceipt && settledStatus !== "unknown") {
-            const rawScore = (settledReceipt as { score?: unknown }).score;
-            const score = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore : null;
-            const rawMs = (settledReceipt as { elapsed_ms?: unknown }).elapsed_ms;
-            const rawS = (settledReceipt as { elapsed_s?: unknown; metrics?: { elapsed_s?: unknown } }).elapsed_s
-              ?? (settledReceipt as { metrics?: { elapsed_s?: unknown } }).metrics?.elapsed_s;
-            const evalS = typeof rawMs === "number" && Number.isFinite(rawMs) ? rawMs / 1000
-              : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
-            const submittedHyp = typeof (settledReceipt as { hypothesis?: unknown }).hypothesis === "string"
-              ? String((settledReceipt as { hypothesis?: string }).hypothesis).slice(0, 120) : undefined;
-            const diag = typeof (settledReceipt as { diagnostic?: unknown }).diagnostic === "string"
-              ? String((settledReceipt as { diagnostic?: string }).diagnostic).slice(0, 180) : undefined;
-            const improved = Boolean((settledReceipt as { improved?: unknown }).improved);
-            appendExperimentOutcome({
-              id: activePin.id,
-              pinned_at_boundary: activePin.pinned_at_boundary,
-              settled_at_boundary: reviewBoundary + 1,
-              status: "resolved",
-              hypothesis: activePin.hypothesis,
-              test: activePin.test,
-              expected: activePin.expected,
-              ...(activePin.falsifier ? { falsifier: activePin.falsifier } : {}),
-              receipt_status: settledStatus,
-              valid: settlement.valid,
-              score,
-              improved,
-              ...(evalS !== undefined ? { eval_s: evalS } : {}),
-              ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
-              ...(diag ? { diagnostic: diag } : {}),
-            });
-            clearPinnedExperiment();
-            recordProcess({ type: "experiment_resolved", id: activePin.id, valid: settlement.valid, score, improved });
-            const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
-            if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) transitionProposal(proposalsPath, tracked.id, {
-              status: "evaluated",
-              outcome: improved ? "improved" : "no_improvement",
-              reason: `resolved at unit receipt (${settledStatus})`,
-              evidence_refs: [`seq:${sequence}`],
-            });
-          } else {
-            const nextAge = activePin.age + 1;
-            if (nextAge >= activePin.ttl) {
-              const expiryReason = duplicateReceipt
-                ? "duplicate_submission_without_new_eval"
-                : settledStatus === "unknown"
-                  ? "ungraded_or_no_submission"
-                  : "unsettled_before_ttl";
-              appendExperimentOutcome({ ...activePin, settled_at_boundary: reviewBoundary, status: "expired", receipt_status: settledStatus, expiry_reason: expiryReason });
-              clearPinnedExperiment();
-              recordProcess({ type: "experiment_expired", id: activePin.id, age: nextAge, reason: expiryReason });
-              const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
-              if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) transitionProposal(proposalsPath, tracked.id, {
-                status: "expired", reason: expiryReason, evidence_refs: [`seq:${sequence}`],
-              });
-            } else {
-              writePinnedExperiment({ ...activePin, age: nextAge });
-              const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
-              if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) appendProposal(proposalsPath, { ...tracked, age: nextAge, updated_at: new Date().toISOString() });
-            }
-          }
-        }
+        advanceProposalsOnReceipt(sequence, settledReceipt as Record<string, unknown>, settlement, settledStatus);
+        void activePin;
         if (unitHadCleanLocalVerify && settlement.failed && !duplicateReceipt) {
           localOkOfficialFailedCount++;
           recordProcess({ type: "local_ok_official_failed", sequence, tool_count: unitToolWaits.length });
@@ -3364,10 +3619,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 ...(typeof settledRecord.sha256 === "string" ? { ref: settledRecord.sha256 } : {}),
               },
             } : {}),
-            ...(typeof settledRecord.hypothesis === "string" && settledRecord.hypothesis.trim()
-              ? { hypothesis: settledRecord.hypothesis.trim().slice(0, 200) } : {}),
-            ...(settlement.valid ? {} : { next_step: "inspect the failed receipt before continuing" }),
-          }, "task");
+            last_receipt: {
+              sequence,
+              status: settledStatus,
+              valid: settlement.valid,
+              ...(receiptScore !== undefined ? { score: receiptScore } : {}),
+              ...(typeof settledRecord.improved === "boolean" ? { improved: settledRecord.improved } : {}),
+            },
+          }, "host", { evidence_refs: [`seq:${sequence}`] });
         }
         // consultCallsThisUnit is reset per unit; the consult cap would already stop the agent,
         // so the count at receipt time equals consults made in this unit.
@@ -4112,6 +4371,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           expected: Type.String(),
           falsifier: Type.Optional(Type.String()),
           ttl: Type.Optional(Type.Number()),
+          recommended_components: Type.Optional(Type.Array(Type.String())),
         })),
       }),
       execute: async (_id: string, args: Record<string, any>) => {
@@ -4125,18 +4385,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           note: String(args?.note ?? ""),
           ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
         };
-        if (nextExperiment) {
-          try {
-            const patch = normalizeTaskStatePatch({
-              hypothesis: nextExperiment.hypothesis,
-              next_step: nextExperiment.test,
-              stale_after_unit: nextExperiment.ttl ?? 3,
-            });
-            recordTaskStateFromTask(patch, "adapt");
-          } catch { /* best-effort task state mirror; the pinned experiment remains authoritative */ }
-        }
+        // finish_evolution only records a proposal. It must never rewrite TASK's fields:
+        // TASK decides with respond_proposal(accept|reject|defer).
         return {
-          content: [{ type: "text", text: `review finished: ${decision}${nextExperiment ? " (pinned next_experiment)" : ""}` }],
+          content: [{ type: "text", text: `review finished: ${decision}${nextExperiment ? " (proposed next_experiment for TASK decision; not active until TASK accepts)" : ""}` }],
           details: { arc_action_boundary: true, finish_evolution: true },
           evidence: { arc_action_boundary: true },
           terminate: true,
@@ -4445,11 +4697,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     name: "update_task_state",
     label: "update_task_state",
     executionMode: "sequential",
-    description: "Update the shared TASK/ADAPT task state (hypothesis, next_step, working_set, bottlenecks, tried, stale_after_unit). TASK and ADAPT both read this state; keep updates short, evidence-linked, and explicit about what changed.",
+    description: "Update TASK-owned shared task state (hypothesis, next_step, working_set, active_proposal, stale_after_unit). ADAPT-owned bottlenecks/observations belong to ADAPT and are ignored here. Keep updates short, evidence-linked, and explicit about what changed; evidence_refs optionally cite seq:/action:/proposal: refs.",
     parameters: Type.Object({
       hypothesis: Type.Optional(Type.String()),
       next_step: Type.Optional(Type.String()),
       working_set: Type.Optional(Type.Array(Type.String())),
+      active_proposal: Type.Optional(Type.String()),
       bottlenecks: Type.Optional(Type.Array(Type.Object({
         id: Type.Optional(Type.String()),
         statement: Type.String(),
@@ -4461,13 +4714,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         outcome: Type.Optional(Type.String()),
         evidence_refs: Type.Optional(Type.Array(Type.String())),
       }))),
+      observations: Type.Optional(Type.Array(Type.String())),
+      evidence_refs: Type.Optional(Type.Array(Type.String())),
       stale_after_unit: Type.Optional(Type.Number()),
     }),
     async execute(_id, args) {
       try {
         const patch = normalizeTaskStatePatch(args as Record<string, unknown>);
-        const state = recordTaskStateFromTask(patch, activeAdaptTurn ? "adapt" : "task");
-        return result(state);
+        const evidenceRefs = Array.isArray(args?.evidence_refs)
+          ? args.evidence_refs.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 8)
+          : [];
+        return result(recordTaskStateFromTask(patch, isAdaptActive() ? "adapt" : "task", { evidence_refs: evidenceRefs }));
       } catch (error) { return result(String(error), true); }
     },
   });
@@ -4475,7 +4732,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     name: "respond_proposal",
     label: "respond_proposal",
     executionMode: "sequential",
-    description: "Accept, reject, or defer an ADAPT proposal in the shared proposal state machine. A rejected/deferred proposal is a valid result; include a short reason.",
+    description: "Accept, reject, or defer an ADAPT proposal in the shared proposal state machine. accept activates one experiment bound to the proposal and links the next submission to it; reject clears a matching active experiment; defer keeps it pending. A rejected/deferred proposal is a valid result; include a short reason.",
     parameters: Type.Object({
       id: Type.String(),
       decision: Type.Union([Type.Literal("accept"), Type.Literal("reject"), Type.Literal("defer")]),
@@ -4683,22 +4940,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const backgroundJobsBlock = jobManager
       ? formatBackgroundJobsBlock(jobManager.listSummaries(), jobManager.peekUnreadCompleted())
       : "";
-    const activePin = readPinnedExperiment();
-    const pinnedExperimentBlock = activePin
-      ? [
-          `[Pinned Next Experiment (${activePin.id}, attempt ${activePin.age + 1}/${activePin.ttl})]`,
-          `hypothesis: ${activePin.hypothesis.slice(0, 140)}`,
-          `test: ${activePin.test.slice(0, 160)}`,
-          `expected: ${activePin.expected.slice(0, 120)}${activePin.falsifier ? ` | falsifier: ${activePin.falsifier.slice(0, 100)}` : ""}`,
-          `Carry the outcome in ${options.submission.name}.decision (or note why local evidence superseded it).`,
-        ].join("\n")
-      : "";
-    const recentExpOutcomes = readExperimentOutcomes().slice(-2);
-    const recentExperimentsBlock = recentExpOutcomes.length
-      ? [
-          "[Recent Experiment Outcomes]",
-          ...recentExpOutcomes.map((o: Record<string, any>) => formatExperimentOutcome(o)),
-        ].join("\n")
+    const sharedStateBlock = taskStateBlock();
+    const experimentStateBlock = (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir || existsSync(resolve(root, "work", "experiment_ledger.jsonl")))
+      ? renderExperimentStateCard({
+        ledgerPath: workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl"),
+        branchesDir: workspacePolicy?.branchesDir ?? resolve(root, "work"),
+        stateFilePath: workspacePolicy?.stateFilePath,
+        cacheDir: harnessCacheDir,
+      })
       : "";
     const workflowPlanBlock = activeWorkflowPlan && (
       activeWorkflowPlan.instructions.length > 0
@@ -4712,16 +4961,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const experimentStateBlock = (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir || existsSync(resolve(root, "work", "experiment_ledger.jsonl")))
-      ? renderExperimentStateCard({
-        ledgerPath: workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl"),
-        branchesDir: workspacePolicy?.branchesDir ?? resolve(root, "work"),
-        stateFilePath: workspacePolicy?.stateFilePath,
-        cacheDir: harnessCacheDir,
-      })
-      : "";
-    const sharedStateBlock = taskStateBlock();
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${sharedStateBlock ? `\n${sharedStateBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${sharedStateBlock ? `\n${sharedStateBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];
@@ -5125,8 +5365,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
       jobManager?.cancelAllRunning("unit_submitted");
-      pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId };
+      const linkedPin = readPinnedExperiment();
+      const linkedProposal = linkedPin ? (linkedPin.proposal_id ?? proposalIdForPin(linkedPin.id)) : undefined;
+      pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId, ...(linkedProposal ? { proposal_id: linkedProposal } : {}) };
       completedActions.set(toolCallId, pendingAction);
+      if (linkedProposal) {
+        if (linkedPin && linkedPin.proposal_id === undefined) writePinnedExperiment({ ...linkedPin, proposal_id: linkedProposal });
+        actionProposalLinks.set(pendingAction.id, linkedProposal);
+        const proposal = readProposalsSafe().find(item => item.id === linkedProposal);
+        if (proposal) {
+          transitionProposalWith(linkedProposal, {
+            linked_submissions: [...(proposal.linked_submissions ?? []), { action_id: pendingAction.id, call_id: toolCallId, sequence: syncedSequence }].slice(-8),
+          });
+        }
+        recordProcess({
+          type: "proposal_linked_submission",
+          proposal_id: linkedProposal,
+          id: linkedProposal,
+          action_id: pendingAction.id,
+          call_id: toolCallId,
+          ...(linkedPin ? { experiment_id: linkedPin.id } : {}),
+        });
+      }
       toolCallsThisUnit = 0;
       jobWaitCallsThisUnit = 0;
       consecutiveIdleJobWaits = 0;
@@ -5137,7 +5397,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       nestedCallsThisUnit = 0;
       consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],
-        details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true } },
+        details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true }, ...(linkedProposal ? { proposal_id: linkedProposal } : {}) },
         evidence: { arc_action_boundary: true }, terminate: true };
     },
   });

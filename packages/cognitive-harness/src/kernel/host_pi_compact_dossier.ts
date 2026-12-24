@@ -556,6 +556,28 @@ export function buildCompactDossier(input: Record<string, any>): string {
     last_review: latestReview,
     ...(input.taskState && Object.keys(input.taskState).length ? { task_state: input.taskState } : {}),
     ...(Array.isArray(input.proposals) && input.proposals.length ? { proposals: input.proposals.slice(-6) } : {}),
+    ...(input.proposalFunnel ? { proposal_funnel: input.proposalFunnel } : {}),
+    ...(Array.isArray(input.recentStateUpdates) && input.recentStateUpdates.length
+      ? { recent_state_updates: input.recentStateUpdates.slice(-8) } : {}),
+    ...(() => {
+      const events = Array.isArray(processEvents) ? processEvents as Array<Record<string, any>> : [];
+      const orient = events.filter(event => event.type === "orient_decision").slice(-6)
+        .map(event => omitEmpty({
+          sequence: event.sequence,
+          actor: event.actor,
+          decision: event.decision,
+          reason: clip(event.reason, 120),
+          proposal_id: event.proposal_id,
+          probe_tool: event.probe_tool,
+        }));
+      const probes = events.filter(event => event.type === "probe" && event.actor !== "adapt").slice(-4)
+        .map(event => omitEmpty({ sequence: event.sequence, tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
+      if (!orient.length && !probes.length) return {};
+      return {
+        orient_decisions: orient.length ? orient : undefined,
+        probe_usage: probes.length ? { count: events.filter(event => event.type === "probe" && event.actor !== "adapt").length, recent: probes } : undefined,
+      };
+    })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
   };
   let dossier: Record<string, unknown> = shared;

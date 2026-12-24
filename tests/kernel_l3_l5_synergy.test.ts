@@ -117,13 +117,20 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
       },
     }],
   })));
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")), "ADAPT creates a proposal only; TASK accept activates the experiment");
+  const proposal1 = readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).at(-1);
+  assert.equal(proposal1.status, "proposed");
+  assert.equal(proposal1.ttl, 2);
+  const accepted = await tools.get("respond_proposal").execute("acc1", { id: proposal1.id, decision: "accept", reason: "run it" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
   assert.equal(existsSync(join(root, "pinned-experiment.json")), true);
 
-  // Unit 2 TASK sees [Pinned Next Experiment]
+  // Unit 2 TASK sees the active experiment in the shared task state
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
   await commands.get("_cognitive_sync").handler("3");
   const start2 = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
-  assert.match(start2.systemPrompt, /\[Pinned Next Experiment \(exp@2, attempt 1\/2\)\]/);
+  assert.match(start2.systemPrompt, /\[Shared Task State\]/);
+  assert.match(start2.systemPrompt, /active_experiment: exp@2 \(proposal prop@2, attempt 1\/2\)/);
   assert.match(start2.systemPrompt, /reduce internal budget to 40s and submit/);
 
   // Unit 2 resolves pin via executed receipt
@@ -157,7 +164,8 @@ test("B1: Pinned Next Experiment flows ADAPT -> TASK -> receipt resolution -> st
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 5, type: "input", task: { prompt: "opt", iteration: 3 } }) + "\n");
   await commands.get("_cognitive_sync").handler("5");
   const start3 = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
-  assert.match(start3.systemPrompt, /\[Recent Experiment Outcomes\]/);
+  assert.match(start3.systemPrompt, /\[Shared Task State\]/);
+  assert.match(start3.systemPrompt, /recent_experiments:/);
   assert.match(start3.systemPrompt, /exp@2 \[receipt: valid, score=96\.5, eval=15s\]/);
   assert.match(start3.systemPrompt, /Planned: reduce internal budget to 40s and submit/);
   assert.match(start3.systemPrompt, /Submitted: reduced internal budget to 40s/);
@@ -190,7 +198,7 @@ test("B1: Pinned Next Experiment expires after ttl unsubmitted unknown receipts"
   const root = mkdtempSync(join(tmpdir(), "b1-ttl-"));
   const ws = join(root, "ws");
   mkdirSync(ws, { recursive: true });
-  const { commands } = makeHost({ root, workspaceRoot: ws });
+  const { tools, commands } = makeHost({ root, workspaceRoot: ws });
 
   // Unit 1 unknown+valid:false triggers ADAPT
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "opt", iteration: 1 } }) + "\n");
@@ -216,6 +224,10 @@ test("B1: Pinned Next Experiment expires after ttl unsubmitted unknown receipts"
       },
     }],
   })));
+  const proposal = readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).at(-1);
+  assert.equal(proposal.status, "proposed");
+  const accepted = await tools.get("respond_proposal").execute("acc-ttl", { id: proposal.id, decision: "accept", reason: "try it" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
 
   // Unit 2 unknown -> age becomes 1 (< 2), still pinned
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");

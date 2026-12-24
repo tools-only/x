@@ -6,6 +6,7 @@ export type PinnedExperimentInput = {
   expected: string;
   falsifier?: string;
   ttl?: number;
+  recommended_components?: string[];
 };
 
 export function createSessionDeadline(options: {
@@ -119,6 +120,7 @@ export async function runEvolutionSession(options: {
               expected: Type.String(),
               falsifier: Type.Optional(Type.String()),
               ttl: Type.Optional(Type.Number()),
+              recommended_components: Type.Optional(Type.Array(Type.String())),
             })) }),
         }],
         };
@@ -157,12 +159,17 @@ export async function runEvolutionSession(options: {
               const rawFalsifier = typeof rawExp.falsifier === "string" ? rawExp.falsifier.trim() : "";
               const hasExplicitTtl = rawExp.ttl !== undefined && rawExp.ttl !== null && Number.isFinite(Number(rawExp.ttl));
               const ttl = hasExplicitTtl ? Math.min(6, Math.max(1, Math.floor(Number(rawExp.ttl)))) : undefined;
+              const recommended = Array.isArray(rawExp.recommended_components)
+                ? rawExp.recommended_components.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
+                  .slice(0, 6).map((item: string) => item.trim().slice(0, 80))
+                : [];
               nextExperiment = {
                 hypothesis,
                 test,
                 expected,
                 ...(rawFalsifier ? { falsifier: rawFalsifier } : {}),
                 ...(ttl !== undefined ? { ttl } : {}),
+                ...(recommended.length ? { recommended_components: recommended } : {}),
               };
             }
           }
