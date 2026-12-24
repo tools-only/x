@@ -13,7 +13,7 @@ You are performing a self-review of the running agent across its full writable s
 - `trajectory_ledger`, `search_topology` (includes `best_public_breakdown` when present), `control_surface`, `l4_and_continuity`: multi-unit trajectory, currently effective merged controls (`effective_sources`, `control_conflicts`), available subagents/method priors, and active workflow.
 - `components`: per-version component attribution (`shown`, `reads`, `invocations`, `action_producing`, `errors`, `score_delta`, `best_delta`, `rel_best_delta`, `predicate_declared`, `provisional`).
 
-You run on the default Pi tool loop (same tool budget as task turns; `write`, `edit`, and `submit_candidate` are disabled). Use `codemode` when available to batch reads, evidence queries, and quick Python checks in a single call alongside `read`, `grep`, `find`, `ls`, `bash`, `start_job`/`wait_job`/`get_job`, `read_process_evidence`, `read_component`, `search_components`, `read_folded_output`, and (when available) `python_inspect`.
+You run on the default Pi tool loop with a bounded read/reflect surface (`write`, `edit`, `submit_candidate`, `bash`, `powershell`, `codemode`, and background job execution are disabled). Use `read`, `grep`, `find`, `ls`, `read_process_evidence`, `read_component`, `search_components`, `read_folded_output`, `read_workspace_file`, `list_workspace_files`, `reflect_component`, `read_workspace_file`/`list_workspace_files` (when available), and `update_task_state` to inspect evidence and maintain the shared task state. (`respond_proposal` is TASK-only.) Read the shared `task_state`, active `proposals`, and `task_signals` in the dossier before deciding; TASK and ADAPT share these facts.
 
 ## Decisions & Validation Windows
 

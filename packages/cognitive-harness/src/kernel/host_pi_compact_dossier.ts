@@ -554,6 +554,9 @@ export function buildCompactDossier(input: Record<string, any>): string {
     official_eval_budget: brief?.official_eval_budget ? omitEmpty(brief.official_eval_budget) : undefined,
     pass1_handoff: input.pass1Handoff,
     last_review: latestReview,
+    ...(input.taskState && Object.keys(input.taskState).length ? { task_state: input.taskState } : {}),
+    ...(Array.isArray(input.proposals) && input.proposals.length ? { proposals: input.proposals.slice(-6) } : {}),
+    ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
   };
   let dossier: Record<string, unknown> = shared;
   const diagnosticsSnapshot = diagnostics;

@@ -3277,10 +3277,14 @@ test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors 
   const begin = JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8"));
   assert.equal(begin.ok, true);
   assert.equal(begin.reflect_track, "unified");
-  assert.ok(activeTools.includes("codemode"));
-  assert.ok(activeTools.includes("bash"));
+  assert.ok(activeTools.includes("read"));
   assert.ok(activeTools.includes("read_process_evidence"));
   assert.ok(activeTools.includes("finish_evolution"));
+  assert.ok(activeTools.includes("update_task_state"));
+  assert.ok(!activeTools.includes("respond_proposal"));
+  assert.ok(!activeTools.includes("bash"));
+  assert.ok(!activeTools.includes("codemode"));
+  assert.ok(!activeTools.includes("start_job"));
   assert.ok(!activeTools.includes("write"));
   assert.ok(!activeTools.includes("edit"));
   assert.ok(!activeTools.includes("submit_candidate"));
@@ -3305,10 +3309,13 @@ test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors 
   assert.equal((hooks.get("tool_call")({ toolName: "edit", input: { path: targetFile } })).block, true);
   assert.equal((hooks.get("tool_call")({ toolName: "submit_candidate", input: {} })).block, true);
 
+  // ADAPT keeps read/reflect tools but removes general shell/codemode/job execution.
+  assert.equal((hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "codemode", input: { code: "1+1" } })).block, true);
   // Reuses maxToolCallsPerUnit=2 (allows 2 tool calls, blocks the 3rd, still exempts finish_evolution).
   assert.equal(hooks.get("tool_call")({ toolName: "read", input: { path: targetFile } }), undefined);
   assert.equal(hooks.get("tool_call")({ toolName: "reflect_component", input: {} }), undefined);
-  const thirdBlock = hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } });
+  const thirdBlock = hooks.get("tool_call")({ toolName: "grep", input: { pattern: "solve" } });
   assert.equal(thirdBlock.block, true);
   assert.match(thirdBlock.reason, /tool call limit reached/);
   assert.equal(hooks.get("tool_call")({ toolName: "finish_evolution", input: {} }), undefined);
@@ -3537,4 +3544,111 @@ test("Route B: L4 consult(readonly_verify=true) exposes workspace list/evidence 
   assert.ok(seenTools.includes("python_probe"));
   assert.match(probeReplyText, /reverted/);
   assert.equal(readFileSync(targetFile, "utf8"), "x = 1\n", "tampered target must be reverted after consult python_probe");
+});
+
+test("Shared task state and ADAPT proposals flow into TASK context, respond, and settle", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-task-state-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress", "duplicate", "improved"], minNoProgressStreak: 1,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { prompt: "optimize the objective" });
+  await host.commands.get("_cognitive_sync").handler("1");
+  const first = await host.tools.get("submit_candidate").execute("s1", { action: { answer: "a" } });
+  assert.equal(Boolean(first.isError), false, JSON.stringify(first));
+  writeReceipt(root, 2, { action_id: first.details.action_id, status: "executed", valid: true, improved: true, score: 1.2,
+    public_breakdown: { time_score: 2.0, voltage_score: 0.4 }, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("2");
+
+  const beforeAdapt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(beforeAdapt.systemPrompt, /\[Task State\]/);
+  assert.match(beforeAdapt.systemPrompt, /\[Task Signals\]/);
+  assert.match(beforeAdapt.systemPrompt, /best=1\.2/);
+
+  const adapter = host.commands.get("_cognitive_adapt");
+  let dossier = "";
+  await host.tools.get("update_task_state").execute("state-adapt", {
+    hypothesis: "time score is the bottleneck", next_step: "test a different neighbor family",
+    bottlenecks: [{ id: "b1", statement: "time_score dominates", evidence_refs: ["seq:2"], confidence: "observed" }],
+    working_set: ["work/inc.py"], stale_after_unit: 4,
+  });
+  await adapter.handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: {
+      streamSimple: (_model: any, req: any) => {
+        const rawContent = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+        dossier = typeof rawContent === "string" ? rawContent : JSON.stringify(rawContent ?? {});
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+            decision: "evolved", note: "proposal for TASK",
+            next_experiment: { hypothesis: "try a structurally different neighbor", test: "implement variant A",
+              expected: "score improves", falsifier: "no gain", ttl: 3 },
+          } },
+        ] }) };
+      },
+    },
+  });
+  const parsedDossier = JSON.parse(dossier);
+  assert.equal(parsedDossier.task_state.hypothesis, "time score is the bottleneck");
+  assert.equal(parsedDossier.task_state.bottlenecks[0].id, "b1");
+  assert.equal(parsedDossier.task_signals.best_score, 1.2);
+
+  const proposalFile = join(root, "proposals.jsonl");
+  const proposals = readFileSync(proposalFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const proposed = proposals.find((item: any) => item.status === "proposed");
+  assert.ok(proposed, "finish_evolution next_experiment must create a proposal");
+  assert.equal(proposed.id, "prop@2");
+
+  const nextInput = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(nextInput.systemPrompt, /\[Proposal prop@2\]/);
+  assert.match(nextInput.systemPrompt, /try a structurally different neighbor/);
+
+  // TASK can defer then accept the proposal; rejection clears the active pin.
+  const deferred = await host.tools.get("respond_proposal").execute("p1", { id: proposed.id, decision: "defer", reason: "finish current unit first" });
+  assert.equal(Boolean(deferred.isError), false, JSON.stringify(deferred));
+  const accepted = await host.tools.get("respond_proposal").execute("p2", { id: proposed.id, decision: "accept", reason: "testing now" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+  assert.equal(JSON.parse(accepted.content[0].text).status, "accepted");
+
+  // A settled official receipt resolves the accepted proposal to evaluated.
+  writeInput(root, 3, { prompt: "optimize the objective" });
+  await host.commands.get("_cognitive_sync").handler("3");
+  const second = await host.tools.get("submit_candidate").execute("s2", { action: { answer: "b" } });
+  writeReceipt(root, 4, { action_id: second.details.action_id, status: "executed", valid: true, improved: false,
+    score: 1.25, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("4");
+  const settled = readFileSync(proposalFile, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .filter((item: any) => item.id === proposed.id).at(-1);
+  assert.equal(settled.status, "evaluated");
+  assert.equal(settled.outcome, "no_improvement");
+  const taskStateAfter = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(taskStateAfter.best.score, 1.25);
+
+  // Rejecting a new proposal is a valid outcome and removes its active pin.
+  writeInput(root, 5, { prompt: "optimize the objective" });
+  await host.commands.get("_cognitive_sync").handler("5");
+  const third = await host.tools.get("submit_candidate").execute("s3", { action: { answer: "c" } });
+  writeReceipt(root, 6, { action_id: third.details.action_id, status: "executed", valid: false, improved: false,
+    score: 1.25, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("6");
+  await adapter.handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+      { type: "toolCall", id: "fin2", name: "finish_evolution", arguments: {
+        decision: "no_change", note: "second proposal",
+        next_experiment: { hypothesis: "stop exploring", test: "do not run", expected: "none", ttl: 2 },
+      } },
+    ] }) }) },
+  });
+  const secondProposal = readFileSync(proposalFile, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .filter((item: any) => item.status === "proposed").at(-1);
+  assert.ok(secondProposal);
+  const rejected = await host.tools.get("respond_proposal").execute("r1", { id: secondProposal.id, decision: "reject", reason: "not actionable" });
+  assert.equal(Boolean(rejected.isError), false, JSON.stringify(rejected));
+  assert.equal(JSON.parse(rejected.content[0].text).status, "rejected");
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")), "rejecting the active proposal must clear its pin");
 });

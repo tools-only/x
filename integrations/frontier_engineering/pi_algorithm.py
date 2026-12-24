@@ -785,6 +785,16 @@ class CognitivePiAlgorithm(Algorithm):
                 except TimeoutError as exc:
                     end_meta["timed_out"] = True
                     end_meta["error"] = str(exc)[:500]
+                    # A timed-out ADAPT turn must be aborted before the host finalizes
+                    # the review; otherwise its still-running turn can leak into the
+                    # next TASK unit and execute/commit as task work.
+                    try:
+                        abort = getattr(kernel, "abort", None)
+                        if callable(abort):
+                            abort()
+                            kernel.wait_for_agent_events(timeout=10.0)
+                    except Exception:
+                        pass
                 except Exception as exc:  # noqa: BLE001 - ensure _cognitive_adapt_end always runs
                     end_meta["error"] = str(exc)[:500]
                 finally:

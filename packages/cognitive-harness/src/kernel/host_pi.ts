@@ -29,6 +29,10 @@ import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
 import {
+  activeProposals, appendProposal, mergeTaskState, normalizeTaskStatePatch, readProposals, readTaskState,
+  renderSignalSummary, renderTaskStateBlock, transitionProposal, writeTaskState, type TaskState,
+} from "./task_state.ts";
+import {
   detectLongBlockingSleep,
   formatBackgroundJobsBlock,
   formatJobCompletionNotice,
@@ -315,6 +319,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const pinnedExperimentPath = resolve(root, "pinned-experiment.json");
   const experimentOutcomesPath = resolve(root, "experiment-outcomes.jsonl");
   const reviewContinuationPath = resolve(root, "review-continuation.json");
+  const taskStatePath = resolve(root, "task-state.json");
+  const proposalsPath = resolve(root, "proposals.jsonl");
+  const readTaskStateSafe = () => readTaskState(taskStatePath);
+  const readProposalsSafe = () => readProposals(proposalsPath);
+  const currentUnitNumber = () => Number(system.continuity.snapshot().unitId ?? 0) || undefined;
   const readReviewContinuation = (): Record<string, unknown> | undefined => {
     if (!existsSync(reviewContinuationPath)) return undefined;
     try {
@@ -678,7 +687,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let activeAdaptTurn: AdaptActiveTurn | undefined;
   const isAdaptActive = () => Boolean(evolutionController || activeAdaptTurn);
   const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect"]);
-  const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool]);
+  const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool, "bash", "powershell", "codemode", "start_job", "wait_job", "get_job", "cancel_job"]);
+  const ADAPT_ALLOWED_TOOLS = new Set([
+    "read", "grep", "find", "ls", "read_component", "search_components", "reflect_component",
+    "read_process_evidence", "read_folded_output", "finish_evolution", "python_inspect", "python_probe", "consult", "update_task_state",
+  ]);
   const stripAdaptOnlyTools = () => {
     if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
     const current = pi.getActiveTools();
@@ -1077,10 +1090,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const isStop = earlyStop?.enabled && name === earlyStopTool;
     const isSubmit = name === options.submission.name;
     const isFinishAdapt = Boolean(activeAdaptTurn && name === "finish_evolution");
-    if (activeAdaptTurn && ADAPT_BLOCKED_TASK_TOOLS().has(name)) {
+    if (activeAdaptTurn && (ADAPT_BLOCKED_TASK_TOOLS().has(name) || !ADAPT_ALLOWED_TOOLS.has(name))) {
       return {
         block: true as const,
-        reason: "ADAPT review is read-only for task workspace/submission; use reflect_component to evolve components or finish_evolution to conclude",
+        reason: "ADAPT review is a bounded read/reflect pass: task workspace mutation and general shell/codemode/job execution are disabled; use read/read_component/read_process_evidence/reflect_component/respond_proposal/finish_evolution",
       };
     }
     if (!isAdaptActive() && providerCircuitTripped && !isStop) {
@@ -1947,6 +1960,26 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       recomputeControls();
     }
   };
+  const proposalIdForPin = (pinId: string) => pinId.replace(/^exp@/, "prop@");
+  const recordProposalForPin = (pin: PinnedExperiment, status: "proposed" = "proposed") => {
+    const id = proposalIdForPin(pin.id);
+    const existing = readProposalsSafe().find(item => item.id === id);
+    appendProposal(proposalsPath, {
+      id,
+      boundary_sequence: pin.pinned_at_sequence,
+      status,
+      hypothesis: pin.hypothesis,
+      test: pin.test,
+      expected: pin.expected,
+      ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
+      ttl: pin.ttl,
+      age: pin.age ?? 0,
+      ...(existing?.reason ? { reason: existing.reason } : {}),
+      ...(existing?.outcome ? { outcome: existing.outcome } : {}),
+      ...(existing?.evidence_refs ? { evidence_refs: existing.evidence_refs } : {}),
+      updated_at: new Date().toISOString(),
+    });
+  };
   const applyPinnedExperiment = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
     if (!exp) return;
     const defaultTtl = Math.max(2, Number(options.defaultEvolution?.noProgressCooldown ?? 2) || 2);
@@ -1956,6 +1989,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (existing) {
       appendExperimentOutcome({ ...existing, settled_at_boundary: reviewBoundary, status: "superseded", superseded_by: pinId });
       recordProcess({ type: "experiment_superseded", id: existing.id, superseded_by: pinId, age: existing.age, ttl: existing.ttl });
+      const oldProp = readProposalsSafe().find(item => item.id === proposalIdForPin(existing.id));
+      if (oldProp && ["proposed", "accepted", "deferred"].includes(oldProp.status)) transitionProposal(proposalsPath, oldProp.id, { status: "superseded", reason: `superseded_by ${pinId}` });
     }
     const pin: PinnedExperiment = {
       id: pinId,
@@ -1970,6 +2005,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       age: 0,
     };
     writePinnedExperiment(pin);
+    recordProposalForPin(pin, "proposed");
     recordProcess({
       type: "experiment_pinned",
       id: pin.id,
@@ -1979,6 +2015,90 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       expected: pin.expected,
       ttl,
     });
+  };
+  const readTaskSignals = (): Record<string, unknown> => {
+    const receipts = publicReceipts as Array<Record<string, any>>;
+    const scored = receipts
+      .map(item => ({ item, score: typeof item?.score === "number" && Number.isFinite(item.score) ? item.score : undefined }))
+      .filter(entry => entry.score !== undefined);
+    const latest = receipts.at(-1);
+    const latestScore = latest && typeof latest.score === "number" && Number.isFinite(latest.score) ? latest.score : undefined;
+    const bestScore = scored.length ? Math.max(...scored.map(entry => entry.score as number)) : latestScore;
+    const recentScores = scored.slice(-5).map(entry => entry.score);
+    const recentDeltas = receipts.slice(-5).map(item => typeof item?.delta_vs_parent === "number" ? item.delta_vs_parent
+      : (typeof item?.improved === "boolean" ? (item.improved ? "improved" : "no_gain") : undefined)).filter(item => item !== undefined);
+    const extractBreakdown = (obj: unknown): Record<string, unknown> | undefined => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+      const raw = obj as Record<string, unknown>;
+      const nested = raw.public_breakdown && typeof raw.public_breakdown === "object" && !Array.isArray(raw.public_breakdown)
+        ? raw.public_breakdown as Record<string, unknown> : raw;
+      const entries = Object.entries(nested).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
+      return entries.length ? Object.fromEntries(entries.slice(0, 12)) : undefined;
+    };
+    const latestBreakdown = extractBreakdown((latest as Record<string, unknown> | undefined));
+    const bestBreakdown = latestBreakdown;
+    const breakdownDelta = latestBreakdown
+      ? Object.entries(latestBreakdown).slice(0, 8).map(([key, value]) => `${key}:${Number(value).toPrecision(4)}`).join(",")
+      : undefined;
+    const historyEvents = history().filter(item => item.type === "receipt");
+    const recent = historyEvents.slice(-5).map(item => item.receipt ?? item);
+    const duplicatesRecent = recent.filter(item => Boolean(item.duplicate || item.decision === "duplicate_submission")).length;
+    const invalidsRecent = recent.filter(item => item.valid === false && !item.duplicate).length;
+    const bestRef = scored.length ? String(scored.at(-1)?.item?.sha256 ?? scored.at(-1)?.item?.action_id ?? "") || undefined : undefined;
+    return {
+      best_score: bestScore,
+      last_score: latestScore,
+      last_delta_vs_parent: typeof latest?.delta_vs_parent === "number" ? latest.delta_vs_parent : undefined,
+      no_progress_streak: noProgressStreak,
+      small_positive_gain_streak: smallPositiveGainStreak,
+      plateau_active: typeof latest?.plateau_active === "boolean" ? latest.plateau_active : undefined,
+      duplicates_recent: duplicatesRecent,
+      invalids_recent: invalidsRecent,
+      local_ok_official_failed: localOkOfficialFailedCount,
+      recent_scores: recentScores,
+      recent_deltas: recentDeltas,
+      ...(latestBreakdown ? { latest_breakdown: latestBreakdown } : {}),
+      ...(bestBreakdown ? { best_breakdown: bestBreakdown } : {}),
+      ...(breakdownDelta ? { breakdown_delta: breakdownDelta } : {}),
+      best_ref: bestRef,
+    };
+  };
+  const taskStateBlock = (opts: { charLimit?: number } = {}) => {
+    const state = readTaskStateSafe();
+    const proposals = readProposalsSafe();
+    const parts: string[] = [];
+    if (Object.keys(state).length || activeProposals(proposals).length) {
+      parts.push(renderTaskStateBlock(state, proposals, { currentUnit: currentUnitNumber(), charLimit: opts.charLimit }));
+    }
+    const signals = renderSignalSummary(readTaskSignals());
+    if (signals) parts.push(signals);
+    return parts.filter(Boolean).join("\n");
+  };
+  const recordTaskStateFromTask = (patch: Partial<TaskState>, actor: "task" | "adapt" = "task") => {
+    const merged = mergeTaskState(readTaskStateSafe(), patch, actor, currentUnitNumber());
+    writeTaskState(taskStatePath, merged);
+    recordProcess({ type: "task_state_update", actor, fields: Object.keys(patch) });
+    return merged;
+  };
+  const respondToProposal = (args: Record<string, any>, actor: "task" = "task") => {
+    const id = String(args.id ?? "").trim();
+    const decision = String(args.decision ?? "").trim().toLowerCase();
+    if (!id) throw new Error("proposal id is required");
+    if (!["accept", "reject", "defer"].includes(decision)) throw new Error("decision must be accept, reject, or defer");
+    const current = readProposalsSafe().find(item => item.id === id);
+    if (!current) throw new Error(`unknown proposal: ${id}`);
+    if (!["proposed", "accepted", "deferred"].includes(current.status)) throw new Error(`proposal ${id} is already ${current.status}`);
+    const nextStatus = decision === "accept" ? "accepted" : decision === "reject" ? "rejected" : "deferred";
+    const reason = typeof args.reason === "string" && args.reason.trim() ? args.reason.trim().slice(0, 240) : undefined;
+    const updated = transitionProposal(proposalsPath, id, {
+      status: nextStatus, ...(reason ? { reason } : {}),
+    });
+    if (nextStatus === "rejected") {
+      const pin = readPinnedExperiment();
+      if (pin && proposalIdForPin(pin.id) === id) clearPinnedExperiment();
+    }
+    recordProcess({ type: "proposal_response", actor, id, decision: nextStatus, ...(reason ? { reason } : {}) });
+    return updated;
   };
   const currentControls = () => ({ ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) });
   const buildBoundaryDossier = (
@@ -2116,6 +2236,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
         pinnedExperiment: readPinnedExperiment(),
         experimentOutcomes: readExperimentOutcomes().slice(-4),
+        taskState: readTaskStateSafe(),
+        proposals: readProposalsSafe(),
+        taskSignals: readTaskSignals(),
         reviewContinuation: readReviewContinuation(),
         records, root,
       });
@@ -2157,6 +2280,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       wired_controls: wiredControls, wired_l5_controls: wiredControls,
       active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
       decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
+      ...(Object.keys(readTaskStateSafe()).length ? { task_state: readTaskStateSafe() } : {}),
+      ...(readProposalsSafe().length ? { proposals: readProposalsSafe().slice(-8) } : {}),
+      task_signals: readTaskSignals(),
       ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
       process_evidence: { task_recent: taskRecent,
         ...evidence,
@@ -2259,6 +2385,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         parameters: Type.Object({ code: Type.String() }),
         execute: async (args: Record<string, any>) => executePythonInspect(args, evolutionController?.signal) },
       ] : []),
+      { name: "update_task_state", description: "Update the shared TASK/ADAPT task state.",
+        parameters: Type.Object({
+          hypothesis: Type.Optional(Type.String()), next_step: Type.Optional(Type.String()),
+          working_set: Type.Optional(Type.Array(Type.String())),
+          bottlenecks: Type.Optional(Type.Array(Type.Object({
+            id: Type.Optional(Type.String()), statement: Type.String(),
+            evidence_refs: Type.Optional(Type.Array(Type.String())),
+            confidence: Type.Optional(Type.Union([Type.Literal("observed"), Type.Literal("hypothesis")])),
+          }))),
+          tried: Type.Optional(Type.Array(Type.Object({
+            strategy: Type.String(), outcome: Type.Optional(Type.String()),
+            evidence_refs: Type.Optional(Type.Array(Type.String())),
+          }))),
+          stale_after_unit: Type.Optional(Type.Number()),
+        }),
+        execute: async (args: Record<string, any>) => {
+          try { return result(recordTaskStateFromTask(normalizeTaskStatePatch(args as Record<string, unknown>), "adapt")); }
+          catch (error) { return result(String(error), true); }
+        } },
     ];
     let adaptProbeCount = 0;
     const adaptProbeDir = resolve(root, "adapt_probes");
@@ -3172,6 +3317,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             });
             clearPinnedExperiment();
             recordProcess({ type: "experiment_resolved", id: activePin.id, valid: settlement.valid, score, improved });
+            const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
+            if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) transitionProposal(proposalsPath, tracked.id, {
+              status: "evaluated",
+              outcome: improved ? "improved" : "no_improvement",
+              reason: `resolved at unit receipt (${settledStatus})`,
+              evidence_refs: [`seq:${sequence}`],
+            });
           } else {
             const nextAge = activePin.age + 1;
             if (nextAge >= activePin.ttl) {
@@ -3183,10 +3335,39 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               appendExperimentOutcome({ ...activePin, settled_at_boundary: reviewBoundary, status: "expired", receipt_status: settledStatus, expiry_reason: expiryReason });
               clearPinnedExperiment();
               recordProcess({ type: "experiment_expired", id: activePin.id, age: nextAge, reason: expiryReason });
+              const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
+              if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) transitionProposal(proposalsPath, tracked.id, {
+                status: "expired", reason: expiryReason, evidence_refs: [`seq:${sequence}`],
+              });
             } else {
               writePinnedExperiment({ ...activePin, age: nextAge });
+              const tracked = readProposalsSafe().find(item => item.id === proposalIdForPin(activePin.id));
+              if (tracked && ["proposed", "accepted", "deferred"].includes(tracked.status)) appendProposal(proposalsPath, { ...tracked, age: nextAge, updated_at: new Date().toISOString() });
             }
           }
+        }
+        if (unitHadCleanLocalVerify && settlement.failed && !duplicateReceipt) {
+          localOkOfficialFailedCount++;
+          recordProcess({ type: "local_ok_official_failed", sequence, tool_count: unitToolWaits.length });
+        }
+        {
+          const settledRecord = settledReceipt as Record<string, unknown>;
+          const receiptScore = typeof settledRecord.score === "number" && Number.isFinite(settledRecord.score)
+            ? Number(settledRecord.score) : undefined;
+          const priorScores = publicReceipts.slice(0, -1)
+            .map(item => item && typeof item === "object" ? (item as Record<string, unknown>).score : undefined)
+            .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+          recordTaskStateFromTask({
+            ...(receiptScore !== undefined ? {
+              best: {
+                score: Math.max(receiptScore, ...priorScores),
+                ...(typeof settledRecord.sha256 === "string" ? { ref: settledRecord.sha256 } : {}),
+              },
+            } : {}),
+            ...(typeof settledRecord.hypothesis === "string" && settledRecord.hypothesis.trim()
+              ? { hypothesis: settledRecord.hypothesis.trim().slice(0, 200) } : {}),
+            ...(settlement.valid ? {} : { next_step: "inspect the failed receipt before continuing" }),
+          }, "task");
         }
         // consultCallsThisUnit is reset per unit; the consult cap would already stop the agent,
         // so the count at receipt time equals consults made in this unit.
@@ -3757,11 +3938,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         foldedToolCallIds.clear();
         const toolsBeforeAdapt = typeof pi.getActiveTools === "function" ? [...(pi.getActiveTools() ?? [])] : [];
         if (typeof pi.setActiveTools === "function" && toolsBeforeAdapt.length > 0) {
-          const blocked = ADAPT_BLOCKED_TASK_TOOLS();
-          const adaptSet = new Set(toolsBeforeAdapt.filter(name => !blocked.has(name)));
+          const adaptSet = new Set(toolsBeforeAdapt.filter(name => ADAPT_ALLOWED_TOOLS.has(name)));
+          adaptSet.delete("respond_proposal");
           adaptSet.add("read_process_evidence");
           adaptSet.add("finish_evolution");
           if (kernelEnabled()) adaptSet.add("python_inspect");
+          adaptSet.add("update_task_state");
           pi.setActiveTools([...adaptSet]);
         }
         activeAdaptTurn = {
@@ -3943,6 +4125,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           note: String(args?.note ?? ""),
           ...(nextExperiment ? { next_experiment: nextExperiment } : {}),
         };
+        if (nextExperiment) {
+          try {
+            const patch = normalizeTaskStatePatch({
+              hypothesis: nextExperiment.hypothesis,
+              next_step: nextExperiment.test,
+              stale_after_unit: nextExperiment.ttl ?? 3,
+            });
+            recordTaskStateFromTask(patch, "adapt");
+          } catch { /* best-effort task state mirror; the pinned experiment remains authoritative */ }
+        }
         return {
           content: [{ type: "text", text: `review finished: ${decision}${nextExperiment ? " (pinned next_experiment)" : ""}` }],
           details: { arc_action_boundary: true, finish_evolution: true },
@@ -4249,6 +4441,53 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   };
   pi.registerTool(readTool);
+  pi.registerTool({
+    name: "update_task_state",
+    label: "update_task_state",
+    executionMode: "sequential",
+    description: "Update the shared TASK/ADAPT task state (hypothesis, next_step, working_set, bottlenecks, tried, stale_after_unit). TASK and ADAPT both read this state; keep updates short, evidence-linked, and explicit about what changed.",
+    parameters: Type.Object({
+      hypothesis: Type.Optional(Type.String()),
+      next_step: Type.Optional(Type.String()),
+      working_set: Type.Optional(Type.Array(Type.String())),
+      bottlenecks: Type.Optional(Type.Array(Type.Object({
+        id: Type.Optional(Type.String()),
+        statement: Type.String(),
+        evidence_refs: Type.Optional(Type.Array(Type.String())),
+        confidence: Type.Optional(Type.Union([Type.Literal("observed"), Type.Literal("hypothesis")])),
+      }))),
+      tried: Type.Optional(Type.Array(Type.Object({
+        strategy: Type.String(),
+        outcome: Type.Optional(Type.String()),
+        evidence_refs: Type.Optional(Type.Array(Type.String())),
+      }))),
+      stale_after_unit: Type.Optional(Type.Number()),
+    }),
+    async execute(_id, args) {
+      try {
+        const patch = normalizeTaskStatePatch(args as Record<string, unknown>);
+        const state = recordTaskStateFromTask(patch, activeAdaptTurn ? "adapt" : "task");
+        return result(state);
+      } catch (error) { return result(String(error), true); }
+    },
+  });
+  pi.registerTool({
+    name: "respond_proposal",
+    label: "respond_proposal",
+    executionMode: "sequential",
+    description: "Accept, reject, or defer an ADAPT proposal in the shared proposal state machine. A rejected/deferred proposal is a valid result; include a short reason.",
+    parameters: Type.Object({
+      id: Type.String(),
+      decision: Type.Union([Type.Literal("accept"), Type.Literal("reject"), Type.Literal("defer")]),
+      reason: Type.Optional(Type.String()),
+    }),
+    async execute(_id, args) {
+      try {
+        if (activeAdaptTurn) return result("respond_proposal is a TASK-side decision; ADAPT may propose but not accept or reject its own proposal", true);
+        return result(respondToProposal(args as Record<string, any>));
+      } catch (error) { return result(String(error), true); }
+    },
+  });
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
     description: "Ask the selected model for a clean-context independent review of a question about your candidate or approach. `name` is optional (omit for a one-off consult); pass `readonly_verify=true` so the reviewer can read workspace files and run read-only `python_probe` checks, returning a conclusion plus probe_ref without polluting the main context.",
     parameters: Type.Object({
@@ -4481,7 +4720,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         cacheDir: harnessCacheDir,
       })
       : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    const sharedStateBlock = taskStateBlock();
+    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${sharedStateBlock ? `\n${sharedStateBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${pinnedExperimentBlock ? `\n${pinnedExperimentBlock}` : ""}${recentExperimentsBlock ? `\n${recentExperimentsBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];
