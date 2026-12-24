@@ -40,12 +40,6 @@
 - 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：67/67 通过（含新增 P0-A 用例：126/2.05→120/1.25 得 `best_ref=action-1`、`delta_vs_best=-6`、`breakdown_delta={"time_score":-0.8}`；同分取最早；跨 scope 无 delta；缺失 `public_breakdown` 不混入 `elapsed_ms`；prompt/dossier/task-state 同源）。检查为工程诊断，不替代真实 run 验收。
 - 真实 run 对照、机会漏斗、语义与连续性、成本与任务结果：未测（未授权付费运行）。
 
-### Step 3（P0-C）：claim 卫生与 activity/evidence 分离
-
-- 改动入口：`task_signals.ts`（cache hit 不计入 best/scored 派生）；`task_state.ts`（移除 bottleneck `confidence`；`basis` 派生视图字段；`TaskStateTaskLayer.hypothesis_history`/`AdaptLayer.bottleneck_history`/`probe_result`；`renderProposalLine` 分离 `attempt result under scope=… vs …: …; hypothesis …`、search_result/proof/exhaustive/certificate 状态、自由文本 `agent reason:`；Shared State 与 Decision Brief 的 basis 标签、`claim_history`/`claims:` 行、探针 `[local_probe …]`）；`host_pi.ts`（`evidenceBasisFor` 从 `evidence_refs` 解析 assertion/local_probe/measured/verified；`certificateAssessment` 仅在 trusted evaluator/checker + target + scope 时给 `verified bound`，否则 `certificate artifact (unverified)`；`resolveExperimentPin` 写 `search_result`/`proof`/`exhaustive`/`certificate_ref`；`orient_next_step(probe)` 写 `probe_result` 与 `probe_ref` 但不结算 proposal；dossier `task_state` 带派生 basis、`certificates` 汇总；`update_task_state` 两处工具 schema 移除 `confidence`）；`host_pi_compact_dossier.ts` 透传 `certificates`。
-- 行为：瓶颈等 Agent 文本按证据引用强弱标注（无 refs/不可解析 → `[adapt assertion]`，probe 引用 → `[local_probe seq:N]`，有效 evaluator receipt → `[measured (scope=…)]`，可信 checker/certificate 验证 → `[verified]`）；`confidence:"observed"` 被忽略且不再渲染/持久化；`outcome` 与 `hypothesis_status` 分开陈述；`probe` 只更新 `probe_result`/basis；cache hit 不计新尝试、不重置 streak、不更新 best/last_score；未验证 `certificate_ref` 只显示 `certificate artifact (unverified)` 与 `proof=none; exhaustive=false`，verified bound 需 trusted source + target + scope；覆盖旧 hypothesis/bottleneck 保留为 `superseded` 并在 Shared State/Decision Brief 可见；`probe_usage`/`proposal_funnel` 不进入 `task_signals` 事实。
-- 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：69/69 通过（含新增 P0-C 用例：无 refs 的瓶颈 `[adapt assertion]`、probe 瓶颈 `[local_probe seq:2]`、reason 文本不影响机器字段、probe 发送期间 proposal 保持 accepted 且 pin 不释放、no_improvement 保持 hypothesis_status=unverified、未验证 certificate 不显示为 proof、cache hit 不重置 streak 且不进入 best、H1→H2 覆盖后 H1 以 superseded 可见、dossier certificates/basis/probe_result 与 activity 分离）。既有 `last orient decision` 断言按新的 `agent reason:` 标签同步。工程诊断，不替代真实 run 验收。
-
 ### Step 2（P0-B）：三值改善与结算分层
 
 - 改动入口：`task_signals.ts` 新增 `evaluateReceipt`（true/false/undefined、`outcome`、`comparator`、`comparable`、scope）与 `summarizeReceiptGrounding`（executed/scored/comparable/invalid/duplicates/cache_hits）；`host_pi.ts` 的 `resolveExperimentPin`、`advanceProposalsOnReceipt` 与 receipt 处理改用三值判断；`task_state.ts` `TaskProposal` 支持 `outcome: "unscored"`、`comparable/comparator/scope`，`signalFacts`/Decision Brief 增加 `grounding=executed=… scored=… comparable=… invalid=… duplicates=… cache_hits=…`。
@@ -53,19 +47,31 @@
 - 既有语义调整：`kernel_host_pi_codeact` 中“duplicate/invalid 递增 streak”的旧断言改为保持 streak（duplicate/invalid 由独立计数和事件处理）；invalid 仍通过 `invalid` 事件触发 review，duplicate 仍通过 `duplicate` 触发。`tests/clbench_extension.test.ts` 的 `decision_facts` 严格期望在基线即过期（缺 `feedback_grounding`/`cache_state`），本步未修改该文件，保持既有失败集。
 - 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：68/68 通过（含新增 P0-B 用例：linked 有效无分数 receipt → `outcome=unscored`、`hypothesis_status=unverified`、pin 释放、streak 不增、连续无分数不满足 earlyStop、显式 no_improvement 正常递增、invalid/duplicate 分开计数、Decision Brief/dossier 显示 `executed=5 scored=3 comparable=3 invalid=1 duplicates=1 cache_hits=0`）。工程诊断，不替代真实 run 验收。
 
-### 证据汇总（P0-A/B）
+### Step 3（P0-C）：claim 卫生与 activity/evidence 分离
+
+- 改动入口：`task_signals.ts`（cache hit 不计入 best/scored 派生）；`task_state.ts`（移除 bottleneck `confidence`；`basis` 派生视图字段；`TaskStateTaskLayer.hypothesis_history`/`AdaptLayer.bottleneck_history`/`probe_result`；`renderProposalLine` 分离 `attempt result under scope=… vs …: …; hypothesis …`、search_result/proof/exhaustive/certificate 状态、自由文本 `agent reason:`；Shared State 与 Decision Brief 的 basis 标签、`claim_history`/`claims:` 行、探针 `[local_probe …]`）；`host_pi.ts`（`evidenceBasisFor` 从 `evidence_refs` 解析 assertion/local_probe/measured/verified；`certificateAssessment` 仅在 trusted evaluator/checker + target + scope 时给 `verified bound`，否则 `certificate artifact (unverified)`；`resolveExperimentPin` 写 `search_result`/`proof`/`exhaustive`/`certificate_ref`；`orient_next_step(probe)` 写 `probe_result` 与 `probe_ref` 但不结算 proposal；dossier `task_state` 带派生 basis、`certificates` 汇总；`update_task_state` 两处工具 schema 移除 `confidence`）；`host_pi_compact_dossier.ts` 透传 `certificates`。
+- 行为：瓶颈等 Agent 文本按证据引用强弱标注（无 refs/不可解析 → `[adapt assertion]`，probe 引用 → `[local_probe seq:N]`，有效 evaluator receipt → `[measured (scope=…)]`，可信 checker/certificate 验证 → `[verified]`）；`confidence:"observed"` 被忽略且不再渲染/持久化；`outcome` 与 `hypothesis_status` 分开陈述；`probe` 只更新 `probe_result`/basis；cache hit 不计新尝试、不重置 streak、不更新 best/last_score；未验证 `certificate_ref` 只显示 `certificate artifact (unverified)` 与 `proof=none; exhaustive=false`，verified bound 需 trusted source + target + scope；覆盖旧 hypothesis/bottleneck 保留为 `superseded` 并在 Shared State/Decision Brief 可见；`probe_usage`/`proposal_funnel` 不进入 `task_signals` 事实。
+- 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：69/69 通过（含新增 P0-C 用例：无 refs 的瓶颈 `[adapt assertion]`、probe 瓶颈 `[local_probe seq:2]`、reason 文本不影响机器字段、probe 发送期间 proposal 保持 accepted 且 pin 不释放、no_improvement 保持 hypothesis_status=unverified、未验证 certificate 不显示为 proof、cache hit 不重置 streak 且不进入 best、H1→H2 覆盖后 H1 以 superseded 可见、dossier certificates/basis/probe_result 与 activity 分离）。既有 `last orient decision` 断言按新的 `agent reason:` 标签同步。工程诊断，不替代真实 run 验收。
+
+### Step 4（P1）：receipt 可选 measures 与 scope
+
+- 改动入口：`task_signals.ts`（`extractReceiptMeasures`、`measureGap`、`summarizeReceiptMeasures`、`formatMeasuresSummary`；仅从 receipt 的 `measures`/`scope`/`source`/`certificate_ref` 读取，不新增信封或 Agent 字段）；`host_pi.ts` `readTaskSignals()` 在最新有效 receipt 有 measures 且 `notable` 或绑定实验（accepted-linked submission 或 receipt 带 proposal/experiment 关联）时输出 `measures` 与 `measures_summary`，`resolveExperimentPin` 将同一摘要写入 experiment outcome/proposal/process 事件；`task_state.ts` `renderProposalLine` 显示 evaluated proposal 的 `measures:`，`signalFacts`/Decision Brief `briefKeys` 增加 `measures`。
+- 行为：只展示分量不合成，不按 `weight` 求和、不排“主瓶颈”、不跨单位/跨 scope 排序；`gap` 优先使用 adapter 提供的规范化缺口，否则仅在有显式 `direction` 与 `reference` 时机械计算（min: `value-reference`，max: `reference-value`，target: `|value-reference|`）；缺 `direction` 只显示原始值；`reference=0` 不做相对差（无除零/Infinity）；同名 metric 仅在相同 receipt scope key 的既往有效 receipt 间比较，`delta_vs_best` 为 latest − 历史该指标最优值，给出 `regressions`/`improvements` 列表，总分改善但分项退化仍可见；`source` 与 `scope` 分别保留；摘要仅在 `notable` 或绑定实验时进入 facts/Decision Brief/dossier，未新增常驻块。
+- 检查：`node --experimental-transform-types --test --test-concurrency=1 --test-name-pattern="P1:" tests/kernel_host_pi_codeact.test.ts`：1/1 通过；完整 `tests/kernel_host_pi_codeact.test.ts`：70/70 通过。新增用例覆盖 min/max/target gap、reference=0、无 direction 只显示原值、跨 scope 不比较、总分 1.0→1.5 改善但 latency/quality 分项退化仍显示、单项非显著不显示、绑定实验时同值 measures 仍出现、Decision Brief/dossier 同源且 `probe_usage` 不进入 `task_signals`。工程诊断，不替代真实 run 验收。
+
+### 证据汇总（P0-A/B/C、P1）
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | P0-A/B/C 通过 | 本地 Node 测试 fixture | 覆盖归因/scope/breakdown、三值改善与结算/streak 分层、basis/claim 历史/probe/certificate 卫生；真实行为未测 |
-| 全链路可达 | 本地接线通过；真实链路未验证 | 本地 fixture；无真实 provider | `[Shared Task State]`、Decision Brief、ADAPT dossier、host task-state 读取同一输出 |
-| 自主采用 | 未验证 | 未授权真实 provider | 不宣称 Agent 会使用正确 best/delta 或在缺分数时停止虚假 plateau |
+| 功能正确 | P0-A/B/C、P1 本地通过 | 本地 Node 测试 fixture | 覆盖归因/scope/breakdown、三值改善与结算/streak 分层、basis/claim 历史/probe/certificate 卫生、measures 分量与 scope；真实行为未测 |
+| 全链路可达 | 本地接线通过；真实链路未验证 | 本地 fixture；无真实 provider | `[Shared Task State]`、Decision Brief、ADAPT dossier、host task-state、proposal/experiment 记录读取同一派生输出 |
+| 自主采用 | 未验证 | 未授权真实 provider | 不宣称 Agent 会使用正确 best/delta、理解 claim 标签或在缺分数时停止虚假 plateau |
 | 净收益 | 未验证 | 未授权配对运行 | 不宣称任务或成本改善 |
 
 ## 交付决定
 
-- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性，P0-B 支持三值改善与结算/streak 分层，P0-C 支持 basis/claim 卫生与 activity/evidence 分离；不支持自主采用或净收益声明。
-- 决定与依据：保留为实验性实现候选；继续按单因素提交后续步骤。
-- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因、`elapsed_ms` 混入，缺分数被记为 `no_improvement` 并抬高 streak/解锁 earlyStop，自报 `confidence: observed`、probe 被当作结算/无新证据的 cache hit 重置 streak、未验证 certificate 当作 proof 已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
-- 剩余验证与下一可证伪检查：P1 检查；真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解。
+- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性，P0-B 支持三值改善与结算/streak 分层，P0-C 支持 basis/claim 卫生与 activity/evidence 分离，P1 支持 receipt 可选 measures 的分量展示与 scope 隔离；不支持自主采用或净收益声明。
+- 决定与依据：保留为实验性实现候选；P2（可复用计算）与 P3 延后，待授权真实运行或后续任务再按单因素实现。
+- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因、`elapsed_ms` 混入，缺分数被记为 `no_improvement` 并抬高 streak/解锁 earlyStop，自报 `confidence: observed`、probe 被当作结算/无新证据的 cache hit 重置 streak、未验证 certificate 当作 proof、跨 scope/分项退化被总分掩盖已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
+- 剩余验证与下一可证伪检查：真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解、是否在分项退化时保留分量信息；P2 需先测量重复计算所在层再接执行身份与缓存边界。
 - 关联 backlog：与延后事项 B/C/D 的生产者-消费者反馈与连续性相关；未关闭 backlog 项。

@@ -7,7 +7,7 @@ import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "..
 import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/host_pi_tool_time.ts";
 import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
-import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
+import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, formatMeasuresSummary, summarizeReceiptMeasures } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
 import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
@@ -4584,4 +4584,133 @@ test("P0-C: claim hygiene separates basis, probes, activity, certificates and cl
   assert.ok(dossier.proposal_funnel);
   assert.equal(dossier.task_signals.probe_usage, undefined, "activity counters stay out of task_signals facts");
   assert.equal(dossier.task_signals.proposal_funnel, undefined);
+});
+
+test("P1: receipt measures stay per-metric, direction-aware and scope-bounded", async () => {
+  const first = { status: "executed", valid: true, score: 1.0, scope: "public-set@v1", source: "evaluator", measures: {
+    time: { value: 5, reference: 10, direction: "min" },
+    throughput: { value: 20, reference: 30, direction: "max" },
+    error: { value: 2.2, reference: 2, direction: "target" },
+    nodes: { value: 7 },
+    zero_ref: { value: 4, reference: 0, direction: "min" },
+  } };
+  const second = { status: "executed", valid: true, score: 1.5, scope: "public-set@v1", source: "evaluator", measures: {
+    time: { value: 8, reference: 10, direction: "min" },
+    throughput: { value: 40, reference: 30, direction: "max" },
+    error: { value: 2.05, reference: 2, direction: "target" },
+    nodes: { value: 9 },
+    zero_ref: { value: 4, reference: 0, direction: "min" },
+  } };
+  const summary = summarizeReceiptMeasures([first, second])!;
+  assert.equal(summary.scope, "public-set@v1");
+  assert.equal(summary.source, "evaluator");
+  assert.equal(summary.comparable, true);
+  assert.equal(summary.notable, true);
+  assert.deepEqual(summary.regressions, ["time"]);
+  assert.ok(summary.improvements.includes("throughput"));
+  assert.ok(summary.improvements.includes("error"));
+  assert.equal(summary.metrics.time.gap, -2, "min gap = value - reference");
+  assert.equal(summary.metrics.time.delta_vs_best, 3);
+  assert.equal(summary.metrics.throughput.gap, -10, "max gap = reference - value");
+  assert.equal(summary.metrics.throughput.delta_vs_best, 0);
+  assert.equal(summary.metrics.error.gap, 0.05, "target gap = |value - reference|");
+  assert.equal(summary.metrics.error.delta_vs_best, 0);
+  assert.deepEqual(summary.metrics.nodes, { value: 9 }, "missing direction shows the raw value only");
+  assert.equal(summary.metrics.zero_ref.gap, 4, "reference=0 stays an absolute gap with no relative diff");
+  assert.ok(!("relative" in summary.metrics.zero_ref));
+  const text = formatMeasuresSummary(summary);
+  assert.match(text, /scope=public-set@v1 source=evaluator comparable=true regressions=time improvements=throughput,error/);
+  assert.match(text, /time=8 ref=10 dir=min gap=-2 delta_vs_best=3/);
+  assert.doesNotMatch(text, /Infinity|NaN/);
+
+  // Same-named metrics with different receipt scope are not compared.
+  const scopedA = { status: "executed", valid: true, score: 2, scope: "set-a", measures: { latency: { value: 10, direction: "min" } } };
+  const scopedB = { status: "executed", valid: true, score: 3, scope: "set-b", measures: { latency: { value: 20, direction: "min" } } };
+  const cross = summarizeReceiptMeasures([scopedA, scopedB])!;
+  assert.equal(cross.comparable, false);
+  assert.equal(cross.metrics.latency.delta_vs_best, undefined);
+  assert.equal(cross.notable, false);
+  assert.deepEqual(cross.regressions, []);
+  assert.deepEqual(summarizeReceiptMeasures([{ status: "executed", valid: true, score: 1, measures: { x: { value: 3 } } }])!.metrics.x, { value: 3 });
+
+  // Host chain: total score improves while both metrics regress; measures appear only when notable or bound.
+  const root = mkdtempSync(join(tmpdir(), "codeact-p1-measures-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["improved"], minNoProgressStreak: 99, noProgressCooldown: 1,
+      milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const submit = async (inSeq: number, answer: string, receipt: Record<string, unknown>) => {
+    writeInput(root, inSeq, { prompt: "optimize" });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await host.tools.get("submit_candidate").execute(`s${inSeq}`, { action: { answer } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, inSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq + 1));
+    return sub;
+  };
+  const metricScope = { scope: "public-set@v1", source: "evaluator" };
+  await submit(1, "a", { improved: true, score: 1.0, ...metricScope, measures: {
+    latency: { value: 10, reference: 5, direction: "min" },
+    quality: { value: 0.9, reference: 0, direction: "target" },
+  } });
+  const singlePrompt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.doesNotMatch(singlePrompt.systemPrompt, /measures=/, "a single not-notable measurement is not surfaced");
+
+  await submit(3, "b", { improved: true, score: 1.5, ...metricScope, measures: {
+    latency: { value: 20, reference: 5, direction: "min" },
+    quality: { value: 0.95, reference: 0, direction: "target" },
+  } });
+  const regressedPrompt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  const factsPrompt = regressedPrompt.systemPrompt;
+  assert.match(factsPrompt, /measures=scope=public-set@v1 source=evaluator comparable=true regressions=latency,quality/);
+  assert.match(factsPrompt, /latency=20 ref=5 dir=min gap=15 delta_vs_best=10/);
+  assert.match(factsPrompt, /quality=0\.95 ref=0 dir=target gap=0\.95 delta_vs_best=0\.05/);
+  assert.doesNotMatch(factsPrompt, /Infinity|NaN/);
+
+  let dossierText = "";
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const raw = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+      dossierText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+          decision: "evolved", note: "proposal",
+          next_experiment: { hypothesis: "test measures under bound experiment", test: "run it", expected: "better", ttl: 3 },
+        } },
+      ] }) };
+    } },
+  });
+  const dossier = JSON.parse(dossierText);
+  assert.equal(dossier.task_signals.measures.scope, "public-set@v1");
+  assert.equal(dossier.task_signals.measures.source, "evaluator");
+  assert.equal(dossier.task_signals.measures.metrics.latency.delta_vs_best, 10);
+  assert.deepEqual(dossier.task_signals.measures.regressions, ["latency", "quality"]);
+  assert.match(dossier.task_signals.measures_summary, /regressions=latency,quality/);
+  assert.equal(dossier.task_signals.probe_usage, undefined);
+
+  const brief = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(brief.message, "pending proposal must emit Decision Brief");
+  assert.match(String(brief.message.content), /objective facts: [^\n]*measures=scope=public-set@v1/);
+
+  // Bound experiment: identical metrics are not "notable", but the linked receipt still surfaces them.
+  const proposalId = JSON.parse(readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n")[0]).id;
+  const accepted = await host.tools.get("respond_proposal").execute("acc", { id: proposalId, decision: "accept", reason: "try it" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+  await submit(5, "c", { improved: true, score: 1.6, ...metricScope, measures: {
+    latency: { value: 20, reference: 5, direction: "min" },
+    quality: { value: 0.95, reference: 0, direction: "target" },
+  } });
+  const boundProposal = readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter((item: any) => item.id === proposalId).at(-1);
+  assert.equal(boundProposal.status, "evaluated");
+  assert.equal(boundProposal.measures.scope, "public-set@v1");
+  assert.equal(boundProposal.measures_summary.startsWith("scope=public-set@v1"), true);
+  const boundPrompt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(boundPrompt.systemPrompt, /measures=scope=public-set@v1 source=evaluator comparable=true/);
 });

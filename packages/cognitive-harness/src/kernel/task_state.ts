@@ -176,6 +176,8 @@ export type TaskProposal = {
   budget?: unknown;
   proof_target?: string;
   proof_scope?: string;
+  measures?: unknown;
+  measures_summary?: string;
   linked_submissions?: Array<{ action_id: string; call_id?: string; sequence?: number }>;
   evidence_refs?: string[];
   track?: string;
@@ -554,9 +556,11 @@ const signalFacts = (summary: Record<string, unknown>): string[] => {
   add("plateau", summary.plateau_active);
   add("duplicates_recent", summary.duplicates_recent);
   add("invalids_recent", summary.invalids_recent);
-  if (summary.grounding && typeof summary.grounding === "object" && typeof (summary.grounding as Record<string, unknown>).summary === "string") {
+  if (typeof summary.grounding === "object" && summary.grounding !== null
+    && typeof (summary.grounding as Record<string, unknown>).summary === "string") {
     add("grounding", (summary.grounding as Record<string, unknown>).summary);
   }
+  if (typeof summary.measures_summary === "string" && summary.measures_summary) add("measures", summary.measures_summary);
   add("local_ok_official_failed", summary.local_ok_official_failed);
   add("recent_scores", summary.recent_scores);
   add("recent_deltas", summary.recent_deltas);
@@ -636,6 +640,7 @@ const renderProposalLine = (
     ].filter(Boolean);
     parts.push(`search_result=${sr.result}${extras.length ? `(${extras.join(",")})` : ""}`);
   }
+  if (proposal.measures_summary) parts.push(`measures: ${clip(proposal.measures_summary, 280)}`);
   if (proposal.certificate_ref) {
     const cert = opts.certificateStatus?.(proposal.certificate_ref)
       ?? { status: "certificate artifact (unverified)", verified: false };
@@ -869,7 +874,7 @@ export function renderDecisionBrief(input: {
   const { state, proposals } = input;
   const view = taskStateView(state, input.resolveBasis ? { resolveBasis: input.resolveBasis } : {});
   const briefKeys = ["best", "last", "delta_vs_best", "comparable", "latest_is_best", "best_ref", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
-    "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "grounding", "recent_scores"];
+    "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "grounding", "measures", "recent_scores"];
   const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
   const pending = proposals.filter(item => item.status === "proposed" || item.status === "deferred");
   const accepted = proposals.filter(item => item.status === "accepted");

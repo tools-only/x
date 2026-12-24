@@ -34,8 +34,9 @@ import {
   transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
 import {
-  breakdownDifference, deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, isCacheHitReceipt, receiptRef,
-  receiptScope, summarizeReceiptGrounding,
+  breakdownDifference, deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, extractReceiptMeasures,
+  formatMeasuresSummary, isCacheHitReceipt, receiptRef, receiptScope, summarizeReceiptGrounding,
+  summarizeReceiptMeasures,
 } from "./task_signals.ts";
 import {
   detectLongBlockingSleep,
@@ -2087,6 +2088,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const duplicatesRecent = recent.filter(item => Boolean(item.duplicate || item.decision === "duplicate_submission")).length;
     const invalidsRecent = recent.filter(item => item.valid === false && !item.duplicate).length;
     const grounding = summarizeReceiptGrounding(receipts);
+    const measureSummary = summarizeReceiptMeasures(receipts);
+    const latestReceipt = summary.latest as Record<string, any> | undefined;
+    const latestActionId = typeof latestReceipt?.action_id === "string" ? latestReceipt.action_id : undefined;
+    const linkedToExperiment = Boolean(latestReceipt && (
+      (latestActionId && (actionProposalLinks.has(latestActionId)
+        || readProposalsSafe().some(proposal => (proposal.linked_submissions ?? []).some(item => item.action_id === latestActionId))))
+      || latestReceipt.proposal_id || latestReceipt.experiment_id
+    ));
+    const showMeasures = measureSummary && (measureSummary.notable || linkedToExperiment);
     return {
       best_score: summary.best?.score,
       last_score: summary.latestScore,
@@ -2108,6 +2118,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       latest_is_best: summary.latestIsBest,
       comparable: summary.comparable,
       grounding,
+      ...(showMeasures && measureSummary ? {
+        measures: measureSummary,
+        measures_summary: formatMeasuresSummary(measureSummary),
+      } : {}),
     };
   };
   const experimentOutcomeLines = (limit = 2) =>
@@ -2466,6 +2480,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const proof = certificateRef ? (verifiedBound ? "verified_bound" : "none")
       : outcome === "no_improvement" ? "none" : undefined;
     const exhaustive = proof !== undefined ? verifiedBound : undefined;
+    const measureSummary = extractReceiptMeasures(settledReceipt) ? summarizeReceiptMeasures(publicReceipts) : undefined;
+    const measureSummaryText = measureSummary ? formatMeasuresSummary(measureSummary) : undefined;
     appendExperimentOutcome({
       id: pin.id,
       ...(proposal ? { proposal_id: proposal.id } : {}),
@@ -2488,6 +2504,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(certificateRef ? { certificate_ref: certificateRef } : {}),
       ...(searchResult ? { search_result: searchResult } : {}),
       ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
+      ...(measureSummary ? { measures: measureSummary, measures_summary: measureSummaryText } : {}),
       ...(evalS !== undefined ? { eval_s: evalS } : {}),
       ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
       ...(diag ? { diagnostic: diag } : {}),
@@ -2501,6 +2518,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(certificateRef ? { certificate_ref: certificateRef, certificate_status: certAssessment?.status ?? "certificate artifact (unverified)" } : {}),
       ...(searchResult ? { search_result: searchResult } : {}),
       ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
+      ...(measureSummary ? { measures: measureSummary, measures_summary: measureSummaryText } : {}),
     });
     if (proposal) {
       const now = new Date().toISOString();
@@ -2515,6 +2533,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ...(certificateRef ? { certificate_ref: certificateRef } : {}),
         ...(searchResult ? { search_result: searchResult } : {}),
         ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
+        ...(measureSummary ? { measures: measureSummary, measures_summary: measureSummaryText } : {}),
         ...(verifiedBound && certAssessment?.target ? { proof_target: certAssessment.target } : {}),
         ...(verifiedBound && certAssessment?.scope ? { proof_scope: certAssessment.scope } : {}),
         evaluated_at: now,
@@ -2535,6 +2554,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ...(certificateRef ? { certificate_ref: certificateRef, certificate_status: certAssessment?.status ?? "certificate artifact (unverified)" } : {}),
         ...(searchResult ? { search_result: searchResult } : {}),
         ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
+        ...(measureSummary ? { measures: measureSummary, measures_summary: measureSummaryText } : {}),
         ...(improved !== undefined ? { improved } : {}),
         score,
         receipt_status: settledStatus,

@@ -167,6 +167,173 @@ export function evaluateReceipt(receipt: ReceiptLike, priorReceipts: unknown[] =
     comparator: "prior_best", scope, cacheHit: false };
 }
 
+export type MeasureDirection = "min" | "max" | "target";
+
+export type ReceiptMeasure = {
+  value: number;
+  reference?: number;
+  direction?: MeasureDirection;
+  gap?: number;
+  weight?: number;
+};
+
+export type NormalizedMeasure = ReceiptMeasure & {
+  /** latest value minus the best observed value for this metric in the same scope (0 when latest is best). */
+  delta_vs_best?: number;
+};
+
+export type MeasuresSummary = {
+  scope: string;
+  source?: string;
+  comparable: boolean;
+  notable: boolean;
+  regressions: string[];
+  improvements: string[];
+  metrics: Record<string, NormalizedMeasure>;
+};
+
+/** Optional adapter/evaluator-declared measures on an existing receipt. Invalid entries are dropped. */
+export function extractReceiptMeasures(receipt: unknown): Record<string, ReceiptMeasure> | undefined {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return undefined;
+  const raw = (receipt as ReceiptLike).measures;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, ReceiptMeasure> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>).slice(0, 8)) {
+    const name = key.trim();
+    if (!name || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const m = value as Record<string, unknown>;
+    const val = finiteNumber(m.value);
+    if (val === undefined) continue;
+    const reference = finiteNumber(m.reference);
+    const gap = finiteNumber(m.gap);
+    const weight = finiteNumber(m.weight);
+    const direction = m.direction === "min" || m.direction === "max" || m.direction === "target" ? m.direction : undefined;
+    out[name] = {
+      value: val,
+      ...(reference !== undefined ? { reference } : {}),
+      ...(direction ? { direction } : {}),
+      ...(gap !== undefined ? { gap } : {}),
+      ...(weight !== undefined ? { weight } : {}),
+    };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Adapter-normalized gap when present; otherwise a mechanical gap only with an explicit direction
+ *  and reference. Without a direction no gap or relative difference is invented (reference 0 is safe). */
+export function measureGap(measure: ReceiptMeasure): number | undefined {
+  if (measure.gap !== undefined) return measure.gap;
+  if (!measure.direction || measure.reference === undefined) return undefined;
+  if (measure.direction === "target") return roundFinite(Math.abs(measure.value - measure.reference));
+  if (measure.direction === "min") return roundFinite(measure.value - measure.reference);
+  return roundFinite(measure.reference - measure.value);
+}
+
+const betterMetric = (direction: MeasureDirection, left: { value: number; gap?: number }, right: { value: number; gap?: number }): boolean => {
+  if (direction === "min") return left.value < right.value;
+  if (direction === "max") return left.value > right.value;
+  if (left.gap !== undefined && right.gap !== undefined) return left.gap < right.gap;
+  return false;
+};
+
+/** Display-only per-metric summary for the latest valid receipt carrying `measures`.
+ *  Core never sums weights or picks a "main bottleneck"; metrics with different receipt scope
+ *  are never compared. */
+export function summarizeReceiptMeasures(receipts: unknown[]): MeasuresSummary | undefined {
+  const measured: Array<{ receipt: ReceiptLike; scopeKey: string; measures: Record<string, ReceiptMeasure> }> = [];
+  for (const raw of receipts) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const receipt = raw as ReceiptLike;
+    if (isCacheHitReceipt(receipt)) continue;
+    const settlement = settlementOf(receipt);
+    if (!settlement.settled || !settlement.valid || settlement.duplicate) continue;
+    const measures = extractReceiptMeasures(receipt);
+    if (!measures) continue;
+    measured.push({ receipt, scopeKey: receiptScopeKey(receipt), measures });
+  }
+  const latestEntry = measured.at(-1);
+  if (!latestEntry) return undefined;
+  const sameScope = measured.filter(entry => entry.scopeKey === latestEntry.scopeKey);
+  const priorSameScope = sameScope.filter(entry => entry !== latestEntry);
+  const metrics: Record<string, NormalizedMeasure> = {};
+  const regressions: string[] = [];
+  const improvements: string[] = [];
+  for (const [key, measure] of Object.entries(latestEntry.measures)) {
+    const gap = measureGap(measure);
+    const normalized: NormalizedMeasure = {
+      value: measure.value,
+      ...(measure.reference !== undefined ? { reference: measure.reference } : {}),
+      ...(measure.direction ? { direction: measure.direction } : {}),
+      ...(gap !== undefined ? { gap } : {}),
+      ...(measure.weight !== undefined ? { weight: measure.weight } : {}),
+    };
+    if (measure.direction) {
+      const priorEntries = priorSameScope
+        .map(entry => entry.measures[key])
+        .filter((item): item is ReceiptMeasure => Boolean(item && item.direction === measure.direction));
+      if (priorEntries.length) {
+        const all = [...priorEntries.map(item => ({ value: item.value, gap: measureGap(item) })), { value: measure.value, gap }];
+        let best: { value: number; gap?: number } | undefined;
+        for (const item of all) {
+          if (!best) { best = item; continue; }
+          if (betterMetric(measure.direction, item, best)) best = item;
+        }
+        if (best) {
+          normalized.delta_vs_best = roundFinite(measure.value - best.value);
+          if (measure.direction === "target") {
+            if (gap !== undefined && best.gap !== undefined && gap > best.gap) regressions.push(key);
+            const priorGaps = priorEntries.map(item => measureGap(item)).filter((value): value is number => value !== undefined);
+            if (gap !== undefined && priorGaps.length && gap < Math.min(...priorGaps)) improvements.push(key);
+          } else {
+            if (measure.direction === "min" && measure.value > best.value) regressions.push(key);
+            if (measure.direction === "max" && measure.value < best.value) regressions.push(key);
+            const priorBest = measure.direction === "min"
+              ? Math.min(...priorEntries.map(item => item.value))
+              : Math.max(...priorEntries.map(item => item.value));
+            if ((measure.direction === "min" && measure.value < priorBest) || (measure.direction === "max" && measure.value > priorBest)) {
+              improvements.push(key);
+            }
+          }
+        }
+      }
+    }
+    metrics[key] = normalized;
+  }
+  const scope = receiptScope(latestEntry.receipt);
+  const source = text(latestEntry.receipt.source);
+  const comparable = sameScope.length > 1;
+  const notable = regressions.length > 0 || improvements.length > 0
+    || Object.values(metrics).some(metric => metric.delta_vs_best !== undefined && metric.delta_vs_best !== 0);
+  return {
+    scope,
+    ...(source ? { source } : {}),
+    comparable,
+    notable,
+    regressions,
+    improvements,
+    metrics,
+  };
+}
+
+export function formatMeasuresSummary(summary: MeasuresSummary): string {
+  const header = [
+    `scope=${summary.scope}`,
+    ...(summary.source ? [`source=${summary.source}`] : []),
+    `comparable=${summary.comparable}`,
+    ...(summary.regressions.length ? [`regressions=${summary.regressions.join(",")}`] : []),
+    ...(summary.improvements.length ? [`improvements=${summary.improvements.join(",")}`] : []),
+  ].join(" ");
+  const metrics = Object.entries(summary.metrics).slice(0, 6).map(([key, metric]) => {
+    const bits = [`${key}=${metric.value}`];
+    if (metric.reference !== undefined) bits.push(`ref=${metric.reference}`);
+    if (metric.direction) bits.push(`dir=${metric.direction}`);
+    if (metric.gap !== undefined) bits.push(`gap=${metric.gap}`);
+    if (metric.delta_vs_best !== undefined) bits.push(`delta_vs_best=${metric.delta_vs_best}`);
+    return bits.join(" ");
+  }).join("; ");
+  return `${header}: ${metrics}`;
+}
+
 export type ReceiptGrounding = {
   executed: number;
   scored: number;
