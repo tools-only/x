@@ -34,6 +34,9 @@ import {
   transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
 import {
+  breakdownDifference, deriveScoreSummary, extractPublicBreakdown, receiptRef, receiptScope,
+} from "./task_signals.ts";
+import {
   detectLongBlockingSleep,
   formatBackgroundJobsBlock,
   formatJobCompletionNotice,
@@ -2067,41 +2070,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     clearPinnedExperiment();
   };
   const readTaskSignals = (): Record<string, unknown> => {
-    const receipts = publicReceipts as Array<Record<string, any>>;
-    const scored = receipts
-      .map(item => ({ item, score: typeof item?.score === "number" && Number.isFinite(item.score) ? item.score : undefined }))
-      .filter(entry => entry.score !== undefined);
-    const latest = receipts.at(-1);
-    const latestScore = latest && typeof latest.score === "number" && Number.isFinite(latest.score) ? latest.score : undefined;
-    const bestScore = scored.length ? Math.max(...scored.map(entry => entry.score as number)) : latestScore;
-    const recentScores = scored.slice(-5).map(entry => entry.score);
-    const recentDeltas = receipts.slice(-5).map(item => typeof item?.delta_vs_parent === "number" ? item.delta_vs_parent
-      : (typeof item?.improved === "boolean" ? (item.improved ? "improved" : "no_gain") : undefined)).filter(item => item !== undefined);
-    const extractBreakdown = (obj: unknown): Record<string, unknown> | undefined => {
-      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
-      const raw = obj as Record<string, unknown>;
-      const nested = raw.public_breakdown && typeof raw.public_breakdown === "object" && !Array.isArray(raw.public_breakdown)
-        ? raw.public_breakdown as Record<string, unknown> : raw;
-      const entries = Object.entries(nested).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
-      return entries.length ? Object.fromEntries(entries.slice(0, 12)) : undefined;
-    };
-    const latestBreakdown = extractBreakdown((latest as Record<string, unknown> | undefined));
-    const bestBreakdown = latestBreakdown;
-    const breakdownDelta = latestBreakdown
-      ? Object.entries(latestBreakdown).slice(0, 8).map(([key, value]) => `${key}:${Number(value).toPrecision(4)}`).join(",")
-      : undefined;
+    const receipts = publicReceipts;
+    const summary = deriveScoreSummary(receipts);
+    const latest = summary.latest;
+    const recentScores = summary.scored.slice(-5).map(entry => entry.score);
+    const recentDeltas = receipts.slice(-5).map(item => typeof (item as Record<string, any>)?.delta_vs_parent === "number" ? (item as Record<string, any>).delta_vs_parent
+      : (typeof (item as Record<string, any>)?.improved === "boolean" ? ((item as Record<string, any>).improved ? "improved" : "no_gain") : undefined)).filter(item => item !== undefined);
+    const latestBreakdown = extractPublicBreakdown(latest);
+    const bestBreakdown = extractPublicBreakdown(summary.best?.receipt);
+    const breakdownDelta = summary.comparable ? breakdownDifference(latestBreakdown, bestBreakdown) : undefined;
+    const bestRef = summary.best ? receiptRef(summary.best.receipt) : undefined;
+    const bestScope = summary.best ? receiptScope(summary.best.receipt) : undefined;
     const historyEvents = history().filter(item => item.type === "receipt");
     const recent = historyEvents.slice(-5).map(item => item.receipt ?? item);
     const duplicatesRecent = recent.filter(item => Boolean(item.duplicate || item.decision === "duplicate_submission")).length;
     const invalidsRecent = recent.filter(item => item.valid === false && !item.duplicate).length;
-    const bestRef = scored.length ? String(scored.at(-1)?.item?.sha256 ?? scored.at(-1)?.item?.action_id ?? "") || undefined : undefined;
     return {
-      best_score: bestScore,
-      last_score: latestScore,
-      last_delta_vs_parent: typeof latest?.delta_vs_parent === "number" ? latest.delta_vs_parent : undefined,
+      best_score: summary.best?.score,
+      last_score: summary.latestScore,
+      last_delta_vs_parent: typeof (latest as Record<string, any> | undefined)?.delta_vs_parent === "number" ? (latest as Record<string, any>).delta_vs_parent : undefined,
       no_progress_streak: noProgressStreak,
       small_positive_gain_streak: smallPositiveGainStreak,
-      plateau_active: typeof latest?.plateau_active === "boolean" ? latest.plateau_active : undefined,
+      plateau_active: typeof (latest as Record<string, any> | undefined)?.plateau_active === "boolean" ? (latest as Record<string, any>).plateau_active : undefined,
       duplicates_recent: duplicatesRecent,
       invalids_recent: invalidsRecent,
       local_ok_official_failed: localOkOfficialFailedCount,
@@ -2110,7 +2100,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(latestBreakdown ? { latest_breakdown: latestBreakdown } : {}),
       ...(bestBreakdown ? { best_breakdown: bestBreakdown } : {}),
       ...(breakdownDelta ? { breakdown_delta: breakdownDelta } : {}),
-      best_ref: bestRef,
+      ...(bestRef ? { best_ref: bestRef } : {}),
+      ...(bestScope ? { best_scope: bestScope } : {}),
+      ...(summary.deltaVsBest !== undefined ? { delta_vs_best: summary.deltaVsBest } : {}),
+      latest_is_best: summary.latestIsBest,
+      comparable: summary.comparable,
     };
   };
   const experimentOutcomeLines = (limit = 2) =>
@@ -3664,14 +3658,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const settledRecord = settledReceipt as Record<string, unknown>;
           const receiptScore = typeof settledRecord.score === "number" && Number.isFinite(settledRecord.score)
             ? Number(settledRecord.score) : undefined;
-          const priorScores = publicReceipts.slice(0, -1)
-            .map(item => item && typeof item === "object" ? (item as Record<string, unknown>).score : undefined)
-            .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+          const signals = readTaskSignals();
+          const bestScore = typeof signals.best_score === "number" && Number.isFinite(signals.best_score)
+            ? signals.best_score : undefined;
+          const bestRef = typeof signals.best_ref === "string" && signals.best_ref ? signals.best_ref : undefined;
           recordTaskStateFromTask({
-            ...(receiptScore !== undefined ? {
+            ...(bestScore !== undefined ? {
               best: {
-                score: Math.max(receiptScore, ...priorScores),
-                ...(typeof settledRecord.sha256 === "string" ? { ref: settledRecord.sha256 } : {}),
+                score: bestScore,
+                ...(bestRef ? { ref: bestRef } : {}),
               },
             } : {}),
             last_receipt: {

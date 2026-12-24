@@ -427,6 +427,11 @@ const signalFacts = (summary: Record<string, unknown>): string[] => {
   };
   add("best", summary.best_score);
   add("last", summary.last_score);
+  if (typeof summary.delta_vs_best === "number" && Number.isFinite(summary.delta_vs_best)) add("delta_vs_best", summary.delta_vs_best);
+  if (summary.comparable === false) add("comparable", false);
+  if (summary.latest_is_best === true) add("latest_is_best", true);
+  if (summary.best_ref !== undefined) add("best_ref", summary.best_ref);
+  if (summary.best_scope !== undefined) add("best_scope", summary.best_scope);
   add("delta_vs_parent", summary.last_delta_vs_parent);
   add("no_progress_streak", summary.no_progress_streak);
   add("small_positive_gain_streak", summary.small_positive_gain_streak);
@@ -440,6 +445,7 @@ const signalFacts = (summary: Record<string, unknown>): string[] => {
   add("best_breakdown", summary.best_breakdown);
   if (typeof summary.breakdown_delta === "string" && summary.breakdown_delta) add("breakdown_delta", summary.breakdown_delta);
   else if (Array.isArray(summary.breakdown_delta) && summary.breakdown_delta.length) add("breakdown_delta", summary.breakdown_delta);
+  else if (summary.breakdown_delta && typeof summary.breakdown_delta === "object" && Object.keys(summary.breakdown_delta).length) add("breakdown_delta", summary.breakdown_delta);
   return facts;
 };
 
@@ -660,7 +666,7 @@ export function renderDecisionBrief(input: {
   const lines: string[] = [];
   const { state, proposals } = input;
   const view = taskStateView(state);
-  const briefKeys = ["best", "last", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
+  const briefKeys = ["best", "last", "delta_vs_best", "comparable", "latest_is_best", "best_ref", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
     "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "recent_scores"];
   const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
   const pending = proposals.filter(item => item.status === "proposed" || item.status === "deferred");

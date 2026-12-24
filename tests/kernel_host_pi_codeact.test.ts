@@ -7,6 +7,7 @@ import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "..
 import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/host_pi_tool_time.ts";
 import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
+import { deriveScoreSummary, extractPublicBreakdown } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -4183,4 +4184,82 @@ test("Orient triggers on stale TASK state and no-progress signals; no-progress s
   assert.match(stalledBrief, /objective facts: [^\n]*no_progress_streak=1/);
   assert.match(stalledBrief, /objective facts: [^\n]*invalids_recent=0/);
   assert.match(stalledBrief, /objective facts: [^\n]*duplicates_recent=0/);
+});
+
+test("P0-A: task signals attribute best/last/delta to one receipt within comparable scope", async () => {
+  // Ties pick the earliest receipt; the breakdown comes only from the explicit public_breakdown object.
+  const first = { status: "executed", valid: true, score: 5, action_id: "a1", public_breakdown: { time_score: 1 } };
+  const second = { status: "executed", valid: true, score: 5, action_id: "a2", public_breakdown: { time_score: 9 } };
+  const tie = deriveScoreSummary([first, second]);
+  assert.equal(tie.best?.receipt.action_id, "a1");
+  assert.equal(tie.best?.score, 5);
+  assert.equal(tie.latestIsBest, false);
+  assert.equal(tie.deltaVsBest, 0);
+  assert.deepEqual(extractPublicBreakdown(second), { time_score: 9 });
+  assert.equal(extractPublicBreakdown({ status: "executed", valid: true, score: 1, elapsed_ms: 1234 }), undefined,
+    "elapsed_ms and other runtime numbers must not leak into the breakdown");
+
+  // Different scopes are not compared: no numeric delta and comparable=false.
+  const scopedA = { status: "executed", valid: true, score: 126, action_id: "a1", scope: "public-set@v1", public_breakdown: { time_score: 2.05 } };
+  const scopedB = { status: "executed", valid: true, score: 120, action_id: "a2", scope: "private-set@v1", public_breakdown: { time_score: 1.25 } };
+  const cross = deriveScoreSummary([scopedA, scopedB]);
+  assert.equal(cross.comparable, false);
+  assert.equal(cross.deltaVsBest, undefined);
+  assert.equal(cross.best?.receipt.action_id, "a1");
+  assert.equal(cross.best?.scopeKey !== cross.latestScopeKey, true);
+
+  const root = mkdtempSync(join(tmpdir(), "codeact-p0a-signals-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["improved"], minNoProgressStreak: 99, noProgressCooldown: 0,
+      milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 1 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const settle = async (inSeq: number, answer: string, receipt: Record<string, unknown>) => {
+    writeInput(root, inSeq, { prompt: "optimize" });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await host.tools.get("submit_candidate").execute(`s${inSeq}`, { action: { answer } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, inSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq + 1));
+    return sub;
+  };
+  const firstSub = await settle(1, "a", { improved: true, score: 126, public_breakdown: { time_score: 2.05 }, elapsed_ms: 9000 });
+  const secondSub = await settle(3, "b", { improved: true, score: 120, public_breakdown: { time_score: 1.25 }, elapsed_ms: 1000 });
+  assert.equal(firstSub.details.action_id, "action-1");
+  assert.equal(secondSub.details.action_id, "action-2");
+
+  const prompt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(prompt.systemPrompt, /best=126; last=120; delta_vs_best=-6;/);
+  assert.match(prompt.systemPrompt, /best_ref=action-1/);
+  assert.match(prompt.systemPrompt, /best_breakdown=\{"time_score":2\.05\}/);
+  assert.match(prompt.systemPrompt, /latest_breakdown=\{"time_score":1\.25\}/);
+  assert.match(prompt.systemPrompt, /breakdown_delta=\{"time_score":-0\.8\}/);
+  const state = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(state.best.score, 126);
+  assert.equal(state.best.ref, "action-1", "host best must attribute the best score to its own receipt");
+
+  let dossierText = "";
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const raw = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+      dossierText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+      ] }) };
+    } },
+  });
+  const dossier = JSON.parse(dossierText);
+  assert.equal(dossier.task_signals.best_score, 126);
+  assert.equal(dossier.task_signals.best_ref, "action-1");
+  assert.deepEqual(dossier.task_signals.best_breakdown, { time_score: 2.05 });
+  assert.deepEqual(dossier.task_signals.latest_breakdown, { time_score: 1.25 });
+  assert.deepEqual(dossier.task_signals.breakdown_delta, { time_score: -0.8 });
+  assert.equal(dossier.task_signals.delta_vs_best, -6);
+  assert.equal(dossier.task_signals.latest_is_best, false);
+  assert.equal(dossier.task_signals.comparable, true);
 });
