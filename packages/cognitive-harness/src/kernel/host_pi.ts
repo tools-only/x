@@ -34,7 +34,8 @@ import {
   transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
 import {
-  breakdownDifference, deriveScoreSummary, extractPublicBreakdown, receiptRef, receiptScope,
+  breakdownDifference, deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, isCacheHitReceipt, receiptRef,
+  receiptScope, summarizeReceiptGrounding,
 } from "./task_signals.ts";
 import {
   detectLongBlockingSleep,
@@ -2085,6 +2086,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const recent = historyEvents.slice(-5).map(item => item.receipt ?? item);
     const duplicatesRecent = recent.filter(item => Boolean(item.duplicate || item.decision === "duplicate_submission")).length;
     const invalidsRecent = recent.filter(item => item.valid === false && !item.duplicate).length;
+    const grounding = summarizeReceiptGrounding(receipts);
     return {
       best_score: summary.best?.score,
       last_score: summary.latestScore,
@@ -2105,6 +2107,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(summary.deltaVsBest !== undefined ? { delta_vs_best: summary.deltaVsBest } : {}),
       latest_is_best: summary.latestIsBest,
       comparable: summary.comparable,
+      grounding,
     };
   };
   const experimentOutcomeLines = (limit = 2) =>
@@ -2263,15 +2266,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
     return updated;
   };
-  const evaluationImproved = (settledReceipt: Record<string, unknown>, settlement: { valid: boolean }): boolean => {
-    if (typeof settledReceipt.improved === "boolean") return settlement.valid && settledReceipt.improved === true;
-    const score = typeof settledReceipt.score === "number" && Number.isFinite(settledReceipt.score) ? settledReceipt.score : undefined;
-    if (score === undefined) return false;
-    const priorScores = publicReceipts.slice(0, -1)
-      .map(item => item && typeof item === "object" ? (item as Record<string, unknown>).score : undefined)
-      .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    return settlement.valid && (priorScores.length === 0 || score > Math.max(...priorScores));
-  };
+  const priorReceiptsFor = (receipt: Record<string, unknown>) =>
+    publicReceipts.length && publicReceipts[publicReceipts.length - 1] === receipt
+      ? publicReceipts.slice(0, -1)
+      : publicReceipts.filter(item => item !== receipt);
+  const evaluationFor = (settledReceipt: Record<string, unknown>) =>
+    evaluateReceipt(settledReceipt, priorReceiptsFor(settledReceipt));
   const resolveExperimentPin = (
     pin: PinnedExperiment,
     proposal: TaskProposal | undefined,
@@ -2290,7 +2290,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : typeof rawS === "number" && Number.isFinite(rawS) ? rawS : undefined;
     const submittedHyp = typeof settledReceipt.hypothesis === "string" ? settledReceipt.hypothesis.slice(0, 120) : undefined;
     const diag = typeof settledReceipt.diagnostic === "string" ? settledReceipt.diagnostic.slice(0, 180) : undefined;
-    const improved = evaluationImproved(settledReceipt, settlement);
+    const evaluation = evaluationFor(settledReceipt);
+    const improved = evaluation.improved;
+    const outcome = evaluation.outcome;
     appendExperimentOutcome({
       id: pin.id,
       ...(proposal ? { proposal_id: proposal.id } : {}),
@@ -2304,7 +2306,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       receipt_status: settledStatus,
       valid: settlement.valid,
       score,
-      improved,
+      outcome,
+      ...(improved !== undefined ? { improved } : {}),
+      comparable: evaluation.comparable,
+      comparator: evaluation.comparator,
+      scope: evaluation.scope,
       ...(evalS !== undefined ? { eval_s: evalS } : {}),
       ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
       ...(diag ? { diagnostic: diag } : {}),
@@ -2312,14 +2318,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     clearPinnedExperiment();
     recordProcess({
       type: "experiment_resolved", id: pin.id, ...(proposal ? { proposal_id: proposal.id } : {}),
-      ...(actionId ? { action_id: actionId } : {}), valid: settlement.valid, score, improved,
+      ...(actionId ? { action_id: actionId } : {}), valid: settlement.valid, score,
+      outcome, ...(improved !== undefined ? { improved } : {}),
+      comparable: evaluation.comparable, comparator: evaluation.comparator, scope: evaluation.scope,
     });
     if (proposal) {
       const now = new Date().toISOString();
       transitionProposalWith(proposal.id, {
         status: "evaluated",
-        outcome: improved ? "improved" : "no_improvement",
+        outcome,
         hypothesis_status: "unverified",
+        comparable: evaluation.comparable,
+        comparator: evaluation.comparator,
+        scope: evaluation.scope,
         evaluated_at: now,
         reason: `resolved at unit receipt (${settledStatus})`,
         evidence_refs: [`seq:${sequence}`, ...(actionId ? [`action:${actionId}`] : [])],
@@ -2330,8 +2341,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         id: proposal.id,
         ...(actionId ? { action_id: actionId } : {}),
         sequence,
-        outcome: improved ? "improved" : "no_improvement",
+        outcome,
         hypothesis_status: "unverified",
+        comparable: evaluation.comparable,
+        comparator: evaluation.comparator,
+        scope: evaluation.scope,
+        ...(improved !== undefined ? { improved } : {}),
         score,
         receipt_status: settledStatus,
       });
@@ -2372,17 +2387,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const proposals = readProposalsSafe();
     const actionId = typeof settledReceipt.action_id === "string" ? settledReceipt.action_id : undefined;
     const linkedProposalId = actionId ? actionProposalLinks.get(actionId) : undefined;
+    const cacheHit = isCacheHitReceipt(settledReceipt);
+    const hasNewEvaluation = settlement.settled && !settlement.duplicate && !cacheHit && settledStatus !== "unknown";
     const activePin = readPinnedExperiment();
     const pinProposalId = activePin ? (activePin.proposal_id ?? proposalIdForPin(activePin.id)) : undefined;
     const legacyPin = activePin && !proposals.some(item => item.id === pinProposalId) ? activePin : undefined;
     if (legacyPin) {
-      if (settlement.settled && !settlement.duplicate && settledStatus !== "unknown") {
+      if (hasNewEvaluation) {
         resolveExperimentPin(legacyPin, undefined, settledReceipt, settlement, settledStatus, sequence, actionId);
       } else {
         const nextAge = legacyPin.age + 1;
         if (nextAge >= legacyPin.ttl) {
-          const expiryReason = settlement.duplicate ? "duplicate_submission_without_new_eval"
-            : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
+          const expiryReason = cacheHit ? "cache_hit_without_new_eval"
+            : settlement.duplicate ? "duplicate_submission_without_new_eval"
+              : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
           retirePin(legacyPin, "expired", { receipt_status: settledStatus, expiry_reason: expiryReason, atBoundary: reviewBoundary });
           recordProcess({ type: "experiment_expired", id: legacyPin.id, age: nextAge, reason: expiryReason });
         } else writePinnedExperiment({ ...legacyPin, age: nextAge });
@@ -2393,8 +2411,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (proposal.status === "accepted") {
         const pin = activePin && pinProposalId === proposal.id ? activePin : readPinnedExperiment();
         const matchingPin = pin && (pin.proposal_id ?? proposalIdForPin(pin.id)) === proposal.id ? pin : undefined;
-        const isLinkedSettlement = matchingPin && linkedProposalId === proposal.id
-          && settlement.settled && !settlement.duplicate && settledStatus !== "unknown";
+        const isLinkedSettlement = matchingPin && linkedProposalId === proposal.id && hasNewEvaluation;
         if (isLinkedSettlement) {
           resolveExperimentPin(matchingPin, proposal, settledReceipt, settlement, settledStatus, sequence, actionId);
           continue;
@@ -2403,9 +2420,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const nextAge = (proposal.age ?? 0) + 1;
         if (nextAge >= ttl) {
           const hasLinked = (proposal.linked_submissions?.length ?? 0) > 0;
-          const expiryReason = settlement.duplicate ? "duplicate_submission_without_new_eval"
-            : !hasLinked ? "not_attempted"
-              : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
+          const expiryReason = cacheHit ? "cache_hit_without_new_eval"
+            : settlement.duplicate ? "duplicate_submission_without_new_eval"
+              : !hasLinked ? "not_attempted"
+                : settledStatus === "unknown" ? "ungraded_or_no_submission" : "unsettled_before_ttl";
           if (matchingPin) {
             retirePin(matchingPin, "expired", { receipt_status: settledStatus, expiry_reason: expiryReason, atBoundary: reviewBoundary });
             recordProcess({ type: "experiment_expired", id: matchingPin.id, proposal_id: proposal.id, age: nextAge, reason: expiryReason });
@@ -3845,34 +3863,42 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           unitsSinceL4L5Action++;
           const receiptStreak = (receipt as { no_progress_streak?: unknown }).no_progress_streak;
           const isDuplicate = settlement.duplicate;
-          const invalidSignal = !isDuplicate && failed;
-          const scoreOf = (item: unknown) => {
-            const value = (item as { score?: unknown } | undefined)?.score;
-            return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-          };
-          const score = scoreOf(receipt);
-          const priorScores = publicReceipts.slice(0, -1).map(scoreOf).filter((value): value is number => value !== undefined);
-          const previousBest = priorScores.length ? Math.max(...priorScores) : undefined;
-          // Prefer the receipt's own `improved` verdict when it carries one:
-          // a plain score comparison treats the first executed candidate as "improved" even when
-          // it only matched the baseline, which would swallow the first no_progress event.
-          const verdictImproved = typeof (receipt as { improved?: unknown }).improved === "boolean"
-            ? (receipt as { improved?: boolean }).improved === true
-            : score !== undefined && (previousBest === undefined || score > previousBest);
-          const improved = settlement.valid && verdictImproved;
-          noProgressStreak = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
-            ? Math.floor(receiptStreak)
-            : improved ? 0 : noProgressStreak + 1;
-          if (improved) {
+          const evaluation = evaluationFor(receipt as Record<string, unknown>);
+          const improvement = evaluation.improved;
+          const cacheHit = evaluation.cacheHit;
+          const invalidSignal = !isDuplicate && !cacheHit && failed;
+          recordProcess({
+            type: "unit_verdict",
+            sequence,
+            outcome: evaluation.outcome,
+            comparable: evaluation.comparable,
+            comparator: evaluation.comparator,
+            scope: evaluation.scope,
+            ...(improvement !== undefined ? { improved: improvement } : {}),
+            ...(cacheHit ? { cache_hit: true } : {}),
+          });
+          // Three-valued progress: only an explicit/comparable non-improvement raises the streak;
+          // a true verdict resets it; missing comparability holds it unchanged (comparable=false).
+          if (improvement === true) {
+            noProgressStreak = 0;
+          } else if (improvement === false) {
+            const reported = typeof receiptStreak === "number" && Number.isFinite(receiptStreak) && receiptStreak >= 0
+              ? Math.floor(receiptStreak) : undefined;
+            noProgressStreak = reported !== undefined
+              ? Math.max(noProgressStreak + 1, reported)
+              : noProgressStreak + 1;
+          }
+          if (improvement === true) {
             reviewsSinceLastImprovement = 0;
             consecutiveIncompleteReviews = 0;
           }
           // Evaluator-supplied gain against the selected parent, not a host interpretation
-          // of the task. Missing/invalid outcomes break the consecutive streak.
+          // of the task: only an explicit delta_vs_parent updates this streak; otherwise hold.
           const parentDelta = (receipt as { delta_vs_parent?: unknown }).delta_vs_parent;
-          smallPositiveGainStreak = settlement.valid && typeof parentDelta === "number" && Number.isFinite(parentDelta)
-            && parentDelta > 0 && parentDelta <= 0.05 ? smallPositiveGainStreak + 1 : 0;
-          if (smallPositiveGainStreak === 0) slowingSignalSent = false;
+          if (settlement.valid && !isDuplicate && !cacheHit && typeof parentDelta === "number" && Number.isFinite(parentDelta)) {
+            smallPositiveGainStreak = parentDelta > 0 && parentDelta <= 0.05 ? smallPositiveGainStreak + 1 : 0;
+            if (smallPositiveGainStreak === 0) slowingSignalSent = false;
+          }
           const readStateTaskDemands = (): Array<Record<string, any>> => {
             const statePath = workspacePolicy?.stateFilePath;
             if (!statePath || !existsSync(statePath)) return [];
@@ -3927,13 +3953,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...(isDuplicate && onEvents.includes("duplicate") ? ["duplicate"] : []),
               ...(contradicted && onEvents.includes("contradiction") ? ["contradiction"] : []),
               ...(unitToolFailures > 0 && onEvents.includes("tool_error") ? ["tool_error"] : []),
-              ...(improved && onEvents.includes("improved") ? ["improved"] : []),
+              ...(improvement === true && onEvents.includes("improved") ? ["improved"] : []),
               ...(milestoneDue ? ["milestone"] : []),
             ];
-            const rawNoProgress = !improved && !invalidSignal && (!isDuplicate || !onEvents.includes("duplicate"))
+            const rawNoProgress = improvement === false && !invalidSignal && !isDuplicate
               && noProgressStreak >= minNoProgressStreak && onEvents.includes("no_progress") && cooled;
-            const rawProgressSlowing = onEvents.includes("progress_slowing") && smallPositiveGainStreak >= 2
-              && !slowingSignalSent && noProgressStreak === 0 && cooled;
+            const rawProgressSlowing = onEvents.includes("progress_slowing") && evaluation.improved === true
+              && smallPositiveGainStreak >= 2 && !slowingSignalSent && noProgressStreak === 0 && cooled;
             const failureSignals = new Set(["invalid", "contradiction", "tool_error"]);
             if (throttledByBackoff) {
               const wouldHaveFired = rawNoProgress || rawProgressSlowing

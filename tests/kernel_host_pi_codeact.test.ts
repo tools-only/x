@@ -7,7 +7,8 @@ import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "..
 import { FrontierPiAdapter } from "../integrations/frontier_engineering/pi_extension.ts";
 import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/host_pi_tool_time.ts";
 import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
-import { deriveScoreSummary, extractPublicBreakdown } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
+import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
+import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -604,20 +605,20 @@ test("ADAPT stays alive after orchestration publication, unsubmitted turns prese
   const unk = await settle(3, { status: "unknown" });
   assert.equal(unk.adapt_due, false);
 
-  // Boundary 2: duplicate submission increments no_progress_streak and immediately fires ADAPT despite active orchestration.
+  // Boundary 2: duplicate submission is not a new evaluation; it holds the streak at 0 and still fires the duplicate review event.
   const dup = await settle(5, { status: "rejected", duplicate: true, decision: "duplicate_submission" });
   assert.equal(dup.adapt_due, true);
-  assert.equal(dup.no_progress_streak, 1);
+  assert.equal(dup.no_progress_streak, 0);
 
   // Missing model in _cognitive_adapt must report ok=false (not silent ok=true).
   await commands.get("_cognitive_adapt").handler("", {});
   const badAck = JSON.parse(readFileSync(join(root, "adapt-ack.json"), "utf8"));
   assert.equal(badAck.ok, false);
 
-  // Boundary 3 (distance 1 < cooldown 3): invalid does NOT reset no_progress_streak and is NOT suppressed by noProgressCooldown,
+  // Boundary 3 (distance 1 < cooldown 3): invalid holds no_progress_streak unchanged and is NOT suppressed by noProgressCooldown,
   // and milestoneEveryN=3 still lands cleanly on boundary 3 despite earlier unknown turn.
   const inv = await settle(7, { status: "rejected", improved: false });
-  assert.equal(inv.no_progress_streak, 2);
+  assert.equal(inv.no_progress_streak, 0);
   assert.equal(inv.adapt_due, true);
 
   // Declarative policy carrying only policy.controls must also stay on on_events fallback (boundary 4 -> cooldown blocks no_progress only).
@@ -628,7 +629,7 @@ test("ADAPT stays alive after orchestration publication, unsubmitted turns prese
   });
   assert.equal(Boolean(decl.isError), false, JSON.stringify(decl));
   const s4 = await settle(9, { status: "executed", improved: false, score: 0.9 });
-  assert.equal(s4.no_progress_streak, 3);
+  assert.equal(s4.no_progress_streak, 1);
   assert.equal(s4.adapt_due, false, "distance 1 < cooldown 3 throttles plain no_progress");
   // Boundary 6 (2 more non-improving steps -> boundary 6 = milestoneEveryN*2 and distance 3) fires ADAPT!
   await settle(11, { status: "executed", improved: false, score: 0.9 });
@@ -4262,4 +4263,147 @@ test("P0-A: task signals attribute best/last/delta to one receipt within compara
   assert.equal(dossier.task_signals.delta_vs_best, -6);
   assert.equal(dossier.task_signals.latest_is_best, false);
   assert.equal(dossier.task_signals.comparable, true);
+});
+
+test("P0-B: unscored executions stay unscored and never raise no-progress or unlock earlyStop", async () => {
+  // Pure three-valued judgment: explicit verdicts, same-scope comparison, no blind false.
+  assert.equal(evaluateReceipt({ status: "executed", valid: true }, []).improved, undefined);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, improved: true }, []).improved, true);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, improved: false }, []).improved, false);
+  assert.equal(evaluateReceipt({ status: "rejected", valid: false, improved: false }, []).improved, undefined);
+  assert.equal(evaluateReceipt({ status: "rejected", duplicate: true, valid: false }, []).improved, undefined);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, score: 2 }, [{ status: "executed", valid: true, score: 1 }]).improved, true);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, score: 1 }, [{ status: "executed", valid: true, score: 1 }]).improved, false);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, score: 5, scope: "b" }, [{ status: "executed", valid: true, score: 1, scope: "a" }]).improved, undefined);
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, score: 1 }, []).outcome, "unscored");
+  assert.equal(evaluateReceipt({ status: "executed", valid: true, score: 1, cache_hit: true }, []).improved, undefined);
+  const unscoredBrief = renderDecisionBrief({
+    triggers: ["pending_proposal"],
+    state: {},
+    proposals: [],
+    signalSummary: { grounding: { executed: 2, scored: 0, comparable: 0, invalid: 0, duplicates: 0, cache_hits: 0,
+      summary: "executed=2 scored=0 comparable=0 invalid=0 duplicates=0 cache_hits=0" }, no_progress_streak: 0 },
+  });
+  assert.match(unscoredBrief, /grounding=executed=2 scored=0 comparable=0/);
+
+  const root = mkdtempSync(join(tmpdir(), "codeact-p0b-unscored-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    earlyStop: { enabled: true, toolName: "stop_search", minNoProgressStreak: 1 },
+    defaultEvolution: { mode: "on_events", onEvents: ["improved", "no_progress"], minNoProgressStreak: 1,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const proposalLatest = (id: string) => readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter((item: any) => item.id === id).at(-1);
+  const submit = async (inSeq: number, answer: string, receipt: Record<string, unknown>) => {
+    writeInput(root, inSeq, { prompt: "optimize" });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await host.tools.get("submit_candidate").execute(`s${inSeq}`, { action: { answer } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, inSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq + 1));
+    return { sub, sync: JSON.parse(readFileSync(join(root, `sync-${inSeq + 1}.json`), "utf8")) };
+  };
+
+  // Unit 1: explicit improvement triggers a proposal; TASK accepts it.
+  await submit(1, "a", { improved: true, score: 1.0 });
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+      { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+        decision: "no_change", note: "proposal",
+        next_experiment: { hypothesis: "try a variant", test: "run variant", expected: "gain", ttl: 3 },
+      } },
+    ] }) }) },
+  });
+  assert.equal(proposalLatest("prop@2").status, "proposed");
+  const accepted = await host.tools.get("respond_proposal").execute("acc", { id: "prop@2", decision: "accept", reason: "try it" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+  assert.ok(existsSync(join(root, "pinned-experiment.json")));
+
+  // Unit 2: linked valid executed receipt with no score -> unscored / unverified, releases pin, holds streak.
+  const unit2 = await submit(3, "b", {});
+  assert.equal(unit2.sync.no_progress_streak, 0);
+  assert.equal(unit2.sync.adapt_due, false);
+  const settledProposal = proposalLatest("prop@2");
+  assert.equal(settledProposal.status, "evaluated");
+  assert.equal(settledProposal.outcome, "unscored");
+  assert.equal(settledProposal.hypothesis_status, "unverified");
+  assert.equal(settledProposal.comparable, false);
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")), "unscored settlement still releases the active pin");
+  const stop1 = await host.tools.get("stop_search").execute("stop1", { reason: "plateau" });
+  assert.equal(Boolean(stop1.isError), true, "unscored units must not satisfy earlyStop");
+  assert.match(stop1.content[0].text, /no_progress_streak=0 < required 1/);
+
+  // Unit 3: repeated unscored execution still holds the streak and cannot unlock earlyStop.
+  const unit3 = await submit(5, "c", {});
+  assert.equal(unit3.sync.no_progress_streak, 0);
+  assert.equal(unit3.sync.adapt_due, false);
+  const stop2 = await host.tools.get("stop_search").execute("stop2", { reason: "plateau" });
+  assert.equal(Boolean(stop2.isError), true);
+  assert.match(stop2.content[0].text, /no_progress_streak=0 < required 1/);
+
+  // Unit 4: explicit no_improvement increments the streak and triggers no_progress as before.
+  const unit4 = await submit(7, "d", { improved: false, score: 0.9 });
+  assert.equal(unit4.sync.no_progress_streak, 1);
+  assert.equal(unit4.sync.adapt_due, true);
+  assert.ok(unit4.sync.trigger_signals.includes("no_progress"));
+
+  // Unit 5: invalid receipt is counted separately (invalid) and holds the streak.
+  writeInput(root, 9, { prompt: "optimize" });
+  await host.commands.get("_cognitive_sync").handler("9");
+  const sub5 = await host.tools.get("submit_candidate").execute("s9", { action: { answer: "e" } });
+  assert.equal(Boolean(sub5.isError), false, JSON.stringify(sub5));
+  writeReceipt(root, 10, { action_id: sub5.details.action_id, status: "rejected", valid: false, improved: false,
+    episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("10");
+  assert.equal(JSON.parse(readFileSync(join(root, "sync-10.json"), "utf8")).no_progress_streak, 1);
+
+  // Unit 6: duplicate receipt is counted separately and holds the streak.
+  writeInput(root, 11, { prompt: "optimize" });
+  await host.commands.get("_cognitive_sync").handler("11");
+  writeReceipt(root, 12, { status: "rejected", duplicate: true, decision: "duplicate_submission", valid: false,
+    episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("12");
+  const dupSync = JSON.parse(readFileSync(join(root, "sync-12.json"), "utf8"));
+  assert.equal(dupSync.no_progress_streak, 1);
+  assert.equal(dupSync.adapt_due, false, "duplicate is not in onEvents and holds the streak");
+
+  // Unit 7: another explicit no_improvement leaves a pending boundary for the dossier.
+  const unit7 = await submit(13, "f", { improved: false, score: 0.9 });
+  assert.equal(unit7.sync.no_progress_streak, 2);
+  assert.equal(unit7.sync.adapt_due, true);
+
+  const brief = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(brief.message, "no_progress_signal must still produce a Decision Brief");
+  assert.match(String(brief.message.content), /grounding=executed=5 scored=3 comparable=3 invalid=1 duplicates=1 cache_hits=0/);
+
+  let dossierText = "";
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const raw = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+      dossierText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+      ] }) };
+    } },
+  });
+  const dossier = JSON.parse(dossierText);
+  assert.deepEqual(
+    { executed: dossier.task_signals.grounding.executed, scored: dossier.task_signals.grounding.scored,
+      comparable: dossier.task_signals.grounding.comparable, invalid: dossier.task_signals.grounding.invalid,
+      duplicates: dossier.task_signals.grounding.duplicates, cache_hits: dossier.task_signals.grounding.cache_hits },
+    { executed: 5, scored: 3, comparable: 3, invalid: 1, duplicates: 1, cache_hits: 0 },
+  );
+  assert.match(dossierText, /executed=5 scored=3 comparable=3 invalid=1 duplicates=1 cache_hits=0/);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(proc.some(e => e.type === "proposal_evaluated" && e.proposal_id === "prop@2" && e.outcome === "unscored" && e.hypothesis_status === "unverified"));
+  assert.ok(proc.some(e => e.type === "unit_verdict" && e.outcome === "unscored" && e.comparable === false));
+  assert.ok(proc.some(e => e.type === "unit_verdict" && e.outcome === "no_improvement" && e.improved === false));
 });

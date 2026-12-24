@@ -40,17 +40,26 @@
 - 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：67/67 通过（含新增 P0-A 用例：126/2.05→120/1.25 得 `best_ref=action-1`、`delta_vs_best=-6`、`breakdown_delta={"time_score":-0.8}`；同分取最早；跨 scope 无 delta；缺失 `public_breakdown` 不混入 `elapsed_ms`；prompt/dossier/task-state 同源）。检查为工程诊断，不替代真实 run 验收。
 - 真实 run 对照、机会漏斗、语义与连续性、成本与任务结果：未测（未授权付费运行）。
 
+### Step 2（P0-B）：三值改善与结算分层
+
+- 改动入口：`task_signals.ts` 新增 `evaluateReceipt`（true/false/undefined、`outcome`、`comparator`、`comparable`、scope）与 `summarizeReceiptGrounding`（executed/scored/comparable/invalid/duplicates/cache_hits）；`host_pi.ts` 的 `resolveExperimentPin`、`advanceProposalsOnReceipt` 与 receipt 处理改用三值判断；`task_state.ts` `TaskProposal` 支持 `outcome: "unscored"`、`comparable/comparator/scope`，`signalFacts`/Decision Brief 增加 `grounding=executed=… scored=… comparable=… invalid=… duplicates=… cache_hits=…`。
+- 行为：有效 receipt 上显式 `improved: true/false` → `true/false`；无显式 verdict 时优先使用显式 `delta_vs_parent`（同 scope parent），否则与同 scope 既往有效有分数 receipt 的最高分比较；无分数、无同 scope 可比对象、invalid/error/duplicate/cache_hit 一律 `undefined`，不计为 `false`。proposal 结算写 `outcome: improved|no_improvement|unscored` 与 `hypothesis_status: unverified`（分数变化不推进 hypothesis_status），`unscored` 释放 active pin 但不声称已测试无改善。`noProgressStreak` 仅在 `improved === false` 递增、`true` 归零、`undefined` 保持不变；`smallPositiveGainStreak` 仅在显式 `delta_vs_parent` 且 receipt 有效时更新；`no_progress`/`progress_slowing`/`improved` review 事件及 earlyStop 阈值均不再把 `undefined` 当作无进展。cache hit 作为非新评估处理：不结算 linked proposal，不计入 executed/scored 或重置 streak。
+- 既有语义调整：`kernel_host_pi_codeact` 中“duplicate/invalid 递增 streak”的旧断言改为保持 streak（duplicate/invalid 由独立计数和事件处理）；invalid 仍通过 `invalid` 事件触发 review，duplicate 仍通过 `duplicate` 触发。`tests/clbench_extension.test.ts` 的 `decision_facts` 严格期望在基线即过期（缺 `feedback_grounding`/`cache_state`），本步未修改该文件，保持既有失败集。
+- 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：68/68 通过（含新增 P0-B 用例：linked 有效无分数 receipt → `outcome=unscored`、`hypothesis_status=unverified`、pin 释放、streak 不增、连续无分数不满足 earlyStop、显式 no_improvement 正常递增、invalid/duplicate 分开计数、Decision Brief/dossier 显示 `executed=5 scored=3 comparable=3 invalid=1 duplicates=1 cache_hits=0`）。工程诊断，不替代真实 run 验收。
+
+### 证据汇总（P0-A/B）
+
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | P0-A 通过 | 本地 Node 测试 fixture | 覆盖派生归因、scope、breakdown 提取与三类消费者；真实行为未测 |
+| 功能正确 | P0-A/B 通过 | 本地 Node 测试 fixture | 覆盖归因/scope/breakdown 与三值改善、结算分层、streak/earlyStop/grounding；真实行为未测 |
 | 全链路可达 | 本地接线通过；真实链路未验证 | 本地 fixture；无真实 provider | `[Shared Task State]`、Decision Brief、ADAPT dossier、host task-state 读取同一输出 |
-| 自主采用 | 未验证 | 未授权真实 provider | 不宣称 Agent 会使用正确 best/delta |
+| 自主采用 | 未验证 | 未授权真实 provider | 不宣称 Agent 会使用正确 best/delta 或在缺分数时停止虚假 plateau |
 | 净收益 | 未验证 | 未授权配对运行 | 不宣称任务或成本改善 |
 
 ## 交付决定
 
-- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性；不支持自主采用或净收益声明。
+- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性，P0-B 支持三值改善与结算/streak 分层；不支持自主采用或净收益声明。
 - 决定与依据：保留为实验性实现候选；继续按单因素提交后续步骤。
-- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因与 `elapsed_ms` 混入已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
-- 剩余验证与下一可证伪检查：P0-B/P0-C/P1 依次检查；真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解。
+- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因、`elapsed_ms` 混入，以及缺分数被记为 `no_improvement` 并抬高 streak/解锁 earlyStop 已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
+- 剩余验证与下一可证伪检查：P0-C/P1 依次检查；真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解。
 - 关联 backlog：与延后事项 B/C/D 的生产者-消费者反馈与连续性相关；未关闭 backlog 项。

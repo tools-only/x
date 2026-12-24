@@ -122,8 +122,11 @@ export type TaskProposal = {
   response_reason?: string;
   responded_by?: "task";
   responded_at?: string;
-  outcome?: "improved" | "no_improvement" | string;
-  hypothesis_status?: "unverified";
+  outcome?: "improved" | "no_improvement" | "unscored" | string;
+  hypothesis_status?: "unverified" | "supported" | "contradicted" | "unknown";
+  comparable?: boolean;
+  comparator?: string;
+  scope?: string;
   linked_submissions?: Array<{ action_id: string; call_id?: string; sequence?: number }>;
   evidence_refs?: string[];
   track?: string;
@@ -438,6 +441,9 @@ const signalFacts = (summary: Record<string, unknown>): string[] => {
   add("plateau", summary.plateau_active);
   add("duplicates_recent", summary.duplicates_recent);
   add("invalids_recent", summary.invalids_recent);
+  if (summary.grounding && typeof summary.grounding === "object" && typeof (summary.grounding as Record<string, unknown>).summary === "string") {
+    add("grounding", (summary.grounding as Record<string, unknown>).summary);
+  }
   add("local_ok_official_failed", summary.local_ok_official_failed);
   add("recent_scores", summary.recent_scores);
   add("recent_deltas", summary.recent_deltas);
@@ -667,7 +673,7 @@ export function renderDecisionBrief(input: {
   const { state, proposals } = input;
   const view = taskStateView(state);
   const briefKeys = ["best", "last", "delta_vs_best", "comparable", "latest_is_best", "best_ref", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
-    "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "recent_scores"];
+    "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "grounding", "recent_scores"];
   const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
   const pending = proposals.filter(item => item.status === "proposed" || item.status === "deferred");
   const accepted = proposals.filter(item => item.status === "accepted");

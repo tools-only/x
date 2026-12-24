@@ -48,6 +48,15 @@ export const isScoredValidReceipt = (receipt: ReceiptLike): boolean => {
 export const receiptRef = (receipt: ReceiptLike): string | undefined =>
   text(receipt.sha256) ?? text(receipt.action_id);
 
+/** A receipt that merely replayed a cached result is not a new attempt or new evidence. */
+export const isCacheHitReceipt = (receipt: ReceiptLike): boolean =>
+  receipt.cache_hit === true
+  || receipt.from_cache === true
+  || receipt.source === "cache"
+  || receipt.evaluation_source === "cache"
+  || receipt.decision === "cache_hit"
+  || receipt.status === "cache_hit";
+
 /** Only the explicitly declared `public_breakdown` object counts as a component breakdown.
  *  Never fall back to scanning arbitrary numeric fields on the receipt (elapsed_ms etc.). */
 export function extractPublicBreakdown(receipt: unknown): Record<string, number> | undefined {
@@ -93,6 +102,104 @@ export type ScoreSummary = {
   deltaVsBest?: number;
   latestIsBest: boolean;
 };
+
+export type ImprovementOutcome = "improved" | "no_improvement" | "unscored";
+export type ImprovementComparator = "evaluator_verdict" | "parent" | "prior_best" | "none";
+
+export type ReceiptEvaluation = {
+  /** true/false only when a comparable improvement verdict exists; undefined otherwise. */
+  improved?: boolean;
+  outcome: ImprovementOutcome;
+  comparable: boolean;
+  comparator: ImprovementComparator;
+  scope: string;
+  cacheHit: boolean;
+};
+
+/** Three-valued improvement judgment for one receipt.
+ *
+ * - invalid / error / duplicate / cache hit: no new evaluation, undefined (recorded separately).
+ * - explicit boolean `improved` on a valid receipt: that verdict.
+ * - explicit `delta_vs_parent`: comparison against a comparable parent.
+ * - finite score with a same-scope prior valid scored receipt: `score > prior best`.
+ * - otherwise (including a first score with no baseline): undefined — no comparable object. */
+export function evaluateReceipt(receipt: ReceiptLike, priorReceipts: unknown[] = []): ReceiptEvaluation {
+  const scope = receiptScope(receipt);
+  const cacheHit = isCacheHitReceipt(receipt);
+  if (cacheHit) {
+    return { outcome: "unscored", comparable: false, comparator: "none", scope, cacheHit: true };
+  }
+  const settlement = settlementOf(receipt);
+  if (!settlement.settled || !settlement.valid || settlement.duplicate) {
+    return { outcome: "unscored", comparable: false, comparator: "none", scope, cacheHit: false };
+  }
+  if (typeof receipt.improved === "boolean") {
+    const improved = receipt.improved === true;
+    return { improved, outcome: improved ? "improved" : "no_improvement", comparable: true,
+      comparator: "evaluator_verdict", scope, cacheHit: false };
+  }
+  const parentDelta = finiteNumber(receipt.delta_vs_parent);
+  const parentScope = text(receipt.parent_scope);
+  if (parentDelta !== undefined && (!parentScope || parentScope === scope)) {
+    const improved = parentDelta > 0;
+    return { improved, outcome: improved ? "improved" : "no_improvement", comparable: true,
+      comparator: "parent", scope, cacheHit: false };
+  }
+  const score = receiptScore(receipt);
+  if (score === undefined) {
+    return { outcome: "unscored", comparable: false, comparator: "none", scope, cacheHit: false };
+  }
+  const key = receiptScopeKey(receipt);
+  let priorBest: number | undefined;
+  for (const raw of priorReceipts) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const prior = raw as ReceiptLike;
+    if (prior === receipt || isCacheHitReceipt(prior)) continue;
+    if (!isScoredValidReceipt(prior) || receiptScopeKey(prior) !== key) continue;
+    const priorScore = receiptScore(prior)!;
+    if (priorBest === undefined || priorScore > priorBest) priorBest = priorScore;
+  }
+  if (priorBest === undefined) {
+    return { outcome: "unscored", comparable: false, comparator: "none", scope, cacheHit: false };
+  }
+  const improved = score > priorBest;
+  return { improved, outcome: improved ? "improved" : "no_improvement", comparable: true,
+    comparator: "prior_best", scope, cacheHit: false };
+}
+
+export type ReceiptGrounding = {
+  executed: number;
+  scored: number;
+  comparable: number;
+  invalid: number;
+  duplicates: number;
+  cache_hits: number;
+  summary: string;
+};
+
+/** Separate executed/scored/comparable units from invalid, duplicate and cache-hit receipts. */
+export function summarizeReceiptGrounding(receipts: unknown[]): ReceiptGrounding {
+  let executed = 0, scored = 0, comparable = 0, invalid = 0, duplicates = 0, cacheHits = 0;
+  const prior: unknown[] = [];
+  for (const raw of receipts) {
+    prior.push(raw);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const receipt = raw as ReceiptLike;
+    if (isCacheHitReceipt(receipt)) { cacheHits++; continue; }
+    const settlement = settlementOf(receipt);
+    if (settlement.duplicate) { duplicates++; continue; }
+    if (settlement.failed) { invalid++; continue; }
+    if (!settlement.settled || !settlement.valid) continue;
+    executed++;
+    const score = receiptScore(receipt);
+    if (score === undefined) continue;
+    scored++;
+    // prior excludes the receipt itself because it was appended above.
+    if (evaluateReceipt(receipt, prior.slice(0, -1)).comparable) comparable++;
+  }
+  const summary = `executed=${executed} scored=${scored} comparable=${comparable} invalid=${invalid} duplicates=${duplicates} cache_hits=${cacheHits}`;
+  return { executed, scored, comparable, invalid, duplicates, cache_hits: cacheHits, summary };
+}
 
 /** Attribution for best / latest / delta.
  *
