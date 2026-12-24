@@ -24,6 +24,45 @@ def _load_ctx():
     return mod
 
 
+def test_execution_identity_reuse_key_and_cache_reuse(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(tmp_path / ".harness_cache"))
+
+    assert ctx.execution_identity(artifact_hash="sha-bytes", equivalence_key="eq-program") == "eq-program"
+    assert ctx.execution_identity(artifact_hash="sha-bytes") == "sha-bytes"
+    assert ctx.execution_identity() is None
+
+    base = dict(input_version="v1", params={"b": 2, "a": 1}, seed=7,
+                env_version="env-1", evaluator_version="eval-1", scope="set-a")
+    key = ctx.reuse_key("eq-program", **base)
+    assert ctx.reuse_key("eq-program", **{**base, "params": {"a": 1, "b": 2}}) == key
+    for change in ({"seed": 8}, {"params": {"a": 1, "b": 3}}, {"scope": "set-b"},
+                   {"input_version": "v2"}, {"env_version": "env-2"}, {"evaluator_version": "eval-2"}):
+        assert ctx.reuse_key("eq-program", **{**base, **change}) != key
+
+    calls = {"n": 0}
+
+    def compute():
+        calls["n"] += 1
+        return {"value": 42}
+
+    first = ctx.cache_reuse("eq-program", compute, input_version="v1", params={"a": 1}, seed=7, scope="set-a")
+    assert first["hit"] is False and first["reuse_hit"] is False and calls["n"] == 1
+    assert first["value"] == {"value": 42}
+    assert first["result_ref"] == f"reuse:{first['key']}"
+    second = ctx.cache_reuse("eq-program", compute, input_version="v1", params={"a": 1}, seed=7, scope="set-a")
+    assert second["hit"] is True and second["reuse_hit"] is True
+    assert second["value"] == {"value": 42}
+    assert calls["n"] == 1
+    miss = ctx.cache_reuse("eq-program", compute, input_version="v1", params={"a": 1}, seed=8, scope="set-a")
+    assert miss["hit"] is False and calls["n"] == 2
+    got = ctx.cache_get("reuse", ctx.reuse_key("eq-program", input_version="v1", params={"a": 1}, seed=7, scope="set-a"))
+    assert got["hit"] is True
+    assert got["meta"]["boundary"] == "ctx.cache_reuse"
+    assert got["meta"]["execution_identity"] == "eq-program"
+
+
 def test_cache_key_deterministic():
     ctx = _load_ctx()
     assert ctx.cache_key({"b": 2, "a": 1}) == ctx.cache_key({"a": 1, "b": 2})

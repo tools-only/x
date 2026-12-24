@@ -1483,6 +1483,7 @@ class FrontierEvalTracker:
         self.artifact_relative_scores: dict[str, list[float]] = {}
         self.artifact_records: dict[str, dict[str, Any]] = {}
         self.submissions: dict[str, Any] = {}
+        self.semantic_submissions: dict[str, str] = {}
         self.rejected_hashes: set[str] = set()
         self.evaluated_hashes: dict[str, Any] = {}
         self.artifact_retest_counts: dict[str, int] = {}
@@ -1663,7 +1664,8 @@ class FrontierEvalTracker:
         return score, score / baseline
 
     def plan_evaluation(self, sha256: str, *, cached: bool = False,
-                        parent: str | None = None, retest_reason: str = "") -> dict[str, Any]:
+                        parent: str | None = None, retest_reason: str = "",
+                        equivalence_key: str | None = None) -> dict[str, Any]:
         """Decide what to do with an incoming submission artifact.
 
         Returns a dict with ``action`` (``"evaluate"`` | ``"skip"``),
@@ -1687,14 +1689,21 @@ class FrontierEvalTracker:
                                 or self.submissions.get(sha256)
                                 or self.best_candidate or sha256)
         if duplicate_of is None:
+            semantic_of = None
+            eq = str(equivalence_key or "").strip()[:200]
+            if eq and eq in self.semantic_submissions and self.semantic_submissions[eq] != sha256:
+                semantic_of = self.semantic_submissions[eq]
             return {"action": "evaluate", "reason": "new_submission", "kind": "main",
-                    "artifact_sha256": sha256, "parent": parent}
+                    "artifact_sha256": sha256, "parent": parent,
+                    **({"duplicate_kind": "duplicate:semantic", "duplicate_of": semantic_of,
+                        "semantic_duplicate": True} if semantic_of else {})}
         retest_allowed = bool(reason_text) and self._can_retest(sha256)
         record = {
             "iteration": self.attempted_iterations,
             "candidate": None,
             "sha256": sha256,
             "duplicate_of": duplicate_of,
+            "duplicate_kind": "duplicate:byte",
             "parent": parent,
             "valid": False,
             "decision": "duplicate_submission",
@@ -1707,6 +1716,7 @@ class FrontierEvalTracker:
         plan: dict[str, Any] = {
             "action": "skip", "reason": "duplicate_submission", "kind": "duplicate",
             "artifact_sha256": sha256, "parent": parent, "duplicate_of": duplicate_of,
+            "duplicate_kind": "duplicate:byte",
             "record": record,
         }
         if retest_allowed:
@@ -1785,6 +1795,10 @@ class FrontierEvalTracker:
             return {"action": "skip", "reason": self.stop_reason, "kind": "stop", "artifact_sha256": sha256}
         root_sha = self._root_hash()
         retest_reason = str(_cfg_get(record, "retest_reason", "") or "").strip()[:500]
+        equivalence_raw = _cfg_get(record, "equivalence_key", None) or _cfg_get(record, "execution_identity", None)
+        equivalence_key = str(equivalence_raw).strip()[:200] if equivalence_raw else ""
+        execution_identity = equivalence_key or sha256
+        semantic_prior = self.semantic_submissions.get(equivalence_key) if equivalence_key else None
         # Pending confirmation / retest of a known artifact first: a re-submitted
         # candidate under confirmation is the confirmation evaluation, not a
         # duplicate.  The root artifact (index 0) is never a "duplicate".
@@ -1833,6 +1847,7 @@ class FrontierEvalTracker:
                 "process_request_id": _cfg_get(record, "process_request_id", None),
                 "sha256": sha256,
                 "duplicate_of": duplicate_of,
+                "duplicate_kind": "duplicate:byte",
                 "candidate_bytes": _cfg_get(record, "candidate_bytes", None),
                 "parent": _cfg_get(record, "parent", None),
                 "valid": False,
@@ -1857,16 +1872,22 @@ class FrontierEvalTracker:
                 self._write_result()
             plan = {"action": "skip", "reason": "duplicate_submission_stop" if stop else "duplicate_submission",
                     "kind": "duplicate", "artifact_sha256": sha256, "duplicate_of": duplicate_of,
+                    "duplicate_kind": "duplicate:byte",
                     "retest_reason": retest_reason_out or None, "record": duplicate}
             if retest_allowed:
                 plan["retest_allowed"] = True
             if stop:
                 plan["stop"] = True
+            self.semantic_submissions.setdefault(execution_identity, duplicate_of)
             return plan
         self._consecutive_duplicates = 0
         self.submissions[sha256] = _cfg_get(record, "candidate_path", sha256)
+        self.semantic_submissions.setdefault(execution_identity, str(self.submissions[sha256]))
+        semantic_of = semantic_prior if semantic_prior is not None and semantic_prior != sha256 else None
         return {"action": "evaluate", "reason": "new_submission", "kind": "main",
-                "artifact_sha256": sha256, "parent": _cfg_get(record, "parent", None)}
+                "artifact_sha256": sha256, "parent": _cfg_get(record, "parent", None),
+                **({"duplicate_kind": "duplicate:semantic", "duplicate_of": semantic_of,
+                    "semantic_duplicate": True} if semantic_of else {})}
 
     def _root_hash(self) -> str | None:
         data = getattr(self, "_root_hash_cache", None)

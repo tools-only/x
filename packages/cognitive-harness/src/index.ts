@@ -43,3 +43,4 @@ export { compactPriorMessages, extractWorkingTrace, type EpisodeWorkingTrace } f
 export * from "./kernel/workflow_trial.ts";
 export * from "./kernel/async_job_contract.ts";
 export * from "./kernel/host_pi_jobs.ts";
+export * from "./kernel/computation_reuse.ts";

@@ -2810,6 +2810,7 @@ class CognitivePiAlgorithm(Algorithm):
                         history_rows.append(entry)
                         dup_sync = emit_receipt({
                             "status": "rejected", "duplicate": True,
+                            "duplicate_kind": plan.get("duplicate_kind") or "duplicate:byte",
                             "no_progress_streak": tracker.no_progress_streak,
                             "summary": str(plan.get("reason") or "duplicate_submission"),
                             "decision": entry["decision"], "valid": False,
@@ -2934,6 +2935,7 @@ class CognitivePiAlgorithm(Algorithm):
                         if dup_hypothesis and isinstance(entry, dict) and entry.get("kind") != "adapt_review":
                             entry["hypothesis"] = dup_hypothesis
                         receipt = {"status": "rejected", "duplicate": True,
+                                   "duplicate_kind": plan.get("duplicate_kind") or "duplicate:byte",
                                    "sha256": current_sha,
                                    "no_progress_streak": tracker.no_progress_streak,
                                    "summary": str(plan.get("reason") or "duplicate"),
@@ -2996,6 +2998,8 @@ class CognitivePiAlgorithm(Algorithm):
             "metrics": {},
             "valid": False,
             "decision": plan.get("reason") or "duplicate_submission",
+            "duplicate_of": plan.get("duplicate_of"),
+            "duplicate_kind": plan.get("duplicate_kind") or "duplicate:byte",
             "evaluation_source": "precheck_rejection",
             "validation_diagnostic": f"duplicate of {plan.get('duplicate_of')}",
             "artifact_sha256": record.get("sha256"),

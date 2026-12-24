@@ -732,6 +732,31 @@ def test_tracker_confirmation_rejected_when_median_not_improving(tmp_path):
     assert tracker.best_candidate == "c1"
 
 
+def test_tracker_duplicate_kinds_byte_and_semantic(tmp_path):
+    tracker = _make_tracker(tmp_path, max_consecutive_duplicates=5)
+    record1 = {"sha256": "h1", "candidate": "c1", "equivalence_key": "eq-program"}
+    first = tracker.note_submission(record1)
+    assert first["action"] == "evaluate"
+    tracker.record_evaluation(record1, _sample(120.0, baseline=100.0))
+
+    byte_plan = tracker.note_submission({"sha256": "h1", "candidate": "c1"})
+    assert byte_plan["action"] == "skip"
+    assert byte_plan["duplicate_kind"] == "duplicate:byte"
+    assert byte_plan["record"]["duplicate_kind"] == "duplicate:byte"
+
+    semantic_plan = tracker.note_submission({"sha256": "h2", "candidate": "c2", "equivalence_key": "eq-program"})
+    assert semantic_plan["action"] == "evaluate", "semantic duplicate is a fact, not a hard block"
+    assert semantic_plan["duplicate_kind"] == "duplicate:semantic"
+    assert semantic_plan["semantic_duplicate"] is True
+    assert semantic_plan.get("duplicate_of")
+    tracker.record_evaluation({"sha256": "h2", "candidate": "c2"}, _sample(110.0, baseline=100.0))
+
+    plan_eval = tracker.plan_evaluation("h2")
+    assert plan_eval["action"] == "skip"
+    assert plan_eval["duplicate_kind"] == "duplicate:byte"
+    assert plan_eval["record"]["duplicate_kind"] == "duplicate:byte"
+
+
 def test_tracker_retest_on_validation_rejection(tmp_path):
     tracker = _make_tracker(tmp_path, best_confirmation_evaluations=1,
                              plateau_switch_after=0, no_progress_stop_rounds=0)

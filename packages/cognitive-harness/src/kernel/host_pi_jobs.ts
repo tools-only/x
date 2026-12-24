@@ -42,6 +42,10 @@ interface ManagedJobRecord {
   wallTimer: ReturnType<typeof setTimeout> | null;
   donePromise: Promise<void>;
   resolveDone: () => void;
+  resultRef?: string;
+  checkpointRef?: string;
+  resumedFrom?: string;
+  resultWritten?: boolean;
 }
 
 const TAIL_BUFFER_LIMIT = 4096;
@@ -147,7 +151,41 @@ export class ManagedJobManager {
       unread_bytes: Math.max(0, record.logBytes - record.lastReadBytes),
       tail_preview: previewTail(record.tailBuffer),
       command_preview: record.commandPreview,
+      ...(record.resultRef ? { result_ref: record.resultRef } : {}),
+      ...(record.checkpointRef ? { checkpoint_ref: record.checkpointRef } : {}),
+      ...(record.resumedFrom ? { resumed_from: record.resumedFrom } : {}),
     };
+  }
+
+  /** Persist a small terminal result record; readable through read_folded_output(ref=result_ref).
+   *  This stores results for reuse; it does not claim process/checkpoint resume support. */
+  private finalizeResult(record: ManagedJobRecord): void {
+    if (record.resultWritten) return;
+    record.resultWritten = true;
+    const endMs = record.endedAtMs ?? Date.now();
+    const elapsedS = Math.round(Math.max(0, endMs - record.startedAtMs) / 100) / 10;
+    const ref = `${record.id}_result`;
+    const payload = {
+      job_id: record.id,
+      label: record.label,
+      state: record.state,
+      exit_code: record.exitCode,
+      elapsed_s: elapsedS,
+      max_wall_s: record.maxWallS,
+      log_ref: record.logRef,
+      log_bytes: record.logBytes,
+      command_preview: record.commandPreview,
+      ...(record.checkpointRef ? { checkpoint_ref: record.checkpointRef } : {}),
+      ...(record.resumedFrom ? { resumed_from: record.resumedFrom } : {}),
+      result_ref: ref,
+    };
+    try {
+      mkdirSync(this.logsDir, { recursive: true });
+      writeFileSync(resolve(this.logsDir, `${ref}.txt`), JSON.stringify(payload), "utf8");
+      record.resultRef = ref;
+    } catch {
+      /* result persistence is best-effort; the job lifecycle still settles */
+    }
   }
 
   private appendLog(record: ManagedJobRecord, chunk: string): void {
@@ -175,9 +213,26 @@ export class ManagedJobManager {
     }
   }
 
-  startJob(input: { command: string; label?: string; max_wall_s?: number; cwd?: string; unitId?: number }): AsyncJobSummary {
+  startJob(input: {
+    command: string;
+    label?: string;
+    max_wall_s?: number;
+    cwd?: string;
+    unitId?: number;
+    checkpoint_ref?: string;
+    resumed_from?: string;
+  }): AsyncJobSummary {
     const command = typeof input.command === "string" ? input.command.trim() : "";
     if (!command) throw new Error("start_job requires a non-empty command");
+    const checkpointRef = typeof input.checkpoint_ref === "string" && input.checkpoint_ref.trim()
+      ? input.checkpoint_ref.trim().slice(0, 160) : undefined;
+    const resumedFrom = typeof input.resumed_from === "string" && input.resumed_from.trim()
+      ? input.resumed_from.trim().slice(0, 96) : undefined;
+    if (resumedFrom) {
+      const known = this.jobs.has(resumedFrom)
+        || existsSync(resolve(this.logsDir, `${resumedFrom}_result.txt`));
+      if (!known) throw new Error(`unknown resumed_from job: ${resumedFrom}`);
+    }
     const active = this.runningRecords();
     if (active.length >= this.maxConcurrentJobs) {
       const names = active.map(job => `${job.id} (${job.label})`).join(", ");
@@ -226,6 +281,8 @@ export class ManagedJobManager {
       wallTimer: null,
       donePromise,
       resolveDone,
+      ...(checkpointRef ? { checkpointRef } : {}),
+      ...(resumedFrom ? { resumedFrom } : {}),
     };
 
     const env = this.getEnv();
@@ -253,6 +310,7 @@ export class ManagedJobManager {
       record.state = "failed";
       record.endedAtMs = Date.now();
       record.child = null;
+      this.finalizeResult(record);
       this.emit("job_completed", record, "spawn_error");
       record.resolveDone();
     });
@@ -264,6 +322,7 @@ export class ManagedJobManager {
       record.state = code === 0 ? "succeeded" : "failed";
       record.endedAtMs = Date.now();
       record.child = null;
+      this.finalizeResult(record);
       this.emit("job_completed", record);
       record.resolveDone();
     });
@@ -277,6 +336,7 @@ export class ManagedJobManager {
       record.child = null;
       terminateChild(proc);
       this.appendLog(record, `\n[job_timed_out after ${record.maxWallS}s]\n`);
+      this.finalizeResult(record);
       this.emit("job_completed", record, "wall_timeout");
       record.resolveDone();
     }, Math.max(50, Math.round(effWall * 1000)));
@@ -403,6 +463,7 @@ export class ManagedJobManager {
     record.child = null;
     terminateChild(proc);
     this.appendLog(record, `\n[job_canceled: ${reason}]\n`);
+    this.finalizeResult(record);
     this.emit("job_canceled", record, reason);
     record.resolveDone();
     return this.toSummary(record);

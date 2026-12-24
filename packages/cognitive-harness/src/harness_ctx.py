@@ -1375,6 +1375,103 @@ def cache_key(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def execution_identity(artifact_hash: str | None = None, equivalence_key: str | None = None) -> str | None:
+    """Reuse identity: an explicit adapter equivalence key wins; otherwise the artifact hash."""
+    eq = str(equivalence_key).strip() if isinstance(equivalence_key, str) else ""
+    if eq:
+        return eq
+    art = str(artifact_hash).strip() if isinstance(artifact_hash, str) else ""
+    return art or None
+
+
+def reuse_key(
+    execution_identity_value: str,
+    *,
+    input_version: Any = None,
+    params: Any = None,
+    seed: Any = None,
+    env_version: Any = None,
+    evaluator_version: Any = None,
+    scope: str | None = "run",
+) -> str:
+    """Deterministic key: executionIdentity + input_version + params + seed + env_version
+    + evaluator_version + scope. Any changed component yields a different key (a miss)."""
+    eid = str(execution_identity_value or "").strip()
+    if not eid:
+        raise ValueError("execution_identity must be non-empty")
+    payload = {
+        "execution_identity": eid,
+        "input_version": input_version,
+        "params": params,
+        "seed": seed,
+        "env_version": env_version,
+        "evaluator_version": evaluator_version,
+        "scope": str(scope or "run").strip() or "run",
+    }
+    return cache_key(payload)
+
+
+def cache_reuse(
+    execution_identity_value: str,
+    compute: Any,
+    *,
+    ns: str = "reuse",
+    input_version: Any = None,
+    params: Any = None,
+    seed: Any = None,
+    env_version: Any = None,
+    evaluator_version: Any = None,
+    scope: str | None = "run",
+    meta: dict[str, Any] | None = None,
+    ttl_s: float | None = None,
+) -> dict[str, Any]:
+    """Explicit ctx.cache_* reuse boundary: return a cached result on a reuse-key hit,
+    otherwise call ``compute()`` and persist its result. No agent field is required;
+    callers opt in by calling this helper instead of recomputing."""
+    key = reuse_key(
+        execution_identity_value,
+        input_version=input_version,
+        params=params,
+        seed=seed,
+        env_version=env_version,
+        evaluator_version=evaluator_version,
+        scope=scope,
+    )
+    got = cache_get(ns, key)
+    result_ref = f"reuse:{key}"
+    if got.get("hit"):
+        return {
+            "hit": True,
+            "reuse_hit": True,
+            "ns": ns,
+            "key": key,
+            "value": got.get("value"),
+            "result_ref": result_ref,
+            "provenance": got.get("provenance"),
+        }
+    if not callable(compute):
+        raise TypeError("compute must be callable")
+    value = compute()
+    merged_meta: dict[str, Any] = {
+        "boundary": "ctx.cache_reuse",
+        "reuse_key": key,
+        "execution_identity": str(execution_identity_value),
+        "scope": str(scope or "run").strip() or "run",
+    }
+    if isinstance(meta, dict):
+        merged_meta.update(meta)
+    put = cache_put(ns, key, value, meta=merged_meta, ttl_s=ttl_s, scope=scope or "run")
+    return {
+        "hit": False,
+        "reuse_hit": False,
+        "ns": ns,
+        "key": key,
+        "value": value,
+        "result_ref": result_ref,
+        "provenance": put.get("provenance"),
+    }
+
+
 def cache_put(
     ns: str,
     key: str,
@@ -1612,5 +1709,6 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.run_bench(target, repeats=3, ...) -> dict  # median/spread + cases, auto-logs\n"
         "  ctx.note_need(summary, kind='friction', scope='engineering'|'strategy') -> row with id; resolve via log_experiment(resolved_need=id) / ctx.needs(limit=5)\n"
         "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=..., ledger_ref=..., receipt_ref=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
+        "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(execution_identity, input_version=..., params=..., seed=..., env_version=..., evaluator_version=..., scope='run') / ctx.cache_reuse(execution_identity, compute, ...) -> {hit, value, result_ref, ...}\n"
         "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path"
     )

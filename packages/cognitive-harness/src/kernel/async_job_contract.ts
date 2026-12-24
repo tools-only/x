@@ -12,6 +12,12 @@ export interface AsyncJobSummary {
   unread_bytes: number;
   tail_preview: string;
   command_preview: string;
+  /** Opaque ref to the persisted result JSON written on terminal transition. */
+  result_ref?: string;
+  /** Optional caller-supplied checkpoint artifact ref (provenance; not a resume protocol). */
+  checkpoint_ref?: string;
+  /** Optional lineage to an earlier job whose workspace/result this job continues. */
+  resumed_from?: string;
 }
 
 export interface AsyncJobPolicy {
@@ -44,14 +50,16 @@ export function formatBackgroundJobsBlock(
   if (running.length === 0 && unreadCompleted.length === 0) return "";
   const lines: string[] = ["[Background Jobs]"];
   for (const job of running) {
+    const refs = `${job.checkpoint_ref ? ` checkpoint_ref=${job.checkpoint_ref}` : ""}${job.resumed_from ? ` resumed_from=${job.resumed_from}` : ""}`;
     lines.push(
-      `running: ${job.job_id} "${job.label}" ${job.elapsed_s.toFixed(1)}s/${job.max_wall_s}s +${job.unread_bytes}B log_ref=${job.log_ref}`,
+      `running: ${job.job_id} "${job.label}" ${job.elapsed_s.toFixed(1)}s/${job.max_wall_s}s +${job.unread_bytes}B log_ref=${job.log_ref}${refs}`,
     );
   }
   for (const job of unreadCompleted) {
     const tail = compactTail(job.tail_preview);
+    const refs = `${job.result_ref ? ` result_ref=${job.result_ref}` : ""}${job.checkpoint_ref ? ` checkpoint_ref=${job.checkpoint_ref}` : ""}${job.resumed_from ? ` resumed_from=${job.resumed_from}` : ""}`;
     lines.push(
-      `completed_unread: ${job.job_id} "${job.label}" state=${job.state} exit_code=${job.exit_code ?? "null"} ${job.elapsed_s.toFixed(1)}s log_ref=${job.log_ref}${tail ? ` tail="${tail}"` : ""}`,
+      `completed_unread: ${job.job_id} "${job.label}" state=${job.state} exit_code=${job.exit_code ?? "null"} ${job.elapsed_s.toFixed(1)}s log_ref=${job.log_ref}${refs}${tail ? ` tail="${tail}"` : ""}`,
     );
   }
   return lines.join("\n");
@@ -62,8 +70,9 @@ export function formatJobCompletionNotice(completed: readonly AsyncJobSummary[])
   const lines: string[] = ["", "[background_job_completed]"];
   for (const job of completed) {
     const tail = compactTail(job.tail_preview);
+    const refs = `${job.result_ref ? ` result_ref=${job.result_ref}` : ""}${job.checkpoint_ref ? ` checkpoint_ref=${job.checkpoint_ref}` : ""}${job.resumed_from ? ` resumed_from=${job.resumed_from}` : ""}`;
     lines.push(
-      `job_id=${job.job_id} label="${job.label}" state=${job.state} exit_code=${job.exit_code ?? "null"} elapsed_s=${job.elapsed_s.toFixed(1)} log_ref=${job.log_ref}${tail ? ` tail="${tail}"` : ""} (call read_folded_output(ref="${job.log_ref}", offset=0, max_chars=4000) for full log)`,
+      `job_id=${job.job_id} label="${job.label}" state=${job.state} exit_code=${job.exit_code ?? "null"} elapsed_s=${job.elapsed_s.toFixed(1)} log_ref=${job.log_ref}${refs}${tail ? ` tail="${tail}"` : ""} (call read_folded_output(ref="${job.log_ref}", offset=0, max_chars=4000) for full log)`,
     );
   }
   return lines.join("\n");

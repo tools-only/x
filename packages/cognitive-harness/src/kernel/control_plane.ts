@@ -28,6 +28,8 @@ export type ControlDecision = {
   reason?: string;
   reasoningEffort?: string;
   duplicateOf?: string;
+  /** "duplicate:byte" is a hard guard on identical bytes; "duplicate:semantic" is a fact only. */
+  duplicateKind?: "duplicate:byte" | "duplicate:semantic";
   checkpoint?: Record<string, unknown>;
 };
 
@@ -175,6 +177,10 @@ export class ControlPlane {
     isSubmission?: boolean;
     artifactSha256?: string;
     evaluatedArtifactHashes?: Record<string, string>;
+    /** Semantic reuse identity: equivalenceKey ?? artifactHash. */
+    executionIdentity?: string;
+    /** Previously evaluated execution identities (independent of byte hash). */
+    evaluatedExecutionIdentities?: Record<string, string>;
     /** True only when the caller supplied an explicit, bounded retest reason. */
     allowDuplicateRetest?: boolean;
   }): ControlDecision {
@@ -190,6 +196,17 @@ export class ControlPlane {
           action: "block",
           reason: "duplicate_submission",
           duplicateOf: call.evaluatedArtifactHashes[call.artifactSha256],
+          duplicateKind: "duplicate:byte",
+        };
+      }
+      // A semantic duplicate (same execution identity, different bytes) is recorded as a fact,
+      // not blocked: explicit retests, random seeds and noisy observations remain valid.
+      const identity = call.executionIdentity ?? call.artifactSha256;
+      if (identity && call.evaluatedExecutionIdentities?.[identity]) {
+        return {
+          action: "allow",
+          duplicateOf: call.evaluatedExecutionIdentities[identity],
+          duplicateKind: "duplicate:semantic",
         };
       }
       return { action: "allow" };

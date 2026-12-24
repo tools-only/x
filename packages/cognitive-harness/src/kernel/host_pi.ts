@@ -39,6 +39,9 @@ import {
   summarizeReceiptMeasures,
 } from "./task_signals.ts";
 import {
+  executionIdentityOf, readReuseEntry, reuseKeyOf, reuseResultRef, writeReuseEntry,
+} from "./computation_reuse.ts";
+import {
   detectLongBlockingSleep,
   formatBackgroundJobsBlock,
   formatJobCompletionNotice,
@@ -136,6 +139,20 @@ export type PiSubmissionPrepResult =
       ok: true;
       action: Record<string, unknown>;
       artifactSha256?: string;
+      /** Alias for artifactSha256 for adapters that name the byte hash artifactHash. */
+      artifactHash?: string;
+      /** Optional semantic identity for reuse: executionIdentity = equivalenceKey ?? artifactSha256. */
+      equivalenceKey?: string;
+      equivalence_key?: string;
+      inputVersion?: string | number;
+      input_version?: string | number;
+      params?: unknown;
+      seed?: string | number;
+      envVersion?: string;
+      env_version?: string;
+      evaluatorVersion?: string;
+      evaluator_version?: string;
+      scope?: string;
       allowRetest?: boolean;
       preflightArgs?: Record<string, unknown>;
       details?: Record<string, unknown>;
@@ -150,7 +167,13 @@ export type PiHostOptions = {
       args: Record<string, unknown>,
       ctx: { syncedSequence: number; lastTask: Record<string, unknown> },
     ) => Promise<PiSubmissionPrepResult> | PiSubmissionPrepResult;
-    getEvaluatedHashes?: () => { evaluated: Record<string, string>; retested?: readonly string[] };
+    getEvaluatedHashes?: () => {
+      evaluated: Record<string, string>;
+      retested?: readonly string[];
+      evaluatedIdentities?: Record<string, string>;
+      evaluated_identities?: Record<string, string>;
+      evaluatedExecutionIdentities?: Record<string, string>;
+    };
   }; queryMarker: string;
   validateControls?: (controls: Record<string, unknown>) => void;
   /** Pi declares no success predicate of its own. Without this, every settled outcome counts as
@@ -403,6 +426,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const completedActions = new Map<string, { id: string; cycle: number; toolCallId: string; proposal_id?: string }>();
   /** Mechanical action_id -> accepted proposal id link set at submission time. */
   const actionProposalLinks = new Map<string, string>();
+  /** Explicit adapter-evaluator reuse metadata for submissions (executionIdentity != byte hash). */
+  type SubmissionReuseMeta = {
+    artifactHash?: string;
+    equivalenceKey?: string;
+    executionIdentity?: string;
+    reuseKey?: string;
+    reuseActive: boolean;
+    inputVersion?: string | number;
+    params?: unknown;
+    seed?: string | number;
+    envVersion?: string;
+    evaluatorVersion?: string;
+    scope?: string;
+    proposalId?: string;
+  };
+  const submissionReuseById = new Map<string, SubmissionReuseMeta>();
+  const evaluatedExecutionIdentities = new Map<string, { ref: string; artifactHash?: string; reuseKey?: string; resultRef?: string }>();
   let lastBriefEmittedKey: string | undefined;
   const settledToolCalls = new Set<string>();
   let loop: CompiledLoopGraph | undefined;
@@ -677,6 +717,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ?? (workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_cache") : resolve(root, ".harness_cache")),
   );
   process.env.HARNESS_CACHE_DIR = harnessCacheDir;
+  /** Persist the evaluated result for an explicitly reuse-keyed submission and remember the
+   *  evaluated execution identity so later submissions can report a semantic duplicate fact. */
+  const recordComputationReuseResult = (receipt: Record<string, any> | undefined) => {
+    if (!receipt || typeof receipt !== "object") return;
+    const actionId = typeof receipt.action_id === "string" ? receipt.action_id : undefined;
+    if (!actionId) return;
+    const meta = submissionReuseById.get(actionId);
+    if (!meta) return;
+    const settlement = settlementOf(receipt);
+    if (!settlement.settled || settlement.duplicate || isCacheHitReceipt(receipt)) return;
+    if (meta.executionIdentity && settlement.valid) {
+      evaluatedExecutionIdentities.set(meta.executionIdentity, {
+        ref: actionId,
+        ...(meta.artifactHash ? { artifactHash: meta.artifactHash } : {}),
+        ...(meta.reuseKey ? { reuseKey: meta.reuseKey, resultRef: reuseResultRef(meta.reuseKey) } : {}),
+      });
+    }
+    if (!meta.reuseActive || !meta.reuseKey || !meta.executionIdentity) return;
+    const resultPayload = {
+      status: typeof receipt.status === "string" ? receipt.status : "unknown",
+      valid: receipt.valid === true,
+      ...(typeof receipt.score === "number" && Number.isFinite(receipt.score) ? { score: receipt.score } : {}),
+      ...(typeof receipt.improved === "boolean" ? { improved: receipt.improved } : {}),
+      ...(typeof receipt.delta_vs_parent === "number" ? { delta_vs_parent: receipt.delta_vs_parent } : {}),
+      ...(receipt.public_breakdown !== undefined ? { public_breakdown: receipt.public_breakdown } : {}),
+      ...(receipt.measures !== undefined ? { measures: receipt.measures } : {}),
+      ...(typeof receipt.certificate_ref === "string" ? { certificate_ref: receipt.certificate_ref } : {}),
+      ...(typeof receipt.elapsed_ms === "number" ? { elapsed_ms: receipt.elapsed_ms } : {}),
+      ...(typeof receipt.diagnostic === "string" ? { diagnostic: receipt.diagnostic.slice(0, 400) } : {}),
+    };
+    try {
+      writeReuseEntry(harnessCacheDir, {
+        reuseKey: meta.reuseKey,
+        executionIdentity: meta.executionIdentity,
+        ...(meta.artifactHash ? { artifactHash: meta.artifactHash } : {}),
+        value: resultPayload,
+        meta: {
+          boundary: "adapter_evaluator",
+          action_id: actionId,
+          ...(meta.proposalId ? { proposal_id: meta.proposalId } : {}),
+          ...(meta.scope ? { scope: meta.scope } : {}),
+        },
+        inputVersion: meta.inputVersion,
+        params: meta.params,
+        seed: meta.seed,
+        envVersion: meta.envVersion,
+        evaluatorVersion: meta.evaluatorVersion,
+        scope: meta.scope,
+      });
+    } catch { /* reuse persistence is best-effort; never break receipt settling */ }
+  };
   let consultContext: any;
   let evolutionController: AbortController | undefined;
   type AdaptBoundary = NonNullable<typeof pendingEvolution>;
@@ -903,6 +994,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           elapsed_s: ev.job.elapsed_s,
           log_ref: ev.job.log_ref,
           log_bytes: ev.job.log_bytes,
+          ...(ev.job.result_ref ? { result_ref: ev.job.result_ref } : {}),
+          ...(ev.job.checkpoint_ref ? { checkpoint_ref: ev.job.checkpoint_ref } : {}),
+          ...(ev.job.resumed_from ? { resumed_from: ev.job.resumed_from } : {}),
           ...(ev.reason ? { reason: ev.reason } : {}),
         });
         system.append([{
@@ -3446,6 +3540,37 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       throw new Error(`unknown harness op: ${request.op}`);
     } catch (error) { return { error: String(error) }; }
   };
+  const pureToolReuse = (item: Component, args: unknown) => {
+    const auto = item._host?.auto_scope as Record<string, unknown> | undefined;
+    if (auto?.pure !== true) return undefined;
+    const reuseMeta = auto.reuse && typeof auto.reuse === "object" && !Array.isArray(auto.reuse)
+      ? auto.reuse as Record<string, unknown> : {};
+    const artifactHash = item.hash;
+    const equivalenceRaw = auto.equivalence_key ?? reuseMeta.equivalence_key ?? reuseMeta.equivalenceKey;
+    const equivalenceKey = typeof equivalenceRaw === "string" && equivalenceRaw.trim() ? equivalenceRaw.trim() : undefined;
+    const executionIdentity = executionIdentityOf({ artifactHash, equivalenceKey });
+    if (!executionIdentity) return undefined;
+    const rawInputVersion = reuseMeta.input_version ?? reuseMeta.inputVersion;
+    const inputVersion = typeof rawInputVersion === "string" || typeof rawInputVersion === "number" ? rawInputVersion : undefined;
+    const rawSeed = reuseMeta.seed;
+    const seed = typeof rawSeed === "string" || typeof rawSeed === "number" ? rawSeed : undefined;
+    const rawEnv = reuseMeta.env_version ?? reuseMeta.envVersion ?? process.env.HARNESS_ENV_VERSION;
+    const envVersion = typeof rawEnv === "string" && rawEnv.trim() ? rawEnv.trim() : undefined;
+    const rawEvaluator = reuseMeta.evaluator_version ?? reuseMeta.evaluatorVersion ?? process.env.HARNESS_EVALUATOR_VERSION;
+    const evaluatorVersion = typeof rawEvaluator === "string" && rawEvaluator.trim() ? rawEvaluator.trim() : undefined;
+    const rawScope = reuseMeta.scope ?? item.scope ?? "run";
+    const scope = typeof rawScope === "string" && rawScope.trim() ? rawScope.trim() : "run";
+    const reuseKey = reuseKeyOf({
+      executionIdentity,
+      inputVersion,
+      params: args,
+      seed,
+      envVersion,
+      evaluatorVersion,
+      scope,
+    });
+    return { artifactHash, equivalenceKey, executionIdentity, inputVersion, params: args, seed, envVersion, evaluatorVersion, scope, reuseKey };
+  };
   const mountTool = (name: string) => {
     const current = components.current("tool", name);
     if (roleOf(current ?? {}) === "library") return;
@@ -3463,26 +3588,79 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       parameters: Type.Object({ args: Type.Record(Type.String(), Type.Any()) }),
       async execute(_id, args, signal) {
         let item: ReturnType<typeof components.current> | undefined;
+        let reuse: ReturnType<typeof pureToolReuse>;
         try {
           if (!prime[0]) throw new Error("bound Python tools require P1");
           item = components.current("tool", name);
           if (!invokable(item)) throw new Error("tool is not active");
           if (!toolSelected(item)) throw new Error("tool is not selected by the active policy");
-          const boundResult = !kernelEnabled()
-            ? await pythonSubprocessInvoke(name, item.body, args.args)
-            : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
-              async () => ({ error: "bound tools cannot call the host" }), signal)).result);
+          reuse = pureToolReuse(item!, args.args);
+          let boundResult: { value?: unknown; error?: string };
+          let reuseHit = false;
+          let cachedResultRef: string | undefined;
+          if (reuse) {
+            const lookup = readReuseEntry(harnessCacheDir, reuse.reuseKey);
+            if (lookup.hit) {
+              reuseHit = true;
+              cachedResultRef = lookup.result_ref ?? reuseResultRef(reuse.reuseKey);
+              boundResult = { value: lookup.value };
+            } else {
+              boundResult = !kernelEnabled()
+                ? await pythonSubprocessInvoke(name, item.body, args.args)
+                : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
+                  async () => ({ error: "bound tools cannot call the host" }), signal)).result);
+              if (!boundResult.error) {
+                try {
+                  writeReuseEntry(harnessCacheDir, {
+                    reuseKey: reuse.reuseKey,
+                    executionIdentity: reuse.executionIdentity,
+                    artifactHash: reuse.artifactHash,
+                    value: boundResult.value,
+                    meta: { boundary: "pure_component", component: `tool/${item.name}@v${item.version}`, version: item.version },
+                    inputVersion: reuse.inputVersion,
+                    params: reuse.params,
+                    seed: reuse.seed,
+                    envVersion: reuse.envVersion,
+                    evaluatorVersion: reuse.evaluatorVersion,
+                    scope: reuse.scope,
+                  });
+                } catch { /* reuse persistence is best-effort */ }
+              }
+            }
+            recordProcess({
+              type: "computation_reuse",
+              boundary: "pure_component",
+              component: `tool/${item.name}@v${item.version}`,
+              reuse_hit: reuseHit,
+              reuse_key: reuse.reuseKey,
+              execution_identity: reuse.executionIdentity,
+              artifact_hash: reuse.artifactHash,
+              ...(reuse.equivalenceKey ? { equivalence_key: reuse.equivalenceKey } : {}),
+              ...(reuseHit && cachedResultRef ? { result_ref: cachedResultRef } : {}),
+            });
+          } else {
+            boundResult = !kernelEnabled()
+              ? await pythonSubprocessInvoke(name, item.body, args.args)
+              : (await restorePythonState(), (await python.run({ invoke: { name, source: item.body, args: args.args } },
+                async () => ({ error: "bound tools cannot call the host" }), signal)).result);
+          }
           if (boundResult.error) throw new Error(boundResult.error);
           const reported = reportedFieldsFromValue(boundResult.value);
+          const reuseInfo = reuse ? {
+            reuse_hit: reuseHit,
+            reuse_key: reuse.reuseKey,
+            ...(reuse.equivalenceKey ? { equivalence_key: reuse.equivalenceKey } : {}),
+            ...(reuseHit && cachedResultRef ? { result_ref: cachedResultRef } : {}),
+          } : {};
           components.recordInvocation("tool", name, cycle, cycle, { ok: true, action_producing: !isAdaptActive() });
-          recordBoundUse(item, true, reported);
+          recordBoundUse(item, true, { ...reported, ...reuseInfo });
           if (reported.reported_ok !== false && item) {
-            boundToolSamples.set(name, { version: item.version,
+            if (!reuseHit) boundToolSamples.set(name, { version: item.version,
               example: `${name}(${conciseJson({ args: args.args }, 120)}) -> ${conciseJson(boundResult.value, 120)}` });
             mountTool(name);
           }
           system.control.afterToolCall({ name, op: "run_tool", isLocalVerification: true }, { ok: true });
-          return result(boundResult.value, false, reported);
+          return result(boundResult.value, false, { ...reported, ...reuseInfo });
         } catch (error) {
           components.recordInvocation("tool", name, cycle, cycle, { ok: false, witness: String(error).slice(0, 300) });
           recordBoundUse(item, false, { error: String(error).slice(0, 300) });
@@ -3601,6 +3779,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (pendingAction?.toolCallId === proposal.toolCallId) pendingAction = undefined;
         }
         publicReceipts.push(receipt);
+        recordComputationReuseResult(receipt as Record<string, any>);
         system.receipt(event);
       }
       const publicEvents = events.filter(item => item.sequence <= sequence);
@@ -4687,6 +4866,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     description: "Define, revise, restore, or retire a versioned component (names: lowercase snake_case, folded automatically). "
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
       + "tool: def <name>(args) returning JSON (or role='library' for a reusable multi-function/class Python module exported to .harness_tools/<name>.py); optional test_args runs a real pre-publish verification call (for role='library': {code} or {fn, args?, kwargs?}); preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
+      + "Optional pure=true marks a deterministic tool component whose results may be reused by execution identity; equivalence_key and reuse={input_version, seed, env_version, evaluator_version, scope} supply optional reuse-key metadata. "
       + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
@@ -4700,6 +4880,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         Type.Literal("library"), Type.Literal(""), Type.Null(),
       ])),
       readonly: Type.Optional(Type.Boolean()),
+      pure: Type.Optional(Type.Boolean()),
+      equivalence_key: Type.Optional(Type.String()),
+      reuse: Type.Optional(Type.Record(Type.String(), Type.Any())),
       when: Type.Optional(Type.String()),
       test_args: Type.Optional(Type.Record(Type.String(), Type.Any())),
       success_predicate: Type.Optional(Type.Object({
@@ -4789,12 +4972,32 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const toolReadonly = args.kind === "tool"
           ? (Object.hasOwn(args, "readonly") ? (args.readonly === true ? true : undefined) : toolPreviousHost?.auto_scope?.readonly)
           : undefined;
-        const { role: _prevRole, readonly: _prevReadonly, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
+        const toolPure = args.kind === "tool"
+          ? (Object.hasOwn(args, "pure") ? (args.pure === true ? true : undefined) : toolPreviousHost?.auto_scope?.pure)
+          : undefined;
+        const toolEquivalenceKey = args.kind === "tool"
+          ? (Object.hasOwn(args, "equivalence_key")
+            ? (typeof args.equivalence_key === "string" && args.equivalence_key.trim() ? args.equivalence_key.trim() : undefined)
+            : toolPreviousHost?.auto_scope?.equivalence_key)
+          : undefined;
+        const toolReuse = args.kind === "tool"
+          ? (args.reuse && typeof args.reuse === "object" && !Array.isArray(args.reuse)
+            ? args.reuse as Record<string, unknown>
+            : toolPreviousHost?.auto_scope?.reuse)
+          : undefined;
+        const { role: _prevRole, readonly: _prevReadonly, pure: _prevPure, equivalence_key: _prevEquivalenceKey, reuse: _prevReuse, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
         const normalizedPredicate: SuccessPredicate | undefined = args.op !== "retire"
           ? normalizeSuccessPredicate(args.success_predicate)
           : undefined;
         const baseHost = args.kind === "tool"
-          ? { ...toolPreviousHost, auto_scope: { ...restToolAutoScope, ...(toolRole ? { role: toolRole } : {}), ...(toolReadonly ? { readonly: true } : {}) } }
+          ? { ...toolPreviousHost, auto_scope: {
+            ...restToolAutoScope,
+            ...(toolRole ? { role: toolRole } : {}),
+            ...(toolReadonly ? { readonly: true } : {}),
+            ...(toolPure ? { pure: true } : {}),
+            ...(toolEquivalenceKey ? { equivalence_key: toolEquivalenceKey } : {}),
+            ...(toolReuse && typeof toolReuse === "object" && !Array.isArray(toolReuse) && Object.keys(toolReuse).length ? { reuse: toolReuse } : {}),
+          } }
           : restored?._host;
         const publishHost = normalizedPredicate
           ? { ...(baseHost ?? {}), success_predicate: normalizedPredicate }
@@ -4865,7 +5068,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
             binding_state: "bound",
             binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
-            auto_scope: { ...previousHost?.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } });
+            auto_scope: {
+              ...previousHost?.auto_scope,
+              role,
+              ...(readonlyFlag ? { readonly: true } : {}),
+              ...(toolPure ? { pure: true } : {}),
+              ...(toolEquivalenceKey ? { equivalence_key: toolEquivalenceKey } : {}),
+              ...(toolReuse && typeof toolReuse === "object" && !Array.isArray(toolReuse) && Object.keys(toolReuse).length ? { reuse: toolReuse } : {}),
+            } });
         }
         components.recordChange(item.kind, item.name, cycle, cycle);
         if (args.op !== "retire" && (item.layer === "L4" || item.layer === "L5" || item.kind === "orchestration" || item.kind === "subagent")) {
@@ -5477,13 +5687,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     pi.registerTool({
       name: "start_job",
       label: "start_job",
-      description: `Start a managed background shell job instead of using nohup/sleep. Returns job_id and log_ref immediately (max_concurrent=${jobManager.maxConcurrentJobs}, logs readable via read_folded_output). Auto-canceled when submitting.`,
+      description: `Start a managed background shell job instead of using nohup/sleep. Returns job_id and log_ref immediately (max_concurrent=${jobManager.maxConcurrentJobs}, logs readable via read_folded_output). On completion a small JSON result is persisted and exposed as result_ref (readable via read_folded_output); optional checkpoint_ref/resumed_from record lineage only. Auto-canceled when submitting.`,
       executionMode: "sequential",
       parameters: Type.Object({
         command: Type.String(),
         label: Type.Optional(Type.String()),
         max_wall_s: Type.Optional(Type.Number()),
         cwd: Type.Optional(Type.String()),
+        checkpoint_ref: Type.Optional(Type.String()),
+        resumed_from: Type.Optional(Type.String()),
       }, { additionalProperties: false }),
       execute: async (_id: string, args: any) => {
         try {
@@ -5499,6 +5711,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             max_wall_s: args.max_wall_s,
             cwd: args.cwd,
             unitId: system.continuity.snapshot().unitId,
+            checkpoint_ref: typeof args.checkpoint_ref === "string" ? args.checkpoint_ref : undefined,
+            resumed_from: typeof args.resumed_from === "string" ? args.resumed_from : undefined,
           });
           return result(summary);
         } catch (error) {
@@ -5647,6 +5861,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       let action: Record<string, unknown> = (args.action && typeof args.action === "object" && !Array.isArray(args.action))
         ? args.action as Record<string, unknown> : args;
       let artifactSha256: string | undefined;
+      let equivalenceKey: string | undefined;
+      let reuseInputVersion: string | number | undefined;
+      let reuseParams: unknown;
+      let reuseSeed: string | number | undefined;
+      let reuseEnvVersion: string | undefined;
+      let reuseEvaluatorVersion: string | undefined;
+      let reuseScope: string | undefined;
       let allowRetest = args.allow_retest === true;
       let preflightArgs: Record<string, unknown> = { task: lastTask, draft: action, sequence: syncedSequence };
       let prepDetails: Record<string, unknown> = {};
@@ -5659,28 +5880,69 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         if (!prepared.ok) return result((prepared as { ok: false; error: string }).error, true);
         action = prepared.action;
-        artifactSha256 = prepared.artifactSha256;
+        artifactSha256 = prepared.artifactSha256 ?? prepared.artifactHash;
+        const rawEquivalenceKey = prepared.equivalenceKey ?? prepared.equivalence_key;
+        equivalenceKey = typeof rawEquivalenceKey === "string" && rawEquivalenceKey.trim()
+          ? rawEquivalenceKey.trim() : undefined;
+        reuseInputVersion = prepared.inputVersion ?? prepared.input_version;
+        reuseParams = prepared.params;
+        reuseSeed = prepared.seed;
+        reuseEnvVersion = prepared.envVersion ?? prepared.env_version;
+        reuseEvaluatorVersion = prepared.evaluatorVersion ?? prepared.evaluator_version;
+        reuseScope = typeof prepared.scope === "string" && prepared.scope.trim() ? prepared.scope.trim() : undefined;
         if (prepared.allowRetest === true) allowRetest = true;
         if (prepared.preflightArgs) preflightArgs = prepared.preflightArgs;
         if (prepared.details) prepDetails = prepared.details;
       }
+      const executionIdentity = executionIdentityOf({ artifactHash: artifactSha256, equivalenceKey });
+      const reuseActive = Boolean(executionIdentity && (equivalenceKey
+        || reuseInputVersion !== undefined || reuseParams !== undefined || reuseSeed !== undefined
+        || reuseEnvVersion !== undefined || reuseEvaluatorVersion !== undefined || reuseScope !== undefined));
+      const reuseKey = reuseActive && executionIdentity
+        ? reuseKeyOf({
+          executionIdentity,
+          inputVersion: reuseInputVersion,
+          params: reuseParams,
+          seed: reuseSeed,
+          envVersion: reuseEnvVersion,
+          evaluatorVersion: reuseEvaluatorVersion,
+          scope: reuseScope,
+        })
+        : undefined;
+      const reuseLookup = reuseKey ? readReuseEntry(harnessCacheDir, reuseKey) : undefined;
+      const reuseHit = Boolean(reuseLookup?.hit);
+      const reuseResultReference = reuseLookup?.result_ref ?? (reuseKey ? reuseResultRef(reuseKey) : undefined);
       const hashInfo = options.submission.getEvaluatedHashes?.() ?? { evaluated: {} as Record<string, string>, retested: [] as readonly string[] };
+      const executionIdentitiesForGate: Record<string, string> = {};
+      for (const [id, ref] of Object.entries(hashInfo.evaluatedIdentities ?? {})) executionIdentitiesForGate[id] = String(ref);
+      for (const [id, ref] of Object.entries(hashInfo.evaluated_identities ?? {})) executionIdentitiesForGate[id] = String(ref);
+      for (const [id, ref] of Object.entries(hashInfo.evaluatedExecutionIdentities ?? {})) executionIdentitiesForGate[id] = String(ref);
+      for (const [id, record] of evaluatedExecutionIdentities) {
+        if (!(id in executionIdentitiesForGate)) executionIdentitiesForGate[id] = record.ref;
+      }
       const submissionGate = system.control.beforeToolCall({
         name: options.submission.name,
         op: "submit",
         isSubmission: true,
         ...(artifactSha256 ? { artifactSha256 } : {}),
+        ...(executionIdentity ? { executionIdentity } : {}),
         ...(options.submission.getEvaluatedHashes || artifactSha256 ? { evaluatedArtifactHashes: hashInfo.evaluated } : {}),
+        ...(Object.keys(executionIdentitiesForGate).length ? { evaluatedExecutionIdentities: executionIdentitiesForGate } : {}),
         ...(hashInfo.retested?.length ? { retestedArtifactHashes: hashInfo.retested } : {}),
         allowDuplicateRetest: allowRetest,
       });
       if (submissionGate.action === "block") {
         if (submissionGate.reason === "duplicate_submission") {
+          const duplicateKind = submissionGate.duplicateKind ?? "duplicate:byte";
           duplicateBlocksThisUnit++;
           recordProcess({
             type: "duplicate_submission_blocked",
             duplicate_of: submissionGate.duplicateOf ?? null,
+            duplicate_kind: duplicateKind,
             attempt: duplicateBlocksThisUnit,
+            ...(artifactSha256 ? { sha256: artifactSha256 } : {}),
+            ...(executionIdentity ? { execution_identity: executionIdentity } : {}),
+            ...(reuseKey ? { reuse_key: reuseKey } : {}),
           });
           const unitLimit = effectiveMaxToolCalls();
           let recoveryHint = "";
@@ -5692,14 +5954,59 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ? ` [duplicate_breaker: blocked ${duplicateBlocksThisUnit}x in this unit; do not retry submit_candidate without changing target file bytes]`
             : "";
           return result(
-            `duplicate_submission: candidate bytes match already-evaluated artifact (${submissionGate.duplicateOf ?? "previous"}). `
+            `duplicate_submission [${duplicateKind}]: candidate bytes match already-evaluated artifact (${submissionGate.duplicateOf ?? "previous"}). `
             + `Your edit did not change the target file; edit the target file first or pass allow_retest=true.${recoveryHint}${breakerNote}`,
             true,
+            { duplicate_kind: duplicateKind, ...(submissionGate.duplicateOf ? { duplicate_of: submissionGate.duplicateOf } : {}),
+              ...(artifactSha256 ? { sha256: artifactSha256 } : {}), ...(executionIdentity ? { execution_identity: executionIdentity } : {}) },
           );
         }
         recordControlConsumption("verifyBeforeSubmit", true, true);
         return result(submissionGate.reason ?? "verifyBeforeSubmit control requires local verification (bash/powershell) before submission", true);
       }
+      let duplicateKind: "duplicate:byte" | "duplicate:semantic" | undefined = submissionGate.action === "allow"
+        ? submissionGate.duplicateKind : undefined;
+      let duplicateOf = submissionGate.action === "allow" ? submissionGate.duplicateOf : undefined;
+      if (!duplicateKind && reuseHit && equivalenceKey && reuseLookup?.hit) {
+        duplicateKind = "duplicate:semantic";
+        duplicateOf = (typeof reuseLookup.entry?.meta?.action_id === "string" ? reuseLookup.entry.meta.action_id : undefined)
+          ?? reuseLookup.entry?.artifact_hash ?? reuseResultReference;
+      }
+      if (reuseActive || duplicateKind) {
+        recordProcess({
+          type: "computation_reuse",
+          boundary: "adapter_evaluator",
+          ...(reuseKey ? { reuse_key: reuseKey } : {}),
+          ...(executionIdentity ? { execution_identity: executionIdentity } : {}),
+          ...(equivalenceKey ? { equivalence_key: equivalenceKey } : {}),
+          artifact_hash: artifactSha256 ?? null,
+          reuse_hit: reuseHit,
+          ...(reuseHit && reuseResultReference ? { result_ref: reuseResultReference } : {}),
+          ...(reuseHit && typeof reuseLookup?.entry?.meta?.action_id === "string" ? { reused_from: reuseLookup.entry.meta.action_id } : {}),
+          ...(duplicateKind ? { duplicate_kind: duplicateKind, duplicate_of: duplicateOf ?? null } : {}),
+        });
+      }
+      if (duplicateKind === "duplicate:semantic") {
+        recordProcess({
+          type: "duplicate_submission_semantic",
+          duplicate_kind: duplicateKind,
+          duplicate_of: duplicateOf ?? null,
+          ...(artifactSha256 ? { sha256: artifactSha256 } : {}),
+          ...(executionIdentity ? { execution_identity: executionIdentity } : {}),
+          ...(reuseKey ? { reuse_key: reuseKey } : {}),
+          reuse_hit: reuseHit,
+        });
+      }
+      const reuseDetails = (reuseActive || duplicateKind) ? {
+        ...(reuseKey ? { reuse_key: reuseKey } : {}),
+        ...(executionIdentity ? { execution_identity: executionIdentity } : {}),
+        ...(equivalenceKey ? { equivalence_key: equivalenceKey } : {}),
+        ...(artifactSha256 ? { artifact_hash: artifactSha256 } : {}),
+        reuse_hit: reuseHit,
+        ...(reuseHit && reuseResultReference ? { result_ref: reuseResultReference } : {}),
+        ...(reuseHit && typeof reuseLookup?.entry?.meta?.action_id === "string" ? { reused_from: reuseLookup.entry.meta.action_id } : {}),
+        ...(duplicateKind ? { duplicate_kind: duplicateKind, duplicate_of: duplicateOf ?? null } : {}),
+      } : {};
       const guards = [...components.list("tool").filter(item => (roleOf(item) === "preflight" || roleOf(item) === "invariant") && eligible(item) && item.status !== "probation" && toolSelected(item)),
         ...(activePolicy?.guards?.preflightTools ?? []).map(ref => components.read(ref.kind, ref.name, ref.version))];
       if (guards.length && !prime[0]) return result("preflight requires P1", true);
@@ -5730,6 +6037,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const linkedProposal = linkedPin ? (linkedPin.proposal_id ?? proposalIdForPin(linkedPin.id)) : undefined;
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId, ...(linkedProposal ? { proposal_id: linkedProposal } : {}) };
       completedActions.set(toolCallId, pendingAction);
+      submissionReuseById.set(pendingAction.id, {
+        ...(artifactSha256 ? { artifactHash: artifactSha256 } : {}),
+        ...(equivalenceKey ? { equivalenceKey } : {}),
+        ...(executionIdentity ? { executionIdentity } : {}),
+        ...(reuseKey ? { reuseKey } : {}),
+        reuseActive,
+        ...(reuseInputVersion !== undefined ? { inputVersion: reuseInputVersion } : {}),
+        ...(reuseParams !== undefined ? { params: reuseParams } : {}),
+        ...(reuseSeed !== undefined ? { seed: reuseSeed } : {}),
+        ...(reuseEnvVersion !== undefined ? { envVersion: reuseEnvVersion } : {}),
+        ...(reuseEvaluatorVersion !== undefined ? { evaluatorVersion: reuseEvaluatorVersion } : {}),
+        ...(reuseScope !== undefined ? { scope: reuseScope } : {}),
+        ...(linkedProposal ? { proposalId: linkedProposal } : {}),
+      });
       if (linkedProposal) {
         if (linkedPin && linkedPin.proposal_id === undefined) writePinnedExperiment({ ...linkedPin, proposal_id: linkedProposal });
         actionProposalLinks.set(pendingAction.id, linkedProposal);
@@ -5758,7 +6079,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       nestedCallsThisUnit = 0;
       consultCallsThisUnit.count = 0;
       return { content: [{ type: "text", text: "Response submitted. Wait for the next task query and its feedback." }],
-        details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true }, ...(linkedProposal ? { proposal_id: linkedProposal } : {}) },
+        details: { [options.submission.detailsKey]: action, ...prepDetails, action_id: pendingAction.id, acted: { proposed: true }, ...(linkedProposal ? { proposal_id: linkedProposal } : {}), ...reuseDetails },
         evidence: { arc_action_boundary: true }, terminate: true };
     },
   });
