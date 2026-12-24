@@ -40,6 +40,12 @@
 - 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：67/67 通过（含新增 P0-A 用例：126/2.05→120/1.25 得 `best_ref=action-1`、`delta_vs_best=-6`、`breakdown_delta={"time_score":-0.8}`；同分取最早；跨 scope 无 delta；缺失 `public_breakdown` 不混入 `elapsed_ms`；prompt/dossier/task-state 同源）。检查为工程诊断，不替代真实 run 验收。
 - 真实 run 对照、机会漏斗、语义与连续性、成本与任务结果：未测（未授权付费运行）。
 
+### Step 3（P0-C）：claim 卫生与 activity/evidence 分离
+
+- 改动入口：`task_signals.ts`（cache hit 不计入 best/scored 派生）；`task_state.ts`（移除 bottleneck `confidence`；`basis` 派生视图字段；`TaskStateTaskLayer.hypothesis_history`/`AdaptLayer.bottleneck_history`/`probe_result`；`renderProposalLine` 分离 `attempt result under scope=… vs …: …; hypothesis …`、search_result/proof/exhaustive/certificate 状态、自由文本 `agent reason:`；Shared State 与 Decision Brief 的 basis 标签、`claim_history`/`claims:` 行、探针 `[local_probe …]`）；`host_pi.ts`（`evidenceBasisFor` 从 `evidence_refs` 解析 assertion/local_probe/measured/verified；`certificateAssessment` 仅在 trusted evaluator/checker + target + scope 时给 `verified bound`，否则 `certificate artifact (unverified)`；`resolveExperimentPin` 写 `search_result`/`proof`/`exhaustive`/`certificate_ref`；`orient_next_step(probe)` 写 `probe_result` 与 `probe_ref` 但不结算 proposal；dossier `task_state` 带派生 basis、`certificates` 汇总；`update_task_state` 两处工具 schema 移除 `confidence`）；`host_pi_compact_dossier.ts` 透传 `certificates`。
+- 行为：瓶颈等 Agent 文本按证据引用强弱标注（无 refs/不可解析 → `[adapt assertion]`，probe 引用 → `[local_probe seq:N]`，有效 evaluator receipt → `[measured (scope=…)]`，可信 checker/certificate 验证 → `[verified]`）；`confidence:"observed"` 被忽略且不再渲染/持久化；`outcome` 与 `hypothesis_status` 分开陈述；`probe` 只更新 `probe_result`/basis；cache hit 不计新尝试、不重置 streak、不更新 best/last_score；未验证 `certificate_ref` 只显示 `certificate artifact (unverified)` 与 `proof=none; exhaustive=false`，verified bound 需 trusted source + target + scope；覆盖旧 hypothesis/bottleneck 保留为 `superseded` 并在 Shared State/Decision Brief 可见；`probe_usage`/`proposal_funnel` 不进入 `task_signals` 事实。
+- 检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts`：69/69 通过（含新增 P0-C 用例：无 refs 的瓶颈 `[adapt assertion]`、probe 瓶颈 `[local_probe seq:2]`、reason 文本不影响机器字段、probe 发送期间 proposal 保持 accepted 且 pin 不释放、no_improvement 保持 hypothesis_status=unverified、未验证 certificate 不显示为 proof、cache hit 不重置 streak 且不进入 best、H1→H2 覆盖后 H1 以 superseded 可见、dossier certificates/basis/probe_result 与 activity 分离）。既有 `last orient decision` 断言按新的 `agent reason:` 标签同步。工程诊断，不替代真实 run 验收。
+
 ### Step 2（P0-B）：三值改善与结算分层
 
 - 改动入口：`task_signals.ts` 新增 `evaluateReceipt`（true/false/undefined、`outcome`、`comparator`、`comparable`、scope）与 `summarizeReceiptGrounding`（executed/scored/comparable/invalid/duplicates/cache_hits）；`host_pi.ts` 的 `resolveExperimentPin`、`advanceProposalsOnReceipt` 与 receipt 处理改用三值判断；`task_state.ts` `TaskProposal` 支持 `outcome: "unscored"`、`comparable/comparator/scope`，`signalFacts`/Decision Brief 增加 `grounding=executed=… scored=… comparable=… invalid=… duplicates=… cache_hits=…`。
@@ -51,15 +57,15 @@
 
 | 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
 | --- | --- | --- | --- |
-| 功能正确 | P0-A/B 通过 | 本地 Node 测试 fixture | 覆盖归因/scope/breakdown 与三值改善、结算分层、streak/earlyStop/grounding；真实行为未测 |
+| 功能正确 | P0-A/B/C 通过 | 本地 Node 测试 fixture | 覆盖归因/scope/breakdown、三值改善与结算/streak 分层、basis/claim 历史/probe/certificate 卫生；真实行为未测 |
 | 全链路可达 | 本地接线通过；真实链路未验证 | 本地 fixture；无真实 provider | `[Shared Task State]`、Decision Brief、ADAPT dossier、host task-state 读取同一输出 |
 | 自主采用 | 未验证 | 未授权真实 provider | 不宣称 Agent 会使用正确 best/delta 或在缺分数时停止虚假 plateau |
 | 净收益 | 未验证 | 未授权配对运行 | 不宣称任务或成本改善 |
 
 ## 交付决定
 
-- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性，P0-B 支持三值改善与结算/streak 分层；不支持自主采用或净收益声明。
+- 已支持和未支持的声明：P0-A 支持机械归因与 scope 可比性，P0-B 支持三值改善与结算/streak 分层，P0-C 支持 basis/claim 卫生与 activity/evidence 分离；不支持自主采用或净收益声明。
 - 决定与依据：保留为实验性实现候选；继续按单因素提交后续步骤。
-- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因、`elapsed_ms` 混入，以及缺分数被记为 `no_improvement` 并抬高 streak/解锁 earlyStop 已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
-- 剩余验证与下一可证伪检查：P0-C/P1 依次检查；真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解。
+- 累积结论：旧 `best_ref=action-2`/`best_breakdown=latest` 归因、`elapsed_ms` 混入，缺分数被记为 `no_improvement` 并抬高 streak/解锁 earlyStop，自报 `confidence: observed`、probe 被当作结算/无新证据的 cache hit 重置 streak、未验证 certificate 当作 proof 已由本地测试否定；真实轨迹中 Agent 是否据此改变行动未知。
+- 剩余验证与下一可证伪检查：P1 检查；真实 provider 需授权后固定快照与预算，观察 Agent 是否以正确 best/delta 选择下一步、无分数时是否停止虚假 plateau、claims 是否按证据强度理解。
 - 关联 backlog：与延后事项 B/C/D 的生产者-消费者反馈与连续性相关；未关闭 backlog 项。

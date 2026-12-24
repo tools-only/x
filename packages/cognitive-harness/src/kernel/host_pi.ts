@@ -2126,6 +2126,147 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(pin.falsifier ? { falsifier: pin.falsifier } : {}),
     };
   };
+  const TRUSTED_VERIFICATION_SOURCES = new Set(["evaluator", "checker"]);
+  type CertificateAssessment = { status: string; verified: boolean; target?: string; scope?: string; source?: string };
+  const certificateVerificationOf = (record: Record<string, any>, ref: string): { target: string; scope: string; source: string } | undefined => {
+    if (!record || typeof record !== "object") return undefined;
+    const directRef = typeof record.certificate_ref === "string" ? record.certificate_ref.trim()
+      : typeof record.cert_ref === "string" ? record.cert_ref.trim() : "";
+    const explicit = Boolean(ref) && directRef === ref;
+    const eventRef = Boolean(ref) && !directRef && typeof record.ref === "string" && record.ref.trim() === ref
+      && ["certificate_verification", "checker_verification", "verification"].includes(String(record.type ?? ""));
+    if (!explicit && !eventRef) return undefined;
+    const verification = record.verification && typeof record.verification === "object" && !Array.isArray(record.verification)
+      ? record.verification as Record<string, any>
+      : record.certificate_verification && typeof record.certificate_verification === "object" && !Array.isArray(record.certificate_verification)
+        ? record.certificate_verification as Record<string, any> : undefined;
+    const statusWord = String(verification?.status ?? "").toLowerCase();
+    const verified = verification?.verified === true || record.certificate_verified === true || record.verified === true
+      || statusWord === "verified" || statusWord === "proven" || statusWord === "supported";
+    const source = String(verification?.source ?? record.source ?? record.provenance ?? "").toLowerCase();
+    const rawTarget = verification?.target ?? record.target;
+    const rawScope = verification?.scope ?? record.scope;
+    const target = typeof rawTarget === "string" ? rawTarget.trim() : "";
+    const scope = typeof rawScope === "string" ? rawScope.trim() : "";
+    if (!verified || !TRUSTED_VERIFICATION_SOURCES.has(source) || !target || !scope) return undefined;
+    return { target, scope, source };
+  };
+  /** A certificate_ref is only a verified bound when a trusted evaluator/checker verification
+   *  names a target and scope; otherwise it stays an unverified artifact. */
+  const certificateAssessment = (ref: string, extra?: Record<string, any>): CertificateAssessment => {
+    const candidates: Array<Record<string, any>> = [];
+    if (extra) candidates.push(extra);
+    for (const raw of publicReceipts) if (raw && typeof raw === "object") candidates.push(raw as Record<string, any>);
+    for (const event of history()) {
+      if (!event || typeof event !== "object") continue;
+      candidates.push(event.type === "receipt" ? ((event as any).receipt ?? event) : event as Record<string, any>);
+    }
+    for (const event of records(processPath)) if (event && typeof event === "object") candidates.push(event as Record<string, any>);
+    for (const candidate of candidates) {
+      const verification = certificateVerificationOf(candidate, ref);
+      if (verification) return { status: "verified bound", verified: true, ...verification };
+    }
+    return { status: "certificate artifact (unverified)", verified: false };
+  };
+  const certificateSummary = () => {
+    const refs = new Set<string>();
+    for (const proposal of readProposalsSafe()) {
+      if (typeof proposal.certificate_ref === "string" && proposal.certificate_ref.trim()) refs.add(proposal.certificate_ref.trim());
+    }
+    for (const outcome of readExperimentOutcomes()) {
+      if (typeof outcome?.certificate_ref === "string" && outcome.certificate_ref.trim()) refs.add(outcome.certificate_ref.trim());
+    }
+    for (const raw of publicReceipts) {
+      const receipt = raw as Record<string, any>;
+      if (typeof receipt?.certificate_ref === "string" && receipt.certificate_ref.trim()) refs.add(receipt.certificate_ref.trim());
+    }
+    return [...refs].map(ref => ({ ref, ...certificateAssessment(ref) }));
+  };
+  const taskStateForView = () => taskStateView(readTaskStateSafe(), { resolveBasis: evidenceBasisFor });
+  type BasisResolution = { basis: string; label: string };
+  /** Derive evidence strength from cited refs instead of trusting an agent's self-report. */
+  const evidenceBasisFor = (refs: string[] | undefined, actor: TaskStateActor): BasisResolution => {
+    const actorLabel = actor === "task" ? "task" : actor === "adapt" ? "adapt" : "host";
+    const list = (refs ?? []).map(ref => String(ref).trim()).filter(Boolean).slice(0, 4);
+    if (!list.length) return { basis: `assertion (by ${actorLabel})`, label: `${actorLabel} assertion` };
+    type Candidate = { rank: number; kind: "verified" | "measured" | "local_probe"; ref?: string; scope?: string; target?: string };
+    let best: Candidate | undefined;
+    const consider = (rank: number, kind: Candidate["kind"], ref?: string, scope?: string, target?: string) => {
+      if (!best || rank > best.rank) best = { rank, kind, ...(ref ? { ref } : {}), ...(scope ? { scope } : {}), ...(target ? { target } : {}) };
+    };
+    const historyEvents = history();
+    const processEvents = records(processPath);
+    const memoryChecks = records(resolve(root, "memory-checks.jsonl"));
+    const roleChecks = records(resolve(root, "role-checks.jsonl"));
+    const receiptBasis = (receipt: Record<string, any>, ref: string) => {
+      const settlement = settlementOf(receipt);
+      if (!settlement.settled || !settlement.valid || settlement.duplicate || isCacheHitReceipt(receipt)) return;
+      const source = String(receipt.source ?? receipt.provenance ?? "").toLowerCase();
+      const certRef = typeof receipt.certificate_ref === "string" ? receipt.certificate_ref.trim() : "";
+      const verification = certRef ? certificateVerificationOf(receipt, certRef) : undefined;
+      if (verification) consider(4, "verified", ref, verification.scope, verification.target);
+      else if (source === "checker" && receipt.verified === true && typeof receipt.target === "string" && receipt.target.trim() && typeof receipt.scope === "string" && receipt.scope.trim()) {
+        consider(4, "verified", ref, receipt.scope.trim(), receipt.target.trim());
+      } else consider(2, "measured", ref, receiptScope(receipt));
+    };
+    for (const ref of list) {
+      if (/^(?:probe|local|local_probe|local_result)[:@]/i.test(ref)) {
+        consider(3, "local_probe", ref.startsWith("probe:") ? ref.slice("probe:".length) : ref);
+        continue;
+      }
+      const certMatch = /^(?:certificate_ref|certificate|cert)[:@](.+)$/i.exec(ref);
+      if (certMatch) {
+        const assessment = certificateAssessment(certMatch[1]);
+        if (assessment.verified) consider(4, "verified", ref, assessment.scope, assessment.target);
+        continue;
+      }
+      const checkMatch = /^(?:checker|check)[:@](.+)$/i.exec(ref);
+      if (checkMatch) {
+        const name = checkMatch[1].toLowerCase();
+        const verified = memoryChecks.some(rec => String(rec.status ?? "") === "supported" && String(rec.memory ?? "").toLowerCase().includes(name))
+          || roleChecks.some(rec => String(rec.role ?? "") === "checker" && String(rec.status ?? "") === "ok" && String(rec.tool ?? "").toLowerCase().includes(name))
+          || processEvents.some(ev => (ev.type === "checker_verification" || ev.type === "certificate_verification")
+            && ev.verified === true && TRUSTED_VERIFICATION_SOURCES.has(String(ev.source ?? "").toLowerCase())
+            && typeof ev.target === "string" && String(ev.target).trim() && typeof ev.scope === "string" && String(ev.scope).trim()
+            && String(ev.name ?? ev.component ?? ev.check ?? "").toLowerCase().includes(name));
+        if (verified) consider(4, "verified", ref);
+        continue;
+      }
+      const seqMatch = /^(?:seq:|#)?(\d+)$/i.exec(ref);
+      if (seqMatch) {
+        const seq = Number(seqMatch[1]);
+        const publicEvent = historyEvents.find(ev => ev.sequence === seq);
+        if (publicEvent?.type === "receipt") receiptBasis((publicEvent.receipt ?? publicEvent) as Record<string, any>, ref);
+        const proc = processEvents.filter(ev => ev.sequence === seq);
+        if (proc.some(ev => ev.type === "probe" && ev.target_tampered !== true)) consider(3, "local_probe", ref);
+        if (proc.some(ev => ev.type === "local_evidence" || ev.type === "probe_result")) consider(3, "local_probe", ref);
+        if (proc.some(ev => ev.type === "orient_decision" && ev.decision === "probe")) consider(3, "local_probe", ref);
+        const verifiedEvent = proc.find(ev => (ev.type === "checker_verification" || ev.type === "certificate_verification")
+          && ev.verified === true && TRUSTED_VERIFICATION_SOURCES.has(String(ev.source ?? "").toLowerCase())
+          && typeof ev.target === "string" && String(ev.target).trim() && typeof ev.scope === "string" && String(ev.scope).trim());
+        if (verifiedEvent) consider(4, "verified", ref, String(verifiedEvent.scope), String(verifiedEvent.target));
+        if (memoryChecks.some(rec => rec.sequence === seq && rec.status === "supported")) consider(4, "verified", ref);
+        if (roleChecks.some(rec => rec.sequence === seq && rec.role === "checker" && rec.status === "ok")) consider(4, "verified", ref);
+        continue;
+      }
+      const actionMatch = /^action:(.+)$/i.exec(ref);
+      if (actionMatch) {
+        const id = actionMatch[1];
+        const event = historyEvents.find(ev => ev.type === "receipt" && String(((ev.receipt ?? ev) as Record<string, any>).action_id ?? "") === id);
+        if (event) receiptBasis((event.receipt ?? event) as Record<string, any>, ref);
+      }
+    }
+    if (!best) return { basis: `assertion (by ${actorLabel})`, label: `${actorLabel} assertion` };
+    const resolved: Candidate = best;
+    if (resolved.kind === "verified") {
+      return { basis: "verified", label: `verified${resolved.ref ? ` ${resolved.ref}` : ""}${resolved.target ? ` target=${resolved.target}` : ""}${resolved.scope ? ` scope=${resolved.scope}` : ""}` };
+    }
+    if (resolved.kind === "measured") {
+      const scope = resolved.scope ?? "unknown";
+      return { basis: `measured (scope=${scope})`, label: `measured (scope=${scope})${resolved.ref ? ` ${resolved.ref}` : ""}` };
+    }
+    return { basis: "local_probe", label: `local_probe${resolved.ref ? ` ${resolved.ref}` : ""}` };
+  };
   const taskStateBlock = (opts: { charLimit?: number; includeSignals?: boolean } = {}) => {
     const state = readTaskStateSafe();
     const proposals = readProposalsSafe();
@@ -2136,6 +2277,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       activeExperiment: activeExperimentView(),
       experimentOutcomeLines: experimentOutcomeLines(2),
       signalSummary: opts.includeSignals === false ? undefined : signals,
+      resolveBasis: evidenceBasisFor,
+      certificateStatus: certificateAssessment,
     });
   };
   const recordOrientDecision = (
@@ -2146,6 +2289,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const reason = typeof args?.reason === "string" ? args.reason.trim().slice(0, 240) : "";
     const at = new Date().toISOString();
     const unit = currentUnitNumber();
+    const probeTool = args?.probe_tool ? String(args.probe_tool).slice(0, 60) : undefined;
+    const probeRef = decision === "probe" ? `probe:seq:${syncedSequence}` : undefined;
     recordProcess({
       type: "orient_decision",
       actor: "task",
@@ -2153,15 +2298,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       reason,
       ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
       ...(opts.experimentId ? { experiment_id: opts.experimentId } : {}),
-      ...(args?.probe_tool ? { probe_tool: String(args.probe_tool).slice(0, 60) } : {}),
+      ...(probeTool ? { probe_tool: probeTool } : {}),
+      ...(probeRef ? { probe_ref: probeRef, evidence_kind: "local_probe" } : {}),
     });
     recordTaskStateFromTask({
       last_orient: {
         decision, reason, at,
         ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
-        ...(args?.probe_tool ? { probe_tool: String(args.probe_tool).slice(0, 60) } : {}),
+        ...(probeTool ? { probe_tool: probeTool } : {}),
         ...(unit !== undefined ? { unit } : {}),
       },
+      ...(decision === "probe" ? {
+        probe_result: {
+          seq: syncedSequence,
+          ...(probeTool ? { tool: probeTool } : {}),
+          ...(reason ? { reason } : {}),
+          ...(probeRef ? { ref: probeRef } : {}),
+          at,
+        },
+      } : {}),
       ...(decision === "continue" && reason ? { next_step: reason } : {}),
     }, "task", { evidence_refs: opts.proposalId ? [`proposal:${opts.proposalId}`] : [] });
     return {
@@ -2171,6 +2326,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
       ...(opts.experimentId ? { experiment_id: opts.experimentId, active: true } : {}),
       ...(opts.proposalStatus ? { proposal_status: opts.proposalStatus } : {}),
+      ...(probeRef ? { probe_ref: probeRef, evidence_kind: "local_probe" } : {}),
     };
   };
   const decisionBriefComponents = (proposals: TaskProposal[], workingSet: string[] = []) => {
@@ -2293,6 +2449,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const evaluation = evaluationFor(settledReceipt);
     const improved = evaluation.improved;
     const outcome = evaluation.outcome;
+    const certificateRef = typeof settledReceipt.certificate_ref === "string" && settledReceipt.certificate_ref.trim()
+      ? settledReceipt.certificate_ref.trim() : undefined;
+    const certAssessment = certificateRef ? certificateAssessment(certificateRef, settledReceipt) : undefined;
+    const verifiedBound = Boolean(certAssessment?.verified);
+    const receiptMetrics = (settledReceipt as { metrics?: Record<string, unknown> }).metrics;
+    const receiptBudget = (settledReceipt as { budget?: unknown }).budget ?? receiptMetrics?.budget;
+    const receiptSeeds = (settledReceipt as { seeds?: unknown }).seeds ?? receiptMetrics?.seeds;
+    const searchResult = outcome === "no_improvement" ? {
+      result: "no_better_found",
+      attempts: (proposal?.linked_submissions?.length ?? 0) || 1,
+      ...(receiptBudget !== undefined ? { budget: receiptBudget } : {}),
+      ...(receiptSeeds !== undefined ? { seeds: receiptSeeds } : {}),
+      scope: evaluation.scope,
+    } : undefined;
+    const proof = certificateRef ? (verifiedBound ? "verified_bound" : "none")
+      : outcome === "no_improvement" ? "none" : undefined;
+    const exhaustive = proof !== undefined ? verifiedBound : undefined;
     appendExperimentOutcome({
       id: pin.id,
       ...(proposal ? { proposal_id: proposal.id } : {}),
@@ -2311,6 +2484,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       comparable: evaluation.comparable,
       comparator: evaluation.comparator,
       scope: evaluation.scope,
+      ...(receiptBudget !== undefined ? { budget: receiptBudget } : {}),
+      ...(certificateRef ? { certificate_ref: certificateRef } : {}),
+      ...(searchResult ? { search_result: searchResult } : {}),
+      ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
       ...(evalS !== undefined ? { eval_s: evalS } : {}),
       ...(submittedHyp ? { submitted_hypothesis: submittedHyp } : {}),
       ...(diag ? { diagnostic: diag } : {}),
@@ -2321,6 +2498,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(actionId ? { action_id: actionId } : {}), valid: settlement.valid, score,
       outcome, ...(improved !== undefined ? { improved } : {}),
       comparable: evaluation.comparable, comparator: evaluation.comparator, scope: evaluation.scope,
+      ...(certificateRef ? { certificate_ref: certificateRef, certificate_status: certAssessment?.status ?? "certificate artifact (unverified)" } : {}),
+      ...(searchResult ? { search_result: searchResult } : {}),
+      ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
     });
     if (proposal) {
       const now = new Date().toISOString();
@@ -2331,6 +2511,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         comparable: evaluation.comparable,
         comparator: evaluation.comparator,
         scope: evaluation.scope,
+        ...(receiptBudget !== undefined ? { budget: receiptBudget } : {}),
+        ...(certificateRef ? { certificate_ref: certificateRef } : {}),
+        ...(searchResult ? { search_result: searchResult } : {}),
+        ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
+        ...(verifiedBound && certAssessment?.target ? { proof_target: certAssessment.target } : {}),
+        ...(verifiedBound && certAssessment?.scope ? { proof_scope: certAssessment.scope } : {}),
         evaluated_at: now,
         reason: `resolved at unit receipt (${settledStatus})`,
         evidence_refs: [`seq:${sequence}`, ...(actionId ? [`action:${actionId}`] : [])],
@@ -2346,6 +2532,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         comparable: evaluation.comparable,
         comparator: evaluation.comparator,
         scope: evaluation.scope,
+        ...(certificateRef ? { certificate_ref: certificateRef, certificate_status: certAssessment?.status ?? "certificate artifact (unverified)" } : {}),
+        ...(searchResult ? { search_result: searchResult } : {}),
+        ...(proof !== undefined ? { proof, exhaustive: Boolean(exhaustive) } : {}),
         ...(improved !== undefined ? { improved } : {}),
         score,
         receipt_status: settledStatus,
@@ -2580,10 +2769,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         wiredControlKeys: described.wiredControlKeys ?? WIRED_CONTROL_KEYS,
         pinnedExperiment: readPinnedExperiment(),
         experimentOutcomes: readExperimentOutcomes().slice(-4),
-        taskState: taskStateView(readTaskStateSafe()),
+        taskState: taskStateForView(),
         proposals: readProposalsSafe(),
         proposalFunnel: summarizeProposalFunnel(readProposalsSafe(), processEvents),
         taskSignals: readTaskSignals(),
+        certificates: certificateSummary(),
         recentStateUpdates: processEvents
           .filter(event => event.type === "state_update" || event.type === "task_state_update")
           .slice(-8)
@@ -2635,8 +2825,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       wired_controls: wiredControls, wired_l5_controls: wiredControls,
       active_components: liveComponents, current_loop: boundary.loop, review_policy: boundary.policy,
       decision_facts: decisionFacts, recent_public_events: compactPublicEvents,
-      ...(Object.keys(readTaskStateSafe()).length ? { task_state: taskStateView(readTaskStateSafe()) } : {}),
+      ...(Object.keys(readTaskStateSafe()).length ? { task_state: taskStateForView() } : {}),
       ...(readProposalsSafe().length ? { proposals: readProposalsSafe().slice(-8) } : {}),
+      ...(certificateSummary().length ? { certificates: certificateSummary() } : {}),
       ...(() => {
         const funnel = summarizeProposalFunnel(readProposalsSafe(), processEvents);
         const orient = processEvents.filter(event => event.type === "orient_decision").slice(-6)
@@ -2768,7 +2959,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           bottlenecks: Type.Optional(Type.Array(Type.Object({
             id: Type.Optional(Type.String()), statement: Type.String(),
             evidence_refs: Type.Optional(Type.Array(Type.String())),
-            confidence: Type.Optional(Type.Union([Type.Literal("observed"), Type.Literal("hypothesis")])),
           }))),
           tried: Type.Optional(Type.Array(Type.Object({
             strategy: Type.String(), outcome: Type.Optional(Type.String()),
@@ -4783,7 +4973,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         id: Type.Optional(Type.String()),
         statement: Type.String(),
         evidence_refs: Type.Optional(Type.Array(Type.String())),
-        confidence: Type.Optional(Type.Union([Type.Literal("observed"), Type.Literal("hypothesis")])),
       }))),
       tried: Type.Optional(Type.Array(Type.Object({
         strategy: Type.String(),
@@ -5092,6 +5281,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         activeExperiment: activeExperimentView(),
         recentOrient: taskStateView(briefState).last_orient,
         components: decisionBriefComponents(briefProposals, taskStateView(briefState).working_set ?? []),
+        resolveBasis: evidenceBasisFor,
+        certificateStatus: certificateAssessment,
       })
       : "";
     const briefKey = decisionBrief

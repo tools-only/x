@@ -215,6 +215,7 @@ export function deriveScoreSummary(receipts: unknown[]): ScoreSummary {
   receipts.forEach((raw, index) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const receipt = raw as ReceiptLike;
+    if (isCacheHitReceipt(receipt)) return; // cached replay is not new evidence
     const score = receiptScore(receipt);
     if (score === undefined) return;
     const entry: ScoredReceiptEntry = { receipt, index, score, scopeKey: receiptScopeKey(receipt) };
@@ -228,7 +229,7 @@ export function deriveScoreSummary(receipts: unknown[]): ScoreSummary {
   const latestIndex = receipts.length - 1;
   const latestRaw = latestIndex >= 0 ? receipts[latestIndex] : undefined;
   const latest = latestRaw && typeof latestRaw === "object" && !Array.isArray(latestRaw) ? latestRaw as ReceiptLike : undefined;
-  const latestScore = latest ? receiptScore(latest) : undefined;
+  const latestScore = latest && !isCacheHitReceipt(latest) ? receiptScore(latest) : undefined;
   const latestScopeKey = latest ? receiptScopeKey(latest) : undefined;
   const latestValidScored = Boolean(latest && latestScore !== undefined && isScoredValidReceipt(latest));
   const comparable = Boolean(best && latest && latestValidScored && latestScopeKey === best.scopeKey);

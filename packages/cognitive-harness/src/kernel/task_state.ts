@@ -4,13 +4,41 @@ export type TaskBottleneck = {
   id?: string;
   statement: string;
   evidence_refs?: string[];
-  confidence?: "observed" | "hypothesis";
+  /** Host-derived from evidence_refs; never accepted from agent self-report. */
+  basis?: string;
+};
+
+export type TaskClaimHistoryEntry = {
+  text: string;
+  status: "superseded" | "contradicted" | string;
+  unit?: number;
+  at?: string;
+};
+
+export type TaskProbeResult = {
+  seq?: number;
+  tool?: string;
+  reason?: string;
+  ref?: string;
+  at?: string;
+};
+
+export type EvidenceBasisResolver = (refs: string[] | undefined, actor: TaskStateActor) => { basis: string; label: string };
+
+export type CertificateStatusView = {
+  status: string;
+  verified?: boolean;
+  target?: string;
+  scope?: string;
+  source?: string;
 };
 
 export type TaskTried = {
   strategy: string;
   outcome?: string;
   evidence_refs?: string[];
+  /** Host-derived from evidence_refs; never accepted from agent self-report. */
+  basis?: string;
 };
 
 export type TaskStateActor = "task" | "adapt" | "host";
@@ -26,17 +54,20 @@ export type TaskOrientRecord = {
 
 export type TaskStateTaskLayer = {
   hypothesis?: string;
+  hypothesis_history?: TaskClaimHistoryEntry[];
   next_step?: string;
   working_set?: string[];
   active_proposal?: string;
   stale_after_unit?: number;
   unit?: number;
   last_orient?: TaskOrientRecord;
+  probe_result?: TaskProbeResult;
   updated_at?: string;
 };
 
 export type TaskStateAdaptLayer = {
   bottlenecks?: TaskBottleneck[];
+  bottleneck_history?: TaskClaimHistoryEntry[];
   tried?: TaskTried[];
   observations?: string[];
   updated_at?: string;
@@ -83,6 +114,8 @@ export type TaskStatePatch = {
   stale_after_unit?: number;
   best?: TaskStateBest;
   last_receipt?: TaskStateLastReceipt;
+  last_orient?: TaskOrientRecord;
+  probe_result?: TaskProbeResult;
 };
 
 /** Flat projection used for rendering and the ADAPT dossier (backward compatible with the
@@ -94,14 +127,17 @@ export type TaskStateView = {
   best?: TaskStateBest;
   last_receipt?: TaskStateLastReceipt;
   hypothesis?: string;
+  hypothesis_history?: TaskClaimHistoryEntry[];
   next_step?: string;
   working_set?: string[];
   active_proposal?: string;
   stale_after_unit?: number;
   task_unit?: number;
   last_orient?: TaskOrientRecord;
+  probe_result?: TaskProbeResult;
   task_updated_at?: string;
   bottlenecks?: TaskBottleneck[];
+  bottleneck_history?: TaskClaimHistoryEntry[];
   tried?: TaskTried[];
   observations?: string[];
   adapt_updated_at?: string;
@@ -127,6 +163,19 @@ export type TaskProposal = {
   comparable?: boolean;
   comparator?: string;
   scope?: string;
+  certificate_ref?: string;
+  search_result?: {
+    result: string;
+    attempts?: number;
+    budget?: unknown;
+    seeds?: unknown;
+    scope?: string;
+  };
+  proof?: string;
+  exhaustive?: boolean;
+  budget?: unknown;
+  proof_target?: string;
+  proof_scope?: string;
   linked_submissions?: Array<{ action_id: string; call_id?: string; sequence?: number }>;
   evidence_refs?: string[];
   track?: string;
@@ -137,7 +186,7 @@ export type TaskProposal = {
   updated_at: string;
 };
 
-export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit", "last_orient"] as const;
+export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit", "last_orient", "probe_result"] as const;
 export const ADAPT_OWNED_FIELDS = ["bottlenecks", "tried", "observations"] as const;
 export const HOST_OWNED_FIELDS = ["best", "last_receipt"] as const;
 
@@ -161,8 +210,31 @@ const normalizeBottlenecks = (value: unknown): TaskBottleneck[] =>
       ...(typeof item.id === "string" && item.id.trim() ? { id: clip(item.id, 32) } : {}),
       statement: clip(item.statement, 180),
       ...(Array.isArray(item.evidence_refs) ? { evidence_refs: stringList(item.evidence_refs, 4, 48) } : {}),
-      ...(item.confidence === "observed" || item.confidence === "hypothesis" ? { confidence: item.confidence } : {}),
     }));
+
+const normalizeClaimHistory = (value: unknown): TaskClaimHistoryEntry[] =>
+  (Array.isArray(value) ? value : [])
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+    .filter(item => typeof item.text === "string" && item.text.trim())
+    .slice(-6)
+    .map(item => ({
+      text: clip(item.text, 240),
+      status: typeof item.status === "string" && item.status.trim() ? clip(item.status, 24) : "superseded",
+      ...(typeof item.unit === "number" && Number.isFinite(item.unit) ? { unit: Math.floor(item.unit) } : {}),
+      ...(typeof item.at === "string" ? { at: item.at } : {}),
+    }));
+
+const normalizeProbeResult = (value: unknown): TaskProbeResult | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const probe: TaskProbeResult = {};
+  if (typeof raw.seq === "number" && Number.isFinite(raw.seq)) probe.seq = Math.floor(raw.seq);
+  if (typeof raw.tool === "string" && raw.tool.trim()) probe.tool = clip(raw.tool, 60);
+  if (typeof raw.reason === "string" && raw.reason.trim()) probe.reason = clip(raw.reason, 200);
+  if (typeof raw.ref === "string" && raw.ref.trim()) probe.ref = clip(raw.ref, 80);
+  if (typeof raw.at === "string") probe.at = raw.at;
+  return Object.keys(probe).length ? probe : undefined;
+};
 
 const normalizeTried = (value: unknown): TaskTried[] =>
   (Array.isArray(value) ? value : [])
@@ -214,6 +286,8 @@ export function normalizeTaskState(raw: unknown): TaskState {
   const adaptSrc = obj.adapt && typeof obj.adapt === "object" && !Array.isArray(obj.adapt) ? obj.adapt : obj;
   const task: TaskStateTaskLayer = {};
   if (typeof taskSrc.hypothesis === "string" && taskSrc.hypothesis.trim()) task.hypothesis = clip(taskSrc.hypothesis, 240);
+  const hypothesisHistory = normalizeClaimHistory(taskSrc.hypothesis_history);
+  if (hypothesisHistory.length) task.hypothesis_history = hypothesisHistory;
   if (typeof taskSrc.next_step === "string" && taskSrc.next_step.trim()) task.next_step = clip(taskSrc.next_step, 240);
   if (Array.isArray(taskSrc.working_set)) task.working_set = stringList(taskSrc.working_set, 6, 120);
   if (typeof taskSrc.active_proposal === "string" && taskSrc.active_proposal.trim()) task.active_proposal = clip(taskSrc.active_proposal, 64);
@@ -238,11 +312,15 @@ export function normalizeTaskState(raw: unknown): TaskState {
       };
     }
   }
+  const probeResult = normalizeProbeResult(taskSrc.probe_result);
+  if (probeResult) task.probe_result = probeResult;
   if (Object.keys(task).length) state.task = task;
 
   const adapt: TaskStateAdaptLayer = {};
   const bottlenecks = normalizeBottlenecks(adaptSrc.bottlenecks);
   if (Array.isArray(adaptSrc.bottlenecks)) adapt.bottlenecks = bottlenecks;
+  const bottleneckHistory = normalizeClaimHistory(adaptSrc.bottleneck_history);
+  if (bottleneckHistory.length) adapt.bottleneck_history = bottleneckHistory;
   const tried = normalizeTried(adaptSrc.tried);
   if (Array.isArray(adaptSrc.tried)) adapt.tried = tried;
   const observations = stringList(adaptSrc.observations, 6, 180);
@@ -332,10 +410,18 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
   };
   const { accepted, acceptedFields } = filterTaskStatePatch(patch, actor);
   if (acceptedFields.length === 0) return next;
+  const pushHistory = (list: TaskClaimHistoryEntry[] | undefined, entry: TaskClaimHistoryEntry): TaskClaimHistoryEntry[] =>
+    [...(list ?? []), entry].slice(-6);
   const now = new Date().toISOString();
+  const atUnit = typeof unit === "number" && unit > 0 ? { unit } : {};
   if (actor === "task") {
     const task: TaskStateTaskLayer = { ...(next.task ?? {}) };
-    if (accepted.hypothesis !== undefined) task.hypothesis = accepted.hypothesis;
+    if (accepted.hypothesis !== undefined) {
+      if (task.hypothesis && task.hypothesis !== accepted.hypothesis) {
+        task.hypothesis_history = pushHistory(task.hypothesis_history, { text: task.hypothesis, status: "superseded", ...atUnit, at: now });
+      }
+      task.hypothesis = accepted.hypothesis;
+    }
     if (accepted.next_step !== undefined) task.next_step = accepted.next_step;
     if (accepted.working_set !== undefined) task.working_set = accepted.working_set;
     if (accepted.active_proposal !== undefined) {
@@ -344,12 +430,22 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
     }
     if (accepted.stale_after_unit !== undefined) task.stale_after_unit = accepted.stale_after_unit;
     if (accepted.last_orient !== undefined) task.last_orient = { ...accepted.last_orient };
+    if (accepted.probe_result !== undefined) task.probe_result = { ...accepted.probe_result };
     if (typeof unit === "number" && unit > 0) task.unit = unit;
     task.updated_at = now;
     next.task = task;
   } else if (actor === "adapt") {
     const adapt: TaskStateAdaptLayer = { ...(next.adapt ?? {}) };
-    if (accepted.bottlenecks !== undefined) adapt.bottlenecks = accepted.bottlenecks;
+    if (accepted.bottlenecks !== undefined) {
+      const old = adapt.bottlenecks ?? [];
+      const same = (left: TaskBottleneck, right: TaskBottleneck) =>
+        left.id && right.id ? left.id === right.id && left.statement === right.statement : left.statement === right.statement;
+      for (const prior of old) {
+        if (accepted.bottlenecks.some(item => same(prior, item))) continue;
+        adapt.bottleneck_history = pushHistory(adapt.bottleneck_history, { text: prior.statement, status: "superseded", ...atUnit, at: now });
+      }
+      adapt.bottlenecks = accepted.bottlenecks;
+    }
     if (accepted.tried !== undefined) adapt.tried = accepted.tried;
     if (accepted.observations !== undefined) adapt.observations = accepted.observations;
     adapt.updated_at = now;
@@ -364,8 +460,12 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
   return next;
 }
 
-/** Flat read-only projection for rendering and dossiers. */
-export function taskStateView(state: TaskState): TaskStateView {
+/** Flat read-only projection for rendering and dossiers. With a resolver, bottleneck/tried
+ *  entries carry the host-derived basis from their evidence_refs (never self-reported). */
+export function taskStateView(
+  state: TaskState,
+  opts: { resolveBasis?: EvidenceBasisResolver } = {},
+): TaskStateView {
   const view: TaskStateView = {};
   if (state.unit !== undefined) view.unit = state.unit;
   if (state.updated_by !== undefined) view.updated_by = state.updated_by;
@@ -374,16 +474,29 @@ export function taskStateView(state: TaskState): TaskStateView {
   if (state.last_receipt) view.last_receipt = { ...state.last_receipt };
   const task = state.task ?? {};
   if (task.hypothesis !== undefined) view.hypothesis = task.hypothesis;
+  if (task.hypothesis_history?.length) view.hypothesis_history = task.hypothesis_history.map(item => ({ ...item }));
   if (task.next_step !== undefined) view.next_step = task.next_step;
   if (task.working_set !== undefined) view.working_set = [...task.working_set];
   if (task.active_proposal !== undefined) view.active_proposal = task.active_proposal;
   if (task.stale_after_unit !== undefined) view.stale_after_unit = task.stale_after_unit;
   if (task.unit !== undefined) view.task_unit = task.unit;
   if (task.last_orient !== undefined) view.last_orient = { ...task.last_orient };
+  if (task.probe_result !== undefined) view.probe_result = { ...task.probe_result };
   if (task.updated_at !== undefined) view.task_updated_at = task.updated_at;
   const adapt = state.adapt ?? {};
-  if (adapt.bottlenecks !== undefined) view.bottlenecks = adapt.bottlenecks.map(item => ({ ...item }));
-  if (adapt.tried !== undefined) view.tried = adapt.tried.map(item => ({ ...item }));
+  if (adapt.bottlenecks !== undefined) {
+    view.bottlenecks = adapt.bottlenecks.map(item => ({
+      ...item,
+      ...(opts.resolveBasis ? { basis: opts.resolveBasis(item.evidence_refs, "adapt").basis } : {}),
+    }));
+  }
+  if (adapt.bottleneck_history?.length) view.bottleneck_history = adapt.bottleneck_history.map(item => ({ ...item }));
+  if (adapt.tried !== undefined) {
+    view.tried = adapt.tried.map(item => ({
+      ...item,
+      ...(opts.resolveBasis ? { basis: opts.resolveBasis(item.evidence_refs, "adapt").basis } : {}),
+    }));
+  }
   if (adapt.observations !== undefined) view.observations = [...adapt.observations];
   if (adapt.updated_at !== undefined) view.adapt_updated_at = adapt.updated_at;
   return view;
@@ -471,19 +584,84 @@ export type ActiveExperimentView = {
   falsifier?: string;
 };
 
-const renderProposalLine = (proposal: TaskProposal): string => {
+const actorWord = (actor: TaskStateActor): string => actor === "task" ? "task" : actor === "adapt" ? "adapt" : "host";
+
+const basisFor = (
+  refs: string[] | undefined,
+  actor: TaskStateActor,
+  resolveBasis?: EvidenceBasisResolver,
+): { basis: string; label: string } => {
+  if (resolveBasis) return resolveBasis(refs, actor);
+  const list = (refs ?? []).map(ref => String(ref).trim()).filter(Boolean);
+  const probeRef = list.find(ref => /^(?:probe|local|local_probe|local_result)[:@]/i.test(ref));
+  if (probeRef) {
+    const labelRef = probeRef.startsWith("probe:") ? probeRef.slice("probe:".length) : probeRef;
+    return { basis: "local_probe", label: `local_probe ${labelRef}` };
+  }
+  return { basis: `assertion (by ${actorWord(actor)})`, label: `${actorWord(actor)} assertion` };
+};
+
+const renderBottleneckLine = (
+  item: TaskBottleneck,
+  opts: { resolveBasis?: EvidenceBasisResolver } = {},
+): string => {
+  const resolved = basisFor(item.evidence_refs, "adapt", opts.resolveBasis);
+  return `bottleneck${item.id ? ` ${item.id}` : ""} [${resolved.label}]: ${clip(item.statement, 160)}`;
+};
+
+const renderProposalLine = (
+  proposal: TaskProposal,
+  opts: { certificateStatus?: (ref: string) => CertificateStatusView } = {},
+): string => {
   const parts = [`[Proposal ${proposal.id}] status=${proposal.status}`,
     `hypothesis: ${clip(proposal.hypothesis, 140)}`,
     `test: ${clip(proposal.test, 160)}`,
     `expected: ${clip(proposal.expected, 120)}`];
   if (proposal.falsifier) parts.push(`falsifier: ${clip(proposal.falsifier, 100)}`);
   if (proposal.recommended_components?.length) parts.push(`recommended_components: ${proposal.recommended_components.join(", ")}`);
-  if (proposal.outcome) parts.push(`outcome=${proposal.outcome}`);
-  if (proposal.hypothesis_status) parts.push(`hypothesis_status=${proposal.hypothesis_status}`);
-  if (proposal.reason) parts.push(`reason=${clip(proposal.reason, 100)}`);
+  if (proposal.outcome || proposal.hypothesis_status) {
+    const outcomeWord = proposal.outcome === "no_improvement" ? "no improvement"
+      : proposal.outcome === "unscored" ? "unscored" : String(proposal.outcome ?? "unknown");
+    const budgetPart = (proposal as { budget?: unknown }).budget !== undefined
+      ? ` budget=${clip(JSON.stringify((proposal as { budget?: unknown }).budget), 40)}` : "";
+    parts.push(`attempt result under scope=${proposal.scope ?? "unknown"}${budgetPart} vs ${proposal.comparator ?? "unknown"}: ${outcomeWord}; hypothesis ${proposal.hypothesis_status ?? "unverified"}`);
+  }
+  if (proposal.search_result) {
+    const sr = proposal.search_result;
+    const extras = [
+      sr.attempts !== undefined ? `attempts=${sr.attempts}` : "",
+      sr.budget !== undefined ? `budget=${clip(JSON.stringify(sr.budget), 40)}` : "",
+      sr.seeds !== undefined ? `seeds=${clip(JSON.stringify(sr.seeds), 40)}` : "",
+      sr.scope !== undefined ? `scope=${sr.scope}` : "",
+    ].filter(Boolean);
+    parts.push(`search_result=${sr.result}${extras.length ? `(${extras.join(",")})` : ""}`);
+  }
+  if (proposal.certificate_ref) {
+    const cert = opts.certificateStatus?.(proposal.certificate_ref)
+      ?? { status: "certificate artifact (unverified)", verified: false };
+    if (cert.verified) {
+      parts.push(`certificate=${proposal.certificate_ref} [verified bound target=${clip(cert.target ?? "unknown", 40)} scope=${clip(cert.scope ?? "unknown", 40)}]`);
+      parts.push("proof=verified bound");
+      parts.push("exhaustive=true");
+    } else {
+      parts.push(`certificate=${proposal.certificate_ref} [certificate artifact (unverified)]`);
+      parts.push("proof=none");
+      parts.push("exhaustive=false");
+    }
+  } else if (proposal.proof !== undefined) {
+    const verifiedBound = proposal.proof === "verified_bound" && Boolean(proposal.proof_target) && Boolean(proposal.proof_scope);
+    parts.push(`proof=${verifiedBound ? `verified bound (target=${proposal.proof_target}, scope=${proposal.proof_scope})` : "none"}`);
+    parts.push(`exhaustive=${verifiedBound ? true : false}`);
+  }
+  if (proposal.reason) parts.push(`agent reason: ${clip(proposal.reason, 100)}`);
   if (proposal.linked_submissions?.length) parts.push(`linked_submissions=${proposal.linked_submissions.map(item => item.action_id).join(",")}`);
   return parts.join("; ");
 };
+
+const claimHistoryEntries = (view: TaskStateView) => [
+  ...(view.hypothesis_history ?? []).map(item => ({ kind: "hypothesis", ...item })),
+  ...(view.bottleneck_history ?? []).map(item => ({ kind: "bottleneck", ...item })),
+];
 
 /** One bounded TASK-side projection: facts/signals, TASK commitment, ADAPT bottlenecks,
  *  active experiment, proposals and recent experiment outcomes. */
@@ -495,11 +673,13 @@ export function renderSharedTaskStateBlock(
     activeExperiment?: ActiveExperimentView;
     experimentOutcomeLines?: string[];
     signalSummary?: Record<string, unknown>;
+    resolveBasis?: EvidenceBasisResolver;
+    certificateStatus?: (ref: string) => CertificateStatusView;
     charLimit?: number;
   } = {},
 ): string {
   const lines: string[] = [];
-  const view = taskStateView(state);
+  const view = taskStateView(state, opts.resolveBasis ? { resolveBasis: opts.resolveBasis } : {});
   const facts = opts.signalSummary ? signalFacts(opts.signalSummary) : [];
   const active = activeProposals(proposals);
   const activeIds = new Set(active.map(item => item.id));
@@ -520,18 +700,32 @@ export function renderSharedTaskStateBlock(
     const match = proposals.find(item => item.id === view.active_proposal);
     taskParts.push(`active_proposal: ${view.active_proposal}${match ? ` (${match.status})` : ""}`);
   }
-  if (taskParts.length) lines.push(`task: ${taskParts.join("; ")}`);
+  if (view.probe_result) {
+    const pr = view.probe_result;
+    const probeRef = pr.ref ?? (pr.seq !== undefined ? `seq:${pr.seq}` : undefined);
+    taskParts.push(`probe_result: ${[
+      pr.tool ? `tool=${pr.tool}` : "local_probe",
+      probeRef ? `[local_probe ${probeRef}]` : "[local_probe]",
+      pr.reason ? `agent reason: ${clip(pr.reason, 100)}` : "",
+    ].filter(Boolean).join(" ")}`);
+  }
+  if (taskParts.length) lines.push(`task: ${taskParts.join("; ")}`.slice(0, 700));
   const adaptParts: string[] = [];
   for (const item of (view.bottlenecks ?? []).slice(0, 3)) {
-    adaptParts.push(`bottleneck${item.id ? ` ${item.id}` : ""}: ${clip(item.statement, 160)}${item.confidence ? ` [${item.confidence}]` : ""}${item.evidence_refs?.length ? ` (${item.evidence_refs.join(",")})` : ""}`);
+    adaptParts.push(renderBottleneckLine(item, opts));
   }
   for (const item of (view.tried ?? []).slice(-3)) {
-    adaptParts.push(`tried: ${clip(item.strategy, 100)}${item.outcome ? ` -> ${clip(item.outcome, 80)}` : ""}`);
+    const resolved = basisFor(item.evidence_refs, "adapt", opts.resolveBasis);
+    adaptParts.push(`tried [${resolved.label}]: ${clip(item.strategy, 100)}${item.outcome ? ` -> ${clip(item.outcome, 80)}` : ""}`);
   }
   for (const item of (view.observations ?? []).slice(-3)) {
-    adaptParts.push(`observation: ${clip(item, 140)}`);
+    adaptParts.push(`observation [adapt assertion]: ${clip(item, 140)}`);
   }
   if (adaptParts.length) lines.push(`adapt: ${adaptParts.join("; ")}`.slice(0, 700));
+  const history = claimHistoryEntries(view);
+  if (history.length) {
+    lines.push(`claim_history: ${history.map(item => `${item.kind} "${clip(item.text, 90)}" [${item.status}]`).join("; ")}`.slice(0, 400));
+  }
   if (opts.activeExperiment) {
     const exp = opts.activeExperiment;
     const attempt = (typeof exp.age === "number" ? exp.age : 0) + 1;
@@ -539,13 +733,13 @@ export function renderSharedTaskStateBlock(
     lines.push("the next submission is linked to this accepted experiment; only its settled receipt evaluates the proposal");
   }
   for (const proposal of active) {
-    lines.push(renderProposalLine(proposal));
+    lines.push(renderProposalLine(proposal, opts));
     if (proposal.status === "proposed" || proposal.status === "deferred") {
       lines.push(`respond with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...)`);
     }
   }
   for (const proposal of recentlySettled) {
-    lines.push(renderProposalLine(proposal));
+    lines.push(renderProposalLine(proposal, opts));
   }
   if (opts.experimentOutcomeLines?.length) {
     lines.push("recent_experiments:");
@@ -565,7 +759,7 @@ export function renderSharedTaskStateBlock(
 export function renderTaskStateBlock(
   state: TaskState,
   proposals: TaskProposal[],
-  opts: { currentUnit?: number; charLimit?: number } = {},
+  opts: { currentUnit?: number; charLimit?: number; resolveBasis?: EvidenceBasisResolver; certificateStatus?: (ref: string) => CertificateStatusView } = {},
 ): string {
   return renderSharedTaskStateBlock(state, proposals, opts);
 }
@@ -667,11 +861,13 @@ export function renderDecisionBrief(input: {
   activeExperiment?: ActiveExperimentView;
   recentOrient?: TaskOrientRecord;
   components?: BriefComponent[];
+  resolveBasis?: EvidenceBasisResolver;
+  certificateStatus?: (ref: string) => CertificateStatusView;
   charLimit?: number;
 }): string {
   const lines: string[] = [];
   const { state, proposals } = input;
-  const view = taskStateView(state);
+  const view = taskStateView(state, input.resolveBasis ? { resolveBasis: input.resolveBasis } : {});
   const briefKeys = ["best", "last", "delta_vs_best", "comparable", "latest_is_best", "best_ref", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
     "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "grounding", "recent_scores"];
   const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
@@ -685,13 +881,30 @@ export function renderDecisionBrief(input: {
   if (view.next_step) commitment.push(`next_step: ${clip(view.next_step, 180)}`);
   if (view.working_set?.length) commitment.push(`working_set: ${view.working_set.join(", ")}`);
   if (view.active_proposal) commitment.push(`active_proposal: ${view.active_proposal}`);
+  if (view.probe_result) {
+    const pr = view.probe_result;
+    const probeRef = pr.ref ?? (pr.seq !== undefined ? `seq:${pr.seq}` : undefined);
+    commitment.push(`probe_result: ${pr.tool ? `tool=${pr.tool} ` : ""}[local_probe${probeRef ? ` ${probeRef}` : ""}]`);
+  }
   lines.push(`TASK commitment: ${commitment.length ? commitment.join("; ") : "(none recorded)"}`);
   const adaptLines: string[] = [];
   for (const item of (view.bottlenecks ?? []).slice(0, 2)) {
-    adaptLines.push(`bottleneck${item.id ? ` ${item.id}` : ""}: ${clip(item.statement, 140)}${item.confidence ? ` [${item.confidence}]` : ""}${item.evidence_refs?.length ? ` (${item.evidence_refs.join(",")})` : ""}`);
+    adaptLines.push(renderBottleneckLine(item, { resolveBasis: input.resolveBasis }));
   }
-  for (const item of (view.observations ?? []).slice(-2)) adaptLines.push(`observation: ${clip(item, 120)}`);
+  for (const item of (view.observations ?? []).slice(-2)) adaptLines.push(`observation [adapt assertion]: ${clip(item, 120)}`);
   if (adaptLines.length) lines.push(`ADAPT view: ${adaptLines.join("; ")}`.slice(0, 500));
+  const history = claimHistoryEntries(view);
+  const contradictedClaims = history.filter(item => item.status === "contradicted");
+  const staleMarker = input.triggers.includes("stale_state");
+  if (history.length || contradictedClaims.length || staleMarker) {
+    const openClaims: string[] = [];
+    if (view.hypothesis) openClaims.push(`hypothesis: ${clip(view.hypothesis, 90)}`);
+    for (const item of (view.bottlenecks ?? []).slice(0, 2)) openClaims.push(`bottleneck${item.id ? ` ${item.id}` : ""}: ${clip(item.statement, 70)}`);
+    lines.push(`claims: open=${openClaims.length ? openClaims.join(" | ") : "(none)"}; contradictions=${contradictedClaims.length ? contradictedClaims.map(item => `${item.kind} "${clip(item.text, 60)}"`).join(" | ") : "none"}; stale=${staleMarker ? `yes${typeof view.stale_after_unit === "number" ? ` stale_after_unit=${view.stale_after_unit}` : ""}` : "no"}`);
+    if (history.length) {
+      lines.push(`claim_history: ${history.map(item => `${item.kind} "${clip(item.text, 70)}" [${item.status}]`).join("; ")}`.slice(0, 300));
+    }
+  }
   if (input.activeExperiment) {
     const exp = input.activeExperiment;
     const attempt = (typeof exp.age === "number" ? exp.age : 0) + 1;
@@ -711,7 +924,7 @@ export function renderDecisionBrief(input: {
     }
   }
   if (input.recentOrient) {
-    lines.push(`last orient decision: ${input.recentOrient.decision}${input.recentOrient.reason ? ` — ${clip(input.recentOrient.reason, 100)}` : ""}${input.recentOrient.proposal_id ? ` (proposal ${input.recentOrient.proposal_id})` : ""}${input.recentOrient.unit !== undefined ? ` at unit ${input.recentOrient.unit}` : ""}`);
+    lines.push(`last orient decision: ${input.recentOrient.decision}${input.recentOrient.reason ? `; agent reason: ${clip(input.recentOrient.reason, 100)}` : ""}${input.recentOrient.proposal_id ? ` (proposal ${input.recentOrient.proposal_id})` : ""}${input.recentOrient.unit !== undefined ? ` at unit ${input.recentOrient.unit}` : ""}`);
   }
   const text = lines.join("\n");
   const limit = input.charLimit ?? 1400;

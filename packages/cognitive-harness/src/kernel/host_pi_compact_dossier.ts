@@ -556,6 +556,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     last_review: latestReview,
     ...(input.taskState && Object.keys(input.taskState).length ? { task_state: input.taskState } : {}),
     ...(Array.isArray(input.proposals) && input.proposals.length ? { proposals: input.proposals.slice(-6) } : {}),
+    ...(Array.isArray(input.certificates) && input.certificates.length ? { certificates: input.certificates } : {}),
     ...(input.proposalFunnel ? { proposal_funnel: input.proposalFunnel } : {}),
     ...(Array.isArray(input.recentStateUpdates) && input.recentStateUpdates.length
       ? { recent_state_updates: input.recentStateUpdates.slice(-8) } : {}),

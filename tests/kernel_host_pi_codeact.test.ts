@@ -3977,7 +3977,7 @@ test("Orient Decision Brief appears in TASK user input only when triggered and w
   assert.equal(stateAfterContinue.task.next_step, "keep measuring the current line first");
   const afterContinue = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
   assert.ok(afterContinue.message);
-  assert.match(String(afterContinue.message.content), /last orient decision: continue — keep measuring the current line first/);
+  assert.match(String(afterContinue.message.content), /last orient decision: continue; agent reason: keep measuring the current line first/);
   assert.match(String(afterContinue.message.content), /next_step: keep measuring the current line first/);
 
   // defer: valid, keeps the proposal visible with its new status.
@@ -3990,7 +3990,7 @@ test("Orient Decision Brief appears in TASK user input only when triggered and w
   const afterDefer = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
   assert.ok(afterDefer.message);
   assert.match(String(afterDefer.message.content), /pending proposal prop@2 \[deferred\]/);
-  assert.match(String(afterDefer.message.content), /last orient decision: defer — finish the current comparison first \(proposal prop@2\)/);
+  assert.match(String(afterDefer.message.content), /last orient decision: defer; agent reason: finish the current comparison first \(proposal prop@2\)/);
 
   // reject: valid outcome; nothing pending remains so no Brief is emitted afterwards.
   const rejected = await host.tools.get("orient_next_step").execute("o-reject", { decision: "reject", reason: "not the bottleneck right now" });
@@ -4097,7 +4097,7 @@ test("Orient accept activates the linked experiment and surfaces the recommended
   assert.match(acceptedBrief, /current experiment: exp@2 \(proposal prop@2, attempt 1\/3\)/);
   assert.match(acceptedBrief, /accepted proposal prop@2:/);
   assert.match(acceptedBrief, /relevant resources:\n- tool\/helper_tool@v1 \[probation\]/);
-  assert.match(acceptedBrief, /last orient decision: accept — worth one linked attempt \(proposal prop@2\)/);
+  assert.match(acceptedBrief, /last orient decision: accept; agent reason: worth one linked attempt \(proposal prop@2\)/);
   assert.match(acceptedStart.systemPrompt, /active_experiment: exp@2 \(proposal prop@2, attempt 1\/3\)/);
 
   // The next submit is mechanically linked; only its settled receipt evaluates the proposal.
@@ -4406,4 +4406,182 @@ test("P0-B: unscored executions stay unscored and never raise no-progress or unl
   assert.ok(proc.some(e => e.type === "proposal_evaluated" && e.proposal_id === "prop@2" && e.outcome === "unscored" && e.hypothesis_status === "unverified"));
   assert.ok(proc.some(e => e.type === "unit_verdict" && e.outcome === "unscored" && e.comparable === false));
   assert.ok(proc.some(e => e.type === "unit_verdict" && e.outcome === "no_improvement" && e.improved === false));
+});
+
+test("P0-C: claim hygiene separates basis, probes, activity, certificates and claim history", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-p0c-claims-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["improved", "no_progress"], minNoProgressStreak: 1,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const proposalLatest = (id: string) => readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter((item: any) => item.id === id).at(-1);
+  const procEvents = () => readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const submit = async (inSeq: number, answer: string, receipt: Record<string, unknown>) => {
+    writeInput(root, inSeq, { prompt: "optimize" });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await host.tools.get("submit_candidate").execute(`s${inSeq}`, { action: { answer } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, inSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      episode_complete: true, run_complete: false, ...receipt });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq + 1));
+    return sub;
+  };
+
+  // Unit 1: explicit improvement triggers a pending ADAPT boundary.
+  await submit(1, "a", { improved: true, score: 1.0 });
+
+  // Probe before any proposal: recorded as local evidence and written to probe_result.
+  const probe1 = await host.tools.get("orient_next_step").execute("o-probe-1", {
+    decision: "probe", reason: "local check before proposing", probe_tool: "python_probe",
+  });
+  assert.equal(Boolean(probe1.isError), false, JSON.stringify(probe1));
+  const probePayload = JSON.parse(probe1.content[0].text);
+  const probeRef = probePayload.probe_ref;
+  assert.ok(typeof probeRef === "string" && probeRef.startsWith("probe:seq:"), JSON.stringify(probePayload));
+  const stateAfterProbe = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfterProbe.task.probe_result.tool, "python_probe");
+  assert.equal(stateAfterProbe.task.probe_result.ref, probeRef);
+
+  // ADAPT writes one probe-backed bottleneck and one self-declared "observed" bottleneck with no refs.
+  let adaptStateResultText = "";
+  let adaptTurn = 0;
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const toolMessages = Array.isArray(req.messages) ? req.messages.filter((m: any) => m.role === "toolResult") : [];
+      if (toolMessages.length === 0) {
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "state-adapt", name: "update_task_state", arguments: {
+            bottlenecks: [
+              { id: "b1", statement: "observed local issue", evidence_refs: [probeRef] },
+              { id: "b2", statement: "unverified claim", confidence: "observed" },
+            ],
+            observations: ["ADAPT note from reasoning"],
+            evidence_refs: [probeRef],
+          } },
+        ] }) };
+      }
+      const firstPart = Array.isArray(toolMessages.at(-1)?.content) ? toolMessages.at(-1).content[0] : undefined;
+      adaptStateResultText = typeof firstPart?.text === "string" ? firstPart.text : "";
+      adaptTurn++;
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin1", name: "finish_evolution", arguments: {
+          decision: "evolved", note: "proposal from evidence",
+          next_experiment: { hypothesis: "proposal hypothesis H", test: "run test T", expected: "E", ttl: 4 },
+        } },
+      ] }) };
+    } },
+  });
+  assert.equal(adaptTurn, 1);
+  assert.ok(JSON.parse(adaptStateResultText).accepted_fields.includes("bottlenecks"));
+  const stateAfterAdapt = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfterAdapt.adapt.bottlenecks[0].confidence, undefined, "self-reported confidence must not be persisted as fact");
+  assert.equal(stateAfterAdapt.adapt.bottlenecks[1].confidence, undefined);
+  assert.equal(proposalLatest("prop@2").status, "proposed");
+
+  const promptAfterAdapt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(promptAfterAdapt.systemPrompt, /bottleneck b1 \[local_probe seq:2\]: observed local issue/);
+  assert.match(promptAfterAdapt.systemPrompt, /bottleneck b2 \[adapt assertion\]: unverified claim/);
+  assert.doesNotMatch(promptAfterAdapt.systemPrompt, /\[observed\]|confidence=observed/);
+  assert.match(String(promptAfterAdapt.message?.content ?? ""), /bottleneck b1 \[local_probe seq:2\]/);
+  assert.match(String(promptAfterAdapt.message?.content ?? ""), /bottleneck b2 \[adapt assertion\]/);
+
+  // Free-text reason is labelled as an agent reason and never feeds machine fields.
+  const continued = await host.tools.get("orient_next_step").execute("o-cont", {
+    decision: "continue", reason: "no_improvement proven exhaustive",
+  });
+  assert.equal(Boolean(continued.isError), false, JSON.stringify(continued));
+  assert.equal(proposalLatest("prop@2").status, "proposed");
+  assert.equal(proposalLatest("prop@2").outcome, undefined);
+  const briefAfterContinue = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(String(briefAfterContinue.message?.content ?? ""), /last orient decision: continue; agent reason: no_improvement proven exhaustive/);
+
+  // Accept the proposal: a probe during the accepted experiment must not settle it.
+  const accepted = await host.tools.get("respond_proposal").execute("acc", { id: "prop@2", decision: "accept", reason: "try it" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+  assert.ok(existsSync(join(root, "pinned-experiment.json")));
+  const probe2 = await host.tools.get("orient_next_step").execute("o-probe-2", {
+    decision: "probe", reason: "check accepted hypothesis locally", probe_tool: "python_probe",
+  });
+  assert.equal(Boolean(probe2.isError), false, JSON.stringify(probe2));
+  assert.equal(proposalLatest("prop@2").status, "accepted", "probe must never settle a proposal");
+  assert.ok(existsSync(join(root, "pinned-experiment.json")), "probe must not release the active experiment pin");
+  assert.ok(!procEvents().some(e => e.type === "proposal_evaluated" && e.proposal_id === "prop@2"));
+
+  // Unit 2: linked no_improvement receipt with an unverified certificate stays unverified and not proof.
+  await submit(3, "b", { improved: false, score: 0.9, certificate_ref: "cert-unverified-1" });
+  const settledProposal = proposalLatest("prop@2");
+  assert.equal(settledProposal.status, "evaluated");
+  assert.equal(settledProposal.outcome, "no_improvement");
+  assert.equal(settledProposal.hypothesis_status, "unverified", "score change must not move hypothesis_status");
+  assert.equal(settledProposal.certificate_ref, "cert-unverified-1");
+  assert.equal(settledProposal.proof, "none");
+  assert.equal(settledProposal.exhaustive, false);
+  assert.equal(settledProposal.search_result.result, "no_better_found");
+  assert.equal(settledProposal.search_result.attempts, 1);
+  assert.equal(settledProposal.search_result.scope, "unknown");
+  const promptAfterSettle = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  const settlePrompt = promptAfterSettle.systemPrompt;
+  assert.match(settlePrompt, /attempt result under scope=unknown vs evaluator_verdict: no improvement; hypothesis unverified/);
+  assert.match(settlePrompt, /search_result=no_better_found\(attempts=1,scope=unknown\)/);
+  assert.match(settlePrompt, /certificate=cert-unverified-1 \[certificate artifact \(unverified\)\]/);
+  assert.match(settlePrompt, /proof=none; exhaustive=false/);
+  assert.doesNotMatch(settlePrompt, /proof=verified bound|exhaustive=true/);
+
+  // Unit 3: a cache hit is not a new attempt/evidence and does not reset the streak or best score.
+  await submit(5, "c", { improved: true, score: 99, cache_hit: true });
+  const sync6 = JSON.parse(readFileSync(join(root, "sync-6.json"), "utf8"));
+  assert.equal(sync6.no_progress_streak, 1, "cache hit must not reset the no-progress streak");
+  const promptAfterCache = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(promptAfterCache.systemPrompt, /best=1;/);
+  assert.doesNotMatch(promptAfterCache.systemPrompt, /best=99/);
+  assert.match(promptAfterCache.systemPrompt, /grounding=executed=2 scored=2 comparable=2 invalid=0 duplicates=0 cache_hits=1/);
+
+  // Claim history: rewriting the hypothesis keeps the old claim visible as superseded.
+  await host.tools.get("update_task_state").execute("h1", { hypothesis: "H1 old direction", next_step: "step one" });
+  await host.tools.get("update_task_state").execute("h2", { hypothesis: "H2 new direction", next_step: "step two" });
+  const stateAfterHyp = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfterHyp.task.hypothesis, "H2 new direction");
+  assert.deepEqual(stateAfterHyp.task.hypothesis_history.map((item: any) => [item.text, item.status]), [["H1 old direction", "superseded"]]);
+  const promptAfterHyp = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.match(promptAfterHyp.systemPrompt, /claim_history: hypothesis "H1 old direction" \[superseded\]/);
+  assert.match(String(promptAfterHyp.message?.content ?? ""), /claim_history: hypothesis "H1 old direction" \[superseded\]/);
+  assert.match(String(promptAfterHyp.message?.content ?? ""), /claims: open=hypothesis: H2 new direction/);
+
+  // Unit 4: another explicit no_improvement leaves a pending boundary for the dossier.
+  await submit(7, "d", { improved: false, score: 0.8 });
+  let dossierText = "";
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const raw = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+      dossierText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+      ] }) };
+    } },
+  });
+  const dossier = JSON.parse(dossierText);
+  const dossierBottlenecks = dossier.task_state.bottlenecks ?? [];
+  assert.equal(dossierBottlenecks.find((item: any) => item.id === "b1").basis, "local_probe");
+  assert.equal(dossierBottlenecks.find((item: any) => item.id === "b2").basis, "assertion (by adapt)");
+  assert.equal(dossierBottlenecks.find((item: any) => item.id === "b2").confidence, undefined);
+  assert.ok(dossier.task_state.probe_result);
+  assert.deepEqual(dossier.task_state.hypothesis_history.map((item: any) => [item.text, item.status]), [["H1 old direction", "superseded"]]);
+  assert.ok(Array.isArray(dossier.certificates));
+  assert.ok(dossier.certificates.some((item: any) => item.ref === "cert-unverified-1"
+    && item.status === "certificate artifact (unverified)" && item.verified === false));
+  const dossierProposal = (dossier.proposals ?? []).find((item: any) => item.id === "prop@2");
+  assert.equal(dossierProposal.proof, "none");
+  assert.equal(dossierProposal.exhaustive, false);
+  assert.equal(dossierProposal.search_result.result, "no_better_found");
+  assert.ok(dossier.probe_usage && dossier.probe_usage.count >= 1);
+  assert.ok(dossier.proposal_funnel);
+  assert.equal(dossier.task_signals.probe_usage, undefined, "activity counters stay out of task_signals facts");
+  assert.equal(dossier.task_signals.proposal_funnel, undefined);
 });
