@@ -55,3 +55,36 @@
 - 累积结论：确认旧“任一 receipt 伪结算”“finish_evolution 覆盖 TASK 状态”“ADAPT 可改 TASK 字段”已由本地测试否定；真实行为仍未知。
 - 剩余验证与下一可证伪检查：授权真实 provider 后，固定快照与预算，观察 TASK 是否用 `respond_proposal` 响应、接受的提案是否被链接到下一次提交并仅由该 receipt 结算、状态分层是否在真实轨迹中保持，以及任务与父子总成本是否改善。
 - 关联 backlog：与延后事项 B/C/D 的生产者-消费者反馈、父子成本和连续性相关；未关闭 backlog 项。
+
+## 后续修订：TASK 侧 Orient 入口（同日）
+
+### 问题与命题
+
+- 真实失败及材料：上一修订后 TASK 仍只在系统提示的 `[Shared Task State]` 中看到提案/实验，提交点（user-side 输入）没有决策视图；TASK 没有统一的“本单元先定向再行动”入口记录 continue/accept/reject/defer/probe，ADAPT dossier 虽已有 `orient_decisions` 字段但无生产者。区分：代码接线观察，未做真实 provider 运行。
+- 窄命题：仅在触发条件成立时（有待响应/已接受提案、共享状态过期、或 no-progress/duplicate/plateau 信号），在 TASK 当轮 user-side 输入注入一份有界 `[Decision Brief]`，并提供可选的轻量 `orient_next_step` 记录定向决定；常态单元直接行动，`submit_candidate` 不新增字段、不强制接受提案。
+- 减少的负担：TASK 不必在系统提示与任务查询间自行拼接事实/承诺/提案/资源；ADAPT 可在 dossier 看到 TASK 的定向决定与探针使用；接受后推荐组件自动进入 working set 并在 Brief 中给出调用形式。
+- 不强制与合理不使用：continue/reject/defer/probe 均为有效结果；无触发时不出现 Brief；未接受提案时提交仍合法且提案保持 pending 直至 ttl/响应。
+- 范围及非目标：不改事件订阅/调度/存储；不向 `arc_action`/`submit_candidate` 加字段；不向 Pi gameplay 注入开发文档。
+
+### 设计与成本
+
+- 选择与取舍：复用 `task-state.json.task.last_orient` 与 `process-evidence.jsonl`（`orient_decision`、`decision_brief_shown`），不新增存储。触发判定与 Brief 渲染放在 `task_state.ts`（`orientTriggers`、`renderDecisionBrief`、`OrientTrigger`、`BriefComponent`）；host 在 `before_agent_start` 每次生成 Brief 文本，仅在其内容（含 `syncedSequence`）变化时通过返回的 `message: {customType: "decision_brief", display: false}` 追加为 Pi `role:"custom"` 消息（Pi `convertToLlm` 将其作为 user 消息紧随任务查询），同一快照内不重复发射；系统提示不重复 Brief。
+- Brief 内容（上限 1400 字符）：触发原因；与 `[Shared Task State]` 同源、标注“decision-point view”的一行说明（避免矛盾）；objective facts（best/last/delta/no_progress_streak/plateau/duplicates/invalids/local_ok_official_failed/recent_scores）；TASK commitment（hypothesis/next_step/working_set/active_proposal）；ADAPT view（bottleneck/observation）；current experiment（id/proposal/attempt/test/hypothesis/expected/falsifier）；pending/accepted proposal；按 active 提案的 `recommended_components` 与 working_set 过滤出的相关资源（最多 4 个，含调用形式、用途与 probation 标记，不倾倒完整组件索引）；上次 orient 决定。
+- 工具：`orient_next_step({decision: continue|accept|reject|defer|probe, proposal_id?, reason(必填), probe_tool?})`，仅 TASK 可用（不在 `ADAPT_ALLOWED_TOOLS`，ADAPT 调用被拒）；accept/reject/defer 复用 `respond_proposal` 状态机（accept 激活 `exp@N` 并写入 active_proposal/working_set，推荐组件进入 working set；reject 清除匹配实验），记录 `orient_decision` 和 `task.last_orient`；continue 同时写入 `next_step`；probe 只是廉价记录，不激活实验、不要求提交、不触发官方评估。
+- ADAPT dossier（compact + legacy）：`orient_decisions`（最近 6 条，含 proposal_id/experiment_id/probe_tool）、`probe_usage`（TASK 侧 `probe` 事件与 orient probe 决定合并计数与最近 4 条）、以及既有 `proposal_funnel`。
+- 权限/版本/环境边界：不变；ADAPT 不能调用 `orient_next_step`。
+- 放弃与恢复：无新状态文件；删除 `task.last_orient` 读取与 `orient_next_step` 注册即可回退。
+
+### 实现与验证
+
+- 改动入口：`task_state.ts`（`TaskOrientRecord`、`last_orient` 归一化/合并/投影、`orientTriggers`、`renderDecisionBrief`）；`host_pi.ts`（`orient_next_step` 工具、`recordOrientDecision`、`decisionBriefComponents`、`before_agent_start` 生成并一次性注入 `decision_brief` 消息 + `decision_brief_shown` 事件、dossier 的 orient/probe 字段）；`host_pi_compact_dossier.ts`（`orient_decisions`/`probe_usage` 合并）；`tests/kernel_host_pi_codeact.test.ts`（新增 3 个 Orient 测试 + ADAPT 工具面断言）。
+- 功能/相关回归检查：`node --experimental-transform-types --test --test-concurrency=1 tests/kernel_host_pi_codeact.test.ts tests/kernel_l3_l5_synergy.test.ts tests/kernel_unit_settlement.test.ts tests/frontier_reasoning_projection.test.ts tests/kernel_experiment_outcome_format.test.ts tests/evolution_session_closeout.test.ts tests/domain_adapters.test.ts tests/kernel_slice_a_diagnostics.test.ts tests/kernel_workflow_use_tracking.test.ts tests/kernel_async_jobs.test.ts`：130/130 通过（含新增 3 个）；`python -m pytest tests/test_frontier_pi_infra.py tests/test_frontier_pi_recovery.py -q`：95 passed、2 skipped；`git diff --check` 通过（仅 CRLF 提示）。
+- 真实 run 对照、机会漏斗、语义与连续性、成本与任务结果：均未测（未授权付费运行）。
+- 新测试覆盖：无触发无 Brief；pending 提案触发且在 user-side `message`（非 system prompt）中出现，含 objective facts、提案全部字段、recommended component 的调用形式且不含无关组件/完整索引，长度 ≤1400；同快照不重复发射；continue/defer/reject 均有效并记入 `orient_decision` 与 `task-state.json.task.last_orient`；未接受时提交合法且提案保持 proposed/age+1、不产生 linked/evaluated；probe 不激活实验；accept 激活 `exp@2` 并写入 working_set，Brief 标题为 TASK commitment + current experiment + relevant resources，下一次提交被链接并仅由该 receipt 结算；ADAPT dossier 可见 `orient_decisions`、`probe_usage`、evaluated funnel 与 `last_orient`；stale TASK state 与 no_progress 触发及 objective facts。
+
+| 证据层级 | 状态 | Provider / environment | 产物及结论边界 |
+| --- | --- | --- | --- |
+| 功能正确 | 本地通过 | 本地 Node 130/130、Python 95 通过/2 跳过 | 覆盖触发、Brief 注入、orient 工具与 dossier 字段；真实行为未测 |
+| 全链路可达 | 本地接线诊断通过；真实链路未验证 | 本地 fixture；无真实 provider | `before_agent_start` 返回 custom message，Pi `convertToLlm` 转为 user 消息；orient → respond → linked submit → receipt 均已断言 |
+| 自主采用 | 未验证 | 未授权真实 provider | 不宣称 TASK 会实际调用 `orient_next_step` 或接受提案 |
+| 净收益 | 未验证 | 未授权配对运行 | 不宣称任务或成本改善 |

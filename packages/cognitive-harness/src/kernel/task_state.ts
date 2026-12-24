@@ -15,6 +15,15 @@ export type TaskTried = {
 
 export type TaskStateActor = "task" | "adapt" | "host";
 
+export type TaskOrientRecord = {
+  decision: "continue" | "accept" | "reject" | "defer" | "probe" | string;
+  reason?: string;
+  proposal_id?: string;
+  probe_tool?: string;
+  unit?: number;
+  at?: string;
+};
+
 export type TaskStateTaskLayer = {
   hypothesis?: string;
   next_step?: string;
@@ -22,6 +31,7 @@ export type TaskStateTaskLayer = {
   active_proposal?: string;
   stale_after_unit?: number;
   unit?: number;
+  last_orient?: TaskOrientRecord;
   updated_at?: string;
 };
 
@@ -89,6 +99,7 @@ export type TaskStateView = {
   active_proposal?: string;
   stale_after_unit?: number;
   task_unit?: number;
+  last_orient?: TaskOrientRecord;
   task_updated_at?: string;
   bottlenecks?: TaskBottleneck[];
   tried?: TaskTried[];
@@ -123,7 +134,7 @@ export type TaskProposal = {
   updated_at: string;
 };
 
-export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit"] as const;
+export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit", "last_orient"] as const;
 export const ADAPT_OWNED_FIELDS = ["bottlenecks", "tried", "observations"] as const;
 export const HOST_OWNED_FIELDS = ["best", "last_receipt"] as const;
 
@@ -211,6 +222,19 @@ export function normalizeTaskState(raw: unknown): TaskState {
   if (typeof taskSrc.unit === "number" && Number.isFinite(taskSrc.unit)) task.unit = taskSrc.unit;
   else if (typeof obj.unit === "number" && Number.isFinite(obj.unit) && !obj.task) task.unit = obj.unit;
   if (typeof taskSrc.updated_at === "string") task.updated_at = taskSrc.updated_at;
+  if (taskSrc.last_orient && typeof taskSrc.last_orient === "object" && !Array.isArray(taskSrc.last_orient)) {
+    const raw = taskSrc.last_orient as Record<string, unknown>;
+    if (typeof raw.decision === "string" && raw.decision.trim()) {
+      task.last_orient = {
+        decision: clip(raw.decision, 24),
+        ...(typeof raw.reason === "string" && raw.reason.trim() ? { reason: clip(raw.reason, 200) } : {}),
+        ...(typeof raw.proposal_id === "string" && raw.proposal_id.trim() ? { proposal_id: clip(raw.proposal_id, 64) } : {}),
+        ...(typeof raw.probe_tool === "string" && raw.probe_tool.trim() ? { probe_tool: clip(raw.probe_tool, 60) } : {}),
+        ...(typeof raw.unit === "number" && Number.isFinite(raw.unit) ? { unit: Math.floor(raw.unit) } : {}),
+        ...(typeof raw.at === "string" ? { at: raw.at } : {}),
+      };
+    }
+  }
   if (Object.keys(task).length) state.task = task;
 
   const adapt: TaskStateAdaptLayer = {};
@@ -257,6 +281,19 @@ export function normalizeTaskStatePatch(raw: Record<string, unknown>): TaskState
   if (best) patch.best = best;
   const lastReceipt = normalizeLastReceipt(raw.last_receipt);
   if (lastReceipt) patch.last_receipt = lastReceipt;
+  if (raw.last_orient && typeof raw.last_orient === "object" && !Array.isArray(raw.last_orient)) {
+    const orient = raw.last_orient as Record<string, unknown>;
+    if (typeof orient.decision === "string" && orient.decision.trim()) {
+      patch.last_orient = {
+        decision: clip(orient.decision, 24),
+        ...(typeof orient.reason === "string" && orient.reason.trim() ? { reason: clip(orient.reason, 200) } : {}),
+        ...(typeof orient.proposal_id === "string" && orient.proposal_id.trim() ? { proposal_id: clip(orient.proposal_id, 64) } : {}),
+        ...(typeof orient.probe_tool === "string" && orient.probe_tool.trim() ? { probe_tool: clip(orient.probe_tool, 60) } : {}),
+        ...(typeof orient.unit === "number" && Number.isFinite(orient.unit) ? { unit: Math.floor(orient.unit) } : {}),
+        ...(typeof orient.at === "string" ? { at: orient.at } : {}),
+      };
+    }
+  }
   return patch;
 }
 
@@ -303,6 +340,7 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
       else task.active_proposal = accepted.active_proposal;
     }
     if (accepted.stale_after_unit !== undefined) task.stale_after_unit = accepted.stale_after_unit;
+    if (accepted.last_orient !== undefined) task.last_orient = { ...accepted.last_orient };
     if (typeof unit === "number" && unit > 0) task.unit = unit;
     task.updated_at = now;
     next.task = task;
@@ -338,6 +376,7 @@ export function taskStateView(state: TaskState): TaskStateView {
   if (task.active_proposal !== undefined) view.active_proposal = task.active_proposal;
   if (task.stale_after_unit !== undefined) view.stale_after_unit = task.stale_after_unit;
   if (task.unit !== undefined) view.task_unit = task.unit;
+  if (task.last_orient !== undefined) view.last_orient = { ...task.last_orient };
   if (task.updated_at !== undefined) view.task_updated_at = task.updated_at;
   const adapt = state.adapt ?? {};
   if (adapt.bottlenecks !== undefined) view.bottlenecks = adapt.bottlenecks.map(item => ({ ...item }));
@@ -576,4 +615,93 @@ export function summarizeProposalFunnel(
       ...(item.reason ? { reason: item.reason } : {}),
     })),
   };
+}
+
+export type OrientTrigger = "pending_proposal" | "active_experiment" | "stale_state" | "no_progress_signal";
+
+export function orientTriggers(
+  state: TaskState,
+  proposals: TaskProposal[],
+  opts: { currentUnit?: number; signalSummary?: Record<string, unknown>; activeExperiment?: boolean } = {},
+): OrientTrigger[] {
+  const triggers: OrientTrigger[] = [];
+  if (proposals.some(item => item.status === "proposed" || item.status === "deferred")) triggers.push("pending_proposal");
+  if (proposals.some(item => item.status === "accepted") || opts.activeExperiment) triggers.push("active_experiment");
+  const view = taskStateView(state);
+  const taskUnit = view.task_unit ?? view.unit;
+  if (typeof view.stale_after_unit === "number" && typeof taskUnit === "number"
+    && opts.currentUnit !== undefined && opts.currentUnit - taskUnit >= view.stale_after_unit) triggers.push("stale_state");
+  const summary = opts.signalSummary ?? {};
+  const noProgress = typeof summary.no_progress_streak === "number" && summary.no_progress_streak > 0;
+  const duplicates = typeof summary.duplicates_recent === "number" && summary.duplicates_recent > 0;
+  const plateau = summary.plateau_active === true;
+  if (noProgress || duplicates || plateau) triggers.push("no_progress_signal");
+  return triggers;
+}
+
+export type BriefComponent = {
+  ref: string;
+  call: string;
+  purpose: string;
+  status?: string;
+};
+
+/** One bounded Decision Brief for TASK's user-side input at a triggered unit boundary. */
+export function renderDecisionBrief(input: {
+  triggers: OrientTrigger[];
+  signalSummary?: Record<string, unknown>;
+  state: TaskState;
+  proposals: TaskProposal[];
+  activeExperiment?: ActiveExperimentView;
+  recentOrient?: TaskOrientRecord;
+  components?: BriefComponent[];
+  charLimit?: number;
+}): string {
+  const lines: string[] = [];
+  const { state, proposals } = input;
+  const view = taskStateView(state);
+  const briefKeys = ["best", "last", "delta_vs_parent", "no_progress_streak", "small_positive_gain_streak",
+    "plateau", "duplicates_recent", "invalids_recent", "local_ok_official_failed", "recent_scores"];
+  const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
+  const pending = proposals.filter(item => item.status === "proposed" || item.status === "deferred");
+  const accepted = proposals.filter(item => item.status === "accepted");
+  lines.push(`[Decision Brief] triggers=${input.triggers.join(",")}`);
+  lines.push("(decision-point view of the same state as [Shared Task State]; orientation is optional — continue, accept, reject, defer, or probe are all valid. Use orient_next_step to record a decision, or just act.)");
+  if (facts.length) lines.push(`objective facts: ${facts.join("; ")}`.slice(0, 500));
+  const commitment: string[] = [];
+  if (view.hypothesis) commitment.push(`hypothesis: ${clip(view.hypothesis, 180)}`);
+  if (view.next_step) commitment.push(`next_step: ${clip(view.next_step, 180)}`);
+  if (view.working_set?.length) commitment.push(`working_set: ${view.working_set.join(", ")}`);
+  if (view.active_proposal) commitment.push(`active_proposal: ${view.active_proposal}`);
+  lines.push(`TASK commitment: ${commitment.length ? commitment.join("; ") : "(none recorded)"}`);
+  const adaptLines: string[] = [];
+  for (const item of (view.bottlenecks ?? []).slice(0, 2)) {
+    adaptLines.push(`bottleneck${item.id ? ` ${item.id}` : ""}: ${clip(item.statement, 140)}${item.confidence ? ` [${item.confidence}]` : ""}${item.evidence_refs?.length ? ` (${item.evidence_refs.join(",")})` : ""}`);
+  }
+  for (const item of (view.observations ?? []).slice(-2)) adaptLines.push(`observation: ${clip(item, 120)}`);
+  if (adaptLines.length) lines.push(`ADAPT view: ${adaptLines.join("; ")}`.slice(0, 500));
+  if (input.activeExperiment) {
+    const exp = input.activeExperiment;
+    const attempt = (typeof exp.age === "number" ? exp.age : 0) + 1;
+    lines.push(`current experiment: ${exp.id} (proposal ${exp.proposal_id ?? "?"}, attempt ${attempt}/${exp.ttl ?? "?"}) — ${clip(exp.test, 160)}; hypothesis: ${clip(exp.hypothesis, 120)}; expected: ${clip(exp.expected, 100)}${exp.falsifier ? `; falsifier: ${clip(exp.falsifier, 80)}` : ""}; the next submission is linked to this experiment`);
+  }
+  for (const proposal of pending.slice(-2)) {
+    lines.push(`pending proposal ${proposal.id} [${proposal.status}]${proposal.recommended_components?.length ? ` recommended_components: ${proposal.recommended_components.join(", ")}` : ""}: hypothesis: ${clip(proposal.hypothesis, 120)}; test: ${clip(proposal.test, 140)}; expected: ${clip(proposal.expected, 100)}${proposal.falsifier ? `; falsifier: ${clip(proposal.falsifier, 80)}` : ""}`);
+    lines.push(`  decide with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...) or orient_next_step(decision=...)`);
+  }
+  for (const proposal of accepted.slice(-2)) {
+    lines.push(`accepted proposal ${proposal.id}: ${clip(proposal.test, 140)} (awaiting its linked submission receipt)`);
+  }
+  if (input.components?.length) {
+    lines.push("relevant resources:");
+    for (const component of input.components.slice(0, 6)) {
+      lines.push(`- ${component.ref}${component.status && component.status !== "active" ? ` [${component.status}]` : ""} — ${clip(component.purpose, 90)}; call: ${clip(component.call, 120)}`);
+    }
+  }
+  if (input.recentOrient) {
+    lines.push(`last orient decision: ${input.recentOrient.decision}${input.recentOrient.reason ? ` — ${clip(input.recentOrient.reason, 100)}` : ""}${input.recentOrient.proposal_id ? ` (proposal ${input.recentOrient.proposal_id})` : ""}${input.recentOrient.unit !== undefined ? ` at unit ${input.recentOrient.unit}` : ""}`);
+  }
+  const text = lines.join("\n");
+  const limit = input.charLimit ?? 1400;
+  return text.length <= limit ? text : `${text.slice(0, Math.max(0, limit - 3))}...`;
 }

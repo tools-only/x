@@ -3319,6 +3319,9 @@ test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors 
   assert.equal((hooks.get("tool_call")({ toolName: "write", input: { path: targetFile } })).block, true);
   assert.equal((hooks.get("tool_call")({ toolName: "edit", input: { path: targetFile } })).block, true);
   assert.equal((hooks.get("tool_call")({ toolName: "submit_candidate", input: {} })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "respond_proposal", input: { id: "prop@1", decision: "accept" } })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "orient_next_step", input: { decision: "continue", reason: "x" } })).block, true);
+  assert.ok(!activeTools.includes("orient_next_step"));
 
   // ADAPT keeps read/reflect tools but removes general shell/codemode/job execution.
   assert.equal((hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } })).block, true);
@@ -3887,4 +3890,297 @@ test("Proposal expiry via unrelated receipt and reject clears active experiment"
   assert.ok(dossier.proposal_funnel.responded.some((item: any) => item.decision === "accepted"));
   assert.ok(dossier.proposal_funnel.responded.some((item: any) => item.decision === "rejected"));
   assert.ok(Array.isArray(dossier.recent_state_updates) && dossier.recent_state_updates.length > 0);
+});
+
+test("Orient Decision Brief appears in TASK user input only when triggered and works with continue, defer, reject", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-orient-brief-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress", "duplicate", "improved"], minNoProgressStreak: 1,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const publishHelper = await host.tools.get("reflect_component").execute("pub-helper", {
+    op: "define", kind: "tool", name: "helper_tool",
+    body: "def helper_tool(args):\n    return {'ok': True}\n", summary: "helper for the hypothesis",
+  });
+  assert.equal(Boolean(publishHelper.isError), false, JSON.stringify(publishHelper));
+  const publishOther = await host.tools.get("reflect_component").execute("pub-other", {
+    op: "define", kind: "tool", name: "unrelated_tool",
+    body: "def unrelated_tool(args):\n    return {'ok': False}\n", summary: "unrelated helper",
+  });
+  assert.equal(Boolean(publishOther.isError), false, JSON.stringify(publishOther));
+
+  writeInput(root, 1, { prompt: "optimize" });
+  await host.commands.get("_cognitive_sync").handler("1");
+  const s1 = await host.tools.get("submit_candidate").execute("s1", { action: { answer: "a" } });
+  assert.equal(Boolean(s1.isError), false, JSON.stringify(s1));
+  writeReceipt(root, 2, { action_id: s1.details.action_id, status: "executed", valid: true, improved: true, score: 1.0, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("2");
+
+  // No proposal / no no-progress / no active experiment / no stale state -> no Decision Brief.
+  const quiet = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.equal(quiet.message, undefined, "no trigger must not emit a Decision Brief");
+  assert.match(quiet.systemPrompt, /\[Shared Task State\]/);
+  assert.doesNotMatch(quiet.systemPrompt, /\[Decision Brief\]/);
+
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+      { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+        decision: "no_change", note: "proposal for TASK",
+        next_experiment: { hypothesis: "try helper_tool on the bottleneck", test: "apply helper_tool and compare",
+          expected: "score improves", falsifier: "no gain after one attempt", ttl: 4,
+          recommended_components: ["tool/helper_tool@v1"] },
+      } },
+    ] }) }) },
+  });
+
+  const briefed = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(briefed.message, "pending proposal must emit a Decision Brief into TASK's user-side input");
+  assert.equal(briefed.message.customType, "decision_brief");
+  assert.equal(briefed.message.display, false);
+  const brief = String(briefed.message.content);
+  assert.match(brief, /^\[Decision Brief\] triggers=pending_proposal$/m);
+  assert.match(brief, /decision-point view of the same state as \[Shared Task State\]/);
+  assert.match(brief, /objective facts: best=1; last=1;/);
+  assert.match(brief, /TASK commitment: \(none recorded\)/);
+  assert.match(brief, /pending proposal prop@2 \[proposed\] recommended_components: tool\/helper_tool@v1: hypothesis: try helper_tool on the bottleneck; test: apply helper_tool and compare; expected: score improves; falsifier: no gain after one attempt/);
+  assert.match(brief, /respond_proposal\(id="prop@2"/);
+  assert.match(brief, /relevant resources:\n- tool\/helper_tool@v1 \[probation\] — helper for the hypothesis; call: call helper_tool/);
+  assert.doesNotMatch(brief, /unrelated_tool/, "Brief surfaces only relevant resources, not the full component index");
+  assert.doesNotMatch(brief, /Callable\/on-demand components/);
+  assert.ok(brief.length <= 1400, `Brief must stay bounded, got ${brief.length}`);
+  assert.doesNotMatch(briefed.systemPrompt, /\[Decision Brief\]/, "Brief belongs in user-side input, not the system prompt");
+
+  // The same state at the same snapshot is not emitted again.
+  const repeat = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.equal(repeat.message, undefined, "unchanged Brief must not be re-emitted within the same snapshot");
+
+  // continue: valid, recorded in process evidence and TASK state; the Brief shows the last decision.
+  const missingReason = await host.tools.get("orient_next_step").execute("bad", { decision: "continue", reason: " " });
+  assert.equal(Boolean(missingReason.isError), true);
+  const cont = await host.tools.get("orient_next_step").execute("o-cont", { decision: "continue", reason: "keep measuring the current line first" });
+  assert.equal(Boolean(cont.isError), false, JSON.stringify(cont));
+  const contPayload = JSON.parse(cont.content[0].text);
+  assert.equal(contPayload.ok, true);
+  assert.equal(contPayload.decision, "continue");
+  const proposalLatest = () => readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).filter((item: any) => item.id === "prop@2").at(-1);
+  assert.equal(proposalLatest().status, "proposed", "continue must not change the proposal");
+  const stateAfterContinue = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfterContinue.task.last_orient.decision, "continue");
+  assert.equal(stateAfterContinue.task.last_orient.reason, "keep measuring the current line first");
+  assert.equal(stateAfterContinue.task.next_step, "keep measuring the current line first");
+  const afterContinue = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(afterContinue.message);
+  assert.match(String(afterContinue.message.content), /last orient decision: continue — keep measuring the current line first/);
+  assert.match(String(afterContinue.message.content), /next_step: keep measuring the current line first/);
+
+  // defer: valid, keeps the proposal visible with its new status.
+  const deferred = await host.tools.get("orient_next_step").execute("o-defer", { decision: "defer", reason: "finish the current comparison first" });
+  assert.equal(Boolean(deferred.isError), false, JSON.stringify(deferred));
+  const deferredPayload = JSON.parse(deferred.content[0].text);
+  assert.equal(deferredPayload.proposal_id, "prop@2");
+  assert.equal(deferredPayload.proposal_status, "deferred");
+  assert.equal(proposalLatest().status, "deferred");
+  const afterDefer = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(afterDefer.message);
+  assert.match(String(afterDefer.message.content), /pending proposal prop@2 \[deferred\]/);
+  assert.match(String(afterDefer.message.content), /last orient decision: defer — finish the current comparison first \(proposal prop@2\)/);
+
+  // reject: valid outcome; nothing pending remains so no Brief is emitted afterwards.
+  const rejected = await host.tools.get("orient_next_step").execute("o-reject", { decision: "reject", reason: "not the bottleneck right now" });
+  assert.equal(Boolean(rejected.isError), false, JSON.stringify(rejected));
+  assert.equal(proposalLatest().status, "rejected");
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")), "reject must not activate an experiment");
+  const afterReject = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.equal(afterReject.message, undefined);
+
+  const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(proc.some(e => e.type === "orient_decision" && e.decision === "continue" && e.reason === "keep measuring the current line first" && e.actor === "task"));
+  assert.ok(proc.some(e => e.type === "orient_decision" && e.decision === "defer" && e.proposal_id === "prop@2"));
+  assert.ok(proc.some(e => e.type === "orient_decision" && e.decision === "reject" && e.proposal_id === "prop@2" && e.reason === "not the bottleneck right now"));
+  assert.ok(proc.some(e => e.type === "decision_brief_shown" && Array.isArray(e.triggers) && e.triggers.includes("pending_proposal")));
+  assert.ok(proc.some(e => e.type === "proposal_responded" && e.id === "prop@2" && e.decision === "rejected"));
+});
+
+test("Orient accept activates the linked experiment and surfaces the recommended component; submit stays valid without accepting", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-orient-accept-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress", "duplicate", "improved"], minNoProgressStreak: 1,
+      noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 6 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  const published = await host.tools.get("reflect_component").execute("pub-helper", {
+    op: "define", kind: "tool", name: "helper_tool",
+    body: "def helper_tool(args):\n    return {'ok': True}\n", summary: "helper for the hypothesis",
+  });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  const settleUnit = async (inSeq: number, answer: string, score: number, extra: Record<string, unknown> = {}) => {
+    writeInput(root, inSeq, { prompt: "optimize" });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq));
+    const sub = await host.tools.get("submit_candidate").execute(`s${inSeq}`, { action: { answer } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    writeReceipt(root, inSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      score, episode_complete: true, run_complete: false, ...extra });
+    await host.commands.get("_cognitive_sync").handler(String(inSeq + 1));
+    return sub;
+  };
+  const proposalLatest = (id: string) => readFileSync(join(root, "proposals.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).filter((item: any) => item.id === id).at(-1);
+  const procEvents = () => readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+
+  await settleUnit(1, "a", 1.0, { improved: true });
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+      { type: "toolCall", id: "fin", name: "finish_evolution", arguments: {
+        decision: "no_change", note: "proposal",
+        next_experiment: { hypothesis: "helper_tool unlocks the bottleneck", test: "call helper_tool in the candidate",
+          expected: "score improves", ttl: 3, recommended_components: ["tool/helper_tool@v1"] },
+      } },
+    ] }) }) },
+  });
+  assert.equal(proposalLatest("prop@2").status, "proposed");
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")));
+
+  // Non-forcing: a normal unit can still submit without accepting; the proposal stays pending and unanswered.
+  const unlinked = await settleUnit(3, "b", 1.0);
+  assert.equal(proposalLatest("prop@2").status, "proposed", "submit without accepting must not settle the proposal");
+  assert.equal(proposalLatest("prop@2").age, 1);
+  assert.equal(proposalLatest("prop@2").linked_submissions, undefined);
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")));
+  assert.ok(!procEvents().some(e => e.type === "proposal_evaluated" && e.proposal_id === "prop@2"));
+  assert.ok(!procEvents().some(e => e.type === "proposal_linked_submission" && e.action_id === unlinked.details.action_id));
+  const stillPending = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(stillPending.message);
+  assert.match(String(stillPending.message.content), /pending proposal prop@2 \[proposed\]/);
+  assert.match(String(stillPending.message.content), /triggers=pending_proposal,no_progress_signal/);
+
+  // probe: a cheap recorded orientation decision, no experiment activation and no submission required.
+  const probed = await host.tools.get("orient_next_step").execute("o-probe", { decision: "probe", reason: "check the helper locally first", probe_tool: "python_probe" });
+  assert.equal(Boolean(probed.isError), false, JSON.stringify(probed));
+  const probePayload = JSON.parse(probed.content[0].text);
+  assert.equal(probePayload.decision, "probe");
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")));
+  assert.equal(proposalLatest("prop@2").status, "proposed");
+
+  // accept: active experiment binds to the proposal and the recommended component enters the working set.
+  const accepted = await host.tools.get("orient_next_step").execute("o-accept", { decision: "accept", reason: "worth one linked attempt" });
+  assert.equal(Boolean(accepted.isError), false, JSON.stringify(accepted));
+  const acceptPayload = JSON.parse(accepted.content[0].text);
+  assert.equal(acceptPayload.proposal_id, "prop@2");
+  assert.equal(acceptPayload.experiment_id, "exp@2");
+  assert.equal(acceptPayload.active, true);
+  assert.equal(acceptPayload.proposal_status, "accepted");
+  const pin = JSON.parse(readFileSync(join(root, "pinned-experiment.json"), "utf8"));
+  assert.equal(pin.id, "exp@2");
+  assert.equal(pin.proposal_id, "prop@2");
+  assert.equal(pin.ttl, 3);
+  const stateAfterAccept = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfterAccept.task.active_proposal, "prop@2");
+  assert.ok(stateAfterAccept.task.working_set.includes("tool/helper_tool@v1"));
+  assert.equal(stateAfterAccept.task.last_orient.decision, "accept");
+
+  // Accepted proposal is now TASK's commitment in the decision-point Brief and alongside the task query.
+  const acceptedStart = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(acceptedStart.message);
+  const acceptedBrief = String(acceptedStart.message.content);
+  assert.match(acceptedBrief, /^\[Decision Brief\] triggers=active_experiment/m);
+  assert.match(acceptedBrief, /TASK commitment: working_set: tool\/helper_tool@v1; active_proposal: prop@2/);
+  assert.match(acceptedBrief, /current experiment: exp@2 \(proposal prop@2, attempt 1\/3\)/);
+  assert.match(acceptedBrief, /accepted proposal prop@2:/);
+  assert.match(acceptedBrief, /relevant resources:\n- tool\/helper_tool@v1 \[probation\]/);
+  assert.match(acceptedBrief, /last orient decision: accept — worth one linked attempt \(proposal prop@2\)/);
+  assert.match(acceptedStart.systemPrompt, /active_experiment: exp@2 \(proposal prop@2, attempt 1\/3\)/);
+
+  // The next submit is mechanically linked; only its settled receipt evaluates the proposal.
+  const linked = await settleUnit(5, "c", 1.5, { improved: true });
+  assert.equal(linked.details.proposal_id, "prop@2");
+  const linkedProposal = proposalLatest("prop@2");
+  assert.equal(linkedProposal.status, "evaluated");
+  assert.equal(linkedProposal.outcome, "improved");
+  assert.equal(linkedProposal.hypothesis_status, "unverified");
+  assert.ok(linkedProposal.linked_submissions.some((item: any) => item.action_id === linked.details.action_id));
+  assert.ok(!existsSync(join(root, "pinned-experiment.json")));
+  const stateAfter = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+  assert.equal(stateAfter.task.active_proposal, undefined);
+  const afterSettle = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.equal(afterSettle.message, undefined, "a settled experiment with progress leaves no open orientation trigger");
+
+  // ADAPT's next dossier sees the orient decisions, probe usage, funnel and TASK commitment via process evidence.
+  let dossierText = "";
+  await host.commands.get("_cognitive_adapt").handler("", {
+    model: { id: "m", provider: "p" },
+    modelRegistry: { streamSimple: (_m: any, req: any) => {
+      const raw = req.messages?.[0]?.content?.[0]?.text ?? req.messages?.[0]?.content;
+      dossierText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+        { type: "toolCall", id: "fin2", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+      ] }) };
+    } },
+  });
+  const dossier = JSON.parse(dossierText);
+  assert.ok(Array.isArray(dossier.orient_decisions));
+  assert.ok(dossier.orient_decisions.some((item: any) => item.decision === "probe" && item.probe_tool === "python_probe"));
+  assert.ok(dossier.orient_decisions.some((item: any) => item.decision === "accept" && item.proposal_id === "prop@2" && item.experiment_id === "exp@2"));
+  assert.ok(dossier.probe_usage && dossier.probe_usage.count >= 1);
+  assert.ok(dossier.probe_usage.recent.some((item: any) => item.via === "orient_next_step" && item.tool === "python_probe"));
+  assert.equal(dossier.task_state.last_orient.decision, "accept");
+  assert.ok(dossier.proposal_funnel.evaluated.some((item: any) => item.id === "prop@2" && item.outcome === "improved" && item.hypothesis_status === "unverified"));
+});
+
+test("Orient triggers on stale TASK state and no-progress signals; no-progress streak shows in objective facts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-orient-stale-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  let unitNow = 1;
+  const host = makeHost({
+    root, workspaceRoot, evolutionEnabled: false,
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: unitNow, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: unitNow, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId: unitNow, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }),
+    },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+  writeInput(root, 1, { prompt: "optimize" });
+  await host.commands.get("_cognitive_sync").handler("1");
+  const updated = await host.tools.get("update_task_state").execute("t1", {
+    hypothesis: "current hypothesis", next_step: "compare the two candidates", working_set: ["work/candidate.py"], stale_after_unit: 1,
+  });
+  assert.equal(Boolean(updated.isError), false, JSON.stringify(updated));
+  const first = await host.tools.get("submit_candidate").execute("s1", { action: { answer: "a" } });
+  writeReceipt(root, 2, { action_id: first.details.action_id, status: "executed", valid: true, improved: true, score: 2.0, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("2");
+  const fresh = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.equal(fresh.message, undefined, "fresh TASK state with progress has no trigger");
+
+  // Next unit: TASK state was last updated at unit 1 and stale_after_unit=1 -> stale_state trigger.
+  unitNow = 2;
+  writeInput(root, 3, { prompt: "optimize" });
+  await host.commands.get("_cognitive_sync").handler("3");
+  const stale = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(stale.message, "stale shared state must emit a Decision Brief");
+  const staleBrief = String(stale.message.content);
+  assert.match(staleBrief, /^\[Decision Brief\] triggers=stale_state$/m);
+  assert.match(staleBrief, /TASK commitment: hypothesis: current hypothesis; next_step: compare the two candidates; working_set: work\/candidate\.py/);
+  assert.match(staleBrief, /objective facts: best=2; last=2;/);
+
+  const second = await host.tools.get("submit_candidate").execute("s2", { action: { answer: "b" } });
+  writeReceipt(root, 4, { action_id: second.details.action_id, status: "executed", valid: true, improved: false, score: 2.0, episode_complete: true, run_complete: false });
+  await host.commands.get("_cognitive_sync").handler("4");
+  const stalled = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+  assert.ok(stalled.message);
+  const stalledBrief = String(stalled.message.content);
+  assert.match(stalledBrief, /^\[Decision Brief\] triggers=stale_state,no_progress_signal$/m);
+  assert.match(stalledBrief, /objective facts: [^\n]*no_progress_streak=1/);
+  assert.match(stalledBrief, /objective facts: [^\n]*invalids_recent=0/);
+  assert.match(stalledBrief, /objective facts: [^\n]*duplicates_recent=0/);
 });

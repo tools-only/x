@@ -29,8 +29,8 @@ import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
 import {
-  activeProposals, appendProposal, filterTaskStatePatch, mergeTaskState, normalizeTaskStatePatch, readProposals,
-  readTaskState, renderSharedTaskStateBlock, summarizeProposalFunnel, taskStateView,
+  activeProposals, appendProposal, filterTaskStatePatch, mergeTaskState, normalizeTaskStatePatch, orientTriggers,
+  readProposals, readTaskState, renderDecisionBrief, renderSharedTaskStateBlock, summarizeProposalFunnel, taskStateView,
   transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
 import {
@@ -398,6 +398,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const completedActions = new Map<string, { id: string; cycle: number; toolCallId: string; proposal_id?: string }>();
   /** Mechanical action_id -> accepted proposal id link set at submission time. */
   const actionProposalLinks = new Map<string, string>();
+  let lastBriefEmittedKey: string | undefined;
   const settledToolCalls = new Set<string>();
   let loop: CompiledLoopGraph | undefined;
   let loopComponentName: string | undefined;
@@ -2140,6 +2141,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       signalSummary: opts.includeSignals === false ? undefined : signals,
     });
   };
+  const recordOrientDecision = (
+    args: Record<string, any>,
+    opts: { proposalId?: string; experimentId?: string; proposalStatus?: string },
+  ) => {
+    const decision = String(args?.decision ?? "").trim().toLowerCase();
+    const reason = typeof args?.reason === "string" ? args.reason.trim().slice(0, 240) : "";
+    const at = new Date().toISOString();
+    const unit = currentUnitNumber();
+    recordProcess({
+      type: "orient_decision",
+      actor: "task",
+      decision,
+      reason,
+      ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
+      ...(opts.experimentId ? { experiment_id: opts.experimentId } : {}),
+      ...(args?.probe_tool ? { probe_tool: String(args.probe_tool).slice(0, 60) } : {}),
+    });
+    recordTaskStateFromTask({
+      last_orient: {
+        decision, reason, at,
+        ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
+        ...(args?.probe_tool ? { probe_tool: String(args.probe_tool).slice(0, 60) } : {}),
+        ...(unit !== undefined ? { unit } : {}),
+      },
+      ...(decision === "continue" && reason ? { next_step: reason } : {}),
+    }, "task", { evidence_refs: opts.proposalId ? [`proposal:${opts.proposalId}`] : [] });
+    return {
+      ok: true,
+      decision,
+      reason,
+      ...(opts.proposalId ? { proposal_id: opts.proposalId } : {}),
+      ...(opts.experimentId ? { experiment_id: opts.experimentId, active: true } : {}),
+      ...(opts.proposalStatus ? { proposal_status: opts.proposalStatus } : {}),
+    };
+  };
+  const decisionBriefComponents = (proposals: TaskProposal[], workingSet: string[] = []) => {
+    const relevantProposals = proposals.filter(item => activeProposalStatuses.has(item.status));
+    const recommended = [...relevantProposals.flatMap(item => item.recommended_components ?? []), ...workingSet];
+    const names = new Set(recommended.map(ref => String(ref).replace(/@v\d+$/, "")));
+    const activeItems = components.list().filter(item => eligible(item)
+      && ["tool", "skill", "subagent", "orchestration"].includes(item.kind));
+    const relevant = activeItems.filter(item => names.has(`${item.kind}/${item.name}`));
+    return relevant.slice(0, 4).map(item => {
+      const role = roleOf(item);
+      const call = item.kind === "tool" ? `call ${item.name}${role === "library" || role === "probe" ? " (python import)" : ""}`
+        : item.kind === "skill" ? `read_component(kind="skill", name="${item.name}")`
+          : item.kind === "subagent" ? `consult(name="${item.name}", question=...)`
+            : "active orchestration control";
+      return { ref: `${item.kind}/${item.name}@v${item.version}`, call, purpose: item.summary ?? "", ...(item.status ? { status: item.status } : {}) };
+    });
+  };
   const respondToProposal = (args: Record<string, any>, actor: "task" = "task") => {
     const id = String(args.id ?? "").trim();
     const decision = String(args.decision ?? "").trim().toLowerCase();
@@ -2577,13 +2629,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const funnel = summarizeProposalFunnel(readProposalsSafe(), processEvents);
         const orient = processEvents.filter(event => event.type === "orient_decision").slice(-6)
           .map(event => ({ sequence: event.sequence, actor: event.actor, decision: event.decision,
-            reason: event.reason ? String(event.reason).slice(0, 120) : undefined, proposal_id: event.proposal_id }));
-        const probes = processEvents.filter(event => event.type === "probe" && event.actor !== "adapt").slice(-4)
-          .map(event => ({ sequence: event.sequence, tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
+            reason: event.reason ? String(event.reason).slice(0, 120) : undefined, proposal_id: event.proposal_id, experiment_id: event.experiment_id, probe_tool: event.probe_tool }));
+        const probeEvents = processEvents.filter(event => event.type === "probe" && event.actor !== "adapt")
+          .map(event => ({ sequence: event.sequence, via: "probe", tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
+        const orientProbes = processEvents.filter(event => event.type === "orient_decision" && event.decision === "probe")
+          .map(event => ({ sequence: event.sequence, via: "orient_next_step", tool: event.probe_tool, reason: event.reason ? String(event.reason).slice(0, 80) : undefined }));
+        const probes = [...probeEvents, ...orientProbes].sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)).slice(-4);
         return {
           proposal_funnel: funnel,
           ...(orient.length ? { orient_decisions: orient } : {}),
-          ...(probes.length ? { probe_usage: { count: processEvents.filter(event => event.type === "probe" && event.actor !== "adapt").length, recent: probes } } : {}),
+          ...(probes.length ? { probe_usage: { count: probeEvents.length + orientProbes.length, recent: probes } } : {}),
         };
       })(),
       recent_state_updates: processEvents
@@ -4745,6 +4800,44 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return result(String(error), true); }
     },
   });
+  pi.registerTool({
+    name: "orient_next_step",
+    label: "orient_next_step",
+    executionMode: "sequential",
+    description: "TASK's optional unit-boundary orientation decision when a Decision Brief is present (pending proposal, active experiment, stale state, or no-progress/duplicate/plateau signals). Choose continue (short reason), accept/reject/defer a proposal, or probe (read-only/local check before a formal submit). Never required on normal units; a plain submit remains valid.",
+    parameters: Type.Object({
+      decision: Type.Union([Type.Literal("continue"), Type.Literal("accept"), Type.Literal("reject"), Type.Literal("defer"), Type.Literal("probe")]),
+      proposal_id: Type.Optional(Type.String()),
+      reason: Type.String(),
+      probe_tool: Type.Optional(Type.String()),
+    }),
+    async execute(_id, args) {
+      try {
+        if (isAdaptActive()) return result("orient_next_step is a TASK-side decision; ADAPT cannot orient TASK's next action", true);
+        const decision = String(args?.decision ?? "").trim().toLowerCase();
+        const reason = typeof args?.reason === "string" ? args.reason.trim() : "";
+        if (!["continue", "accept", "reject", "defer", "probe"].includes(decision)) {
+          return result("decision must be continue, accept, reject, defer, or probe", true);
+        }
+        if (!reason) return result("reason is required", true);
+        let proposalId = typeof args?.proposal_id === "string" && args.proposal_id.trim() ? args.proposal_id.trim() : undefined;
+        if (decision === "accept" || decision === "reject" || decision === "defer") {
+          if (!proposalId) {
+            proposalId = activeProposals(readProposalsSafe())
+              .filter(item => item.status === "proposed" || item.status === "deferred").at(-1)?.id;
+          }
+          if (!proposalId) return result("proposal_id is required (no pending proposal exists)", true);
+          const response = respondToProposal({ id: proposalId, decision, reason }, "task");
+          return result(recordOrientDecision(args, {
+            proposalId,
+            ...(decision === "accept" ? { experimentId: pinIdForProposal(proposalId) } : {}),
+            proposalStatus: response?.status,
+          }));
+        }
+        return result(recordOrientDecision(args, proposalId ? { proposalId } : {}));
+      } catch (error) { return result(String(error), true); }
+    },
+  });
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
     description: "Ask the selected model for a clean-context independent review of a question about your candidate or approach. `name` is optional (omit for a one-off consult); pass `readonly_verify=true` so the reviewer can read workspace files and run read-only `python_probe` checks, returning a conclusion plus probe_ref without polluting the main context.",
     parameters: Type.Object({
@@ -4961,7 +5054,43 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    return { systemPrompt: `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${sharedStateBlock ? `\n${sharedStateBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}` };
+    const briefState = readTaskStateSafe();
+    const briefProposals = readProposalsSafe();
+    const briefSignals = readTaskSignals();
+    const briefTriggers = orientTriggers(briefState, briefProposals, {
+      currentUnit: currentUnitNumber(),
+      signalSummary: briefSignals,
+      activeExperiment: Boolean(activeExperimentView()),
+    });
+    const decisionBrief = briefTriggers.length > 0
+      ? renderDecisionBrief({
+        triggers: briefTriggers,
+        signalSummary: briefSignals,
+        state: briefState,
+        proposals: briefProposals,
+        activeExperiment: activeExperimentView(),
+        recentOrient: taskStateView(briefState).last_orient,
+        components: decisionBriefComponents(briefProposals, taskStateView(briefState).working_set ?? []),
+      })
+      : "";
+    const briefKey = decisionBrief
+      ? createHash("sha256").update(`${syncedSequence}:${decisionBrief}`).digest("hex").slice(0, 16)
+      : undefined;
+    const freshBrief = Boolean(decisionBrief && briefKey && briefKey !== lastBriefEmittedKey);
+    if (freshBrief) {
+      lastBriefEmittedKey = briefKey;
+      recordProcess({
+        type: "decision_brief_shown",
+        triggers: briefTriggers,
+        chars: decisionBrief.length,
+        active_experiment: Boolean(activeExperimentView()),
+        proposals: activeProposals(briefProposals).map(item => `${item.id}:${item.status}`),
+      });
+    }
+    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${backgroundJobsBlock ? `\n${backgroundJobsBlock}` : ""}${sharedStateBlock ? `\n${sharedStateBlock}` : ""}${experimentStateBlock ? `\n${experimentStateBlock}` : ""}${workflowPlanBlock ? `\n${workflowPlanBlock}` : ""}\n${episodes.render()}\n${system.continuity.render(stateCap)}\n${renderWorldState(ws, stateCap)}\n${renderDiagnosticSummary(system.diagnostics())}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}`;
+    return freshBrief
+      ? { systemPrompt, message: { customType: "decision_brief", content: decisionBrief, display: false } }
+      : { systemPrompt };
   });
   const foldIntraEpisodeToolResults = (inputMessages: any[]) => {
     const toolIndices: number[] = [];

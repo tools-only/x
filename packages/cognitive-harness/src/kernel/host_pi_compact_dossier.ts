@@ -568,14 +568,18 @@ export function buildCompactDossier(input: Record<string, any>): string {
           decision: event.decision,
           reason: clip(event.reason, 120),
           proposal_id: event.proposal_id,
+          experiment_id: event.experiment_id,
           probe_tool: event.probe_tool,
         }));
-      const probes = events.filter(event => event.type === "probe" && event.actor !== "adapt").slice(-4)
-        .map(event => omitEmpty({ sequence: event.sequence, tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
-      if (!orient.length && !probes.length) return {};
+      const probes = events.filter(event => event.type === "probe" && event.actor !== "adapt")
+        .map(event => omitEmpty({ sequence: event.sequence, via: "probe", tool: event.tool, exit_code: event.exit_code, timed_out: event.timed_out }));
+      const orientProbes = events.filter(event => event.type === "orient_decision" && event.decision === "probe")
+        .map(event => omitEmpty({ sequence: event.sequence, via: "orient_next_step", tool: event.probe_tool, reason: clip(event.reason, 80) }));
+      const allProbes = [...probes, ...orientProbes].sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)).slice(-4);
+      if (!orient.length && !allProbes.length) return {};
       return {
         orient_decisions: orient.length ? orient : undefined,
-        probe_usage: probes.length ? { count: events.filter(event => event.type === "probe" && event.actor !== "adapt").length, recent: probes } : undefined,
+        probe_usage: allProbes.length ? { count: probes.length + orientProbes.length, recent: allProbes } : undefined,
       };
     })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
