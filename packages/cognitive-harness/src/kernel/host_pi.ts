@@ -2375,16 +2375,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return { basis: "local_probe", label: `local_probe${resolved.ref ? ` ${resolved.ref}` : ""}` };
   };
-  const taskStateBlock = (opts: { charLimit?: number; includeSignals?: boolean } = {}) => {
+  const readDecisionSnapshot = () => {
     const state = readTaskStateSafe();
     const proposals = readProposalsSafe();
     const signals = readTaskSignals();
-    return renderSharedTaskStateBlock(state, proposals, {
+    const activeExperiment = activeExperimentView();
+    const outcomeLines = experimentOutcomeLines(2);
+    return { state, proposals, signals, activeExperiment, outcomeLines };
+  };
+  type DecisionSnapshot = ReturnType<typeof readDecisionSnapshot>;
+  const taskStateBlock = (
+    snapshot: DecisionSnapshot = readDecisionSnapshot(),
+    opts: { charLimit?: number; includeSignals?: boolean } = {},
+  ) => {
+    return renderSharedTaskStateBlock(snapshot.state, snapshot.proposals, {
       currentUnit: currentUnitNumber(),
       charLimit: opts.charLimit,
-      activeExperiment: activeExperimentView(),
-      experimentOutcomeLines: experimentOutcomeLines(2),
-      signalSummary: opts.includeSignals === false ? undefined : signals,
+      activeExperiment: snapshot.activeExperiment,
+      experimentOutcomeLines: snapshot.outcomeLines,
+      signalSummary: opts.includeSignals === false ? undefined : snapshot.signals,
       resolveBasis: evidenceBasisFor,
       certificateStatus: certificateAssessment,
     });
@@ -5473,7 +5482,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const backgroundJobsBlock = jobManager
       ? formatBackgroundJobsBlock(jobManager.listSummaries(), jobManager.peekUnreadCompleted())
       : "";
-    const sharedStateBlock = taskStateBlock();
+    const decisionSnapshot = readDecisionSnapshot();
+    const sharedStateBlock = taskStateBlock(decisionSnapshot);
     const experimentStateBlock = (workspacePolicy?.experimentLedgerPath || workspacePolicy?.branchesDir || existsSync(resolve(root, "work", "experiment_ledger.jsonl")))
       ? renderExperimentStateCard({
         ledgerPath: workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl"),
@@ -5494,13 +5504,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const briefState = readTaskStateSafe();
-    const briefProposals = readProposalsSafe();
-    const briefSignals = readTaskSignals();
+    const briefState = decisionSnapshot.state;
+    const briefProposals = decisionSnapshot.proposals;
+    const briefSignals = decisionSnapshot.signals;
     const briefTriggers = orientTriggers(briefState, briefProposals, {
       currentUnit: currentUnitNumber(),
       signalSummary: briefSignals,
-      activeExperiment: Boolean(activeExperimentView()),
+      activeExperiment: Boolean(decisionSnapshot.activeExperiment),
     });
     const decisionBrief = briefTriggers.length > 0
       ? renderDecisionBrief({
@@ -5508,7 +5518,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         signalSummary: briefSignals,
         state: briefState,
         proposals: briefProposals,
-        activeExperiment: activeExperimentView(),
+        activeExperiment: decisionSnapshot.activeExperiment,
         recentOrient: taskStateView(briefState).last_orient,
         components: decisionBriefComponents(briefProposals, taskStateView(briefState).working_set ?? []),
         resolveBasis: evidenceBasisFor,
