@@ -873,7 +873,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let activeAdaptTurn: AdaptActiveTurn | undefined;
   const isAdaptActive = () => Boolean(evolutionController || activeAdaptTurn);
-  const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect"]);
+  const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect", "python_probe"]);
   const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool, "bash", "powershell", "codemode", "start_job", "wait_job", "get_job", "cancel_job"]);
   const ADAPT_ALLOWED_TOOLS = new Set([
     "read", "grep", "find", "ls", "read_component", "search_components", "reflect_component",
@@ -885,6 +885,57 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!Array.isArray(current)) return;
     const next = current.filter(name => !ADAPT_ONLY_TOOLS.has(name));
     if (next.length !== current.length) pi.setActiveTools(next);
+  };
+  let adaptProbeCount = 0;
+  const adaptProbeDir = resolve(root, "adapt_probes");
+  const runAdaptPythonProbe = async (boundarySequence: number, code: unknown) => {
+    if (!workspacePolicy || kernelEnabled()) return result("python_probe is unavailable in this configuration", true);
+    if (typeof code !== "string" || !code.trim()) return result("code is required", true);
+    mkdirSync(adaptProbeDir, { recursive: true });
+    const probeRef = resolve(adaptProbeDir, `${boundarySequence}-${++adaptProbeCount}.py`);
+    writeFileSync(probeRef, code, "utf8");
+    const protectedPaths = (workspacePolicy.protectedTargetFiles ?? []).map(p => resolve(p));
+    const snapshots = protectedPaths.map(path => {
+      if (!existsSync(path)) return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
+      try {
+        const bytes = readFileSync(path);
+        return { path, existed: true as const, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
+      } catch {
+        return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
+      }
+    });
+    try {
+      const out = await runNativePythonSubprocess(code, {
+        cwd: workspacePolicy.workspaceRoot ?? wsRoot ?? process.cwd(),
+        timeoutMs: Math.min(30_000, pythonTimeoutMs),
+        python: workspacePolicy.pythonCommand,
+      });
+      let tampered = false;
+      for (const snap of snapshots) {
+        const existsNow = existsSync(snap.path);
+        const shaNow = existsNow ? (() => { try { return createHash("sha256").update(readFileSync(snap.path)).digest("hex"); } catch { return ""; } })() : undefined;
+        if (snap.existed !== existsNow || snap.sha !== shaNow) {
+          tampered = true;
+          try {
+            if (snap.existed && snap.bytes !== undefined) {
+              try { chmodSync(snap.path, 0o644); } catch { /* ignore */ }
+              writeFileSync(snap.path, snap.bytes);
+            } else if (existsNow) {
+              unlinkSync(snap.path);
+            }
+          } catch { /* best effort revert */ }
+        }
+      }
+      if (tampered) {
+        recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
+        return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
+      }
+      recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+      return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
+        out.timed_out || out.exit_code !== 0);
+    } catch (error) {
+      return result(String(error), true);
+    }
   };
   type PolicyControls = NonNullable<EffectivePolicy["controls"]>;
   // Declarative orchestration bodies ("{...}" / key: value lines) may carry a `policy.controls`
@@ -3220,61 +3271,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } catch (error) { return result(String(error), true); }
         } },
     ];
-    let adaptProbeCount = 0;
-    const adaptProbeDir = resolve(root, "adapt_probes");
     const adaptProbeTool = workspacePolicy && !kernelEnabled()
       ? {
           name: "python_probe",
           description: `Run a short read-only Python probe (<= 30s) in a real subprocess to verify candidate L1 tool logic, run small local benchmarks/checks, or inspect workspace behavior without modifying target files.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
           parameters: Type.Object({ code: Type.String() }),
-          execute: async (args: Record<string, any>) => {
-            if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
-            mkdirSync(adaptProbeDir, { recursive: true });
-            const probeRef = resolve(adaptProbeDir, `${boundary.sequence}-${++adaptProbeCount}.py`);
-            writeFileSync(probeRef, args.code, "utf8");
-            const protectedPaths = (workspacePolicy.protectedTargetFiles ?? []).map(p => resolve(p));
-            const snapshots = protectedPaths.map(path => {
-              if (!existsSync(path)) return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
-              try {
-                const bytes = readFileSync(path);
-                return { path, existed: true as const, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
-              } catch {
-                return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
-              }
-            });
-            try {
-              const out = await runNativePythonSubprocess(args.code, {
-                cwd: workspacePolicy.workspaceRoot ?? wsRoot ?? process.cwd(),
-                timeoutMs: Math.min(30_000, pythonTimeoutMs),
-                python: workspacePolicy.pythonCommand,
-              });
-              let tampered = false;
-              for (const snap of snapshots) {
-                const existsNow = existsSync(snap.path);
-                const shaNow = existsNow ? (() => { try { return createHash("sha256").update(readFileSync(snap.path)).digest("hex"); } catch { return ""; } })() : undefined;
-                if (snap.existed !== existsNow || snap.sha !== shaNow) {
-                  tampered = true;
-                  try {
-                    if (snap.existed && snap.bytes !== undefined) {
-                      try { chmodSync(snap.path, 0o644); } catch { /* ignore */ }
-                      writeFileSync(snap.path, snap.bytes);
-                    } else if (existsNow) {
-                      unlinkSync(snap.path);
-                    }
-                  } catch { /* best effort revert */ }
-                }
-              }
-              if (tampered) {
-                recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
-                return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
-              }
-              recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
-              return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
-                out.timed_out || out.exit_code !== 0);
-            } catch (error) {
-              return result(String(error), true);
-            }
-          },
+          execute: async (args: Record<string, any>) => runAdaptPythonProbe(boundary.sequence, args?.code),
         }
       : undefined;
     const runOnePass = async (
@@ -4971,6 +4973,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           adaptSet.add("read_process_evidence");
           adaptSet.add("finish_evolution");
           if (kernelEnabled()) adaptSet.add("python_inspect");
+          if (workspacePolicy && !kernelEnabled()) adaptSet.add("python_probe");
           adaptSet.add("update_task_state");
           pi.setActiveTools([...adaptSet]);
         }
@@ -4992,6 +4995,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           trigger_signals: boundary.triggerSignals,
           prompt_message: passDossier,
         }));
+        try {
+          const parsedDossier = (() => { try { return JSON.parse(passDossier) as Record<string, any>; } catch { return null; } })();
+          writeFileSync(resolve(root, "adapt-requests.jsonl"), JSON.stringify({
+            boundary_sequence: boundary.sequence,
+            pass: 1,
+            reflect_track: singleTrack,
+            round: 1,
+            mode: "native_turn",
+            capture_scope: "native_turn adapt-begin dossier audit; reasoning omitted",
+            dossier_chars: passDossier.length,
+            sections_present: parsedDossier ? Object.keys(parsedDossier) : [],
+            omitted_sections: Array.isArray(parsedDossier?.omitted_sections) ? parsedDossier.omitted_sections : [],
+            l4_and_continuity_present: Boolean(parsedDossier?.l4_and_continuity),
+            evolution_policy: parsedDossier?.evolution_policy ?? null,
+            request: { messages: [{ role: "user", content: [{ type: "text", text: passDossier }] }] },
+          }) + "\n", { flag: "a", mode: 0o600 });
+        } catch { /* best effort audit */ }
       } catch (error) {
         activeAdaptTurn = undefined;
         writeFileSync(resolve(root, "adapt-begin.json"), JSON.stringify({ ok: false, error: String(error) }));
@@ -5170,6 +5190,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         };
       },
     });
+    if (workspacePolicy && !kernelEnabled()) {
+      pi.registerTool({
+        name: "python_probe",
+        label: "python_probe",
+        executionMode: "sequential",
+        description: `Run a short read-only Python probe (<= 30s) in a real subprocess to verify candidate L1 tool logic, run small local benchmarks/checks, or inspect workspace behavior without modifying target files.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+        parameters: Type.Object({ code: Type.String() }),
+        execute: async (_id: string, args: Record<string, any>) => {
+          if (!isAdaptActive()) {
+            return result("python_probe is only valid during an active ADAPT review", true);
+          }
+          return runAdaptPythonProbe(activeAdaptTurn?.boundary.sequence ?? sequence, args?.code);
+        },
+      });
+    }
   }
 
   reflectTool = { name: "reflect_component", label: "reflect_component", executionMode: "sequential",

@@ -520,6 +520,14 @@ export function buildCompactDossier(input: Record<string, any>): string {
     reflect_track: passTrack,
     trigger_signals: input.passSignals,
     ...(typeof input.triggerMode === "string" && input.triggerMode ? { trigger_mode: input.triggerMode } : {}),
+    ...(input.evolutionPolicy ? {
+      evolution_policy: input.evolutionPolicy.mode === "escalate_higher"
+        ? {
+          ...input.evolutionPolicy,
+          escalation_note: `low_stale_streak=${input.evolutionPolicy.low_stale_streak}; low layers (L1-L3) saturated; prioritize recommended_layers=${(input.evolutionPolicy.recommended_layers ?? []).join(",")} or no_change`,
+        }
+        : input.evolutionPolicy,
+    } : {}),
     ...(passTrack !== "unified" && Array.isArray(brief?.task_demands) && brief.task_demands.length ? { task_demands: brief.task_demands.slice(0, 6) } : {}),
     kernel_cadence: boundary.cadenceSnapshot,
     cadence_and_budget: omitEmpty({
@@ -584,7 +592,6 @@ export function buildCompactDossier(input: Record<string, any>): string {
       };
     })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
-    ...(input.evolutionPolicy ? { evolution_policy: input.evolutionPolicy } : {}),
     ...(input.evolutionEconomics ? { evolution_economics: input.evolutionEconomics } : {}),
   };
   let dossier: Record<string, unknown> = shared;
@@ -799,7 +806,25 @@ export function buildCompactDossier(input: Record<string, any>): string {
         effective: effectiveControls,
         effective_sources: input.effectiveControlSources,
         control_conflicts: input.controlConflicts,
-        valid_domains: strategyBrief.control_valid_domains,
+        valid_domains: (() => {
+          const raw = strategyBrief.control_valid_domains;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+          const out: Record<string, unknown> = {};
+          for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+            if (Array.isArray(val) && val.length > 10) {
+              const isHashLike = (v: unknown) => typeof v === "string" && /^[0-9a-f]{7,64}$/i.test(v);
+              const semantic = val.filter(v => !isHashLike(v));
+              const hashes = val.filter(isHashLike);
+              if (hashes.length > 4) {
+                out[key] = [...semantic, ...hashes.slice(0, 4)];
+                out[`${key}_more_hashes`] = hashes.length - 4;
+                continue;
+              }
+            }
+            out[key] = val;
+          }
+          return out;
+        })(),
         active_orchestration: orchestrationSummary,
         active_workflow: activeWorkflow,
         unsettled_hypothesis: unsettledHypothesis,
@@ -946,7 +971,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
   const protectedSections = passTrack === "unified"
-    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface"])
+    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface", "l4_and_continuity"])
     : new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "control_surface", "l4_and_continuity"]);
   // In compact dual_track passes under tight 6000-char caps, shed redundant objective_facts/trial_windows
   // before dropping control_surface or l4_and_continuity (unified mode keeps them protected).

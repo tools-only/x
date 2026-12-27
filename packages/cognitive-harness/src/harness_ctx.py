@@ -902,8 +902,65 @@ def run_health() -> dict[str, Any]:
     return dict(rh) if isinstance(rh, dict) else {}
 
 
+def _file_sha256(path: Path) -> str | None:
+    """Return SHA-256 hex digest of an existing file, or None if unavailable."""
+    try:
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _resolve_cache_identity(
+    kind: str,
+    target: Any,
+    *,
+    extra_params: dict[str, Any],
+    artifact: str | None = None,
+    cwd: str | Path | None = None,
+) -> tuple[str, str] | None:
+    """Compute (execution_identity, reuse_key) for script/command targets.
+
+    Callables return None so in-memory closures with mutable state are never auto-cached.
+    """
+    if callable(target):
+        return None
+    base_dir = Path(cwd) if cwd is not None else _workspace_dir()
+    parts: list[str] = [str(x) for x in target] if isinstance(target, (list, tuple)) else [str(target)]
+    script_hashes: list[dict[str, Any]] = []
+    for part in parts:
+        cand = Path(part)
+        if not cand.is_absolute():
+            cand = base_dir / cand
+        if cand.suffix == ".py" and cand.is_file():
+            digest = _file_sha256(cand)
+            if digest:
+                script_hashes.append({"path": str(part), "sha256": digest})
+    target_hash: str | None = None
+    target_ref = artifact or os.environ.get("FRONTIER_TARGET_FILE") or os.environ.get("HARNESS_TARGET_FILE")
+    if target_ref:
+        tpath = Path(str(target_ref))
+        if not tpath.is_absolute():
+            tpath = _workspace_dir() / tpath
+        target_hash = _file_sha256(tpath)
+    exec_id = cache_key({
+        "kind": kind,
+        "parts": parts,
+        "scripts": script_hashes,
+        "target_sha256": target_hash,
+    })
+    rkey = reuse_key(exec_id, params=extra_params, scope="run")
+    return exec_id, rkey
+
+
 def profile(target: Any, *args: Any, top_n: int = 12, sort_by: str = "cumtime",
-            timeout_s: float = 60.0, cwd: str | Path | None = None) -> dict[str, Any]:
+            timeout_s: float = 60.0, cwd: str | Path | None = None,
+            use_cache: bool = True) -> dict[str, Any]:
     """Pure-stdlib runtime profiling of a callable or a Python script.
 
     Callable: profiled in-process with ``cProfile.Profile``.
@@ -913,6 +970,21 @@ def profile(target: Any, *args: Any, top_n: int = 12, sort_by: str = "cumtime",
     """
     import cProfile
     import pstats
+
+    cache_id = _resolve_cache_identity(
+        "ctx.profile",
+        target,
+        extra_params={"args": [str(x) for x in args], "top_n": int(top_n), "sort_by": str(sort_by), "cwd": str(cwd) if cwd is not None else None},
+        cwd=cwd,
+    ) if use_cache else None
+    if cache_id is not None:
+        _, _rkey = cache_id
+        try:
+            _hit = cache_get("reuse", _rkey)
+            if _hit.get("hit") and isinstance(_hit.get("value"), dict):
+                return {**_hit["value"], "cache_hit": True, "reuse_key": _rkey, "result_ref": f"reuse:{_rkey}"}
+        except Exception:  # noqa: BLE001 - cache lookup must not break profiling
+            pass
 
     wall_started = _time.perf_counter()
     cpu_started = _time.process_time()
@@ -985,10 +1057,18 @@ def profile(target: Any, *args: Any, top_n: int = 12, sort_by: str = "cumtime",
         except Exception:  # noqa: BLE001
             cpus = None
         ratio = round(cpu / wall, 3) if cpu and wall > 0 else None
-        return {
+        out_dict = {
             "ok": ok, "wall_s": wall, "cpu_s": cpu, "cpu_wall_ratio": ratio,
             "host_cpus": cpus, "top_functions": top, **({"error": error} if error else {}),
         }
+        if ok and cache_id is not None:
+            _exec_id, _rkey = cache_id
+            try:
+                cache_put("reuse", _rkey, dict(out_dict), meta={"source": "ctx.profile", "execution_identity": _exec_id})
+            except Exception:  # noqa: BLE001 - cache write must not break profiling
+                pass
+            out_dict.update({"cache_hit": False, "reuse_key": _rkey, "result_ref": f"reuse:{_rkey}"})
+        return out_dict
     except _subprocess.TimeoutExpired:
         return {"ok": False, "wall_s": round(_time.perf_counter() - wall_started, 4), "cpu_s": None,
                 "cpu_wall_ratio": None, "host_cpus": None, "top_functions": [],
@@ -1115,7 +1195,7 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
               parse_fn: Any = None, hypothesis: str = "", artifact: str | None = None,
               branch: str | None = None, lever_class: str | None = None,
               auto_log: bool = True, verdict: str | None = None,
-              conclusion: str = "") -> dict[str, Any]:
+              conclusion: str = "", use_cache: bool = True) -> dict[str, Any]:
     """Repeat a benchmark target N times and summarize score/time statistics.
 
     ``target`` is a callable, or a command ``list[str]`` / ``str``. Per-repeat
@@ -1126,6 +1206,20 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
     Auto-logs to the local ledger (``source="local_agent"``) when ``auto_log``.
     """
     n = max(1, int(repeats or 1))
+    cache_id = _resolve_cache_identity(
+        "ctx.run_bench",
+        target,
+        extra_params={"repeats": n, "has_parse_fn": parse_fn is not None},
+        artifact=artifact,
+    ) if (use_cache and parse_fn is None) else None
+    if cache_id is not None:
+        _, _rkey = cache_id
+        try:
+            _hit = cache_get("reuse", _rkey)
+            if _hit.get("hit") and isinstance(_hit.get("value"), dict):
+                return {**_hit["value"], "cache_hit": True, "reuse_key": _rkey, "result_ref": f"reuse:{_rkey}"}
+        except Exception:  # noqa: BLE001 - cache lookup must not break benchmark
+            pass
     wall_started = _time.perf_counter()
     cpu_started = _time.process_time()
     if not isinstance(target, str):
@@ -1315,6 +1409,13 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
             result["logged_experiment_id"] = row.get("experiment_id") if isinstance(row, dict) else None
         except Exception as err:  # noqa: BLE001 - logging must not break the benchmark
             result.setdefault("errors", []).append(f"log_experiment failed: {err}"[:200])
+    if ok and cache_id is not None:
+        _exec_id, _rkey = cache_id
+        try:
+            cache_put("reuse", _rkey, dict(result), meta={"source": "ctx.run_bench", "execution_identity": _exec_id})
+        except Exception:  # noqa: BLE001 - cache write must not break benchmark
+            pass
+        result.update({"cache_hit": False, "reuse_key": _rkey, "result_ref": f"reuse:{_rkey}"})
     return result
 
 

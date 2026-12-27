@@ -8,6 +8,7 @@ import { EvolutionEconomicsStore } from "../packages/cognitive-harness/src/kerne
 import { TrialController } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
 import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
 import { installPiHost, normalizeAblationArm, resolveAblationPreset } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { buildCompactDossier, COMPACT_DOSSIER_LIMITS } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 import type { DomainAdapter } from "../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 
 function makeFakePi() {
@@ -640,5 +641,154 @@ test("Legacy unified dossier gives neutral L1-L5 guidance, surfaces evolution_po
     assert.ok(keys.indexOf("evolution_policy") < keys.indexOf("process_evidence"));
     assert.ok(toolOutputs.some(text => text.includes("on-demand index only; unverified memory is not auto-injected")));
     assert.ok(toolOutputs.some(text => text.includes("skill/idle_skill") && text.includes("retired")));
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("Compact unified dossier protects l4_and_continuity, bounds parentSelection hashes, surfaces evolution_policy first with escalation_note", () => {
+  const hashes = Array.from({ length: 25 }, (_, i) => (0xa0000000 + i).toString(16));
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    iter: i + 1, parent: i === 0 ? "root" : `it${i}`, sha8: `sha${String(i).padStart(5, "0")}`,
+    valid: true, score: 90 + i * 0.2, delta_best: 0.2, eval_s: 15,
+    code_bytes: 12000, diff_added: 12, diff_removed: 4, hypothesis: `hyp_${i}_${"H".repeat(48)}`,
+  }));
+  const live = [
+    { kind: "skill", name: "method_loop", version: 1, layer: "L4", status: "active", summary: "Default prior", body: "body" },
+    ...Array.from({ length: 14 }, (_, i) => ({
+      kind: "memory", name: `mem_${i}`, version: 1, layer: "L2", status: "active", summary: `Note ${i} ${"S".repeat(80)}`, body: "text",
+    })),
+  ];
+  const output = buildCompactDossier({
+    passTrack: "unified",
+    passSignals: ["no_progress"],
+    boundary: {
+      sequence: 40,
+      task: { prompt: "T".repeat(1200) },
+      receipt: { valid: true, score: 94.0, diagnostic: "D".repeat(900) },
+      cadenceSnapshot: { review_boundary: 20, no_progress_streak: 3 },
+      policy: { adapt_rounds: 6 },
+    },
+    brief: {
+      trajectory_rows: rows,
+      control_valid_domains: {
+        parentSelection: ["best", "diverse", "root", "keep_draft", "latest", "clean_slate", ...hashes],
+        phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"],
+      },
+      search_topology: { pareto_anchors: [{ iter: 1, label: "it1 best" }] },
+    },
+    system: {
+      control: { getControls: () => ({ phase: "EXPLORE" }) },
+      store: { list: () => live },
+      componentAttribution: () => live.map(c => ({ ref: `${c.kind}/${c.name}@v${c.version}`, shown: 2, used_explicit: 0, used_automatic: 0, invocations: 0, action_producing: 0 })),
+      diagnostics: () => [],
+      continuity: { snapshot: () => ({ unitId: 20, capability: { activeTrialSummary: "none" } }) },
+      trials: { all: () => [] },
+    },
+    roleOf: () => undefined,
+    effectiveMaxToolCalls: () => 25,
+    unitMetaByIndex: new Map(),
+    evidence: { component_versions: [], open_findings: [], resources: {} },
+    reviews: [],
+    checks: [],
+    processEvents: [],
+    findings: [],
+    lastTaskSequence: 39,
+    wiredControlKeys: ["parentSelection", "phase", "allowConsult"],
+    evolutionPolicy: {
+      mode: "escalate_higher",
+      eta: 0.7,
+      floor: 0.04,
+      low_stale_streak: 3,
+      layer_weights: { L1: 0.22, L2: 0.12, L3: 0.22, L4: 0.22, L5: 0.22 },
+      recommended_layers: ["L4", "L5"],
+      last_reward: { sequence: 38, boundary: 19, reward: -0.5, reason: "stale_no_improvement", layers: ["L2"] },
+      pending_layers: [],
+      layer_stats: {
+        L1: { weight: 0.22, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+        L2: { weight: 0.12, tries: 3, wins: 0, reverts: 0, stale_streak: 3 },
+        L3: { weight: 0.22, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+        L4: { weight: 0.22, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+        L5: { weight: 0.22, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+      },
+    },
+  });
+  assert.ok(output.length <= COMPACT_DOSSIER_LIMITS.unified, `dossier exceeded unified limit: ${output.length}`);
+  const parsed = JSON.parse(output);
+  const keys = Object.keys(parsed);
+  assert.ok(keys.indexOf("evolution_policy") < keys.indexOf("components"), "evolution_policy must appear near top of unified dossier");
+  assert.match(String(parsed.evolution_policy?.escalation_note ?? ""), /low_stale_streak=3/);
+  assert.match(String(parsed.evolution_policy?.escalation_note ?? ""), /L4,L5/);
+  assert.ok(parsed.l4_and_continuity, "l4_and_continuity must remain protected in unified compact dossier");
+  const ps = parsed.control_surface?.valid_domains?.parentSelection ?? [];
+  assert.ok(ps.includes("clean_slate") && ps.includes("best"));
+  assert.equal(ps.length, 10, "6 semantic keys + at most 4 dynamic candidate hashes");
+  assert.equal(parsed.control_surface?.valid_domains?.parentSelection_more_hashes, 21);
+});
+
+test("native_turn ADAPT activates python_probe during review, strips it on end, and writes adapt-requests.jsonl audit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-native-probe-audit-"));
+  const wsDir = join(root, "ws");
+  mkdirSync(wsDir, { recursive: true });
+  const targetFile = join(wsDir, "solver.py");
+  writeFileSync(targetFile, "def solve(): return 1\n", "utf8");
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  let activeTools = ["read", "grep", "bash", "submit", "read_component", "search_components", "reflect_component", "update_task_state"];
+  const api = {
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => { activeTools = [...next]; },
+  } as any;
+  installPiHost(api, {
+    root,
+    adapter: makeAdapter(),
+    reviewPrompt: "review",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    evolutionPolicyMode: "mwle",
+    reviewMode: "unified",
+    dossierMode: "compact_dual_track",
+    workspacePolicy: {
+      workspaceRoot: wsDir,
+      protectedTargetFiles: [targetFile],
+      pythonCommand: "python",
+      pythonTimeoutMs: 10000,
+      enablePythonTool: false,
+    },
+    submission: { name: "submit", detailsKey: "ans" },
+    queryMarker: "## Query",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+  });
+  try {
+    assert.ok(tools.has("python_probe"));
+    const blockedOutside = await tools.get("python_probe").execute("p0", { code: "print(1)" });
+    assert.equal(blockedOutside.isError, true);
+
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q1" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit").execute("s1", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: 2, type: "receipt", receipt: { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    assert.ok(activeTools.includes("python_probe"), "python_probe must be active during native_turn ADAPT");
+    const probeRes = await tools.get("python_probe").execute("p1", { code: "print('probe_ok')" });
+    assert.equal(probeRes.isError, false);
+    assert.match(probeRes.content[0].text, /probe_ok/);
+
+    const reqLines = readFileSync(join(root, "adapt-requests.jsonl"), "utf8").trim().split(/\r?\n/);
+    assert.equal(reqLines.length, 1);
+    const req = JSON.parse(reqLines[0]);
+    assert.equal(req.mode, "native_turn");
+    assert.equal(req.boundary_sequence, 2);
+    assert.ok(Array.isArray(req.sections_present) && req.sections_present.includes("evolution_policy"));
+    assert.ok(req.evolution_policy && req.evolution_policy.mode === "normal");
+
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({}));
+    assert.equal(activeTools.includes("python_probe"), false, "python_probe must be stripped after ADAPT ends");
   } finally { hooks.get("session_shutdown")?.(); }
 });

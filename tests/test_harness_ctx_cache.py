@@ -177,3 +177,65 @@ def test_clean_slate_stub_preserves_harness_cache(tmp_path, monkeypatch):
     got = ctx.cache_get("solutions", "best_sub")
     assert got["hit"] is True
     assert got["value"]["score"] == 126.0124
+
+
+def test_run_bench_and_profile_auto_reuse_cache(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    cache_dir = tmp_path / ".harness_cache"
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(cache_dir))
+
+    target_file = tmp_path / "solver.py"
+    target_file.write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setenv("FRONTIER_TARGET_FILE", str(target_file))
+
+    counter_file = tmp_path / "count.txt"
+    counter_file.write_text("0", encoding="utf-8")
+    script = tmp_path / "bench.py"
+    script.write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(counter_file)!r})\n"
+        "n = int(cpath.read_text(encoding='utf-8')) + 1\n"
+        "cpath.write_text(str(n), encoding='utf-8')\n"
+        "print(json.dumps({'score': 10.0 + n}))\n",
+        encoding="utf-8",
+    )
+
+    b1 = ctx.run_bench(str(script), repeats=1, auto_log=False)
+    assert b1["ok"] is True and b1["cache_hit"] is False
+    assert b1["score_stats"]["median"] == 11.0
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+    b2 = ctx.run_bench(str(script), repeats=1, auto_log=False)
+    assert b2["ok"] is True and b2["cache_hit"] is True
+    assert b2["score_stats"]["median"] == 11.0
+    assert b2["reuse_key"] == b1["reuse_key"]
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+    # Changing target file invalidates cache automatically.
+    target_file.write_text("VALUE = 2\n", encoding="utf-8")
+    b3 = ctx.run_bench(str(script), repeats=1, auto_log=False)
+    assert b3["ok"] is True and b3["cache_hit"] is False
+    assert b3["score_stats"]["median"] == 12.0
+    assert counter_file.read_text(encoding="utf-8") == "2"
+
+    # Changing script file invalidates cache automatically.
+    script.write_text(script.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+    b4 = ctx.run_bench(str(script), repeats=1, auto_log=False)
+    assert b4["ok"] is True and b4["cache_hit"] is False
+    assert counter_file.read_text(encoding="utf-8") == "3"
+
+    # profile() auto-reuses cached results for identical script/target.
+    p1 = ctx.profile(str(script), top_n=5)
+    assert p1["ok"] is True and p1["cache_hit"] is False
+    assert counter_file.read_text(encoding="utf-8") == "4"
+    p2 = ctx.profile(str(script), top_n=5)
+    assert p2["ok"] is True and p2["cache_hit"] is True
+    assert p2["reuse_key"] == p1["reuse_key"]
+    assert counter_file.read_text(encoding="utf-8") == "4"
+
+    script.write_text(script.read_text(encoding="utf-8") + "# changed again\n", encoding="utf-8")
+    p3 = ctx.profile(str(script), top_n=5)
+    assert p3["ok"] is True and p3["cache_hit"] is False
+    assert counter_file.read_text(encoding="utf-8") == "5"
