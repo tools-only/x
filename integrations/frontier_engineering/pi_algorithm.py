@@ -71,6 +71,17 @@ DEFAULTS: dict[str, Any] = {
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
+    "periodic_every_n": None,
+    "max_adapt_reviews": None,
+    "continuity_max_chars": 4608,
+    "lock_reasoning_effort": False,
+    "evolution_policy_mode": None,
+    "policy_eta": None,
+    "enforce_escalation_guard": False,
+    "fail_fast_on_error": None,
+    "token_lambda": 0.0,
+    "token_budget": None,
+    "consistency_mode": None,
     "llm_timeout_seconds": 180.0,
     "proxy_max_retries": 2,
     "proxy_circuit_breaker_threshold": 5,
@@ -88,9 +99,17 @@ DEFAULTS: dict[str, Any] = {
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
     "fixed": [],
+    "pure_reason": [],
+    "static_matched": [],
     "l1_l3": ["L1", "L2", "L3"],
     "l1_l4": ["L1", "L2", "L3", "L4"],
     "l1_l5": ["L1", "L2", "L3", "L5"],
+    "no_auto_binding": ["L1", "L2", "L3", "L4", "L5"],
+    "periodic_adaptation": ["L1", "L2", "L3", "L4", "L5"],
+    "rolling_summary": ["L1", "L2", "L3", "L4", "L5"],
+    "unified_no_policy": ["L1", "L2", "L3", "L4", "L5"],
+    "mwle_frozen": ["L1", "L2", "L3", "L4", "L5"],
+    "no_consistency": ["L1", "L2", "L3", "L4", "L5"],
     "full": ["L1", "L2", "L3", "L4", "L5"],
 }
 
@@ -2034,7 +2053,7 @@ class CognitivePiAlgorithm(Algorithm):
         )
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         max_wall_s = float(configured_wall) if configured_wall is not None and math.isfinite(float(configured_wall)) else None
-        max_model_calls_cfg = int(self.cfg.algorithm.get("max_model_calls") or 500)
+        max_model_calls_cfg = int(self.cfg.algorithm.get("max_model_calls", 500))
         raw_bash_timeout = options.get("bash_timeout_seconds")
         bash_timeout_s = float(raw_bash_timeout) if isinstance(raw_bash_timeout, (int, float)) and not isinstance(raw_bash_timeout, bool) and raw_bash_timeout > 0 else None
         raw_max_bash_timeout = options.get("max_bash_timeout_seconds")
@@ -2070,7 +2089,21 @@ class CognitivePiAlgorithm(Algorithm):
             "review_mode": "dual_track" if str(options.get("review_mode") or "unified") == "dual_track" else "unified",
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
-            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill", True)),
+            **({"allow_component_publication": False} if arm in {"static_matched", "pure_reason"} else {}),
+            **({"auto_bind": False} if arm in {"fixed", "pure_reason", "static_matched", "no_auto_binding"} else {}),
+            **({"continuity_mode": "rolling_summary"} if arm == "rolling_summary" else {}),
+            "continuity_max_chars": int(options.get("continuity_max_chars") or 8192),
+            **({"consistency_mode": str(options["consistency_mode"])} if options.get("consistency_mode") else ({"consistency_mode": "legacy_unverified"} if arm == "no_consistency" else {})),
+            **({"evolution_policy_mode": str(options["evolution_policy_mode"])} if options.get("evolution_policy_mode") else ({"evolution_policy_mode": "none"} if arm in {"unified_no_policy", "pure_reason", "static_matched", "fixed"} else {})),
+            **({"policy_eta": float(options["policy_eta"])} if options.get("policy_eta") is not None else ({"policy_eta": 0.0} if arm == "mwle_frozen" else {})),
+            "enforce_escalation_guard": bool(options.get("enforce_escalation_guard", False)),
+            **({"fail_fast_on_error": bool(options["fail_fast_on_error"])} if options.get("fail_fast_on_error") is not None else {}),
+            "token_lambda": float(options.get("token_lambda") or 0.0),
+            **({"token_budget": int(options["token_budget"])} if options.get("token_budget") is not None else {}),
+            "max_units": int(iterations),
+            **({"periodic_every_n": int(options["periodic_every_n"])} if options.get("periodic_every_n") is not None else ({"periodic_every_n": 4} if arm == "periodic_adaptation" else {})),
+            **({"max_adapt_reviews": int(options["max_adapt_reviews"])} if options.get("max_adapt_reviews") is not None else {}),
+            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill")) if self.cfg.algorithm.get("seed_method_skill") is not None else arm not in {"fixed", "pure_reason", "static_matched", "l1_l3"},
             "reasoning_projection": bool(self.cfg.algorithm.get("reasoning_projection", False)),
             "enforce_usage_for_revise": str(self.cfg.algorithm.get("enforce_usage_for_revise", "off")),
             "allow_agent_stop": bool(options["allow_agent_stop"]),
@@ -2280,7 +2313,8 @@ class CognitivePiAlgorithm(Algorithm):
         iterations = max(1, int(self.cfg.algorithm.get("iterations") or 3))
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         wall_limit = math.inf if configured_wall is None else float(configured_wall)
-        call_limit = int(self.cfg.algorithm.get("max_model_calls") or 500)
+        call_limit = int(self.cfg.algorithm.get("max_model_calls", 500))
+        effective_call_limit = call_limit if call_limit > 0 else math.inf
         model = str(self.cfg.llm.model)
         selection = "best"
 
@@ -2301,7 +2335,18 @@ class CognitivePiAlgorithm(Algorithm):
                       "enable_codemode": bool(options["enable_codemode"]),
                       "review_mode": "dual_track" if str(options.get("review_mode") or "unified") == "dual_track" else "unified",
                       "advisory_trials": bool(options["advisory_trials"]),
-                      "trial_window": int(options["trial_window"]), "target": target_name})
+                      "trial_window": int(options["trial_window"]), "target": target_name,
+                      "lock_reasoning_effort": bool(options["lock_reasoning_effort"]),
+                      "periodic_every_n": options["periodic_every_n"],
+                      "max_adapt_reviews": options["max_adapt_reviews"],
+                      "continuity_max_chars": options["continuity_max_chars"],
+                      "evolution_policy_mode": options["evolution_policy_mode"],
+                      "policy_eta": float(options["policy_eta"]) if options.get("policy_eta") is not None else (0.0 if str(options["evolution_arm"]) == "mwle_frozen" else None),
+                      "enforce_escalation_guard": bool(options["enforce_escalation_guard"]),
+                      "fail_fast_on_error": options["fail_fast_on_error"],
+                      "token_lambda": float(options["token_lambda"] or 0.0),
+                      "token_budget": options["token_budget"],
+                      "consistency_mode": options["consistency_mode"]})
         # Enabling. L5 primitives: keep ./.archive/best<ext> in sync with every committed best
         # (fresh, not restricted to mirror_archive's final snapshot).
         tracker.archive_dir = archive_dir
@@ -2341,6 +2386,7 @@ class CognitivePiAlgorithm(Algorithm):
                 "models": [{"id": model, "name": model, "reasoning": True, "contextWindow": 128000,
                             "maxTokens": _resolve_model_max_tokens(self.cfg)}]}}}), encoding="utf-8")
             configured_thinking = _configured_thinking(self.cfg, None)
+            tracker.run_meta["thinking"] = configured_thinking
             (agent_dir / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}),
                                                       encoding="utf-8")
 
@@ -2364,7 +2410,7 @@ class CognitivePiAlgorithm(Algorithm):
                     history_row=history_row, options=options, history_rows=rows,
                     iteration=iteration, iterations=iterations, staged_files=staged_files,
                     codemode_active=codemode_active,
-                    remaining_model_calls=max(0, call_limit - int(getattr(proxy, "calls", 0))),
+                    remaining_model_calls=(max(0, call_limit - int(getattr(proxy, "calls", 0))) if call_limit > 0 else None),
                     remaining_wall_s=(max(0.0, wall_limit - (time.monotonic() - started))
                                       if math.isfinite(wall_limit) else None),
                     last_overwritten_draft=last_overwritten_draft,
@@ -2591,7 +2637,7 @@ class CognitivePiAlgorithm(Algorithm):
                 if math.isfinite(wall_limit) and wall_limit > 120.0 and wall_remaining <= WALL_SETTLE_GRACE_S:
                     tracker.finish("wall_time_exhausted", "reserved settle grace window", completed=True)
                     break
-                if wall_remaining <= 0 or int(getattr(proxy, "calls", 0)) >= call_limit:
+                if wall_remaining <= 0 or int(getattr(proxy, "calls", 0)) >= effective_call_limit:
                     break
                 if tracker.stop_reason:
                     break
@@ -2692,7 +2738,7 @@ class CognitivePiAlgorithm(Algorithm):
                     if (
                         action is None
                         and early_stop is None
-                        and int(getattr(proxy, "calls", 0)) < call_limit
+                        and int(getattr(proxy, "calls", 0)) < effective_call_limit
                         and not bool(getattr(proxy, "circuit_open", False))
                     ):
                         turn_stop, _, _ = _last_assistant_stop(turn_events)
@@ -2729,13 +2775,17 @@ class CognitivePiAlgorithm(Algorithm):
                         )
                         action, action_id, early_stop = _extract_rpc_outcome(retry_events)
                         retry_stop, _, _ = _last_assistant_stop(retry_events)
-                        if action is None and early_stop is None and retry_stop == "length" and int(getattr(proxy, "calls", 0)) < call_limit:
-                            thinking_lowered = False
-                            try:
-                                kernel.send("set_thinking_level", level="off", response_timeout=15.0)
-                                thinking_lowered = True
-                            except Exception:  # noqa: BLE001 - older/fake kernels may omit set_thinking_level
-                                pass
+                        if action is None and early_stop is None and retry_stop == "length" and int(getattr(proxy, "calls", 0)) < effective_call_limit:
+                            if bool(options["lock_reasoning_effort"]):
+                                tracker.run_meta["thinking_lock_preserved"] = int(tracker.run_meta.get("thinking_lock_preserved", 0)) + 1
+                                thinking_lowered = False
+                            else:
+                                thinking_lowered = False
+                                try:
+                                    kernel.send("set_thinking_level", level="off", response_timeout=15.0)
+                                    thinking_lowered = True
+                                except Exception:  # noqa: BLE001 - older/fake kernels may omit set_thinking_level
+                                    pass
                             try:
                                 kernel.send(
                                     "prompt",

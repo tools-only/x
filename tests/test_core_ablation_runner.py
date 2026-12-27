@@ -1,0 +1,296 @@
+"""Fee-free unit and dry-run wiring tests for ACL 2027 core ablations."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for path in (ROOT / "src", ROOT / "integrations", ROOT / "tools"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+
+def _stub_frontier_eval() -> None:
+    if "frontier_eval.algorithms.base" in sys.modules:
+        return
+    fe = types.ModuleType("frontier_eval")
+    algs = types.ModuleType("frontier_eval.algorithms")
+    algs_base = types.ModuleType("frontier_eval.algorithms.base")
+    tasks = types.ModuleType("frontier_eval.tasks")
+    tasks_base = types.ModuleType("frontier_eval.tasks.base")
+
+    class Algorithm:
+        pass
+
+    class Task:
+        pass
+
+    algs_base.Algorithm = Algorithm
+    tasks_base.Task = Task
+    sys.modules["frontier_eval"] = fe
+    sys.modules["frontier_eval.algorithms"] = algs
+    sys.modules["frontier_eval.algorithms.base"] = algs_base
+    sys.modules["frontier_eval.tasks"] = tasks
+    sys.modules["frontier_eval.tasks.base"] = tasks_base
+
+
+def _stub_clbench_src() -> None:
+    if "src.interface" in sys.modules:
+        return
+    pkg = types.ModuleType("src")
+    iface = types.ModuleType("src.interface")
+    reg = types.ModuleType("src.registry")
+    usage = types.ModuleType("src.usage")
+    pydantic_mod = types.ModuleType("pydantic")
+
+    class ValidationError(Exception):
+        pass
+
+    class ContinualLearningSystem:
+        pass
+
+    iface.ContinualLearningSystem = ContinualLearningSystem
+    iface.Observation = dict
+    iface.Query = dict
+    iface.Response = dict
+    iface.observation_marks_instance_complete = lambda obs: False
+    reg.register_system = lambda name: (lambda cls: cls)
+    usage.build_usage_event = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    pydantic_mod.ValidationError = ValidationError
+
+    sys.modules.setdefault("pydantic", pydantic_mod)
+    sys.modules["src"] = pkg
+    sys.modules["src.interface"] = iface
+    sys.modules["src.registry"] = reg
+    sys.modules["src.usage"] = usage
+
+
+def test_frontier_evolution_arms_and_write_config(tmp_path: Path) -> None:
+    _stub_frontier_eval()
+    import importlib
+
+    pi_alg = importlib.import_module("integrations.frontier_engineering.pi_algorithm")
+    expected_arms = {
+        "fixed",
+        "static_matched",
+        "l1_l3",
+        "l1_l4",
+        "l1_l5",
+        "no_auto_binding",
+        "periodic_adaptation",
+        "rolling_summary",
+        "full",
+    }
+    assert expected_arms.issubset(set(pi_alg.EVOLUTION_ARMS))
+
+    class FakeTracker:
+        best_metrics: dict[str, object] = {}
+
+        def status(self) -> dict[str, object]:
+            return {"no_progress_streak": 0}
+
+        def evaluated_artifact_hashes(self) -> dict[str, str]:
+            return {}
+
+        def retest_budget_summary(self) -> dict[str, object]:
+            return {"retested_artifact_hashes": []}
+
+    algo = object.__new__(pi_alg.CognitivePiAlgorithm)
+    algo.output_dir = str(tmp_path)
+    algo.cfg = types.SimpleNamespace(
+        algorithm={"evolution_arm": "full", "max_model_calls": 100},
+        llm=types.SimpleNamespace(api_base="http://127.0.0.1:0", model="mock"),
+    )
+
+    ws = tmp_path / "ws"
+    task_files = tmp_path / "tf"
+    archive = tmp_path / "ar"
+    htools = tmp_path / "ht"
+    for d in (ws, task_files, archive, htools):
+        d.mkdir(parents=True)
+    cfg_path = tmp_path / "frontier-pi-config.json"
+
+    for arm in ("static_matched", "l1_l3", "no_auto_binding", "periodic_adaptation", "rolling_summary", "full"):
+        options = {**pi_alg.DEFAULTS, "evolution_arm": arm}
+        algo._write_config(
+            cfg_path,
+            state_dir=tmp_path,
+            workspace=ws,
+            task_files=task_files,
+            archive_dir=archive,
+            harness_tools=htools,
+            output=tmp_path,
+            target_name="solver.py",
+            task_text="test",
+            tracker=FakeTracker(),
+            parent={},
+            history_row=None,
+            options=options,
+        )
+        payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert payload["evolution_arm"] == arm
+        if arm == "static_matched":
+            assert payload["allow_component_publication"] is False
+            assert payload["auto_bind"] is False
+            assert payload["seed_method_skill"] is False
+        elif arm == "l1_l3":
+            assert payload["allowed_evolution_layers"] == ["L1", "L2", "L3"]
+            assert payload["seed_method_skill"] is False
+        elif arm == "no_auto_binding":
+            assert payload["auto_bind"] is False
+        elif arm == "periodic_adaptation":
+            assert payload["periodic_every_n"] == 4
+            assert payload["continuity_max_chars"] == 4608
+        elif arm == "rolling_summary":
+            assert payload["continuity_mode"] == "rolling_summary"
+
+
+def test_clbench_system_ablation_metadata(tmp_path: Path) -> None:
+    _stub_clbench_src()
+    import importlib
+
+    cl_sys = importlib.import_module("integrations.continual_learning_bench.qwen_cognitive.system")
+    with mock.patch.object(cl_sys, "load_project_dotenv", return_value={}), mock.patch.object(
+        cl_sys, "resolve_model_settings", return_value={"model": "mock-model", "base_url": "http://127.0.0.1:0", "api_key": "k"}
+    ):
+        system = cl_sys.QwenCognitiveSystem(
+            project_root=str(ROOT),
+            ablation_arm="static_matched",
+            thinking="high",
+            lock_thinking=True,
+            continuity_max_chars=4096,
+        )
+        assert system.ablation_arm == "static_matched"
+        assert system.evolution_enabled is False
+        assert system.lock_thinking is True
+        artifacts = system.get_run_artifacts()
+        assert artifacts["ablation_arm"] == "static_matched"
+        assert artifacts["lock_thinking"] is True
+        assert artifacts["thinking"] == "high"
+        assert artifacts["continuity_max_chars"] == 4096
+
+
+def test_run_core_ablations_dry_run_and_budget_gate(tmp_path: Path) -> None:
+    import run_core_ablations as runner
+
+    fe_out = tmp_path / "fe-dry"
+    rc = runner.main([
+        "--benchmark", "frontier", "--wave", "wave1",
+        "--tasks", "Cryptographic/SHA-256", "--repeats", "2",
+        "--dry-run", "--output", str(fe_out),
+    ])
+    assert rc == 0
+    manifest = json.loads((fe_out / "manifest.json").read_text(encoding="utf-8"))
+    commands = json.loads((fe_out / "plan_commands.json").read_text(encoding="utf-8"))
+    assert manifest["total_runs"] == 6
+    assert len(commands) == 6
+    assert {c["ablation_arm"] for c in commands} == {"full", "static_matched", "l1_l3"}
+
+    cl_out = tmp_path / "cl-dry"
+    rc2 = runner.main([
+        "--benchmark", "clbench", "--wave", "rq5",
+        "--tasks", "blind_spectrum_monitoring", "--repeats", "1",
+        "--effort-e0", "low", "--effort-e1", "high",
+        "--dry-run", "--output", str(cl_out),
+    ])
+    assert rc2 == 0
+    cl_cmds = json.loads((cl_out / "plan_commands.json").read_text(encoding="utf-8"))
+    assert len(cl_cmds) == 2
+    assert all(c["lock_effort"] is True and c["effort"] == "high" for c in cl_cmds)
+
+    with pytest.raises(SystemExit):
+        runner.main([
+            "--benchmark", "frontier", "--wave", "wave1",
+            "--tasks", "Cryptographic/SHA-256", "--execute", "--output", str(tmp_path / "blocked"),
+        ])
+
+
+def test_probe_reasoning_effort_dry_run(tmp_path: Path) -> None:
+    import probe_reasoning_effort as probe
+
+    out = tmp_path / "probe.json"
+    rc = probe.main(["--model", "glm-5.3-flash", "--levels", "low,high", "--dry-run", "--output", str(out)])
+    assert rc == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["mode"] == "dry_run"
+    assert [r["reasoning_effort"] for r in data["requests"]] == ["low", "high"]
+
+
+def test_step1_evolution_policy_config_and_runner(tmp_path: Path) -> None:
+    import run_core_ablations as runner
+
+    cfg = ROOT / "config" / "ablations" / "step1_evolution_policy.json"
+    assert cfg.is_file()
+
+    fe_out = tmp_path / "step1-fe"
+    rc = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "frontier",
+        "--wave", "stage1a_frontier",
+        "--tasks", "JobShop/abz",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(fe_out),
+    ])
+    assert rc == 0
+    fe_manifest = json.loads((fe_out / "manifest.json").read_text(encoding="utf-8"))
+    assert "config/ablations/step1_evolution_policy.json" in fe_manifest["source_hashes"]
+    fe_cmds = {c["arm_id"]: c for c in json.loads((fe_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert list(fe_cmds.keys()) == ["S0", "P1", "P2", "P0"]
+    assert "+algorithm.review_mode=dual_track" in fe_cmds["P0"]["command"]
+    assert "+algorithm.evolution_policy_mode=none" in fe_cmds["P0"]["command"]
+    assert "+algorithm.evolution_policy_mode=none" in fe_cmds["P1"]["command"]
+    assert "+algorithm.review_mode=unified" in fe_cmds["P1"]["command"]
+    assert "+algorithm.evolution_policy_mode=mwle" in fe_cmds["P2"]["command"]
+    assert "+algorithm.policy_eta=0.7" in fe_cmds["P2"]["command"]
+    assert "+algorithm.fail_fast_on_error=true" in fe_cmds["P2"]["command"]
+    for cid in ("S0", "P0", "P1", "P2"):
+        assert "+algorithm.enforce_escalation_guard=false" in fe_cmds[cid]["command"]
+        assert "+algorithm.token_lambda=0.0" in fe_cmds[cid]["command"]
+        assert "+algorithm.consistency_mode=full" in fe_cmds[cid]["command"]
+
+    cl_out = tmp_path / "step1-cl"
+    rc2 = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "clbench",
+        "--wave", "stage1a_clbench",
+        "--tasks", "blind_spectrum_monitoring,database_exploration",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(cl_out),
+    ])
+    assert rc2 == 0
+    cl_cmds = json.loads((cl_out / "plan_commands.json").read_text(encoding="utf-8"))
+    assert len(cl_cmds) == 6
+    assert {c["task"] for c in cl_cmds} == {"blind_spectrum_monitoring", "database_exploration"}
+    assert {c["arm_id"] for c in cl_cmds} == {"S0", "P1", "P2"}
+
+    fine_out = tmp_path / "step1-fine"
+    rc3 = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "clbench",
+        "--wave", "fine_ablation",
+        "--tasks", "blind_spectrum_monitoring",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(fine_out),
+    ])
+    assert rc3 == 0
+    fine_cmds = {c["arm_id"]: c for c in json.loads((fine_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert list(fine_cmds.keys()) == ["P1", "P2a", "P2"]
+    assert fine_cmds["P2a"]["ablation_arm"] == "mwle_frozen"
+    assert fine_cmds["P2a"]["env_overrides"]["CLBENCH_POLICY_ETA"] == "0.0"
+    assert "--system.policy-eta" in fine_cmds["P2a"]["command"]
+    assert "0.0" in fine_cmds["P2a"]["command"]
+    assert fine_cmds["P2a"]["env_overrides"]["CLBENCH_FAIL_FAST_ON_ERROR"] == "1"
+    assert fine_cmds["P2a"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "0"
+    assert fine_cmds["P2"]["env_overrides"]["CLBENCH_POLICY_ETA"] == "0.7"

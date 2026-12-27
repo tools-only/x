@@ -211,6 +211,32 @@ const solveWithEvolvingAfterSettle = [
   "}",
 ].join("\n");
 
+test("MWLE workflow use requires successful TASK execution, not preparation alone", async () => {
+  for (const execute of ["none", "failed", "success"]) {
+    const root = mkdtempSync(join(tmpdir(), "workflow-mwle-use-"));
+    const ws = join(root, "ws");
+    mkdirSync(ws, { recursive: true });
+    const { tools, commands, hooks } = makeHost({ root, workspaceRoot: ws, evolutionPolicyMode: "mwle" });
+    await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false });
+    await publishWorkflow(commands, solveOnly);
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+    await commands.get("_cognitive_sync").handler("3");
+    assert.ok(processEvents(root).some(e => e.type === "workflow_solve_step"));
+    if (execute !== "none") {
+      await hooks.get("tool_execution_start")({ toolCallId: "native-task", toolName: "bash", args: { command: "echo ok" } });
+      await hooks.get("tool_execution_end")({ toolCallId: "native-task", toolName: "bash", isError: execute === "failed", result: { content: [{ type: "text", text: "ok" }] } });
+    }
+    const pending = readJson(join(root, "evolution-policy-state.json")).pending;
+    // Settlement uses the same invocation-time identities; observing before receipt must remain pending.
+    assert.equal(pending.layers.includes("L5"), true);
+    const actionId = await submitAction(tools, "sub");
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: { action_id: actionId, status: "executed", episode_complete: true, iteration: 2 } }) + "\n");
+    await commands.get("_cognitive_sync").handler("4");
+    assert.equal(readJson(join(root, "evolution-policy-state.json")).pending.window_invoked, execute === "success");
+    await hooks.get("session_shutdown")({});
+  }
+});
+
 test("A1/A2: a workflow without afterSettle no longer cancels the default review", async () => {
   const root = mkdtempSync(join(tmpdir(), "a1-missing-"));
   const ws = join(root, "ws");

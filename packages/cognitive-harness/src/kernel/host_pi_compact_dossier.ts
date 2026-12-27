@@ -584,6 +584,8 @@ export function buildCompactDossier(input: Record<string, any>): string {
       };
     })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
+    ...(input.evolutionPolicy ? { evolution_policy: input.evolutionPolicy } : {}),
+    ...(input.evolutionEconomics ? { evolution_economics: input.evolutionEconomics } : {}),
   };
   let dossier: Record<string, unknown> = shared;
   const diagnosticsSnapshot = diagnostics;
@@ -944,7 +946,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
   const protectedSections = passTrack === "unified"
-    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows"])
+    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface"])
     : new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "control_surface", "l4_and_continuity"]);
   // In compact dual_track passes under tight 6000-char caps, shed redundant objective_facts/trial_windows
   // before dropping control_surface or l4_and_continuity (unified mode keeps them protected).

@@ -49,7 +49,34 @@ export type FrontierPiConfig = {
   max_job_wall_seconds?: number | null;
   max_job_wait_seconds?: number | null;
   block_long_sleep_seconds?: number | null;
-  evolution_arm: "full" | "fixed";
+  evolution_arm:
+    | "full"
+    | "fixed"
+    | "pure_reason"
+    | "static_matched"
+    | "l1_l3"
+    | "l1_l4"
+    | "l1_l5"
+    | "no_auto_binding"
+    | "periodic_adaptation"
+    | "rolling_summary"
+    | "unified_no_policy"
+    | "mwle_frozen"
+    | "no_consistency";
+  allow_component_publication?: boolean;
+  auto_bind?: boolean;
+  continuity_mode?: "structured" | "rolling_summary";
+  continuity_max_chars?: number;
+  periodic_every_n?: number | null;
+  max_adapt_reviews?: number | null;
+  evolution_policy_mode?: "mwle" | "none";
+  policy_eta?: number | null;
+  enforce_escalation_guard?: boolean;
+  fail_fast_on_error?: boolean;
+  token_lambda?: number;
+  token_budget?: number | null;
+  max_units?: number | null;
+  consistency_mode?: "full" | "legacy_unverified";
   review_mode?: "dual_track" | "unified";
   export_tools_dir: string;
   advisory_trials: boolean;
@@ -462,7 +489,62 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
   // Pi's extension loader hands the runner's own ExtensionAPI object to every
   // extension, so wrapping installPiHost's `pi` would miss the command
   // handler; register the bridge directly on the real API instead.
-  const full = config.evolution_arm !== "fixed";
+  const arm = config.evolution_arm;
+  const legacyFixed = arm === "fixed";
+  const isPureReason = arm === "pure_reason";
+  const isStaticMatched = arm === "static_matched";
+  const isL1L3 = arm === "l1_l3";
+  const isNoAutoBinding = arm === "no_auto_binding";
+  const isPeriodic = arm === "periodic_adaptation";
+  const isRollingSummary = arm === "rolling_summary";
+  const isUnifiedNoPolicy = arm === "unified_no_policy";
+  const isMwleFrozen = arm === "mwle_frozen";
+  const isNoConsistency = arm === "no_consistency";
+  const full = !legacyFixed;
+  const evolutionEnabled = !legacyFixed && !isStaticMatched && !isPureReason;
+  const allowComponentPublication = config.allow_component_publication ?? (legacyFixed ? true : evolutionEnabled);
+  const autoBind = config.auto_bind ?? (legacyFixed || isStaticMatched || isPureReason || isNoAutoBinding ? false : true);
+  const continuityMode = config.continuity_mode ?? (isRollingSummary ? "rolling_summary" : "structured");
+  const continuityMaxChars = config.continuity_max_chars ?? 4608;
+  const consistencyMode = config.consistency_mode ?? (isNoConsistency ? "legacy_unverified" : "full");
+  const evolutionPolicyMode = config.evolution_policy_mode ?? (isUnifiedNoPolicy || !evolutionEnabled ? "none" : "mwle");
+  const policyEta = typeof config.policy_eta === "number" && Number.isFinite(config.policy_eta) && config.policy_eta >= 0
+    ? config.policy_eta
+    : (isMwleFrozen ? 0 : undefined);
+  const enforceEscalationGuard = config.enforce_escalation_guard === true;
+  const failFastOnError = config.fail_fast_on_error ?? (evolutionPolicyMode === "mwle");
+  const tokenLambda = typeof config.token_lambda === "number" && Number.isFinite(config.token_lambda) && config.token_lambda >= 0
+    ? config.token_lambda : 0;
+  const tokenBudget = typeof config.token_budget === "number" && Number.isFinite(config.token_budget) && config.token_budget > 0
+    ? Math.floor(config.token_budget) : undefined;
+  const maxUnits = typeof config.max_units === "number" && Number.isFinite(config.max_units) && config.max_units > 0
+    ? Math.floor(config.max_units) : undefined;
+  const allowedLayers = config.allowed_evolution_layers
+    ?? (isStaticMatched || isPureReason || legacyFixed ? [] : isL1L3 ? ["L1", "L2", "L3"] : undefined);
+  const seedMethodSkill = config.seed_method_skill ?? !(isStaticMatched || isPureReason || legacyFixed || isL1L3);
+  const maxReviews = config.max_adapt_reviews ?? undefined;
+  const periodicEveryN = Math.max(1, Number(config.periodic_every_n ?? 4) || 4);
+  const defaultEvolution = isPeriodic
+    ? {
+        mode: "periodic" as const,
+        everyNUnits: periodicEveryN,
+        maxRounds: 6,
+        strategyEveryN: 8,
+        lockPeriodic: true,
+        ...(maxReviews !== undefined ? { maxReviews } : {}),
+      }
+    : {
+        mode: "on_events" as const,
+        onEvents: [...DEFAULT_ON_EVENTS],
+        minNoProgressStreak: 2,
+        noProgressCooldown: 2,
+        noGainBackoffAfter: 2,
+        noGainCooldownUnits: 3,
+        milestoneEveryN: 4,
+        strategyEveryN: 8,
+        maxRounds: 6,
+        ...(maxReviews !== undefined ? { maxReviews } : {}),
+      };
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<unknown> | unknown }>();
   const originalRegister = pi.registerCommand?.bind(pi);
   const wrappedPi = new Proxy(pi, {
@@ -499,16 +581,28 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     projectionThreshold: 12000,
     projectionEnabled: config.reasoning_projection === true,
     settlementEnabled: true,
-    evolutionEnabled: full,
-    allowedLayers: config.allowed_evolution_layers,
+    evolutionEnabled,
+    allowComponentPublication,
+    autoBind,
+    continuityMode,
+    continuityMaxChars,
+    consistencyMode,
+    evolutionPolicyMode,
+    ...(policyEta !== undefined ? { policyEta } : {}),
+    enforceEscalationGuard,
+    failFastOnError,
+    tokenLambda,
+    ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+    ...(maxUnits !== undefined ? { maxUnits } : {}),
+    allowedLayers,
     allowedCarriers: config.allowed_carriers,
-    seedMethodSkill: config.seed_method_skill !== false,
+    seedMethodSkill,
     enforceUsageForRevise: config.enforce_usage_for_revise ?? "off",
     // Frontier's default cadence is event-driven rather than periodic; a review can also run
     // immediately after a settled unit when the host reports adapt_due on the sync receipt.
     // The subscription is the one list the harness reads for that default (unit_settlement.ts),
     // so a signal added there reaches this arm without a second place to edit.
-    defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+    defaultEvolution,
     advisoryTrials: config.advisory_trials !== false,
     trialWindow: config.trial_window ?? 2,
     controlBudgets: (() => {

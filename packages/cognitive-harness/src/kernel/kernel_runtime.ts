@@ -88,7 +88,7 @@ export type ComponentAttribution = {
 export function createSelfEvolutionSystem(options: {
   adapter: DomainAdapter; host?: HostPort; runDir: string; storeDir?: string; components?: LayeredComponents;
   allowedLayers?: readonly CapabilityLayer[]; allowedCarriers?: readonly CarrierKind[];
-  trialWindow?: number; trialBaselineScore?: number; advisoryTrials?: boolean;
+  trialWindow?: number; trialBaselineScore?: number; advisoryTrials?: boolean; failFastOnError?: boolean;
   workflowTrial?: { sampleVersion: string; samples: WorkflowReplaySample[]; replay: (workflowSource: string, sample: WorkflowReplaySample) => Promise<WorkflowReplayResult> };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
@@ -203,7 +203,7 @@ export function createSelfEvolutionSystem(options: {
       }
       return { ok: true };
     } });
-  const trials = new TrialController({ store, window: options.trialWindow, advisoryOnly: options.advisoryTrials });
+  const trials = new TrialController({ store, window: options.trialWindow, advisoryOnly: options.advisoryTrials, failFastOnError: options.failFastOnError });
   const trialPath = join(options.runDir, "trial-state.json");
   const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
   trials.hydrate(saved?.trials ?? saved?.trial);
@@ -767,8 +767,16 @@ export function createSelfEvolutionSystem(options: {
       const settledTrials = trials.recordAll(activeTrial => {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
+        const componentError = log.list().some(event =>
+          event.unitId === outcome.unitId
+          && event.kind === "bound_use"
+          && event.payload.ok === false
+          && (event.payload.component as Component | undefined)?.kind === activeTrial.kind
+          && (event.payload.component as Component | undefined)?.name === activeTrial.name
+          && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
-          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions };
+          score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
+          ...(componentError ? { componentError: true } : {}) };
       });
       for (const trial of settledTrials) {
         const trialFacts = components.get(`${trial.trial.kind}/${trial.trial.name}@v${trial.trial.version}:${trial.trial.hash}`);

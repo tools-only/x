@@ -1,0 +1,439 @@
+"""Ready-to-run launcher for ACL 2027 core ablations (Frontier Eng Lite & CL Bench).
+
+Safety gate: defaults to --dry-run (writes manifest.json and plan_commands.json
+with zero API calls). Passing --execute ALSO requires --confirm-budget.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO / "config" / "ablations" / "core_ablations.json"
+TRACKED_FILES = (
+    "packages/cognitive-harness/src/kernel/host_pi.ts",
+    "packages/cognitive-harness/src/kernel/ablation_presets.ts",
+    "packages/cognitive-harness/src/kernel/rolling_summary.ts",
+    "packages/cognitive-harness/src/kernel/evolution_policy.ts",
+    "packages/cognitive-harness/src/kernel/evolution_economics.ts",
+    "packages/cognitive-harness/src/kernel/trial_controller.ts",
+    "integrations/frontier_engineering/pi_extension.ts",
+    "integrations/frontier_engineering/pi_algorithm.py",
+    "integrations/continual_learning_bench/extension.ts",
+    "integrations/continual_learning_bench/qwen_cognitive/system.py",
+    "config/ablations/core_ablations.json",
+)
+
+
+def _load_matrix(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _git_head() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _source_hashes(config_path: Path | None = None) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for rel in TRACKED_FILES:
+        file_path = REPO / rel
+        if file_path.is_file():
+            hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    if config_path is not None and config_path.is_file():
+        try:
+            key = str(config_path.resolve().relative_to(REPO)).replace("\\", "/")
+        except ValueError:
+            key = str(config_path.resolve())
+        hashes[key] = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    return hashes
+
+
+def _resolve_arms(matrix: dict[str, Any], wave: str, explicit_arms: str | None) -> list[str]:
+    variants = matrix["variants"]
+    if explicit_arms:
+        arms = [item.strip() for item in explicit_arms.split(",") if item.strip()]
+    else:
+        waves = matrix["waves"]
+        if wave not in waves:
+            raise ValueError(f"unknown wave: {wave!r} (available: {sorted(waves)})")
+        arms = list(waves[wave])
+    unknown = [arm for arm in arms if arm not in variants]
+    if unknown:
+        raise ValueError(f"unknown ablation variant IDs: {unknown} (allowed: {sorted(variants)})")
+    return arms
+
+
+def _build_schedule(
+    tasks: list[str],
+    arms: list[str],
+    repeats: int,
+    seed: int,
+    block_randomize: bool,
+) -> list[dict[str, Any]]:
+    rng = random.Random(seed)
+    entries: list[dict[str, Any]] = []
+    for repeat_idx in range(repeats):
+        for task in tasks:
+            order = list(arms)
+            if block_randomize:
+                rng.shuffle(order)
+            for arm_id in order:
+                entries.append({
+                    "repeat_idx": repeat_idx,
+                    "task": task,
+                    "arm_id": arm_id,
+                })
+    return entries
+
+
+def _build_frontier_command(
+    entry: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    run_dir: Path,
+    frontier_root: Path,
+    model: str,
+    effort: str,
+    iterations: int,
+    max_model_calls: int,
+    max_wall_seconds: int | None,
+    periodic_every_n: int,
+    max_adapt_reviews: int,
+    continuity_max_chars: int,
+) -> tuple[list[str], dict[str, str]]:
+    cmd = [
+        sys.executable, "-m", "integrations.frontier_engineering",
+        "task=unified",
+        f"task.benchmark={entry['task']}",
+        "algorithm=openevolve",
+        "algorithm.name=cognitive_pi",
+        f"algorithm.iterations={iterations}",
+        f"+algorithm.max_model_calls={max_model_calls}",
+        f"+algorithm.evolution_arm={variant['frontier_arm']}",
+        f"+algorithm.thinking={effort}",
+        f"+algorithm.lock_reasoning_effort={'true' if variant.get('lock_effort') else 'false'}",
+        f"+algorithm.continuity_max_chars={continuity_max_chars}",
+        f"llm.model={model}",
+        f"paths.repo_root={frontier_root}",
+        f"run.output_dir={run_dir}",
+    ]
+    if max_wall_seconds is not None and max_wall_seconds > 0:
+        cmd.append(f"+algorithm.max_wall_seconds={max_wall_seconds}")
+    if variant["frontier_arm"] == "periodic_adaptation":
+        cmd.append(f"+algorithm.periodic_every_n={periodic_every_n}")
+    if max_adapt_reviews > 0:
+        cmd.append(f"+algorithm.max_adapt_reviews={max_adapt_reviews}")
+    for key in ("review_mode", "evolution_policy_mode", "consistency_mode"):
+        if variant.get(key) is not None:
+            cmd.append(f"+algorithm.{key}={variant[key]}")
+    for key in ("policy_eta", "token_lambda"):
+        if variant.get(key) is not None:
+            cmd.append(f"+algorithm.{key}={float(variant[key])}")
+    for key in ("fail_fast_on_error", "enforce_escalation_guard"):
+        if variant.get(key) is not None:
+            cmd.append(f"+algorithm.{key}={'true' if variant[key] else 'false'}")
+    return cmd, {}
+
+
+def _build_clbench_command(
+    entry: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    run_id: str,
+    clbench_root: Path,
+    model: str,
+    effort: str,
+    system_timeout: int,
+    max_wall_seconds: int,
+    periodic_every_n: int,
+    max_adapt_reviews: int,
+    continuity_max_chars: int,
+    schedule: str,
+) -> tuple[list[str], dict[str, str]]:
+    arm_name = str(variant["clbench_arm"])
+    env_overrides = {
+        "CLBENCH_ABLATION_ARM": arm_name,
+        "CLBENCH_EVOLUTION": "0" if arm_name in {"static_matched", "pure_reason"} else "1",
+        "CLBENCH_LOCK_THINKING": "1" if variant.get("lock_effort") else "0",
+        "CLBENCH_CONTINUITY_MAX_CHARS": str(continuity_max_chars),
+    }
+    if arm_name == "periodic_adaptation":
+        env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(periodic_every_n)
+    if max_adapt_reviews > 0:
+        env_overrides["CLBENCH_MAX_ADAPT_REVIEWS"] = str(max_adapt_reviews)
+    for key, env_key in (
+        ("evolution_policy_mode", "CLBENCH_EVOLUTION_POLICY_MODE"),
+        ("consistency_mode", "CLBENCH_CONSISTENCY_MODE"),
+    ):
+        if variant.get(key) is not None:
+            env_overrides[env_key] = str(variant[key])
+    for key, env_key in (
+        ("policy_eta", "CLBENCH_POLICY_ETA"),
+        ("token_lambda", "CLBENCH_TOKEN_LAMBDA"),
+    ):
+        if variant.get(key) is not None:
+            env_overrides[env_key] = str(float(variant[key]))
+    for key, env_key in (
+        ("fail_fast_on_error", "CLBENCH_FAIL_FAST_ON_ERROR"),
+        ("enforce_escalation_guard", "CLBENCH_ENFORCE_ESCALATION_GUARD"),
+    ):
+        if variant.get(key) is not None:
+            env_overrides[env_key] = "1" if variant[key] else "0"
+    cmd = [
+        sys.executable,
+        str(REPO / "tools" / "run_clbench_bounded.py"),
+        "--clbench-root", str(clbench_root),
+        "--seconds", str(max(0, max_wall_seconds)),
+        "--run-id", run_id,
+        "run", entry["task"],
+        "--system", "qwen_cognitive",
+        "--schedule", schedule,
+        "--runs", "1",
+        "--max-workers", "1",
+        "--system.model", model,
+        "--system.thinking", effort,
+        "--system.timeout", str(system_timeout),
+        "--system.ablation_arm", arm_name,
+        "--system.lock_thinking", "true" if variant.get("lock_effort") else "false",
+        "--system.continuity_max_chars", str(continuity_max_chars),
+    ]
+    if arm_name == "periodic_adaptation":
+        cmd.extend(["--system.periodic_every_n", str(periodic_every_n)])
+    if max_adapt_reviews > 0:
+        cmd.extend(["--system.max_adapt_reviews", str(max_adapt_reviews)])
+    for key in ("evolution_policy_mode", "consistency_mode"):
+        if variant.get(key) is not None:
+            cmd.extend([f"--system.{key}", str(variant[key])])
+    for key in ("policy_eta", "token_lambda"):
+        if variant.get(key) is not None:
+            cmd.extend([f"--system.{key}", str(float(variant[key]))])
+    for key in ("fail_fast_on_error", "enforce_escalation_guard"):
+        if variant.get(key) is not None:
+            cmd.extend([f"--system.{key}", "true" if variant[key] else "false"])
+    cmd = [arg.replace("_", "-") if arg.startswith("--system.") else arg for arg in cmd]
+    return cmd, env_overrides
+
+
+def _normalize_frontier_summary(run_dir: Path, entry: dict[str, Any], variant: dict[str, Any], model: str, effort: str, git_head: str) -> dict[str, Any]:
+    result_path = run_dir / "result.json"
+    data = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return {
+        "run_id": run_dir.name,
+        "git_head": git_head,
+        "benchmark": "frontier_eng_lite",
+        "task_id": entry["task"],
+        "repeat_idx": entry["repeat_idx"],
+        "method": f"layered_harness:{entry['arm_id']}",
+        "ablation_arm": variant["frontier_arm"],
+        "backbone": model,
+        "reasoning_effort": effort,
+        "primary_score": data.get("best_score"),
+        "stateless_score": None,
+        "valid_rate": data.get("valid_rate"),
+        "eval_calls": data.get("evaluated_candidates"),
+        "total_tokens": usage.get("total_tokens"),
+        "reasoning_tokens": usage.get("reasoning_tokens"),
+        "wall_seconds": data.get("elapsed_seconds"),
+        "failure_flag": not bool(data.get("completed", False)),
+        "cost_breakdown": usage,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--benchmark", required=True, choices=("frontier", "clbench"))
+    parser.add_argument("--wave", default="wave1", help="Wave name defined in --config.")
+    parser.add_argument("--arms", default=None, help="Explicit comma-separated variant IDs (e.g. F,A1,A2).")
+    parser.add_argument("--tasks", required=True, help="Comma-separated benchmark task IDs.")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-block-randomize", action="store_true")
+    parser.add_argument("--model", default="glm-5.3-flash")
+    parser.add_argument("--effort-e0", default=None)
+    parser.add_argument("--effort-e1", default=None)
+    parser.add_argument("--frontier-root", type=Path, default=Path("/root/frontier-engineering"))
+    parser.add_argument("--clbench-root", type=Path, default=Path("D:/clbench-qwen-cognitive-https"))
+    parser.add_argument("--schedule", default="default")
+    parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--max-model-calls", type=int, default=400)
+    parser.add_argument("--max-wall-seconds", type=int, default=0)
+    parser.add_argument("--system-timeout", type=int, default=600)
+    parser.add_argument("--periodic-every-n", type=int, default=None)
+    parser.add_argument("--max-adapt-reviews", type=int, default=None)
+    parser.add_argument("--continuity-max-chars", type=int, default=None)
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true", help="Write manifest and commands without launching runs (default).")
+    parser.add_argument("--execute", action="store_true", help="Execute live runs (requires --confirm-budget).")
+    parser.add_argument("--confirm-budget", action="store_true", help="Explicit confirmation for paid live execution.")
+    args = parser.parse_args(argv)
+
+    if args.execute and not args.confirm_budget:
+        parser.error("paid run requires --execute --confirm-budget; omit --execute for dry-run")
+    if args.execute and args.dry_run:
+        parser.error("choose either --dry-run or --execute")
+    if args.repeats < 1:
+        parser.error("--repeats must be >= 1")
+
+    matrix = _load_matrix(args.config)
+    defaults = matrix["defaults"]
+    arms = _resolve_arms(matrix, args.wave, args.arms)
+    tasks = [item.strip() for item in args.tasks.split(",") if item.strip()]
+    if not tasks:
+        parser.error("--tasks must list at least one task")
+
+    effort_e0 = args.effort_e0 or str(defaults["effort_e0"])
+    effort_e1 = args.effort_e1 or str(defaults["effort_e1"])
+    periodic_every_n = args.periodic_every_n if args.periodic_every_n is not None else int(
+        defaults["periodic_every_n_frontier"] if args.benchmark == "frontier" else defaults["periodic_every_n_clbench"]
+    )
+    max_adapt_reviews = args.max_adapt_reviews if args.max_adapt_reviews is not None else int(defaults["max_adapt_reviews"])
+    continuity_max_chars = args.continuity_max_chars if args.continuity_max_chars is not None else int(defaults["continuity_max_chars"])
+
+    git_head = _git_head()
+    schedule_entries = _build_schedule(tasks, arms, args.repeats, args.seed, not args.no_block_randomize)
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+
+    planned: list[dict[str, Any]] = []
+    for index, entry in enumerate(schedule_entries, 1):
+        variant = matrix["variants"][entry["arm_id"]]
+        effort = effort_e1 if variant["effort_tier"] == "E1" else effort_e0
+        slug = entry["task"].replace("/", "__").replace("\\", "__")
+        run_id = f"{index:03d}-{entry['arm_id']}-r{entry['repeat_idx']}-{slug}"
+        run_dir = output / run_id
+        if args.benchmark == "frontier":
+            cmd, env_overrides = _build_frontier_command(
+                entry,
+                variant,
+                run_dir=run_dir,
+                frontier_root=args.frontier_root,
+                model=args.model,
+                effort=effort,
+                iterations=args.iterations,
+                max_model_calls=args.max_model_calls,
+                max_wall_seconds=args.max_wall_seconds or None,
+                periodic_every_n=periodic_every_n,
+                max_adapt_reviews=max_adapt_reviews,
+                continuity_max_chars=continuity_max_chars,
+            )
+            cwd = str(args.frontier_root)
+        else:
+            cmd, env_overrides = _build_clbench_command(
+                entry,
+                variant,
+                run_id=run_id,
+                clbench_root=args.clbench_root,
+                model=args.model,
+                effort=effort,
+                system_timeout=args.system_timeout,
+                max_wall_seconds=args.max_wall_seconds,
+                periodic_every_n=periodic_every_n,
+                max_adapt_reviews=max_adapt_reviews,
+                continuity_max_chars=continuity_max_chars,
+                schedule=args.schedule,
+            )
+            cwd = str(REPO)
+        planned.append({
+            "index": index,
+            "run_id": run_id,
+            "task": entry["task"],
+            "repeat_idx": entry["repeat_idx"],
+            "arm_id": entry["arm_id"],
+            "ablation_arm": variant["frontier_arm"] if args.benchmark == "frontier" else variant["clbench_arm"],
+            "effort_tier": variant["effort_tier"],
+            "effort": effort,
+            "lock_effort": bool(variant.get("lock_effort")),
+            "cwd": cwd,
+            "env_overrides": env_overrides,
+            "command": cmd,
+            "run_dir": str(run_dir),
+        })
+
+    manifest = {
+        "schema_version": 1,
+        "mode": "execute" if args.execute else "dry_run",
+        "git_head": git_head,
+        "source_hashes": _source_hashes(args.config),
+        "benchmark": args.benchmark,
+        "wave": args.wave if not args.arms else "custom",
+        "arms": arms,
+        "tasks": tasks,
+        "repeats": args.repeats,
+        "seed": args.seed,
+        "block_randomized": not args.no_block_randomize,
+        "model": args.model,
+        "effort_e0": effort_e0,
+        "effort_e1": effort_e1,
+        "periodic_every_n": periodic_every_n,
+        "max_adapt_reviews": max_adapt_reviews,
+        "continuity_max_chars": continuity_max_chars,
+        "total_runs": len(planned),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    (output / "plan_commands.json").write_text(json.dumps(planned, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if not args.execute:
+        print(json.dumps({
+            "status": "dry_run_ok",
+            "output": str(output),
+            "manifest": str(output / "manifest.json"),
+            "plan_commands": str(output / "plan_commands.json"),
+            "total_runs": len(planned),
+            "arms": arms,
+            "tasks": tasks,
+        }, indent=2, ensure_ascii=False))
+        return 0
+
+    summary_path = output / "summary.jsonl"
+    for item in planned:
+        env = os.environ.copy()
+        env.update(item["env_overrides"])
+        if args.benchmark == "frontier":
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{REPO}{os.pathsep}{args.frontier_root}" + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
+        started = time.monotonic()
+        proc = subprocess.run(item["command"], cwd=item["cwd"], env=env, check=False)
+        elapsed = round(time.monotonic() - started, 3)
+        variant = matrix["variants"][item["arm_id"]]
+        if args.benchmark == "frontier":
+            row = _normalize_frontier_summary(Path(item["run_dir"]), item, variant, args.model, item["effort"], git_head)
+            row["returncode"] = proc.returncode
+            row["wall_seconds"] = row["wall_seconds"] or elapsed
+        else:
+            row = {
+                "run_id": item["run_id"],
+                "git_head": git_head,
+                "benchmark": "cl_bench",
+                "task_id": item["task"],
+                "repeat_idx": item["repeat_idx"],
+                "method": f"layered_harness:{item['arm_id']}",
+                "ablation_arm": item["ablation_arm"],
+                "backbone": args.model,
+                "reasoning_effort": item["effort"],
+                "returncode": proc.returncode,
+                "wall_seconds": elapsed,
+                "failure_flag": proc.returncode != 0,
+            }
+        with summary_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

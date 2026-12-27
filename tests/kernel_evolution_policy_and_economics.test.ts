@@ -1,0 +1,487 @@
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { EvolutionPolicyStore } from "../packages/cognitive-harness/src/kernel/evolution_policy.ts";
+import { EvolutionEconomicsStore } from "../packages/cognitive-harness/src/kernel/evolution_economics.ts";
+import { TrialController } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
+import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
+import { installPiHost, normalizeAblationArm, resolveAblationPreset } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import type { DomainAdapter } from "../packages/cognitive-harness/src/kernel/domain_adapter.ts";
+
+function makeFakePi() {
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const api = {
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+  } as any;
+  return { api, tools, commands, hooks };
+}
+
+function makeAdapter(): DomainAdapter {
+  let unit = 1;
+  return {
+    domainId: "test_domain",
+    describe: () => ({ taskPrompt: "Solve.", nativeTools: [{ name: "submit" }], unitName: "unit", budgets: {} }),
+    onInput: (raw: any) => [{ unitId: unit, actor: "system", kind: "input", payload: { goalSummary: String(raw.task?.prompt ?? ""), ...raw } }],
+    onReceipt: (raw: any) => {
+      const r = raw.receipt ?? raw;
+      const status = String(r.status ?? "unknown");
+      const graded = ["executed", "rejected", "environment_error"].includes(status);
+      return [{ unitId: unit, actor: "system", kind: "receipt", provenance: graded ? "evaluator" : "host",
+        payload: { ...r, status, ...(graded ? { valid: status === "executed" } : {}), summary: String(r.feedback ?? status) } }];
+    },
+    closeUnit: (raw: any) => {
+      const r = raw.receipt ?? raw;
+      const status = String(r.status ?? "unknown");
+      const graded = ["executed", "rejected", "environment_error"].includes(status);
+      const out: any = { unitId: unit++, valid: status === "executed", done: Boolean(r.run_complete),
+        failures: Number(status === "rejected" || status === "environment_error"), provenance: graded ? "evaluator" : "host",
+        score: typeof r.score === "number" ? r.score : undefined, summary: String(r.feedback ?? status) };
+      if (!graded) delete out.valid;
+      return out;
+    },
+  };
+}
+
+test("MWLE Hedge updates, floor, tri-valued neutrality, saturation escalation, and L4/L5 reset", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwle-test-"));
+  const store = new EvolutionPolicyStore(join(dir, "evolution-policy-state.json"));
+  const snap0 = store.snapshotForDossier();
+  assert.equal(snap0.mode, "normal");
+  assert.equal(snap0.layer_weights.L1, 0.2);
+
+  // Neutral unscored window keeps weights unchanged
+  store.recordReviewCompleted({ sequence: 2, boundary: 1, changedLayers: ["L1"], decision: "evolved", window: 1, baselineErrorRate: 0, baselineUnitTokens: 1000 });
+  const r0 = store.observeUnit({ sequence: 4, comparable: false, valid: true, unitErrors: 0, unitTokens: 1000, mutatedLayerInvoked: true, trialReverted: false });
+  assert.equal(r0.settled, true);
+  assert.equal(r0.reward, 0);
+  assert.equal(r0.reason, "inconclusive_unscored");
+  assert.equal(store.snapshotForDossier().layer_weights.L1, 0.2);
+
+  // Two fast-reverts / harms on L1 decay L1 and escalate to higher layers
+  store.recordReviewCompleted({ sequence: 6, boundary: 2, changedLayers: ["L1"], decision: "evolved", window: 2 });
+  const r1 = store.observeUnit({ sequence: 8, comparable: true, improved: false, valid: false, unitErrors: 1, unitTokens: 1000, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L1"] });
+  assert.equal(r1.reward, -1);
+  assert.ok(r1.weights.L1 < 0.2);
+  assert.ok(r1.weights.L4 > r1.weights.L1);
+
+  store.recordReviewCompleted({ sequence: 10, boundary: 3, changedLayers: ["L1"], decision: "evolved", window: 2 });
+  const r2 = store.observeUnit({ sequence: 12, comparable: true, improved: false, valid: false, unitErrors: 1, unitTokens: 1000, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L1"] });
+  assert.equal(r2.mode, "escalate_higher");
+  assert.deepEqual(store.snapshotForDossier().recommended_layers, ["L4", "L5"],
+    "escalation must not let equal-weight lower layers displace higher-layer recommendations");
+  assert.ok(r2.weights.L1 >= 0.04, "weight must obey non-starvation floor");
+
+  // L4/L5 review resets escalation back to normal
+  store.recordReviewCompleted({ sequence: 14, boundary: 4, changedLayers: ["L4"], decision: "evolved", window: 1 });
+  assert.equal(store.mode, "normal");
+  const r3 = store.observeUnit({ sequence: 16, comparable: true, improved: true, valid: true, unitErrors: 0, unitTokens: 800, mutatedLayerInvoked: true, trialReverted: false });
+  assert.equal(r3.reward, 1);
+  assert.ok(r3.weights.L4 > r2.weights.L4);
+});
+
+test("MWLE recommendations preserve normal ranking and allowed-layer boundaries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwle-ranking-"));
+  const store = new EvolutionPolicyStore(join(dir, "policy.json"));
+  assert.deepEqual(store.recommendedLayers(), ["L1", "L2"]);
+  store.recordReviewCompleted({ sequence: 1, boundary: 1, changedLayers: ["L3"], decision: "evolved", window: 1 });
+  store.observeUnit({ sequence: 2, comparable: true, improved: true, valid: true, unitErrors: 0, unitTokens: 100, mutatedLayerInvoked: true, trialReverted: false });
+  assert.equal(store.recommendedLayers()[0], "L3", "unequal weights remain primary");
+  for (let i = 0; i < 2; i++) {
+    store.recordReviewCompleted({ sequence: 3 + i, boundary: 2 + i, changedLayers: ["L2"], decision: "evolved", window: 1 });
+    store.observeUnit({ sequence: 4 + i, comparable: true, valid: false, unitErrors: 1, unitTokens: 100, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L2"] });
+  }
+  assert.equal(store.mode, "escalate_higher");
+  assert.deepEqual(store.recommendedLayers(), ["L3", "L4"], "escalation resolves ties, not overriding higher learned weights");
+  const restricted = new EvolutionPolicyStore(join(dir, "restricted.json"), { allowedLayers: ["L2", "L5"] });
+  for (let i = 0; i < 2; i++) {
+    restricted.recordReviewCompleted({ sequence: i, boundary: i, changedLayers: ["L2"], decision: "evolved", window: 1 });
+    restricted.observeUnit({ sequence: i + 1, comparable: true, valid: false, unitErrors: 1, unitTokens: 100, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L2"] });
+  }
+  assert.equal(restricted.mode, "escalate_higher");
+  assert.deepEqual(restricted.recommendedLayers(), ["L5", "L2"], "disallowed layers must not be introduced");
+});
+
+test("MWLE pending attribution requires the changed component version, not an old same-layer use", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwle-identity-"));
+  const path = join(dir, "policy.json");
+  let store = new EvolutionPolicyStore(path);
+  store.recordReviewCompleted({ sequence: 1, boundary: 1, changedLayers: ["L1"], decision: "evolved", window: 1,
+    changedComponents: [{ kind: "tool", name: "new_helper", version: 2 }] });
+  store = new EvolutionPolicyStore(path);
+  assert.equal(store.wasChangedComponentUsed([{ kind: "tool", name: "old_helper", version: 2 }]), false);
+  assert.equal(store.wasChangedComponentUsed([{ kind: "tool", name: "new_helper", version: 1 }]), false);
+  assert.equal(store.wasChangedComponentUsed([{ kind: "tool", name: "new_helper", version: 3 }]), false);
+  assert.equal(store.wasChangedComponentUsed([{ kind: "tool", name: "new_helper", version: 2 }]), true);
+  const result = store.observeUnit({ sequence: 2, comparable: false, valid: true, unitErrors: 0, unitTokens: 50,
+    mutatedLayerInvoked: store.wasChangedComponentUsed([{ kind: "tool", name: "old_helper", version: 2 }]), trialReverted: false });
+  assert.notEqual(result.reason, "confirmed_win_efficiency");
+});
+
+test("Injected material without attributable semantic use remains neutral, not dangling or an efficiency win", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwle-injection-neutral-"));
+  const path = join(dir, "state.json");
+  let store = new EvolutionPolicyStore(path);
+  store.recordReviewCompleted({ sequence: 1, boundary: 1, changedLayers: ["L2"], decision: "evolved", window: 2,
+    changedComponents: [{ kind: "memory", name: "note", version: 1 }], baselineUnitTokens: 1000 });
+  store.observeUnit({ sequence: 2, comparable: false, valid: true, unitErrors: 0, unitTokens: 100,
+    mutatedLayerInvoked: false, mutatedMaterialExposed: true, trialReverted: false });
+  store = new EvolutionPolicyStore(path);
+  const result = store.observeUnit({ sequence: 3, comparable: true, improved: false, valid: true, unitErrors: 0, unitTokens: 100,
+    mutatedLayerInvoked: false, trialReverted: false });
+  assert.equal(result.reward, 0, "exposure alone proves neither success nor non-use, even with a later comparable receipt");
+  assert.equal(result.reason, "inconclusive_material_exposure");
+});
+
+test("TrialController failFastOnError rolls back immediately on failing component error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ff-trial-"));
+  const components = new LayeredComponents(join(dir, "components"));
+  const v1 = components.reflect("define", "tool", "helper", "def helper(a): return a", "v1");
+  const v2 = components.reflect("redefine", "tool", "helper", "def helper(a): raise RuntimeError('boom')", "v2");
+  const ctrl = new TrialController({ store: components, window: 4, advisoryOnly: true, failFastOnError: true });
+  ctrl.activate(v2, 1, { baselineScore: 10 });
+  const res = ctrl.record({ unitId: 2, valid: false, failures: 1, score: null, authoritative: true, interventions: 1, componentError: true }, "tool");
+  assert.equal(res.verdict, "rolled_back");
+  assert.equal(res.trial.fastReverted, true);
+  assert.equal(components.current("tool", "helper")?.body, v1.body);
+});
+
+test("EvolutionEconomicsStore 4-bucket ledger, payback horizon decay, and context-tax demotion", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-test-"));
+  const store = new EvolutionEconomicsStore(join(dir, "econ.json"), { tokenLambda: 0.4, maxUnits: 10 });
+  store.recordTaskTokens(4000);
+  store.recordAdaptTokens(8000);
+  store.recordContextExposure([{ id: "memory/verbose", chars: 2000 }]);
+  const ledger = store.ledger;
+  assert.equal(ledger.exec_tokens, 4000);
+  assert.equal(ledger.adapt_tokens, 8000);
+  assert.equal(ledger.ctx_tax_tokens, 500);
+  assert.equal(ledger.total_tokens, 12500);
+
+  // Lambda=0.4 => K_idle = max(2, ceil(4 / 1.8)) = 3
+  assert.equal(store.idleDemotionThreshold(), 3);
+  assert.equal(store.settleUnit({ unitIndex: 1, shownComponentIds: ["memory/verbose"], usedComponentIds: [], unitTokens: 4000, valid: true }).demoted.length, 0);
+  assert.equal(store.settleUnit({ unitIndex: 2, shownComponentIds: ["memory/verbose"], usedComponentIds: [], unitTokens: 4000, valid: true }).demoted.length, 0);
+  const s3 = store.settleUnit({ unitIndex: 3, shownComponentIds: ["memory/verbose"], usedComponentIds: [], unitTokens: 4000, valid: true });
+  assert.deepEqual(s3.demoted, ["memory/verbose"]);
+  assert.equal(store.isDemoted("memory/verbose"), true);
+
+  // Explicit use restores immediately
+  store.markUsed("memory/verbose");
+  assert.equal(store.isDemoted("memory/verbose"), false);
+
+  // End-game horizon=1 cannot pay back expensive review at lambda=0.4
+  store.recordReviewCompleted();
+  const gate = store.evaluatePaybackGate({ unitIndex: 9, signals: ["milestone"] });
+  assert.equal(gate.allow, false);
+  assert.equal(gate.tier, "skip");
+  assert.equal(gate.reason, "skipped_negative_voc");
+
+  // Lambda=0 is always unconstrained pass-through
+  const zeroStore = new EvolutionEconomicsStore(join(dir, "econ-zero.json"), { tokenLambda: 0, maxUnits: 10 });
+  assert.equal(zeroStore.evaluatePaybackGate({ unitIndex: 9, signals: ["milestone"] }).allow, true);
+  assert.equal(zeroStore.idleDemotionThreshold(), null);
+});
+
+test("Host suppresses Decision Brief under rolling_summary and disables GCCP under legacy_unverified", async () => {
+  assert.equal(normalizeAblationArm("no_codeact"), "pure_reason");
+  assert.equal(normalizeAblationArm("no_policy"), "unified_no_policy");
+  assert.equal(resolveAblationPreset("no_consistency").consistencyMode, "legacy_unverified");
+
+  const runArm = async (opts: { continuityMode?: "structured" | "rolling_summary"; consistencyMode?: "full" | "legacy_unverified" }) => {
+    const root = mkdtempSync(join(tmpdir(), "host-gccp-"));
+    const { api, tools, commands, hooks } = makeFakePi();
+    installPiHost(api, {
+      root, adapter: makeAdapter(), reviewPrompt: "review",
+      prime: [true, true, true, true], evolutionEnabled: true,
+      submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+      continuityMode: opts.continuityMode,
+      consistencyMode: opts.consistencyMode,
+      defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 2 },
+    });
+    try {
+      // Define an unverified plain-text memory and a pending proposal trigger via task state
+      await tools.get("reflect_component").execute("m1", {
+        op: "define", kind: "memory", name: "plain_note", body: "unverified claim text", summary: "plain", scope: "run",
+      });
+      await tools.get("update_task_state").execute("u1", { hypothesis: "H1" });
+      appendFileSync(join(root, "proposals.jsonl"), JSON.stringify({
+        id: "prop@1", source_boundary: 0, track: "unified", status: "proposed",
+        hypothesis: "Try alternative approach", test: "run unit", expected: "improve",
+        ttl: 3, age: 0, created_at: new Date().toISOString(),
+      }) + "\n");
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "go" } }) + "\n");
+      await commands.get("_cognitive_sync").handler("1");
+      const out = await hooks.get("before_agent_start")({ systemPrompt: "Task" }, {});
+      return out;
+    } finally {
+      hooks.get("session_shutdown")?.();
+    }
+  };
+
+  const fullOut = await runArm({ continuityMode: "structured", consistencyMode: "full" });
+  assert.match(fullOut.systemPrompt, /\[Shared Task State\]/);
+  assert.match(fullOut.systemPrompt, /on-demand: read_component, unverified/);
+  assert.ok(fullOut.message?.customType === "decision_brief");
+
+  const rollingOut = await runArm({ continuityMode: "rolling_summary", consistencyMode: "full" });
+  assert.equal(rollingOut.message, undefined, "rolling_summary must suppress Decision Brief");
+
+  const legacyOut = await runArm({ continuityMode: "structured", consistencyMode: "legacy_unverified" });
+  assert.doesNotMatch(legacyOut.systemPrompt, /\[Shared Task State\]/);
+  assert.equal(legacyOut.message, undefined, "legacy_unverified must suppress Decision Brief");
+  assert.match(legacyOut.systemPrompt, /MEMORY plain_note v1: unverified claim text/, "legacy_unverified allows unverified L2 memory inline");
+});
+
+test("Host writes evolution-policy-state.json and evolution-economics-state.json and exposes them in dossier", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-econ-wire-"));
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, {
+    root, adapter: makeAdapter(), reviewPrompt: "review",
+    prime: [true, true, true, true], evolutionEnabled: true,
+    evolutionPolicyMode: "mwle", enforceEscalationGuard: true, tokenLambda: 0.4, maxUnits: 10,
+    dossierMode: "legacy",
+    submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 2 },
+  });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q1" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    await hooks.get("message_end")({ message: { role: "assistant", usage: { total_tokens: 2000 } } });
+    const sub = await tools.get("submit").execute("s1", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+      sequence: 2, type: "receipt", receipt: { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+    }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    assert.ok(existsSync(join(root, "evolution-economics-state.json")));
+    const econ = JSON.parse(readFileSync(join(root, "evolution-economics-state.json"), "utf8"));
+    assert.equal(econ.ledger.exec_tokens, 2000);
+    assert.equal(econ.lambda, 0.4);
+  } finally {
+    hooks.get("session_shutdown")?.();
+  }
+});
+
+test("Host attributes a review window to the changed skill, not another skill in its layer", async () => {
+  for (const usedName of ["older_skill", "changed_skill"]) {
+    const root = mkdtempSync(join(tmpdir(), "host-exact-credit-"));
+    const components = new LayeredComponents(join(root, "components"));
+    components.reflect("define", "skill", "older_skill", "Old reusable procedure.", "old");
+    const { api, tools, commands, hooks } = makeFakePi();
+    installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+      evolutionEnabled: true, evolutionPolicyMode: "mwle", tokenLambda: 0, reviewMode: "unified", dossierMode: "legacy",
+      submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+      defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 1 } });
+    const settle = async (unit: number) => {
+      const sequence = 2 * unit - 1;
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence, type: "input", task: { prompt: "q" } }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(sequence));
+      if (unit > 1) await tools.get("read_component").execute(`read-${unit}`, { kind: "skill", name: usedName });
+      const sub = await tools.get("submit").execute(`s-${unit}`, { action: { x: unit } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: sequence + 1, type: "receipt", receipt: {
+        action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(sequence + 1));
+    };
+    try {
+      await settle(1);
+      await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+        streamSimple: () => ({ result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "define", name: "reflect_component", arguments: { op: "define", kind: "skill", name: "changed_skill", body: "New reusable procedure.", summary: "new" } },
+          { type: "toolCall", id: "finish", name: "finish_evolution", arguments: { decision: "evolved", note: "defined skill" } }
+        ] }) })
+      } });
+      const pending = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8")).pending;
+      assert.deepEqual(pending.changed_components.map((c: any) => c.name), ["changed_skill"]);
+      await settle(2);
+      const next = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+      assert.equal(next.pending.window_invoked, usedName === "changed_skill", "host must pass exact read identity, not layer membership");
+      await settle(3);
+      const final = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+      assert.equal(final.last_reward.reason, usedName === "changed_skill" ? "confirmed_win_efficiency" : "stale_or_dangling");
+    } finally { hooks.get("session_shutdown")?.(); }
+  }
+});
+
+test("Host credits L5 only when its exact control version is consumed", async () => {
+  for (const consumed of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "host-l5-credit-"));
+    const components = new LayeredComponents(join(root, "components"));
+    const component = components.reflect("define", "orchestration", "control_policy", JSON.stringify({ policy: { controls: { phase: "VERIFY" } } }), "control");
+    const policy = new EvolutionPolicyStore(join(root, "evolution-policy-state.json"));
+    policy.recordReviewCompleted({ sequence: 0, boundary: 0, changedLayers: ["L5"], decision: "evolved", window: 2,
+      changedComponents: [{ kind: "orchestration", name: component.name, version: component.version }] });
+    const { api, tools, commands, hooks } = makeFakePi();
+    installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+      evolutionEnabled: true, evolutionPolicyMode: "mwle", tokenLambda: 0,
+      submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query" });
+    try {
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" },
+        ...(consumed ? { control_consumptions: [{ control: "phase", effective_value: "VERIFY", changed: false }] } : {}) }) + "\n");
+      await commands.get("_cognitive_sync").handler("1");
+      const sub = await tools.get("submit").execute("s", { action: { x: 1 } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+        action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+      await commands.get("_cognitive_sync").handler("2");
+      // The first receipt restores declarative controls; consume the live source on the next input.
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "q2" },
+        ...(consumed ? { control_consumptions: [{ control: "phase", effective_value: "VERIFY", changed: false }] } : {}) }) + "\n");
+      await commands.get("_cognitive_sync").handler("3");
+      const second = await tools.get("submit").execute("s2", { action: { x: 2 } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: {
+        action_id: second.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+      await commands.get("_cognitive_sync").handler("4");
+      const state = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+      assert.equal(state.last_reward.reason, consumed ? "inconclusive_unscored" : "stale_or_dangling", "publication alone must not count as control consumption");
+    } finally { hooks.get("session_shutdown")?.(); }
+  }
+});
+
+test("Host injection alone keeps a changed prompt neutral instead of rewarding or penalizing unseen use", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-material-neutral-"));
+  const components = new LayeredComponents(join(root, "components"));
+  const item = components.reflect("define", "prompt", "material_note", "A generic task note.", "note");
+  const policy = new EvolutionPolicyStore(join(root, "evolution-policy-state.json"));
+  policy.recordReviewCompleted({ sequence: 0, boundary: 0, changedLayers: ["L3"], changedComponents: [item], decision: "evolved", window: 1, baselineUnitTokens: 1000 });
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+    evolutionEnabled: true, evolutionPolicyMode: "mwle", submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query" });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const injected = await hooks.get("before_agent_start")({ systemPrompt: "Task" }, {});
+    assert.match(injected.systemPrompt, /A generic task note/);
+    const sub = await tools.get("submit").execute("s", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const state = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+    assert.equal(state.last_reward.reward, 0);
+    assert.equal(state.last_reward.reason, "inconclusive_material_exposure");
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("Reading executable component source is not a successful invocation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-read-not-use-"));
+  const components = new LayeredComponents(join(root, "components"));
+  const helper = components.reflect("define", "tool", "helper", "def helper(): return 1", "helper");
+  const policy = new EvolutionPolicyStore(join(root, "evolution-policy-state.json"));
+  policy.recordReviewCompleted({ sequence: 0, boundary: 0, changedLayers: ["L1"], changedComponents: [helper], decision: "evolved", window: 2 });
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+    evolutionEnabled: true, evolutionPolicyMode: "mwle", submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query" });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const read = await tools.get("read_component").execute("read", { kind: "tool", name: "helper" });
+    assert.equal(Boolean(read.isError), false);
+    const sub = await tools.get("submit").execute("s", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    assert.equal(JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8")).pending.window_invoked, false);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("Host reclassifies invalid-unit execution as waste without charging provider failures twice", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-waste-"));
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+    evolutionEnabled: false, tokenLambda: 0, submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query" });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    await hooks.get("message_end")({ message: { role: "assistant", usage: { totalTokens: 1000 } } });
+    await hooks.get("message_end")({ message: { role: "assistant", stopReason: "error", errorMessage: "upstream", usage: { totalTokens: 200 } } });
+    const sub = await tools.get("submit").execute("s", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: sub.details.action_id, status: "rejected", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const readLedger = () => JSON.parse(readFileSync(join(root, "evolution-economics-state.json"), "utf8")).ledger;
+    assert.equal(readLedger().exec_tokens, 0);
+    assert.equal(readLedger().waste_tokens, 1200);
+    assert.equal(readLedger().total_tokens, 1200);
+    await commands.get("_cognitive_sync").handler("2");
+    assert.equal(readLedger().waste_tokens, 1200, "receipt replay must not double transfer");
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "q2" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("3");
+    await hooks.get("message_end")({ message: { role: "assistant", usage: { totalTokens: 500 } } });
+    const next = await tools.get("submit").execute("s2", { action: { x: 2 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: {
+      action_id: next.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("4");
+    assert.equal(readLedger().exec_tokens, 500, "unscored valid exploration is not waste");
+    assert.equal(readLedger().waste_tokens, 1200);
+    assert.equal(readLedger().total_tokens, 1700);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("child ADAPT usage reaches economics once without charging TASK execution", async () => {
+  const root = mkdtempSync(join(tmpdir(), "adapt-accounting-"));
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review",
+    prime: [true, true, true, true], evolutionEnabled: true, tokenLambda: 0,
+    reviewMode: "unified", dossierMode: "legacy",
+    submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 1 } });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit").execute("a", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    let calls = 0;
+    await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+      streamSimple: () => { calls++; return { result: async () => ({ stopReason: "toolUse", usage: { totalTokens: 1234 }, content: [
+        { type: "toolCall", id: "finish", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }
+      ] }) }; }
+    } });
+    assert.equal(calls, 1, "must exercise the actual child review path");
+    const econ = JSON.parse(readFileSync(join(root, "evolution-economics-state.json"), "utf8"));
+    assert.equal(econ.ledger.adapt_tokens, 1234);
+    assert.equal(econ.ledger.exec_tokens, 0);
+    assert.equal(econ.avg_adapt_tokens, 1234);
+    assert.equal(econ.adapt_samples, 1);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("MWLE-Frozen (eta=0) preserves uniform weights while recording formal reward and stats", () => {
+  assert.equal(normalizeAblationArm("mwle_eta0"), "mwle_frozen");
+  assert.equal(normalizeAblationArm("policy_frozen"), "mwle_frozen");
+  const preset = resolveAblationPreset("mwle_frozen");
+  assert.equal(preset.evolutionPolicyMode, "mwle");
+  assert.equal(preset.policyEta, 0);
+  assert.equal(preset.enforceEscalationGuard, false);
+  assert.equal(preset.failFastOnError, true);
+  assert.equal(preset.tokenLambda, 0);
+
+  const dir = mkdtempSync(join(tmpdir(), "mwle-frozen-"));
+  const store = new EvolutionPolicyStore(join(dir, "policy.json"), { eta: 0 });
+  store.recordReviewCompleted({ sequence: 2, boundary: 1, changedLayers: ["L1"], decision: "evolved", window: 1 });
+  const r1 = store.observeUnit({ sequence: 4, comparable: true, improved: false, valid: false, unitErrors: 1, unitTokens: 1000, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L1"] });
+  assert.equal(r1.settled, true);
+  assert.equal(r1.reward, -1);
+  assert.equal(r1.mode, "normal");
+  assert.deepEqual(r1.weights, { L1: 0.2, L2: 0.2, L3: 0.2, L4: 0.2, L5: 0.2 });
+
+  store.recordReviewCompleted({ sequence: 6, boundary: 2, changedLayers: ["L1"], decision: "evolved", window: 1 });
+  const r2 = store.observeUnit({ sequence: 8, comparable: true, improved: false, valid: false, unitErrors: 1, unitTokens: 1000, mutatedLayerInvoked: true, trialReverted: true, revertedLayers: ["L1"] });
+  assert.equal(r2.mode, "normal");
+  assert.deepEqual(r2.weights, { L1: 0.2, L2: 0.2, L3: 0.2, L4: 0.2, L5: 0.2 });
+  const snap = store.snapshotForDossier();
+  assert.equal(snap.last_reward?.reward, -1);
+  assert.equal(snap.layer_stats.L1.tries, 2);
+  assert.equal(snap.layer_stats.L1.reverts, 2);
+  assert.equal(snap.layer_stats.L1.stale_streak, 2);
+  assert.equal(snap.low_stale_streak, 2);
+
+  store.recordReviewCompleted({ sequence: 10, boundary: 3, changedLayers: ["L4"], decision: "evolved", window: 1 });
+  const r3 = store.observeUnit({ sequence: 12, comparable: true, improved: true, valid: true, unitErrors: 0, unitTokens: 900, mutatedLayerInvoked: true, trialReverted: false });
+  assert.equal(r3.reward, 1);
+  assert.deepEqual(r3.weights, { L1: 0.2, L2: 0.2, L3: 0.2, L4: 0.2, L5: 0.2 });
+  assert.equal(store.snapshotForDossier().layer_stats.L4.wins, 1);
+});

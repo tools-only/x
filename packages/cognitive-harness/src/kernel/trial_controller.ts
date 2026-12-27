@@ -41,7 +41,7 @@ export type ProvisionalComparison = {
   total_units: number;
   interventions: number;
 };
-export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number };
+export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number; componentError?: boolean };
 export type TrialState = Ref & {
   status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive";
   remaining: number;
@@ -51,6 +51,7 @@ export type TrialState = Ref & {
   predicate?: SuccessPredicate;
   predicateEvaluation?: PredicateEvaluation;
   provisionalComparison?: ProvisionalComparison;
+  fastReverted?: boolean;
   deltas: TrialOutcome[];
   advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention";
 };
@@ -250,7 +251,7 @@ export class TrialController {
   private lastTrack?: TrialTrack;
   private readonly unused = new Map<string, number>();
   constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents;
-    advisoryOnly?: boolean } = {}) {}
+    advisoryOnly?: boolean; failFastOnError?: boolean } = {}) {}
   activate(ref: Ref, _unitId: number, options: { baselineScore?: number; bestBefore?: number; predicate?: SuccessPredicate } = {}): TrialState {
     const track = trialTrackOf(ref.kind);
     const existing = this.slots.get(track);
@@ -315,6 +316,20 @@ export class TrialController {
       invalidStreak,
       deltas: [...active.deltas, outcome],
     };
+    if (this.options.failFastOnError === true && outcome.componentError === true && !outcome.valid) {
+      const updated: TrialState = { ...trial, status: "rolled_back", fastReverted: true };
+      this.slots.set(targetTrack, updated);
+      if (this.options.store) {
+        this.options.store.updateLineageVerdict(trial.kind, trial.name, trial.version, "rolled_back");
+        const parent = this.options.store.lineageFor(trial.kind, trial.name).find(entry => entry.version === trial.version)?.parent_version;
+        const head = this.options.store.current(trial.kind, trial.name);
+        if (head?.version === trial.version && head.hash === trial.hash) {
+          if (parent) this.options.store.reflect("restore", trial.kind, trial.name, undefined, "", parent);
+          else this.options.store.reflect("retire", trial.kind, trial.name);
+        }
+      }
+      return { trial: { ...updated, deltas: [...updated.deltas] }, verdict: "rolled_back" };
+    }
     if (hasPredicate) {
       let verdict: TrialState["status"] | undefined;
       let predicateEvaluation: PredicateEvaluation | undefined;

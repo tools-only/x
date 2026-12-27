@@ -1,0 +1,113 @@
+{
+  "schema_version": 2,
+  "description": "Step-1 pure inner-loop self-evolution policy validation (Budget-Constrained Metalevel MDP; token_lambda=0.0, consistency_mode=full, enforce_escalation_guard=false).",
+  "defaults": {
+    "effort_e0": "low",
+    "effort_e1": "high",
+    "periodic_every_n_frontier": 4,
+    "periodic_every_n_clbench": 8,
+    "max_adapt_reviews": 0,
+    "continuity_max_chars": 4608,
+    "token_lambda": 0.0,
+    "consistency_mode": "full",
+    "enforce_escalation_guard": false,
+    "repeats_stage1a": 1,
+    "repeats_stage1b": 3,
+    "seed": 42,
+    "recommended_tasks": {
+      "frontier": ["JobShop/abz"],
+      "clbench": ["blind_spectrum_monitoring", "database_exploration"],
+      "clbench_notes": "database_exploration requires one-time 'clbench setup database_exploration'; exploitable_poker is an immediate-feedback zero-setup fallback."
+    }
+  },
+  "waves": {
+    "stage1a_frontier": ["S0", "P1", "P2", "P0"],
+    "stage1a_clbench": ["S0", "P1", "P2"],
+    "fine_ablation": ["P1", "P2a", "P2"],
+    "all": ["S0", "P0", "P1", "P2a", "P2"]
+  },
+  "variants": {
+    "S0": {
+      "label": "Static-Matched (zero-evolution anchor)",
+      "rq": ["RQ1", "RQ2"],
+      "frontier_arm": "static_matched",
+      "clbench_arm": "static_matched",
+      "review_mode": "unified",
+      "evolution_policy_mode": "none",
+      "fail_fast_on_error": false,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "P0": {
+      "label": "Static Dual-Track heuristic comparator",
+      "rq": ["RQ3"],
+      "benchmarks": ["frontier"],
+      "frontier_arm": "unified_no_policy",
+      "clbench_arm": "unified_no_policy",
+      "review_mode": "dual_track",
+      "evolution_policy_mode": "none",
+      "fail_fast_on_error": false,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "P1": {
+      "label": "Unified-NoPolicy (bare unified baseline)",
+      "rq": ["RQ3"],
+      "frontier_arm": "unified_no_policy",
+      "clbench_arm": "unified_no_policy",
+      "review_mode": "unified",
+      "evolution_policy_mode": "none",
+      "fail_fast_on_error": false,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "P2a": {
+      "label": "MWLE-Frozen (eta=0, formal feedback + fail-fast without weight learning)",
+      "rq": ["RQ3"],
+      "frontier_arm": "mwle_frozen",
+      "clbench_arm": "mwle_frozen",
+      "review_mode": "unified",
+      "evolution_policy_mode": "mwle",
+      "policy_eta": 0.0,
+      "fail_fast_on_error": true,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "P2": {
+      "label": "MWLE (eta=0.7, full inner-loop policy)",
+      "rq": ["RQ3"],
+      "frontier_arm": "full",
+      "clbench_arm": "full",
+      "review_mode": "unified",
+      "evolution_policy_mode": "mwle",
+      "policy_eta": 0.7,
+      "fail_fast_on_error": true,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    }
+  },
+  "gate_criteria": {
+    "metrics_script": "python tools/eval_ablation_metrics.py <run_dir>",
+    "checks": [
+      "P2 exhibits non-zero evolution_policy_update records and non-trivial layer_weights evolution on scored tasks.",
+      "Blind-feedback CL-Bench (blind_spectrum_monitoring) preserves tri-valued neutrality (reward=0) when unscored rather than falsely penalizing layers.",
+      "If P2 improves over P1 on stagnation/score/error metrics, run fine_ablation (P1, P2a, P2) to isolate eta>0 weight learning from formal feedback + fail-fast.",
+      "Do not scale to 3 seeds or Step-2 token_lambda sweep if P2 is inactive (0 updates) or consistently regresses behind P1/S0."
+    ]
+  }
+}

@@ -322,3 +322,27 @@ def test_clbench_evolution_env_switch_forwards_to_pi_and_artifacts(tmp_path, mon
     on_artifacts = on_sys.get_run_artifacts()
     assert on_artifacts["evolution_enabled"] is True
     assert on_artifacts["features"]["boundary_evolution"] is True
+
+
+def test_final_artifacts_include_policy_economics_and_proposal_state(tmp_path, monkeypatch):
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    policy = {"version": 1, "updates": 2}
+    economics = {"version": 1, "ledger": {"adapt_tokens": 1234}}
+    proposal = {"id": "prop@1", "status": "evaluated"}
+    (tmp_path / "evolution-policy-state.json").write_text(json.dumps(policy), encoding="utf-8")
+    (tmp_path / "evolution-economics-state.json").write_text(json.dumps(economics), encoding="utf-8")
+    (tmp_path / "proposals.jsonl").write_text(json.dumps(proposal) + "\n", encoding="utf-8")
+    artifact = system.get_run_artifacts()
+    assert artifact["evolution_policy_state"] == policy
+    assert artifact["evolution_economics_state"] == economics
+    assert artifact["proposals"] == [proposal]
+    (tmp_path / "evolution-policy-state.json").write_text("{broken", encoding="utf-8")
+    artifact = system.get_run_artifacts()
+    assert artifact["evolution_policy_state"] is None
+    assert artifact["evolution_economics_state"] == economics
+    assert artifact["artifact_read_errors"][0]["file"] == "evolution-policy-state.json"

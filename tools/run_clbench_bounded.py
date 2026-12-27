@@ -26,7 +26,7 @@ def main() -> int:
     output = root / "results" / task / "bounded" / options.run_id
     output.mkdir(parents=True, exist_ok=False)
     log = output / "console.log"
-    command = [str(root / ".venv" / "Scripts" / "python.exe"), "-u", "-m", "src.cli", *options.clbench_args]
+    command = [str(root / ".venv" / "Scripts" / "python.exe"), "-u", str(Path(__file__).with_name("run_clbench_snapshot.py")), *options.clbench_args]
     started = time.monotonic()
     manifest = {"run_id": options.run_id, "seconds": options.seconds or None, "argv": options.clbench_args,
                 "log": str(log), "status": "running"}

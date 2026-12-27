@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "description": "ACL 2027 core ablation matrix for Layered Harness (Frontier Eng Lite + CL Bench).",
+  "defaults": {
+    "effort_e0": "low",
+    "effort_e1": "high",
+    "periodic_every_n_frontier": 4,
+    "periodic_every_n_clbench": 8,
+    "max_adapt_reviews": 0,
+    "continuity_max_chars": 4608,
+    "repeats": 3,
+    "seed": 42
+  },
+  "waves": {
+    "wave1": ["F", "A1", "A2"],
+    "wave2": ["A3", "A4", "A5"],
+    "rq5": ["E1", "E2"],
+    "all": ["F", "A1", "A2", "A3", "A4", "A5", "E1", "E2"]
+  },
+  "variants": {
+    "F": {
+      "label": "Full Layered Harness",
+      "rq": ["RQ1", "RQ2", "RQ3", "RQ4", "RQ5"],
+      "frontier_arm": "full",
+      "clbench_arm": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "A1": {
+      "label": "w/o Online Evolution (Static-Matched)",
+      "rq": ["RQ2", "RQ5"],
+      "frontier_arm": "static_matched",
+      "clbench_arm": "static_matched",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "A2": {
+      "label": "w/o Higher-Level Evolution (L1-L3 only)",
+      "rq": ["RQ2"],
+      "frontier_arm": "l1_l3",
+      "clbench_arm": "l1_l3",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "A3": {
+      "label": "w/o Automatic Binding (Manual Only)",
+      "rq": ["RQ2"],
+      "frontier_arm": "no_auto_binding",
+      "clbench_arm": "no_auto_binding",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "A4": {
+      "label": "Periodic Adaptation",
+      "rq": ["RQ3"],
+      "frontier_arm": "periodic_adaptation",
+      "clbench_arm": "periodic_adaptation",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "A5": {
+      "label": "w/o Task-State Continuity (Rolling Summary)",
+      "rq": ["RQ4"],
+      "frontier_arm": "rolling_summary",
+      "clbench_arm": "rolling_summary",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "E1": {
+      "label": "Full Layered Harness @ High Effort",
+      "rq": ["RQ5"],
+      "frontier_arm": "full",
+      "clbench_arm": "full",
+      "effort_tier": "E1",
+      "lock_effort": true
+    },
+    "E2": {
+      "label": "Static-Matched @ High Effort",
+      "rq": ["RQ5"],
+      "frontier_arm": "static_matched",
+      "clbench_arm": "static_matched",
+      "effort_tier": "E1",
+      "lock_effort": true
+    }
+  }
+}

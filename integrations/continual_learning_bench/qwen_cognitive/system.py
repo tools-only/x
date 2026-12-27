@@ -29,6 +29,39 @@ from autoresearch_pi.project import load_project_dotenv
 
 PROMPT_PATH = Path(__file__).resolve().parent / "system_prompt.md"
 
+_ABLATION_ALIASES = {
+    "full": "full",
+    "pure_reason": "pure_reason",
+    "no_codeact": "pure_reason",
+    "static_matched": "static_matched",
+    "no_evolution": "static_matched",
+    "l1_l3": "l1_l3",
+    "l1_l3_only": "l1_l3",
+    "no_auto_binding": "no_auto_binding",
+    "manual_only": "no_auto_binding",
+    "periodic_adaptation": "periodic_adaptation",
+    "periodic": "periodic_adaptation",
+    "rolling_summary": "rolling_summary",
+    "no_continuity": "rolling_summary",
+    "unified_no_policy": "unified_no_policy",
+    "no_policy": "unified_no_policy",
+    "mwle_frozen": "mwle_frozen",
+    "mwle_eta0": "mwle_frozen",
+    "policy_frozen": "mwle_frozen",
+    "no_consistency": "no_consistency",
+    "legacy_unverified": "no_consistency",
+}
+
+
+def _normalize_ablation_arm(raw: str | None) -> str:
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return "full"
+    resolved = _ABLATION_ALIASES.get(cleaned)
+    if resolved is None:
+        raise ValueError(f"unknown ablation_arm: {raw!r}")
+    return resolved
+
 
 def _query_prompt(
     query: Query,
@@ -124,15 +157,70 @@ class QwenCognitiveSystem(ContinualLearningSystem):
         timeout: float = 600.0,
         name: str = "qwen_cognitive",
         evolution: bool | None = None,
+        ablation_arm: str | None = None,
+        lock_thinking: bool | None = None,
+        periodic_every_n: int | None = None,
+        max_adapt_reviews: int | None = None,
+        continuity_max_chars: int | None = None,
+        strategy_every_n: int | None = None,
+        evolution_policy_mode: str | None = None,
+        policy_eta: float | None = None,
+        token_lambda: float | None = None,
+        token_budget: int | None = None,
+        consistency_mode: str | None = None,
+        enforce_escalation_guard: bool | None = None,
+        fail_fast_on_error: bool | None = None,
     ) -> None:
         self._name = name
         self.provider = provider
         self.thinking = thinking
-        self.timeout = timeout
+        self.timeout = timeout if timeout > 0 else 600.0
+        self.turn_timeout = timeout if timeout > 0 else float("inf")
+        self.ablation_arm = _normalize_ablation_arm(
+            ablation_arm if ablation_arm is not None else os.environ.get("CLBENCH_ABLATION_ARM")
+        )
+        self.lock_thinking = (
+            bool(lock_thinking)
+            if lock_thinking is not None
+            else os.environ.get("CLBENCH_LOCK_THINKING", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        raw_periodic = periodic_every_n if periodic_every_n is not None else os.environ.get("CLBENCH_PERIODIC_EVERY_N")
+        self.periodic_every_n = int(raw_periodic) if raw_periodic not in (None, "") else None
+        raw_max_reviews = max_adapt_reviews if max_adapt_reviews is not None else os.environ.get("CLBENCH_MAX_ADAPT_REVIEWS")
+        self.max_adapt_reviews = int(raw_max_reviews) if raw_max_reviews not in (None, "") else None
+        raw_continuity = continuity_max_chars if continuity_max_chars is not None else os.environ.get("CLBENCH_CONTINUITY_MAX_CHARS")
+        self.continuity_max_chars = int(raw_continuity) if raw_continuity not in (None, "") else None
+        raw_strategy = strategy_every_n if strategy_every_n is not None else os.environ.get("CLBENCH_STRATEGY_EVERY_N")
+        self.strategy_every_n = int(raw_strategy) if raw_strategy not in (None, "") else None
+        raw_policy_mode = evolution_policy_mode if evolution_policy_mode is not None else os.environ.get("CLBENCH_EVOLUTION_POLICY_MODE")
+        self.evolution_policy_mode = str(raw_policy_mode).strip().lower() if raw_policy_mode else None
+        raw_policy_eta = policy_eta if policy_eta is not None else os.environ.get("CLBENCH_POLICY_ETA")
+        self.policy_eta = float(raw_policy_eta) if raw_policy_eta not in (None, "") else (0.0 if self.ablation_arm == "mwle_frozen" else None)
+        raw_lambda = token_lambda if token_lambda is not None else os.environ.get("CLBENCH_TOKEN_LAMBDA")
+        self.token_lambda = float(raw_lambda) if raw_lambda not in (None, "") else None
+        raw_budget = token_budget if token_budget is not None else os.environ.get("CLBENCH_TOKEN_BUDGET")
+        self.token_budget = int(raw_budget) if raw_budget not in (None, "") else None
+        raw_consistency = consistency_mode if consistency_mode is not None else os.environ.get("CLBENCH_CONSISTENCY_MODE")
+        self.consistency_mode = str(raw_consistency).strip().lower() if raw_consistency else None
+        self.enforce_escalation_guard = (
+            bool(enforce_escalation_guard)
+            if enforce_escalation_guard is not None
+            else os.environ.get("CLBENCH_ENFORCE_ESCALATION_GUARD", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        raw_fail_fast = fail_fast_on_error if fail_fast_on_error is not None else os.environ.get("CLBENCH_FAIL_FAST_ON_ERROR")
+        self.fail_fast_on_error = (
+            bool(raw_fail_fast)
+            if isinstance(raw_fail_fast, bool)
+            else (str(raw_fail_fast).strip().lower() in {"1", "true", "yes", "on"} if raw_fail_fast not in (None, "") else None)
+        )
         self.evolution_enabled = (
-            evolution
-            if evolution is not None
-            else os.environ.get("CLBENCH_EVOLUTION", "1").strip().lower() not in {"0", "false", "no", "off"}
+            False
+            if self.ablation_arm in {"static_matched", "pure_reason"}
+            else (
+                evolution
+                if evolution is not None
+                else os.environ.get("CLBENCH_EVOLUTION", "1").strip().lower() not in {"0", "false", "no", "off"}
+            )
         )
         self.project_root = Path(project_root).resolve() if project_root else Path(autoresearch_pi.__file__).resolve().parents[2]
         environment = load_project_dotenv(self.project_root)
@@ -244,18 +332,39 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             "CLBENCH_ACTION_CYCLE_SETTLEMENT": "1",
             "CLBENCH_EVOLUTION": "1" if self.evolution_enabled else "0",
             "CLBENCH_EVOLUTION_MODE": os.environ.get("CLBENCH_EVOLUTION_MODE", "on_events"),
+            "CLBENCH_ABLATION_ARM": self.ablation_arm,
+            "CLBENCH_LOCK_THINKING": "1" if self.lock_thinking else "0",
+            **({"CLBENCH_PERIODIC_EVERY_N": str(self.periodic_every_n)} if self.periodic_every_n is not None else {}),
+            **({"CLBENCH_MAX_ADAPT_REVIEWS": str(self.max_adapt_reviews)} if self.max_adapt_reviews is not None else {}),
+            **({"CLBENCH_CONTINUITY_MAX_CHARS": str(self.continuity_max_chars)} if self.continuity_max_chars is not None else {}),
+            **({"CLBENCH_STRATEGY_EVERY_N": str(self.strategy_every_n)} if self.strategy_every_n is not None else {}),
+            **({"CLBENCH_EVOLUTION_POLICY_MODE": self.evolution_policy_mode} if self.evolution_policy_mode else {}),
+            **({"CLBENCH_POLICY_ETA": str(self.policy_eta)} if self.policy_eta is not None else {}),
+            **({"CLBENCH_TOKEN_LAMBDA": str(self.token_lambda)} if self.token_lambda is not None else {}),
+            **({"CLBENCH_TOKEN_BUDGET": str(self.token_budget)} if self.token_budget is not None else {}),
+            **({"CLBENCH_CONSISTENCY_MODE": self.consistency_mode} if self.consistency_mode else {}),
+            "CLBENCH_ENFORCE_ESCALATION_GUARD": "1" if self.enforce_escalation_guard else "0",
+            **({"CLBENCH_FAIL_FAST_ON_ERROR": "1" if self.fail_fast_on_error else "0"} if self.fail_fast_on_error is not None else {}),
             **{f"CLBENCH_PRIME_P{number}": "1" for number in range(1, 5)},
         })
-        expected_cli = self.project_root / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js"
-        if not expected_cli.is_file() or _pi_cli_version(expected_cli) != "0.87.0":
-            raise RuntimeError("CL-Bench cognitive run requires the project's pinned Pi 0.87.0")
+        expected_cli = Path(os.environ["CLBENCH_PI_CLI"]) if os.environ.get("CLBENCH_PI_CLI") else self.project_root / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js"
+        expected_version = os.environ.get("CLBENCH_PI_VERSION", "0.87.0")
+        actual_version = _pi_cli_version(expected_cli)
+        if actual_version is None and expected_cli.parent.name == "bundle":
+            package_file = expected_cli.parent.parent.parent / "package.json"
+            actual_version = json.loads(package_file.read_text(encoding="utf-8")).get("version")
+        if not expected_cli.is_file() or actual_version != expected_version:
+            raise RuntimeError(f"CL-Bench cognitive run requires pinned Pi {expected_version}")
         node, cli = "node", str(expected_cli)
-        self._pi_version = _pi_cli_version(expected_cli)
+        self._pi_version = actual_version
         command = [
             node, cli, "--mode", "rpc", "--provider", self.provider, "--model", self.model,
             "--session", str(self.workspace / "session.jsonl"), "--no-extensions", "--no-skills",
             "--no-prompt-templates", "--no-context-files", "--no-builtin-tools",
         ]
+        if os.environ.get("CLBENCH_CODEMODE") == "1":
+            command.remove("--no-builtin-tools")
+            command.extend(["--extension", "builtin:codemode", "--tools", "+codemode,-read,-bash,-edit,-write"])
         if self.thinking:
             command.extend(["--thinking", self.thinking])
         command.extend(["--extension", str(self.project_root / "integrations" / "continual_learning_bench" / "extension.ts")])
@@ -325,7 +434,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
                 else:
                     kernel.prompt("The last action did not match the required schema. Correct this validation error and submit one replacement action: " + validation_error)
                 try:
-                    turn_events = kernel.wait_for_agent_events(timeout=self.timeout, stop_after_progress_tools={"submit_response"})
+                    turn_events = kernel.wait_for_agent_events(timeout=self.turn_timeout, stop_after_progress_tools={"submit_response"})
                 except PiTurnIdleTimeout as exc:
                     events.extend(exc.events)
                     raise
@@ -481,6 +590,22 @@ class QwenCognitiveSystem(ContinualLearningSystem):
 
     def get_run_artifacts(self) -> dict[str, Any]:
         self._collect_child_usage()
+        artifact_read_errors: list[dict[str, str]] = []
+
+        def final_state(name: str, *, jsonl: bool = False) -> Any:
+            path = self.workspace / name if self.workspace else None
+            if path is None or not path.is_file():
+                return [] if jsonl else None
+            try:
+                text = path.read_text(encoding="utf-8")
+                return [json.loads(line) for line in text.splitlines() if line.strip()] if jsonl else json.loads(text)
+            except (OSError, ValueError) as exc:
+                artifact_read_errors.append({"file": name, "error": type(exc).__name__})
+                return [] if jsonl else None
+
+        policy_state = final_state("evolution-policy-state.json")
+        economics_state = final_state("evolution-economics-state.json")
+        proposals = final_state("proposals.jsonl", jsonl=True)
         work = self.workspace / "work" if self.workspace else None
         files = []
         if work and work.is_dir():
@@ -489,6 +614,10 @@ class QwenCognitiveSystem(ContinualLearningSystem):
                      for path in sorted(work.rglob("*.md")) if path.is_file()]
         return {
             "artifact_type": "qwen_cognitive_workspace",
+            "evolution_policy_state": policy_state,
+            "evolution_economics_state": economics_state,
+            "proposals": proposals,
+            "artifact_read_errors": artifact_read_errors,
             "model": self.model,
             "pi_cost_note": "CL-Bench cost is a model-table estimate; gateway billing was not verified",
             "turn_count": self._turn_count,
@@ -516,6 +645,22 @@ class QwenCognitiveSystem(ContinualLearningSystem):
                          "boundary_evolution": self.evolution_enabled,
                          **{f"prime_p{number}": True for number in range(1, 5)}},
             "evolution_enabled": self.evolution_enabled,
+            "ablation_arm": self.ablation_arm,
+            "thinking": self.thinking,
+            "lock_thinking": self.lock_thinking,
+            "periodic_every_n": self.periodic_every_n,
+            "max_adapt_reviews": self.max_adapt_reviews,
+            "continuity_max_chars": self.continuity_max_chars,
+            "strategy_every_n": self.strategy_every_n,
+            "evolution_policy_mode": self.evolution_policy_mode,
+            "policy_eta": self.policy_eta,
+            "token_lambda": self.token_lambda,
+            "token_budget": self.token_budget,
+            "consistency_mode": self.consistency_mode,
+            "enforce_escalation_guard": self.enforce_escalation_guard,
+            "fail_fast_on_error": self.fail_fast_on_error,
+            "rolling_summary_events": [json.loads(line) for line in (self.workspace / "rolling-summary.jsonl").read_text(encoding="utf-8").splitlines()]
+                if self.workspace and (self.workspace / "rolling-summary.jsonl").is_file() else [],
             "feature_effective": {"executed_settlement": self._settlement_cycle > 0,
                                   "reasoning_projection": bool(self.workspace and (self.workspace / "projection.jsonl").is_file())},
             "receipt_status_source": "observation.metadata.action_status; unknown when absent",
