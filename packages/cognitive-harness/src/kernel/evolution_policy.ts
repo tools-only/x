@@ -27,6 +27,7 @@ export type PendingReviewAttribution = {
   window_reverted: boolean;
   window_invoked: boolean;
   window_material_exposed?: boolean;
+  window_material_indexed?: boolean;
   window_errors: number;
   window_units: number;
   window_tokens_sum: number;
@@ -65,6 +66,7 @@ export type EvolutionPolicyObservation = {
   unitTokens: number;
   mutatedLayerInvoked: boolean;
   mutatedMaterialExposed?: boolean;
+  mutatedMaterialIndexed?: boolean;
   trialReverted: boolean;
   revertedLayers?: readonly EvolutionLayer[];
 };
@@ -355,6 +357,7 @@ export class EvolutionPolicyStore {
     if (obs.improved === true) pending.window_improved = true;
     if (obs.mutatedLayerInvoked) pending.window_invoked = true;
     if (obs.mutatedMaterialExposed) pending.window_material_exposed = true;
+    if (obs.mutatedMaterialIndexed) pending.window_material_indexed = true;
     if (obs.trialReverted) pending.window_reverted = true;
 
     if (pending.window_remaining > 0) {
@@ -386,6 +389,10 @@ export class EvolutionPolicyStore {
       // Injected text has no invocation receipt. Neither silent use nor non-use is established.
       reward = 0;
       reason = "inconclusive_material_exposure";
+    } else if (!pending.window_comparable && pending.window_material_indexed && !pending.window_invoked) {
+      // Host consistency gate kept unverified memory on-demand; without comparable feedback, non-use is inconclusive.
+      reward = 0;
+      reason = "inconclusive_material_indexed";
     } else if (pending.window_comparable || !pending.window_invoked) {
       reward = -0.5;
       reason = pending.window_invoked ? "stale_no_improvement" : "stale_or_dangling";

@@ -71,3 +71,14 @@ test("open authored findings survive old windows, carry evidence, and close only
   assert.equal(observed.open_findings[0].followup_checks[0].status, "supported");
   assert.equal(observed.open_findings[0].status, "open");
 });
+
+test("reviseFinding accepts hyphenated IDs and reports clear separate validation errors", () => {
+  const opened = reviseFinding([], { id: "finding-unscored-iou", statement: "IoU remains unscored", evidence_sequences: [1] }, 2);
+  assert.equal(opened[0].id, "finding-unscored-iou");
+  assert.equal(opened[0].status, "open");
+  const closed = reviseFinding(opened, { id: "finding-unscored-iou", status: "closed", close_reason: "Score arrived" }, 5);
+  assert.equal(closed[0].status, "closed");
+  assert.equal(closed[0].version, 2);
+  assert.throws(() => reviseFinding([], { id: "finding-empty", statement: "   " }, 2), /non-empty statement/);
+  assert.throws(() => reviseFinding([], { id: "Bad_ID!", statement: "invalid id" }, 2), /finding id must match/);
+});

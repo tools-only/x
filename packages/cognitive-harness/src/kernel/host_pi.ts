@@ -532,6 +532,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   const unitShownComponents = new Set<string>();
   const unitShownMaterialVersions = new Map<string, { kind: string; name: string; version: number }>();
+  const unitIndexedMaterialVersions = new Map<string, { kind: string; name: string; version: number }>();
   let totalSettledUnitsForEcon = 0;
   let totalErrorsForEcon = 0;
   const onAdaptReviewFinished = (info: {
@@ -3030,7 +3031,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }));
     const trackGuidance = passTrack === "strategy_l4_l5"
       ? "Focus this pass on general decision methodology, experiment design, and meta-control/orchestration (L4-L5): inspect the multi-unit trajectory and kernel_cadence; choose among declarative controls, L4 subagents/consult for deep hypothesis testing, L4 method priors, or executable workflow/policy orchestration rather than small L2 bookkeeping edits. Exit with no_change if progress is healthy."
-      : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
+      : passTrack === "unified"
+        ? "Review all enabled cognitive capability layers (L1-L5): tools, memories, skills, subagents/experiment strategy, and orchestration/controls. Weigh objective trajectory, component attribution, and evolution_policy (when present) before choosing a layer or exiting with no_change."
+        : "Focus this pass on task-specific engineering reuse and objective evidence (L1-L3): executable verification or sensor tools, falsifiable check:tool memories, targeted skills, and retiring unused or noisy components.";
     const taskRecent = processEvents
       .filter(event => event.sequence >= lastTaskSequence && event.type !== "bash_audit")
       .map(compactProcessEvent);
@@ -3054,6 +3057,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       reflect_track: passTrack,
       pass_index: passIndex,
       reflect_track_guidance: trackGuidance,
+      ...(evolutionPolicy ? { evolution_policy: evolutionPolicy.snapshotForDossier() } : {}),
       kernel_cadence: boundary.cadenceSnapshot,
       component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
       ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
@@ -3087,7 +3091,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...(Array.isArray(event.ignored_fields) && event.ignored_fields.length ? { ignored_fields: event.ignored_fields } : {}),
           ...(Array.isArray(event.evidence_refs) && event.evidence_refs.length ? { evidence_refs: event.evidence_refs } : {}) })),
       task_signals: readTaskSignals(),
-      ...(evolutionPolicy ? { evolution_policy: evolutionPolicy.snapshotForDossier() } : {}),
       evolution_economics: evolutionEconomics.snapshotForDossier(),
       ...(pass1Handoff ? { pass1_handoff: pass1Handoff } : {}),
       process_evidence: { task_recent: taskRecent,
@@ -3890,6 +3893,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         unitUsedVersions.clear();
         unitShownComponents.clear();
         unitShownMaterialVersions.clear();
+        unitIndexedMaterialVersions.clear();
         consultCallsThisUnit.count = 0;
         const hostConsumptions = Array.isArray(event.control_consumptions)
           ? event.control_consumptions
@@ -4383,6 +4387,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               unitTokens: unitTokensAccum,
               mutatedLayerInvoked,
               mutatedMaterialExposed: evolutionPolicy.wasChangedComponentUsed([...unitShownMaterialVersions.values()]),
+              mutatedMaterialIndexed: evolutionPolicy.wasChangedComponentUsed([...unitIndexedMaterialVersions.values()]),
               trialReverted: revertedLayersThisUnit.length > 0,
               revertedLayers: revertedLayersThisUnit,
             });
@@ -5452,7 +5457,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (item.kind === "tool") mountTool(item.name);
         if (item.kind === "tool") syncExportTools();
         if (activeAdaptTurn) activeAdaptTurn.mutations.push("reflect_component");
-        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}`);
+        const unverifiedMemoryNotice = (() => {
+          if (item.retired || item.kind !== "memory" || consistencyMode === "legacy_unverified") return "";
+          if (item.status === "confirmed") return "";
+          const hasCheckTool = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.test(String(item.body ?? ""));
+          if (hasCheckTool) {
+            const latestCheckForItem = [...records(resolve(root, "memory-checks.jsonl"))].reverse()
+              .find(rec => rec.memory === item.name && rec.version === item.version);
+            if (latestCheckForItem?.status !== "counterexample") return "";
+          }
+          const promotedByTrial = (typeof system.trials?.all === "function" ? system.trials.all() : []).some((t: any) =>
+            t?.kind === "memory" && t?.name === item.name && t?.version === item.version
+            && t?.status === "promoted" && Boolean(t?.predicate));
+          return promotedByTrial
+            ? ""
+            : " (on-demand index only; unverified memory is not auto-injected until verified via check:tool:<name> or confirmed)";
+        })();
+        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}${unverifiedMemoryNotice}`);
       } catch (error) {
         const failure = String(error);
         if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
@@ -5713,6 +5734,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const key = `${item.kind}/${item.name}`;
         if (injectedMap.has(key)) continue;
         const reasonTag = contextDemotedIds.has(key) ? "context-tax demoted" : "unverified";
+        if (!isAdaptActive() && reasonTag === "unverified") {
+          unitIndexedMaterialVersions.set(`${key}@v${item.version}`, { kind: item.kind, name: item.name, version: item.version });
+        }
         callableLines.push(`memory/${item.name}@v${item.version} [on-demand: read_component, ${reasonTag}]: ${item.summary}`);
       }
     }

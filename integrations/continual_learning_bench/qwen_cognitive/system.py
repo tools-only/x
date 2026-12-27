@@ -603,9 +603,76 @@ class QwenCognitiveSystem(ContinualLearningSystem):
                 artifact_read_errors.append({"file": name, "error": type(exc).__name__})
                 return [] if jsonl else None
 
+        def parse_adapt_policy_delivery() -> list[dict[str, Any]]:
+            path = self.workspace / "adapt-requests.jsonl" if self.workspace else None
+            if path is None or not path.is_file():
+                return []
+            delivery: list[dict[str, Any]] = []
+            seen: set[tuple[Any, Any]] = set()
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                artifact_read_errors.append({"file": "adapt-requests.jsonl", "error": type(exc).__name__})
+                return []
+            for lineno, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError as exc:
+                    artifact_read_errors.append({"file": f"adapt-requests.jsonl:{lineno}", "error": type(exc).__name__})
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                key = (rec.get("boundary_sequence"), rec.get("pass"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                dossier_text = ""
+                request = rec.get("request")
+                messages = request.get("messages") if isinstance(request, dict) else None
+                if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+                    content = messages[0].get("content")
+                    if isinstance(content, str):
+                        dossier_text = content
+                    elif isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                                dossier_text = part["text"]
+                                break
+                parsed: dict[str, Any] | None = None
+                if dossier_text:
+                    try:
+                        obj = json.loads(dossier_text)
+                        if isinstance(obj, dict):
+                            parsed = obj
+                    except ValueError:
+                        parsed = None
+                ep = parsed.get("evolution_policy") if isinstance(parsed, dict) else None
+                delivery.append({
+                    "boundary_sequence": rec.get("boundary_sequence"),
+                    "pass": rec.get("pass"),
+                    "reflect_track": rec.get("reflect_track"),
+                    "round": rec.get("round"),
+                    "capture_scope": rec.get("capture_scope"),
+                    "dossier_chars": len(dossier_text),
+                    "evolution_policy_present": isinstance(ep, dict),
+                    "evolution_policy": {
+                        "mode": ep.get("mode"),
+                        "eta": ep.get("eta"),
+                        "low_stale_streak": ep.get("low_stale_streak"),
+                        "recommended_layers": ep.get("recommended_layers"),
+                        "layer_weights": ep.get("layer_weights"),
+                    } if isinstance(ep, dict) else None,
+                    "reflect_track_guidance": str(parsed.get("reflect_track_guidance", ""))[:200]
+                        if isinstance(parsed, dict) and "reflect_track_guidance" in parsed else None,
+                })
+            return delivery
+
         policy_state = final_state("evolution-policy-state.json")
         economics_state = final_state("evolution-economics-state.json")
         proposals = final_state("proposals.jsonl", jsonl=True)
+        adapt_policy_delivery = parse_adapt_policy_delivery()
         work = self.workspace / "work" if self.workspace else None
         files = []
         if work and work.is_dir():
@@ -617,6 +684,7 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             "evolution_policy_state": policy_state,
             "evolution_economics_state": economics_state,
             "proposals": proposals,
+            "adapt_policy_delivery": adapt_policy_delivery,
             "artifact_read_errors": artifact_read_errors,
             "model": self.model,
             "pi_cost_note": "CL-Bench cost is a model-table estimate; gateway billing was not verified",

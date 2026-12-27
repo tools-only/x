@@ -161,7 +161,8 @@ test("EvolutionEconomicsStore 4-bucket ledger, payback horizon decay, and contex
   assert.equal(ledger.exec_tokens, 4000);
   assert.equal(ledger.adapt_tokens, 8000);
   assert.equal(ledger.ctx_tax_tokens, 500);
-  assert.equal(ledger.total_tokens, 12500);
+  // ctx_tax_tokens is an estimated subset of exec_tokens, not additive provider spend.
+  assert.equal(ledger.total_tokens, 12000);
 
   // Lambda=0.4 => K_idle = max(2, ceil(4 / 1.8)) = 3
   assert.equal(store.idleDemotionThreshold(), 3);
@@ -186,6 +187,46 @@ test("EvolutionEconomicsStore 4-bucket ledger, payback horizon decay, and contex
   const zeroStore = new EvolutionEconomicsStore(join(dir, "econ-zero.json"), { tokenLambda: 0, maxUnits: 10 });
   assert.equal(zeroStore.evaluatePaybackGate({ unitIndex: 9, signals: ["milestone"] }).allow, true);
   assert.equal(zeroStore.idleDemotionThreshold(), null);
+});
+
+test("EvolutionEconomicsStore VoC gate reaches deep, light, and skip under lambda>0 and E1 dual includes ADAPT burn", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-voc-tiers-"));
+
+  // deep: lambda=0.15, horizon=6, tool_error (g0=0.14), avgAdaptNorm=1 => navDeep=0.69 > navLight=0.429 > 0
+  const deepStore = new EvolutionEconomicsStore(join(dir, "deep.json"), { tokenLambda: 0.15, maxUnits: 10 });
+  const deepGate = deepStore.evaluatePaybackGate({ unitIndex: 1, signals: ["tool_error"] });
+  assert.equal(deepGate.allow, true);
+  assert.equal(deepGate.tier, "deep");
+  assert.equal(deepGate.reason, "positive_voc_deep");
+  assert.ok(deepGate.nav_deep! > deepGate.nav_light!);
+
+  // light: lambda=0.4, horizon=6 (maxUnits=10, unitIndex=4), no_progress (g0=0.09), avg_adapt_tokens=6000 (ref=4000, avgAdaptNorm=1.5)
+  // navLight = 0.6 * 6 * 0.09 - 0.4 * 0.75 = 0.324 - 0.3 = 0.024 > 0
+  // navDeep  = 1.0 * 6 * 0.09 - 0.4 * 1.50 = 0.54 - 0.6 = -0.06 < 0
+  const lightStore = new EvolutionEconomicsStore(join(dir, "light.json"), { tokenLambda: 0.4, maxUnits: 10 });
+  lightStore.recordAdaptTokens(6000);
+  lightStore.recordReviewCompleted();
+  const lightGate = lightStore.evaluatePaybackGate({ unitIndex: 4, signals: ["no_progress"] });
+  assert.equal(lightGate.allow, true);
+  assert.equal(lightGate.tier, "light");
+  assert.equal(lightGate.reason, "positive_voc_light");
+  assert.ok(lightGate.nav_light! > 0 && lightGate.nav_deep! < 0);
+
+  // skip: end-game horizon=1, milestone (g0=0.04) => both negative
+  const skipGate = lightStore.evaluatePaybackGate({ unitIndex: 9, signals: ["milestone"] });
+  assert.equal(skipGate.allow, false);
+  assert.equal(skipGate.tier, "skip");
+  assert.equal(skipGate.reason, "skipped_negative_voc");
+
+  // E1 hard-budget dual update includes ADAPT tokens since previous settlement
+  // budget=20000, maxUnits=4 => unitTokens=2000 alone is below targetPerUnit=4000,
+  // but unitTokens(2000) + adaptBurn(6000) = 8000 exceeds remaining targetPerUnit => lambda rises > 0.
+  const dualStore = new EvolutionEconomicsStore(join(dir, "dual.json"), { tokenLambda: 0, tokenBudget: 20000, maxUnits: 4 });
+  dualStore.recordTaskTokens(2000);
+  dualStore.recordAdaptTokens(6000);
+  dualStore.recordReviewCompleted();
+  const settled = dualStore.settleUnit({ unitIndex: 1, shownComponentIds: [], usedComponentIds: [], unitTokens: 2000, valid: true });
+  assert.ok(settled.lambda > 0, `expected lambda > 0 when TASK+ADAPT burn exceeds target, got ${settled.lambda}`);
 });
 
 test("Host suppresses Decision Brief under rolling_summary and disables GCCP under legacy_unverified", async () => {
@@ -484,4 +525,120 @@ test("MWLE-Frozen (eta=0) preserves uniform weights while recording formal rewar
   assert.equal(r3.reward, 1);
   assert.deepEqual(r3.weights, { L1: 0.2, L2: 0.2, L3: 0.2, L4: 0.2, L5: 0.2 });
   assert.equal(store.snapshotForDossier().layer_stats.L4.wins, 1);
+});
+
+test("Unverified memory indexed on-demand stays neutral when unscored and penalizes when comparable", async () => {
+  for (const comparable of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "mwle-indexed-unit-"));
+    const store = new EvolutionPolicyStore(join(dir, "policy.json"), { eta: 0.7 });
+    store.recordReviewCompleted({
+      sequence: 2,
+      boundary: 1,
+      changedLayers: ["L2"],
+      changedComponents: [{ kind: "memory", name: "unverified_mem", version: 1 }],
+      decision: "evolved",
+      window: 1,
+    });
+    const res = store.observeUnit({
+      sequence: 4,
+      comparable,
+      improved: comparable ? false : undefined,
+      valid: true,
+      unitErrors: 0,
+      unitTokens: 1000,
+      mutatedLayerInvoked: false,
+      mutatedMaterialExposed: false,
+      mutatedMaterialIndexed: true,
+      trialReverted: false,
+    });
+    assert.equal(res.settled, true);
+    if (!comparable) {
+      assert.equal(res.reward, 0);
+      assert.equal(res.reason, "inconclusive_material_indexed");
+    } else {
+      assert.equal(res.reward, -0.5);
+      assert.equal(res.reason, "stale_or_dangling");
+    }
+  }
+
+  // Host integration: full consistencyMode keeps unverified memory in on-demand index, not inline injected.
+  const root = mkdtempSync(join(tmpdir(), "host-indexed-neutral-"));
+  const components = new LayeredComponents(join(root, "components"));
+  const mem = components.reflect("define", "memory", "unverified_note", "An unverified run note.", "note");
+  const policy = new EvolutionPolicyStore(join(root, "evolution-policy-state.json"));
+  policy.recordReviewCompleted({ sequence: 0, boundary: 0, changedLayers: ["L2"], changedComponents: [mem], decision: "evolved", window: 1, baselineUnitTokens: 1000 });
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, {
+    root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+    evolutionEnabled: true, evolutionPolicyMode: "mwle", consistencyMode: "full",
+    submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+  });
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const started = await hooks.get("before_agent_start")({ systemPrompt: "Task" }, {});
+    assert.doesNotMatch(started.systemPrompt, /MEMORY unverified_note v1:/);
+    assert.match(started.systemPrompt, /memory\/unverified_note@v1 \[on-demand: read_component, unverified\]/);
+    const sub = await tools.get("submit").execute("s", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    const state = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+    assert.equal(state.last_reward.reward, 0);
+    assert.equal(state.last_reward.reason, "inconclusive_material_indexed");
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("Legacy unified dossier gives neutral L1-L5 guidance, surfaces evolution_policy first, notes unverified memory, and allows skill retire", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-legacy-unified-"));
+  const components = new LayeredComponents(join(root, "components"));
+  components.reflect("define", "skill", "idle_skill", "Unused skill body.", "idle");
+  const { api, tools, commands, hooks } = makeFakePi();
+  installPiHost(api, {
+    root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+    evolutionEnabled: true, evolutionPolicyMode: "mwle", consistencyMode: "full",
+    allowRetireAnyKind: true, tokenLambda: 0, reviewMode: "unified", dossierMode: "legacy",
+    submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+  });
+  let capturedDossierText = "";
+  let toolOutputs: string[] = [];
+  let adaptCall = 0;
+  try {
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q1" } }) + "\n");
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit").execute("s1", { action: { x: 1 } });
+    appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 2, type: "receipt", receipt: {
+      action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
+    await commands.get("_cognitive_sync").handler("2");
+    await commands.get("_cognitive_adapt").handler("", {
+      model: { id: "fixture", provider: "fixture" },
+      modelRegistry: {
+        streamSimple: (_model: any, request: any) => {
+          adaptCall += 1;
+          if (adaptCall === 1) {
+            capturedDossierText = request.messages[0].content[0].text;
+            return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+              { type: "toolCall", id: "def-mem", name: "reflect_component", arguments: { op: "define", kind: "memory", name: "draft_note", body: "No check tool here.", summary: "draft" } },
+              { type: "toolCall", id: "ret-skill", name: "reflect_component", arguments: { op: "retire", kind: "skill", name: "idle_skill" } },
+            ] }) };
+          }
+          const lastMsg = request.messages[request.messages.length - 1];
+          toolOutputs = request.messages.filter((m: any) => m.role === "toolResult").map((m: any) => m.content?.[0]?.text ?? "");
+          assert.ok(lastMsg);
+          return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+            { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "evolved", note: "done" } },
+          ] }) };
+        },
+      },
+    });
+    const dossier = JSON.parse(capturedDossierText);
+    assert.doesNotMatch(dossier.reflect_track_guidance, /Focus this pass on task-specific engineering reuse and objective evidence \(L1-L3\)/);
+    assert.match(dossier.reflect_track_guidance, /L1-L5/);
+    assert.ok(dossier.evolution_policy);
+    const keys = Object.keys(dossier);
+    assert.ok(keys.indexOf("evolution_policy") < keys.indexOf("process_evidence"));
+    assert.ok(toolOutputs.some(text => text.includes("on-demand index only; unverified memory is not auto-injected")));
+    assert.ok(toolOutputs.some(text => text.includes("skill/idle_skill") && text.includes("retired")));
+  } finally { hooks.get("session_shutdown")?.(); }
 });

@@ -48,6 +48,7 @@ export type EvolutionEconomicsState = {
   ledger: TokenLedger;
   components: Record<string, ComponentTaxEntry>;
   pending_adapt_tokens: number;
+  last_settled_adapt_tokens?: number;
 };
 
 export type EvolutionEconomicsDossierSnapshot = {
@@ -134,6 +135,7 @@ export class EvolutionEconomicsStore {
         },
         components: {},
         pending_adapt_tokens: 0,
+        last_settled_adapt_tokens: 0,
       };
     }
   }
@@ -247,8 +249,10 @@ export class EvolutionEconomicsStore {
       totalAdded += est;
       this.state.components[item.id] = existing;
     }
+    // ctx_tax_tokens is an estimated context-snowball sub-attribution of exec_tokens,
+    // NOT additive provider spend; ledger.total_tokens tracks exact provider spend
+    // (exec_tokens + adapt_tokens + waste_tokens).
     this.state.ledger.ctx_tax_tokens += totalAdded;
-    this.state.ledger.total_tokens += totalAdded;
     this.persist();
   }
 
@@ -324,13 +328,17 @@ export class EvolutionEconomicsStore {
       this.recordEvolutionGain(obs.scoreRelDelta);
     }
 
+    const adaptBurn = Math.max(0, this.state.ledger.adapt_tokens - (this.state.last_settled_adapt_tokens ?? 0));
+    this.state.last_settled_adapt_tokens = this.state.ledger.adapt_tokens;
+
     if (this.state.token_budget !== null) {
       const remainingTokens = Math.max(1, this.state.token_budget - this.state.ledger.total_tokens);
       const remainingUnits = this.state.max_units !== null
         ? Math.max(1, this.state.max_units - obs.unitIndex)
         : Math.max(1, this.state.max_horizon);
       const targetPerUnit = Math.max(1, remainingTokens / remainingUnits);
-      const burn = unitTokens > 0 ? unitTokens : this.state.ref_unit_tokens;
+      const totalBurn = unitTokens + adaptBurn;
+      const burn = totalBurn > 0 ? totalBurn : this.state.ref_unit_tokens;
       const err = (burn - targetPerUnit) / targetPerUnit;
       this.state.lambda = round4(Math.max(0, Math.min(1.0, this.state.lambda + this.state.dual_eta * err)));
     }
@@ -373,7 +381,8 @@ export class EvolutionEconomicsStore {
     const n = this.state.gain_obs_count;
     const gStep = (n0 * g0 + n * this.state.gain_obs_mean) / (n0 + n);
 
-    const navLight = round4(horizon * gStep - this.state.lambda * (0.5 * avgAdaptNorm + horizon * ctxAddNorm));
+    const LIGHT_GAIN_FACTOR = 0.6;
+    const navLight = round4(LIGHT_GAIN_FACTOR * horizon * gStep - this.state.lambda * (0.5 * avgAdaptNorm + horizon * ctxAddNorm));
     const navDeep = round4(horizon * gStep - this.state.lambda * (1.0 * avgAdaptNorm + horizon * ctxAddNorm));
 
     if (navDeep > 0 && navDeep >= navLight) {

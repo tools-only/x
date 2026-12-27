@@ -346,3 +346,44 @@ def test_final_artifacts_include_policy_economics_and_proposal_state(tmp_path, m
     assert artifact["evolution_policy_state"] is None
     assert artifact["evolution_economics_state"] == economics
     assert artifact["artifact_read_errors"][0]["file"] == "evolution-policy-state.json"
+
+
+def test_final_artifacts_include_adapt_policy_delivery_and_tolerate_malformed_lines(tmp_path, monkeypatch):
+    from integrations.continual_learning_bench.qwen_cognitive.system import QwenCognitiveSystem
+
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    system = QwenCognitiveSystem(project_root=str(Path(__file__).resolve().parents[1]))
+    system.workspace = tmp_path
+    dossier_obj = {
+        "reflect_track_guidance": "Review all enabled cognitive capability layers (L1-L5).",
+        "evolution_policy": {
+            "mode": "escalate_higher",
+            "eta": 0.7,
+            "low_stale_streak": 2,
+            "recommended_layers": ["L4", "L5"],
+            "layer_weights": {"L1": 0.21, "L2": 0.16, "L3": 0.21, "L4": 0.21, "L5": 0.21},
+        },
+    }
+    rec_round1 = {
+        "boundary_sequence": 100,
+        "pass": 1,
+        "reflect_track": "unified",
+        "round": 1,
+        "capture_scope": "modelRegistry input",
+        "request": {"messages": [{"role": "user", "content": [{"type": "text", "text": json.dumps(dossier_obj)}]}]},
+    }
+    rec_round2 = {**rec_round1, "round": 2}
+    (tmp_path / "adapt-requests.jsonl").write_text(
+        "{not-json\n" + json.dumps(rec_round1) + "\n" + json.dumps(rec_round2) + "\n",
+        encoding="utf-8",
+    )
+    artifact = system.get_run_artifacts()
+    assert len(artifact["adapt_policy_delivery"]) == 1
+    entry = artifact["adapt_policy_delivery"][0]
+    assert entry["boundary_sequence"] == 100
+    assert entry["evolution_policy_present"] is True
+    assert entry["evolution_policy"]["mode"] == "escalate_higher"
+    assert entry["evolution_policy"]["recommended_layers"] == ["L4", "L5"]
+    assert "L1-L5" in entry["reflect_track_guidance"]
+    assert any(err["file"] == "adapt-requests.jsonl:1" for err in artifact["artifact_read_errors"])

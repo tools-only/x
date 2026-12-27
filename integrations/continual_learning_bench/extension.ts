@@ -131,6 +131,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     // adapt_prompt.md is written against the legacy dossier JSON, so this integration pins the rollback
     // value explicitly now that the host default is compact_dual_track.
     dossierMode: "legacy",
+    allowRetireAnyKind: true,
     validateControls(controls) {
       if (lockThinking && controls.effort !== undefined) {
         throw Error("invalid CL-Bench policy controls: effort is locked for this run");

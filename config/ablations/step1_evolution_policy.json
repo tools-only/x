@@ -24,7 +24,8 @@
     "stage1a_frontier": ["S0", "P1", "P2", "P0"],
     "stage1a_clbench": ["S0", "P1", "P2"],
     "fine_ablation": ["P1", "P2a", "P2"],
-    "all": ["S0", "P0", "P1", "P2a", "P2"]
+    "mechanism_frontier_r3": ["S0", "P1", "P2a", "P2", "P2g"],
+    "all": ["S0", "P0", "P1", "P2a", "P2", "P2g"]
   },
   "variants": {
     "S0": {
@@ -95,6 +96,21 @@
       "policy_eta": 0.7,
       "fail_fast_on_error": true,
       "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "P2g": {
+      "label": "MWLE-Guarded (eta=0.7, enforce_escalation_guard=true)",
+      "rq": ["RQ3"],
+      "frontier_arm": "full",
+      "clbench_arm": "full",
+      "review_mode": "unified",
+      "evolution_policy_mode": "mwle",
+      "policy_eta": 0.7,
+      "fail_fast_on_error": true,
+      "enforce_escalation_guard": true,
       "token_lambda": 0.0,
       "consistency_mode": "full",
       "effort_tier": "E0",

@@ -294,3 +294,39 @@ def test_step1_evolution_policy_config_and_runner(tmp_path: Path) -> None:
     assert fine_cmds["P2a"]["env_overrides"]["CLBENCH_FAIL_FAST_ON_ERROR"] == "1"
     assert fine_cmds["P2a"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "0"
     assert fine_cmds["P2"]["env_overrides"]["CLBENCH_POLICY_ETA"] == "0.7"
+
+    r3_fe_out = tmp_path / "step1-fe-r3"
+    rc4 = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "frontier",
+        "--wave", "mechanism_frontier_r3",
+        "--tasks", "JobShop/abz",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(r3_fe_out),
+    ])
+    assert rc4 == 0
+    r3_fe_cmds = {c["arm_id"]: c for c in json.loads((r3_fe_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert list(r3_fe_cmds.keys()) == ["S0", "P1", "P2a", "P2", "P2g"]
+    assert "+algorithm.enforce_escalation_guard=false" in r3_fe_cmds["P2"]["command"]
+    assert "+algorithm.enforce_escalation_guard=true" in r3_fe_cmds["P2g"]["command"]
+    assert "+algorithm.policy_eta=0.7" in r3_fe_cmds["P2g"]["command"]
+
+    r3_cl_out = tmp_path / "step1-cl-r3"
+    rc5 = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "clbench",
+        "--arms", "P2,P2g",
+        "--tasks", "blind_spectrum_monitoring",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(r3_cl_out),
+    ])
+    assert rc5 == 0
+    r3_cl_cmds = {c["arm_id"]: c for c in json.loads((r3_cl_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert r3_cl_cmds["P2"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "0"
+    assert r3_cl_cmds["P2g"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "1"
+    idx = r3_cl_cmds["P2g"]["command"].index("--system.enforce-escalation-guard")
+    assert r3_cl_cmds["P2g"]["command"][idx + 1] == "true"
