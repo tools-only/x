@@ -287,7 +287,7 @@ test("A1/A2: an afterSettle that requests evolution schedules the review", async
   assert.equal(sync4.adapt_due, true);
 });
 
-test("A3/A4: a workflow's schedule is not double-credited and a solveStep evolve request stays unconsumed", async () => {
+test("A3/A4: solveStep ctx.evolve schedules a review when allowed and reports unconsumed when overridden or locked", async () => {
   const root = mkdtempSync(join(tmpdir(), "a4-request-"));
   const ws = join(root, "ws");
   mkdirSync(ws, { recursive: true });
@@ -299,23 +299,94 @@ test("A3/A4: a workflow's schedule is not double-credited and a solveStep evolve
     "// workflow-ts-v1",
     "export async function solveStep(ctx) {",
     '  await ctx.step({ instruction: "ask for a review" });',
-    '  await ctx.evolve({ trigger: "manual" });',
+    '  await ctx.evolve({ trigger: "manual", focus: ["check_gap"] });',
     "  return { ok: true };",
     "}",
   ].join("\n"));
 
-  // A valid receipt with no improvement: the solveStep request alone must not schedule a review.
+  // A valid receipt with no improvement: the solveStep request now honestly schedules a review.
   await unit(tools, commands, root, 3, 2, { status: "executed", valid: true, improved: false });
   const sync4 = readJson(join(root, "sync-4.json"));
-  assert.equal(sync4.adapt_due, false, "a request is not a review");
+  assert.equal(sync4.adapt_due, true, "solveStep ctx.evolve must schedule a review when allowed");
 
   const events = processEvents(root);
   const request = events.find(event => event.type === "workflow_evolve_request");
   assert.ok(request, "the request is recorded on its own");
-  assert.equal(request.consumed, false);
-  assert.equal(events.find(event => event.type === "workflow_unit_outcome").evolve_request_consumed, false);
-  const unconsumed = events.find(event => event.type === "workflow_evolve_unconsumed");
-  assert.ok(unconsumed, "the unconsumed request is closed at settlement");
+  assert.equal(request.pending, true);
+  assert.equal(events.find(event => event.type === "workflow_unit_outcome").evolve_request_consumed, true);
+  assert.ok(events.find(event => event.type === "workflow_evolve_consumed"), "consumed request is recorded");
+  assert.equal(events.find(event => event.type === "workflow_evolve_unconsumed"), undefined);
+
+  // When locked to periodic cadence, solveStep ctx.evolve refuses honestly instead of returning scheduled:true.
+  const lockedRoot = mkdtempSync(join(tmpdir(), "a4-locked-"));
+  const lockedWs = join(lockedRoot, "ws");
+  mkdirSync(lockedWs, { recursive: true });
+  const locked = makeHost({ root: lockedRoot, workspaceRoot: lockedWs,
+    defaultEvolution: { mode: "periodic", everyNUnits: 2, lockPeriodic: true, maxRounds: 4 } });
+  await unit(locked.tools, locked.commands, lockedRoot, 1, 1, { status: "executed", valid: true, improved: true });
+  await unit(locked.tools, locked.commands, lockedRoot, 3, 2, { status: "executed", valid: true, improved: true });
+  assert.equal(readJson(join(lockedRoot, "sync-4.json")).adapt_due, true, "periodic boundary 2 opens ADAPT to publish workflow");
+  await publishWorkflow(locked.commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    '  await ctx.step({ instruction: "ask for a review" });',
+    '  const r = await ctx.evolve({ trigger: "manual" });',
+    '  await ctx.step({ instruction: "evolve_ok=" + String(r.ok) });',
+    "  return { ok: true };",
+    "}",
+  ].join("\n"));
+  // Unit 3 (odd boundary, not periodic): solveStep ctx.evolve must refuse honestly.
+  await unit(locked.tools, locked.commands, lockedRoot, 5, 3, { status: "executed", valid: true, improved: false });
+  const lockedSync6 = readJson(join(lockedRoot, "sync-6.json"));
+  assert.equal(lockedSync6.adapt_due, false, "locked periodic cadence must not schedule solveStep evolve");
+  const lockedEvents = processEvents(lockedRoot);
+  const lockedReq = lockedEvents.find(event => event.type === "workflow_evolve_request");
+  assert.ok(lockedReq);
+  assert.equal(lockedReq.blocked_reason, "locked_periodic");
+  assert.equal(lockedEvents.find(event => event.type === "workflow_unit_outcome").evolve_request_consumed, false);
+
+  // When afterSettle explicitly runs and stays silent, solveStep ctx.evolve is honestly reported unconsumed.
+  const ovRoot = mkdtempSync(join(tmpdir(), "a4-override-"));
+  const ovWs = join(ovRoot, "ws");
+  mkdirSync(ovWs, { recursive: true });
+  const ov = makeHost({ root: ovRoot, workspaceRoot: ovWs,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 4 } });
+  await unit(ov.tools, ov.commands, ovRoot, 1, 1, { status: "rejected", valid: false });
+  await publishWorkflow(ov.commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    '  await ctx.step({ instruction: "ask" });',
+    '  await ctx.evolve({ trigger: "manual" });',
+    "  return { ok: true };",
+    "}",
+    "export async function afterSettle(_outcome, _ctx) { return { adapt: false }; }",
+  ].join("\n"));
+  await unit(ov.tools, ov.commands, ovRoot, 3, 2, { status: "executed", valid: true, improved: false });
+  assert.equal(readJson(join(ovRoot, "sync-4.json")).adapt_due, false);
+  const ovEvents = processEvents(ovRoot);
+  assert.equal(ovEvents.find(event => event.type === "workflow_unit_outcome").evolve_request_consumed, false);
+  assert.equal(ovEvents.find(event => event.type === "workflow_evolve_unconsumed").reason, "after_settle_override");
+
+  // TASK request_evolution tool schedules when allowed and refuses honestly when locked.
+  const reqRoot = mkdtempSync(join(tmpdir(), "a4-task-req-"));
+  const reqWs = join(reqRoot, "ws");
+  mkdirSync(reqWs, { recursive: true });
+  const reqHost = makeHost({ root: reqRoot, workspaceRoot: reqWs,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 4 } });
+  await unit(reqHost.tools, reqHost.commands, reqRoot, 1, 1, { status: "executed", valid: true, improved: true });
+  appendFileSync(join(reqRoot, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+  await reqHost.commands.get("_cognitive_sync").handler("3");
+  const reqRes = await reqHost.tools.get("request_evolution").execute("req-1", { reason: "repeated formatting bugs", focus: ["checker"] });
+  assert.equal(reqRes.isError, false);
+  assert.equal(JSON.parse(reqRes.content[0].text).scheduled, true);
+  const reqSub = await submitAction(reqHost.tools, "req-sub");
+  appendFileSync(join(reqRoot, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: { action_id: reqSub, status: "executed", valid: true, improved: false, episode_complete: true, iteration: 2 } }) + "\n");
+  await reqHost.commands.get("_cognitive_sync").handler("4");
+  assert.equal(readJson(join(reqRoot, "sync-4.json")).adapt_due, true);
+  assert.ok(readJson(join(reqRoot, "sync-4.json")).trigger_signals.includes("agent_requested"));
+  const blockedRes = await locked.tools.get("request_evolution").execute("req-2", { reason: "want review" });
+  assert.equal(blockedRes.isError, true);
+  assert.equal(JSON.parse(blockedRes.content[0].text).scheduled, false);
 });
 
 test("B: preparation, execution, settlement, feedback and exit stay linked to one version", async () => {

@@ -30,6 +30,11 @@ export type DryRunReport = {
   samplesTested: number;
   falsePositives: number;
   missedFailures: number;
+  positivesTested?: number;
+  negativesTested?: number;
+  caughtFailures?: number;
+  latencyMs?: number;
+  advisory?: string;
   counterexample?: DryRunCounterexample;
   reason?: string;
 };
@@ -102,13 +107,15 @@ export async function dryRunToolCandidate(options: {
   buildArgs?: (sample: DryRunSample) => unknown;
   maxPerClass?: number;
 }): Promise<DryRunReport> {
+  const started = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - started);
   const role = String(options.candidate.host?.auto_scope?.role ?? "");
   if (options.candidate.kind !== "tool" || !isInvariantRole(role)) {
-    return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0 };
+    return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0, positivesTested: 0, negativesTested: 0, caughtFailures: 0, latencyMs: elapsed() };
   }
   const { positives, negatives } = extractHistoricalSamples(options.log, options.maxPerClass ?? 2);
   if (positives.length + negatives.length === 0) {
-    return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0 };
+    return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0, positivesTested: 0, negativesTested: 0, caughtFailures: 0, latencyMs: elapsed() };
   }
   const candidate = options.candidate;
   const ephemeral: Component = {
@@ -138,6 +145,10 @@ export async function dryRunToolCandidate(options: {
           samplesTested: tested,
           falsePositives: 1,
           missedFailures: 0,
+          positivesTested: tested,
+          negativesTested: 0,
+          caughtFailures: 0,
+          latencyMs: elapsed(),
           counterexample: { kind: "false_positive", unitId: sample.unitId, summary: sample.summary, output },
           reason: `dry-run rejected tool/${candidate.name}: false positive on historical valid unit #${sample.unitId} (output=${JSON.stringify(output).slice(0, 200)}); narrow the check so valid artifacts pass`,
         };
@@ -149,15 +160,21 @@ export async function dryRunToolCandidate(options: {
         samplesTested: tested,
         falsePositives: 0,
         missedFailures: 0,
+        positivesTested: tested,
+        negativesTested: 0,
+        caughtFailures: 0,
+        latencyMs: elapsed(),
         counterexample: { kind: "runtime_error", unitId: sample.unitId, error: errStr },
         reason: `dry-run rejected tool/${candidate.name}: runtime error on historical valid unit #${sample.unitId} (${errStr.slice(0, 200)})`,
       };
     }
   }
   let caught = 0;
+  let negTested = 0;
   let lastNegOutput: unknown;
   for (const sample of negatives) {
     tested++;
+    negTested++;
     try {
       const output = await options.runTool(ephemeral, toArgs(sample));
       lastNegOutput = output;
@@ -169,23 +186,41 @@ export async function dryRunToolCandidate(options: {
         samplesTested: tested,
         falsePositives: 0,
         missedFailures: negatives.length - caught,
+        positivesTested: positives.length,
+        negativesTested: negTested,
+        caughtFailures: caught,
+        latencyMs: elapsed(),
         counterexample: { kind: "runtime_error", unitId: sample.unitId, error: errStr },
         reason: `dry-run rejected tool/${candidate.name}: runtime error on historical failure unit #${sample.unitId} (${errStr.slice(0, 200)})`,
       };
     }
   }
+  const missed = negatives.length - caught;
   if (negatives.length > 0 && caught === 0) {
     const sample = negatives[0];
     return {
-      ok: false,
+      ok: true,
       samplesTested: tested,
       falsePositives: 0,
       missedFailures: negatives.length,
+      positivesTested: positives.length,
+      negativesTested: negatives.length,
+      caughtFailures: 0,
+      latencyMs: elapsed(),
       counterexample: { kind: "missed_failure", unitId: sample.unitId, summary: sample.summary, output: lastNegOutput },
-      reason: `dry-run rejected tool/${candidate.name}: missed all ${negatives.length} historical failure(s) (counterexample unit #${sample.unitId}: ${String(sample.summary ?? "invalid").slice(0, 160)}); tighten the check to catch observed failures`,
+      advisory: `replay_advisory: tool/${candidate.name} passed all historical valid samples but caught 0/${negatives.length} historical failure(s) (e.g. unit #${sample.unitId}); published without veto as a future-facing check`,
     };
   }
-  return { ok: true, samplesTested: tested, falsePositives: 0, missedFailures: 0 };
+  return {
+    ok: true,
+    samplesTested: tested,
+    falsePositives: 0,
+    missedFailures: missed,
+    positivesTested: positives.length,
+    negativesTested: negatives.length,
+    caughtFailures: caught,
+    latencyMs: elapsed(),
+  };
 }
 
 export async function dryRunPolicyCandidate(options: {

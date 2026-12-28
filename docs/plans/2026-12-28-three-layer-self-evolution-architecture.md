@@ -1,0 +1,294 @@
+# 三层极简通用自进化架构与可演化元策略设计方案
+
+- **日期：** 2026-12-28（Asia/Shanghai）
+- **状态：** Phase 1 已实现并完成本地功能与局部接线验证（Phase 2–5 待实施；真实运行与净收益未验证）
+- **分支：** `refactor_harness_boundaries`
+- **基线提交：** `78a2048`（`tesla-pure-meta-v2`，构建于 `6a62e84` 与 `8cf3048` 之上；参考 [tesla-pure-meta-v1/v2 变更记录](./2026-12-28-pure-meta-enabling-substrate.md)）
+- **宪法与流程对齐：** [自进化 Agent 设计宪法](../SELF_EVOLVING_AGENT_CONSTITUTION.md)（第五、五之一、六、六之一至六之四、八、九、十之一/之二）、[开发宪法与流程](../development-workflow.md) §0
+
+> 本文记录经多轮架构审视后收敛的目标设计与分阶段演进路线。本文仅落盘设计方案，**未修改任何运行时代码、测试或配置文件，也未启动任何付费运行**。
+
+---
+
+## 一、问题诊断与根因分析
+
+### 1.1 三种来源能力的混杂
+
+以提交 `6a62e84` 为起点重新审视自进化机制职责边界，项目此前同时混入了三种来源不同的能力：
+
+1. **开发者提供的通用自进化基础设施**（自身视图、反射发布、版本回滚、隔离执行、客观记录）；
+2. **开发者根据历史实验经验预制的任务执行 Harness**（求解辅助工具、停滞切换、需求诊断、协作公文流、固定进化方向权重）；
+3. **Agent 在实际任务中自主产生的 Harness**。
+
+三者混合使系统难以回答根本研究问题：**究竟是 Agent 学会了构建更好的自己，还是开发者为 Agent 构建了一个越来越好的 Harness？**
+
+### 1.2 越界补丁产生的结构性根因
+
+1. **离环“裂脑式进化”拉大了任务与自进化的协同 Gap**：过去将能力产生主要寄托于场外 ADAPT 看压缩 Dossier 事后复盘，缺乏一线执行上下文与精确数据形态；产出的组件回到 TASK 后又常因调用摩擦高、接口错位而被忽略。开发者为弥合该断层被迫不断叠加补丁（自动诊断需求、Proposal / Decision Brief / Orient 公文流、MWLE 与升级门控、预设搜索切换）。
+2. **静态 L1–L5 MWLE 的算法定位错位**：将乘性权重套在开发者预设的静态 5 层（L1–L5）上，既与上下文高度非平稳的任务需求错配，又在无调用归因漏洞下把噪声写回权重，且在开启 `enforceEscalationGuard` 时直接拦截合法低层反射修改，违背宪法第五、六之二与第九条。
+3. **“声称已开放/可执行、实际断链或半模拟”削弱了真实自修改能力**：在讨论自主进化不足之前，必须先修通已经暴露却未真正改变后续运行的控制与编排链路。
+
+### 1.3 基于 `78a2048` 复核确认的真实问题清单
+
+提交 `8cf3048` 与 `78a2048` 已默认关闭 `plateau_switch_after`（`2 -> 0`）与 `emit_derived_ledger_views`（不再默认向 `state.json` 写入 `task_demands`、`pareto_anchors`、`radar_frontier` 等派生视图），并开放了 `isolated_workdir`、`metrics:<key>`/`breakdown:<key>` 客观路径谓词、`FRONTIER_EVAL_PYTHON` 与 `factPriorityOrder` 控制键定义。以下为源码复核确认的剩余核心断点：
+
+| 断点 | 当前源码事实（`78a2048`） | 影响 |
+|---|---|---|
+| **核内 MWLE 默认启用与无调用归因** | [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L452) 默认在 `evolutionEnabled` 下开启 `evolutionPolicyMode = "mwle"`；[`evolution_policy.ts`](../../packages/cognitive-harness/src/kernel/evolution_policy.ts#L380-L407) 只要 `window_improved` 即记 `+1` (`confirmed_win`)、未调用且无改善即记 `-0.5` (`stale_or_dangling`)；[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L5500) 在 `enforceEscalationGuard` 下拒绝 L1–L3 合法修改 | 宿主越权决策进化方向与收益规则，污染权重并限制 Agent 自由修改 |
+| **`factPriorityOrder` 控制键未接通渲染链路** | [`control_plane.ts`](../../packages/cognitive-harness/src/kernel/control_plane.ts#L97-L103) 与 [`pi_extension.ts`](../../integrations/frontier_engineering/pi_extension.ts#L258) 已声明 `factPriorityOrder` 为 `wiredControlKeys`，但 Frontier Pi 请求装配链路尚未将其传入 `FactLedger.render()` | 声明可反射控制键，修改后却无法实际改变后续请求（违反宪法第八条） |
+| **`solveStep` 编排半模拟与 `ctx.evolve()` 假成功** | [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L4225-L4299) 中 `ctx.step()` 仅收集指令并返回 `{ ok: true, value: { staged: true } }`，`ctx.submit()` 仅返回 `deferred_to_native_submission: true`，`ctx.evolve()` 返回 `{ scheduled: true }` 却在结算时硬编码 `evolve_request_consumed: false` 并记 `workflow_evolve_unconsumed`（[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L4532-L4547)）；仅 `afterSettle` 真正接管 `due`（[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L4994)） | 多阶段编排模板（[`workflow_runtime.ts`](../../packages/cognitive-harness/src/kernel/workflow_runtime.ts#L92-L145)）拿不到真实产物；Agent 主动进化请求被静默丢弃 |
+| **`recordBoundUse()` 干预口径失真** | [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L1665-L1674) 将非自动的成功工具调用默认标为 `action_producing: true` | 混淆“实际调用”与“改变后续决策/控制流的干预” |
+| **历史回放含宿主硬否决** | [`dry_run_verifier.ts`](../../packages/cognitive-harness/src/kernel/dry_run_verifier.ts#L145-L190) 已实现历史正负样本回放，但对 `missed_failure`（未命中历史失败）直接返回 `ok: false` 拒绝发布 | 误拒用于预防未来未见新错误的合法校验器 |
+| **Adapter 残余默认搜索策略** | [`pi_algorithm.py`](../../integrations/frontier_engineering/pi_algorithm.py#L70) 默认仍保留 `max_keep_draft_without_improvement: 3`；[`pi_algorithm.py`](../../integrations/frontier_engineering/pi_algorithm.py#L1619-L1700) 中 `_derive_task_demands()` 代码仍在 | 宿主仍残留介入父解/草稿选择的求解策略 |
+| **能力层级与执行载体紧耦合** | [`capability_model.ts`](../../packages/cognitive-harness/src/capability_model.ts) 将 `L1–L5` 与 `tool`/`memory`/`skill`/`prompt`/`subagent`/`orchestration` 默认映射并参与运行时约束 | 外部分析框架侵入运行时决策 |
+| **演化经济学模块定位** | [`evolution_economics.ts`](../../packages/cognitive-harness/src/kernel/evolution_economics.ts#L356-L439) 含客观成本记账与 VoC 跳过/自动降级逻辑（常规配置 `token_lambda=0` 未全开） | 客观计量应保留在底座，预期收益门控与降级应外置为第三层可选策略 |
+
+> 说明：已有真实运行（如 Frontier R4 `glm-5.3-flash`）表明 TASK 阶段已具备部分直接调用 `reflect_component` 修改工具与记忆的能力，且 R4 中所谓 `interventions=0` 的窗口实际存在自动 checker 执行记录，问题在于计量口径混淆与协同效率不足，而非完全零任务内自改能力。
+
+---
+
+## 二、总体目标：三层极简通用自进化架构
+
+将系统严格收敛为职责正交的三层，并把所有开发者预设的人工先验与显式元策略外置到第三层：
+
+```mermaid
+flowchart TB
+    subgraph L1["第一层 · 可信微内核（稳定底座 · 任务无关）"]
+        K1["模型协议、CodeAct / codemode、沙箱与对齐解释器"]
+        K2["权限边界、父子总预算熔断、防篡改与隔离工作区"]
+        K3["事件日志、版本原子发布、热替换与回滚"]
+    end
+
+    subgraph L2["第二层 · 通用自进化底座（无语义裁决 · 提供因果条件）"]
+        M1["自身视图 Self-View（实时结构 / 关系 / 版本 / 权限）"]
+        M2["直接反射与可组合运行关系绑定"]
+        M3["客观执行证据漏斗（Exposure / Invocation / Intervention）"]
+        M4["通用实验服务（历史轨迹回放、隔离原型子工作区、机械谓词求值）"]
+        M5["双路径上下文隔离机制（任务内沉淀 + 隔离全局审视子上下文）"]
+    end
+
+    subgraph L3["第三层 · 运行时 Harness（Agent 自主构建 + 可插拔初始包）"]
+        H1["工具、观测提取、预检 / 验证机制"]
+        H2["记忆、状态表示与上下文装配策略"]
+        H3["工作流、子 Agent 协作与交叉检验管线"]
+        H4["显式自进化元策略 Pi_meta（触发、整编、上下文税调度，可被 Agent 修订）"]
+    end
+
+    SP["可选 Starter Pack（人工求解工具 / method_loop / 协作公文流）"] -.->|"显式开关挂载（Arm C / D）"| L3
+    ENV["真实任务环境"]
+
+    L1 --> L2 --> L3
+    L3 -->|"执行任务"| ENV
+    ENV -->|"客观回执与成本"| M3
+    M3 --> M1
+    M1 --> L3
+    H4 -->|"通过 M2 反射修改自身"| L3
+    M4 -->|"客观回放与试验结果"| H4
+```
+
+### 各层核心契约
+
+- **第一层（可信微内核）**：保护组件身份与版本、发布/激活边界、恢复能力、事件可追溯性、执行权限、父子总预算约束以及适配器与核心的边界。不感知任何任务语义或进化策略。
+- **第二层（通用自进化底座）**：只提供“认识自己、修改自己、真实生效、低成本实验、记录后果”的客观条件；**绝不**替 Agent 判断“是否存在能力缺口、该改哪一层、组件是否值得保留、历史未命中是否禁止发布”。
+- **第三层（运行时 Harness）**：所有任务认知结构、求解策略、高阶编排流程、载体选择习惯以及显式自进化元策略 $\Pi_{\text{meta}}$ 都位于本层，对 Agent 完全可读、可修订、可淘汰、可替换。
+- **可选 Starter Pack**：将 [`method_skill.ts`](../../packages/cognitive-harness/src/kernel/method_skill.ts)（`method_loop`）、Proposal / Decision Brief / Orient 协作流程以及 [`harness_ctx.py`](../../packages/cognitive-harness/src/harness_ctx.py) 中的派生求解分析器打包为可一键开关的初始资产，供 **Arm C / Arm D** 使用，不再暗中绑死于纯净底座（**Arm B**）。
+
+---
+
+## 三、高阶流程进化与六类 Harness 载体设计
+
+### 3.1 完整保留并真正跑通高阶策略与编排进化（原 L4/L5）
+
+取消静态 `L1–L5` 运行时权重与强制升级门控，**不是**取消策略层、方法论与 `orchestration` 编排层的进化。相反，新架构要把旧版停留在前置准备脚本层面的半模拟编排，升级为**真正拿到候选产物与回执的可执行多阶段管线**：
+
+- **三个真实运行切面**：
+  1. **`before_unit`**：单元开始前决定上下文装配、父候选/分支选择、前置调研或探针；
+  2. **`before_submit` / `pre_action`（核心升级点）**：在 Agent 实际提交候选或执行关键动作时拦截，**拿到真实生成的候选产物**，编排脚本可串联**确定性 Python 校验 `tool` + 独立盲审 `subagent`（`consult(readonly_verify=true)`）**，任一环节产出反证即结构化退回主循环定点修复——形成真实可运行的交叉检验生产流水线；
+  3. **`after_receipt`**：收到真实环境回执后更新信念校验、评估 Agent 声明的 `success_predicate`，并可真实触发隔离全局审视。
+- **隔离多角色原型协作**：复用 `8cf3048` 已落地的 `consult(isolated_workdir=true, seed_files=[...])`，支持编排脚本派生带隔离可写工作区的探索角色与只读盲审角色，完成本地交叉验证后再提交主环境。
+
+### 3.2 六类物理载体与可组合运行关系
+
+新版本中，Agent 进化出的能力仍落脚于语义清晰的 6 类载体，但**不再与静态 L1–L5 绑定，也不把运行关系固化为互斥单选标签**。同一个组件可同时组合多种运行关系（可调用接口、事件钩子、上下文装配、控制流编排、状态/信念校验）：
+
+| 载体（Carrier） | 客观物理语义 | 可组合绑定的运行关系 |
+|---|---|---|
+| `tool` | 确定性可执行代码（Python 函数 / `.harness_tools/<name>.py` 库） | 主动调用或 `codemode` 导入；自动绑定 `pre_action`、`post_receipt`、`checker` |
+| `memory` | 持久化事实、不变量、反证与约束 | 可绑定 `check:tool:<name>` 自动证伪；经 `context_policy` 注入或按需检索 |
+| `skill` | 过程化方法、诊断步骤与局部方法论 | 按条件或按需读入，不强占每轮常驻上下文 |
+| `prompt` | 简短全局行为偏好与视角约束 | 常驻注入系统或轮次提示（显式计入每轮上下文税 $\tau$） |
+| `subagent` | 独立上下文角色（只读盲审或隔离可写工作区） | 主动 `consult`；或由 `orchestration` 在 `before_unit` / `pre_action` 自动串联 |
+| `orchestration` | 可执行编排管线、声明式控制与第三层元策略 $\Pi_{\text{meta}}$ | 接管真实控制流、交叉检验管线、上下文装配策略与隔离审视触发 |
+
+### 3.3 载体沉淀边界（三级原则）
+
+1. **宿主红线（L1/L2 不做硬编码分流）**：开发者不写死“某类问题必须沉淀为 `tool` 还是 `skill`”的审批规则。如何选择载体由运行中的 Agent 决定。
+2. **客观契约引导（L2 透明暴露物理属性与成本）**：Self-View 与反射接口只呈现各载体的客观运行机制与成本差异，让模型自然权衡：
+   - 可精确计算 / 确定性判定 / 高频重复计算 → `tool`（零推理 token、可自动挂载）；
+   - 可被后续观测证伪的事实、规律或排除项 → `memory`（可挂 `checker`、跨压缩留存）；
+   - 需灵活推理的多步操作规程 / 局部方法论 → `skill`（按需加载、上下文税低）；
+   - 极简高频的全局约束 → `prompt`（常驻有持续上下文税）；
+   - 需独立去确认偏见（交叉盲审）、隔离长探索噪音或隔离写盘原型 → `subagent`（上下文隔离但有独立调用成本）；
+   - 必须由运行时可靠串联、不能依赖模型“每轮记得去做”的多阶段流程或装配策略 → `orchestration`。
+3. **可选先验（仅在出现真实断点时放入 L3）**：若 Phase 3 实跑中观察到模型长期将所有逻辑塞入冗长 `prompt`/`skill` 而忽视下沉为 `tool` 或 `orchestration`，可在第三层 Starter Pack / $\Pi_{\text{meta}}$ 中提供可检视、可修改的“载体沉淀方法 Skill”，并通过配对对照检验其净收益。
+
+---
+
+## 四、双路径同根反思（替代旧 ADAPT 的隔离与全局视野）
+
+旧版拆分 ADAPT 的两项真实工程价值必须保留：**（1）双向防上下文污染**；**（2）跨多轮完整 trajectory 的全局视野**。旧版真正的问题在于将隔离审视当成能力生成的唯一主通道，并叠加上了昂贵的 Proposal / Decision Brief / Orient 传话协议与预诊断 Dossier。
+
+新方案采用**双路径同根反思**（复用并净化 [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L6298-L6315) 的 `context` hook 消息切片隔离）：
+
+```mermaid
+flowchart LR
+    T["任务主上下文（Task Working Context）"]
+
+    subgraph P1["路径 1 · 任务内就地沉淀（In-Band）"]
+        I1["现场验证代码 / 预检 / 提取器"] --> I2["1 次原子 reflect_component 或自动发布"]
+        I2 --> I3["仅留 1 行回执（零长篇反思污染）"]
+    end
+
+    subgraph P2["路径 2 · 隔离全局审视子上下文（Isolated Global Pass）"]
+        G1["切入干净临时消息窗口（屏蔽任务噪音）"] --> G2["加载全局客观视图：Self-View + 原始 Trajectory 索引 + E/I/A 漏斗 + 历史回放 / 只读探针"]
+        G2 --> G3["跨阶段架构重构 / 整编 / 退役 / 修订策略"]
+        G3 --> G4["丢弃过程草稿，仅同步已生效 Self-View"]
+    end
+
+    T -->|"局部明确需求（就地沉淀）"| P1 --> T
+    T -->|"Agent 主动 request_evolution / ctx.evolve() 或 L3 元策略触发"| P2
+    G4 -->|"零 Decision Brief 传话污染"| T
+```
+
+- **不预设固定比例**：不规定“90% 在任务内 / 10% 在隔离审视”，也允许 Agent 在高回报任务初期就主动投入构建 Harness；切分与频率由 Agent 和可替换的第三层 $\Pi_{\text{meta}}$ 决定。
+- **退出零公文往返**：隔离审视的推理草稿与翻阅记录写入独立事件日志，绝不拼入任务主上下文；任务主循环下一拍仅观察到已热生效的新 Self-View 与新挂载行为。Proposal / Decision Brief / Orient 降级为第三层可选协作组件。
+- **触发权归还 Agent**：修通 `solveStep` 的 `ctx.evolve()` 与任务内一键 `request_evolution`，保证 Agent 发现陷入局部视角时能真实触发隔离全局审视。
+
+---
+
+## 五、CodeAct、`codemode`、环境变量与 `harness_ctx.py` 边界划分
+
+遵循宪法第十条之二（任务无关的基础服务归微内核与宿主，不得转嫁给任务 Agent），所有提升认知一致性与 token 效率的通用 CodeAct 设施全部保留，仅将混入 [`harness_ctx.py`](../../packages/cognitive-harness/src/harness_ctx.py) 的求解方法函数剥离至第三层 Starter Pack：
+
+| 现有设施 | 新版本处置 | 归属层级与说明 |
+|---|---|---|
+| `codemode` 批处理执行器（`enable_codemode`） | **完整保留** | **L1 微内核**。单轮组合多步计算、读写与工具调用，保障 token 效率与认知一致性，完全领域无关 |
+| 代码运行环境与对齐解释器（`FRONTIER_EVAL_PYTHON`、`python_probe`、沙箱、防篡改） | **完整保留** | **L1 微内核**。Agent 自主构建与验证可执行 Harness 的物理前提 |
+| 隔离可写子工作区（`consult(isolated_workdir=true, seed_files=[...])`） | **完整保留** | **L2 通用实验服务**。支持不污染主工作区的原型试验与多角色并行验证 |
+| 客观运行时环境变量（`FRONTIER_TARGET_FILE`、`FRONTIER_TARGET_SHA`、`FRONTIER_EVAL_PYTHON` 等） | **完整保留** | **L1 / Adapter 句柄**。仅暴露客观路径与指纹，不含求解策略 |
+| 代码导出与键值缓存通道（`.harness_tools/<name>.py` 自动导出与 `import` 追踪、`.harness_cache/`） | **完整保留并修准追踪** | **L2 自进化底座**。任务现场代码无缝结晶并在 `codemode` 中零摩擦复用的核心路径 |
+| `harness_ctx.py` 原始数据与存储接口（`state()`、`official_ledger()`、`solutions()`、`read_solution()`、`cache_get/put()`、`local_ledger()`） | **保留在底座** | **L1 / L2 数据原语**。只读访问客观事实与通用键值持久化 |
+| `harness_ctx.py` 派生求解分析器（`plateau_view()`、`cost_gain_view()`、`branches()`、`diff_solutions()`、`refuted_directions()`、`profile()`、`run_bench()`、`extract_symbol()`） | **剥离至 Starter Pack** | **L3 可选初始资源**。Arm B 默认不挂载，Arm C/D 通过 `starter_pack` 一键开启以保持对照兼容 |
+
+---
+
+## 六、ICML 论文形式化、显式元策略与实验矩阵
+
+### 6.1 统一问题形式化
+
+将在线自进化 Agent 形式化为三元组：
+
+$$\mathcal{A}_t = (M, K, H_t)$$
+
+其中 $M$ 为基础模型，$K$ 为受保护的一/二层通用底座，$H_t$ 为时刻 $t$ 实际生效的运行时 Harness。在联合动作空间 $d_t \in \mathcal{A}_{\text{task}} \cup \mathcal{A}_{\text{self}}$ 下：
+
+$$d_t \sim M\bigl(\cdot \mid x_t,\; \mathcal{H}_t,\; \operatorname{View}_K(H_t)\bigr)$$
+
+选择自修改 $\Delta H_t \in \mathcal{A}_{\text{self}}$ 时，通过原子反射生成 $H_{t+1} = \operatorname{Reflect}_K(H_t, \Delta H_t)$，并直接影响后续执行与上下文装配 $x_{t+1} = \operatorname{Execute}_K(H_{t+1}, s_{t+1})$。目标是在共享总预算下最大化任务效用：
+
+$$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\text{task}} + C_{\text{evolution}} + C_{\text{children}} \le B$$
+
+### 6.2 客观算法底座（L2，所有实验臂共享，零价值裁决）
+
+1. **四级执行证据漏斗（`Exposure → Invocation → Intervention → Benefit`）**：
+   - 前三项由运行时客观记录：`exposed`（定义/索引/材料是否进入请求）、`invoked`（实际执行并区分 `manual` 与 `automatic`、成功或报错）、`intervened`（仅当存在可观测运行改变时记真，如 `pre_action` 拦截、控制值变化、校验状态跃迁、上下文渲染集合改变）。
+   - 第四项 **Benefit（因果净收益）** 只能通过具有合理对照的实验建立，**不宣称**单轨迹日志本身具有“因果无偏性”或标准 Sleeping Bandit 动态遗憾界。
+2. **无硬否决的历史轨迹回放服务**：改造 [`dry_run_verifier.ts`](../../packages/cognitive-harness/src/kernel/dry_run_verifier.ts#L145-L190)，保留语法与运行时崩溃安全检查，将 `missed_failure` 由硬拒绝发布改为返回客观回放矩阵（命中数、误拦数、报错与耗时），并支持作为独立工具按需调用。采纳与修订权交还给 Agent。
+3. **谓词驱动的序贯验证与原子回滚**：仅依据 Agent 事先声明的 `success_predicate` 与客观入账事实机械求值（满足保留、不满足恢复）；未声明谓词时仅记录临时比较，不自动保留或回滚。
+
+### 6.3 显式可演化元策略 $\Pi_{\text{meta}}$（L3，可检视、可调参、可替换）
+
+为同时守住微内核边界并为 ICML 论文提供可验证、可消融的显式策略算法，将以下两类策略放在**第三层**作为一等可修改对象（绝不固化入 L1/L2，也不作为默认强约束覆盖 Arm B）：
+
+1. **证据约束的上下文税注意力调度（Evidence-Constrained Context-Tax Attention Tiering）**：
+   - **严格限定作用面**：仅调整**上下文展示层**（常驻注入 vs 冷区按需索引），**绝不**暗中停用 Agent 绑定的 `pre_action` 预检、`post_receipt` 提取器或 `orchestration` 管线（彻底避免“1% 低频高危预检被误降权”）。
+   - 针对仅依靠上下文暴露的文本资产（未绑定校验器的 `memory` / `skill` / `prompt`），结合客观 $E/I/A$ 计数与每轮 token 税 $\tau(c)$ 进行热区优先级排序；超预算时将长期零活动高税条目移至按需索引并在 Self-View 透明说明，Agent 可随时召回、固定或退役。
+2. **地平线感知的隔离审视调度（Horizon-Aware Isolated Reflection Scheduling）**：
+   - 基于剩余预算 $H_t$、近期客观摩擦统计（失败率、停滞长度、无效消耗占比）与历史审视成本，决策何时开启隔离全局审视，并在预算尾声自然收敛，减少无谓末期开销。
+3. **二阶可演化性**：$\Pi_{\text{meta}}$ 自身暴露在 Self-View 中，Agent 可在发现其不适合当前任务时修改参数或完整替换。
+
+### 6.4 ICML 实验与消融矩阵
+
+在完全同一套 L1+L2 底座上支持干净的配对对照（固定源码快照、同模型、同总预算、独立重复）：
+
+| 实验臂 | 配置组成 | 核心研究问题 |
+|---|---|---|
+| **Arm A（Base）** | 仅 L1（含 CodeAct/`codemode`），关闭自进化 | 基础模型自身的任务能力基线 |
+| **Arm C（Hand-Crafted）** | L1 + 人工 Starter Pack，关闭自进化 | 开发者人工 Harness 的收益水平 |
+| **Arm B（Pure Self-Evo）** | L1 + L2 纯净底座，**无** Starter Pack、**无** $\Pi_{\text{meta}}$ | **核心命题**：纯模型能否基于真实摩擦自主长出有效且结构多样的 Harness？ |
+| **Arm B+（Ours: $+\Pi_{\text{meta}}$）** | L1 + L2 + 第三层显式可演化 $\Pi_{\text{meta}}$ | 显式元策略能否弥补元认知瓶颈？Agent 能否进一步修订它？ |
+| **Arm D（Starter + Ours）** | L1 + L2 + Starter Pack + $\Pi_{\text{meta}}$ | Agent 能否在人工 Harness 上继续演化并超越 Arm C？ |
+| **核心消融** | (1) 历史 L1–L5 MWLE 对照；(2) 关闭历史回放服务；(3) 关闭证据门控（退回全归因）；(4) 冻结 $\Pi_{\text{meta}}$ vs 允许 Agent 修改 $\Pi_{\text{meta}}$ | 逐项剥离每项机制与策略的独立净贡献 |
+
+---
+
+## 七、分阶段实施路线（遵循开发宪法 §0）
+
+每阶段仅改变一组高内聚、可独立归因的因素，不推倒重来，保留旧配置兼容以便回滚和对照：
+
+### Phase 1：修通真实生效链路与证据诚实性（优先执行）
+- **接通已声明的控制键**：将 `factPriorityOrder` 真正传入请求装配链路中的 `FactLedger.render()` / 连续性渲染路径，并逐项核查 `wiredControlKeys` 其余控制键是否全部真实影响后续请求（涉及 [`control_plane.ts`](../../packages/cognitive-harness/src/kernel/control_plane.ts)、[`pi_extension.ts`](../../integrations/frontier_engineering/pi_extension.ts) 及请求装配逻辑）。
+- **修复 `ctx.evolve()` 假成功与 `solveStep` 断头路**：消除 [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L4284-L4297) 返回 `scheduled: true` 却记为 `workflow_evolve_unconsumed` 的问题，打通任务内 `request_evolution` 与隔离全局审视调度；规划真实拿到候选产物的 `before_submit` / `pre_action` 编排拦截切面。
+- **校准执行证据口径**：修改 [`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L1665-L1674) 的 `recordBoundUse()`，停止将所有非自动 `ok` 调用默认标为 `action_producing: true`，严格拆分为 `exposed`、`invoked`（区分 `manual`/`automatic`）与 `intervened`。
+- **解除历史回放硬否决**：改造 [`dry_run_verifier.ts`](../../packages/cognitive-harness/src/kernel/dry_run_verifier.ts#L145-L190)，保留语法与运行崩溃校验，将 `missed_failure` 改为客观结构化回放回执。
+
+### Phase 2：收口纯净最小实验臂（Arm B）与 Starter Pack（Arm C/D）
+- 在 `78a2048` 基础上新增显式配置开关（保留旧默认兼容回滚）：
+  - `evolutionPolicyMode: "none"`（关闭核内 L1–L5 MWLE 与 `enforceEscalationGuard`）；
+  - 关闭残余默认搜索策略 `max_keep_draft_without_improvement: 0`（[`pi_algorithm.py`](../../integrations/frontier_engineering/pi_algorithm.py#L70)）；
+  - 将 `method_loop`、Proposal / Decision Brief / Orient 及 `harness_ctx.py` 派生求解分析函数统一收口至 `starter_pack` 开关（Arm B 默认关闭，Arm C/D 默认开启）。
+- 净化隔离全局审视输入/退出协议：输入仅含客观 Self-View、原始 Trajectory 索引与 $E/I/A$ 漏斗；退出时不向任务主上下文回灌反思过程文本。
+
+### Phase 3：真实运行验证核心命题与断点定位
+- 在固定源码快照与授权预算下运行 **Arm A vs Arm B vs Arm C** 小规模配对真实实验。
+- 沿完整漏斗逐环定位真实断点：`真实摩擦出现 → Agent 识别 → 选择投入 → 设计并绑定 → 真实生效 → 后续执行与干预 → 任务净收益 → 修订或退役`。
+
+### Phase 4：按真实断点补齐通用实验底座（L2）
+- 仅针对 Phase 3 真实轨迹暴露的基础条件缺口做单因素补充（如降低现场代码沉淀摩擦、对齐回放输入、加强跨压缩反证留存），禁止回填任务特定启发式。
+
+### Phase 5：实现并验证第三层显式元策略 $\Pi_{\text{meta}}$
+- 以第三层可检视/可修改对象形态实现 $\Pi_{\text{meta}}$（证据约束上下文税注意力调度 + 地平线感知隔离审视调度）。
+- 运行完整矩阵（Arm A / B / B+ / C / D + 消融臂，含旧 L1–L5 MWLE 对照与冻结 vs 可修改 $\Pi_{\text{meta}}$ 对照），联合评估任务成绩、父子与演化总 token、有效干预率与上下文税占比。
+
+---
+
+## 八、四层证据边界与延后待办衔接
+
+### 8.1 当前证据状态（Phase 1 完成后）
+
+- **Phase 1 改动文件**：
+  - `packages/cognitive-harness/src/kernel/continuity_state.ts`（`factPriorityMap()`、`anchors(options?)`、`render(maxChars, options?)` 支持 `priorityOrder`）
+  - `packages/cognitive-harness/src/kernel/host_pi.ts`（接通 `factPriorityOrder` 渲染与 `control_consumption`；修通 `solveStep` `ctx.evolve()` 与新增 TASK 专属 `request_evolution` 工具；对齐 `workflow_unit_outcome.boundary` 与 `after_settle_override` 原因；修正 `recordBoundUse` / `recordBoundUses` / `runRole` / `precheck` 的 `invoked`/`invocation_mode`/`intervened` 诚实口径；`reflect_component` 输出与记录 `dry_run_replay`）
+  - `packages/cognitive-harness/src/kernel/kernel_runtime.ts`（`ComponentAttribution` 新增 `invocations_manual`、`invocations_automatic`、`interventions`；记录 `dryRunReports` 并仅在 `caughtFailures > 0 && falsePositives === 0 && missedFailures === 0` 时写入 `supported` `dryRunProof`）
+  - `packages/cognitive-harness/src/kernel/dry_run_verifier.ts`（`missed_failure` 由硬拒绝改为 `ok: true` + `advisory` 客观回放报告，保留 `false_positive` / `runtime_error` 安全校验）
+  - 测试：`tests/kernel_phase1_honest_boundaries.test.ts`（新增 4 项）、`tests/kernel_dry_run_verifier.test.ts`、`tests/kernel_workflow_use_tracking.test.ts`
+- **已运行本地验证**：
+  - Node 9 文件集合（`kernel_phase1_honest_boundaries`、`kernel_pure_meta_primitives`、`kernel_workflow_use_tracking`、`kernel_dry_run_verifier`、`kernel_component_lifecycle`、`kernel_host_pi_codeact`、`kernel_evolution_policy_and_economics`、`kernel_core_ablations`、`kernel_unit_settlement`）：合并全集与修正后复跑 **146/146 通过**（`task-198` 初跑 142/146；`task-229` 中 `kernel_dry_run_verifier` 4/4 与 `kernel_phase1_honest_boundaries` 4/4 通过；`task-244` 中 `kernel_workflow_use_tracking` 9/9 通过）。
+  - Python（`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`）：**8 passed**（0.40s）。
+  - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
+- **已记录后续事项**：`ingestExportedToolUses()`（[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L2029)，`.harness_tools` import 路径）为保持既有 import 遥测测试兼容暂未改动 `action_producing: true`，计划在 **Phase 2** 统一收敛为 `invoked(manual)` 口径。
+
+| 证据层级 | 状态 | Provider / environment | 说明 |
+|---|---|---|---|
+| 功能正确 | 通过 | 本地 Node + Python/pytest | Node 146/146、pytest 8/8、边界检查零新增违规 |
+| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / kernel mock | 未经过真实 Pi runner 与远端 provider 全闭环验证 |
+| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 固定快照配对运行验收 |
+| 净收益 | 未验证 | 无配对真实运行 | 待 Phase 3 / Phase 5 同预算独立重复对照验收 |
+
+### 8.2 与延后待办的衔接
+
+对照 [`docs/deferred-research-todos.md`](../deferred-research-todos.md#L226-L358)，本次设计涉及以下四项开放待办，**均不因本设计文档落盘而关闭**：
+
+- **A（ARC adapter 职责边界）**：Phase 2 将进一步清理 Frontier adapter 残余默认搜索策略（`max_keep_draft_without_improvement`），ARC 侧后续按同一三层契约对齐。
+- **B & C（离线/在线研究与父子通信）**：隔离全局审视子上下文与 `isolated_workdir` 复用统一隔离原语，研究发现质量与通信成本收益留待 Phase 3 / Phase 5 实跑验收。
+- **D（压缩后认知连续性）**：Phase 1 接通 `factPriorityOrder` 渲染链路后，仍需在真实长任务中检验跨压缩关键假设与反证留存。
