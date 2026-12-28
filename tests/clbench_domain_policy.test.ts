@@ -517,7 +517,7 @@ test("CL decision_facts and compact objective_facts expose feedback_grounding an
   }
 });
 
-test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes on invalid, tool_error, or milestone", async () => {
+test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes on invalid, tool_error, or grounded milestone", async () => {
   const root = mkdtempSync(join(tmpdir(), "cl-on-events-warmup-"));
   const saved = new Map([
     "CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_EVOLUTION_MODE",
@@ -539,7 +539,7 @@ test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes 
       on: (name: string, hook: any) => hooks.set(name, hook),
     } as any);
     let seq = 0;
-    const settle = async (status = "executed") => {
+    const settle = async (status = "executed", score?: number) => {
       seq++;
       appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
         sequence: seq, type: "input", task: { prompt: `ep ${seq}` },
@@ -549,7 +549,8 @@ test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes 
       seq++;
       appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
         sequence: seq, type: "receipt",
-        receipt: { action_id: a.details.action_id, status, episode_complete: true, run_complete: false },
+        receipt: { action_id: a.details.action_id, status, episode_complete: true, run_complete: false,
+          ...(typeof score === "number" ? { score } : {}) },
       }) + "\n");
       await commands.get("_cognitive_sync").handler(String(seq));
       return JSON.parse(readFileSync(join(root, `sync-${seq}.json`), "utf8"));
@@ -558,9 +559,9 @@ test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes 
     assert.equal((await settle("executed")).adapt_due, false);
     assert.equal((await settle("executed")).adapt_due, false);
     assert.equal((await settle("executed")).adapt_due, false);
-    // Episode 4: milestoneEveryN=4 fires after warmup.
-    assert.equal((await settle("executed")).adapt_due, true);
-    // Episode 5: rejected wakes immediately.
+    // Episode 4: blind feedback (executed without a score) does not ground a milestone.
+    assert.equal((await settle("executed")).adapt_due, false);
+    // Episode 5: rejected wakes immediately even without scored feedback.
     assert.equal((await settle("rejected")).adapt_due, true);
     // Episode 6: task tool error wakes immediately even on executed receipt.
     seq++;
@@ -579,6 +580,63 @@ test("CL on_events with warmupUnits suppresses healthy warmup reviews and wakes 
     }) + "\n");
     await commands.get("_cognitive_sync").handler(String(seq));
     assert.equal(JSON.parse(readFileSync(join(root, `sync-${seq}.json`), "utf8")).adapt_due, true);
+    // Episode 7 stays quiet; episode 8 is a milestone bounded by a scored receipt.
+    assert.equal((await settle("executed")).adapt_due, false);
+    assert.equal((await settle("executed", 90)).adapt_due, true);
+  } finally {
+    hooks.get("session_shutdown")?.();
+    for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;
+  }
+});
+
+test("CL on_events keeps adapt_on_failure-only declarative policy on the event schedule while explicit adapt_every still overrides", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cl-on-events-declarative-"));
+  const saved = new Map([
+    "CLBENCH_RUN_ROOT", "CLBENCH_EVOLUTION", "CLBENCH_EVOLUTION_MODE",
+    "CLBENCH_WARMUP_UNITS", "CLBENCH_MILESTONE_EVERY_N", "CLBENCH_PRIME_P1", "CLBENCH_PRIME_P3",
+  ].map(k => [k, process.env[k]]));
+  Object.assign(process.env, {
+    CLBENCH_RUN_ROOT: root,
+    CLBENCH_EVOLUTION: "1",
+    CLBENCH_EVOLUTION_MODE: "on_events",
+    CLBENCH_WARMUP_UNITS: "0",
+    CLBENCH_MILESTONE_EVERY_N: "0",
+    CLBENCH_PRIME_P1: "1",
+    CLBENCH_PRIME_P3: "1",
+  });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  try {
+    install({
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, hook: any) => hooks.set(name, hook),
+    } as any);
+    let seq = 0;
+    const settleBlind = async () => {
+      seq++;
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+        sequence: seq, type: "input", task: { prompt: `ep ${seq}` },
+      }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(seq));
+      const a = await tools.get("submit_response").execute(`a-${seq}`, { action: { answer: seq } });
+      seq++;
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+        sequence: seq, type: "receipt",
+        receipt: { action_id: a.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+      }) + "\n");
+      await commands.get("_cognitive_sync").handler(String(seq));
+      return JSON.parse(readFileSync(join(root, `sync-${seq}.json`), "utf8"));
+    };
+    const publish = (op: string, body: string) =>
+      tools.get("reflect_component").execute("", { op, kind: "orchestration", name: "routine", body, scope: "game" });
+    assert.equal((await publish("define", "adapt_on_failure: false")).isError, false);
+    assert.equal((await settleBlind()).adapt_due, false);
+    assert.equal((await publish("redefine", "adapt_on_failure: true")).isError, false);
+    assert.equal((await settleBlind()).adapt_due, false);
+    // An explicit adapt_every remains an agent-declared schedule override.
+    assert.equal((await publish("redefine", "adapt_every: 2\nadapt_on_failure: false")).isError, false);
+    assert.equal((await settleBlind()).adapt_due, false);
+    assert.equal((await settleBlind()).adapt_due, true);
   } finally {
     hooks.get("session_shutdown")?.();
     for (const [key, value] of saved) value === undefined ? delete process.env[key] : process.env[key] = value;

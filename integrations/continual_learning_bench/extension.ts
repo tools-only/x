@@ -81,6 +81,8 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     noProgressCooldown: Number(process.env.CLBENCH_EVENT_COOLDOWN ?? 8),
     warmupUnits: Number(process.env.CLBENCH_WARMUP_UNITS ?? 3),
     milestoneEveryN: Number(process.env.CLBENCH_MILESTONE_EVERY_N ?? 10),
+    milestoneRequiresScoredFeedback: process.env.CLBENCH_MILESTONE_REQUIRES_SCORED_FEEDBACK !== "0"
+      && process.env.CLBENCH_MILESTONE_REQUIRES_SCORED_FEEDBACK?.toLowerCase() !== "false",
     strategyEveryN: Number(process.env.CLBENCH_STRATEGY_EVERY_N ?? 30),
     maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
   };
