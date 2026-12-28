@@ -7,6 +7,9 @@ import test from "node:test";
 import { installPiHost } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 import type { DomainAdapter } from "../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 import { EvolutionPolicyStore } from "../packages/cognitive-harness/src/kernel/evolution_policy.ts";
+import { FactLedger } from "../packages/cognitive-harness/src/fact_ledger.ts";
+import { ControlPlane } from "../packages/cognitive-harness/src/kernel/control_plane.ts";
+import { renderExperimentStateCard } from "../packages/cognitive-harness/src/kernel/experiment_ledger.ts";
 import {
   TrialController,
   evaluateSuccessPredicate,
@@ -204,4 +207,43 @@ test("Pure Meta: MWLE treats noisy evaluations as neutral (reward 0)", () => {
   assert.equal(sClean.settled, true);
   assert.equal(sClean.reward, -0.5);
   assert.equal(sClean.reason, "stale_no_improvement");
+});
+
+test("Pure Meta v2: renderExperimentStateCard computes raw frontier without fast anchor or plateau advice", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pure-meta-card-"));
+  const statePath = join(dir, "state.json");
+  writeFileSync(statePath, JSON.stringify({
+    plateau_active: true,
+    no_progress_streak: 4,
+    eval_timeout_s: 100,
+    solutions: [
+      { iter: 1, parent_iter: null, valid: true, score: 10, eval_s: 10, eval_budget_pct: 10, sha8: "11111111" },
+      { iter: 2, parent_iter: 1, valid: true, score: 20, eval_s: 50, eval_budget_pct: 50, sha8: "22222222" },
+      { iter: 3, parent_iter: 2, valid: false, score: null, eval_s: 5, sha8: "33333333" },
+    ],
+  }), "utf8");
+  const card = renderExperimentStateCard({ stateFilePath: statePath });
+  assert.match(card, /frontier: top=it2\(20, 50s, budget=50%, sha=22222222\) \| evals=2v\/1i \| headroom=50s/);
+  assert.ok(!card.includes("fast="), "must not emit hardcoded fast_high anchor heuristic");
+  assert.match(card, /PLATEAU\(streak=4\)/);
+  assert.ok(!card.includes("switch structural route"));
+  assert.ok(!card.includes("ctx.plateau_view()"));
+});
+
+test("Pure Meta v2: FactLedger.render supports configurable priorityOrder and ControlPlane validates factPriorityOrder", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pure-meta-facts-"));
+  const ledger = new FactLedger(join(dir, "facts.json"));
+  ledger.record({ scope: "run", kind: "refuted", key: "r1", text: "refuted note", step: 1 });
+  ledger.record({ scope: "run", kind: "hypothesis", key: "h1", text: "active hypothesis", step: 2 });
+  ledger.record({ scope: "run", kind: "confirmed", key: "c1", text: "confirmed note", step: 3 });
+
+  const defaultView = ledger.render({ scope: "run", maxChars: 1000 });
+  assert.ok(defaultView.indexOf("[refuted") < defaultView.indexOf("[hypothesis"));
+
+  const reordered = ledger.render({ scope: "run", maxChars: 1000, priorityOrder: ["hypothesis", "confirmed"] });
+  assert.ok(reordered.indexOf("[hypothesis") < reordered.indexOf("[confirmed"));
+  assert.ok(reordered.indexOf("[confirmed") < reordered.indexOf("[refuted"));
+
+  const cp = new ControlPlane({ controls: { factPriorityOrder: ["hypothesis", "hypothesis", "confirmed", "bogus" as any] } });
+  assert.deepEqual(cp.getControls().factPriorityOrder, ["hypothesis", "confirmed"]);
 });

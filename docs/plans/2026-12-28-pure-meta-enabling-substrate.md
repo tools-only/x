@@ -60,3 +60,17 @@
 - 累积结论：待远端回填。
 - 剩余验证与下一可证伪检查：远端三臂对照实验（`6a62e84` vs `tesla-pure-meta-v1` vs `tesla-stage3-l4-prototype-mwle`）。
 - 关联 backlog：涉及 `docs/deferred-research-todos.md` 中 A/B/C/D，不关闭待办。
+
+## v2 增补：台账去 Harness 化（`tesla-pure-meta-v2`）
+
+- **改动范围**：
+  1. `packages/cognitive-harness/src/kernel/experiment_ledger.ts`：移除 `buildPlateauLine()` 的命令式策略文案（仅保留客观计数 `PLATEAU(streak=..., suppressed_by=..., tried_levers=[...])`）；移除空卡对 `ctx.plateau_view()` 与 `./work/` 的指令提示；移除 `radarSummaryLines` 中基于 `0.6*eval_s` 的 `fast=` 锚点标签，并支持直接从原始 `solutions[]` 计算 `top` 与 `evals=valid/invalid`。
+  2. `integrations/frontier_engineering/pi_algorithm.py`：新增 `DEFAULTS["emit_derived_ledger_views"] = False`，默认不再向 `state.json` 写入 `task_demands`、`pareto_anchors`、`edit_mix`、`radar_frontier` 及 `pareto_tags`，保留全部原始客观事实（`solutions`、`trajectory_rows`、`official_eval_budget`、`run_health` 等）；移除 `_prompt_text` 中的 `./work/` 策略建议句。
+  3. `integrations/frontier_engineering/pi_extension.ts`：`reviewBrief` 省略空的 `pareto_anchors` / `radar_frontier`；`runtimeEnvHint` 仅列出原始台账与存储 API。
+  4. `packages/cognitive-harness/src/harness_ctx.py`：`help()` 将 `plateau_view()` / `cost_gain_view()` 降格为末尾可选 legacy 备注（保留函数兼容旧测试）。
+  5. `packages/cognitive-harness/src/fact_ledger.ts`、`control_plane.ts`、`pi_extension.ts`：将 `FactLedger.render()` 排序优先级开放为可反射 L5 控制键 `factPriorityOrder`（遵循宪法第六条之四）。
+- **验证状态**：
+  - Node（9 文件：`fact_ledger`、`experiment_ledger_continuity`、`kernel_host_pi_codeact`、`kernel_pure_meta_primitives`、`kernel_evolution_policy_and_economics`、`kernel_core_ablations`、`kernel_unit_settlement`、`kernel_workflow_use_tracking`、`frontier_reasoning_projection`）：**143/143 通过**。
+  - Python（4 文件：`test_frontier_pi_recovery`、`test_frontier_pi_infra`、`test_harness_ctx_cache`、`test_frontier_pure_meta_env`）：初跑 109 通过/2 失败（空 `pareto_tags` 残留及旧 Slice 2 测试硬编码 `./work/` 提示断言），修复后复跑对应测试与 `test_slice5a` 5/5 通过；全集 **111 通过（2 skipped，17 个既有 GBK warning）**。
+  - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
+- **四层证据边界**：功能正确（通过）、全链路可达（局部接线通过，真实链路未验证）、自主采用（未验证）、净收益（未验证）。

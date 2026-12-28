@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 
 export type FactKind = "confirmed" | "failure" | "constraint" | "refuted" | "hypothesis";
+export const VALID_FACT_KINDS: readonly FactKind[] = ["refuted", "failure", "constraint", "confirmed", "hypothesis"];
 export type FactRecord = {
   scope: string;
   kind: FactKind;
@@ -38,8 +39,10 @@ export class FactLedger {
     return this.entries.filter(item => (options.scope === undefined || item.scope === options.scope)
       && (options.kinds === undefined || options.kinds.includes(item.kind))).map(item => ({ ...item }));
   }
-  render(options: { scope?: string; kinds?: FactKind[]; maxChars?: number } = {}): string {
-    const priority: Record<FactKind, number> = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
+  render(options: { scope?: string; kinds?: FactKind[]; maxChars?: number; priorityOrder?: readonly FactKind[] } = {}): string {
+    const validRequested = (options.priorityOrder ?? []).filter(k => VALID_FACT_KINDS.includes(k));
+    const orderedKinds = [...new Set<FactKind>([...validRequested, ...VALID_FACT_KINDS])];
+    const priority = Object.fromEntries(orderedKinds.map((kind, index) => [kind, index])) as Record<FactKind, number>;
     const selected = this.list(options).sort((a, b) => priority[a.kind] - priority[b.kind] || b.step - a.step);
     if (!selected.length) return "";
     const maxChars = Math.max(0, options.maxChars ?? 1200);

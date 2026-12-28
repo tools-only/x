@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { DIAGNOSTIC_LENSES, type DiagnosticLens } from "./diagnostic_snapshot.ts";
+import { VALID_FACT_KINDS, type FactKind } from "../fact_ledger.ts";
 import type { EventLog } from "./event_log.ts";
 import { resolveReasoningEffort, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
 
@@ -11,6 +12,7 @@ export interface ScientificControls {
   unitTurnBudget?: number;
   compactThresholdRatio?: number;
   diagnosticFocus?: DiagnosticLens[];
+  factPriorityOrder?: FactKind[];
 }
 
 export interface ControlBudgets {
@@ -91,6 +93,11 @@ export class ControlPlane {
         const valid = [...new Set(raw.diagnosticFocus.filter((lens): lens is DiagnosticLens =>
           typeof lens === "string" && (DIAGNOSTIC_LENSES as readonly string[]).includes(lens)))];
         if (valid.length > 0) next.diagnosticFocus = valid;
+      }
+      if (Array.isArray(raw.factPriorityOrder)) {
+        const validOrder = [...new Set(raw.factPriorityOrder.filter((kind): kind is FactKind =>
+          typeof kind === "string" && (VALID_FACT_KINDS as readonly string[]).includes(kind)))];
+        if (validOrder.length > 0) next.factPriorityOrder = validOrder;
       }
     }
     this.controls = next;

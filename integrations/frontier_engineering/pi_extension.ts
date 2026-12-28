@@ -8,7 +8,8 @@ import { DEFAULT_ON_EVENTS } from "../../packages/cognitive-harness/src/kernel/u
 import { isPrecheckEvidence, normalizeFailureSignature, validateFrontierCheckerCandidate } from "./frontier_adapter.ts";
 
 const MAX_CANDIDATE_BYTES = 1024 * 1024;
-const ALLOWED_CONTROL_KEYS = ["parentSelection", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus", "unitTurnBudget"];
+const ALLOWED_CONTROL_KEYS = ["parentSelection", "precheckTools", "allowConsult", "phase", "verifyBeforeSubmit", "compactThresholdRatio", "diagnosticFocus", "unitTurnBudget", "factPriorityOrder"];
+const VALID_FACT_KINDS = ["refuted", "failure", "constraint", "confirmed", "hypothesis"];
 /** parentSelection modes that are not candidate ids. */
 const PARENT_SELECTION_MODES = ["best", "diverse", "root", "keep_draft", "latest", "clean_slate"];
 const DIAGNOSTIC_LENSES = ["repetition", "stagnation", "epistemicGaps", "capabilityFriction", "cognitiveProfile", "resourceAndEvolution"];
@@ -193,6 +194,13 @@ export function validateFrontierPiControls(
     || !Number.isInteger(controls.unitTurnBudget) || controls.unitTurnBudget < 1)) {
     throw Error("invalid Frontier policy controls: unitTurnBudget must be an integer >= 1");
   }
+  if (controls.factPriorityOrder !== undefined) {
+    const validOrder = Array.isArray(controls.factPriorityOrder) && controls.factPriorityOrder.every(kind =>
+      typeof kind === "string" && VALID_FACT_KINDS.includes(kind));
+    if (!validOrder) {
+      throw Error(`invalid Frontier policy controls: factPriorityOrder must be an array from [${VALID_FACT_KINDS.join(", ")}]`);
+    }
+  }
 }
 
 const withinDir = (root: string, target: string) => {
@@ -247,7 +255,7 @@ export class FrontierPiAdapter implements DomainAdapter {
   describe() {
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
       defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
-      wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget"] };
+      wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget", "factPriorityOrder"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
    *  `{...receipt, sequence, type}`) or wrapped as `{feedback: {...}}`. Normalize
@@ -415,7 +423,7 @@ export class FrontierPiAdapter implements DomainAdapter {
       public_breakdown_summary: (solutions.slice(-1)[0]?.public_breakdown ?? undefined) ?? undefined,
     };
     brief.search_topology = {
-      pareto_anchors: anchors.map(fmtAnchor),
+      ...(anchors.length ? { pareto_anchors: anchors.map(fmtAnchor) } : {}),
       branches_explored: state.branches_explored,
       recent_4_outcomes: rows.slice(-4).map(row => ({ iter: row.iter, valid: row.valid, score: row.score })),
       early_vs_late_gain: { early: earlyGain, late: lateGain },
@@ -430,12 +438,13 @@ export class FrontierPiAdapter implements DomainAdapter {
       ...(Object.keys(structureCounts).length ? { structure_counts: structureCounts, recent_structure: recentStructure } : {}),
       cost_gain_summary: costGainSummary,
       evidence_and_noise: evidenceAndNoise,
-      radar_frontier: radar,
+      ...(Object.keys(radar).length ? { radar_frontier: radar } : {}),
     };
     brief.control_valid_domains = {
       parentSelection: ["best", "diverse", "root", "keep_draft", "latest", "clean_slate", ...shaPrefixes],
       phase: ["EXPLORE", "VERIFY", "EXPLOIT", "REFRAME"],
       unitTurnBudget: [maxToolCalls, 2 * maxToolCalls],
+      factPriorityOrder: [...VALID_FACT_KINDS],
       allowConsult: (latest.enable_consult ?? this.config.enable_consult) !== false,
     };
     return brief;
@@ -477,7 +486,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     cacheDir: resolve(config.workspace_root, ".harness_cache"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(); cache: ctx.cache_key/put/get/list/delete (HARNESS_CACHE_DIR, persists across clean_slate/parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for raw ledger/storage: ctx.state()/official_ledger()/local_ledger()/log_experiment()/solutions()/diff_solutions()/extract_symbol()/run_bench()/profile()/cache_put/get/list()/task_state()/proposals()/note_need() (HARNESS_CACHE_DIR persists across parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.

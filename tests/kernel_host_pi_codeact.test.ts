@@ -1857,7 +1857,9 @@ test("renderExperimentStateCard emits PLATEAU protocol within 820 chars when act
   writeFileSync(statePath, JSON.stringify({ plateau_active: true, no_progress_streak: 3, plateau_suppressed_by: "keep_draft" }));
   const active = renderExperimentStateCard({ ledgerPath, branchesDir: work, stateFilePath: statePath });
   assert.ok(active.includes("PLATEAU(streak=3, suppressed_by=keep_draft, tried_levers=[neighborhood,parallel])"));
-  assert.ok(active.includes("ctx.plateau_view()"));
+  assert.ok(!active.includes("switch structural route"));
+  assert.ok(!active.includes("keep ./.archive/best"));
+  assert.ok(!active.includes("ctx.plateau_view()"));
   assert.ok(active.length <= 820, `active plateau card exceeded 820 chars: ${active.length}`);
 });
 

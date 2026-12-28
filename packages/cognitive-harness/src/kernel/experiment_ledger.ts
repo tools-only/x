@@ -398,24 +398,60 @@ export function computeLocalTrend(
   return { n: recent.length, trend, latest_s: latestS };
 }
 
-/** Compact one-line radar: frontier summary (top/fast/evals/headroom) + lineage rows. */
+/** Compact factual frontier summary (no heuristic anchor tags or advice).
+ *  Derives top-score and valid/invalid counts from raw `solutions[]` when
+ *  legacy `radar_frontier` is absent. */
 function radarSummaryLines(snap: Record<string, any>): string[] {
-  const radar = snap.radar_frontier;
-  if (!radar || typeof radar !== "object") return [];
-  const topIter = radar.top_iter;
-  const topScore = typeof radar.top_score === "number" ? _fmt_num(radar.top_score) : "n/a";
-  const topEval = typeof radar.top_eval_s === "number" ? `${Math.round(radar.top_eval_s)}s` : "?s";
-  const topBudget = typeof radar.top_budget_pct === "number" ? `${Math.round(radar.top_budget_pct)}%` : "?%";
-  const topSha = typeof radar.top_sha8 === "string" ? radar.top_sha8 : "?";
-  const fast = radar.fast_anchor && typeof radar.fast_anchor === "object" ? radar.fast_anchor : null;
-  const fastPart = fast && typeof fast.iter === "number"
-    ? ` | fast=it${fast.iter}(${typeof fast.score === "number" ? _fmt_num(fast.score) : "n/a"}, ${Math.round(Number(fast.budget_pct ?? 0))}%)`
-    : "";
-  const validN = Number(radar.evals_valid ?? 0);
-  const invalidN = Number(radar.evals_invalid ?? 0);
-  const evalsPart = `evals=${validN}v/${invalidN}i`;
-  const headroom = typeof radar.headroom_s === "number" ? ` | headroom=${Math.round(radar.headroom_s)}s` : "";
-  return [`frontier: top=it${topIter}(${topScore}, ${topEval}, budget=${topBudget}, sha=${topSha})${fastPart} | ${evalsPart}${headroom}`];
+  const radar = snap.radar_frontier && typeof snap.radar_frontier === "object"
+    ? snap.radar_frontier as Record<string, any>
+    : null;
+  let topIter: unknown;
+  let topScore: unknown;
+  let topEval: unknown;
+  let topBudget: unknown;
+  let topSha: unknown;
+  let validN = 0;
+  let invalidN = 0;
+  let headroomRaw: unknown;
+  if (radar) {
+    topIter = radar.top_iter;
+    topScore = radar.top_score;
+    topEval = radar.top_eval_s;
+    topBudget = radar.top_budget_pct;
+    topSha = radar.top_sha8;
+    validN = Number(radar.evals_valid ?? 0);
+    invalidN = Number(radar.evals_invalid ?? 0);
+    headroomRaw = radar.headroom_s;
+  } else if (Array.isArray(snap.solutions) && snap.solutions.length > 0) {
+    const sols = snap.solutions.filter((s: unknown): s is Record<string, any> => Boolean(s && typeof s === "object"));
+    const valid = sols.filter(s => s.valid === true && typeof s.score === "number" && Number.isFinite(s.score));
+    validN = sols.filter(s => s.valid === true).length;
+    invalidN = sols.length - validN;
+    if (valid.length === 0) {
+      return [`frontier: evals=${validN}v/${invalidN}i`];
+    }
+    const top = valid.reduce((best, cur) => {
+      if (cur.score > best.score) return cur;
+      if (cur.score === best.score && typeof cur.eval_s === "number" && typeof best.eval_s === "number" && cur.eval_s < best.eval_s) return cur;
+      return best;
+    });
+    topIter = top.iter;
+    topScore = top.score;
+    topEval = top.eval_s;
+    topBudget = top.eval_budget_pct;
+    topSha = top.sha8;
+    if (typeof snap.eval_timeout_s === "number" && snap.eval_timeout_s > 0 && typeof topEval === "number") {
+      headroomRaw = Math.max(0, snap.eval_timeout_s - topEval);
+    }
+  } else {
+    return [];
+  }
+  const topScoreStr = typeof topScore === "number" ? _fmt_num(topScore) : "n/a";
+  const topEvalStr = typeof topEval === "number" ? `${Math.round(topEval)}s` : "?s";
+  const topBudgetStr = typeof topBudget === "number" ? `${Math.round(topBudget)}%` : "?%";
+  const topShaStr = typeof topSha === "string" ? topSha : "?";
+  const headroom = typeof headroomRaw === "number" ? ` | headroom=${Math.round(headroomRaw)}s` : "";
+  return [`frontier: top=it${topIter}(${topScoreStr}, ${topEvalStr}, budget=${topBudgetStr}, sha=${topShaStr}) | evals=${validN}v/${invalidN}i${headroom}`];
 }
 
 function lineageLinesFromSnapshot(snap: Record<string, any>, maxRows: number): string[] {
@@ -707,14 +743,14 @@ export function renderExperimentStateCard(options: ExperimentLedgerOptions): str
     const suppressed = typeof snap.plateau_suppressed_by === "string" && snap.plateau_suppressed_by
       ? `, suppressed_by=${snap.plateau_suppressed_by}` : "";
     const levers = triedLevers.length ? `, tried_levers=[${triedLevers.join(",")}]` : "";
-    return `PLATEAU(streak=${streak}${suppressed}${levers}): keep ./.archive/best; run ctx.plateau_view(); switch structural route in ./work/<new>.py, fix a verified branch defect, or stop with evidence — avoid minor repeats/guards.`;
+    return `PLATEAU(streak=${streak}${suppressed}${levers})`;
   };
 
   const solutions = Array.isArray(snap.solutions) ? snap.solutions : [];
   const hasRadar = snap.radar_frontier !== null && typeof snap.radar_frontier === "object"
     && Object.keys(snap.radar_frontier).length > 0 && solutions.length > 0;
-  if (rows.length === 0 && branches.length === 0 && drafts.length === 0 && !plateauActive && !hasRadar && reusable.length === 0 && agentRequests.length === 0) {
-    const empty = "[Experiment State] empty; use `import harness_ctx as ctx` (ctx.state(), ctx.log_experiment(...), ctx.branches(), ctx.plateau_view()) and keep multi-step rewrites in ./work/.";
+  if (rows.length === 0 && branches.length === 0 && drafts.length === 0 && !plateauActive && !hasRadar && solutions.length === 0 && reusable.length === 0 && agentRequests.length === 0) {
+    const empty = "[Experiment State] empty; raw ledger API: `import harness_ctx as ctx` (ctx.state(), ctx.official_ledger(), ctx.local_ledger(), ctx.log_experiment(...), ctx.cache_get/put/list(...)).";
     return empty.length <= maxChars ? empty : empty.slice(0, maxChars);
   }
 

@@ -59,3 +59,37 @@ def test_runtime_env_exports_frontier_eval_python(tmp_path: Path, monkeypatch) -
         staged_files=[], tracker=tracker, history_row=None, iteration=1,
     )
     assert env["FRONTIER_EVAL_PYTHON"] == "/opt/eval-env/bin/python"
+
+
+def test_state_snapshot_omits_derived_ledger_views_by_default(tmp_path: Path) -> None:
+    import json
+
+    assert pi_algorithm.DEFAULTS["emit_derived_ledger_views"] is False
+    ws = tmp_path / "ws"
+    (ws / "task_files").mkdir(parents=True)
+    archive = ws / ".archive"
+    archive.mkdir(parents=True)
+    target = ws / "solver.py"
+    target.write_text("def solve(): return 1\n", encoding="utf-8")
+    state_file = tmp_path / "state.json"
+
+    tracker = FrontierEvalTracker(tmp_path, paired_evaluation=False, initial_artifact=target)
+    algo = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = type("Cfg", (), {"algorithm": {}, "llm": type("L", (), {"model": "m"})()})()
+    rows = [
+        {"iteration": 1, "sha256": "1" * 64, "valid": True, "decision": "accepted",
+         "score": 10.0, "relative_score": 10.0, "metrics": {"elapsed_s": 5.0}},
+        {"iteration": 2, "sha256": "2" * 64, "valid": True, "decision": "accepted",
+         "score": 20.0, "relative_score": 20.0, "metrics": {"elapsed_s": 12.0}},
+    ]
+    algo._write_state_snapshot(
+        state_file, workspace=ws, target_name="solver.py", archive_dir=archive,
+        staged_files=[], tracker=tracker, parent={"applied": "best"},
+        history_row=rows[-1], history_rows=rows, iteration=3, iterations=10,
+    )
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    for derived_key in ("task_demands", "pareto_anchors", "edit_mix", "radar_frontier"):
+        assert derived_key not in snap, f"{derived_key} must be omitted when emit_derived_ledger_views=False"
+    for raw_key in ("solutions", "trajectory_rows", "official_eval_budget", "run_health"):
+        assert raw_key in snap, f"raw fact {raw_key} must remain present"
+    assert all("pareto_tags" not in r for r in snap["trajectory_rows"])

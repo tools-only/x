@@ -739,7 +739,7 @@ def test_frontier_slice2_codeact_env_snapshot_slim_prompt_and_subprocess(tmp_pat
     assert "Previous official evaluation: " in prompt
     prev_section = prompt.split("Previous official evaluation: ", 1)[1].split("\n\n", 1)[0]
     assert len(prev_section) <= 500
-    for token in ("FRONTIER_TARGET_FILE", "FRONTIER_STATE_FILE", "json.load", "./task_files/", "./.archive/best", "codemode", "submit_candidate", "harness_ctx", "./work/"):
+    for token in ("FRONTIER_TARGET_FILE", "FRONTIER_STATE_FILE", "json.load", "./task_files/", "./.archive/best", "codemode", "submit_candidate", "harness_ctx"):
         assert token in prompt, f"missing expected prompt token: {token}"
 
     # End-to-end subprocess import & write/read through PYTHONPATH.
@@ -1018,7 +1018,7 @@ def test_slice5a_snapshot_writes_solutions_edit_mix_radar(tmp_path):
         prev_struct = cur_struct
     parent = {"parent": None, "requested": "best", "applied": "best", "candidate": "root"}
     algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
-    algo.cfg = types.SimpleNamespace(algorithm={"eval_timeout_s": 60.0})
+    algo.cfg = types.SimpleNamespace(algorithm={"eval_timeout_s": 60.0, "emit_derived_ledger_views": True})
     state_file = ws / ".frontier_state.json"
     algo._write_state_snapshot(
         state_file, workspace=ws, target_name="init.py", archive_dir=archive,

@@ -68,6 +68,7 @@ DEFAULTS: dict[str, Any] = {
     "max_identical_tool_repeats": 4,
     "plateau_switch_after": 0,
     "max_keep_draft_without_improvement": 3,
+    "emit_derived_ledger_views": False,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
@@ -1212,7 +1213,7 @@ class CognitivePiAlgorithm(Algorithm):
                 "change_kind": ((row.get("structure_delta") or {}).get("change_kind")
                                 if isinstance(row.get("structure_delta"), dict) else None),
                 "structure_delta_summary": _delta_summary(row.get("structure_delta")),
-                "pareto_tags": list(row.get("pareto_tags") or []),
+                **({"pareto_tags": list(row["pareto_tags"])} if row.get("pareto_tags") else {}),
             })
         return rows
 
@@ -1821,16 +1822,22 @@ class CognitivePiAlgorithm(Algorithm):
                 }.items() if v is not None
             },
         }
+        emit_derived = False
+        try:
+            emit_derived = bool(self._option("emit_derived_ledger_views"))
+        except Exception:  # noqa: BLE001
+            emit_derived = False
         rows = self._trajectory_rows(history_rows, timeout_s=eval_timeout)
         solutions = self._solution_lineage(history_rows, eval_timeout_s=eval_timeout)
-        anchors = self._pareto_anchors(history_rows, solutions=solutions)
-        by_sol = {sol.get("iter"): sol for sol in solutions if isinstance(sol, dict)}
-        for row in rows:
-            sol = by_sol.get(row.get("iter"))
-            if sol is not None:
-                row["pareto_tags"] = list(sol.get("pareto_tags") or [])
+        if emit_derived:
+            anchors = self._pareto_anchors(history_rows, solutions=solutions)
+            by_sol = {sol.get("iter"): sol for sol in solutions if isinstance(sol, dict)}
+            for row in rows:
+                sol = by_sol.get(row.get("iter"))
+                if sol is not None:
+                    row["pareto_tags"] = list(sol.get("pareto_tags") or [])
+            snapshot["pareto_anchors"] = anchors
         snapshot["trajectory_rows"] = rows
-        snapshot["pareto_anchors"] = anchors
         snapshot["solutions"] = solutions
         valid_delta_rows: list[dict[str, Any]] = []
         prev_valid_score: float | None = None
@@ -1886,24 +1893,25 @@ class CognitivePiAlgorithm(Algorithm):
                     best_pb_row = row
         if best_pb_row is not None:
             snapshot["best_public_breakdown"] = best_pb_row["public_breakdown"]
-        snapshot["edit_mix"] = self._edit_mix_summary(solutions)
-        radar_frontier = self._radar_frontier(solutions, history_rows, eval_timeout)
-        active_pin = parent.get("review_pin_ref") if isinstance(parent, dict) and parent.get("review_pin_ref") else None
-        if active_pin:
-            radar_frontier["active_pin"] = {"id": str(active_pin)}
-        snapshot["radar_frontier"] = radar_frontier
-        snapshot["task_demands"] = self._derive_task_demands(
-            solutions,
-            snapshot["edit_mix"],
-            radar_frontier,
-            snapshot["run_health"],
-            workspace / "work" / "experiment_ledger.jsonl",
-            eval_rows,
-            iteration,
-            no_progress_streak=int(status.get("no_progress_streak") or 0),
-            plateau_switch_after=int(status.get("plateau_switch_after") or 0),
-            workspace_branches=workspace_branches,
-        )
+        if emit_derived:
+            snapshot["edit_mix"] = self._edit_mix_summary(solutions)
+            radar_frontier = self._radar_frontier(solutions, history_rows, eval_timeout)
+            active_pin = parent.get("review_pin_ref") if isinstance(parent, dict) and parent.get("review_pin_ref") else None
+            if active_pin:
+                radar_frontier["active_pin"] = {"id": str(active_pin)}
+            snapshot["radar_frontier"] = radar_frontier
+            snapshot["task_demands"] = self._derive_task_demands(
+                solutions,
+                snapshot["edit_mix"],
+                radar_frontier,
+                snapshot["run_health"],
+                workspace / "work" / "experiment_ledger.jsonl",
+                eval_rows,
+                iteration,
+                no_progress_streak=int(status.get("no_progress_streak") or 0),
+                plateau_switch_after=int(status.get("plateau_switch_after") or 0),
+                workspace_branches=workspace_branches,
+            )
         snapshot["branches_explored"] = self._branches_explored(rows)
         snapshot["workspace_draft_differs_from_best"] = self._workspace_differs_from_best(
             workspace / target_name, archive_dir / ("best" + Path(target_name).suffix))
@@ -2012,9 +2020,8 @@ class CognitivePiAlgorithm(Algorithm):
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx` (e.g. `ctx.run_bench('work/bench.py', repeats=3)`, `ctx.log_experiment(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to request a reusable task-solving tool or local verifier. "
-            "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
-            "Keep multi-step rewrites in `./work/<branch>.py` so failed attempts survive parent switches. "
+            "CodeAct state: `import harness_ctx as ctx` (raw ledger/storage: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.log_experiment(...)`, `ctx.solutions()`, `ctx.run_bench(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to record an unmet need. "
+            "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_EVAL_PYTHON, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             f"{batch_hint} call submit_candidate once before budget runs out."
         )
         return "\n\n".join(parts)
