@@ -9,6 +9,7 @@ import { summarizeToolWaits } from "../packages/cognitive-harness/src/kernel/hos
 import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, formatMeasuresSummary, summarizeReceiptMeasures } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
 import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
+import { normalizeSuccessPredicate } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -2981,6 +2982,116 @@ test("Phase 0: message_end records provider_error + circuit breaker and infra_er
   assert.equal(proc.filter(e => e.type === "infra_error_isolated").length, 1);
 });
 
+test("normalizeSuccessPredicate rejects inverted failures directions and allows decrease/at_most", () => {
+  assert.throws(
+    () => normalizeSuccessPredicate({ metric: "failures", direction: "increase" }),
+    /decrease.*at_most/,
+  );
+  assert.throws(
+    () => normalizeSuccessPredicate({ metric: "failures", direction: "at_least", threshold: 1 }),
+    /decrease.*at_most/,
+  );
+  assert.equal(normalizeSuccessPredicate({ metric: "failures", direction: "decrease" })?.direction, "decrease");
+  assert.equal(normalizeSuccessPredicate({ metric: "failures", direction: "at_most", threshold: 0 })?.direction, "at_most");
+});
+
+test("infra_error receipts do not advance trials or MWLE, and orchestration_trial is emitted only once on transition", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-infra-trial-isolation-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    evolutionPolicyMode: "mwle",
+    prime: [true, true, true, true],
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 100, maxRounds: 2 },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+
+  const def = await tools.get("reflect_component").execute("t1", {
+    op: "define", kind: "orchestration", name: "cap_trial",
+    body: JSON.stringify({ policy: { controls: { unitTurnBudget: 30 } } }),
+    summary: "trial cap",
+    success_predicate: { metric: "valid_rate", direction: "at_least", threshold: 1.0, window: 1 },
+  });
+  assert.equal(Boolean(def.isError), false, def.content?.[0]?.text);
+
+  // Infra error receipt must NOT settle the 1-unit trial.
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  writeReceipt(root, 2, { status: "environment_error", infra_error: true, valid: false, improved: false, summary: "503", episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const procAfterInfra = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(procAfterInfra.filter(e => e.type === "orchestration_trial").length, 0);
+  assert.equal(procAfterInfra.filter(e => e.type === "evolution_policy_update").length, 0);
+
+  // Valid unit settles the trial once.
+  writeInput(root, 3, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("3");
+  const sub1 = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+  writeReceipt(root, 4, { action_id: sub1.details.action_id, status: "executed", valid: true, score: 10, improved: true, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("4");
+
+  // Subsequent valid unit must NOT re-emit orchestration_trial.
+  writeInput(root, 5, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("5");
+  const sub2 = await tools.get("submit_candidate").execute("s2", { action: { x: 2 } });
+  writeReceipt(root, 6, { action_id: sub2.details.action_id, status: "executed", valid: true, score: 11, improved: true, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("6");
+
+  const procFinal = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const trials = procFinal.filter(e => e.type === "orchestration_trial");
+  assert.equal(trials.length, 1, `expected single orchestration_trial emission, got ${trials.length}`);
+  assert.equal(trials[0].verdict, "promoted");
+});
+
+test("check:tool: verifier receives memory body, summary, and memory metadata", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-check-tool-args-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, commands } = makeHost({
+    root,
+    workspaceRoot,
+    evolutionEnabled: true,
+    prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, pythonCommand: "python", enableWorkTool: false, enablePythonTool: false },
+  });
+
+  const toolRes = await tools.get("reflect_component").execute("ct", {
+    op: "define", kind: "tool", name: "mem_checker",
+    body: [
+      "def mem_checker(args):",
+      "    mem = args.get('memory') or {}",
+      "    ok = ('fact-alpha' in str(args.get('body', ''))) and ('sum-alpha' in str(args.get('summary', ''))) and (mem.get('name') == 'checked_mem') and (mem.get('version') == 1)",
+      "    return {'status': 'supported' if ok else 'counterexample', 'witness': 'keys=' + ','.join(sorted(args.keys()))}",
+    ].join("\n"),
+    summary: "verify memory payload",
+  });
+  assert.equal(Boolean(toolRes.isError), false, toolRes.content?.[0]?.text);
+
+  const memRes = await tools.get("reflect_component").execute("cm", {
+    op: "define", kind: "memory", name: "checked_mem",
+    body: "Important fact-alpha\ncheck:tool:mem_checker",
+    summary: "sum-alpha",
+  });
+  assert.equal(Boolean(memRes.isError), false, memRes.content?.[0]?.text);
+
+  writeInput(root, 1, { target: "x.py" });
+  await commands.get("_cognitive_sync").handler("1");
+  const sub = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+  writeReceipt(root, 2, { action_id: sub.details.action_id, status: "executed", valid: true, score: 1, improved: false, episode_complete: true, run_complete: false });
+  await commands.get("_cognitive_sync").handler("2");
+
+  const checks = readFileSync(join(root, "memory-checks.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].status, "supported", checks[0].witness);
+  assert.match(checks[0].witness, /body/);
+  assert.match(checks[0].witness, /summary/);
+  assert.match(checks[0].witness, /memory/);
+});
+
 test("Direction 1: multi-orchestration field-level merge, conflict tracking, retire fallback, and workflow isolation", async () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-dir1-orch-merge-"));
   const workspaceRoot = join(root, "workspace");
@@ -4713,4 +4824,162 @@ test("P1: receipt measures stay per-metric, direction-aware and scope-bounded", 
   assert.equal(boundProposal.measures_summary.startsWith("scope=public-set@v1"), true);
   const boundPrompt = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
   assert.match(boundPrompt.systemPrompt, /measures=scope=public-set@v1 source=evaluator comparable=true/);
+});
+
+test("renderDerivedCacheIndex lists all explicit entries without truncation and summarizes reuse", async () => {
+  const { renderDerivedCacheIndex, summarizeDerivedCache } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const root = mkdtempSync(join(tmpdir(), "derived-cache-idx-"));
+  const cacheDir = join(root, ".harness_cache");
+  assert.deepEqual(renderDerivedCacheIndex(cacheDir), { text: "", refs: [] });
+
+  mkdirSync(join(cacheDir, "reuse"), { recursive: true });
+  mkdirSync(join(cacheDir, "diagnostics"), { recursive: true });
+  const nowEpoch = Date.parse("2026-12-28T02:00:00.000Z") / 1000;
+  writeFileSync(join(cacheDir, "reuse", "r1.json"), JSON.stringify({
+    ns: "reuse", key: "r1", value: { ok: true }, meta: { summary: "tool reuse" },
+    provenance: { actor: "task" }, updated_at: "2026-12-28T02:00:00.000Z", updated_epoch: nowEpoch, ttl_s: null,
+  }));
+  const longSummary = "hot loop detailed diagnostic summary " + "x".repeat(90);
+  writeFileSync(join(cacheDir, "diagnostics", "profile_hot.json"), JSON.stringify({
+    ns: "diagnostics", key: "profile_hot", value: { ms: 42 }, meta: { summary: longSummary },
+    provenance: { actor: "adapt" }, updated_at: "2026-12-28T01:50:00.000Z", updated_epoch: nowEpoch - 600, ttl_s: null,
+  }));
+  for (let i = 1; i <= 5; i++) {
+    writeFileSync(join(cacheDir, "diagnostics", `item_${i}.json`), JSON.stringify({
+      ns: "diagnostics", key: `item_${i}`, value: { i }, meta: { summary: `entry ${i}` },
+      provenance: { actor: "adapt" }, updated_at: `2026-12-28T01:4${i}:00.000Z`, updated_epoch: nowEpoch - 1000 + i, ttl_s: null,
+    }));
+  }
+
+  // Without .cache_events.jsonl, usage stays undefined for backwards compatibility.
+  const withoutLog = summarizeDerivedCache(cacheDir);
+  assert.equal(withoutLog.usage, undefined);
+
+  const idx = renderDerivedCacheIndex(cacheDir);
+  assert.equal(idx.refs.length, 7);
+  assert.equal(idx.refs[0], "diagnostics/profile_hot");
+  assert.equal(idx.refs.at(-1), "reuse/*");
+  for (let i = 1; i <= 5; i++) {
+    assert.ok(idx.refs.includes(`diagnostics/item_${i}`), `missing diagnostics/item_${i}`);
+    assert.match(idx.text, new RegExp(`ctx\\.cache_get\\("diagnostics", "item_${i}"\\)`));
+  }
+  assert.match(idx.text, /\[Derived Cache \(import harness_ctx as ctx\)\]/);
+  assert.ok(idx.text.includes(longSummary), "summary must not be truncated");
+  assert.match(idx.text, /diagnostics\/profile_hot \[by=adapt; .*\] -> ctx\.cache_get\("diagnostics", "profile_hot"\)/);
+  assert.match(idx.text, /- reuse: 1 auto-cached entries \(auto-matched by ctx\.run_bench\/profile\/pure tools; inspect via ctx\.cache_list\("reuse"\)\)/);
+
+  writeFileSync(join(cacheDir, ".cache_events.jsonl"), [
+    JSON.stringify({ op: "put", actor: "adapt", ns: "diagnostics", key: "profile_hot" }),
+    JSON.stringify({ op: "put", actor: "task", ns: "reuse", key: "r1" }),
+    JSON.stringify({ op: "get", actor: "task", ns: "diagnostics", key: "profile_hot", hit: true }),
+    JSON.stringify({ op: "get", actor: "task", ns: "diagnostics", key: "missing", hit: false }),
+  ].join("\n") + "\n");
+
+  const withLog = summarizeDerivedCache(cacheDir);
+  assert.deepEqual(withLog.usage, {
+    puts: 2,
+    reads: 2,
+    hits: 1,
+    hit_rate: 0.5,
+    distinct_hit_keys: 1,
+    unreferenced_entries: 6,
+  });
+});
+
+test("Option A end-to-end: ADAPT python_probe writes cache, TASK sees [Derived Cache], reads ingest into process-evidence", async () => {
+  const { summarizeDerivedCache } = await import("../packages/cognitive-harness/src/kernel/experiment_ledger.ts");
+  const root = mkdtempSync(join(tmpdir(), "codeact-option-a-cache-loop-"));
+  const workspaceRoot = join(root, "workspace");
+  const cacheDir = join(workspaceRoot, ".harness_cache");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const tools = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let activeTools = ["read", "grep", "bash", "submit_candidate", "read_component", "search_components", "reflect_component", "update_task_state"];
+  const pi: any = {
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => { activeTools = [...next]; },
+  };
+  installPiHost(pi, {
+    root,
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId: 1, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }),
+    },
+    reviewPrompt: "ADAPT review",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    reviewMode: "unified",
+    submission: { name: "submit_candidate", detailsKey: "candidate" },
+    queryMarker: "## Current task query",
+    workspacePolicy: {
+      workspaceRoot,
+      cacheDir,
+      pythonCommand: "python",
+      enableWorkTool: false,
+      enablePythonTool: false,
+    },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+  });
+
+  try {
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const sub1 = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub1.details.action_id, status: "executed", valid: true, score: 1, improved: false, episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    const ctxSrcDir = join(process.cwd(), "packages", "cognitive-harness", "src");
+    const probeRes = await tools.get("python_probe").execute("p1", {
+      code: [
+        "import sys",
+        `sys.path.insert(0, ${JSON.stringify(ctxSrcDir)})`,
+        "import harness_ctx as ctx",
+        "res = ctx.cache_put('diagnostics', 'profile_v1', {'bottleneck': 'x'}, meta={'summary': 'hot loop'})",
+        "print(res['ok'], res['provenance']['actor'])",
+      ].join("\n"),
+    });
+    assert.equal(probeRes.isError, false, probeRes.content?.[0]?.text);
+    assert.match(probeRes.content[0].text, /True adapt/);
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "cached profile" }));
+
+    // Next TASK turn injects dedicated [Derived Cache] block and records cache_exposed.
+    writeInput(root, 3, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("3");
+    const start = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+    assert.match(start.systemPrompt, /\[Derived Cache \(import harness_ctx as ctx\)\]/);
+    assert.match(start.systemPrompt, /ctx\.cache_get\("diagnostics", "profile_v1"\)/);
+
+    // Simulate TASK reading the cached entry via harness_ctx, then settle unit.
+    appendFileSync(join(cacheDir, ".cache_events.jsonl"), JSON.stringify({
+      op: "get", actor: "task", ns: "diagnostics", key: "profile_v1", hit: true, iteration: 2, ts_ms: Date.now(),
+    }) + "\n");
+    const sub2 = await tools.get("submit_candidate").execute("s2", { action: { x: 2 } });
+    writeReceipt(root, 4, { action_id: sub2.details.action_id, status: "executed", valid: true, score: 2, improved: true, episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("4");
+
+    const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split(/\r?\n/).map(l => JSON.parse(l));
+    const probeEv = proc.find(e => e.type === "probe" && e.tool === "python_probe");
+    assert.ok(probeEv && typeof probeEv.elapsed_ms === "number");
+    assert.ok(proc.some(e => e.type === "cache_put" && e.actor === "adapt" && e.ns === "diagnostics" && e.key === "profile_v1"));
+    assert.ok(proc.some(e => e.type === "cache_exposed" && Array.isArray(e.refs) && e.refs.includes("diagnostics/profile_v1")));
+    assert.ok(proc.some(e => e.type === "cache_read" && e.actor === "task" && e.ns === "diagnostics" && e.key === "profile_v1" && e.hit === true));
+
+    const summary = summarizeDerivedCache(cacheDir);
+    assert.deepEqual(summary.usage, {
+      puts: 1,
+      reads: 1,
+      hits: 1,
+      hit_rate: 1,
+      distinct_hit_keys: 1,
+      unreferenced_entries: 0,
+    });
+  } finally { hooks.get("session_shutdown")?.(); }
 });

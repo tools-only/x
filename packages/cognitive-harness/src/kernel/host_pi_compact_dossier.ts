@@ -6,7 +6,7 @@ import { defaultLayerForCarrier, type CarrierKind } from "../capability_model.ts
 import type { ComponentAttribution } from "./kernel_runtime.ts";
 
 export type Track = "engineering_l1_l3" | "strategy_l4_l5" | "unified";
-export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000, unified: 10000 };
+export const COMPACT_DOSSIER_LIMITS: Record<Track, number> = { engineering_l1_l3: 8000, strategy_l4_l5: 6000, unified: 12000 };
 
 const ZERO_OMIT_KEYS = new Set(["repeated_ops", "failures", "failure_signatures", "local_ok_official_failed",
   "open_findings", "prior_strategy_trials", "refuted_directions"]);
@@ -967,11 +967,84 @@ export function buildCompactDossier(input: Record<string, any>): string {
     dossier.workflow_use = omitEmpty({ component, executed, settlement, last_boundary, recovery });
     output = serialize(clean());
   }
+  // 4b. compact large structured sections internally before dropping any whole section
+  if (output.length > limit && dossier.latest_receipt && typeof dossier.latest_receipt === "object" && !Array.isArray(dossier.latest_receipt)) {
+    const lr = { ...(dossier.latest_receipt as Record<string, unknown>) };
+    delete lr.public_breakdown;
+    if (typeof lr.hypothesis === "string") lr.hypothesis = clip(lr.hypothesis, 80);
+    if (typeof lr.diagnostic === "string") lr.diagnostic = clip(lr.diagnostic, 120);
+    dossier.latest_receipt = lr;
+    output = serialize(clean());
+  }
+  if (output.length > limit && Array.isArray(dossier.components)) {
+    const allComps = dossier.components as Array<Record<string, any>>;
+    const liveComps = allComps.filter(c => c && c.status !== "historical");
+    dossier.components = (liveComps.length ? liveComps : allComps).slice(0, 10);
+    output = serialize(clean());
+  }
+  if (output.length > limit && Array.isArray(dossier.trial_windows)) {
+    const tw = dossier.trial_windows as Array<Record<string, any>>;
+    const activeTw = tw.filter(t => t && t.status === "trial");
+    const settledTw = tw.filter(t => t && t.status !== "trial").slice(-2);
+    dossier.trial_windows = [...activeTw, ...settledTw].map(t => {
+      const next: Record<string, unknown> = { ...t };
+      if (t.comparison && typeof t.comparison === "object" && !Array.isArray(t.comparison)) {
+        const cmp = t.comparison as Record<string, unknown>;
+        next.comparison = omitEmpty({
+          abs_delta_vs_best: cmp.abs_delta_vs_best,
+          valid_units: cmp.valid_units,
+          total_units: cmp.total_units,
+          interventions: cmp.interventions,
+        });
+      }
+      if (t.evaluation && typeof t.evaluation === "object" && !Array.isArray(t.evaluation)) {
+        const ev = t.evaluation as Record<string, unknown>;
+        next.evaluation = omitEmpty({
+          satisfied: ev.satisfied,
+          reason: ev.reason,
+          observed: ev.observed,
+          anchor: ev.anchor,
+        });
+      }
+      return omitEmpty(next);
+    }).filter(Boolean);
+    output = serialize(clean());
+  }
+  if (output.length > limit && dossier.l4_and_continuity && typeof dossier.l4_and_continuity === "object" && !Array.isArray(dossier.l4_and_continuity)) {
+    const l4 = { ...(dossier.l4_and_continuity as Record<string, unknown>) };
+    if (Array.isArray(l4.recent_experiments)) {
+      l4.recent_experiments = (l4.recent_experiments as unknown[]).slice(-2).map(item => clip(item, 140));
+    }
+    if (Array.isArray(l4.confirmed_facts)) {
+      l4.confirmed_facts = (l4.confirmed_facts as unknown[]).slice(-2).map(item => clip(item, 80));
+    }
+    if (Array.isArray(l4.refuted_directions)) {
+      l4.refuted_directions = (l4.refuted_directions as unknown[]).slice(-2).map(item => clip(item, 80));
+    }
+    if (Array.isArray(l4.available_subagents)) {
+      l4.available_subagents = (l4.available_subagents as Array<Record<string, unknown>>).map(s => ({ ...s, ...(s.summary !== undefined ? { summary: clip(s.summary, 50) } : {}) }));
+    }
+    if (Array.isArray(l4.method_priors)) {
+      l4.method_priors = (l4.method_priors as Array<Record<string, unknown>>).map(m => ({ ...m, ...(m.summary !== undefined ? { summary: clip(m.summary, 50) } : {}) }));
+    }
+    dossier.l4_and_continuity = omitEmpty(l4);
+    output = serialize(clean());
+  }
+  if (output.length > limit && Array.isArray(dossier.trajectory_ledger)) {
+    const rawLines = (dossier.trajectory_ledger as string[]).filter(line => !/^\.\.\.\s*\(\d+ middle rows folded\)$/.test(line) && !/\|\s*\(folded\)$/.test(line));
+    const anchorIters = new Set<number>(((dossier.search_topology as any)?.pareto_anchors ?? [])
+      .map((label: unknown) => Number(/(?:^|[\s,(])it(\d+)/.exec(String(label))?.[1] ?? NaN)).filter(Number.isFinite));
+    if (rawLines.length > 0) {
+      dossier.trajectory_ledger = collapseLedger(rawLines, (line, index) => isAnchorLine(line, anchorIters) || index >= rawLines.length - 3)
+        .map(line => clip(line, 110));
+      output = serialize(clean());
+    }
+  }
   // 5. last resort: drop whole top-level sections (largest first) until the serialized dossier fits.
   //    Never byte-slice the JSON — a truncated object is not parseable by the ADAPT pass.
   const omittedSections: string[] = [];
   const protectedSections = passTrack === "unified"
-    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface", "l4_and_continuity"])
+    ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface", "l4_and_continuity", "components", "latest_receipt"])
     : new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "control_surface", "l4_and_continuity"]);
   // In compact dual_track passes under tight 6000-char caps, shed redundant objective_facts/trial_windows
   // before dropping control_surface or l4_and_continuity (unified mode keeps them protected).
@@ -986,8 +1059,14 @@ export function buildCompactDossier(input: Record<string, any>): string {
     }
   }
   if (output.length > limit) {
-    const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "trajectory_ledger"];
-    for (const key of Object.keys(clean()).sort((a, b) => serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length)) {
+    const keepOrder = ["reflect_track", "trigger_signals", "kernel_cadence", "cadence_and_budget", "components", "latest_receipt", "task_state", "proposals", "trajectory_ledger"];
+    const lowerPriority = new Set(["workspace_delta", "recent_state_updates", "search_topology", "task_signals", "proposal_funnel", "orient_decisions"]);
+    for (const key of Object.keys(clean()).sort((a, b) => {
+      const aLow = lowerPriority.has(a) ? 0 : 1;
+      const bLow = lowerPriority.has(b) ? 0 : 1;
+      if (aLow !== bLow) return aLow - bLow;
+      return serialize((clean() as any)[b]).length - serialize((clean() as any)[a]).length;
+    })) {
       if (output.length <= limit) break;
       if (protectedSections.has(key)) continue;
       if (keepOrder.includes(key) && Object.keys(clean()).length <= keepOrder.length + 2) continue;

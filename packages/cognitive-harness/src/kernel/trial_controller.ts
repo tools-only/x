@@ -77,6 +77,9 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
   if (!PREDICATE_DIRECTIONS.has(direction)) {
     throw new Error(`success_predicate.direction must be one of: ${[...PREDICATE_DIRECTIONS].join(", ")}`);
   }
+  if (metric === "failures" && (direction === "increase" || direction === "at_least")) {
+    throw new Error("success_predicate for metric 'failures' must use direction 'decrease' or 'at_most'");
+  }
   let compare: SuccessPredicateCompare | undefined;
   if (record.compare !== undefined && record.compare !== null) {
     if (!PREDICATE_COMPARES.has(record.compare as SuccessPredicateCompare)) {

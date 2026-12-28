@@ -1488,6 +1488,27 @@ def test_dir1_run_sync_infra_error_exempts_tracker_counters(tmp_path, monkeypatc
     assert result_disk.get("evaluated_candidates", 0) == 0
 
 
+def test_run_sync_consecutive_infra_errors_abort_with_circuit_open(tmp_path, monkeypatch):
+    algo, task, out, _baseline_code, _recorded = _setup_run_env(
+        tmp_path,
+        monkeypatch,
+        [[
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "503 upstream_circuit_open"}},
+        ]] * 5,
+        sync_adapt_due=False,
+    )
+    algo.cfg.algorithm.max_consecutive_provider_errors = 2
+    algo.cfg.algorithm.iterations = 6
+    algo._run_sync(task)
+    result_disk = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    assert result_disk["stop_reason"] == "provider_error_circuit_open"
+    assert result_disk["completed"] is False
+    assert "consecutive_infra_errors=2" in result_disk["stop_detail"]
+    history_lines = [json.loads(line) for line in (out / "history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    infra_rows = [r for r in history_lines if r.get("infra_error") is True]
+    assert len(infra_rows) == 2
+
+
 def test_dir2_evaluate_classifies_timeout_vs_evaluator_error(tmp_path):
     algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
     algo._eval_timeout_seconds = lambda: 100.0

@@ -792,3 +792,136 @@ test("native_turn ADAPT activates python_probe during review, strips it on end, 
     assert.equal(activeTools.includes("python_probe"), false, "python_probe must be stripped after ADAPT ends");
   } finally { hooks.get("session_shutdown")?.(); }
 });
+
+test("unified compact dossier compacts oversized protected sections internally instead of shedding components and latest_receipt", () => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    iter: i + 1, valid: true, score: 90 + i * 0.05, delta_vs_best: i === 29 ? 0.1 : -0.02, decision: "kept", hypothesis: `H${i} ${"h".repeat(40)}`,
+  }));
+  const live = Array.from({ length: 12 }, (_, i) => ({
+    kind: i === 0 ? "tool" : "memory",
+    name: `comp_${i}`,
+    version: 1,
+    layer: i === 0 ? "L1" : "L2",
+    status: i < 8 ? "active" : "historical",
+    summary: `Summary ${i} ${"S".repeat(90)}`,
+    body: "text",
+  }));
+  const trials = Array.from({ length: 6 }, (_, i) => ({
+    kind: i === 0 ? "orchestration" : "tool",
+    name: `trial_${i}`,
+    version: i + 1,
+    status: i === 0 ? "trial" : "promoted",
+    remaining: i === 0 ? 2 : 0,
+    provisionalComparison: {
+      provisional: true, basis: "task_metric_no_agent_predicate",
+      baseline_score: 90, best_before: 91, window_best_score: 91.2, window_last_score: 91.1,
+      abs_delta_vs_baseline: 1.2, rel_delta_vs_baseline: 0.013, abs_delta_vs_best: 0.2, rel_delta_vs_best: 0.002,
+      valid_units: 2, total_units: 2, interventions: 1,
+    },
+    predicateEvaluation: {
+      satisfied: true, metric: "score", direction: "increase", compare: "vs_best",
+      observed: 91.2, anchor: 91.0, abs_delta: 0.2, rel_delta: 0.002, adopted: true, reason: "predicate_satisfied",
+    },
+  }));
+  const output = buildCompactDossier({
+    passTrack: "unified",
+    passSignals: ["no_progress"],
+    boundary: {
+      sequence: 60,
+      task: { prompt: "T".repeat(1200) },
+      receipt: {
+        valid: true, score: 91.5, decision: "accepted", hypothesis: "X".repeat(200),
+        diagnostic: "D".repeat(900),
+        public_breakdown: { case_a: "A".repeat(180), case_b: "B".repeat(180), case_c: "C".repeat(180) },
+      },
+      cadenceSnapshot: { review_boundary: 30, no_progress_streak: 4 },
+      policy: { adapt_rounds: 6 },
+    },
+    brief: {
+      trajectory_rows: rows,
+      search_topology: { pareto_anchors: [{ iter: 1, label: "it1 base" }, { iter: 30, label: "it30 best" }] },
+    },
+    system: {
+      control: { getControls: () => ({ phase: "EXPLORE" }) },
+      store: { list: () => live },
+      componentAttribution: () => live.map(c => ({ ref: `${c.kind}/${c.name}@v${c.version}`, shown: 3, used_explicit: 1, used_automatic: 0, invocations: 1, action_producing: 1 })),
+      diagnostics: () => [],
+      continuity: { snapshot: () => ({ unitId: 30, capability: { activeTrialSummary: "trial_0 remaining=2" } }) },
+      trials: { all: () => trials },
+    },
+    roleOf: () => undefined,
+    effectiveMaxToolCalls: () => 25,
+    unitMetaByIndex: new Map(),
+    evidence: { component_versions: [], open_findings: [], resources: {} },
+    reviews: [],
+    checks: [],
+    processEvents: [],
+    findings: [],
+    lastTaskSequence: 59,
+    experimentOutcomes: Array.from({ length: 6 }, (_, i) => ({
+      id: `exp_${i}`, status: "resolved", valid: true, score: 91 + i * 0.1,
+      test: `Plan ${i} ${"P".repeat(120)}`, submitted_hypothesis: `Sub ${i} ${"Q".repeat(140)}`,
+    })),
+    evolutionPolicy: {
+      mode: "escalate_higher", eta: 0.7, floor: 0.04, low_stale_streak: 3,
+      layer_weights: { L1: 0.15, L2: 0.15, L3: 0.2, L4: 0.25, L5: 0.25 },
+      recommended_layers: ["L4", "L5"], pending_layers: [],
+      layer_stats: {
+        L1: { weight: 0.15, tries: 3, wins: 0, reverts: 0, stale_streak: 3 },
+        L2: { weight: 0.15, tries: 3, wins: 0, reverts: 0, stale_streak: 3 },
+        L3: { weight: 0.2, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+        L4: { weight: 0.25, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+        L5: { weight: 0.25, tries: 0, wins: 0, reverts: 0, stale_streak: 0 },
+      },
+    },
+  });
+  assert.ok(output.length <= COMPACT_DOSSIER_LIMITS.unified, `dossier exceeded unified limit: ${output.length}`);
+  const parsed = JSON.parse(output);
+  assert.ok(parsed.components, "components must be preserved");
+  assert.ok(parsed.latest_receipt, "latest_receipt must be preserved");
+  assert.ok(parsed.l4_and_continuity, "l4_and_continuity must be preserved");
+  assert.ok(parsed.evolution_policy, "evolution_policy must be preserved");
+  assert.ok(!(parsed.omitted_sections ?? []).includes("components"));
+  assert.ok(!(parsed.omitted_sections ?? []).includes("latest_receipt"));
+});
+
+test("native_turn ADAPT gives L5 mutations a 4-unit MWLE window and L1/L2 mutations a 2-unit window", async () => {
+  for (const [label, args, expectedWindow] of [
+    ["L5", { op: "define", kind: "orchestration", name: "turn_cap", body: JSON.stringify({ policy: { controls: { unitTurnBudget: 40 } } }), summary: "cap" }, 4],
+    ["L2", { op: "define", kind: "memory", name: "fact_note", body: "Fact note", summary: "note" }, 2],
+  ] as const) {
+    const root = mkdtempSync(join(tmpdir(), `host-mwle-window-${label}-`));
+    const wsDir = join(root, "ws");
+    mkdirSync(wsDir, { recursive: true });
+    const tools = new Map<string, any>();
+    const commands = new Map<string, any>();
+    const hooks = new Map<string, any>();
+    const api = {
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
+      on: (name: string, fn: any) => hooks.set(name, fn),
+    } as any;
+    installPiHost(api, {
+      root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
+      evolutionEnabled: true, evolutionPolicyMode: "mwle", reviewMode: "unified",
+      workspacePolicy: { workspaceRoot: wsDir, pythonCommand: "python", enablePythonTool: false },
+      submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
+      defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+    });
+    try {
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q1" } }) + "\n");
+      await commands.get("_cognitive_sync").handler("1");
+      const sub = await tools.get("submit").execute("s1", { action: { x: 1 } });
+      appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+        sequence: 2, type: "receipt", receipt: { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false },
+      }) + "\n");
+      await commands.get("_cognitive_sync").handler("2");
+      await commands.get("_cognitive_adapt_begin").handler("2");
+      const refRes = await tools.get("reflect_component").execute("r1", args);
+      assert.equal(Boolean(refRes.isError), false, refRes.content?.[0]?.text);
+      await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "evolved", note: label }));
+      const state = JSON.parse(readFileSync(join(root, "evolution-policy-state.json"), "utf8"));
+      assert.equal(state.pending.window_remaining, expectedWindow, `${label} should use window=${expectedWindow}`);
+    } finally { hooks.get("session_shutdown")?.(); }
+  }
+});

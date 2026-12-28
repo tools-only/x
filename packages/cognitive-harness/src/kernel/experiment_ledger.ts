@@ -63,6 +63,14 @@ export type DerivedCacheSummary = {
   total_entries: number;
   expired_entries: number;
   last_updated_at: string | null;
+  usage?: {
+    puts: number;
+    reads: number;
+    hits: number;
+    hit_rate: number | null;
+    distinct_hit_keys: number;
+    unreferenced_entries: number;
+  };
 };
 
 export type WorkspaceBranchSummary = {
@@ -174,12 +182,91 @@ export function summarizeDerivedCache(cacheDir: string | undefined): DerivedCach
   const timestamps = entries
     .map(entry => entry.updated_at)
     .filter((value): value is string => typeof value === "string");
-  return {
+  const summary: DerivedCacheSummary = {
     namespaces,
     total_entries: entries.length - expiredEntries,
     expired_entries: expiredEntries,
     last_updated_at: timestamps.length ? timestamps.reduce((a, b) => (b > a ? b : a)) : null,
   };
+  const logPath = cacheDir ? join(resolve(cacheDir), ".cache_events.jsonl") : undefined;
+  if (logPath && existsSync(logPath)) {
+    let puts = 0;
+    let reads = 0;
+    let hits = 0;
+    const hitKeys = new Set<string>();
+    try {
+      const lines = readFileSync(logPath, "utf8").split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        let rec: Record<string, unknown>;
+        try { rec = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+        const op = String(rec.op ?? "");
+        const ns = String(rec.ns ?? "");
+        const key = String(rec.key ?? "");
+        if (op === "put") {
+          puts++;
+        } else if (op === "get") {
+          reads++;
+          if (rec.hit === true) {
+            hits++;
+            if (ns && key) hitKeys.add(`${ns}/${key}`);
+          }
+        }
+      }
+    } catch { /* ignore unreadable event log */ }
+    const activeEntries = entries.filter(entry => !entry.expired);
+    const unreferencedEntries = activeEntries.filter(entry => !hitKeys.has(`${entry.ns}/${entry.key}`)).length;
+    summary.usage = {
+      puts,
+      reads,
+      hits,
+      hit_rate: reads > 0 ? Number((hits / reads).toFixed(4)) : null,
+      distinct_hit_keys: hitKeys.size,
+      unreferenced_entries: unreferencedEntries,
+    };
+  }
+  return summary;
+}
+
+/** Full index of active derived cache entries for TASK prompts (no silent dropping or truncation). */
+export function renderDerivedCacheIndex(
+  cacheDir: string | undefined,
+): { text: string; refs: string[] } {
+  const active = readDerivedCacheEntries(cacheDir).filter(entry => !entry.expired);
+  if (active.length === 0) return { text: "", refs: [] };
+  const explicit = active
+    .filter(entry => entry.ns !== "reuse")
+    .sort((a, b) => {
+      const bTime = b.updated_at ? Date.parse(b.updated_at) : NaN;
+      const aTime = a.updated_at ? Date.parse(a.updated_at) : NaN;
+      if (Number.isFinite(bTime) && Number.isFinite(aTime) && bTime !== aTime) return bTime - aTime;
+      return a.ns < b.ns ? -1 : a.ns > b.ns ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    });
+  const reuseEntries = active.filter(entry => entry.ns === "reuse");
+  const lines: string[] = ["[Derived Cache (import harness_ctx as ctx)]"];
+  const refs: string[] = [];
+  for (const entry of explicit) {
+    const ref = `${entry.ns}/${entry.key}`;
+    const tags: string[] = [];
+    const actor = typeof entry.provenance?.actor === "string" && entry.provenance.actor.trim()
+      ? entry.provenance.actor.trim() : "";
+    if (actor) tags.push(`by=${actor}`);
+    const metaSummary = typeof entry.meta?.summary === "string" && entry.meta.summary.trim()
+      ? entry.meta.summary.trim() : "";
+    const srcArtifact = typeof entry.provenance?.source_artifact === "string" && entry.provenance.source_artifact.trim()
+      ? entry.provenance.source_artifact.trim() : "";
+    if (metaSummary) tags.push(metaSummary);
+    else if (srcArtifact) tags.push(`src=${srcArtifact}`);
+    const tagText = tags.length ? ` [${tags.join("; ")}]` : "";
+    lines.push(`- ${ref}${tagText} -> ctx.cache_get(${JSON.stringify(entry.ns)}, ${JSON.stringify(entry.key)})`);
+    refs.push(ref);
+  }
+  if (reuseEntries.length > 0) {
+    lines.push(`- reuse: ${reuseEntries.length} auto-cached entries (auto-matched by ctx.run_bench/profile/pure tools; inspect via ctx.cache_list("reuse"))`);
+    refs.push("reuse/*");
+  }
+  return { text: lines.join("\n"), refs };
 }
 
 function readStateSnapshot(stateFilePath: string | undefined): Record<string, any> {

@@ -239,3 +239,79 @@ def test_run_bench_and_profile_auto_reuse_cache(tmp_path, monkeypatch):
     p3 = ctx.profile(str(script), top_n=5)
     assert p3["ok"] is True and p3["cache_hit"] is False
     assert counter_file.read_text(encoding="utf-8") == "5"
+
+
+def test_run_bench_string_command_with_flags_caches_and_hits(tmp_path, monkeypatch):
+    ctx = _load_ctx()
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(tmp_path / ".harness_cache"))
+
+    target_file = tmp_path / "solver.py"
+    target_file.write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setenv("FRONTIER_TARGET_FILE", str(target_file))
+
+    counter_file = tmp_path / "flag_count.txt"
+    counter_file.write_text("0", encoding="utf-8")
+    script = tmp_path / "bench_flag.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(counter_file)!r})\n"
+        "n = int(cpath.read_text(encoding='utf-8')) + 1\n"
+        "cpath.write_text(str(n), encoding='utf-8')\n"
+        "bonus = 5.0 if '--flag' in sys.argv else 0.0\n"
+        "print(json.dumps({'score': 10.0 + bonus}))\n",
+        encoding="utf-8",
+    )
+
+    cmd = f"{script.as_posix()} --flag"
+    b1 = ctx.run_bench(cmd, repeats=2, auto_log=False)
+    assert b1["ok"] is True and b1["cache_hit"] is False
+    assert b1["score_stats"]["median"] == 15.0
+    assert counter_file.read_text(encoding="utf-8") == "2"
+
+    b2 = ctx.run_bench(cmd, repeats=2, auto_log=False)
+    assert b2["ok"] is True and b2["cache_hit"] is True
+    assert b2["score_stats"]["median"] == 15.0
+    assert b2["reuse_key"] == b1["reuse_key"]
+    assert counter_file.read_text(encoding="utf-8") == "2"
+
+    b3 = ctx.run_bench(f"{script.as_posix()} --other", repeats=2, auto_log=False)
+    assert b3["ok"] is True and b3["cache_hit"] is False
+    assert b3["score_stats"]["median"] == 10.0
+    assert counter_file.read_text(encoding="utf-8") == "4"
+
+
+def test_cache_put_and_get_record_actor_telemetry(tmp_path, monkeypatch):
+    import json
+
+    ctx = _load_ctx()
+    cache_dir = tmp_path / ".harness_cache"
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("HARNESS_CACHE_EVENT_LOG", raising=False)
+
+    # ADAPT puts an entry.
+    monkeypatch.setenv("HARNESS_ACTOR", "adapt")
+    put = ctx.cache_put("diagnostics", "prof_v1", {"hot": "inner"}, meta={"summary": "hot loop"})
+    assert put["ok"] is True
+    assert put["provenance"]["actor"] == "adapt"
+
+    # TASK reads hit, miss, and expired entries.
+    monkeypatch.setenv("HARNESS_ACTOR", "task")
+    assert ctx.cache_get("diagnostics", "prof_v1")["hit"] is True
+    assert ctx.cache_get("diagnostics", "missing")["hit"] is False
+
+    ctx.cache_put("trials", "tmp_entry", {"x": 1}, ttl_s=0.02)
+    time.sleep(0.05)
+    exp = ctx.cache_get("trials", "tmp_entry")
+    assert exp["hit"] is False and exp["expired"] is True
+
+    log_path = cache_dir / ".cache_events.jsonl"
+    assert log_path.is_file()
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert events[0]["op"] == "put" and events[0]["actor"] == "adapt" and events[0]["ns"] == "diagnostics" and events[0]["key"] == "prof_v1"
+    assert events[1]["op"] == "get" and events[1]["actor"] == "task" and events[1]["hit"] is True
+    assert events[2]["op"] == "get" and events[2]["actor"] == "task" and events[2]["hit"] is False and events[2].get("expired") is None
+    assert events[3]["op"] == "put" and events[3]["ns"] == "trials"
+    assert events[4]["op"] == "get" and events[4]["hit"] is False and events[4]["expired"] is True

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re as _re
+import shlex as _shlex
 import statistics as _statistics
 import subprocess as _subprocess
 import sys as _sys
@@ -916,6 +917,25 @@ def _file_sha256(path: Path) -> str | None:
         return None
 
 
+def _normalize_bench_command(target: Any) -> list[str] | None:
+    """Normalize a string or sequence benchmark target into an argv list for subprocess execution."""
+    if callable(target):
+        return None
+    if isinstance(target, (list, tuple)):
+        return [str(x) for x in target]
+    if not isinstance(target, str):
+        return None
+    text = target.strip()
+    if not text:
+        return []
+    if Path(text).is_file() or not any(ch.isspace() for ch in text):
+        return [_sys.executable, text]
+    parts = _shlex.split(text)
+    if parts and parts[0].endswith(".py"):
+        return [_sys.executable, *parts]
+    return parts
+
+
 def _resolve_cache_identity(
     kind: str,
     target: Any,
@@ -931,7 +951,12 @@ def _resolve_cache_identity(
     if callable(target):
         return None
     base_dir = Path(cwd) if cwd is not None else _workspace_dir()
-    parts: list[str] = [str(x) for x in target] if isinstance(target, (list, tuple)) else [str(target)]
+    normalized = _normalize_bench_command(target) if kind == "ctx.run_bench" else None
+    parts: list[str] = (
+        normalized
+        if normalized is not None
+        else [str(x) for x in target] if isinstance(target, (list, tuple)) else [str(target)]
+    )
     script_hashes: list[dict[str, Any]] = []
     for part in parts:
         cand = Path(part)
@@ -1198,6 +1223,12 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
               conclusion: str = "", use_cache: bool = True) -> dict[str, Any]:
     """Repeat a benchmark target N times and summarize score/time statistics.
 
+    Quick usage: ``ctx.run_bench("work/bench.py", repeats=3)`` or
+    ``ctx.run_bench("work/bench.py --fast", repeats=3)`` (or pass a command
+    ``list[str]`` / callable). Results are automatically cached in
+    ``.harness_cache/reuse/`` (``use_cache=True``) keyed by script + target
+    SHA-256 + parameters.
+
     ``target`` is a callable, or a command ``list[str]`` / ``str``. Per-repeat
     results are normalized to ``{"score": float, "elapsed_s": float, "cases": {...}}``:
     int/float -> score; dict with "score" (+ optional "cases"); dict of
@@ -1233,11 +1264,11 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
     if callable(target):
         call_fn = lambda: target()  # noqa: E731
         is_cmd = False
-    elif isinstance(target, (list, tuple)):
-        call_fn = lambda: _subprocess.run([str(x) for x in target], capture_output=True, text=True, timeout=timeout_s)  # noqa: E731
-        is_cmd = True
     else:
-        call_fn = lambda: _subprocess.run([_sys.executable, str(target)], capture_output=True, text=True, timeout=timeout_s)  # noqa: E731
+        cmd_argv = _normalize_bench_command(target)
+        if not cmd_argv:
+            raise ValueError("benchmark target command is empty")
+        call_fn = lambda _argv=cmd_argv: _subprocess.run(_argv, capture_output=True, text=True, timeout=timeout_s)  # noqa: E731
         is_cmd = True
 
     def _normalize(raw: Any, elapsed_s: float) -> dict[str, Any]:
@@ -1573,6 +1604,53 @@ def cache_reuse(
     }
 
 
+def _cache_event_log_path() -> Path | None:
+    """Return the JSONL event log path for fail-open cache put/get telemetry."""
+    raw = os.environ.get("HARNESS_CACHE_EVENT_LOG") or ""
+    if raw.strip():
+        return Path(raw.strip())
+    return _cache_dir() / ".cache_events.jsonl"
+
+
+def _record_cache_event(
+    op: str,
+    ns: str,
+    key: str,
+    *,
+    hit: bool | None = None,
+    expired: bool = False,
+    bytes_written: int | None = None,
+) -> None:
+    """Append a compact cache operation record (fail-open; never breaks callers)."""
+    try:
+        log_path = _cache_event_log_path()
+        if log_path is None:
+            return
+        explicit = bool((os.environ.get("HARNESS_CACHE_EVENT_LOG") or "").strip())
+        if not log_path.parent.is_dir():
+            if not explicit:
+                return
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+        rec: dict[str, Any] = {
+            "op": str(op),
+            "actor": (os.environ.get("HARNESS_ACTOR") or "task").strip() or "task",
+            "ns": str(ns),
+            "key": str(key),
+            "iteration": _current_iteration(),
+            "ts_ms": int(_time.time() * 1000),
+        }
+        if hit is not None:
+            rec["hit"] = bool(hit)
+        if expired:
+            rec["expired"] = True
+        if bytes_written is not None:
+            rec["bytes"] = int(bytes_written)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=True) + "\n")
+    except Exception:  # noqa: BLE001 - telemetry must be fail-open
+        pass
+
+
 def cache_put(
     ns: str,
     key: str,
@@ -1608,6 +1686,7 @@ def cache_put(
         "source_artifact": source_artifact,
         "version": version,
         "iteration": _current_iteration(),
+        "actor": (os.environ.get("HARNESS_ACTOR") or "task").strip() or "task",
     }
     envelope: dict[str, Any] = {
         "ns": str(ns),
@@ -1634,6 +1713,7 @@ def cache_put(
         except OSError:
             pass
         raise
+    _record_cache_event("put", str(ns), str(key), bytes_written=len(encoded))
     return {
         "ok": True,
         "ns": str(ns),
@@ -1652,6 +1732,7 @@ def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
     """Read a derived cache entry envelope; expired or missing entries return hit=False."""
     entry_path = _cache_entry_path(ns, key)
     if not entry_path.is_file():
+        _record_cache_event("get", str(ns), str(key), hit=False)
         return {
             "hit": False,
             "expired": False,
@@ -1664,6 +1745,7 @@ def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
     try:
         env = json.loads(entry_path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
+        _record_cache_event("get", str(ns), str(key), hit=False)
         return {
             "hit": False,
             "expired": False,
@@ -1674,6 +1756,7 @@ def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
             "provenance": None,
         }
     if not isinstance(env, dict):
+        _record_cache_event("get", str(ns), str(key), hit=False)
         return {
             "hit": False,
             "expired": False,
@@ -1684,6 +1767,7 @@ def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
             "provenance": None,
         }
     if _is_cache_expired(env):
+        _record_cache_event("get", str(env.get("ns", ns)), str(env.get("key", key)), hit=False, expired=True)
         return {
             "hit": False,
             "expired": True,
@@ -1694,6 +1778,7 @@ def cache_get(ns: str, key: str, default: Any = None) -> dict[str, Any]:
             "provenance": env.get("provenance"),
             "updated_at": env.get("updated_at"),
         }
+    _record_cache_event("get", str(env.get("ns", ns)), str(env.get("key", key)), hit=True)
     return {
         "hit": True,
         "expired": False,

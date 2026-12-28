@@ -32,7 +32,7 @@ When present, `task_state`, `proposals`, `orient_decisions`, and `task_signals` 
 
 Start with an observed error, repeated effort, or a finding that did not carry into a later decision. Check whether an existing component already covers it. If a change is worth making, choose its form and identify what it could change on the next relevant TASK turn. Use canonical `scope="run"` (legacy `scope="game"` accepted) for reuse across episodes in this run and `scope="local"` (legacy `level`/`episode`) for episode-local material. A Python decorator uses `scope="run"` or `scope="local"` (`episode` accepted).
 
-- Memory and prompt enter later TASK context subject to lifecycle status. A memory can bind a public evidence check with `check:tool:<name>` (receives `{task, receipt, sequence}` and returns `{"status": "supported"|"counterexample"|"unknown", "witness": "..."}`).
+- Memory and prompt enter later TASK context subject to lifecycle status. A memory can bind a public evidence check with `check:tool:<name>` (receives `{task, receipt, sequence, body, summary, memory}` and returns `{"status": "supported"|"counterexample"|"unknown", "witness": "..."}`).
 - A Python tool takes one JSON object and can be called by name in TASK. For a justified automatic public-input/receipt summary or draft check, declare `role="digest"` or `role="checker"` respectively. When practical, try the function on a small public sample.
 - A skill can be read by name. For executable reuse, give it exactly one `tool:<name>` reference and identify its TASK caller, such as `harness.run_skill` or an orchestration method.
 - A subagent role is available to TASK via `consult` when enabled. Consult is unavailable in ADAPT.

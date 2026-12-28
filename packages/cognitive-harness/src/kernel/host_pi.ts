@@ -27,7 +27,7 @@ import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRo
 import { renderWorldState } from "./world_state.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
-import { renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
+import { renderDerivedCacheIndex, renderExperimentStateCard, summarizeDerivedCache, summarizeExperimentLedger } from "./experiment_ledger.ts";
 import { RollingSummaryStore } from "./rolling_summary.ts";
 import { EvolutionPolicyStore, type EvolutionLayer } from "./evolution_policy.ts";
 import { EvolutionEconomicsStore } from "./evolution_economics.ts";
@@ -65,13 +65,13 @@ const PROBE_OUTPUT_LIMIT = 8 * 1024;
  *  replaces the in-process/long-lived kernel for one-shot probes so standard
  *  library facilities that require a real main thread (signals, subprocess,
  *  multiprocessing) work and a runaway probe cannot leak grandchildren. */
-export function runNativePythonSubprocess(source: string, args: { cwd?: string; timeoutMs?: number; python?: string } = {}): Promise<{ stdout: string; stderr: string; exit_code: number | null; timed_out: boolean }> {
+export function runNativePythonSubprocess(source: string, args: { cwd?: string; timeoutMs?: number; python?: string; env?: NodeJS.ProcessEnv } = {}): Promise<{ stdout: string; stderr: string; exit_code: number | null; timed_out: boolean }> {
   const python = args.python ?? process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3");
   const timeoutMs = Math.max(1, args.timeoutMs ?? 60_000);
   return new Promise(outerResolve => {
     let stdout = "", stderr = "", settled = false, timedOut = false;
     const child = spawn(python, ["-"], {
-      cwd: args.cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"],
+      cwd: args.cwd, env: args.env ?? process.env, stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true, detached: process.platform !== "win32",
     });
     const killGroup = () => {
@@ -559,6 +559,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         changedLayers,
         changedComponents: info.changedComponents.filter(ch => !ch.retired),
         decision: info.decision,
+        window: changedLayers.includes("L5") ? 4 : 2,
         baselineErrorRate: avgErr,
         baselineUnitTokens: refTok,
       });
@@ -803,6 +804,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ?? (workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_cache") : resolve(root, ".harness_cache")),
   );
   process.env.HARNESS_CACHE_DIR = harnessCacheDir;
+  const cacheEventLogPath = resolve(harnessCacheDir, ".cache_events.jsonl");
+  process.env.HARNESS_CACHE_EVENT_LOG = cacheEventLogPath;
+  let cacheEventReadBytes = 0;
+  let lastCacheExposedKey: string | undefined;
   /** Persist the evaluated result for an explicitly reuse-keyed submission and remember the
    *  evaluated execution identity so later submissions can report a semantic duplicate fact. */
   const recordComputationReuseResult = (receipt: Record<string, any> | undefined) => {
@@ -904,11 +909,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         return { path, existed: false as const, bytes: undefined as Buffer | undefined, sha: undefined as string | undefined };
       }
     });
+    const startedAt = Date.now();
     try {
       const out = await runNativePythonSubprocess(code, {
         cwd: workspacePolicy.workspaceRoot ?? wsRoot ?? process.cwd(),
-        timeoutMs: Math.min(30_000, pythonTimeoutMs),
+        timeoutMs: Math.min(60_000, Math.max(30_000, pythonTimeoutMs)),
         python: workspacePolicy.pythonCommand,
+        env: {
+          ...process.env,
+          HARNESS_ACTOR: "adapt",
+          HARNESS_CACHE_DIR: harnessCacheDir,
+          HARNESS_CACHE_EVENT_LOG: cacheEventLogPath,
+        },
       });
       let tampered = false;
       for (const snap of snapshots) {
@@ -926,11 +938,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } catch { /* best effort revert */ }
         }
       }
+      ingestCacheEvents();
       if (tampered) {
-        recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
+        recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt, target_tampered: true });
         return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
       }
-      recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+      recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt });
       return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
         out.timed_out || out.exit_code !== 0);
     } catch (error) {
@@ -1896,6 +1909,48 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         async () => ({ error: "host access is disabled during dry-run" }))).result);
     if (reply.error) throw new Error(reply.error);
     return reply.value;
+  };
+  const ingestCacheEvents = () => {
+    if (!existsSync(cacheEventLogPath)) return;
+    let buf: Buffer;
+    try {
+      const size = statSync(cacheEventLogPath).size;
+      if (size < cacheEventReadBytes) cacheEventReadBytes = 0;
+      if (size === cacheEventReadBytes) return;
+      buf = readFileSync(cacheEventLogPath).subarray(cacheEventReadBytes, size);
+    } catch { return; }
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl < 0) return;
+    const chunk = buf.subarray(0, lastNl + 1).toString("utf8");
+    cacheEventReadBytes += lastNl + 1;
+    for (const line of chunk.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec: Record<string, unknown>;
+      try { rec = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+      const op = String(rec.op ?? "");
+      const actor = String(rec.actor ?? "task");
+      const ns = String(rec.ns ?? "");
+      const key = String(rec.key ?? "");
+      if (op === "put") {
+        recordProcess({
+          type: "cache_put",
+          actor,
+          ns,
+          key,
+          ...(typeof rec.bytes === "number" ? { bytes: rec.bytes } : {}),
+        });
+      } else if (op === "get") {
+        recordProcess({
+          type: "cache_read",
+          actor,
+          ns,
+          key,
+          hit: rec.hit === true,
+          ...(rec.expired === true ? { expired: true } : {}),
+        });
+      }
+    }
   };
   const ingestExportedToolUses = () => {
     if (!exportToolUseLogPath || !existsSync(exportToolUseLogPath)) return;
@@ -2935,6 +2990,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   ) => {
     ingestExportedToolUses();
+    ingestCacheEvents();
     const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
     const reviews = records(reviewsPath).filter(event => event.sequence < boundary.sequence
       || (Boolean(pass1Handoff) && event.sequence === boundary.sequence && event.pass === 1));
@@ -3274,7 +3330,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const adaptProbeTool = workspacePolicy && !kernelEnabled()
       ? {
           name: "python_probe",
-          description: `Run a short read-only Python probe (<= 30s) in a real subprocess to verify candidate L1 tool logic, run small local benchmarks/checks, or inspect workspace behavior without modifying target files.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+          description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
           parameters: Type.Object({ code: Type.String() }),
           execute: async (args: Record<string, any>) => runAdaptPythonProbe(boundary.sequence, args?.code),
         }
@@ -4116,7 +4172,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const tool = components.current("tool", binding[1]);
         let status = "error", witness = `tool/${binding[1]} is not active`;
         if (eligible(tool) && tool?.status !== "probation") {
-          const memoryArgs = { task: lastTask, receipt: publicReceipts[publicReceipts.length - 1], sequence };
+          const memoryArgs = {
+            task: lastTask,
+            receipt: publicReceipts[publicReceipts.length - 1],
+            sequence,
+            body: item.body,
+            summary: item.summary,
+            memory: { name: item.name, version: item.version, body: item.body, summary: item.summary, status: item.status },
+          };
           const memoryResult = !kernelEnabled()
             ? await pythonSubprocessInvoke(tool.name, tool.body, memoryArgs)
             : (await python.run({ invoke: { name: tool.name, source: tool.body, args: memoryArgs } },
@@ -4222,6 +4285,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "receipt" && (event.receipt ?? event).episode_complete) {
         const settledReceipt = event.receipt ?? event;
         const settledStatus = String(settledReceipt.status ?? "unknown");
+        const isInfraError = (settledReceipt as { infra_error?: unknown }).infra_error === true;
         // One reading of the receipt, shared with the served host (unit_settlement.ts). A status
         // the bridge understands is a verdict by itself; `unknown` is only a verdict when the
         // receipt says so with an explicit `valid` (a `turn ended without a submission` receipt
@@ -4302,123 +4366,128 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
         }
         ingestExportedToolUses();
-        const beforeTrials = new Map(system.trials.all().map(t => [`${t.kind}/${t.name}@v${t.version}`, t.status]));
-        system.close(event);
+        ingestCacheEvents();
         let orchestrationRolledBack = false;
         let toolRolledBack = false;
-        const revertedLayersThisUnit: EvolutionLayer[] = [];
-        for (const trial of system.trials.all()) {
-          const ref = `${trial.kind}/${trial.name}@v${trial.version}`;
-          if (beforeTrials.get(ref) !== "trial" || trial.status === "trial") continue;
-          if (trial.predicate) {
-            recordProcess({
-              type: "predicate_window_settled",
-              component: ref,
-              verdict: trial.status,
-              ...(trial.fastReverted ? { fast_reverted: true } : {}),
-              evaluation: trial.predicateEvaluation ?? null,
-            });
-          } else if (trial.provisionalComparison) {
-            recordProcess({
-              type: "provisional_window_settled",
-              component: ref,
-              verdict: trial.status,
-              ...(trial.fastReverted ? { fast_reverted: true } : {}),
-              provisional_comparison: trial.provisionalComparison,
-            });
-          } else if (trial.fastReverted) {
-            recordProcess({
-              type: "trial_fast_reverted",
-              component: ref,
-              verdict: trial.status,
-            });
-          }
-          if (trial.status === "rolled_back") {
-            const comp = components.read(trial.kind, trial.name, trial.version);
-            const rLayer = (comp?.layer ?? defaultLayerForCarrier(trial.kind as CarrierKind)) as EvolutionLayer;
-            if (!revertedLayersThisUnit.includes(rLayer)) revertedLayersThisUnit.push(rLayer);
-            if (trial.kind === "orchestration") {
-              orchestrationRolledBack = true;
-              if (loopComponentName === trial.name) {
-                activePolicy = undefined;
-                activeRawPolicy = undefined;
-              }
-            } else if (trial.kind === "tool") {
-              toolRolledBack = true;
-            }
-          }
-        }
-        if (settled) {
-          if (settlement.failed && unitExecTokensAccum > 0) {
-            const transferred = evolutionEconomics.reclassifyTaskWaste(unitExecTokensAccum);
-            recordProcess({ type: "economics_waste_reclassified", tokens: transferred, reason: "failed_unit" });
-          }
-          unitExecTokensAccum = 0;
-          totalSettledUnitsForEcon += 1;
-          totalErrorsForEcon += unitToolErrorsAccum + (settlement.failed ? 1 : 0);
-          const econSignals = readTaskSignals();
-          const econSummary = deriveScoreSummary(publicReceipts as Array<Record<string, unknown>>);
-          const econAnchor = econSummary.best?.score;
-          const econScoreRelDelta = (() => {
-            if (typeof econSignals.delta_vs_best === "number" && Number.isFinite(econSignals.delta_vs_best)
-              && typeof econAnchor === "number" && Number.isFinite(econAnchor) && econAnchor !== 0) {
-              return econSignals.delta_vs_best / Math.abs(econAnchor);
-            }
-            return null;
-          })();
-          const econSettle = evolutionEconomics.settleUnit({
-            unitIndex: reviewBoundary + 1,
-            usedComponentIds: [...unitUsedComponents],
-            shownComponentIds: [...unitShownComponents],
-            unitTokens: unitTokensAccum,
-            valid: settlement.valid,
-            scoreRelDelta: econScoreRelDelta,
-          });
-          for (const cid of econSettle.demoted) {
-            recordProcess({ type: "context_tax_demoted", component: cid, lambda: econSettle.lambda, boundary: reviewBoundary + 1 });
-          }
-          if (evolutionPolicy) {
-            const mutatedLayerInvoked = evolutionPolicy.wasChangedComponentUsed([...unitUsedVersions.values()]);
-            const evalForPolicy = evaluationFor(settledReceipt as Record<string, unknown>);
-            const policyUpdate = evolutionPolicy.observeUnit({
-              sequence,
-              improved: evalForPolicy.improved,
-              comparable: evalForPolicy.comparable,
-              valid: settlement.valid,
-              unitErrors: unitToolErrorsAccum + (settlement.failed ? 1 : 0),
-              unitTokens: unitTokensAccum,
-              mutatedLayerInvoked,
-              mutatedMaterialExposed: evolutionPolicy.wasChangedComponentUsed([...unitShownMaterialVersions.values()]),
-              mutatedMaterialIndexed: evolutionPolicy.wasChangedComponentUsed([...unitIndexedMaterialVersions.values()]),
-              trialReverted: revertedLayersThisUnit.length > 0,
-              revertedLayers: revertedLayersThisUnit,
-            });
-            if (policyUpdate.settled) {
+        if (!isInfraError) {
+          const beforeTrials = new Map(system.trials.all().map(t => [`${t.kind}/${t.name}@v${t.version}`, t.status]));
+          system.close(event);
+          const revertedLayersThisUnit: EvolutionLayer[] = [];
+          for (const trial of system.trials.all()) {
+            const ref = `${trial.kind}/${trial.name}@v${trial.version}`;
+            if (beforeTrials.get(ref) !== "trial" || trial.status === "trial") continue;
+            recordProcess({ type: "orchestration_trial", verdict: trial.status,
+              kind: trial.kind, name: trial.name, version: trial.version });
+            if (trial.predicate) {
               recordProcess({
-                type: "evolution_policy_update",
-                boundary: reviewBoundary + 1,
-                reward: policyUpdate.reward,
-                reason: policyUpdate.reason,
-                layers: policyUpdate.layers,
-                weights: policyUpdate.weights,
-                mode: policyUpdate.mode,
+                type: "predicate_window_settled",
+                component: ref,
+                verdict: trial.status,
+                ...(trial.fastReverted ? { fast_reverted: true } : {}),
+                evaluation: trial.predicateEvaluation ?? null,
+              });
+            } else if (trial.provisionalComparison) {
+              recordProcess({
+                type: "provisional_window_settled",
+                component: ref,
+                verdict: trial.status,
+                ...(trial.fastReverted ? { fast_reverted: true } : {}),
+                provisional_comparison: trial.provisionalComparison,
+              });
+            } else if (trial.fastReverted) {
+              recordProcess({
+                type: "trial_fast_reverted",
+                component: ref,
+                verdict: trial.status,
               });
             }
+            if (trial.status === "rolled_back") {
+              const comp = components.read(trial.kind, trial.name, trial.version);
+              const rLayer = (comp?.layer ?? defaultLayerForCarrier(trial.kind as CarrierKind)) as EvolutionLayer;
+              if (!revertedLayersThisUnit.includes(rLayer)) revertedLayersThisUnit.push(rLayer);
+              if (trial.kind === "orchestration") {
+                orchestrationRolledBack = true;
+                if (loopComponentName === trial.name) {
+                  activePolicy = undefined;
+                  activeRawPolicy = undefined;
+                }
+              } else if (trial.kind === "tool") {
+                toolRolledBack = true;
+              }
+            }
           }
+          if (settled) {
+            if (settlement.failed && unitExecTokensAccum > 0) {
+              const transferred = evolutionEconomics.reclassifyTaskWaste(unitExecTokensAccum);
+              recordProcess({ type: "economics_waste_reclassified", tokens: transferred, reason: "failed_unit" });
+            }
+            unitExecTokensAccum = 0;
+            totalSettledUnitsForEcon += 1;
+            totalErrorsForEcon += unitToolErrorsAccum + (settlement.failed ? 1 : 0);
+            const econSignals = readTaskSignals();
+            const econSummary = deriveScoreSummary(publicReceipts as Array<Record<string, unknown>>);
+            const econAnchor = econSummary.best?.score;
+            const econScoreRelDelta = (() => {
+              if (typeof econSignals.delta_vs_best === "number" && Number.isFinite(econSignals.delta_vs_best)
+                && typeof econAnchor === "number" && Number.isFinite(econAnchor) && econAnchor !== 0) {
+                return econSignals.delta_vs_best / Math.abs(econAnchor);
+              }
+              return null;
+            })();
+            const econSettle = evolutionEconomics.settleUnit({
+              unitIndex: reviewBoundary + 1,
+              usedComponentIds: [...unitUsedComponents],
+              shownComponentIds: [...unitShownComponents],
+              unitTokens: unitTokensAccum,
+              valid: settlement.valid,
+              scoreRelDelta: econScoreRelDelta,
+            });
+            for (const cid of econSettle.demoted) {
+              recordProcess({ type: "context_tax_demoted", component: cid, lambda: econSettle.lambda, boundary: reviewBoundary + 1 });
+            }
+            if (evolutionPolicy) {
+              const mutatedLayerInvoked = evolutionPolicy.wasChangedComponentUsed([...unitUsedVersions.values()]);
+              const evalForPolicy = evaluationFor(settledReceipt as Record<string, unknown>);
+              const policyUpdate = evolutionPolicy.observeUnit({
+                sequence,
+                improved: evalForPolicy.improved,
+                comparable: evalForPolicy.comparable,
+                valid: settlement.valid,
+                unitErrors: unitToolErrorsAccum + (settlement.failed ? 1 : 0),
+                unitTokens: unitTokensAccum,
+                mutatedLayerInvoked,
+                mutatedMaterialExposed: evolutionPolicy.wasChangedComponentUsed([...unitShownMaterialVersions.values()]),
+                mutatedMaterialIndexed: evolutionPolicy.wasChangedComponentUsed([...unitIndexedMaterialVersions.values()]),
+                trialReverted: revertedLayersThisUnit.length > 0,
+                revertedLayers: revertedLayersThisUnit,
+              });
+              if (policyUpdate.settled) {
+                recordProcess({
+                  type: "evolution_policy_update",
+                  boundary: reviewBoundary + 1,
+                  reward: policyUpdate.reward,
+                  reason: policyUpdate.reason,
+                  layers: policyUpdate.layers,
+                  weights: policyUpdate.weights,
+                  mode: policyUpdate.mode,
+                });
+              }
+            }
+          }
+          if (orchestrationRolledBack) recomputeControls({ recordEvent: true });
+          if (toolRolledBack) syncExportTools();
+          if (settled) {
+            const settledControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
+            unitMetaByIndex.set(reviewBoundary + 1, { controls: settledControls, consults: Math.max(0, receiptConsults) });
+            unitMetaByUnit.set(system.continuity.snapshot().unitId, { controls: settledControls, consults: Math.max(0, receiptConsults) });
+            if (hadCleanLocalVerify && !validUnit && !duplicateReceipt) localOkOfficialFailedCount++;
+            unitHadCleanLocalVerify = false;
+          }
+          if (settled) system.control.onUnitSettle({
+            unitId: system.continuity.snapshot().unitId,
+            valid: settlement.valid,
+          });
         }
-        if (orchestrationRolledBack) recomputeControls({ recordEvent: true });
-        if (toolRolledBack) syncExportTools();
-        if (settled) {
-          const settledControls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
-          unitMetaByIndex.set(reviewBoundary + 1, { controls: settledControls, consults: Math.max(0, receiptConsults) });
-          unitMetaByUnit.set(system.continuity.snapshot().unitId, { controls: settledControls, consults: Math.max(0, receiptConsults) });
-          if (hadCleanLocalVerify && !validUnit && !duplicateReceipt) localOkOfficialFailedCount++;
-          unitHadCleanLocalVerify = false;
-        }
-        if (settled) system.control.onUnitSettle({
-          unitId: system.continuity.snapshot().unitId,
-          valid: settlement.valid,
-        });
         const episodeIndex = reviewBoundary + 1;
         episodes.append({ sequence: episodeIndex, inputSequence: lastTaskSequence, receiptSequence: sequence,
           input: JSON.stringify(lastTask).slice(0, 180), receipt: JSON.stringify(settledReceipt).slice(0, 240),
@@ -4450,9 +4519,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const receipt = event.receipt ?? event;
         const failed = settlement.failed;
         const contradicted = latestCheck?.sequence === sequence && latestCheck.status === "counterexample";
-        const settledTrial = system.trials.current();
-        if (settledTrial && settledTrial.status !== "trial") recordProcess({ type: "orchestration_trial", verdict: settledTrial.status,
-          kind: settledTrial.kind, name: settledTrial.name, version: settledTrial.version });
         const policy = reviewPolicy(orchestration && !isExecutablePolicy(orchestration.body) && !isWorkflowSource(orchestration.body) ? orchestration.body : "");
         const defaultEvo = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
         let scheduledRounds: number | undefined;
@@ -4482,7 +4548,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           reviews_since_last_improvement: reviewsSinceLastImprovement,
           consecutive_incomplete_reviews: consecutiveIncompleteReviews,
         };
-        const isInfraError = (receipt as { infra_error?: unknown }).infra_error === true;
         if (!settled) {
           recordProcess({ type: "orchestration_settle_skipped", status: settledStatus, reason: "receipt carries no verdict" });
         } else if (isInfraError) {
@@ -5195,7 +5260,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         name: "python_probe",
         label: "python_probe",
         executionMode: "sequential",
-        description: `Run a short read-only Python probe (<= 30s) in a real subprocess to verify candidate L1 tool logic, run small local benchmarks/checks, or inspect workspace behavior without modifying target files.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+        description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
         parameters: Type.Object({ code: Type.String() }),
         execute: async (_id: string, args: Record<string, any>) => {
           if (!isAdaptActive()) {
@@ -5212,7 +5277,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
       + "tool: def <name>(args) returning JSON (or role='library' for a reusable multi-function/class Python module exported to .harness_tools/<name>.py); optional test_args runs a real pre-publish verification call (for role='library': {code} or {fn, args?, kwargs?}); preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
       + "Optional pure=true marks a deterministic tool component whose results may be reused by execution identity; equivalence_key and reuse={input_version, seed, env_version, evaluator_version, scope} supply optional reuse-key metadata. "
-      + "memory: <=2000 chars; check:tool:<name> returns a verdict ('supported'|'counterexample'|'unknown', common synonyms accepted, plus 'witness'). "
+      + "memory: <=2000 chars; check:tool:<name> receives {task, receipt, sequence, body, summary, memory} and returns {\"status\":\"supported\"|\"counterexample\"|\"unknown\",\"witness\":\"...\"} (common synonyms accepted). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
       + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
@@ -5933,12 +5998,21 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         proposals: activeProposals(briefProposals).map(item => `${item.id}:${item.status}`),
       });
     }
+    const derivedCacheIndex = renderDerivedCacheIndex(harnessCacheDir);
+    if (derivedCacheIndex.refs.length > 0) {
+      const exposedKey = `${syncedSequence}:${derivedCacheIndex.refs.join(",")}`;
+      if (exposedKey !== lastCacheExposedKey) {
+        lastCacheExposedKey = exposedKey;
+        recordProcess({ type: "cache_exposed", refs: derivedCacheIndex.refs, count: derivedCacheIndex.refs.length });
+      }
+    }
     const continuityBlock = continuityMode === "rolling_summary"
       ? rollingSummary.render(continuityMaxChars)
       : [
           backgroundJobsBlock,
           sharedStateBlock,
           experimentStateBlock,
+          derivedCacheIndex.text,
           workflowPlanBlock,
           episodes.render(),
           system.continuity.render(stateCap),

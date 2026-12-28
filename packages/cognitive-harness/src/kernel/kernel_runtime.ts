@@ -380,7 +380,13 @@ export function createSelfEvolutionSystem(options: {
               coverage: { evidenceRefs: [], complete: false } });
             continue;
           }
-          const result = await invoke(tool, args, requestId);
+          const checkArgs = {
+            ...args,
+            body: memory.body,
+            summary: memory.summary,
+            memory: { name: memory.name, version: memory.version, body: memory.body, summary: memory.summary, status: memory.status },
+          };
+          const result = await invoke(tool, checkArgs, requestId);
           const ref = `events.jsonl#${result.event.seq}`;
           evidenceRefs.push(ref);
           // Only an explicit conclusion from the checker counts, under whatever spelling it used

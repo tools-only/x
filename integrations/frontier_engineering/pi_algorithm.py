@@ -2632,6 +2632,9 @@ class CognitivePiAlgorithm(Algorithm):
                 progress_tools=frozenset({"submit_candidate", "stop_search", "edit", "write", "bash", "python", "codemode"}),
             )
 
+            consecutive_infra_errors = 0
+            max_consec_provider_err = int(options.get("max_consecutive_provider_errors", 5) or 0)
+
             for iteration in range(1, iterations + 1):
                 wall_remaining = wall_limit - (time.monotonic() - started)
                 if math.isfinite(wall_limit) and wall_limit > 120.0 and wall_remaining <= WALL_SETTLE_GRACE_S:
@@ -2869,6 +2872,7 @@ class CognitivePiAlgorithm(Algorithm):
                             "final": False, "iteration": iteration,
                         }, iteration=iteration)
                         pending_receipt = None
+                        consecutive_infra_errors = 0
                         apply_controls(dup_sync)
                         if dup_sync.get("adapt_due") and not tracker.stop_reason:
                             complete_adapt(dup_sync)
@@ -2879,6 +2883,7 @@ class CognitivePiAlgorithm(Algorithm):
                         if infra_err and not no_sub_diag:
                             no_sub_diag = infra_detail
                         if infra_err:
+                            consecutive_infra_errors += 1
                             no_sub_entry = tracker.note_infra_error(
                                 iteration, no_sub_summary, no_sub_diag, parent_selection=parent
                             )
@@ -2891,6 +2896,7 @@ class CognitivePiAlgorithm(Algorithm):
                                 "run_complete": False, "final": False, "iteration": iteration,
                             }
                         else:
+                            consecutive_infra_errors = 0
                             no_sub_entry = tracker.note_no_submission(
                                 iteration, no_sub_summary, no_sub_diag, parent_selection=parent
                             )
@@ -2905,9 +2911,24 @@ class CognitivePiAlgorithm(Algorithm):
                             none_payload["diagnostic"] = no_sub_diag
                         none_sync = emit_receipt(none_payload, iteration=iteration)
                         apply_controls(none_sync)
+                        if infra_err and not tracker.stop_reason:
+                            if max_consec_provider_err > 0 and consecutive_infra_errors >= max_consec_provider_err:
+                                tracker.finish(
+                                    "provider_error_circuit_open",
+                                    f"consecutive_infra_errors={consecutive_infra_errors}; detail={infra_detail}",
+                                    completed=False,
+                                )
+                            elif bool(getattr(proxy, "circuit_open", False)):
+                                cooldown_until = float(getattr(proxy, "_circuit_open_until", 0.0) or 0.0)
+                                wait_s = max(0.0, cooldown_until - time.monotonic())
+                                wait_cap = min(60.0, max(0.0, wall_limit - (time.monotonic() - started)))
+                                wait_s = min(wait_s, wait_cap)
+                                if wait_s > 0:
+                                    time.sleep(wait_s + 0.5)
                         if none_sync.get("adapt_due") and not tracker.stop_reason:
                             complete_adapt(none_sync)
                 else:
+                    consecutive_infra_errors = 0
                     current_sha = _sha256_text(action["code"])
                     candidate_path = candidates_dir / f"candidate_{iteration:03d}{initial.suffix}"
                     candidate_path.write_text(action["code"], encoding="utf-8")
