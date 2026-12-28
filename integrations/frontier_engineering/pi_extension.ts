@@ -51,7 +51,7 @@ export type FrontierPiConfig = {
   max_job_wall_seconds?: number | null;
   max_job_wait_seconds?: number | null;
   block_long_sleep_seconds?: number | null;
-  evolution_arm:
+  evolution_arm?:
     | "full"
     | "fixed"
     | "pure_reason"
@@ -255,8 +255,12 @@ export class FrontierPiAdapter implements DomainAdapter {
     return paths;
   }
   describe() {
+    const arm = this.config.evolution_arm || "pure_meta";
+    const defaultEvolution = arm === "pure_meta"
+      ? { mode: "on_events" as const, onEvents: [] as string[], maxRounds: 6 }
+      : { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 };
     return { taskPrompt: this.config.task_prompt, nativeTools: [{ name: "submit_candidate" }], unitName: "candidate", budgets: {},
-      defaultEvolution: { mode: "on_events" as const, onEvents: [...DEFAULT_ON_EVENTS], minNoProgressStreak: 2, noProgressCooldown: 2, noGainBackoffAfter: 2, noGainCooldownUnits: 3, milestoneEveryN: 4, strategyEveryN: 8, maxRounds: 6 },
+      defaultEvolution,
       wiredControlKeys: ["parentSelection", "phase", "verifyBeforeSubmit", "precheckTools", "allowConsult", "unitTurnBudget", "factPriorityOrder"] };
   }
   /** The receipt may arrive as a top-level public event (pi_algorithm emits
@@ -542,7 +546,14 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     cacheDir: resolve(config.workspace_root, ".harness_cache"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for raw ledger/storage: ctx.state()/official_ledger()/local_ledger()/log_experiment()/solutions()/diff_solutions()/extract_symbol()/run_bench()/profile()/cache_put/get/list()/task_state()/proposals()/note_need() (HARNESS_CACHE_DIR persists across parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: (() => {
+      const arm = config.evolution_arm || "pure_meta";
+      const starterPack = config.starter_pack ?? !(arm === "static_matched" || arm === "pure_reason" || arm === "fixed" || arm === "pure_meta");
+      const envVars = "Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).";
+      return starterPack
+        ? `Use \`import harness_ctx as ctx\` (on PYTHONPATH) for raw ledger/storage: ctx.state()/official_ledger()/local_ledger()/log_experiment()/solutions()/diff_solutions()/extract_symbol()/run_bench()/profile()/cache_put/get/list()/task_state()/proposals()/note_need() (HARNESS_CACHE_DIR persists across parent switches). ${envVars}`
+        : `Use \`import harness_ctx as ctx\` (on PYTHONPATH) for raw objective data and storage primitives: ctx.state()/official_ledger()/local_ledger()/run_health()/solutions()/read_solution()/cache_put/get/list() (HARNESS_CACHE_DIR persists across parent switches). ${envVars}`;
+    })(),
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
@@ -569,7 +580,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
   // Pi's extension loader hands the runner's own ExtensionAPI object to every
   // extension, so wrapping installPiHost's `pi` would miss the command
   // handler; register the bridge directly on the real API instead.
-  const arm = config.evolution_arm;
+  const arm = config.evolution_arm || "pure_meta";
   const legacyFixed = arm === "fixed";
   const isPureReason = arm === "pure_reason";
   const isStaticMatched = arm === "static_matched";

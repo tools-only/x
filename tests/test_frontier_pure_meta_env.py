@@ -129,3 +129,32 @@ def test_pure_meta_env_and_help_hide_starter_pack_helpers(tmp_path: Path, monkey
     full_help = harness_ctx.help()
     assert "ctx.branches(" in full_help
     assert "ctx.diff_solutions(" in full_help
+
+
+def test_frontier_defaults_to_pure_meta_and_keeps_explicit_full(tmp_path: Path) -> None:
+    assert pi_algorithm.DEFAULTS["evolution_arm"] == "pure_meta"
+    assert pi_algorithm.DEFAULTS["max_keep_draft_without_improvement"] == 0
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "solver.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    tracker = FrontierEvalTracker(tmp_path, paired_evaluation=False, initial_artifact=target)
+    assert tracker.evolution_arm == "pure_meta"
+
+    algo_default = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo_default.cfg = type("Cfg", (), {"algorithm": {}, "llm": type("L", (), {"model": "m"})()})()
+    env_default = algo_default._build_runtime_env(
+        workspace=ws, target_name="solver.py", task_files=ws / "task_files",
+        archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
+        staged_files=[], tracker=tracker, history_row=None, iteration=1,
+    )
+    assert env_default["HARNESS_STARTER_PACK"] == "0"
+
+    algo_full = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo_full.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "full"}, "llm": type("L", (), {"model": "m"})()})()
+    env_full = algo_full._build_runtime_env(
+        workspace=ws, target_name="solver.py", task_files=ws / "task_files",
+        archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
+        staged_files=[], tracker=tracker, history_row=None, iteration=1,
+    )
+    assert env_full["HARNESS_STARTER_PACK"] == "1"

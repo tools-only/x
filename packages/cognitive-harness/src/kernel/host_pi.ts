@@ -356,6 +356,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       : {}),
   };
   const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
+  const starterPackEnabled = options.starterPack === true;
   let runToolForKernel: ((item: Component, args: unknown) => Promise<unknown>) | undefined;
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
@@ -367,7 +368,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
     advisoryTrials: options.advisoryTrials === true || !verifiedOutcome(), trialWindow: options.trialWindow,
     failFastOnError: options.failFastOnError === true,
-    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.starterPack === false ? false : options.seedMethodSkill,
+    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.starterPack === false ? false : (options.seedMethodSkill ?? starterPackEnabled),
     runTool: async (item, args) => {
       if (!runToolForKernel) throw Error("tool runner unavailable");
       return await runToolForKernel(item, args);
@@ -454,7 +455,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const continuityMode = options.continuityMode ?? "structured";
   const continuityMaxChars = Math.max(64, Math.floor(options.continuityMaxChars ?? 8192));
   const consistencyMode = options.consistencyMode ?? "full";
-  const evolutionPolicyMode = options.evolutionPolicyMode ?? (options.evolutionEnabled ? "mwle" : "none");
+  const evolutionPolicyMode = options.evolutionPolicyMode ?? "none";
   const rollingSummary = new RollingSummaryStore(resolve(root, "rolling-summary.json"), continuityMaxChars);
   const evolutionPolicy = evolutionPolicyMode === "mwle" && options.evolutionEnabled
     ? new EvolutionPolicyStore(resolve(root, "evolution-policy-state.json"), {
@@ -6236,7 +6237,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (role && change.kind !== "tool") parts.push(`role=${role}`);
       return `${change.kind}/${change.name}@v${change.version}[${parts.join(", ")}]${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`;
     };
-    const adaptHandoff = options.starterPack !== false && latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
+    const adaptHandoff = starterPackEnabled && latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
       ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
         latestAdapt.note ? `note=${latestAdapt.note.slice(0, 240)}` : "",
         ...adaptChanges.map(handoffChangeLabel),
@@ -6318,7 +6319,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const suppressBrief = options.starterPack === false || continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
+    const suppressBrief = !starterPackEnabled || continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
     const briefState = decisionSnapshot.state;
     const briefProposals = decisionSnapshot.proposals;
     const briefSignals = decisionSnapshot.signals;

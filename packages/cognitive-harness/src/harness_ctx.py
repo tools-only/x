@@ -1920,7 +1920,7 @@ def cache_summary() -> dict[str, Any]:
 
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
-    if os.environ.get("HARNESS_STARTER_PACK", "1") == "0":
+    if os.environ.get("HARNESS_STARTER_PACK", "0").strip() != "1":
         return (
             "harness_ctx (raw objective data and storage primitives):\n"
             "  ctx.state() -> dict  # live host read-only snapshot\n"

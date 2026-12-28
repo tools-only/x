@@ -1423,7 +1423,7 @@ class FrontierEvalTracker:
         calibration_mode: bool = False,
         initial_artifact: Path | str | None = None,
         model: str | None = None,
-        evolution_arm: str = "full",
+        evolution_arm: str = "pure_meta",
         iterations: int | None = None,
         run_meta: Mapping[str, Any] | None = None,
     ) -> None:

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -220,4 +220,50 @@ test("Phase 2: programmable beforeSubmit(candidate, ctx) receives real candidate
   const toolUses = events.filter(e => e.kind === "bound_use" && e.payload?.via === "workflow_before_submit" && e.payload?.component?.kind === "tool");
   assert.equal(toolUses.length, 2);
   assert.ok(toolUses.every(e => e.payload.invoked === true && e.payload.invocation_mode === "automatic" && e.payload.intervened === false));
+});
+
+test("Phase 2 default path: installPiHost and FrontierPiAdapter default to pure_meta without explicit flags", async () => {
+  const { FrontierPiAdapter, buildWorkspacePolicy } = await import("../integrations/frontier_engineering/pi_extension.ts");
+  const root = mkdtempSync(join(tmpdir(), "pure-meta-default-"));
+  const cfg = {
+    root,
+    workspace_root: root,
+    output_dir: root,
+    task_files: join(root, "task_files"),
+    archive: join(root, "archive"),
+    harness_tools: join(root, "tools"),
+    state_file: join(root, "state.json"),
+    target_name: "solver.py",
+    task_prompt: "solve",
+    export_tools_dir: join(root, "export"),
+    max_turns_per_iteration: 10,
+  };
+  const desc = new FrontierPiAdapter(cfg as any).describe();
+  assert.deepEqual(desc.defaultEvolution.onEvents, []);
+  const policy = buildWorkspacePolicy(cfg as any);
+  assert.doesNotMatch(policy.runtimeEnvHint ?? "", /log_experiment|diff_solutions|plateau_view|run_bench|note_need/);
+  assert.match(policy.runtimeEnvHint ?? "", /official_ledger\(\)/);
+
+  const hooks = new Map<string, any>();
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  writeFileSync(join(root, "evolution-latest.json"), JSON.stringify({ sequence: 1, decision: "no_change", note: "should stay hidden" }));
+  installPiHost({ registerTool: t => tools.set(t.name, t), on: (n, f) => hooks.set(n, f), registerCommand: (n, c) => commands.set(n, c) } as any, {
+    root,
+    adapter: {
+      domainId: "p2_default_test",
+      describe: () => ({ taskPrompt: "opt", nativeTools: [{ name: "submit" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: raw?.iteration ?? 1, actor: "system", kind: "input", payload: { goalSummary: "opt", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: raw?.iteration ?? 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: true } }],
+      closeUnit: (raw: any) => ({ unitId: raw?.iteration ?? 1, valid: true, done: false, failures: 0, provenance: "evaluator", summary: "ok" }),
+    },
+    reviewPrompt: "review",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    submission: { name: "submit", detailsKey: "ans" },
+    queryMarker: "## Query",
+  });
+  assert.equal(existsSync(join(root, "evolution-policy-state.json")), false, "default installPiHost must not enable MWLE");
+  const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.doesNotMatch(prompt, /Latest ADAPT handoff/, "default installPiHost must keep starterPack=false");
 });

@@ -240,7 +240,7 @@ test("Host suppresses Decision Brief under rolling_summary and disables GCCP und
     const { api, tools, commands, hooks } = makeFakePi();
     installPiHost(api, {
       root, adapter: makeAdapter(), reviewPrompt: "review",
-      prime: [true, true, true, true], evolutionEnabled: true,
+      prime: [true, true, true, true], evolutionEnabled: true, starterPack: true,
       submission: { name: "submit", detailsKey: "ans" }, queryMarker: "## Query",
       continuityMode: opts.continuityMode,
       consistencyMode: opts.consistencyMode,

@@ -278,7 +278,13 @@ $$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\
   - 纯净 Arm B（`pure_meta`）与 `starter_pack` 隔离：`ablation_presets.ts`（新增 `pure_meta` / alias `arm_b`）、`host_pi.ts`（`starterPack: false` 禁用 `method_loop`、抑制 `Decision Brief` 与 `adaptHandoff`）、`pi_adapt_prompt_pure_meta.md`（中性无 L1–L5/MWLE 隔离审视 prompt）、`pi_extension.ts`（`pure_meta` 移除启发式触发默认）、`pi_algorithm.py`（`pure_meta` 默认 `starter_pack=False`、`max_keep_draft_without_improvement=0`、导出 `HARNESS_STARTER_PACK`）、`harness_ctx.py`（`HARNESS_STARTER_PACK=0` 时 `help()` 仅暴露原始数据与存储原语）。
   - 真实提交路径可编程编排：`layered_orchestration_worker.ts`、`workflow_runtime.ts`、`kernel_runtime.ts`、`host_pi.ts` 新增可选 `beforeSubmit(candidate, ctx)` 工作流入口（接收真实 `{ code, sha256, target_sha256, unit_executions }`，可组合 `runTool` / `runAgent` / `evolve`，无硬编码交叉检验）。
   - 测试：`tests/kernel_phase2_pure_meta_and_hooks.test.ts`（新增 5 项）、`tests/test_frontier_pure_meta_env.py`（新增 1 项）、`tests/kernel_host_pi_codeact.test.ts`、`tests/kernel_evolution_policy_and_economics.test.ts`。
-- **已运行本地验证**：
+  - **默认值切换（Phase 2 默认路径收口，未提交）**：
+    - `ablation_presets.ts`：`normalizeAblationArm(undefined|"")` 默认由 `"full"` 切换为 `"pure_meta"`；为所有显式旧实验臂（`"full"`、`"mwle_frozen"`、`"unified_no_policy"`、`"no_consistency"`、`"l1_l3"`、`"no_auto_binding"`、`"periodic_adaptation"`、`"rolling_summary"`）显式声明 `starterPack: true` 以保持历史对照可复现。
+    - `host_pi.ts`：`evolutionPolicyMode` 默认由 `"mwle"` 切换为 `"none"`；`starterPack` 默认由 `true` 切换为 `false`（关闭未显式启用的 `method_loop`、`adaptHandoff` 与 `Decision Brief`）。
+    - `harness_ctx.py`：`help()` 默认改为仅暴露原始客观数据与存储原语（仅在 `HARNESS_STARTER_PACK=1` 时展示 Starter Pack 派生帮助）。
+    - Frontier（`pi_algorithm.py`、`eval_state.py`、`pi_extension.ts`）：`DEFAULTS["evolution_arm"]` 由 `"full"` 切换为 `"pure_meta"`，`DEFAULTS["max_keep_draft_without_improvement"]` 由 `3` 切换为 `0`，`eval_state.py` `evolution_arm` 默认切换为 `"pure_meta"`；`FrontierPiAdapter.describe()`、`buildWorkspacePolicy()`（`runtimeEnvHint`）与 `installFrontierPi()` 在省略 `evolution_arm` 时默认走 `pure_meta`（`HARNESS_STARTER_PACK=0`、中性无启发式触发）；显式传 `evolution_arm="full"` 仍自动解析 `starter_pack=True` 与旧启发式路径。
+    - CL-Bench（`qwen_cognitive/system.py`、`extension.ts`）：新增 `pure_meta`/`arm_b` 别名并默认归一化为 `"pure_meta"`；`evolutionPolicyMode` 默认切换为 `"none"`，`starterPack` 接线并默认 `false`，`HARNESS_STARTER_PACK` 按实验臂默认导出 `"0"`/`"1"`，`disableHeuristicSchedule` 时避免回退到 `onEventsDefault`；显式 `CLBENCH_ABLATION_ARM=full` 保持旧 MWLE 与启发式触发对照。
+- **已运行本地验证**（Phase 2 基线 `ce488b0`）：
   - Node 10 文件集合（含新增 `kernel_phase2_pure_meta_and_hooks`）：合并初跑与 2 项测试断言修正后复跑 **151/151 通过**（`task-379` 149/151；`task-393` `kernel_evolution_policy_and_economics` 22/22；复跑 `kernel_phase2_pure_meta_and_hooks` 5/5）。
   - Python（`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`、`tests/test_harness_ctx_cache.py`、`tests/test_frontier_pi_recovery.py`）：**58 passed**（17 个既有 Windows GBK warning，49.25s）。
   - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。

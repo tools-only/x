@@ -53,7 +53,7 @@ def _remaining_turn_budget(wall_limit: float, started: float, *, now: float | No
 
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
-    "evolution_arm": "full",
+    "evolution_arm": "pure_meta",
     "review_mode": "unified",
     "max_turns_per_iteration": 25,
     "isolation_mode": "container",
@@ -67,7 +67,7 @@ DEFAULTS: dict[str, Any] = {
     "max_consecutive_duplicates": 2,
     "max_identical_tool_repeats": 4,
     "plateau_switch_after": 0,
-    "max_keep_draft_without_improvement": 3,
+    "max_keep_draft_without_improvement": 0,
     "emit_derived_ledger_views": False,
     "starter_pack": None,
     "allow_agent_stop": False,
@@ -1174,7 +1174,7 @@ class CognitivePiAlgorithm(Algorithm):
         if host_root:
             env["FRONTIER_ENGINEERING_ROOT"] = host_root
         raw_sp = self.cfg.algorithm.get("starter_pack")
-        arm_name = str(self.cfg.algorithm.get("evolution_arm") or "full")
+        arm_name = str(self.cfg.algorithm.get("evolution_arm") or DEFAULTS["evolution_arm"])
         starter_pack_enabled = (arm_name != "pure_meta") if raw_sp is None else bool(raw_sp)
         env["HARNESS_STARTER_PACK"] = "1" if starter_pack_enabled else "0"
         return env
