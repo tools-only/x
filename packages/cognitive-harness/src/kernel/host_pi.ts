@@ -375,6 +375,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const reviewContinuationPath = resolve(root, "review-continuation.json");
   const taskStatePath = resolve(root, "task-state.json");
   const proposalsPath = resolve(root, "proposals.jsonl");
+  process.env.HARNESS_TASK_STATE_FILE = taskStatePath;
+  process.env.HARNESS_PROPOSALS_FILE = proposalsPath;
   const readTaskStateSafe = () => readTaskState(taskStatePath);
   const readProposalsSafe = () => readProposals(proposalsPath);
   const currentUnitNumber = () => Number(system.continuity.snapshot().unitId ?? 0) || undefined;
@@ -924,6 +926,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           HARNESS_ACTOR: "adapt",
           HARNESS_CACHE_DIR: harnessCacheDir,
           HARNESS_CACHE_EVENT_LOG: cacheEventLogPath,
+          HARNESS_TASK_STATE_FILE: taskStatePath,
+          HARNESS_PROPOSALS_FILE: proposalsPath,
         },
       });
       let tampered = false;
@@ -1239,7 +1243,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       `task_files=./task_files (RO, ${taskFiles} authorized public files${taskListing}); archive=./.archive (RO, ${archiveFiles} evaluated candidates)`,
       `harness_tools=./.harness_tools (RO, ${harnessTools} live L1 tools importable in bash/python)`,
       ...(exportToolsDir ? ["codeact_ctx=import harness_ctx as ctx (state/ledger/log_experiment/note_need/branches/plateau_view/cache_*; persistent rewrites in ./work/)"] : []),
-      ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body via await tools.<name>(args); nested calls exempt from unit turn cap)"] : []),
+      ...(workspacePolicy.codemodeActive ? ["codemode=active (JS async body: pass object args e.g. await tools.bash({command: \"...\"}), tool results are already objects/strings — do NOT JSON.parse(await tools.bash(...)); nested calls exempt from unit turn cap)"] : []),
       ...(jobManager ? [`async_jobs=start_job/wait_job(<=${jobManager.maxWaitSeconds}s)/get_job/cancel_job (max_concurrent=${jobManager.maxConcurrentJobs}; logs readable via read_folded_output(ref); auto-canceled on ${options.submission.name})`] : []),
       ...(foldedArtifactByKey.size > 0 ? [`folded_outputs=${foldedArtifactByKey.size} archived (call read_folded_output(ref, offset?, max_chars?) to recover)`] : []),
     ].join("\n");
@@ -2318,7 +2322,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const merged = mergeTaskState(readTaskStateSafe(), accepted, actor, currentUnitNumber());
     if (acceptedFields.length > 0) writeTaskState(taskStatePath, merged);
     recordStateUpdate(actor, acceptedFields, ignoredFields, opts.evidence_refs ?? []);
-    return { state: merged, accepted_fields: acceptedFields, ignored_fields: ignoredFields };
+    const ownerHint = actor === "adapt"
+      ? "ADAPT owns bottlenecks, tried, observations (propose experiments via finish_evolution)"
+      : "TASK owns hypothesis, next_step, working_set, active_proposal, stale_after_unit";
+    return {
+      state: merged,
+      accepted_fields: acceptedFields,
+      ignored_fields: ignoredFields,
+      ...(ignoredFields.length > 0 ? { note: `ignored non-${actor}-owned field(s): ${ignoredFields.join(", ")}; ${ownerHint}` } : {}),
+    };
   };
   const createProposalFromAdapt = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
     if (!exp) return undefined;
@@ -5650,7 +5662,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     name: "update_task_state",
     label: "update_task_state",
     executionMode: "sequential",
-    description: "Update TASK-owned shared task state (hypothesis, next_step, working_set, active_proposal, stale_after_unit). ADAPT-owned bottlenecks/observations belong to ADAPT and are ignored here. Keep updates short, evidence-linked, and explicit about what changed; evidence_refs optionally cite seq:/action:/proposal: refs.",
+    description: "Update owner-layered shared task state. During TASK: only TASK-owned fields (hypothesis, next_step, working_set, active_proposal, stale_after_unit) are accepted. During ADAPT: only ADAPT-owned fields (bottlenecks, tried, observations) are accepted — TASK-owned fields are ignored (propose experiments via finish_evolution(next_experiment)). Keep updates short and evidence-linked via evidence_refs.",
     parameters: Type.Object({
       hypothesis: Type.Optional(Type.String()),
       next_step: Type.Optional(Type.String()),

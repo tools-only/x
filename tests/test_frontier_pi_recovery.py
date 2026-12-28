@@ -1509,6 +1509,30 @@ def test_run_sync_consecutive_infra_errors_abort_with_circuit_open(tmp_path, mon
     assert len(infra_rows) == 2
 
 
+def test_prompt_text_includes_codeact_facts_and_codemode_contract(tmp_path):
+    algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
+    tracker = types.SimpleNamespace(
+        status=lambda: {"best_score": 90.0, "no_progress_streak": 0, "evaluated": 1, "plateau_active": False},
+        best_metrics={},
+    )
+    prompt = algo._prompt_text(
+        "Solve task",
+        "solver.py",
+        tracker,
+        {"requested": "best", "applied": "best"},
+        None,
+        1,
+        10,
+        staged_files=[],
+        codemode_active=True,
+    )
+    assert "codeact=ctx.solutions()" in prompt
+    assert "ctx.task_state()" in prompt
+    assert "ctx.proposals()" in prompt
+    assert "do NOT `JSON.parse` tool results" in prompt
+    assert "await tools.bash({command:" in prompt
+
+
 def test_dir2_evaluate_classifies_timeout_vs_evaluator_error(tmp_path):
     algo = pi_algorithm.CognitivePiAlgorithm.__new__(pi_algorithm.CognitivePiAlgorithm)
     algo._eval_timeout_seconds = lambda: 100.0

@@ -1130,6 +1130,7 @@ class CognitivePiAlgorithm(Algorithm):
             "FRONTIER_LAST_DECISION": "" if not eval_summary or not eval_summary.get("decision") else str(eval_summary.get("decision")),
             "FRONTIER_LAST_EVAL_JSON": json.dumps(eval_summary or {}, ensure_ascii=False, default=str)[:4000],
             "HARNESS_WORKSPACE": str(ws_resolved),
+            "HARNESS_TARGET_FILE": str(target_path.resolve()),
             "HARNESS_STATE_FILE": str(state_file.resolve()),
             "HARNESS_LEDGER_FILE": str(ledger_file),
             "HARNESS_BRANCHES_DIR": str(branches_dir),
@@ -1954,10 +1955,11 @@ class CognitivePiAlgorithm(Algorithm):
             "Only workspace and ./task_files/ are accessible."
         )
         batch_hint = (
-            "Use `codemode` to batch tool calls, then call `submit_candidate` separately."
+            "Use `codemode` to batch read/bash/job tool calls in JS async code — pass object args (e.g. `await tools.bash({command: '...'})`) and do NOT `JSON.parse` tool results (already objects/strings), e.g. `const [a, b] = await Promise.all([tools.read({path: 'work/a.py'}), tools.bash({command: 'ls work'})]); return {a, b};`; then call `submit_candidate` separately."
             if codemode_active else
             "Batch related checks/benchmarks in one script."
         )
+        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.log_experiment(...), ctx.cache_put/get/list(...), ctx.task_state(), ctx.proposals(), ctx.note_need(summary, scope='engineering')")
         eval_summary = self._compact_eval_summary(history_row)
         ledger_lines = self._format_official_ledger(history_rows, limit=3)
         parts = [
@@ -2000,10 +2002,9 @@ class CognitivePiAlgorithm(Algorithm):
                     pb_chars += len(piece)
                 compact_prev["public_breakdown"] = pb_compact
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
-        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.cache_key/cache_put/cache_get/cache_list/cache_delete, ctx.note_need(summary, scope='engineering')")
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx`; use the codeact APIs in Facts for history analysis, benchmarking and profiling; call `ctx.note_need(summary, scope='engineering')` to request a reusable task-solving tool or local verifier. "
+            "CodeAct state: `import harness_ctx as ctx` (e.g. `ctx.run_bench('work/bench.py', repeats=3)`, `ctx.log_experiment(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to request a reusable task-solving tool or local verifier. "
             "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             "Keep multi-step rewrites in `./work/<branch>.py` so failed attempts survive parent switches. "
             f"{batch_hint} call submit_candidate once before budget runs out."

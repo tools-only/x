@@ -567,7 +567,7 @@ test("ADAPT stays alive after orchestration publication, unsubmitted turns prese
   });
   const beforeStart = hooks.get("before_agent_start");
   const startPrompt = await beforeStart({ systemPrompt: "BASE" }, { model: { id: "m", provider: "p" }, thinkingLevel: "off" });
-  assert.match(startPrompt.systemPrompt, /codemode=active \(JS async body via await tools\.<name>\(args\)/);
+  assert.match(startPrompt.systemPrompt, /codemode=active \(JS async body: pass object args e\.g\. await tools\.bash\(\{command: "\.\.\."\}\)/);
 
   // Publish an executable L5 policy with evolution: { everyNUnits: 0 } (controls-only use case).
   const policyBody = [
@@ -4981,5 +4981,65 @@ test("Option A end-to-end: ADAPT python_probe writes cache, TASK sees [Derived C
       distinct_hit_keys: 1,
       unreferenced_entries: 0,
     });
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("host exposes HARNESS_TASK_STATE_FILE/HARNESS_PROPOSALS_FILE and explains ignored fields on ADAPT update_task_state", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-state-owner-note-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const tools = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let activeTools = ["read", "submit_candidate", "reflect_component", "update_task_state"];
+  const pi: any = {
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    on: (name: string, fn: any) => hooks.set(name, fn),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => { activeTools = [...next]; },
+  };
+  installPiHost(pi, {
+    root,
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId: 1, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }),
+    },
+    reviewPrompt: "ADAPT review",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    reviewMode: "unified",
+    submission: { name: "submit_candidate", detailsKey: "candidate" },
+    queryMarker: "## Current task query",
+    workspacePolicy: { workspaceRoot, codemodeActive: true, enableWorkTool: false, enablePythonTool: false },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+  });
+  try {
+    assert.equal(process.env.HARNESS_TASK_STATE_FILE, join(root, "task-state.json"));
+    assert.equal(process.env.HARNESS_PROPOSALS_FILE, join(root, "proposals.jsonl"));
+
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const start = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+    assert.match(start.systemPrompt, /do NOT JSON\.parse\(await tools\.bash/);
+
+    const sub1 = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub1.details.action_id, status: "executed", valid: true, score: 1, improved: false, episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    const upd = await tools.get("update_task_state").execute("u1", {
+      hypothesis: "should be ignored",
+      observations: ["observed bottleneck"],
+    });
+    const payload = JSON.parse(upd.content[0].text);
+    assert.deepEqual(payload.accepted_fields, ["observations"]);
+    assert.deepEqual(payload.ignored_fields, ["hypothesis"]);
+    assert.match(String(payload.note ?? ""), /ignored non-adapt-owned field\(s\): hypothesis/);
+    assert.match(String(payload.note ?? ""), /bottlenecks, tried, observations/);
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "done" }));
   } finally { hooks.get("session_shutdown")?.(); }
 });

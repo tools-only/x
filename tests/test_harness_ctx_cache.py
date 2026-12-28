@@ -315,3 +315,31 @@ def test_cache_put_and_get_record_actor_telemetry(tmp_path, monkeypatch):
     assert events[2]["op"] == "get" and events[2]["actor"] == "task" and events[2]["hit"] is False and events[2].get("expired") is None
     assert events[3]["op"] == "put" and events[3]["ns"] == "trials"
     assert events[4]["op"] == "get" and events[4]["hit"] is False and events[4]["expired"] is True
+
+
+def test_task_state_and_proposals_read_only_helpers(tmp_path, monkeypatch):
+    import json
+
+    ctx = _load_ctx()
+    ts_path = tmp_path / "task-state.json"
+    prop_path = tmp_path / "proposals.jsonl"
+    monkeypatch.setenv("HARNESS_TASK_STATE_FILE", str(ts_path))
+    monkeypatch.setenv("HARNESS_PROPOSALS_FILE", str(prop_path))
+
+    assert ctx.task_state() == {}
+    assert ctx.proposals() == []
+
+    ts_path.write_text(json.dumps({"task": {"hypothesis": "h1"}, "adapt": {"bottlenecks": []}}), encoding="utf-8")
+    assert ctx.task_state()["task"]["hypothesis"] == "h1"
+
+    prop_path.write_text("\n".join([
+        json.dumps({"id": "prop@2", "status": "proposed", "hypothesis": "first"}),
+        json.dumps({"id": "prop@2", "status": "evaluated", "hypothesis": "first"}),
+        json.dumps({"id": "prop@4", "status": "proposed", "hypothesis": "second"}),
+        json.dumps({"id": "prop@6", "status": "deferred", "hypothesis": "third"}),
+    ]) + "\n", encoding="utf-8")
+    all_props = ctx.proposals()
+    assert [p["id"] for p in all_props] == ["prop@2", "prop@4", "prop@6"]
+    assert all_props[0]["status"] == "evaluated"
+    active_props = ctx.proposals(active_only=True)
+    assert [p["id"] for p in active_props] == ["prop@4", "prop@6"]

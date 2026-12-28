@@ -115,6 +115,52 @@ def state() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def task_state() -> dict[str, Any]:
+    """Read the host-maintained owner-layered shared task state (read-only)."""
+    raw = os.environ.get("HARNESS_TASK_STATE_FILE") or ""
+    if not raw.strip():
+        return {}
+    path = Path(raw.strip())
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def proposals(*, active_only: bool = False) -> list[dict[str, Any]]:
+    """Read latest proposal record per id from HARNESS_PROPOSALS_FILE (read-only)."""
+    raw = os.environ.get("HARNESS_PROPOSALS_FILE") or ""
+    if not raw.strip():
+        return []
+    path = Path(raw.strip())
+    if not path.is_file():
+        return []
+    latest: dict[str, dict[str, Any]] = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            pid = rec.get("id")
+            if isinstance(pid, str) and pid:
+                latest[pid] = rec
+    except OSError:
+        return []
+    rows = list(latest.values())
+    if active_only:
+        rows = [r for r in rows if r.get("status") in {"proposed", "deferred", "accepted"}]
+    return rows
+
+
 def official_ledger(limit: int | None = None) -> list[dict[str, Any]]:
     """Return official evaluation rows from the read-only state snapshot."""
     snap = state()
@@ -1392,7 +1438,7 @@ def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
             artifact = None
     if artifact is None:
         try:
-            artifact = os.environ.get("HARNESS_TARGET_FILE") or None
+            artifact = os.environ.get("HARNESS_TARGET_FILE") or os.environ.get("FRONTIER_TARGET_FILE") or None
         except Exception:  # noqa: BLE001
             artifact = None
     if artifact is None and branch:
@@ -1877,6 +1923,8 @@ def help() -> str:  # noqa: A001 - intentional public helper name
     return (
         "harness_ctx (CodeAct state helper; official=RO, local=append-only):\n"
         "  ctx.state() -> dict  # live host read-only snapshot\n"
+        "  ctx.task_state() -> dict  # owner-layered shared TASK/ADAPT state (RO)\n"
+        "  ctx.proposals(active_only=False) -> list[dict]  # latest ADAPT proposal states (RO)\n"
         "  ctx.official_ledger(limit=None) -> list[dict]  # source='official'\n"
         "  ctx.local_ledger(limit=None, branch=None, verdict=None, lever_class=None)\n"
         "  ctx.ledger(limit=None, source=None, branch=None, lever_class=None)\n"
