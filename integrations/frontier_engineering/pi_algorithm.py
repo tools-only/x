@@ -1946,7 +1946,8 @@ class CognitivePiAlgorithm(Algorithm):
                      frontier_root: str | None = None,
                      codemode_active: bool = False,
                      history_rows: list[dict[str, Any]] | None = None,
-                     last_overwritten_draft: str | None = None) -> str:
+                     last_overwritten_draft: str | None = None,
+                     starter_pack: bool | None = None) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
@@ -1987,7 +1988,17 @@ class CognitivePiAlgorithm(Algorithm):
             if codemode_active else
             "Batch related checks/benchmarks in one script."
         )
-        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.log_experiment(...), ctx.cache_put/get/list(...), ctx.task_state(), ctx.proposals(), ctx.note_need(summary, scope='engineering')")
+        cfg_alg = getattr(getattr(self, "cfg", None), "algorithm", None) or {}
+        if starter_pack is not None:
+            sp_enabled = bool(starter_pack)
+        elif cfg_alg.get("starter_pack") is not None:
+            sp_enabled = bool(cfg_alg.get("starter_pack"))
+        else:
+            sp_enabled = _default_starter_pack(str(cfg_alg.get("evolution_arm") or DEFAULTS["evolution_arm"]))
+        if sp_enabled:
+            facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.log_experiment(...), ctx.cache_put/get/list(...), ctx.task_state(), ctx.proposals(), ctx.note_need(summary, scope='engineering')")
+        else:
+            facts.append("codeact=ctx.state(), ctx.official_ledger(), ctx.local_ledger(), ctx.run_health(), ctx.solutions(), ctx.read_solution(), ctx.cache_put/get/list(...)")
         eval_summary = self._compact_eval_summary(history_row)
         ledger_lines = self._format_official_ledger(history_rows, limit=3)
         parts = [
@@ -2030,9 +2041,14 @@ class CognitivePiAlgorithm(Algorithm):
                     pb_chars += len(piece)
                 compact_prev["public_breakdown"] = pb_compact
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
+        codeact_hint = (
+            "CodeAct state: `import harness_ctx as ctx` (raw ledger/storage: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.log_experiment(...)`, `ctx.solutions()`, `ctx.run_bench(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to record an unmet need. "
+            if sp_enabled else
+            "CodeAct state: `import harness_ctx as ctx` (raw objective data/storage primitives: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.run_health()`, `ctx.solutions()`, `ctx.read_solution()`, `ctx.cache_put/get/list(...)`). "
+        )
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx` (raw ledger/storage: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.log_experiment(...)`, `ctx.solutions()`, `ctx.run_bench(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to record an unmet need. "
+            f"{codeact_hint}"
             "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_EVAL_PYTHON, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             f"{batch_hint} call submit_candidate once before budget runs out."
         )
@@ -2132,7 +2148,7 @@ class CognitivePiAlgorithm(Algorithm):
             "max_units": int(iterations),
             **({"periodic_every_n": int(options["periodic_every_n"])} if options.get("periodic_every_n") is not None else ({"periodic_every_n": 4} if arm == "periodic_adaptation" else {})),
             **({"max_adapt_reviews": int(options["max_adapt_reviews"])} if options.get("max_adapt_reviews") is not None else {}),
-            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill")) if self.cfg.algorithm.get("seed_method_skill") is not None else arm not in {"fixed", "pure_reason", "static_matched", "l1_l3"},
+            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill")) if self.cfg.algorithm.get("seed_method_skill") is not None else ((_default_starter_pack(arm) if options.get("starter_pack") is None else bool(options.get("starter_pack"))) and arm not in {"fixed", "pure_reason", "l1_l3"}),
             "reasoning_projection": bool(self.cfg.algorithm.get("reasoning_projection", False)),
             "enforce_usage_for_revise": str(self.cfg.algorithm.get("enforce_usage_for_revise", "off")),
             "allow_agent_stop": bool(options["allow_agent_stop"]),
@@ -2758,7 +2774,8 @@ class CognitivePiAlgorithm(Algorithm):
                                            self._last_eval_row(history_rows), iteration, iterations,
                                            staged_files=staged_files, codemode_active=codemode_active,
                                            history_rows=history_rows,
-                                           last_overwritten_draft=last_overwritten_draft)
+                                           last_overwritten_draft=last_overwritten_draft,
+                                           starter_pack=bool(options["starter_pack"]))
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None

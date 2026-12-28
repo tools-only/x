@@ -355,7 +355,13 @@ python tools/eval_ablation_metrics.py <run_dir>
    - 在 Phase 3 真实配对运行暴露具体瓶颈前，**不提前固化** Phase 5 的任何 L3 元策略。
 
 ### Phase 4：按真实断点补齐通用实验底座（L2）
-- 仅针对 Phase 3 真实轨迹暴露的基础条件缺口做单因素补充（如降低现场代码沉淀摩擦、对齐回放输入、加强跨压缩反证留存），禁止回填任务特定启发式。
+
+依据 Phase 3 Pilot（`deepseek-v41-flash-1017-w8a8`，`JobShop/abz`，`iterations=8`；单次 `repeats=1` 得分 `A=98.6774` / `B1=99.5010` / `C=98.3405`，因 B1 全程 `defined_total=0`、`request_evolution_calls=0`、`adapt_due_count=0`、`review_tokens=0`，本次得分差属于采样波动，**不可归因于自进化**）暴露的第 2 环断流与对照泄漏，实施 4 项领域中立的最小改动：
+
+1. **TASK 极简客观 `[Self-View]` 与 `beforeSubmit` 契约补全**（[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts)）：仅在 `evolutionEnabled && allowComponentPublication` 时向 TASK 注入 4 行客观状态（`mounted_components` 分类型计数、`auto_bind`、`reflect_component` 与 `// workflow-ts-v1` `beforeSubmit(candidate, ctx)` 接口、以及 `request_evolution(reason, focus?)` 隔离审视入口），不提供策略建议、不提 L1–L5/MWLE；并补全 `reflect_component` 工具描述中的 `// workflow-ts-v1`。
+2. **三臂对照干净度修复**：[`pi_algorithm.py`](../../integrations/frontier_engineering/pi_algorithm.py) 的 `_prompt_text()` 按 `starter_pack` 条件渲染 `harness_ctx` 列表（`false` 时仅展示原始原语）；[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts) 在 `starterPack=false` 时不再注册 `orient_next_step`（清零 `session.jsonl` `"Decision Brief"` 残留）；`_write_config()` 将 `seed_method_skill` 默认对齐至 `starter_pack`（恢复 Arm C `method_loop`）。
+3. **新增中性冷启动对照臂 `B1_periodic`**（[`phase3_pure_meta.json`](../../config/ablations/phase3_pure_meta.json)、[`run_core_ablations.py`](../../tools/run_core_ablations.py)）：仅在 `B1` 上增加任务中立的 `periodic_every_n=3`（仍零 MWLE、零 Starter Pack、零启发式触发），并新增 `phase4_coldstart`（`B1, B1_periodic`）与 `phase4_pilot`（`A, B1, B1_periodic, C`）波次，用于区分“TASK 没主动触发”与“现有隔离 ADAPT 视图本身能否定位瓶颈并造出有效能力”。
+4. **审计脚本路径与字段修正**（[`audit_frontier_run.py`](../../tools/audit_frontier_run.py)）：兼容 `workspace/.frontier_state.json`、`workspace/work/experiment_ledger.jsonl`、`history.jsonl` 提交计数回退、`result.elapsed_seconds` → `wall_s` 与 `metrics.elapsed_s`/`result.total_eval_seconds` → `total_eval_s`。
 
 ### Phase 5：实现并验证第三层显式元策略 $\Pi_{\text{meta}}$
 - 以第三层可检视/可修改对象形态实现 $\Pi_{\text{meta}}$（证据约束上下文税注意力调度 + 地平线感知隔离审视调度）。
@@ -377,19 +383,24 @@ python tools/eval_ablation_metrics.py <run_dir>
 - **默认值切换（已推送 `629093e`）**：
   - `ablation_presets.ts`、`host_pi.ts`、`harness_ctx.py`、`pi_algorithm.py`、`eval_state.py`、`pi_extension.ts`、`qwen_cognitive/system.py`、`integrations/continual_learning_bench/extension.ts` 默认路径均已切换为 `pure_meta`（`evolutionPolicyMode="none"`、`starterPack=false`、`max_keep_draft_without_improvement=0`、`HARNESS_STARTER_PACK="0"`、中性 `onEvents: []` 触发，不回退 `adapt_every=1`）；显式 `evolution_arm="full"` / `CLBENCH_ABLATION_ARM=full` 保持旧 MWLE 与 Starter Pack 对照。
   - 本地验证：Node 核心 11 文件套件未改动 9 文件全量通过（166/166），补修后 `kernel_core_ablations`（12/12）与 `kernel_phase2_pure_meta_and_hooks`（6/6）通过；Python pytest 75 passed（36 + 39 `test_frontier_pi_recovery.py`）；`npm run check:boundaries` 零新增违规（4 条基线 `best_score`）；额外检查的旧 `clbench_domain_policy.test.ts` + `clbench_extension.test.ts`（44 项）有 11 项在 `pure_meta` 与显式 `full` 下均失败（历史漂移，未越界修改）。
-- **Phase 3 实验配置与审计脚手架（本次提交）**：
+- **Phase 3 实验配置与审计脚手架（已推送 `e6da0aa`）**：
   - 新增 [`config/ablations/phase3_pure_meta.json`](../../config/ablations/phase3_pure_meta.json)（`A / B0 / B1 / C / D / L_full` 六臂与 `phase3_pilot` / `phase3_binding` / `phase3_all` 三波次）；
   - `pi_algorithm.py` 新增 `DEFAULTS["auto_bind"] = None`、`_default_starter_pack(arm)` 与显式 `auto_bind` 透传；
-  - `tools/run_core_ablations.py` 支持透传 Frontier `starter_pack`、`auto_bind`、`max_keep_draft_without_improvement`、`periodic_every_n` 与 CL-Bench `CLBENCH_STARTER_PACK` / `HARNESS_STARTER_PACK`；
-  - `tools/audit_frontier_run.py` 与 `tools/eval_ablation_metrics.py` 兼容嵌套 `harness_pi/`，补齐手动/自动调用、真实干预、`beforeSubmit`、`dry_run_replay`、`failed_unit_tokens`、`audit_phase3_funnel()` 八环漏斗与 `pure_meta_hygiene` 纯净度检查；
-  - 新增 3 项单元测试：`tests/test_core_ablation_runner.py`、`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`（共 **18/18 passed**），并通过 `phase3_pilot` `--dry-run` 校验。
+  - `tools/run_core_ablations.py`、`tools/audit_frontier_run.py`、`tools/eval_ablation_metrics.py` 与 3 个单测（**18/18 passed**，`--dry-run` 退出 0）。
+- **Phase 3 真实 Pilot 审计结果（用户离线报告，`deepseek-v41-flash-1017-w8a8`，`JobShop/abz`，`repeats=1`，`iterations=8`）**：
+  - `A`: `top_score=98.6774`, `task_tokens=2,665,108`, `failed_unit_tokens=825,851`, `wall_s=8035.8s`
+  - `B1`: `top_score=99.5010`, `task_tokens=2,478,794`, `failed_unit_tokens=394,027`, `wall_s=8258.7s`, `defined_total=0`, `request_evolution_calls=0`, `adapt_due_count=0`, `review_tokens=0`
+  - `C`: `top_score=98.3405`, `task_tokens=2,428,846`, `failed_unit_tokens=266,702`, `wall_s=8291.0s`, `run_bench=4`, `method_loop=0`, `decision_briefs_shown=1`
+  - 结论：纯净度硬门禁基本通过（发现 2 处文本/工具注册残留与 Arm C 缺失 `method_loop`），但 **B1 第 2 环完全断流**，实际退化为另一次随机种子的 `A`，分数差异属采样波动，不能宣称自进化净收益。
+- **Phase 4 断点修复（本次提交）**：
+  - TASK 极简 `[Self-View]` 与 `reflect_component` `// workflow-ts-v1` 描述补全、`orient_next_step` 按 `starterPack` 条件注册、`_prompt_text()` 按 `starter_pack` 渲染、Arm C `seed_method_skill` 对齐、`B1_periodic` 中性每 3 轮对照臂与 `phase4_coldstart` / `phase4_pilot` 波次、`audit_frontier_run.py` 路径/字段兼容修正。
 
 | 证据层级 | 状态 | Provider / environment | 说明 |
 |---|---|---|---|
-| 功能正确 | 通过 | 本地 Node + Python/pytest | Phase 1/2/默认化套件通过；Phase 3 配置与审计 pytest **18/18**、`--dry-run` 退出 0、边界检查零新增违规 |
-| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / QuickJS worker / mock / dry-run | 尚未执行 `--execute --confirm-budget` 真实 Pi runner 与远端 provider 全闭环 |
-| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 `phase3_pilot`（`A / B1 / C`）真实运行验收 |
-| 净收益 | 未验证 | 无配对真实运行 | 待 Phase 3 / Phase 5 同预算独立重复对照验收 |
+| 功能正确 | 通过 | 本地 Node + Python/pytest | Phase 1/2/3/4 单元测试与边界检查通过（见本次提交校验） |
+| 全链路可达 | 局部接线通过；真实链路待复验 | 本地 `host_pi` / QuickJS / mock / dry-run | Phase 3 实跑已确认 `pure_meta` 纯净度但停在第 2 环；Phase 4 修复待实跑复验 |
+| 自主采用 | 未达成（待复验） | `deepseek-v41-flash-1017-w8a8`（Phase 3 Pilot） | Phase 3 B1 自主创建/触发均为 0；待 `phase4_pilot`（`A / B1 / B1_periodic / C`）复验 |
+| 净收益 | 未验证 | 无有效自进化配对样本 | B1 在 Phase 3 未发生自进化，不能将 `99.50 vs 98.68` 归因于自进化 |
 
 ### 8.2 与延后待办的衔接
 

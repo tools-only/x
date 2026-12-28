@@ -5578,7 +5578,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "memory: <=2000 chars; check:tool:<name> receives {task, receipt, sequence, body, summary, memory} and returns {\"status\":\"supported\"|\"counterexample\"|\"unknown\",\"witness\":\"...\"} (common synonyms accepted). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
-      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
+      + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB) or // workflow-ts-v1 (exporting optional solveStep(ctx), beforeSubmit(candidate, ctx), afterSettle(outcome, ctx)); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
       + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions'|'metrics:<key>'|'breakdown:<key>', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
@@ -6025,44 +6025,46 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       return result({ ok: true, scheduled: true, deferred_to_settle: true });
     },
   });
-  pi.registerTool({
-    name: "orient_next_step",
-    label: "orient_next_step",
-    executionMode: "sequential",
-    description: "TASK's optional unit-boundary orientation decision when a Decision Brief is present (pending proposal, active experiment, stale state, or no-progress/duplicate/plateau signals). Choose continue (short reason), accept/reject/defer a proposal, or probe (read-only/local check before a formal submit). Never required on normal units; a plain submit remains valid.",
-    parameters: Type.Object({
-      decision: Type.Union([Type.Literal("continue"), Type.Literal("accept"), Type.Literal("reject"), Type.Literal("defer"), Type.Literal("probe")]),
-      proposal_id: Type.Optional(Type.String()),
-      reason: Type.String(),
-      probe_tool: Type.Optional(Type.String()),
-    }),
-    async execute(_id, args) {
-      try {
-        if (isAdaptActive()) return result("orient_next_step is a TASK-side decision; ADAPT cannot orient TASK's next action", true);
-        const decision = String(args?.decision ?? "").trim().toLowerCase();
-        const reason = typeof args?.reason === "string" ? args.reason.trim() : "";
-        if (!["continue", "accept", "reject", "defer", "probe"].includes(decision)) {
-          return result("decision must be continue, accept, reject, defer, or probe", true);
-        }
-        if (!reason) return result("reason is required", true);
-        let proposalId = typeof args?.proposal_id === "string" && args.proposal_id.trim() ? args.proposal_id.trim() : undefined;
-        if (decision === "accept" || decision === "reject" || decision === "defer") {
-          if (!proposalId) {
-            proposalId = activeProposals(readProposalsSafe())
-              .filter(item => item.status === "proposed" || item.status === "deferred").at(-1)?.id;
+  if (starterPackEnabled) {
+    pi.registerTool({
+      name: "orient_next_step",
+      label: "orient_next_step",
+      executionMode: "sequential",
+      description: "TASK's optional unit-boundary orientation decision when a Decision Brief is present (pending proposal, active experiment, stale state, or no-progress/duplicate/plateau signals). Choose continue (short reason), accept/reject/defer a proposal, or probe (read-only/local check before a formal submit). Never required on normal units; a plain submit remains valid.",
+      parameters: Type.Object({
+        decision: Type.Union([Type.Literal("continue"), Type.Literal("accept"), Type.Literal("reject"), Type.Literal("defer"), Type.Literal("probe")]),
+        proposal_id: Type.Optional(Type.String()),
+        reason: Type.String(),
+        probe_tool: Type.Optional(Type.String()),
+      }),
+      async execute(_id, args) {
+        try {
+          if (isAdaptActive()) return result("orient_next_step is a TASK-side decision; ADAPT cannot orient TASK's next action", true);
+          const decision = String(args?.decision ?? "").trim().toLowerCase();
+          const reason = typeof args?.reason === "string" ? args.reason.trim() : "";
+          if (!["continue", "accept", "reject", "defer", "probe"].includes(decision)) {
+            return result("decision must be continue, accept, reject, defer, or probe", true);
           }
-          if (!proposalId) return result("proposal_id is required (no pending proposal exists)", true);
-          const response = respondToProposal({ id: proposalId, decision, reason }, "task");
-          return result(recordOrientDecision(args, {
-            proposalId,
-            ...(decision === "accept" ? { experimentId: pinIdForProposal(proposalId) } : {}),
-            proposalStatus: response?.status,
-          }));
-        }
-        return result(recordOrientDecision(args, proposalId ? { proposalId } : {}));
-      } catch (error) { return result(String(error), true); }
-    },
-  });
+          if (!reason) return result("reason is required", true);
+          let proposalId = typeof args?.proposal_id === "string" && args.proposal_id.trim() ? args.proposal_id.trim() : undefined;
+          if (decision === "accept" || decision === "reject" || decision === "defer") {
+            if (!proposalId) {
+              proposalId = activeProposals(readProposalsSafe())
+                .filter(item => item.status === "proposed" || item.status === "deferred").at(-1)?.id;
+            }
+            if (!proposalId) return result("proposal_id is required (no pending proposal exists)", true);
+            const response = respondToProposal({ id: proposalId, decision, reason }, "task");
+            return result(recordOrientDecision(args, {
+              proposalId,
+              ...(decision === "accept" ? { experimentId: pinIdForProposal(proposalId) } : {}),
+              proposalStatus: response?.status,
+            }));
+          }
+          return result(recordOrientDecision(args, proposalId ? { proposalId } : {}));
+        } catch (error) { return result(String(error), true); }
+      },
+    });
+  }
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
     description: "Ask the selected model for a clean-context review, read-only verification (`readonly_verify=true`), or an isolated writable workspace (`isolated_workdir=true`, optional `seed_files=[...]`). Isolated mode writes strictly inside `./work/_isolated_*`, keeps main target files read-only, runs local `python_probe`, and returns `{isolated_dir, seeded_files, written_files, answer}`.",
     parameters: Type.Object({
@@ -6385,7 +6387,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const renderedContinuity = continuityMode === "rolling_summary"
       ? `\n${continuityBlock}`
       : `\n${continuityBlock}`;
-    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}`;
+    const selfViewBlock = options.evolutionEnabled && allowComponentPublication
+      ? (() => {
+          const countByKind = (k: string) => active.filter(item => item.kind === k).length;
+          return [
+            "[Self-View]",
+            `mounted_components=${active.length} (tool=${countByKind("tool")}, workflow=${countByKind("orchestration")}, memory=${countByKind("memory")}, skill=${countByKind("skill")}, subagent=${countByKind("subagent")}, prompt=${countByKind("prompt")}) | auto_bind=${autoBindEnabled}`,
+            "writable_surface: reflect_component(op=\"upsert\"|\"define\"|\"redefine\"|\"restore\"|\"retire\") for tool (def <name>(args), optional role=\"preflight\"|\"invariant\"|\"checker\"|\"digest\"|\"sensor\"|\"library\"), memory (optional check:tool:<name>), skill, prompt, subagent (via consult), orchestration ({\"controls\":{...}}, // loop-policy-ts-v1, or // workflow-ts-v1 exporting solveStep/beforeSubmit/afterSettle).",
+            "reflection_window: call request_evolution(reason, focus?) to schedule an isolated global reflection pass with full trajectory evidence at unit settlement.",
+          ].join("\n");
+        })()
+      : "";
+    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}`;
     return freshBrief
       ? { systemPrompt, message: { customType: "decision_brief", content: decisionBrief, display: false } }
       : { systemPrompt };

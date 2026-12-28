@@ -22,7 +22,9 @@
   "waves": {
     "phase3_pilot": ["A", "B1", "C"],
     "phase3_binding": ["B0", "B1"],
-    "phase3_all": ["A", "B0", "B1", "C", "D", "L_full"]
+    "phase4_coldstart": ["B1", "B1_periodic"],
+    "phase4_pilot": ["A", "B1", "B1_periodic", "C"],
+    "phase3_all": ["A", "B0", "B1", "B1_periodic", "C", "D", "L_full"]
   },
   "variants": {
     "A": {
@@ -63,6 +65,23 @@
       "clbench_arm": "pure_meta",
       "auto_bind": true,
       "starter_pack": false,
+      "max_keep_draft_without_improvement": 0,
+      "evolution_policy_mode": "none",
+      "fail_fast_on_error": false,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false
+    },
+    "B1_periodic": {
+      "label": "Pure Meta + Neutral Periodic Reflection (every 3 units; no MWLE, no Starter Pack, no heuristic triggers)",
+      "rq": ["Phase4"],
+      "frontier_arm": "pure_meta",
+      "clbench_arm": "pure_meta",
+      "auto_bind": true,
+      "starter_pack": false,
+      "periodic_every_n": 3,
       "max_keep_draft_without_improvement": 0,
       "evolution_policy_mode": "none",
       "fail_fast_on_error": false,

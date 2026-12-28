@@ -264,6 +264,35 @@ test("Phase 2 default path: installPiHost and FrontierPiAdapter default to pure_
     queryMarker: "## Query",
   });
   assert.equal(existsSync(join(root, "evolution-policy-state.json")), false, "default installPiHost must not enable MWLE");
+  assert.equal(tools.has("orient_next_step"), false, "default starterPack=false must not register orient_next_step");
+  assert.match(tools.get("reflect_component").description, /\/\/ workflow-ts-v1/);
+  assert.match(tools.get("reflect_component").description, /beforeSubmit\(candidate, ctx\)/);
   const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
   assert.doesNotMatch(prompt, /Latest ADAPT handoff/, "default installPiHost must keep starterPack=false");
+  assert.match(prompt, /\[Self-View\]/);
+  assert.match(prompt, /mounted_components=0/);
+  assert.match(prompt, /reflect_component/);
+  assert.match(prompt, /beforeSubmit/);
+  assert.match(prompt, /request_evolution/);
+
+  // Non-evolving arm (evolutionEnabled=false) must omit [Self-View].
+  const rootOff = mkdtempSync(join(tmpdir(), "pure-meta-noevo-"));
+  const hooksOff = new Map<string, any>();
+  installPiHost({ registerTool: () => {}, on: (n, f) => hooksOff.set(n, f), registerCommand: () => {} } as any, {
+    root: rootOff,
+    adapter: {
+      domainId: "p4_noevo_test",
+      describe: () => ({ taskPrompt: "opt", nativeTools: [{ name: "submit" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: raw?.iteration ?? 1, actor: "system", kind: "input", payload: { goalSummary: "opt", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: raw?.iteration ?? 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: true } }],
+      closeUnit: (raw: any) => ({ unitId: raw?.iteration ?? 1, valid: true, done: false, failures: 0, provenance: "evaluator", summary: "ok" }),
+    },
+    reviewPrompt: "review",
+    prime: [true, true, true, true],
+    evolutionEnabled: false,
+    submission: { name: "submit", detailsKey: "ans" },
+    queryMarker: "## Query",
+  });
+  const promptOff = (await hooksOff.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+  assert.doesNotMatch(promptOff, /\[Self-View\]/);
 });

@@ -178,7 +178,7 @@ def test_frontier_auto_bind_and_static_matched_starter_pack_flags(tmp_path: Path
     assert env_a["HARNESS_STARTER_PACK"] == "0"
 
     algo_c = object.__new__(pi_algorithm.CognitivePiAlgorithm)
-    algo_c.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "static_matched", "starter_pack": True}, "llm": type("L", (), {"model": "m"})()})()
+    algo_c.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "static_matched", "starter_pack": True}, "llm": type("L", (), {"model": "m", "api_base": "http://127.0.0.1:0", "api_key": "k"})()})()
     env_c = algo_c._build_runtime_env(
         workspace=ws, target_name="solver.py", task_files=ws / "task_files",
         archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
@@ -218,3 +218,41 @@ def test_frontier_auto_bind_and_static_matched_starter_pack_flags(tmp_path: Path
     assert payload["auto_bind"] is False
     assert payload["starter_pack"] is False
     assert payload["evolution_policy_mode"] == "none"
+    assert payload["seed_method_skill"] is False
+
+    # Arm C (static_matched + starter_pack=True) must seed method_loop.
+    cfg_c = tmp_path / "pi-config-c.json"
+    algo_c._write_config(
+        cfg_c,
+        state_dir=tmp_path / "pi-root-c",
+        workspace=ws,
+        task_files=ws / "task_files",
+        archive_dir=ws / ".archive",
+        harness_tools=ws / ".harness_tools",
+        output=tmp_path,
+        target_name="solver.py",
+        task_text="solve",
+        tracker=tracker,
+        parent={"path": str(target), "sha256": "abc"},
+        history_row=None,
+        options={**pi_algorithm.DEFAULTS, "evolution_arm": "static_matched", "starter_pack": True},
+        iterations=3,
+        iteration=1,
+        staged_files=[],
+        remaining_wall_s=100.0,
+        remaining_model_calls=20,
+    )
+    payload_c = json.loads(cfg_c.read_text(encoding="utf-8"))
+    assert payload_c["starter_pack"] is True
+    assert payload_c["seed_method_skill"] is True
+
+    # _prompt_text must hide Starter Pack helpers when starter_pack=False and show them when True.
+    prompt_min = algo_b0._prompt_text("solve", "solver.py", tracker, {"candidate": "initial"}, None, 1, 8, starter_pack=False)
+    for helper in ("diff_solutions", "extract_symbol", "run_bench", "profile", "log_experiment", "task_state", "proposals", "note_need"):
+        assert helper not in prompt_min, f"starter_pack=False leaked {helper}"
+    assert "ctx.official_ledger()" in prompt_min
+    assert "ctx.cache_put/get/list" in prompt_min
+
+    prompt_full = algo_c._prompt_text("solve", "solver.py", tracker, {"candidate": "initial"}, None, 1, 8, starter_pack=True)
+    assert "ctx.run_bench" in prompt_full
+    assert "ctx.log_experiment" in prompt_full

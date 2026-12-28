@@ -139,8 +139,18 @@ def load_run(run_dir: Path) -> dict[str, Any]:
 
     history = _read_jsonl(root / "history.jsonl")
     result = _read_json(root / "result.json")
-    state = _read_json(root / ".frontier_state.json")
-    ledger = _read_jsonl(root / "work" / "experiment_ledger.jsonl")
+    state_path = root / ".frontier_state.json"
+    if not state_path.is_file():
+        ws_state = root / "workspace" / ".frontier_state.json"
+        if ws_state.is_file():
+            state_path = ws_state
+    state = _read_json(state_path)
+    ledger_path = root / "work" / "experiment_ledger.jsonl"
+    if not ledger_path.is_file():
+        ws_ledger = root / "workspace" / "work" / "experiment_ledger.jsonl"
+        if ws_ledger.is_file():
+            ledger_path = ws_ledger
+    ledger = _read_jsonl(ledger_path)
     decisions = _read_jsonl(_pick("orchestration-decisions.jsonl"))
     evidence = _read_jsonl(_pick("process-evidence.jsonl"))
     if not evidence:
@@ -309,9 +319,31 @@ def audit_adoption(run: dict[str, Any]) -> dict[str, Any]:
 def audit_structure(run: dict[str, Any]) -> dict[str, Any]:
     state = run["state"]
     solutions = state.get("solutions") if isinstance(state.get("solutions"), list) else []
-    valid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is True)
-    invalid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is False)
-    dup = sum(1 for s in solutions if isinstance(s, dict) and s.get("duplicate") is True)
+    if solutions:
+        valid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is True)
+        invalid = sum(1 for s in solutions if isinstance(s, dict) and s.get("valid") is False)
+        dup = sum(1 for s in solutions if isinstance(s, dict) and s.get("duplicate") is True)
+        total = len(solutions)
+    elif run["history"]:
+        valid = 0
+        invalid = 0
+        dup = 0
+        total = 0
+        for row in run["history"]:
+            if not isinstance(row, dict):
+                continue
+            dec = str(row.get("decision") or "").strip().lower()
+            if dec == "no_submission":
+                continue
+            total += 1
+            if dec == "duplicate_submission" or row.get("duplicate") is True:
+                dup += 1
+            elif dec == "accepted" or row.get("valid") is True:
+                valid += 1
+            elif row.get("valid") is False or dec in ("rejected_no_improvement", "invalid", "rejected"):
+                invalid += 1
+    else:
+        valid = invalid = dup = total = 0
     change_kind = _dist(["initial", "constants_only", "body_edit", "structural_edit"], [s for s in solutions if isinstance(s, dict)], "change_kind")
     budgets = [b for b in (_as_float(s.get("eval_budget_pct")) for s in solutions if isinstance(s, dict)) if b is not None]
     anchors = state.get("pareto_anchors") if isinstance(state.get("pareto_anchors"), list) else []
@@ -324,7 +356,7 @@ def audit_structure(run: dict[str, Any]) -> dict[str, Any]:
         host_rows = [row.get("eval_host_load") for row in run["history"] if isinstance(row.get("eval_host_load"), dict)]
         host_load = {"samples": len(host_rows), "last": host_rows[-1] if host_rows else None}
     return {
-        "official_submissions": {"valid": valid, "invalid": invalid, "duplicate": dup, "total": len(solutions)},
+        "official_submissions": {"valid": valid, "invalid": invalid, "duplicate": dup, "total": total},
         "change_kind_distribution": change_kind,
         "eval_budget_pct": _summary_stats(budgets),
         "pareto_anchor_count": len(anchors),
@@ -376,13 +408,21 @@ def audit_outcome(run: dict[str, Any]) -> dict[str, Any]:
     eval_s = 0.0
     for row in history:
         val = _as_float(row.get("eval_s"))
+        if val is None and isinstance(row.get("metrics"), dict):
+            val = _as_float(row["metrics"].get("elapsed_s"))
         if val is not None:
             eval_s += val
     if eval_s == 0.0:
         for s in state.get("solutions", []) if isinstance(state.get("solutions"), list) else []:
             if isinstance(s, dict):
                 eval_s += _as_float(s.get("eval_s")) or 0.0
+    if eval_s == 0.0:
+        res_eval = _as_float(result.get("total_eval_seconds"))
+        if res_eval is not None:
+            eval_s = res_eval
     wall = _as_float(result.get("wall_s"))
+    if wall is None:
+        wall = _as_float(result.get("elapsed_seconds"))
     if wall is None:
         wall = _as_float(state.get("wall_s"))
 
@@ -820,8 +860,8 @@ def audit_run(run_dir: Path) -> dict[str, Any]:
         "artifacts_present": {
             "history.jsonl": (Path(run_dir) / "history.jsonl").is_file(),
             "result.json": (Path(run_dir) / "result.json").is_file(),
-            ".frontier_state.json": (Path(run_dir) / ".frontier_state.json").is_file(),
-            "work/experiment_ledger.jsonl": (Path(run_dir) / "work" / "experiment_ledger.jsonl").is_file(),
+            ".frontier_state.json": (Path(run_dir) / ".frontier_state.json").is_file() or (Path(run_dir) / "workspace" / ".frontier_state.json").is_file(),
+            "work/experiment_ledger.jsonl": (Path(run_dir) / "work" / "experiment_ledger.jsonl").is_file() or (Path(run_dir) / "workspace" / "work" / "experiment_ledger.jsonl").is_file(),
             "orchestration-decisions.jsonl": (pi_root / "orchestration-decisions.jsonl").is_file() or (Path(run_dir) / "orchestration-decisions.jsonl").is_file(),
             "process-evidence.jsonl": (pi_root / "process-evidence.jsonl").is_file() or (Path(run_dir) / "process-evidence.jsonl").is_file(),
         },

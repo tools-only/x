@@ -175,6 +175,8 @@ def _build_clbench_command(
     }
     if arm_name == "periodic_adaptation":
         env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(periodic_every_n)
+    elif variant.get("periodic_every_n") is not None:
+        env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(int(variant["periodic_every_n"]))
     if variant.get("starter_pack") is not None:
         sp_flag = "1" if variant["starter_pack"] else "0"
         env_overrides["CLBENCH_STARTER_PACK"] = sp_flag
@@ -219,6 +221,8 @@ def _build_clbench_command(
     ]
     if arm_name == "periodic_adaptation":
         cmd.extend(["--system.periodic_every_n", str(periodic_every_n)])
+    elif variant.get("periodic_every_n") is not None:
+        cmd.extend(["--system.periodic_every_n", str(int(variant["periodic_every_n"]))])
     if max_adapt_reviews > 0:
         cmd.extend(["--system.max_adapt_reviews", str(max_adapt_reviews)])
     for key in ("evolution_policy_mode", "consistency_mode"):

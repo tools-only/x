@@ -348,3 +348,31 @@ def test_audit_phase3_funnel_nested_harness_pi_and_hygiene(tmp_path: Path) -> No
     assert p3["revision_and_retirement"]["trial_verdicts"] == {"promoted": 1, "inconclusive": 1}
     assert p3["pure_meta_hygiene"] == {"mwle_state_present": False, "mwle_updates": 0, "decision_briefs_shown": 0, "plateau_switches": 0, "keep_draft_releases": 0}
     assert "[Phase 3 Funnel & Pure-Meta Hygiene]" in audit._format_text(report)
+
+
+def test_audit_workspace_state_history_fallback_and_elapsed_fields(tmp_path: Path) -> None:
+    run = tmp_path / "p4-audit"
+    ws = run / "workspace"
+    (ws / "work").mkdir(parents=True)
+    (run / "result.json").write_text(
+        json.dumps({"elapsed_seconds": 8258.679, "total_eval_seconds": 14.5}),
+        encoding="utf-8",
+    )
+    (ws / ".frontier_state.json").write_text(json.dumps({"solutions": []}), encoding="utf-8")
+    (ws / "work" / "experiment_ledger.jsonl").write_text("", encoding="utf-8")
+    (run / "history.jsonl").write_text(
+        "\n".join([
+            json.dumps({"iteration": 0, "decision": "accepted", "score": 1.0, "metrics": {"elapsed_s": 2.0}}),
+            json.dumps({"iteration": 1, "decision": "accepted", "score": 95.0, "metrics": {"elapsed_s": 3.5}}),
+            json.dumps({"iteration": 2, "decision": "rejected_no_improvement", "score": 94.0}),
+            json.dumps({"iteration": 3, "decision": "duplicate_submission", "score": None}),
+            json.dumps({"iteration": 4, "decision": "no_submission", "score": None}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    report = audit.audit_run(run)
+    assert report["artifacts_present"][".frontier_state.json"] is True
+    assert report["artifacts_present"]["work/experiment_ledger.jsonl"] is True
+    assert report["structure"]["official_submissions"] == {"valid": 2, "invalid": 1, "duplicate": 1, "total": 4}
+    assert report["outcome"]["wall_s"] == 8258.679
+    assert report["outcome"]["total_eval_s"] == 5.5
