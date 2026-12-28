@@ -235,6 +235,9 @@ export type PiHostOptions = {
     maxPerUnit?: number;
     enableReadonlyVerify?: boolean;
     maxVerifyRounds?: number;
+    enableIsolatedWorkdir?: boolean;
+    maxIsolatedRounds?: number;
+    isolatedTimeoutMs?: number;
   };
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
@@ -522,6 +525,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Slice 3: hypothesis-grade statistic. A unit whose local verification commands all
   // succeeded before settlement but whose official eval receipt still rejected it.
   let unitHadCleanLocalVerify = false;
+  let unitToolExecutions: Array<{ tool: string; command?: string; ok: boolean; target_sha256?: string }> = [];
   let unitControlChanged = false;
   let localOkOfficialFailedCount = 0;
   let unitTokensAccum = 0;
@@ -1200,6 +1204,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // Enabling L5 primitive: an optional per-unit budget clamped to [default, 2 * default]
   // for the next unit. The total wall/call budgets stay hard limits outside this knob.
   // Without a configured maxToolCallsPerUnit it is ignored.
+  const primaryProtectedTargetSha = (): string | undefined => {
+    const targetPath = workspacePolicy?.protectedTargetFiles?.[0];
+    if (!targetPath) return undefined;
+    try {
+      const resolved = resolve(targetPath);
+      if (!existsSync(resolved) || !statSync(resolved).isFile()) return undefined;
+      return createHash("sha256").update(readFileSync(resolved)).digest("hex");
+    } catch {
+      return undefined;
+    }
+  };
   const effectiveMaxToolCalls = () => {
     if (maxToolCallsPerUnit === undefined) return undefined;
     const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
@@ -1724,6 +1739,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const isStopCall = Boolean(earlyStop?.enabled && event.toolName === earlyStopTool);
     const isLocalVer = localVerificationTools.includes(event.toolName);
     if (isLocalVer) unitHadCleanLocalVerify = toolOk;
+    if (!isAdaptActive() && !isSubmission && !isStopCall) {
+      const rawCmd = (started?.args as Record<string, unknown> | undefined)?.command;
+      const targetSha = primaryProtectedTargetSha();
+      unitToolExecutions.push({
+        tool: event.toolName,
+        ...(typeof rawCmd === "string" && rawCmd.trim() ? { command: rawCmd.trim().slice(0, 240) } : {}),
+        ok: toolOk,
+        ...(targetSha ? { target_sha256: targetSha } : {}),
+      });
+      if (unitToolExecutions.length > 32) unitToolExecutions = unitToolExecutions.slice(-32);
+    }
     if (!isAdaptActive() && !isSubmission && !isStopCall && !(jobManager && (event.toolName === "wait_job" || event.toolName === "get_job"))) {
       system.control.afterToolCall(
         { name: event.toolName, op: event.toolName, args: normalizeToolArgsForRepeat(event.toolName, started?.args), isLocalVerification: isLocalVer },
@@ -3565,11 +3591,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ctx: any = consultContext,
     slices?: { memories?: string[]; skills?: string[]; tools?: string[] },
     readonlyVerify?: boolean,
+    isolatedWorkdir?: boolean,
+    seedFiles?: string[],
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
     if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) {
       recordControlConsumption("allowConsult", false, true);
       throw new Error("consult disabled by active controls");
+    }
+    const useIsolated = isolatedWorkdir === true;
+    if (useIsolated) {
+      if (isAdaptActive()) throw new Error("consult(isolated_workdir=true) is disabled during ADAPT review; use TASK context");
+      if (consultPolicy.enableIsolatedWorkdir !== true || !workspacePolicy || !wsRoot) {
+        throw new Error("consult(isolated_workdir=true) is unavailable in this configuration");
+      }
     }
     if (consultPolicy.maxPerUnit !== undefined && consultCallsThisUnit.count >= consultPolicy.maxPerUnit)
       throw new Error(`consult limit reached (${consultPolicy.maxPerUnit}) for this unit`);
@@ -3599,20 +3634,145 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
     }
     const basePrompt = transient
-      ? "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful."
+      ? (useIsolated
+        ? "You are operating inside an isolated writable directory with read-only access to the workspace. Write files strictly via write_isolated_file and run checks via python_probe. Return a concise factual summary of your work and outputs."
+        : "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful.")
       : role.body;
     const slicedPrompt = sliceTexts.length ? `${basePrompt}\n\n${sliceTexts.join("\n\n")}` : basePrompt;
-    const verifyEnabled = readonlyVerify === true && consultPolicy.enableReadonlyVerify === true && Boolean(workspacePolicy);
+    const verifyEnabled = !useIsolated && readonlyVerify === true && consultPolicy.enableReadonlyVerify === true && Boolean(workspacePolicy);
+    const usageKind = useIsolated ? "consult_isolated" : verifyEnabled ? "consult_verify" : "consult";
     const recordChildUsage = (usage: unknown, incomplete = false) => {
       writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
-        provider: ctx.model.provider, kind: verifyEnabled ? "consult_verify" : "consult",
+        provider: ctx.model.provider, kind: usageKind,
         ...(verifyEnabled ? { max_rounds: consultPolicy.maxVerifyRounds ?? 4 } : {}),
+        ...(useIsolated ? { max_rounds: consultPolicy.maxIsolatedRounds ?? 10 } : {}),
         usage: usage ?? {}, ...(incomplete ? { incomplete: true } : {}) }) + "\n", { flag: "a" });
     };
     let usageRecorded = false;
     try {
-      let answer = "";
-      if (verifyEnabled) {
+      let answer: any = "";
+      if (useIsolated) {
+        const isolatedDir = resolve(wsRoot!, "work", `_isolated_${syncedSequence}_${consultCallsThisUnit.count}`);
+        mkdirSync(isolatedDir, { recursive: true });
+        const seededFiles: string[] = [];
+        for (const rawSeed of (seedFiles ?? []).slice(0, 16)) {
+          if (typeof rawSeed !== "string" || !rawSeed.trim()) continue;
+          const src = guardRead(rawSeed.trim());
+          if (!existsSync(src) || !statSync(src).isFile()) {
+            throw new Error(`seed_file not found: ${rawSeed}`);
+          }
+          const relSeed = relative(wsRoot!, src);
+          const safeRel = relSeed && !relSeed.startsWith(".." + sep) && relSeed !== ".." && !/^[a-zA-Z]:/.test(relSeed)
+            ? relSeed
+            : basename(src);
+          const dest = resolve(isolatedDir, safeRel);
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, readFileSync(src));
+          seededFiles.push(relative(wsRoot!, dest).replace(/\\/g, "/"));
+        }
+        const writtenFiles = new Set<string>();
+        const realIsoRoot = realpathSync(isolatedDir);
+        const withinIsolated = (rawPath: string): string => {
+          const candidate = resolve(isolatedDir, rawPath);
+          const rel = relative(isolatedDir, candidate);
+          if (rel.startsWith(".." + sep) || rel === ".." || rel.startsWith("/") || /^[a-zA-Z]:/.test(rel)) {
+            throw new Error(`write_isolated_file path escapes isolated directory: ${rawPath}`);
+          }
+          let probeParent = dirname(candidate);
+          while (!existsSync(probeParent) && probeParent !== dirname(probeParent)) {
+            probeParent = dirname(probeParent);
+          }
+          if (existsSync(probeParent)) {
+            const realParent = realpathSync(probeParent);
+            const relReal = relative(realIsoRoot, realParent);
+            if (relReal.startsWith(".." + sep) || relReal === "..") {
+              throw new Error(`write_isolated_file symlink escapes isolated directory: ${rawPath}`);
+            }
+          }
+          return candidate;
+        };
+        let probeCount = 0;
+        const envHint = workspacePolicy?.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : "";
+        const isoRel = relative(wsRoot!, isolatedDir).replace(/\\/g, "/");
+        const isoTools = [
+          { name: "list_workspace_files", description: "List files inside the read-only workspace view (excluding denied paths).",
+            parameters: Type.Object({ subdir: Type.Optional(Type.String()), max_entries: Type.Optional(Type.Number()) }),
+            execute: async (args: Record<string, any>) => {
+              try {
+                const limit = Math.max(1, Math.min(500, Math.floor(Number(args.max_entries ?? 100))));
+                const found = listWorkspaceFiles(args.subdir ? String(args.subdir) : "", limit + 1);
+                const truncated = found.length > limit;
+                const files = truncated ? found.slice(0, limit) : found;
+                return result({ files, returned: files.length, limit, truncated });
+              } catch (error) { return result(String(error), true); }
+            } },
+          { name: "read_workspace_file", description: "Read a file from the read-only workspace view (path, start_line?, end_line?). Never writes.",
+            parameters: Type.Object({ path: Type.String(), start_line: Type.Optional(Type.Number()), end_line: Type.Optional(Type.Number()) }),
+            execute: async (args: Record<string, any>) => {
+              try { return result(readOnlyWorkspaceFile(args.path, args.start_line, args.end_line)); }
+              catch (error) { return result(String(error), true); }
+            } },
+          { name: "write_isolated_file", description: `Write a file strictly inside the isolated directory (${isoRel}).`,
+            parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+            execute: async (args: Record<string, any>) => {
+              try {
+                if (typeof args.path !== "string" || !args.path.trim()) return result("path is required", true);
+                if (typeof args.content !== "string") return result("content must be a string", true);
+                const dest = withinIsolated(args.path.trim());
+                mkdirSync(dirname(dest), { recursive: true });
+                writeFileSync(dest, args.content, "utf8");
+                const relOut = relative(wsRoot!, dest).replace(/\\/g, "/");
+                writtenFiles.add(relOut);
+                return result({ ok: true, path: relOut, bytes: Buffer.byteLength(args.content, "utf8") });
+              } catch (error) { return result(String(error), true); }
+            } },
+          { name: "python_probe", description: `Run a short Python probe (<= 60s) with cwd=isolated directory (HARNESS_ISOLATED_DIR set). Main protected target files remain read-only.${envHint}`,
+            parameters: Type.Object({ code: Type.String() }),
+            execute: async (args: Record<string, any>) => {
+              if (typeof args.code !== "string" || !args.code.trim()) return result("code is required", true);
+              const probeRef = resolve(isolatedDir, `_probe_${++probeCount}.py`);
+              writeFileSync(probeRef, args.code, "utf8");
+              const snapshots = snapshotProtectedTargets();
+              try {
+                const out = await runNativePythonSubprocess(args.code, {
+                  cwd: isolatedDir,
+                  timeoutMs: 60_000,
+                  python: workspacePolicy?.pythonCommand,
+                  env: { ...process.env, HARNESS_ISOLATED_DIR: isolatedDir },
+                });
+                if (verifyAndRevertProtectedTargets(snapshots)) {
+                  recordProcess({ type: "probe", tool: "python_probe", kind: "consult_isolated", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, target_tampered: true });
+                  return result("isolated python_probe modified a protected target file; changes were reverted", true);
+                }
+                recordProcess({ type: "probe", tool: "python_probe", kind: "consult_isolated", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out });
+                return result({ probe_ref: relative(wsRoot!, probeRef).replace(/\\/g, "/"), stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
+                  out.timed_out || out.exit_code !== 0);
+              } catch (error) { return result(String(error), true); }
+            } },
+        ];
+        const maxIsolatedRounds = consultPolicy.maxIsolatedRounds ?? 10;
+        const isolatedTimeoutMs = consultPolicy.isolatedTimeoutMs ?? 240_000;
+        const session = await runEvolutionSession({
+          model: ctx.model, modelRegistry: ctx.modelRegistry,
+          thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
+          systemPrompt: slicedPrompt,
+          dossier: JSON.stringify({ question, isolated_dir: isoRel, seeded_files: seededFiles }),
+          tools: isoTools, signal, timeoutMs: isolatedTimeoutMs, maxRounds: maxIsolatedRounds,
+          record: item => {
+            if (item.type === "usage") {
+              recordChildUsage(item.usage);
+              recordProcess({ type: "usage", actor: "task_child", kind: "consult_isolated", usage: item.usage ?? {} });
+              usageRecorded = true;
+            }
+          },
+        });
+        answer = {
+          isolated_dir: isoRel,
+          seeded_files: seededFiles,
+          written_files: [...writtenFiles],
+          answer: session.note?.trim() || `isolated consult finished: ${session.decision}`,
+        };
+      } else if (verifyEnabled) {
         const probeDir = resolve(root, "consult_probes");
         mkdirSync(probeDir, { recursive: true });
         let probeCount = 0;
@@ -3958,6 +4118,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         providerCircuitTripped = false;
         jobManager?.cancelAllRunning("new_unit_started");
         unitToolWaits = [];
+        unitToolExecutions = [];
         graceWriteCalls = 0;
         graceVerifyCalls = 0;
         duplicateBlocksThisUnit = 0;
@@ -4471,6 +4632,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               const policyUpdate = evolutionPolicy.observeUnit({
                 sequence,
                 improved: evalForPolicy.improved,
+                noisy: settledReceipt.noise === true,
                 comparable: evalForPolicy.comparable,
                 valid: settlement.valid,
                 unitErrors: unitToolErrorsAccum + (settlement.failed ? 1 : 0),
@@ -5306,7 +5468,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
       + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
-      + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions'|'metrics:<key>'|'breakdown:<key>', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
@@ -5321,7 +5483,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       when: Type.Optional(Type.String()),
       test_args: Type.Optional(Type.Record(Type.String(), Type.Any())),
       success_predicate: Type.Optional(Type.Object({
-        metric: Type.Union([Type.Literal("score"), Type.Literal("valid_rate"), Type.Literal("failures"), Type.Literal("interventions")]),
+        metric: Type.String(),
         direction: Type.Union([Type.Literal("increase"), Type.Literal("decrease"), Type.Literal("at_least"), Type.Literal("at_most")]),
         compare: Type.Optional(Type.Union([Type.Literal("vs_baseline"), Type.Literal("vs_best"), Type.Literal("window_end")])),
         threshold: Type.Optional(Type.Number()),
@@ -5748,11 +5910,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     },
   });
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
-    description: "Ask the selected model for a clean-context independent review of a question about your candidate or approach. `name` is optional (omit for a one-off consult); pass `readonly_verify=true` so the reviewer can read workspace files and run read-only `python_probe` checks, returning a conclusion plus probe_ref without polluting the main context.",
+    description: "Ask the selected model for a clean-context review, read-only verification (`readonly_verify=true`), or an isolated writable workspace (`isolated_workdir=true`, optional `seed_files=[...]`). Isolated mode writes strictly inside `./work/_isolated_*`, keeps main target files read-only, runs local `python_probe`, and returns `{isolated_dir, seeded_files, written_files, answer}`.",
     parameters: Type.Object({
       name: Type.Optional(Type.String()),
       question: Type.String(),
       readonly_verify: Type.Optional(Type.Boolean()),
+      isolated_workdir: Type.Optional(Type.Boolean()),
+      seed_files: Type.Optional(Type.Array(Type.String())),
       memories: Type.Optional(Type.Array(Type.String())),
       skills: Type.Optional(Type.Array(Type.String())),
       tools: Type.Optional(Type.Array(Type.String())),
@@ -5761,7 +5925,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         return result(await consult(args.name, args.question, signal, ctx, {
           memories: args.memories, skills: args.skills, tools: args.tools,
-        }, args.readonly_verify === true));
+        }, args.readonly_verify === true, args.isolated_workdir === true, args.seed_files));
       } catch (error) { return result(String(error), true); }
     },
   });
@@ -6537,13 +6701,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (guards.length > 0) recordProcess({ type: "auto_binding_skipped", hook: "preflight", count: guards.length });
       } else {
       if (guards.length && !prime[0]) return result("preflight requires P1", true);
+      const currentTargetSha = primaryProtectedTargetSha();
+      const guardArgs: Record<string, unknown> = {
+        ...preflightArgs,
+        ...(artifactSha256 ? { sha256: artifactSha256 } : {}),
+        ...(currentTargetSha ? { target_sha256: currentTargetSha } : {}),
+        unit_executions: [...unitToolExecutions],
+      };
       for (const guard of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {
         const current = components.current("tool", guard.name);
         if (!eligible(current) || current.version !== guard.version || current.hash !== guard.hash || !toolSelected(guard))
           return result("preflight tool is not available under the active policy", true);
         const guardResult = !kernelEnabled()
-          ? await pythonSubprocessInvoke(guard.name, guard.body, preflightArgs)
-          : (await python.run({ invoke: { name: guard.name, source: guard.body, args: preflightArgs } },
+          ? await pythonSubprocessInvoke(guard.name, guard.body, guardArgs)
+          : (await python.run({ invoke: { name: guard.name, source: guard.body, args: guardArgs } },
             async () => ({ error: "host access is disabled during preflight" }))).result;
         const output = guardResult.value as { ok?: boolean; reason?: string; error?: string } | undefined;
         const valid = !guardResult.error && output?.ok === true;

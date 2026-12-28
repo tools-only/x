@@ -66,7 +66,7 @@ DEFAULTS: dict[str, Any] = {
     "max_retests_per_artifact": 1,
     "max_consecutive_duplicates": 2,
     "max_identical_tool_repeats": 4,
-    "plateau_switch_after": 2,
+    "plateau_switch_after": 0,
     "max_keep_draft_without_improvement": 3,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
@@ -1159,6 +1159,14 @@ class CognitivePiAlgorithm(Algorithm):
         eval_timeout = self._eval_timeout_seconds()
         if eval_timeout is not None:
             env["FRONTIER_EVAL_TIMEOUT_S"] = str(eval_timeout)
+        eval_python = (
+            os.environ.get("FRONTIER_EVAL_PYTHON")
+            or getattr(getattr(self, "cfg", None), "eval_python", None)
+            or getattr(getattr(self, "cfg", None), "python_executable", None)
+            or sys.executable
+        )
+        if eval_python:
+            env["FRONTIER_EVAL_PYTHON"] = str(eval_python)
         host_root = os.environ.get("FRONTIER_ENGINEERING_ROOT")
         if host_root:
             env["FRONTIER_ENGINEERING_ROOT"] = host_root

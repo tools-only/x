@@ -263,11 +263,21 @@ export function createSelfEvolutionSystem(options: {
     };
   };
   const activate = () => {
-    const validScores = log.list()
-      .filter(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.valid === true)
+    const numericMap = (raw: unknown): Record<string, number> | undefined => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+      const entries = Object.entries(raw as Record<string, unknown>)
+        .filter((e): e is [string, number] => typeof e[1] === "number" && Number.isFinite(e[1]));
+      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    };
+    const validOutcomes = log.list()
+      .filter(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.valid === true);
+    const validScores = validOutcomes
       .map(event => event.payload.score)
       .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
     const bestBefore = validScores.length > 0 ? Math.max(...validScores) : undefined;
+    const latestValidPayload = validOutcomes.at(-1)?.payload as Record<string, unknown> | undefined;
+    const baselineMetrics = numericMap(latestValidPayload?.receiptMetrics);
+    const baselineBreakdown = numericMap(latestValidPayload?.publicBreakdown);
     for (const item of pending) {
       const head = store.current(item.kind, item.name);
       if (head?.version !== item.version || head.hash !== item.hash) continue;
@@ -276,6 +286,8 @@ export function createSelfEvolutionSystem(options: {
       const trial = trials.activate(item, continuity.snapshot().unitId, {
         baselineScore: typeof score === "number" ? score : undefined,
         bestBefore,
+        ...(baselineMetrics ? { baselineMetrics } : {}),
+        ...(baselineBreakdown ? { baselineBreakdown } : {}),
         ...(predicate ? { predicate } : {}),
       });
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "activation", payload: { component: item, superseded: trial.status === "superseded" } }]);
@@ -782,6 +794,9 @@ export function createSelfEvolutionSystem(options: {
           && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
           score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
+          ...(outcome.receiptMetrics ? { receiptMetrics: outcome.receiptMetrics } : {}),
+          ...(outcome.publicBreakdown ? { publicBreakdown: outcome.publicBreakdown } : {}),
+          ...(outcome.noisy === true ? { noisy: true } : {}),
           ...(componentError ? { componentError: true } : {}) };
       });
       for (const trial of settledTrials) {

@@ -24,6 +24,7 @@ export type PendingReviewAttribution = {
   baseline_error_rate: number;
   baseline_unit_tokens: number;
   window_improved: boolean;
+  window_noisy?: boolean;
   window_reverted: boolean;
   window_invoked: boolean;
   window_material_exposed?: boolean;
@@ -60,6 +61,7 @@ export type EvolutionPolicyState = {
 export type EvolutionPolicyObservation = {
   sequence: number;
   improved?: boolean;
+  noisy?: boolean;
   comparable: boolean;
   valid: boolean;
   unitErrors: number;
@@ -355,6 +357,7 @@ export class EvolutionPolicyStore {
     pending.window_tokens_sum += Math.max(0, Number(obs.unitTokens ?? 0) || 0);
     if (obs.comparable) pending.window_comparable = true;
     if (obs.improved === true) pending.window_improved = true;
+    if (obs.noisy === true) pending.window_noisy = true;
     if (obs.mutatedLayerInvoked) pending.window_invoked = true;
     if (obs.mutatedMaterialExposed) pending.window_material_exposed = true;
     if (obs.mutatedMaterialIndexed) pending.window_material_indexed = true;
@@ -393,6 +396,10 @@ export class EvolutionPolicyStore {
       // Host consistency gate kept unverified memory on-demand; without comparable feedback, non-use is inconclusive.
       reward = 0;
       reason = "inconclusive_material_indexed";
+    } else if (pending.window_noisy) {
+      // Noisy evaluations should not thrash layer weights.
+      reward = 0;
+      reason = "inconclusive_noisy_eval";
     } else if (pending.window_comparable || !pending.window_invoked) {
       reward = -0.5;
       reason = pending.window_invoked ? "stale_no_improvement" : "stale_or_dangling";

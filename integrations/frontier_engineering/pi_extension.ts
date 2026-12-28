@@ -36,6 +36,7 @@ export type FrontierPiConfig = {
   latest_failure?: Record<string, unknown>;
   feedback?: Record<string, unknown>;
   enable_consult?: boolean;
+  enable_isolated_consult?: boolean;
   candidate_ids: string[];
   max_turns_per_iteration: number;
   max_identical_tool_repeats?: number;
@@ -281,11 +282,25 @@ export class FrontierPiAdapter implements DomainAdapter {
     const status = raw?.status ?? feedback.status;
     const evaluatorVerdict = !isPrecheckEvidence(source) && typeof feedback.valid === "boolean";
     const rejected = feedback.valid === false || status === "rejected";
+    const numericMap = (raw: unknown): Record<string, number> | undefined => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+      const entries = Object.entries(raw as Record<string, unknown>)
+        .filter((e): e is [string, number] => typeof e[1] === "number" && Number.isFinite(e[1]));
+      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    };
+    const rawMetrics = numericMap(feedback.metrics) ?? {};
+    if (rawMetrics.elapsed_s === undefined && typeof feedback.elapsed_ms === "number" && Number.isFinite(feedback.elapsed_ms)) {
+      rawMetrics.elapsed_s = feedback.elapsed_ms / 1000;
+    }
+    const rawBreakdown = numericMap(feedback.public_breakdown);
     return { unitId, valid: feedback.valid === true && status !== "rejected", done: Boolean(raw?.pass_result?.completed ?? raw?.done ?? feedback.episode_complete),
       failures: Number(raw?.pass_result?.failures ?? (rejected ? 1 : 0)),
       noProgress: raw?.pass_result?.no_progress === true,
       provenance: isPrecheckEvidence(source) ? "agent_precheck" : evaluatorVerdict ? "evaluator" : "host",
       score: typeof feedback.relative_score === "number" ? feedback.relative_score : typeof feedback.score === "number" ? feedback.score : null,
+      ...(Object.keys(rawMetrics).length > 0 ? { receiptMetrics: rawMetrics } : {}),
+      ...(rawBreakdown ? { publicBreakdown: rawBreakdown } : {}),
+      ...(feedback.noise === true ? { noisy: true } : {}),
       summary: String(feedback.validation_diagnostic ?? raw?.summary ?? feedback.summary ?? raw?.pass_result?.facts?.join("; ") ?? ""),
       artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : typeof raw?.sha256 === "string" ? raw.sha256 : undefined,
       checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
@@ -462,7 +477,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     cacheDir: resolve(config.workspace_root, ".harness_cache"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(); cache: ctx.cache_key/put/get/list/delete (HARNESS_CACHE_DIR, persists across clean_slate/parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for ctx.state()/ledger()/log_experiment()/branches()/plateau_view(); Slice 5: ctx.solutions()/diff_solutions()/extract_symbol()/cost_gain_view()/run_bench()/profile(); cache: ctx.cache_key/put/get/list/delete (HARNESS_CACHE_DIR, persists across clean_slate/parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
@@ -706,7 +721,15 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
       }
     },
     workspacePolicy: buildWorkspacePolicy(config),
-    consultPolicy: { allowTransient: true, maxPerUnit: 4, enableReadonlyVerify: true, maxVerifyRounds: 10 },
+    consultPolicy: {
+      allowTransient: true,
+      maxPerUnit: 4,
+      enableReadonlyVerify: true,
+      maxVerifyRounds: 10,
+      enableIsolatedWorkdir: (config.enable_isolated_consult ?? true) && config.enable_consult !== false,
+      maxIsolatedRounds: 10,
+      isolatedTimeoutMs: 240_000,
+    },
   });
   const registerWrapper = (name: string, file: string) => {
     pi.registerCommand?.(name, {

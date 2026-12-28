@@ -2,7 +2,13 @@ import type { Component, LayeredComponents } from "../arc_layered_components.ts"
 
 type Ref = Pick<Component, "kind" | "name" | "version" | "hash">;
 export type TrialTrack = "tool" | "orchestration" | "prompt" | "other";
-export type SuccessPredicateMetric = "score" | "valid_rate" | "failures" | "interventions";
+export type SuccessPredicateMetric =
+  | "score"
+  | "valid_rate"
+  | "failures"
+  | "interventions"
+  | `metrics:${string}`
+  | `breakdown:${string}`;
 export type SuccessPredicateDirection = "increase" | "decrease" | "at_least" | "at_most";
 export type SuccessPredicateCompare = "vs_baseline" | "vs_best" | "window_end";
 export type SuccessPredicate = {
@@ -41,13 +47,26 @@ export type ProvisionalComparison = {
   total_units: number;
   interventions: number;
 };
-export type TrialOutcome = { unitId: number; valid: boolean; failures: number; score?: number | null; authoritative?: boolean; interventions?: number; componentError?: boolean };
+export type TrialOutcome = {
+  unitId: number;
+  valid: boolean;
+  failures: number;
+  score?: number | null;
+  authoritative?: boolean;
+  interventions?: number;
+  componentError?: boolean;
+  receiptMetrics?: Record<string, number>;
+  publicBreakdown?: Record<string, number>;
+  noisy?: boolean;
+};
 export type TrialState = Ref & {
   status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive";
   remaining: number;
   invalidStreak: number;
   baselineScore?: number;
   bestBefore?: number;
+  baselineMetrics?: Record<string, number>;
+  baselineBreakdown?: Record<string, number>;
   predicate?: SuccessPredicate;
   predicateEvaluation?: PredicateEvaluation;
   provisionalComparison?: ProvisionalComparison;
@@ -56,9 +75,15 @@ export type TrialState = Ref & {
   advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention";
 };
 
-const PREDICATE_METRICS = new Set<SuccessPredicateMetric>(["score", "valid_rate", "failures", "interventions"]);
+const PREDICATE_FIXED_METRICS = new Set<string>(["score", "valid_rate", "failures", "interventions"]);
+const PREDICATE_PATH_RE = /^(metrics|breakdown):[A-Za-z0-9_.-]{1,64}$/;
 const PREDICATE_DIRECTIONS = new Set<SuccessPredicateDirection>(["increase", "decrease", "at_least", "at_most"]);
 const PREDICATE_COMPARES = new Set<SuccessPredicateCompare>(["vs_baseline", "vs_best", "window_end"]);
+
+export function isValidPredicateMetric(metric: unknown): metric is SuccessPredicateMetric {
+  if (typeof metric !== "string") return false;
+  return PREDICATE_FIXED_METRICS.has(metric) || PREDICATE_PATH_RE.test(metric);
+}
 
 const round6 = (value: number): number => Number(value.toFixed(6));
 const relRatio = (delta: number, anchor: number): number | null => (anchor !== 0 ? round6(delta / Math.abs(anchor)) : null);
@@ -71,8 +96,8 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
   const record = raw as Record<string, unknown>;
   const metric = record.metric as SuccessPredicateMetric;
   const direction = record.direction as SuccessPredicateDirection;
-  if (!PREDICATE_METRICS.has(metric)) {
-    throw new Error(`success_predicate.metric must be one of: ${[...PREDICATE_METRICS].join(", ")}`);
+  if (!isValidPredicateMetric(metric)) {
+    throw new Error(`success_predicate.metric must be one of: ${[...PREDICATE_FIXED_METRICS].join(", ")}, metrics:<key>, or breakdown:<key>`);
   }
   if (!PREDICATE_DIRECTIONS.has(direction)) {
     throw new Error(`success_predicate.direction must be one of: ${[...PREDICATE_DIRECTIONS].join(", ")}`);
@@ -87,7 +112,8 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
     }
     compare = record.compare as SuccessPredicateCompare;
   } else {
-    compare = metric === "score" && (direction === "increase" || direction === "decrease") ? "vs_baseline" : "window_end";
+    const isBaselineMetric = metric === "score" || metric.startsWith("metrics:") || metric.startsWith("breakdown:");
+    compare = isBaselineMetric && (direction === "increase" || direction === "decrease") ? "vs_baseline" : "window_end";
   }
   let threshold: number | undefined;
   if (record.threshold !== undefined && record.threshold !== null) {
@@ -159,23 +185,41 @@ export function buildProvisionalComparison(trial: TrialState): ProvisionalCompar
 export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation {
   const predicate = trial.predicate;
   if (!predicate) throw new Error("trial has no declared success_predicate");
+  const isBaselineMetric = predicate.metric === "score"
+    || predicate.metric.startsWith("metrics:")
+    || predicate.metric.startsWith("breakdown:");
   const compare: SuccessPredicateCompare = predicate.compare
-    ?? (predicate.metric === "score" && (predicate.direction === "increase" || predicate.direction === "decrease") ? "vs_baseline" : "window_end");
+    ?? (isBaselineMetric && (predicate.direction === "increase" || predicate.direction === "decrease") ? "vs_baseline" : "window_end");
   const adopted = trial.deltas.some(delta => (delta.interventions ?? 0) > 0);
   const auth = trial.deltas.filter(delta => delta.authoritative !== false);
   const valid = auth.filter(delta => delta.valid);
   const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
+  const wantLow = predicate.direction === "decrease" || predicate.direction === "at_most";
   let observed: number | null = null;
   let anchor: number | null = null;
   if (predicate.metric === "score") {
-    observed = scores.length > 0
-      ? (predicate.direction === "decrease" || predicate.direction === "at_most" ? Math.min(...scores) : Math.max(...scores))
-      : null;
+    observed = scores.length > 0 ? (wantLow ? Math.min(...scores) : Math.max(...scores)) : null;
     anchor = compare === "vs_best"
       ? (typeof trial.bestBefore === "number" && Number.isFinite(trial.bestBefore) ? trial.bestBefore : (trial.baselineScore ?? null))
       : compare === "window_end"
         ? (predicate.threshold ?? null)
         : (typeof trial.baselineScore === "number" && Number.isFinite(trial.baselineScore) ? trial.baselineScore : null);
+  } else if (predicate.metric.startsWith("metrics:") || predicate.metric.startsWith("breakdown:")) {
+    const isBreakdown = predicate.metric.startsWith("breakdown:");
+    const key = predicate.metric.slice(isBreakdown ? "breakdown:".length : "metrics:".length);
+    const vals = valid.flatMap(delta => {
+      const map = isBreakdown ? delta.publicBreakdown : delta.receiptMetrics;
+      const v = map?.[key];
+      return typeof v === "number" && Number.isFinite(v) ? [v] : [];
+    });
+    observed = vals.length > 0 ? (wantLow ? Math.min(...vals) : Math.max(...vals)) : null;
+    const baseMap = isBreakdown ? trial.baselineBreakdown : trial.baselineMetrics;
+    const baseVal = baseMap?.[key];
+    anchor = compare === "window_end"
+      ? (predicate.threshold ?? null)
+      : (typeof baseVal === "number" && Number.isFinite(baseVal)
+        ? baseVal
+        : (vals.length >= 2 ? vals[0] : (predicate.threshold ?? null)));
   } else if (predicate.metric === "valid_rate") {
     observed = auth.length > 0 ? round6(valid.length / auth.length) : null;
     anchor = predicate.threshold ?? 1;
@@ -255,7 +299,13 @@ export class TrialController {
   private readonly unused = new Map<string, number>();
   constructor(private readonly options: { window?: number; invalidStreak?: number; dormantAfter?: number; store?: LayeredComponents;
     advisoryOnly?: boolean; failFastOnError?: boolean } = {}) {}
-  activate(ref: Ref, _unitId: number, options: { baselineScore?: number; bestBefore?: number; predicate?: SuccessPredicate } = {}): TrialState {
+  activate(ref: Ref, _unitId: number, options: {
+    baselineScore?: number;
+    bestBefore?: number;
+    baselineMetrics?: Record<string, number>;
+    baselineBreakdown?: Record<string, number>;
+    predicate?: SuccessPredicate;
+  } = {}): TrialState {
     const track = trialTrackOf(ref.kind);
     const existing = this.slots.get(track);
     const superseded = existing && existing.status === "trial" ? { ...existing, status: "superseded" as const } : undefined;
@@ -267,6 +317,8 @@ export class TrialController {
       invalidStreak: 0,
       baselineScore: options.baselineScore,
       ...(typeof options.bestBefore === "number" && Number.isFinite(options.bestBefore) ? { bestBefore: options.bestBefore } : {}),
+      ...(options.baselineMetrics && Object.keys(options.baselineMetrics).length > 0 ? { baselineMetrics: { ...options.baselineMetrics } } : {}),
+      ...(options.baselineBreakdown && Object.keys(options.baselineBreakdown).length > 0 ? { baselineBreakdown: { ...options.baselineBreakdown } } : {}),
       ...(options.predicate ? { predicate: options.predicate } : {}),
       deltas: [],
     };
