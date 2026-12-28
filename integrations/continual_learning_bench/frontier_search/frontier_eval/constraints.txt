@@ -1,0 +1,4 @@
+Set MAX_TOKENS to an integer between 1024 and 32768. Keep the file as one
+assignment. The evaluator reads it as data and passes the value to the native
+CL-Bench ICL system as max_tokens. Maximize mean reward on fixed development
+rollouts. Each rollout starts with an empty ICL history.

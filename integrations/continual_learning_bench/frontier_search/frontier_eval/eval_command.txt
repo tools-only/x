@@ -1,0 +1,1 @@
+{python} -E -B {benchmark_source}/evaluate.py --candidate {candidate}
