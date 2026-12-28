@@ -133,6 +133,8 @@ def _build_frontier_command(
         cmd.append(f"+algorithm.max_wall_seconds={max_wall_seconds}")
     if variant["frontier_arm"] == "periodic_adaptation":
         cmd.append(f"+algorithm.periodic_every_n={periodic_every_n}")
+    elif variant.get("periodic_every_n") is not None:
+        cmd.append(f"+algorithm.periodic_every_n={int(variant['periodic_every_n'])}")
     if max_adapt_reviews > 0:
         cmd.append(f"+algorithm.max_adapt_reviews={max_adapt_reviews}")
     for key in ("review_mode", "evolution_policy_mode", "consistency_mode"):
@@ -141,7 +143,9 @@ def _build_frontier_command(
     for key in ("policy_eta", "token_lambda"):
         if variant.get(key) is not None:
             cmd.append(f"+algorithm.{key}={float(variant[key])}")
-    for key in ("fail_fast_on_error", "enforce_escalation_guard"):
+    if variant.get("max_keep_draft_without_improvement") is not None:
+        cmd.append(f"+algorithm.max_keep_draft_without_improvement={int(variant['max_keep_draft_without_improvement'])}")
+    for key in ("fail_fast_on_error", "enforce_escalation_guard", "starter_pack", "auto_bind"):
         if variant.get(key) is not None:
             cmd.append(f"+algorithm.{key}={'true' if variant[key] else 'false'}")
     return cmd, {}
@@ -171,6 +175,10 @@ def _build_clbench_command(
     }
     if arm_name == "periodic_adaptation":
         env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(periodic_every_n)
+    if variant.get("starter_pack") is not None:
+        sp_flag = "1" if variant["starter_pack"] else "0"
+        env_overrides["CLBENCH_STARTER_PACK"] = sp_flag
+        env_overrides["HARNESS_STARTER_PACK"] = sp_flag
     if max_adapt_reviews > 0:
         env_overrides["CLBENCH_MAX_ADAPT_REVIEWS"] = str(max_adapt_reviews)
     for key, env_key in (

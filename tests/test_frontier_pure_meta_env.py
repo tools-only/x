@@ -158,3 +158,63 @@ def test_frontier_defaults_to_pure_meta_and_keeps_explicit_full(tmp_path: Path) 
         staged_files=[], tracker=tracker, history_row=None, iteration=1,
     )
     assert env_full["HARNESS_STARTER_PACK"] == "1"
+
+
+def test_frontier_auto_bind_and_static_matched_starter_pack_flags(tmp_path: Path) -> None:
+    assert pi_algorithm.DEFAULTS["auto_bind"] is None
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "solver.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    tracker = FrontierEvalTracker(tmp_path, paired_evaluation=False, initial_artifact=target)
+
+    algo_a = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo_a.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "static_matched"}, "llm": type("L", (), {"model": "m"})()})()
+    env_a = algo_a._build_runtime_env(
+        workspace=ws, target_name="solver.py", task_files=ws / "task_files",
+        archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
+        staged_files=[], tracker=tracker, history_row=None, iteration=1,
+    )
+    assert env_a["HARNESS_STARTER_PACK"] == "0"
+
+    algo_c = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo_c.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "static_matched", "starter_pack": True}, "llm": type("L", (), {"model": "m"})()})()
+    env_c = algo_c._build_runtime_env(
+        workspace=ws, target_name="solver.py", task_files=ws / "task_files",
+        archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
+        staged_files=[], tracker=tracker, history_row=None, iteration=1,
+    )
+    assert env_c["HARNESS_STARTER_PACK"] == "1"
+
+    import json
+    algo_b0 = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo_b0.cfg = type("Cfg", (), {
+        "algorithm": {"evolution_arm": "pure_meta", "auto_bind": False, "starter_pack": False},
+        "llm": type("L", (), {"model": "m", "api_base": "http://127.0.0.1:0", "api_key": "k"})(),
+    })()
+    algo_b0.repo_root = str(ROOT)
+    out_cfg = tmp_path / "pi-config.json"
+    algo_b0._write_config(
+        out_cfg,
+        state_dir=tmp_path / "pi-root",
+        workspace=ws,
+        task_files=ws / "task_files",
+        archive_dir=ws / ".archive",
+        harness_tools=ws / ".harness_tools",
+        output=tmp_path,
+        target_name="solver.py",
+        task_text="solve",
+        tracker=tracker,
+        parent={"path": str(target), "sha256": "abc"},
+        history_row=None,
+        options={**pi_algorithm.DEFAULTS, "evolution_arm": "pure_meta", "auto_bind": False, "starter_pack": False},
+        iterations=3,
+        iteration=1,
+        staged_files=[],
+        remaining_wall_s=100.0,
+        remaining_model_calls=20,
+    )
+    payload = json.loads(out_cfg.read_text(encoding="utf-8"))
+    assert payload["auto_bind"] is False
+    assert payload["starter_pack"] is False
+    assert payload["evolution_policy_mode"] == "none"

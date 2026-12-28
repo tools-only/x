@@ -131,14 +131,20 @@ def _ctx_call_counts(text: str) -> dict[str, int]:
 def load_run(run_dir: Path) -> dict[str, Any]:
     """Load all known run artifacts, tolerating absence/malformation."""
     root = run_dir
+    pi_root = root / "harness_pi" if (root / "harness_pi").is_dir() else root
+
+    def _pick(rel: str) -> Path:
+        cand = pi_root / rel
+        return cand if cand.exists() else root / rel
+
     history = _read_jsonl(root / "history.jsonl")
     result = _read_json(root / "result.json")
     state = _read_json(root / ".frontier_state.json")
     ledger = _read_jsonl(root / "work" / "experiment_ledger.jsonl")
-    decisions = _read_jsonl(root / "orchestration-decisions.jsonl")
-    evidence = _read_jsonl(root / "process-evidence.jsonl")
+    decisions = _read_jsonl(_pick("orchestration-decisions.jsonl"))
+    evidence = _read_jsonl(_pick("process-evidence.jsonl"))
     if not evidence:
-        evidence = _read_jsonl(root / "events.jsonl")
+        evidence = _read_jsonl(_pick("events.jsonl"))
 
     # Collect every textual field worth scanning for harness_ctx adoption.
     blob_parts: list[str] = []
@@ -156,7 +162,7 @@ def load_run(run_dir: Path) -> dict[str, Any]:
     blob = "\n".join(blob_parts)
 
     # Collect optional component registry snapshots when present.
-    components_dir = root / "components"
+    components_dir = _pick("components")
     component_defs: list[dict[str, Any]] = []
     if components_dir.is_dir():
         for reg_path in sorted(components_dir.glob("*.json")):
@@ -171,10 +177,15 @@ def load_run(run_dir: Path) -> dict[str, Any]:
                 for item in data["items"]:
                     if isinstance(item, dict) and item.get("kind") and item.get("name"):
                         component_defs.append(item)
-    events_log = _read_jsonl(root / "events.jsonl")
+    events_log = _read_jsonl(_pick("events.jsonl"))
+    economics = _read_json(_pick("evolution-economics-state.json"))
+    policy_path = _pick("evolution-policy-state.json")
+    policy_state = _read_json(policy_path)
+    trial_state = _read_json(_pick("trial-state.json"))
 
     return {
         "root": str(root),
+        "pi_root": str(pi_root),
         "history": history,
         "result": result if isinstance(result, dict) else {},
         "state": state if isinstance(state, dict) else {},
@@ -183,6 +194,10 @@ def load_run(run_dir: Path) -> dict[str, Any]:
         "evidence": evidence,
         "events_log": events_log,
         "component_defs": component_defs,
+        "economics": economics if isinstance(economics, dict) else {},
+        "policy_state": policy_state if isinstance(policy_state, dict) else {},
+        "policy_state_present": policy_path.is_file(),
+        "trial_state": trial_state if isinstance(trial_state, dict) else {},
         "blob": blob,
     }
 
@@ -425,7 +440,12 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
                 "shown": 0,
                 "reads": 0,
                 "invocations": 0,
+                "invocations_manual": 0,
+                "invocations_automatic": 0,
                 "import_invocations": 0,
+                "interventions": 0,
+                "before_submit_invocations": 0,
+                "before_submit_interventions": 0,
                 "action_producing": 0,
                 "errors": 0,
             }
@@ -437,6 +457,7 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
         if item.get("retired"):
             entry["retired"] = True
 
+    auto_vias = {"workflow_before_submit", "precheck", "role_hook", "auto_checker", "auto_digest"}
     events_source = run.get("events_log") or run.get("evidence") or []
     for ev in events_source:
         if not isinstance(ev, dict):
@@ -456,25 +477,47 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
         elif ekind == "component_read":
             entry["reads"] += 1
         elif ekind == "bound_use":
+            via = str(payload.get("via") or "")
             if payload.get("ok") is False:
                 entry["errors"] += 1
             else:
                 entry["invocations"] += 1
-                if payload.get("via") == "harness_tools_import":
+                mode = str(payload.get("invocation_mode") or "")
+                if mode == "automatic" or (not mode and via in auto_vias):
+                    entry["invocations_automatic"] += 1
+                else:
+                    entry["invocations_manual"] += 1
+                if via == "harness_tools_import":
                     entry["import_invocations"] += 1
+                if via == "workflow_before_submit":
+                    entry["before_submit_invocations"] += 1
+                if payload.get("intervened") is True:
+                    entry["interventions"] += 1
+                    if via == "workflow_before_submit":
+                        entry["before_submit_interventions"] += 1
                 if payload.get("action_producing") is True:
                     entry["action_producing"] += 1
         elif ekind == "receipt" and payload.get("control_consumption") is True:
             entry["invocations"] += 1
+            entry["invocations_automatic"] += 1
             if payload.get("changed_action") is True:
                 entry["action_producing"] += 1
+                entry["interventions"] += 1
         elif ekind == "control_consumption" and not run.get("events_log"):
             entry["invocations"] += 1
+            entry["invocations_automatic"] += 1
             if payload.get("changed_action") is True:
                 entry["action_producing"] += 1
+                entry["interventions"] += 1
 
     by_layer: dict[str, dict[str, int]] = {
-        layer: {"defined": 0, "active": 0, "retired": 0, "shown": 0, "reads": 0, "invocations": 0, "import_invocations": 0, "action_producing": 0}
+        layer: {
+            "defined": 0, "active": 0, "retired": 0, "shown": 0, "reads": 0,
+            "invocations": 0, "invocations_manual": 0, "invocations_automatic": 0,
+            "import_invocations": 0, "interventions": 0,
+            "before_submit_invocations": 0, "before_submit_interventions": 0,
+            "action_producing": 0,
+        }
         for layer in ("L1", "L2", "L3", "L4", "L5")
     }
     components: list[dict[str, Any]] = []
@@ -501,7 +544,12 @@ def audit_components_funnel(run: dict[str, Any]) -> dict[str, Any]:
         bucket["shown"] += entry["shown"]
         bucket["reads"] += entry["reads"]
         bucket["invocations"] += entry["invocations"]
+        bucket["invocations_manual"] += entry["invocations_manual"]
+        bucket["invocations_automatic"] += entry["invocations_automatic"]
         bucket["import_invocations"] += entry["import_invocations"]
+        bucket["interventions"] += entry["interventions"]
+        bucket["before_submit_invocations"] += entry["before_submit_invocations"]
+        bucket["before_submit_interventions"] += entry["before_submit_interventions"]
         bucket["action_producing"] += entry["action_producing"]
 
     return {
@@ -592,8 +640,181 @@ def audit_cost_and_hygiene(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def audit_phase3_funnel(
+    run: dict[str, Any],
+    *,
+    stability: dict[str, Any] | None = None,
+    structure: dict[str, Any] | None = None,
+    outcome: dict[str, Any] | None = None,
+    components_funnel: dict[str, Any] | None = None,
+    cost_and_hygiene: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize the 8-stage Phase 3 self-evolution funnel and pure-meta hygiene checks."""
+    st = stability if stability is not None else audit_stability(run)
+    sc = structure if structure is not None else audit_structure(run)
+    oc = outcome if outcome is not None else audit_outcome(run)
+    cf = components_funnel if components_funnel is not None else audit_components_funnel(run)
+    ch = cost_and_hygiene if cost_and_hygiene is not None else audit_cost_and_hygiene(run)
+    evidence = [ev for ev in run.get("evidence", []) if isinstance(ev, dict)]
+    events_log = [ev for ev in run.get("events_log", []) if isinstance(ev, dict)]
+    decisions = [row for row in run.get("decisions", []) if isinstance(row, dict)]
+    result_data = run.get("result") if isinstance(run.get("result"), dict) else {}
+    econ = run.get("economics") if isinstance(run.get("economics"), dict) else {}
+    econ_ledger = econ.get("ledger") if isinstance(econ.get("ledger"), dict) else {}
+    failed_unit_tokens = _int(econ_ledger.get("failed_unit_tokens"))
+    if not failed_unit_tokens:
+        failed_unit_tokens = sum(
+            _int(ev.get("tokens")) for ev in evidence if ev.get("type") == "failed_unit_tokens_recorded"
+        )
+
+    task_tool_errors = sum(
+        1 for ev in evidence if ev.get("type") == "tool" and ev.get("actor") == "task" and ev.get("ok") is False
+    )
+    request_evo_calls = sum(
+        1 for ev in evidence if ev.get("type") in ("task_evolution_requested", "request_evolution")
+    )
+    wf_evolve_requests = sum(1 for ev in evidence if ev.get("type") == "workflow_evolve_request")
+    adapt_due_count = sum(1 for d in decisions if d.get("adapt_due"))
+
+    replay_runs = 0
+    resolved_pos = 0
+    resolved_neg = 0
+    caught = 0
+    fp = 0
+    missed = 0
+    for ev in evidence:
+        if ev.get("type") != "dry_run_replay":
+            continue
+        replay_runs += 1
+        rep = ev.get("report") if isinstance(ev.get("report"), dict) else {}
+        resolved_pos += _int(rep.get("positivesTested"))
+        resolved_neg += _int(rep.get("negativesTested"))
+        caught += _int(rep.get("caughtFailures"))
+        fp += _int(rep.get("falsePositives"))
+        missed += _int(rep.get("missedFailures"))
+
+    comps = cf.get("components", []) if isinstance(cf.get("components"), list) else []
+    by_kind: dict[str, int] = {}
+    before_submit_workflows = 0
+    revised_components = 0
+    version_seen: dict[str, set[Any]] = {}
+    for c in comps:
+        if not isinstance(c, dict):
+            continue
+        kind = str(c.get("kind") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        cid = str(c.get("id") or "")
+        base, _, ver = cid.partition("@v")
+        if base and ver:
+            version_seen.setdefault(base, set()).add(ver)
+        if kind == "orchestration" and _int(c.get("before_submit_invocations")) > 0:
+            before_submit_workflows += 1
+    for vers in version_seen.values():
+        if len(vers) > 1:
+            revised_components += 1
+
+    control_changed = 0
+    for ev in (events_log or evidence):
+        ekind = ev.get("kind") or ev.get("type")
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+        if ekind == "receipt" and payload.get("control_consumption") is True and payload.get("changed_action") is True:
+            control_changed += 1
+        elif ekind == "control_consumption" and not events_log and payload.get("changed_action") is True:
+            control_changed += 1
+
+    trial_state = run.get("trial_state") if isinstance(run.get("trial_state"), dict) else {}
+    trial_verdicts: dict[str, int] = {}
+    for t in trial_state.get("trials", []) if isinstance(trial_state.get("trials"), list) else []:
+        if isinstance(t, dict) and t.get("status"):
+            status = str(t["status"])
+            trial_verdicts[status] = trial_verdicts.get(status, 0) + 1
+
+    sub = sc.get("official_submissions", {}) if isinstance(sc.get("official_submissions"), dict) else {}
+    mwle_updates = sum(1 for ev in evidence if ev.get("type") == "evolution_policy_update")
+    decision_briefs = sum(1 for ev in evidence if ev.get("type") == "decision_brief_shown")
+    plateau_switches = _int(result_data.get("plateau_switches"))
+    if not plateau_switches:
+        plateau_switches = _int((run.get("state") or {}).get("plateau_switches"))
+
+    return {
+        "friction": {
+            "invalid_submissions": _int(sub.get("invalid")),
+            "duplicate_submissions": _int(sub.get("duplicate")),
+            "task_tool_errors": task_tool_errors,
+            "failed_unit_tokens": failed_unit_tokens,
+        },
+        "recognition_and_trigger": {
+            "request_evolution_calls": request_evo_calls,
+            "workflow_evolve_requests": wf_evolve_requests,
+            "adapt_due_count": adapt_due_count,
+            "trigger_modes": cf.get("trigger_modes", {}),
+        },
+        "calibration_replay": {
+            "replay_runs": replay_runs,
+            "resolved_positives": resolved_pos,
+            "resolved_negatives": resolved_neg,
+            "caught_failures": caught,
+            "false_positives": fp,
+            "missed_failures": missed,
+        },
+        "creation_and_binding": {
+            "defined_total": len(comps),
+            "active_total": sum(1 for c in comps if not c.get("retired")),
+            "retired_total": sum(1 for c in comps if c.get("retired")),
+            "by_kind": by_kind,
+            "before_submit_workflows": before_submit_workflows,
+        },
+        "exposure_and_execution": {
+            "shown": sum(_int(c.get("shown")) for c in comps),
+            "reads": sum(_int(c.get("reads")) for c in comps),
+            "invocations_manual": sum(_int(c.get("invocations_manual")) for c in comps),
+            "invocations_automatic": sum(_int(c.get("invocations_automatic")) for c in comps),
+            "errors": sum(_int(c.get("errors")) for c in comps),
+        },
+        "intervention": {
+            "total_interventions": sum(_int(c.get("interventions")) for c in comps),
+            "before_submit_interventions": sum(_int(c.get("before_submit_interventions")) for c in comps),
+            "control_changed_action": control_changed,
+        },
+        "outcome_and_cost": {
+            "initial_score": oc.get("initial_score"),
+            "top_score": oc.get("top_score"),
+            "total_gain": oc.get("total_gain"),
+            "total_tokens": ch.get("total_tokens", 0),
+            "failed_unit_tokens": failed_unit_tokens,
+        },
+        "revision_and_retirement": {
+            "revised_components": revised_components,
+            "retired_components": sum(1 for c in comps if c.get("retired")),
+            "trial_verdicts": trial_verdicts,
+        },
+        "pure_meta_hygiene": {
+            "mwle_state_present": bool(run.get("policy_state_present")),
+            "mwle_updates": mwle_updates,
+            "decision_briefs_shown": decision_briefs,
+            "plateau_switches": plateau_switches,
+            "keep_draft_releases": _int(st.get("keep_draft_releases")),
+        },
+    }
+
+
 def audit_run(run_dir: Path) -> dict[str, Any]:
     run = load_run(Path(run_dir))
+    pi_root = Path(run["pi_root"])
+    stability = audit_stability(run)
+    adoption = audit_adoption(run)
+    structure = audit_structure(run)
+    outcome = audit_outcome(run)
+    components_funnel = audit_components_funnel(run)
+    cost_and_hygiene = audit_cost_and_hygiene(run)
+    phase3_funnel = audit_phase3_funnel(
+        run,
+        stability=stability,
+        structure=structure,
+        outcome=outcome,
+        components_funnel=components_funnel,
+        cost_and_hygiene=cost_and_hygiene,
+    )
     return {
         "run_dir": run["root"],
         "artifacts_present": {
@@ -601,15 +822,16 @@ def audit_run(run_dir: Path) -> dict[str, Any]:
             "result.json": (Path(run_dir) / "result.json").is_file(),
             ".frontier_state.json": (Path(run_dir) / ".frontier_state.json").is_file(),
             "work/experiment_ledger.jsonl": (Path(run_dir) / "work" / "experiment_ledger.jsonl").is_file(),
-            "orchestration-decisions.jsonl": (Path(run_dir) / "orchestration-decisions.jsonl").is_file(),
-            "process-evidence.jsonl": (Path(run_dir) / "process-evidence.jsonl").is_file(),
+            "orchestration-decisions.jsonl": (pi_root / "orchestration-decisions.jsonl").is_file() or (Path(run_dir) / "orchestration-decisions.jsonl").is_file(),
+            "process-evidence.jsonl": (pi_root / "process-evidence.jsonl").is_file() or (Path(run_dir) / "process-evidence.jsonl").is_file(),
         },
-        "stability": audit_stability(run),
-        "adoption": audit_adoption(run),
-        "structure": audit_structure(run),
-        "outcome": audit_outcome(run),
-        "components_funnel": audit_components_funnel(run),
-        "cost_and_hygiene": audit_cost_and_hygiene(run),
+        "stability": stability,
+        "adoption": adoption,
+        "structure": structure,
+        "outcome": outcome,
+        "components_funnel": components_funnel,
+        "cost_and_hygiene": cost_and_hygiene,
+        "phase3_funnel": phase3_funnel,
     }
 
 
@@ -680,6 +902,44 @@ def _format_text(report: dict[str, Any]) -> str:
             f"  folding: events={ch.get('fold_events', 0)} outputs={ch.get('folded_outputs', 0)} "
             f"removed_chars={ch.get('removed_chars', 0)} spills_archived={ch.get('spills_archived', 0)} "
             f"recoveries={ch.get('folded_recoveries', 0)}"
+        )
+    p3 = report.get("phase3_funnel", {})
+    if p3:
+        fr = p3.get("friction", {})
+        rt = p3.get("recognition_and_trigger", {})
+        cr = p3.get("calibration_replay", {})
+        cb = p3.get("creation_and_binding", {})
+        ee = p3.get("exposure_and_execution", {})
+        iv = p3.get("intervention", {})
+        rr = p3.get("revision_and_retirement", {})
+        hy = p3.get("pure_meta_hygiene", {})
+        lines.append("")
+        lines.append("[Phase 3 Funnel & Pure-Meta Hygiene]")
+        lines.append(
+            f"  friction: invalid={fr.get('invalid_submissions', 0)} dup={fr.get('duplicate_submissions', 0)} "
+            f"tool_err={fr.get('task_tool_errors', 0)} failed_tokens={fr.get('failed_unit_tokens', 0)}"
+        )
+        lines.append(
+            f"  trigger: req_evo={rt.get('request_evolution_calls', 0)} wf_evo={rt.get('workflow_evolve_requests', 0)} "
+            f"adapt_due={rt.get('adapt_due_count', 0)}"
+        )
+        lines.append(
+            f"  replay: runs={cr.get('replay_runs', 0)} pos={cr.get('resolved_positives', 0)} "
+            f"neg={cr.get('resolved_negatives', 0)} caught={cr.get('caught_failures', 0)} fp={cr.get('false_positives', 0)}"
+        )
+        lines.append(
+            f"  create/exec: def={cb.get('defined_total', 0)} bs_wf={cb.get('before_submit_workflows', 0)} "
+            f"shown={ee.get('shown', 0)} reads={ee.get('reads', 0)} "
+            f"man={ee.get('invocations_manual', 0)} auto={ee.get('invocations_automatic', 0)} err={ee.get('errors', 0)}"
+        )
+        lines.append(
+            f"  intervene/revise: total={iv.get('total_interventions', 0)} bs={iv.get('before_submit_interventions', 0)} "
+            f"ctrl_chg={iv.get('control_changed_action', 0)} revised={rr.get('revised_components', 0)} retired={rr.get('retired_components', 0)}"
+        )
+        lines.append(
+            f"  hygiene: mwle={hy.get('mwle_state_present')} mwle_upd={hy.get('mwle_updates', 0)} "
+            f"briefs={hy.get('decision_briefs_shown', 0)} plateau_sw={hy.get('plateau_switches', 0)} "
+            f"kd_rel={hy.get('keep_draft_releases', 0)}"
         )
     return "\n".join(lines)
 

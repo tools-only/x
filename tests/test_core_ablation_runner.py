@@ -330,3 +330,57 @@ def test_step1_evolution_policy_config_and_runner(tmp_path: Path) -> None:
     assert r3_cl_cmds["P2g"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "1"
     idx = r3_cl_cmds["P2g"]["command"].index("--system.enforce-escalation-guard")
     assert r3_cl_cmds["P2g"]["command"][idx + 1] == "true"
+
+
+def test_phase3_pure_meta_matrix_dry_run_and_command_isolation(tmp_path: Path) -> None:
+    import run_core_ablations as runner
+
+    cfg = ROOT / "config" / "ablations" / "phase3_pure_meta.json"
+    matrix = runner._load_matrix(cfg)
+    assert runner._resolve_arms(matrix, "phase3_pilot", None) == ["A", "B1", "C"]
+    assert runner._resolve_arms(matrix, "phase3_binding", None) == ["B0", "B1"]
+
+    fe_out = tmp_path / "p3-fe"
+    rc = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "frontier",
+        "--wave", "phase3_all",
+        "--tasks", "JobShop/abz",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(fe_out),
+    ])
+    assert rc == 0
+    cmds = {c["arm_id"]: c for c in json.loads((fe_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert list(cmds.keys()) == ["A", "B0", "B1", "C", "D", "L_full"]
+    for arm_id in ("A", "B0", "B1"):
+        assert "+algorithm.starter_pack=false" in cmds[arm_id]["command"]
+        assert "+algorithm.max_keep_draft_without_improvement=0" in cmds[arm_id]["command"]
+    for arm_id in ("C", "D", "L_full"):
+        assert "+algorithm.starter_pack=true" in cmds[arm_id]["command"]
+    for arm_id in ("A", "B0", "B1", "C", "D"):
+        assert "+algorithm.evolution_policy_mode=none" in cmds[arm_id]["command"]
+        assert "+algorithm.max_keep_draft_without_improvement=0" in cmds[arm_id]["command"]
+    assert "+algorithm.auto_bind=false" in cmds["B0"]["command"]
+    assert "+algorithm.auto_bind=true" in cmds["B1"]["command"]
+    assert "+algorithm.evolution_policy_mode=mwle" in cmds["L_full"]["command"]
+
+    cl_out = tmp_path / "p3-cl"
+    rc_cl = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "clbench",
+        "--wave", "phase3_pilot",
+        "--tasks", "exploitable_poker",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(cl_out),
+    ])
+    assert rc_cl == 0
+    cl_cmds = {c["arm_id"]: c for c in json.loads((cl_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert cl_cmds["A"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "0"
+    assert cl_cmds["B1"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "0"
+    assert cl_cmds["B1"]["env_overrides"]["HARNESS_STARTER_PACK"] == "0"
+    assert cl_cmds["C"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "1"
+    assert cl_cmds["C"]["env_overrides"]["HARNESS_STARTER_PACK"] == "1"

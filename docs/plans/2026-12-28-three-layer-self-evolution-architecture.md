@@ -255,8 +255,104 @@ $$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\
 - 净化隔离全局审视输入/退出协议：输入仅含客观 Self-View、原始 Trajectory 索引与 $E/I/A$ 漏斗；退出时不向任务主上下文回灌反思过程文本。
 
 ### Phase 3：真实运行验证核心命题与断点定位
-- 在固定源码快照与授权预算下运行 **Arm A vs Arm B vs Arm C** 小规模配对真实实验。
-- 沿完整漏斗逐环定位真实断点：`真实摩擦出现 → Agent 识别 → 选择投入 → 设计并绑定 → 真实生效 → 后续执行与干预 → 任务净收益 → 修订或退役`。
+
+在固定源码快照、同一基础模型/推理档位与授权预算下，使用 [`config/ablations/phase3_pure_meta.json`](../../config/ablations/phase3_pure_meta.json) 运行无混杂配对消融实验，先回答核心研究命题（Agent 在纯净自进化底座下能否自主发现缺口、构建并绑定能力、产生真实干预并改善任务结果），再定位真实断点以驱动 Phase 4。
+
+#### 3.1 统一控制条件（所有实验臂共享）
+
+- `consistency_mode: "full"`、`token_lambda: 0.0`、`enforce_escalation_guard: false`、`continuity_max_chars: 4608`
+- `effort_tier: "E0"`（默认 `low`，`lock_effort: false`；同一波次内各臂共享 `model`、`iterations`、`max_model_calls`、`max_wall_seconds` 与 `seed: 42` block-randomized 顺序）
+- 除旧路径对照臂 `L_full` 外，所有臂均设置 `evolution_policy_mode: "none"`、`fail_fast_on_error: false`、`max_keep_draft_without_improvement: 0`（Frontier 同时保持 `plateau_switch_after: 0`、`emit_derived_ledger_views: false`）
+- 推荐任务：Frontier `JobShop/abz`；CL-Bench `exploitable_poker`（即时反馈、零额外准备）与 `blind_spectrum_monitoring`（盲反馈三值中性检查）
+
+#### 3.2 六个实验臂精确配置矩阵
+
+与 [`config/ablations/phase3_pure_meta.json`](../../config/ablations/phase3_pure_meta.json) 1:1 对齐：
+
+| 实验臂 | Frontier (`+algorithm.*`) | CL-Bench (`CLBENCH_*` / `HARNESS_STARTER_PACK`) | `auto_bind` | `starter_pack` | `evolution_policy_mode` / `policy_eta` | `fail_fast_on_error` | `max_keep_draft_without_improvement` | 审视 prompt 与触发方式 |
+|---|---|---|---|---|---|---|---|---|
+| **`A`（Base）** | `evolution_arm=static_matched` | `CLBENCH_ABLATION_ARM=static_matched`、`CLBENCH_EVOLUTION=0`、`STARTER_PACK=0` | 关闭（无发布/无绑定） | `false` | `none` / — | `false` | `0` | 关闭自进化（仅 L1 CodeAct / `codemode`） |
+| **`B0`（Passive Self-Evo）** | `evolution_arm=pure_meta`、`auto_bind=false` | `CLBENCH_ABLATION_ARM=no_auto_binding`、`CLBENCH_EVOLUTION=1`、`STARTER_PACK=0` | `false`（仅手动使用） | `false` | `none` / — | `false` | `0` | 中性 prompt；无自动挂载/无启发式触发（注：见 3.3 披露） |
+| **`B1`（Pure Meta / Arm B）** | `evolution_arm=pure_meta`、`auto_bind=true` | `CLBENCH_ABLATION_ARM=pure_meta`、`CLBENCH_EVOLUTION=1`、`STARTER_PACK=0` | `true`（可编程绑定） | `false` | `none` / — | `false` | `0` | `pi_adapt_prompt_pure_meta.md`；中性 `onEvents: []`（仅 `request_evolution` / workflow `ctx.evolve()` / 显式 `periodic_every_n`） |
+| **`C`（Starter Pack）** | `evolution_arm=static_matched`、`starter_pack=true` | `CLBENCH_ABLATION_ARM=static_matched`、`CLBENCH_EVOLUTION=0`、`STARTER_PACK=1` | 关闭（无发布/无绑定） | `true` | `none` / — | `false` | `0` | 关闭自进化；保留人工 Starter Pack 基线 |
+| **`D`（Starter + Self-Evo）** | `evolution_arm=pure_meta`、`auto_bind=true`、`starter_pack=true` | `CLBENCH_ABLATION_ARM=pure_meta`、`CLBENCH_EVOLUTION=1`、`STARTER_PACK=1` | `true` | `true` | `none` / — | `false` | `0` | 中性 `onEvents: []`；在 Starter Pack 基础上继续自进化 |
+| **`L_full`（Legacy Full）** | `evolution_arm=full` | `CLBENCH_ABLATION_ARM=full`、`CLBENCH_EVOLUTION=1`、`STARTER_PACK=1` | `true` | `true` | `mwle` / `0.7` | `true` | 未覆写（按 `DEFAULTS=0`，需旧草稿切换时显式加 `3`） | 旧统一 prompt（含 L1–L5/MWLE）与启发式触发 |
+
+#### 3.3 单因素配对对照与混杂披露
+
+| 配对对照 | 唯一主差异 | 回答的核心问题 |
+|---|---|---|
+| **`A vs B1`** | 纯净自进化闭环（发布 + 绑定 + 中性反思） | 不依赖人工 Starter Pack、MWLE 或启发式触发时，Agent 能否自主构建能力并优于纯 L1 基线？ |
+| **`A vs C`** | 人工 Starter Pack（`method_loop`、Decision Brief、派生 `harness_ctx` 助手） | 人工预置 Harness 单独带来多少任务增益？ |
+| **`B0 vs B1`** | `auto_bind: false → true` | 可编程执行路径绑定相比“仅被动发布、手动调用”带来多少额外收益？ |
+| **`C vs D`** | 在人工 Starter Pack 上开启纯净自进化 | Agent 能否在人工 Harness 之上继续自主改进？ |
+| **`B1 vs L_full`** | 纯净 L2 底座 vs 旧 L1–L5 MWLE + Starter Pack + 启发式调度 | 剥离预设认知分层与启发式进化控制器后，任务表现、总成本与自主性如何变化？ |
+
+> **混杂变量披露**：在 Frontier 路径下，`B0`（`pure_meta + auto_bind=false`）与 `B1`（`pure_meta + auto_bind=true`）完全共享中性底座，仅切换 `auto_bind`；在 CL-Bench 路径下，`B0` 当前复用预设 `no_auto_binding`（其 `ablation_presets.ts` 会同时影响部分自动绑定与启发式触发入口），解读 CL-Bench 的 `B0 vs B1` 差值时须显式标注该差异，不可简单归因于单个提交前钩子。
+
+#### 3.4 实验波次与执行命令
+
+三个预设波次：
+- `phase3_pilot`：`["A", "B1", "C"]`（先跑 1 repeat 核心三元组定位断点，控制成本）
+- `phase3_binding`：`["B0", "B1"]`（`phase3_pilot` 确认 `B1` 存在自主创建行为后，隔离执行绑定效应）
+- `phase3_all`：`["A", "B0", "B1", "C", "D", "L_full"]`（扩展至 3 repeats 完整对比）
+
+**零费用 dry-run 校验**：
+```powershell
+python tools/run_core_ablations.py `
+  --config config/ablations/phase3_pure_meta.json `
+  --benchmark frontier `
+  --wave phase3_pilot `
+  --tasks JobShop/abz `
+  --repeats 1 `
+  --iterations 8 `
+  --max-model-calls 120 `
+  --output runs/phase3-pilot-dryrun `
+  --dry-run
+```
+
+**授权预算后真实运行模板（Frontier）**：
+```powershell
+python tools/run_core_ablations.py `
+  --config config/ablations/phase3_pure_meta.json `
+  --benchmark frontier `
+  --wave phase3_pilot `
+  --tasks JobShop/abz `
+  --repeats 1 `
+  --iterations 8 `
+  --max-model-calls 120 `
+  --output runs/phase3-pilot-20261228 `
+  --execute --confirm-budget
+```
+
+**CL-Bench 同波次模板**：将上述命令中的 `--benchmark frontier --tasks JobShop/abz` 替换为 `--benchmark clbench --tasks exploitable_poker,blind_spectrum_monitoring`（执行器自动注入 `CLBENCH_STARTER_PACK` 与 `HARNESS_STARTER_PACK`）。
+
+**跑后单 run 审计（零费用）**：
+```powershell
+python tools/audit_frontier_run.py <run_dir>
+python tools/eval_ablation_metrics.py <run_dir>
+```
+
+#### 3.5 预注册纯净度门禁、八环漏斗与 Phase 3 → Phase 4 判定规则
+
+1. **纯净度硬门禁（`pure_meta_hygiene`）**：`A` / `B0` / `B1` 必须同时满足：
+   - `mwle_state_present == false` 且 `mwle_updates == 0`
+   - `decision_briefs_shown == 0`
+   - `plateau_switches == 0` 且 `keep_draft_releases == 0`
+   - 若任一条件被破坏，判定为**实现泄漏**，先修实现再重跑，不解读任务成绩差异。
+2. **八环自进化漏斗（`audit_phase3_funnel`）**：
+   1. `friction`：`invalid_submissions`、`duplicate_submissions`、`task_tool_errors`、`failed_unit_tokens`
+   2. `recognition_and_trigger`：`request_evolution_calls`、`workflow_evolve_requests`、`adapt_due_count`、`trigger_modes`
+   3. `calibration_replay`：`replay_runs`、`resolved_positives`、`resolved_negatives`、`caught_failures`、`false_positives`、`missed_failures`
+   4. `creation_and_binding`：`defined_total`、`active_total`、`retired_total`、`by_kind`、`before_submit_workflows`
+   5. `exposure_and_execution`：`shown`、`reads`、`invocations_manual`、`invocations_automatic`、`errors`
+   6. `intervention`：`total_interventions`、`before_submit_interventions`、`control_changed_action`
+   7. `outcome_and_cost`：`initial_score`、`top_score`、`total_gain`、`total_tokens`（含父/演化/子总消耗）、`failed_unit_tokens`、`elapsed_seconds`
+   8. `revision_and_retirement`：`revised_components`、`retired_components`、`trial_verdicts`
+3. **Phase 3 → Phase 4 推进规则**：
+   - 在 `primary_score`、`valid_rate`、`total_tokens`、`failed_unit_tokens`、`elapsed_seconds` 多维指标下并列报告各臂结果，不以组件数量或调用次数作为奖励。
+   - **定位最早断点**后再决定 Phase 4 的单因素 L2 改动（例如：`friction > 0` 但 `recognition_and_trigger == 0` → 检查自身结构/摩擦可见性；有定义但 `before_submit_workflows == 0` → 检查绑定接口摩擦；有回放但 `resolved == 0` → 检查归档输入对齐；有执行但无修订 → 检查反馈回流与跨压缩连续性）。
+   - 在 Phase 3 真实配对运行暴露具体瓶颈前，**不提前固化** Phase 5 的任何 L3 元策略。
 
 ### Phase 4：按真实断点补齐通用实验底座（L2）
 - 仅针对 Phase 3 真实轨迹暴露的基础条件缺口做单因素补充（如降低现场代码沉淀摩擦、对齐回放输入、加强跨压缩反证留存），禁止回填任务特定启发式。
@@ -269,31 +365,30 @@ $$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\
 
 ## 八、四层证据边界与延后待办衔接
 
-### 8.1 当前证据状态（Phase 2 完成后）
+### 8.1 当前证据状态（Phase 2 默认化完成 + Phase 3 实验配置与审计脚手架就绪）
 
-- **Phase 1 改动（已提交 `850f631`）**：`continuity_state.ts`、`dry_run_verifier.ts`、`host_pi.ts`、`kernel_runtime.ts` 及 3 个测试文件（Node 146/146、pytest 8/8、边界检查零新增违规）。
-- **Phase 2 改动文件**：
+- **Phase 1 改动（已推送 `850f631`）**：`continuity_state.ts`、`dry_run_verifier.ts`、`host_pi.ts`、`kernel_runtime.ts` 及 3 个测试文件（Node 146/146、pytest 8/8、边界检查零新增违规）。
+- **Phase 2 改动（已推送 `ce488b0`）**：
   - 统一 E/I/A 与客观失败成本：`trial_controller.ts`（载体感知 `adopted`、`invocations`/`reads`/`shown`）、`kernel_runtime.ts`（`close()` 分离 `shown`/`reads`/`invocations`/`interventions`、`runWorkflow` 仅 `ops > 0` 记干预）、`evolution_economics.ts`（新增 `failed_unit_tokens` 与 `recordFailedUnitTokens`）、`host_pi.ts`（`component_injection` 改为 `exposed: true, intervention: false`；`ingestExportedToolUses()` 收敛为 `invoked: true, invocation_mode: "manual", intervened: false`；失败单元记录 `failed_unit_tokens`）。
   - 历史轨迹回放修复：`domain_adapter.ts`（`duplicate`/`infraError`/`failureKind`、`resolveArtifact?`）、`dry_run_verifier.ts`（两遍**正样本优先**去重、过滤重复提交与 502/503 环境故障）、`kernel_runtime.ts`（转发 `resolveArtifact`）、`pi_extension.ts`（实现 `FrontierPiAdapter.resolveArtifact` 与 `closeUnit` 失败分类）。
   - 纯净 Arm B（`pure_meta`）与 `starter_pack` 隔离：`ablation_presets.ts`（新增 `pure_meta` / alias `arm_b`）、`host_pi.ts`（`starterPack: false` 禁用 `method_loop`、抑制 `Decision Brief` 与 `adaptHandoff`）、`pi_adapt_prompt_pure_meta.md`（中性无 L1–L5/MWLE 隔离审视 prompt）、`pi_extension.ts`（`pure_meta` 移除启发式触发默认）、`pi_algorithm.py`（`pure_meta` 默认 `starter_pack=False`、`max_keep_draft_without_improvement=0`、导出 `HARNESS_STARTER_PACK`）、`harness_ctx.py`（`HARNESS_STARTER_PACK=0` 时 `help()` 仅暴露原始数据与存储原语）。
   - 真实提交路径可编程编排：`layered_orchestration_worker.ts`、`workflow_runtime.ts`、`kernel_runtime.ts`、`host_pi.ts` 新增可选 `beforeSubmit(candidate, ctx)` 工作流入口（接收真实 `{ code, sha256, target_sha256, unit_executions }`，可组合 `runTool` / `runAgent` / `evolve`，无硬编码交叉检验）。
   - 测试：`tests/kernel_phase2_pure_meta_and_hooks.test.ts`（新增 5 项）、`tests/test_frontier_pure_meta_env.py`（新增 1 项）、`tests/kernel_host_pi_codeact.test.ts`、`tests/kernel_evolution_policy_and_economics.test.ts`。
-  - **默认值切换（Phase 2 默认路径收口，未提交）**：
-    - `ablation_presets.ts`：`normalizeAblationArm(undefined|"")` 默认由 `"full"` 切换为 `"pure_meta"`；为所有显式旧实验臂（`"full"`、`"mwle_frozen"`、`"unified_no_policy"`、`"no_consistency"`、`"l1_l3"`、`"no_auto_binding"`、`"periodic_adaptation"`、`"rolling_summary"`）显式声明 `starterPack: true` 以保持历史对照可复现。
-    - `host_pi.ts`：`evolutionPolicyMode` 默认由 `"mwle"` 切换为 `"none"`；`starterPack` 默认由 `true` 切换为 `false`（关闭未显式启用的 `method_loop`、`adaptHandoff` 与 `Decision Brief`）。
-    - `harness_ctx.py`：`help()` 默认改为仅暴露原始客观数据与存储原语（仅在 `HARNESS_STARTER_PACK=1` 时展示 Starter Pack 派生帮助）。
-    - Frontier（`pi_algorithm.py`、`eval_state.py`、`pi_extension.ts`）：`DEFAULTS["evolution_arm"]` 由 `"full"` 切换为 `"pure_meta"`，`DEFAULTS["max_keep_draft_without_improvement"]` 由 `3` 切换为 `0`，`eval_state.py` `evolution_arm` 默认切换为 `"pure_meta"`；`FrontierPiAdapter.describe()`、`buildWorkspacePolicy()`（`runtimeEnvHint`）与 `installFrontierPi()` 在省略 `evolution_arm` 时默认走 `pure_meta`（`HARNESS_STARTER_PACK=0`、中性无启发式触发）；显式传 `evolution_arm="full"` 仍自动解析 `starter_pack=True` 与旧启发式路径。
-    - CL-Bench（`qwen_cognitive/system.py`、`extension.ts`）：新增 `pure_meta`/`arm_b` 别名并默认归一化为 `"pure_meta"`；`evolutionPolicyMode` 默认切换为 `"none"`，`starterPack` 接线并默认 `false`，`HARNESS_STARTER_PACK` 按实验臂默认导出 `"0"`/`"1"`，`disableHeuristicSchedule` 时避免回退到 `onEventsDefault`；显式 `CLBENCH_ABLATION_ARM=full` 保持旧 MWLE 与启发式触发对照。
-- **已运行本地验证**（Phase 2 基线 `ce488b0`）：
-  - Node 10 文件集合（含新增 `kernel_phase2_pure_meta_and_hooks`）：合并初跑与 2 项测试断言修正后复跑 **151/151 通过**（`task-379` 149/151；`task-393` `kernel_evolution_policy_and_economics` 22/22；复跑 `kernel_phase2_pure_meta_and_hooks` 5/5）。
-  - Python（`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`、`tests/test_harness_ctx_cache.py`、`tests/test_frontier_pi_recovery.py`）：**58 passed**（17 个既有 Windows GBK warning，49.25s）。
-  - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
+- **默认值切换（已推送 `629093e`）**：
+  - `ablation_presets.ts`、`host_pi.ts`、`harness_ctx.py`、`pi_algorithm.py`、`eval_state.py`、`pi_extension.ts`、`qwen_cognitive/system.py`、`integrations/continual_learning_bench/extension.ts` 默认路径均已切换为 `pure_meta`（`evolutionPolicyMode="none"`、`starterPack=false`、`max_keep_draft_without_improvement=0`、`HARNESS_STARTER_PACK="0"`、中性 `onEvents: []` 触发，不回退 `adapt_every=1`）；显式 `evolution_arm="full"` / `CLBENCH_ABLATION_ARM=full` 保持旧 MWLE 与 Starter Pack 对照。
+  - 本地验证：Node 核心 11 文件套件未改动 9 文件全量通过（166/166），补修后 `kernel_core_ablations`（12/12）与 `kernel_phase2_pure_meta_and_hooks`（6/6）通过；Python pytest 75 passed（36 + 39 `test_frontier_pi_recovery.py`）；`npm run check:boundaries` 零新增违规（4 条基线 `best_score`）；额外检查的旧 `clbench_domain_policy.test.ts` + `clbench_extension.test.ts`（44 项）有 11 项在 `pure_meta` 与显式 `full` 下均失败（历史漂移，未越界修改）。
+- **Phase 3 实验配置与审计脚手架（本次提交）**：
+  - 新增 [`config/ablations/phase3_pure_meta.json`](../../config/ablations/phase3_pure_meta.json)（`A / B0 / B1 / C / D / L_full` 六臂与 `phase3_pilot` / `phase3_binding` / `phase3_all` 三波次）；
+  - `pi_algorithm.py` 新增 `DEFAULTS["auto_bind"] = None`、`_default_starter_pack(arm)` 与显式 `auto_bind` 透传；
+  - `tools/run_core_ablations.py` 支持透传 Frontier `starter_pack`、`auto_bind`、`max_keep_draft_without_improvement`、`periodic_every_n` 与 CL-Bench `CLBENCH_STARTER_PACK` / `HARNESS_STARTER_PACK`；
+  - `tools/audit_frontier_run.py` 与 `tools/eval_ablation_metrics.py` 兼容嵌套 `harness_pi/`，补齐手动/自动调用、真实干预、`beforeSubmit`、`dry_run_replay`、`failed_unit_tokens`、`audit_phase3_funnel()` 八环漏斗与 `pure_meta_hygiene` 纯净度检查；
+  - 新增 3 项单元测试：`tests/test_core_ablation_runner.py`、`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`（共 **18/18 passed**），并通过 `phase3_pilot` `--dry-run` 校验。
 
 | 证据层级 | 状态 | Provider / environment | 说明 |
 |---|---|---|---|
-| 功能正确 | 通过 | 本地 Node + Python/pytest | Node 151/151、pytest 58 passed、边界检查零新增违规 |
-| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / QuickJS worker / mock | 未经过真实 Pi runner 与远端 provider 全闭环验证 |
-| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 固定快照 `pure_meta` 配对运行验收 |
+| 功能正确 | 通过 | 本地 Node + Python/pytest | Phase 1/2/默认化套件通过；Phase 3 配置与审计 pytest **18/18**、`--dry-run` 退出 0、边界检查零新增违规 |
+| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / QuickJS worker / mock / dry-run | 尚未执行 `--execute --confirm-budget` 真实 Pi runner 与远端 provider 全闭环 |
+| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 `phase3_pilot`（`A / B1 / C`）真实运行验收 |
 | 净收益 | 未验证 | 无配对真实运行 | 待 Phase 3 / Phase 5 同预算独立重复对照验收 |
 
 ### 8.2 与延后待办的衔接

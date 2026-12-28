@@ -263,3 +263,88 @@ def test_audit_cost_and_hygiene_unpriced_and_reported(tmp_path: Path) -> None:
     ch2 = audit.audit_run(run)["cost_and_hygiene"]
     assert ch2["cost_status"] == "reported"
     assert ch2["reported_cost_usd"] == 0.025
+
+
+def test_audit_phase3_funnel_nested_harness_pi_and_hygiene(tmp_path: Path) -> None:
+    run = tmp_path / "p3-run"
+    pi = run / "harness_pi"
+    comp_dir = pi / "components"
+    comp_dir.mkdir(parents=True)
+    (run / "result.json").write_text(
+        json.dumps({"best_score": 12.0, "plateau_switches": 0, "total_eval_seconds": 5.0}),
+        encoding="utf-8",
+    )
+    (run / "history.jsonl").write_text(
+        "\n".join([
+            json.dumps({"iteration": 1, "valid": True, "score": 10.0}),
+            json.dumps({"iteration": 2, "valid": False, "duplicate": True}),
+            json.dumps({"iteration": 3, "valid": True, "score": 12.0}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (run / ".frontier_state.json").write_text(
+        json.dumps({"solutions": [
+            {"iteration": 1, "valid": True, "score": 10.0},
+            {"iteration": 2, "valid": False, "duplicate": True},
+            {"iteration": 3, "valid": True, "score": 12.0},
+        ]}),
+        encoding="utf-8",
+    )
+    (comp_dir / "registry.json").write_text(
+        json.dumps([
+            {"kind": "orchestration", "name": "gate", "version": 1, "layer": "L5", "retired": False},
+            {"kind": "tool", "name": "chk", "version": 1, "layer": "L1", "retired": False},
+            {"kind": "tool", "name": "chk", "version": 2, "layer": "L1", "retired": True},
+        ]),
+        encoding="utf-8",
+    )
+    (pi / "orchestration-decisions.jsonl").write_text(
+        json.dumps({"adapt_due": True, "trigger_mode": "demand_driven"}) + "\n",
+        encoding="utf-8",
+    )
+    (pi / "events.jsonl").write_text(
+        "\n".join([
+            json.dumps({"actor": "task", "kind": "component_exposure", "payload": {"component": {"kind": "tool", "name": "chk", "version": 1, "layer": "L1"}}}),
+            json.dumps({"actor": "task", "kind": "component_read", "payload": {"component": {"kind": "tool", "name": "chk", "version": 1, "layer": "L1"}}}),
+            json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "tool", "name": "chk", "version": 1, "layer": "L1"}, "ok": True, "via": "harness_tools_import", "invocation_mode": "manual", "intervened": False}}),
+            json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "tool", "name": "chk", "version": 1, "layer": "L1"}, "ok": True, "via": "workflow_before_submit", "invocation_mode": "automatic", "intervened": False}}),
+            json.dumps({"actor": "task", "kind": "bound_use", "payload": {"component": {"kind": "orchestration", "name": "gate", "version": 1, "layer": "L5"}, "ok": True, "via": "workflow_before_submit", "invocation_mode": "automatic", "intervened": True, "action_producing": True}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (pi / "process-evidence.jsonl").write_text(
+        "\n".join([
+            json.dumps({"actor": "task", "type": "tool", "tool": "bash", "ok": False}),
+            json.dumps({"actor": "task", "type": "task_evolution_requested", "reason": "check variance"}),
+            json.dumps({"actor": "task", "type": "workflow_evolve_request", "reason": "need tool"}),
+            json.dumps({"actor": "task", "type": "dry_run_replay", "component": "tool/chk@v1", "report": {"positivesTested": 3, "negativesTested": 2, "caughtFailures": 2, "falsePositives": 0, "missedFailures": 0}}),
+            json.dumps({"actor": "task", "type": "usage", "usage": {"totalTokens": 2500}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (pi / "evolution-economics-state.json").write_text(
+        json.dumps({"ledger": {"failed_unit_tokens": 400}}),
+        encoding="utf-8",
+    )
+    (pi / "trial-state.json").write_text(
+        json.dumps({"trials": [{"status": "promoted"}, {"status": "inconclusive"}]}),
+        encoding="utf-8",
+    )
+
+    report = audit.audit_run(run)
+    p3 = report["phase3_funnel"]
+    assert report["artifacts_present"]["process-evidence.jsonl"] is True
+    assert p3["friction"] == {"invalid_submissions": 1, "duplicate_submissions": 1, "task_tool_errors": 1, "failed_unit_tokens": 400}
+    assert p3["recognition_and_trigger"]["request_evolution_calls"] == 1
+    assert p3["recognition_and_trigger"]["workflow_evolve_requests"] == 1
+    assert p3["recognition_and_trigger"]["adapt_due_count"] == 1
+    assert p3["calibration_replay"] == {"replay_runs": 1, "resolved_positives": 3, "resolved_negatives": 2, "caught_failures": 2, "false_positives": 0, "missed_failures": 0}
+    assert p3["creation_and_binding"]["before_submit_workflows"] == 1
+    assert p3["exposure_and_execution"] == {"shown": 1, "reads": 1, "invocations_manual": 1, "invocations_automatic": 2, "errors": 0}
+    assert p3["intervention"] == {"total_interventions": 1, "before_submit_interventions": 1, "control_changed_action": 0}
+    assert p3["outcome_and_cost"]["failed_unit_tokens"] == 400
+    assert p3["revision_and_retirement"]["revised_components"] == 1
+    assert p3["revision_and_retirement"]["retired_components"] == 1
+    assert p3["revision_and_retirement"]["trial_verdicts"] == {"promoted": 1, "inconclusive": 1}
+    assert p3["pure_meta_hygiene"] == {"mwle_state_present": False, "mwle_updates": 0, "decision_briefs_shown": 0, "plateau_switches": 0, "keep_draft_releases": 0}
+    assert "[Phase 3 Funnel & Pure-Meta Hygiene]" in audit._format_text(report)

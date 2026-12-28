@@ -70,6 +70,7 @@ DEFAULTS: dict[str, Any] = {
     "max_keep_draft_without_improvement": 0,
     "emit_derived_ledger_views": False,
     "starter_pack": None,
+    "auto_bind": None,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
@@ -98,6 +99,11 @@ DEFAULTS: dict[str, Any] = {
     "max_job_wait_seconds": 60,
     "block_long_sleep_seconds": 60,
 }
+
+
+def _default_starter_pack(arm: str) -> bool:
+    return arm not in {"pure_meta", "static_matched", "pure_reason", "fixed"}
+
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
     "fixed": [],
@@ -1175,7 +1181,7 @@ class CognitivePiAlgorithm(Algorithm):
             env["FRONTIER_ENGINEERING_ROOT"] = host_root
         raw_sp = self.cfg.algorithm.get("starter_pack")
         arm_name = str(self.cfg.algorithm.get("evolution_arm") or DEFAULTS["evolution_arm"])
-        starter_pack_enabled = (arm_name != "pure_meta") if raw_sp is None else bool(raw_sp)
+        starter_pack_enabled = _default_starter_pack(arm_name) if raw_sp is None else bool(raw_sp)
         env["HARNESS_STARTER_PACK"] = "1" if starter_pack_enabled else "0"
         return env
 
@@ -2112,12 +2118,12 @@ class CognitivePiAlgorithm(Algorithm):
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
             **({"allow_component_publication": False} if arm in {"static_matched", "pure_reason"} else {}),
-            **({"auto_bind": False} if arm in {"fixed", "pure_reason", "static_matched", "no_auto_binding"} else {}),
+            **({"auto_bind": bool(options["auto_bind"])} if options.get("auto_bind") is not None else ({"auto_bind": False} if arm in {"fixed", "pure_reason", "static_matched", "no_auto_binding"} else {})),
             **({"continuity_mode": "rolling_summary"} if arm == "rolling_summary" else {}),
             "continuity_max_chars": int(options.get("continuity_max_chars") or 8192),
             **({"consistency_mode": str(options["consistency_mode"])} if options.get("consistency_mode") else ({"consistency_mode": "legacy_unverified"} if arm == "no_consistency" else {})),
             **({"evolution_policy_mode": str(options["evolution_policy_mode"])} if options.get("evolution_policy_mode") else ({"evolution_policy_mode": "none"} if arm in {"unified_no_policy", "pure_meta", "pure_reason", "static_matched", "fixed"} else {})),
-            "starter_pack": (arm != "pure_meta") if options.get("starter_pack") is None else bool(options.get("starter_pack")),
+            "starter_pack": _default_starter_pack(arm) if options.get("starter_pack") is None else bool(options.get("starter_pack")),
             **({"policy_eta": float(options["policy_eta"])} if options.get("policy_eta") is not None else ({"policy_eta": 0.0} if arm == "mwle_frozen" else {})),
             "enforce_escalation_guard": bool(options.get("enforce_escalation_guard", False)),
             **({"fail_fast_on_error": bool(options["fail_fast_on_error"])} if options.get("fail_fast_on_error") is not None else {}),
@@ -2339,7 +2345,7 @@ class CognitivePiAlgorithm(Algorithm):
             if "max_keep_draft_without_improvement" not in self.cfg.algorithm:
                 options["max_keep_draft_without_improvement"] = 0
         if options["starter_pack"] is None:
-            options["starter_pack"] = True
+            options["starter_pack"] = _default_starter_pack(str(options["evolution_arm"]))
         iterations = max(1, int(self.cfg.algorithm.get("iterations") or 3))
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         wall_limit = math.inf if configured_wall is None else float(configured_wall)
