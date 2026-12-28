@@ -1,7 +1,7 @@
 # 三层极简通用自进化架构与可演化元策略设计方案
 
 - **日期：** 2026-12-28（Asia/Shanghai）
-- **状态：** Phase 1 已实现并完成本地功能与局部接线验证（Phase 2–5 待实施；真实运行与净收益未验证）
+- **状态：** Phase 1–2 已实现并完成本地功能与局部接线验证（Phase 3–5 待实施；真实运行与净收益未验证）
 - **分支：** `refactor_harness_boundaries`
 - **基线提交：** `78a2048`（`tesla-pure-meta-v2`，构建于 `6a62e84` 与 `8cf3048` 之上；参考 [tesla-pure-meta-v1/v2 变更记录](./2026-12-28-pure-meta-enabling-substrate.md)）
 - **宪法与流程对齐：** [自进化 Agent 设计宪法](../SELF_EVOLVING_AGENT_CONSTITUTION.md)（第五、五之一、六、六之一至六之四、八、九、十之一/之二）、[开发宪法与流程](../development-workflow.md) §0
@@ -201,34 +201,39 @@ $$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\
 ### 6.2 客观算法底座（L2，所有实验臂共享，零价值裁决）
 
 1. **四级执行证据漏斗（`Exposure → Invocation → Intervention → Benefit`）**：
-   - 前三项由运行时客观记录：`exposed`（定义/索引/材料是否进入请求）、`invoked`（实际执行并区分 `manual` 与 `automatic`、成功或报错）、`intervened`（仅当存在可观测运行改变时记真，如 `pre_action` 拦截、控制值变化、校验状态跃迁、上下文渲染集合改变）。
+   - Phase 2 已将 `ComponentAttribution`、`component_injection`、`ingestExportedToolUses()` 与 `TrialController` 的事件口径统一为 `shown`（暴露）、`reads`、`invocations`（区分 `manual` 与 `automatic`）与 `interventions`（仅可观测运行改变记真）；`component_injection` 不再硬编码 `intervention: true`，失败单元执行 token 独立记入 `failed_unit_tokens`，不再一刀切贴 `waste_tokens` 标签。
    - 第四项 **Benefit（因果净收益）** 只能通过具有合理对照的实验建立，**不宣称**单轨迹日志本身具有“因果无偏性”或标准 Sleeping Bandit 动态遗憾界。
-2. **无硬否决的历史轨迹回放服务**：改造 [`dry_run_verifier.ts`](../../packages/cognitive-harness/src/kernel/dry_run_verifier.ts#L145-L190)，保留语法与运行时崩溃安全检查，将 `missed_failure` 由硬拒绝发布改为返回客观回放矩阵（命中数、误拦数、报错与耗时），并支持作为独立工具按需调用。采纳与修订权交还给 Agent。
-3. **谓词驱动的序贯验证与原子回滚**：仅依据 Agent 事先声明的 `success_predicate` 与客观入账事实机械求值（满足保留、不满足恢复）；未声明谓词时仅记录临时比较，不自动保留或回滚。
+2. **无硬否决的历史轨迹校准服务（Historical Trace Calibration）**：
+   - Phase 2 修复了 `extractHistoricalSamples()` 的归档候选关联（`DomainAdapter.resolveArtifact`）与失败分类：排除 `duplicate`、`infra_error`（502/503/环境异常），并采用**正样本优先两遍去重**（确保第 15 单元有效候选不会被第 28 单元重复提交拒绝覆写为负样本）。
+   - 该服务仅输出客观混淆矩阵/报错/耗时/分数事实，不硬否决新能力，也不把全局 Spearman 排序一致性固化为底座策略；真正的反事实任务收益须通过同前缀分叉或配对对照实验验证。
+3. **可编程执行路径绑定与谓词机械求值**：
+   - 在已有真实提交与 `preflight` 路径上补齐通用 `beforeSubmit(candidate, ctx)` 工作流入口（接收真实 `{ code, sha256, target_sha256, unit_executions }`，可自由编排 `runTool` / `runAgent` / `evolve`），不预置默认交叉检验管线。
+   - 仅依据 Agent 事先声明的 `success_predicate` 与载体感知采用资格（可执行载体看 `invocations`/`interventions`，纯文本载体看 `shown`/`reads`/`interventions`）机械求值；不固化连续错误自动回滚规则（除非 Agent 显式声明）。
 
-### 6.3 显式可演化元策略 $\Pi_{\text{meta}}$（L3，可检视、可调参、可替换）
+### 6.3 显式可演化元策略（L3，暂缓定稿，保留为 Phase 5 实验候选）
 
-为同时守住微内核边界并为 ICML 论文提供可验证、可消融的显式策略算法，将以下两类策略放在**第三层**作为一等可修改对象（绝不固化入 L1/L2，也不作为默认强约束覆盖 Arm B）：
+> **方法论决定（2026-12-28）**：此前讨论的 EGB-MP（UCB-Knapsack + VoI Scheduler + Sequential Predicate Test）暂缓定稿，不提前固化进系统。原因包括：(1) 恒定上下文税下若 $d \le \delta$ 则无法保证清退（原命题 1 有反例）；(2) 热/冷切换改变模型输入，严格成立的是**执行挂载完整性** $\operatorname{Bindings}(H_{\text{hot}})=\operatorname{Bindings}(H_{\text{cold}})$ 而非行为分布不变；(3) 自动调用 `0.5` 权重与仅统计修改审视仍存在归因/选择偏差；(4) 固定 $(\phi_{\text{light}},\kappa_{\text{light}})=(0.65,0.4)$ 等价于双阈值。
 
-1. **证据约束的上下文税注意力调度（Evidence-Constrained Context-Tax Attention Tiering）**：
-   - **严格限定作用面**：仅调整**上下文展示层**（常驻注入 vs 冷区按需索引），**绝不**暗中停用 Agent 绑定的 `pre_action` 预检、`post_receipt` 提取器或 `orchestration` 管线（彻底避免“1% 低频高危预检被误降权”）。
-   - 针对仅依靠上下文暴露的文本资产（未绑定校验器的 `memory` / `skill` / `prompt`），结合客观 $E/I/A$ 计数与每轮 token 税 $\tau(c)$ 进行热区优先级排序；超预算时将长期零活动高税条目移至按需索引并在 Self-View 透明说明，Agent 可随时召回、固定或退役。
-2. **地平线感知的隔离审视调度（Horizon-Aware Isolated Reflection Scheduling）**：
-   - 基于剩余预算 $H_t$、近期客观摩擦统计（失败率、停滞长度、无效消耗占比）与历史审视成本，决策何时开启隔离全局审视，并在预算尾声自然收敛，减少无谓末期开销。
-3. **二阶可演化性**：$\Pi_{\text{meta}}$ 自身暴露在 Self-View 中，Agent 可在发现其不适合当前任务时修改参数或完整替换。
+- 后续在 Phase 3 纯净 Arm B 真实运行暴露真实瓶颈后，再在第三层分别独立挂载与评估可选、可修改的元策略：
+  - **上下文展示调度**：仅调控常驻热区 vs 冷区按需索引，严格保持 $\operatorname{Bindings}(H_{\text{hot}})=\operatorname{Bindings}(H_{\text{cold}})$；
+  - **预算/审视调度**：纳入全部发起审视（含 `no_change` 与失败），按档位分别记录经验收益与成本，明确其为**经验收益估计**而非无偏因果效应。
+- 与[设计宪法第六条](../SELF_EVOLVING_AGENT_CONSTITUTION.md#L94-L101)的关系：现行第六条保留了“单任务策略实验暂缓开放进化策略本身反射”的阶段性限定例外；后续开放第三层元策略可修改实验（**B+ 固定 vs 可修改**）将在对应变更记录中显式标注该例外解除范围。
 
-### 6.4 ICML 实验与消融矩阵
+### 6.4 收敛后的 ICML 消融矩阵
 
-在完全同一套 L1+L2 底座上支持干净的配对对照（固定源码快照、同模型、同总预算、独立重复）：
+在完全同一套 L1+L2 底座上控制混杂变量，独立检验各机制与策略对任务结果的增量贡献：
 
 | 实验臂 | 配置组成 | 核心研究问题 |
 |---|---|---|
-| **Arm A（Base）** | 仅 L1（含 CodeAct/`codemode`），关闭自进化 | 基础模型自身的任务能力基线 |
-| **Arm C（Hand-Crafted）** | L1 + 人工 Starter Pack，关闭自进化 | 开发者人工 Harness 的收益水平 |
-| **Arm B（Pure Self-Evo）** | L1 + L2 纯净底座，**无** Starter Pack、**无** $\Pi_{\text{meta}}$ | **核心命题**：纯模型能否基于真实摩擦自主长出有效且结构多样的 Harness？ |
-| **Arm B+（Ours: $+\Pi_{\text{meta}}$）** | L1 + L2 + 第三层显式可演化 $\Pi_{\text{meta}}$ | 显式元策略能否弥补元认知瓶颈？Agent 能否进一步修订它？ |
-| **Arm D（Starter + Ours）** | L1 + L2 + Starter Pack + $\Pi_{\text{meta}}$ | Agent 能否在人工 Harness 上继续演化并超越 Arm C？ |
-| **核心消融** | (1) 历史 L1–L5 MWLE 对照；(2) 关闭历史回放服务；(3) 关闭证据门控（退回全归因）；(4) 冻结 $\Pi_{\text{meta}}$ vs 允许 Agent 修改 $\Pi_{\text{meta}}$ | 逐项剥离每项机制与策略的独立净贡献 |
+| **A（Base）** | 仅 L1 底座（CodeAct/`codemode`） | 基础模型原始任务能力 |
+| **B0（Passive Self-Evo）** | 自反射 + 手动使用（注：若复用 `no_auto_binding` 须披露其同时关闭多种自动绑定） | Agent 能否自主创造有用能力 |
+| **B1（Pure Meta / Arm B）** | B0 + 可编程执行绑定（`pure_meta`：关 MWLE、关 `starter_pack`、关启发式触发、中性 prompt） | **核心命题**：Agent 能否把新能力绑定到真实执行路径并自主演化？ |
+| **B2（+ Trace Calibration）** | B1 + 通用历史轨迹校准服务 | 低成本历史验证能否改善上线质量与评测效率？ |
+| **B3（+ Budget Policy）** | B2 + 可选第三层预算/审视调度（独立消融） | 预算调度能否提高资源利用效率？ |
+| **B4（+ Context Policy）** | B2 + 可选第三层上下文展示调度（独立消融） | 上下文管理能否改善长任务表现与认知连续性？ |
+| **B+（Combined L3）** | B2 + 两种元策略（对照**固定 vs Agent 可修改**） | 两种策略联合收益与二阶自进化额外贡献 |
+| **C（Starter Pack）** | 人工 Starter Pack，关闭自进化 | 人工 Harness 基线 |
+| **D（Starter + Self-Evo）** | Starter Pack + 自进化 | Agent 能否在人工 Harness 上继续改进？ |
 
 ---
 
@@ -264,25 +269,25 @@ $$\max_{\pi}\;\mathbb{E}\bigl[U_{\text{task}}\bigr] \qquad \text{s.t.}\quad C_{\
 
 ## 八、四层证据边界与延后待办衔接
 
-### 8.1 当前证据状态（Phase 1 完成后）
+### 8.1 当前证据状态（Phase 2 完成后）
 
-- **Phase 1 改动文件**：
-  - `packages/cognitive-harness/src/kernel/continuity_state.ts`（`factPriorityMap()`、`anchors(options?)`、`render(maxChars, options?)` 支持 `priorityOrder`）
-  - `packages/cognitive-harness/src/kernel/host_pi.ts`（接通 `factPriorityOrder` 渲染与 `control_consumption`；修通 `solveStep` `ctx.evolve()` 与新增 TASK 专属 `request_evolution` 工具；对齐 `workflow_unit_outcome.boundary` 与 `after_settle_override` 原因；修正 `recordBoundUse` / `recordBoundUses` / `runRole` / `precheck` 的 `invoked`/`invocation_mode`/`intervened` 诚实口径；`reflect_component` 输出与记录 `dry_run_replay`）
-  - `packages/cognitive-harness/src/kernel/kernel_runtime.ts`（`ComponentAttribution` 新增 `invocations_manual`、`invocations_automatic`、`interventions`；记录 `dryRunReports` 并仅在 `caughtFailures > 0 && falsePositives === 0 && missedFailures === 0` 时写入 `supported` `dryRunProof`）
-  - `packages/cognitive-harness/src/kernel/dry_run_verifier.ts`（`missed_failure` 由硬拒绝改为 `ok: true` + `advisory` 客观回放报告，保留 `false_positive` / `runtime_error` 安全校验）
-  - 测试：`tests/kernel_phase1_honest_boundaries.test.ts`（新增 4 项）、`tests/kernel_dry_run_verifier.test.ts`、`tests/kernel_workflow_use_tracking.test.ts`
+- **Phase 1 改动（已提交 `850f631`）**：`continuity_state.ts`、`dry_run_verifier.ts`、`host_pi.ts`、`kernel_runtime.ts` 及 3 个测试文件（Node 146/146、pytest 8/8、边界检查零新增违规）。
+- **Phase 2 改动文件**：
+  - 统一 E/I/A 与客观失败成本：`trial_controller.ts`（载体感知 `adopted`、`invocations`/`reads`/`shown`）、`kernel_runtime.ts`（`close()` 分离 `shown`/`reads`/`invocations`/`interventions`、`runWorkflow` 仅 `ops > 0` 记干预）、`evolution_economics.ts`（新增 `failed_unit_tokens` 与 `recordFailedUnitTokens`）、`host_pi.ts`（`component_injection` 改为 `exposed: true, intervention: false`；`ingestExportedToolUses()` 收敛为 `invoked: true, invocation_mode: "manual", intervened: false`；失败单元记录 `failed_unit_tokens`）。
+  - 历史轨迹回放修复：`domain_adapter.ts`（`duplicate`/`infraError`/`failureKind`、`resolveArtifact?`）、`dry_run_verifier.ts`（两遍**正样本优先**去重、过滤重复提交与 502/503 环境故障）、`kernel_runtime.ts`（转发 `resolveArtifact`）、`pi_extension.ts`（实现 `FrontierPiAdapter.resolveArtifact` 与 `closeUnit` 失败分类）。
+  - 纯净 Arm B（`pure_meta`）与 `starter_pack` 隔离：`ablation_presets.ts`（新增 `pure_meta` / alias `arm_b`）、`host_pi.ts`（`starterPack: false` 禁用 `method_loop`、抑制 `Decision Brief` 与 `adaptHandoff`）、`pi_adapt_prompt_pure_meta.md`（中性无 L1–L5/MWLE 隔离审视 prompt）、`pi_extension.ts`（`pure_meta` 移除启发式触发默认）、`pi_algorithm.py`（`pure_meta` 默认 `starter_pack=False`、`max_keep_draft_without_improvement=0`、导出 `HARNESS_STARTER_PACK`）、`harness_ctx.py`（`HARNESS_STARTER_PACK=0` 时 `help()` 仅暴露原始数据与存储原语）。
+  - 真实提交路径可编程编排：`layered_orchestration_worker.ts`、`workflow_runtime.ts`、`kernel_runtime.ts`、`host_pi.ts` 新增可选 `beforeSubmit(candidate, ctx)` 工作流入口（接收真实 `{ code, sha256, target_sha256, unit_executions }`，可组合 `runTool` / `runAgent` / `evolve`，无硬编码交叉检验）。
+  - 测试：`tests/kernel_phase2_pure_meta_and_hooks.test.ts`（新增 5 项）、`tests/test_frontier_pure_meta_env.py`（新增 1 项）、`tests/kernel_host_pi_codeact.test.ts`、`tests/kernel_evolution_policy_and_economics.test.ts`。
 - **已运行本地验证**：
-  - Node 9 文件集合（`kernel_phase1_honest_boundaries`、`kernel_pure_meta_primitives`、`kernel_workflow_use_tracking`、`kernel_dry_run_verifier`、`kernel_component_lifecycle`、`kernel_host_pi_codeact`、`kernel_evolution_policy_and_economics`、`kernel_core_ablations`、`kernel_unit_settlement`）：合并全集与修正后复跑 **146/146 通过**（`task-198` 初跑 142/146；`task-229` 中 `kernel_dry_run_verifier` 4/4 与 `kernel_phase1_honest_boundaries` 4/4 通过；`task-244` 中 `kernel_workflow_use_tracking` 9/9 通过）。
-  - Python（`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`）：**8 passed**（0.40s）。
+  - Node 10 文件集合（含新增 `kernel_phase2_pure_meta_and_hooks`）：合并初跑与 2 项测试断言修正后复跑 **151/151 通过**（`task-379` 149/151；`task-393` `kernel_evolution_policy_and_economics` 22/22；复跑 `kernel_phase2_pure_meta_and_hooks` 5/5）。
+  - Python（`tests/test_audit_frontier_run.py`、`tests/test_frontier_pure_meta_env.py`、`tests/test_harness_ctx_cache.py`、`tests/test_frontier_pi_recovery.py`）：**58 passed**（17 个既有 Windows GBK warning，49.25s）。
   - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
-- **已记录后续事项**：`ingestExportedToolUses()`（[`host_pi.ts`](../../packages/cognitive-harness/src/kernel/host_pi.ts#L2029)，`.harness_tools` import 路径）为保持既有 import 遥测测试兼容暂未改动 `action_producing: true`，计划在 **Phase 2** 统一收敛为 `invoked(manual)` 口径。
 
 | 证据层级 | 状态 | Provider / environment | 说明 |
 |---|---|---|---|
-| 功能正确 | 通过 | 本地 Node + Python/pytest | Node 146/146、pytest 8/8、边界检查零新增违规 |
-| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / kernel mock | 未经过真实 Pi runner 与远端 provider 全闭环验证 |
-| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 固定快照配对运行验收 |
+| 功能正确 | 通过 | 本地 Node + Python/pytest | Node 151/151、pytest 58 passed、边界检查零新增违规 |
+| 全链路可达 | 局部接线通过；真实链路未验证 | 本地 `host_pi` / QuickJS worker / mock | 未经过真实 Pi runner 与远端 provider 全闭环验证 |
+| 自主采用 | 未验证 | 无真实 provider 运行 | 待 Phase 3 固定快照 `pure_meta` 配对运行验收 |
 | 净收益 | 未验证 | 无配对真实运行 | 待 Phase 3 / Phase 5 同预算独立重复对照验收 |
 
 ### 8.2 与延后待办的衔接

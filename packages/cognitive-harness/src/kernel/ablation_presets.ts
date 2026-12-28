@@ -9,6 +9,7 @@ export const CANONICAL_ABLATION_ARMS = [
   "periodic_adaptation",
   "rolling_summary",
   "unified_no_policy",
+  "pure_meta",
   "mwle_frozen",
   "no_consistency",
 ] as const;
@@ -31,6 +32,8 @@ const ABLATION_ALIASES: Record<string, AblationArm> = {
   no_continuity: "rolling_summary",
   unified_no_policy: "unified_no_policy",
   no_policy: "unified_no_policy",
+  pure_meta: "pure_meta",
+  arm_b: "pure_meta",
   mwle_frozen: "mwle_frozen",
   mwle_eta0: "mwle_frozen",
   policy_frozen: "mwle_frozen",
@@ -54,6 +57,8 @@ export type AblationPreset = {
   allowedLayers: readonly CapabilityLayer[];
   autoBind: boolean;
   seedMethodSkill: boolean;
+  starterPack?: boolean;
+  disableHeuristicSchedule?: boolean;
   continuityMode: "structured" | "rolling_summary";
   continuityMaxChars?: number;
   lockPeriodic: boolean;
@@ -145,6 +150,25 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
+        continuityMode: "structured",
+        lockPeriodic: false,
+        evolutionPolicyMode: "none",
+        consistencyMode: "full",
+        tokenLambda: 0,
+        enforceEscalationGuard: false,
+        failFastOnError: false,
+      };
+    case "pure_meta":
+      return {
+        arm,
+        evolutionEnabled: true,
+        allowComponentPublication: true,
+        allowedLayers: fullLayers,
+        autoBind: true,
+        seedMethodSkill: false,
+        starterPack: false,
+        disableHeuristicSchedule: true,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "none",

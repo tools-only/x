@@ -429,7 +429,7 @@ test("Reading executable component source is not a successful invocation", async
   } finally { hooks.get("session_shutdown")?.(); }
 });
 
-test("Host reclassifies invalid-unit execution as waste without charging provider failures twice", async () => {
+test("Host tracks failed-unit execution objectively in failed_unit_tokens without misclassifying as waste or double counting", async () => {
   const root = mkdtempSync(join(tmpdir(), "host-waste-"));
   const { api, tools, commands, hooks } = makeFakePi();
   installPiHost(api, { root, adapter: makeAdapter(), reviewPrompt: "review", prime: [true, true, true, true],
@@ -444,11 +444,13 @@ test("Host reclassifies invalid-unit execution as waste without charging provide
       action_id: sub.details.action_id, status: "rejected", episode_complete: true, run_complete: false } }) + "\n");
     await commands.get("_cognitive_sync").handler("2");
     const readLedger = () => JSON.parse(readFileSync(join(root, "evolution-economics-state.json"), "utf8")).ledger;
-    assert.equal(readLedger().exec_tokens, 0);
-    assert.equal(readLedger().waste_tokens, 1200);
+    assert.equal(readLedger().exec_tokens, 1000);
+    assert.equal(readLedger().failed_unit_tokens, 1000);
+    assert.equal(readLedger().waste_tokens, 200);
     assert.equal(readLedger().total_tokens, 1200);
     await commands.get("_cognitive_sync").handler("2");
-    assert.equal(readLedger().waste_tokens, 1200, "receipt replay must not double transfer");
+    assert.equal(readLedger().failed_unit_tokens, 1000, "receipt replay must not double record");
+    assert.equal(readLedger().waste_tokens, 200, "receipt replay must not double transfer");
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "q2" } }) + "\n");
     await commands.get("_cognitive_sync").handler("3");
     await hooks.get("message_end")({ message: { role: "assistant", usage: { totalTokens: 500 } } });
@@ -456,8 +458,9 @@ test("Host reclassifies invalid-unit execution as waste without charging provide
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: {
       action_id: next.details.action_id, status: "executed", episode_complete: true, run_complete: false } }) + "\n");
     await commands.get("_cognitive_sync").handler("4");
-    assert.equal(readLedger().exec_tokens, 500, "unscored valid exploration is not waste");
-    assert.equal(readLedger().waste_tokens, 1200);
+    assert.equal(readLedger().exec_tokens, 1500, "unscored valid exploration stays in exec_tokens");
+    assert.equal(readLedger().failed_unit_tokens, 1000);
+    assert.equal(readLedger().waste_tokens, 200);
     assert.equal(readLedger().total_tokens, 1700);
   } finally { hooks.get("session_shutdown")?.(); }
 });

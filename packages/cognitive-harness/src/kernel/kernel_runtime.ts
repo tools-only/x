@@ -174,15 +174,19 @@ export function createSelfEvolutionSystem(options: {
       if (adapterCheck && !adapterCheck.ok) return adapterCheck;
       if (options.dryRun?.enabled) {
         if (candidate.kind === "tool" && options.runTool) {
+          const resolveArtifact = options.adapter.resolveArtifact
+            ? (hash: string) => options.adapter.resolveArtifact!(hash)
+            : undefined;
           const report = await dryRunToolCandidate({
             candidate,
             log,
             runTool: options.runTool,
             buildArgs: options.dryRun.buildToolArgs,
+            resolveArtifact,
           });
           dryRunReports.set(reportKey, report);
           if (!report.ok) return { ok: false, reason: report.reason };
-          const historical = extractHistoricalSamples(log);
+          const historical = extractHistoricalSamples(log, 2, { resolveArtifact });
           if (report.samplesTested > 0 && (report.caughtFailures ?? 0) > 0
             && report.falsePositives === 0 && report.missedFailures === 0
             && historical.positives.length > 0 && historical.negatives.length > 0)
@@ -668,13 +672,13 @@ export function createSelfEvolutionSystem(options: {
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "workflow_trial", payload: decision as unknown as Record<string, unknown> }]);
       return decision;
     },
-    async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
-      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number;
+    async runWorkflow(entrypoint: "solveStep" | "beforeSubmit" | "afterSettle", opts: {
+      handlers: WorkflowHandlers; outcome?: SettleOutcome; candidate?: Record<string, unknown>; noProgressStreak?: number; timeoutMs?: number;
       signal?: AbortSignal; requestId?: string; optional?: boolean;
     }) {
       const active = system.activeWorkflow();
       const compiled = await compileWorkflow(active.body, 15000, opts.signal);
-      if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle")) {
+      if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle" || entrypoint === "beforeSubmit")) {
         return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true, source: active.component };
       }
       const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
@@ -683,6 +687,7 @@ export function createSelfEvolutionSystem(options: {
         entrypoint,
         snapshot,
         outcome: opts.outcome,
+        candidate: opts.candidate,
         handlers: opts.handlers,
         maxOps: control.getMaxWorkflowOpsPerStep(),
         timeoutMs: opts.timeoutMs,
@@ -690,7 +695,7 @@ export function createSelfEvolutionSystem(options: {
       });
       if (active.component) {
         append([{ unitId: snapshot.state.unitId, requestId: opts.requestId, actor: "system", kind: "receipt",
-          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
+          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: res.ops.length > 0, changed_action: res.ops.length > 0 } }]);
         store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
       }
       return { ...res, skipped: false, source: active.component };
@@ -789,13 +794,14 @@ export function createSelfEvolutionSystem(options: {
             && component.version === ref.version && component.hash === ref.hash;
         });
         if (activation && event.seq < activation.seq) continue;
-        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, interventions: 0, changed_action: false };
         facts.shown ||= event.kind === "component_exposure";
-        if (event.kind === "component_read"
-            // An automatic role run (sensor/digest/checker) is an observation the host makes on its own,
-            // not a change the agent chose: it counts as use for attribution but not as an intervention.
-            || event.kind === "bound_use" && event.payload.ok === true && event.payload.automatic !== true
-            || event.kind === "receipt" && event.payload.intervention === true) facts.interventions++;
+        if (event.kind === "component_read") facts.reads++;
+        if (event.kind === "bound_use" && event.payload.ok === true) facts.invocations++;
+        if ((event.kind === "bound_use" && event.payload.ok === true && (event.payload.intervened === true || event.payload.action_producing === true))
+            || (event.kind === "receipt" && (event.payload.intervened === true || event.payload.intervention === true || event.payload.changed_action === true))) {
+          facts.interventions++;
+        }
         facts.changed_action ||= event.payload.changed_action === true;
         components.set(key, facts);
       }
@@ -805,6 +811,9 @@ export function createSelfEvolutionSystem(options: {
       const settledTrials = trials.recordAll(activeTrial => {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
+        const invocations = trialFacts?.invocations ?? 0;
+        const reads = trialFacts?.reads ?? 0;
+        const shown = trialFacts?.shown ?? false;
         const componentError = log.list().some(event =>
           event.unitId === outcome.unitId
           && event.kind === "bound_use"
@@ -814,6 +823,7 @@ export function createSelfEvolutionSystem(options: {
           && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
           score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
+          invocations, reads, shown,
           ...(outcome.receiptMetrics ? { receiptMetrics: outcome.receiptMetrics } : {}),
           ...(outcome.publicBreakdown ? { publicBreakdown: outcome.publicBreakdown } : {}),
           ...(outcome.noisy === true ? { noisy: true } : {}),

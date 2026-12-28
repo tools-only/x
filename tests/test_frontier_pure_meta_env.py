@@ -93,3 +93,39 @@ def test_state_snapshot_omits_derived_ledger_views_by_default(tmp_path: Path) ->
     for raw_key in ("solutions", "trajectory_rows", "official_eval_budget", "run_health"):
         assert raw_key in snap, f"raw fact {raw_key} must remain present"
     assert all("pareto_tags" not in r for r in snap["trajectory_rows"])
+
+
+def test_pure_meta_env_and_help_hide_starter_pack_helpers(tmp_path: Path, monkeypatch) -> None:
+    assert "pure_meta" in pi_algorithm.EVOLUTION_ARMS
+    assert pi_algorithm.DEFAULTS["starter_pack"] is None
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "solver.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    tracker = FrontierEvalTracker(tmp_path, paired_evaluation=False, initial_artifact=target)
+    algo = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algo.cfg = type("Cfg", (), {"algorithm": {"evolution_arm": "pure_meta"}, "llm": type("L", (), {"model": "m"})()})()
+
+    env = algo._build_runtime_env(
+        workspace=ws, target_name="solver.py", task_files=ws / "task_files",
+        archive_dir=ws / ".archive", state_file=tmp_path / "state.json",
+        staged_files=[], tracker=tracker, history_row=None, iteration=1,
+    )
+    assert env["HARNESS_STARTER_PACK"] == "0"
+
+    sys.path.insert(0, str(ROOT / "packages" / "cognitive-harness" / "src"))
+    import harness_ctx  # type: ignore
+
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "0")
+    minimal_help = harness_ctx.help()
+    assert "ctx.official_ledger(" in minimal_help
+    assert "ctx.solutions(" in minimal_help
+    assert "ctx.branches(" not in minimal_help
+    assert "ctx.diff_solutions(" not in minimal_help
+    assert "ctx.plateau_view(" not in minimal_help
+    assert "ctx.run_bench(" not in minimal_help
+
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
+    full_help = harness_ctx.help()
+    assert "ctx.branches(" in full_help
+    assert "ctx.diff_solutions(" in full_help

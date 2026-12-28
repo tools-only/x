@@ -205,6 +205,7 @@ export type PiHostOptions = {
   trialWindow?: number;
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   seedMethodSkill?: boolean;
+  starterPack?: boolean;
   allowRetireAnyKind?: boolean;
   defaultEvolution?: {
     mode: "periodic" | "on_events";
@@ -350,6 +351,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     ...(baseAdapter.validateCandidate
       ? { validateCandidate: (candidate: any, log: any) => baseAdapter.validateCandidate!(candidate, log) }
       : {}),
+    ...(baseAdapter.resolveArtifact
+      ? { resolveArtifact: (artifactHash: string) => baseAdapter.resolveArtifact!(artifactHash) }
+      : {}),
   };
   const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
   let runToolForKernel: ((item: Component, args: unknown) => Promise<unknown>) | undefined;
@@ -363,7 +367,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     allowedCarriers: options.allowedCarriers as CarrierKind[] | undefined,
     advisoryTrials: options.advisoryTrials === true || !verifiedOutcome(), trialWindow: options.trialWindow,
     failFastOnError: options.failFastOnError === true,
-    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.seedMethodSkill,
+    enforceUsageForRevise: options.enforceUsageForRevise, seedMethodSkill: options.starterPack === false ? false : options.seedMethodSkill,
     runTool: async (item, args) => {
       if (!runToolForKernel) throw Error("tool runner unavailable");
       return await runToolForKernel(item, args);
@@ -2032,13 +2036,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ok,
           via: "harness_tools_import",
           automatic: false,
-          ...(ok ? { action_producing: true } : {}),
+          invoked: true,
+          invocation_mode: "manual",
+          intervened: false,
           ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
           ...(errText ? { error: errText } : {}),
         },
       }]);
       try {
-        components.recordInvocation("tool", item.name, cycle, cycle, { ok, action_producing: ok, ...(errText ? { witness: errText } : {}) });
+        components.recordInvocation("tool", item.name, cycle, cycle, { ok, action_producing: false, ...(errText ? { witness: errText } : {}) });
       } catch { /* best-effort mirror */ }
       try {
         writeFileSync(processPath, JSON.stringify({
@@ -4649,8 +4655,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           if (settled) {
             if (settlement.failed && unitExecTokensAccum > 0) {
-              const transferred = evolutionEconomics.reclassifyTaskWaste(unitExecTokensAccum);
-              recordProcess({ type: "economics_waste_reclassified", tokens: transferred, reason: "failed_unit" });
+              const recorded = evolutionEconomics.recordFailedUnitTokens(unitExecTokensAccum);
+              recordProcess({ type: "failed_unit_tokens_recorded", tokens: recorded, reason: "failed_unit" });
             }
             unitExecTokensAccum = 0;
             totalSettledUnitsForEcon += 1;
@@ -6230,7 +6236,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (role && change.kind !== "tool") parts.push(`role=${role}`);
       return `${change.kind}/${change.name}@v${change.version}[${parts.join(", ")}]${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`;
     };
-    const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
+    const adaptHandoff = options.starterPack !== false && latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
       ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
         latestAdapt.note ? `note=${latestAdapt.note.slice(0, 240)}` : "",
         ...adaptChanges.map(handoffChangeLabel),
@@ -6254,7 +6260,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         name: item.name,
         version: item.version,
         injected: true,
-        intervention: true,
+        exposed: true,
+        intervention: false,
         ...(workflowMountedIds.has(`${item.kind}/${item.name}`) && activeWorkflowPlan
           ? { via: "workflow_step", workflow: { component: activeWorkflowPlan.component, version: activeWorkflowPlan.version,
               hash: activeWorkflowPlan.hash, workflow_call: activeWorkflowPlan.workflowCall } }
@@ -6311,7 +6318,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const suppressBrief = continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
+    const suppressBrief = options.starterPack === false || continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
     const briefState = decisionSnapshot.state;
     const briefProposals = decisionSnapshot.proposals;
     const briefSignals = decisionSnapshot.signals;
@@ -6888,6 +6895,89 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
         components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, action_producing: !valid, witness: guardFailure });
         if (!valid) return result(guardFailure, true);
+      }
+      if (prime[2]) {
+        const activeWf = system.activeWorkflow();
+        if (activeWf.component) {
+          try {
+            const wfBefore = await system.runWorkflow("beforeSubmit", {
+              optional: true,
+              candidate: guardArgs,
+              timeoutMs: 60_000,
+              handlers: {
+                runTool: async ({ name, args }) => {
+                  const tool = components.current("tool", name);
+                  if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
+                  const checked = !kernelEnabled()
+                    ? await pythonSubprocessInvoke(tool.name, tool.body, args)
+                    : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
+                      async () => ({ error: "host access disabled during workflow beforeSubmit" }))).result;
+                  const errText = checked.error ? String(checked.error) : "";
+                  components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, action_producing: false, witness: errText });
+                  recordBoundUse(tool, !errText, {
+                    via: "workflow_before_submit",
+                    automatic: true,
+                    intervened: false,
+                    ...(errText ? { error: errText.slice(0, 300) } : {}),
+                  });
+                  return errText ? { ok: false, error: errText } : { ok: true, value: checked.value };
+                },
+                runAgent: async opts => {
+                  if (!prime[3]) return { ok: false, error: "consult requires P4" };
+                  try {
+                    const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                      memories: opts.memories, skills: opts.skills, tools: opts.tools,
+                    });
+                    return { ok: true, value: { answer: ans } };
+                  } catch (err) {
+                    return { ok: false, error: String(err) };
+                  }
+                },
+                evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown }) => {
+                  const defaultEvoNow = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
+                  if (!options.evolutionEnabled || defaultEvoNow?.lockPeriodic) {
+                    return { ok: false, error: "evolution scheduling is disabled or locked to periodic cadence" };
+                  }
+                  const trigger = typeof evolveOpts?.trigger === "string" && evolveOpts.trigger.trim() ? evolveOpts.trigger.trim() : "workflow_before_submit";
+                  const focus = Array.isArray(evolveOpts?.focus)
+                    ? evolveOpts.focus.map(item => String(item).trim()).filter(Boolean)
+                    : undefined;
+                  taskEvolutionRequest = { sequence: syncedSequence, reason: trigger, ...(focus?.length ? { focus } : {}) };
+                  return { ok: true, value: { scheduled: true, deferred_to_settle: true } };
+                },
+              },
+            });
+            if (!wfBefore.skipped) {
+              const out = wfBefore.value as { ok?: boolean; reason?: string; feedback?: unknown } | undefined;
+              const rejected = out?.ok === false;
+              system.append([{
+                unitId: system.continuity.snapshot().unitId,
+                actor: "system",
+                kind: "bound_use",
+                payload: {
+                  component: activeWf.component,
+                  ok: true,
+                  via: "workflow_before_submit",
+                  automatic: true,
+                  trigger: "automatic",
+                  invoked: true,
+                  invocation_mode: "automatic",
+                  intervened: rejected,
+                  ...(rejected ? { action_producing: true } : {}),
+                  ops: wfBefore.ops.length,
+                },
+              }]);
+              if (rejected) {
+                const msg = String(out?.reason ?? (out?.feedback !== undefined ? JSON.stringify(out.feedback) : "workflow beforeSubmit rejected"));
+                return result(msg, true);
+              }
+            }
+          } catch (error) {
+            const errMsg = String(error);
+            recordProcess({ type: "orchestration_error", entrypoint: "beforeSubmit", component: activeWf.component.name, error: errMsg });
+            return result(`beforeSubmit_error (revise or retire workflow ${activeWf.component.name}): ${errMsg.slice(0, 300)}`, true);
+          }
+        }
       }
       }
       await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);

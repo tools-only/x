@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installPiHost, type PiSubmissionPrepResult, type PiWorkspacePolicy } from "../../packages/cognitive-harness/src/kernel/host_pi.ts";
@@ -63,6 +63,7 @@ export type FrontierPiConfig = {
     | "periodic_adaptation"
     | "rolling_summary"
     | "unified_no_policy"
+    | "pure_meta"
     | "mwle_frozen"
     | "no_consistency";
   allow_component_publication?: boolean;
@@ -89,6 +90,7 @@ export type FrontierPiConfig = {
   no_progress_stop_rounds?: number;
   reasoning_projection?: boolean;
   seed_method_skill?: boolean;
+  starter_pack?: boolean;
   allowed_evolution_layers?: Array<"L1" | "L2" | "L3" | "L4" | "L5">;
   allowed_carriers?: Array<"memory" | "skill" | "prompt" | "tool" | "subagent" | "orchestration">;
   enforce_usage_for_revise?: "always" | "after_exposure" | "off";
@@ -301,6 +303,13 @@ export class FrontierPiAdapter implements DomainAdapter {
       rawMetrics.elapsed_s = feedback.elapsed_ms / 1000;
     }
     const rawBreakdown = numericMap(feedback.public_breakdown);
+    const isDuplicate = status === "duplicate" || feedback.duplicate === true;
+    const isInfra = status === "environment_error" || source === "infra_fault" || feedback.infra_error === true;
+    const failureKind: "content_invalid" | "duplicate" | "infra_error" | undefined = isDuplicate
+      ? "duplicate"
+      : isInfra
+        ? "infra_error"
+        : (rejected && !isPrecheckEvidence(source) ? "content_invalid" : undefined);
     return { unitId, valid: feedback.valid === true && status !== "rejected", done: Boolean(raw?.pass_result?.completed ?? raw?.done ?? feedback.episode_complete),
       failures: Number(raw?.pass_result?.failures ?? (rejected ? 1 : 0)),
       noProgress: raw?.pass_result?.no_progress === true,
@@ -309,12 +318,59 @@ export class FrontierPiAdapter implements DomainAdapter {
       ...(Object.keys(rawMetrics).length > 0 ? { receiptMetrics: rawMetrics } : {}),
       ...(rawBreakdown ? { publicBreakdown: rawBreakdown } : {}),
       ...(feedback.noise === true ? { noisy: true } : {}),
+      ...(isDuplicate ? { duplicate: true } : {}),
+      ...(isInfra ? { infraError: true } : {}),
+      ...(failureKind ? { failureKind } : {}),
       summary: String(feedback.validation_diagnostic ?? raw?.summary ?? feedback.summary ?? raw?.pass_result?.facts?.join("; ") ?? ""),
       artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : typeof raw?.sha256 === "string" ? raw.sha256 : undefined,
       checks: Array.isArray(feedback.precheck_checks) ? feedback.precheck_checks : [],
-      failureSignature: rejected && !isPrecheckEvidence(source) && source !== "infra_fault"
+      failureSignature: rejected && !isPrecheckEvidence(source) && !isInfra && !isDuplicate
         ? normalizeFailureSignature(feedback.validation_diagnostic ?? feedback.diagnostic ?? raw?.diagnostic) : undefined,
       domainFacts: { proposalRequestId: feedback.process_request_id, artifactRef: typeof feedback.submission?.ref === "string" ? feedback.submission.ref : undefined } };
+  }
+  resolveArtifact(artifactHash: string): string | undefined {
+    const want = String(artifactHash ?? "").trim().toLowerCase();
+    if (!want || !/^[0-9a-f]{6,64}$/.test(want)) return undefined;
+    const searchDirs = [
+      this.config.archive,
+      this.config.output_dir ? resolve(this.config.output_dir, "candidates") : undefined,
+    ].filter((dir): dir is string => Boolean(dir && existsSync(dir)));
+    const readIfMatch = (filePath: string): string | undefined => {
+      try {
+        const st = statSync(filePath);
+        if (!st.isFile() || st.size === 0 || st.size > MAX_CANDIDATE_BYTES) return undefined;
+        const bytes = readFileSync(filePath);
+        const sha = createHash("sha256").update(bytes).digest("hex");
+        if (sha === want || sha.startsWith(want)) {
+          return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        }
+      } catch { /* ignore unreadable/non-UTF8 entries */ }
+      return undefined;
+    };
+    const scanDir = (dir: string, depth = 0): string | undefined => {
+      if (depth > 2) return undefined;
+      let entries: string[];
+      try { entries = readdirSync(dir); } catch { return undefined; }
+      for (const name of entries) {
+        const full = resolve(dir, name);
+        if (!withinDir(dir, full)) continue;
+        let st;
+        try { st = statSync(full); } catch { continue; }
+        if (st.isFile()) {
+          const hit = readIfMatch(full);
+          if (hit !== undefined) return hit;
+        } else if (st.isDirectory()) {
+          const hit = scanDir(full, depth + 1);
+          if (hit !== undefined) return hit;
+        }
+      }
+      return undefined;
+    };
+    for (const dir of searchDirs) {
+      const hit = scanDir(dir);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
   }
   workspaceContext() {
     return { candidate_code: this.readWorkspaceTarget(), public_metrics: this.config.public_metrics ?? {},
@@ -522,6 +578,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
   const isPeriodic = arm === "periodic_adaptation";
   const isRollingSummary = arm === "rolling_summary";
   const isUnifiedNoPolicy = arm === "unified_no_policy";
+  const isPureMeta = arm === "pure_meta";
   const isMwleFrozen = arm === "mwle_frozen";
   const isNoConsistency = arm === "no_consistency";
   const full = !legacyFixed;
@@ -531,11 +588,11 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
   const continuityMode = config.continuity_mode ?? (isRollingSummary ? "rolling_summary" : "structured");
   const continuityMaxChars = config.continuity_max_chars ?? 4608;
   const consistencyMode = config.consistency_mode ?? (isNoConsistency ? "legacy_unverified" : "full");
-  const evolutionPolicyMode = config.evolution_policy_mode ?? (isUnifiedNoPolicy || !evolutionEnabled ? "none" : "mwle");
+  const evolutionPolicyMode = config.evolution_policy_mode ?? (isUnifiedNoPolicy || isPureMeta || !evolutionEnabled ? "none" : "mwle");
   const policyEta = typeof config.policy_eta === "number" && Number.isFinite(config.policy_eta) && config.policy_eta >= 0
     ? config.policy_eta
     : (isMwleFrozen ? 0 : undefined);
-  const enforceEscalationGuard = config.enforce_escalation_guard === true;
+  const enforceEscalationGuard = isPureMeta ? false : config.enforce_escalation_guard === true;
   const failFastOnError = config.fail_fast_on_error ?? (evolutionPolicyMode === "mwle");
   const tokenLambda = typeof config.token_lambda === "number" && Number.isFinite(config.token_lambda) && config.token_lambda >= 0
     ? config.token_lambda : 0;
@@ -545,7 +602,8 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     ? Math.floor(config.max_units) : undefined;
   const allowedLayers = config.allowed_evolution_layers
     ?? (isStaticMatched || isPureReason || legacyFixed ? [] : isL1L3 ? ["L1", "L2", "L3"] : undefined);
-  const seedMethodSkill = config.seed_method_skill ?? !(isStaticMatched || isPureReason || legacyFixed || isL1L3);
+  const starterPack = config.starter_pack ?? !(isStaticMatched || isPureReason || legacyFixed || isPureMeta);
+  const seedMethodSkill = config.seed_method_skill ?? (starterPack && !isL1L3);
   const maxReviews = config.max_adapt_reviews ?? undefined;
   const periodicEveryN = Math.max(1, Number(config.periodic_every_n ?? 4) || 4);
   const defaultEvolution = isPeriodic
@@ -557,18 +615,32 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         lockPeriodic: true,
         ...(maxReviews !== undefined ? { maxReviews } : {}),
       }
-    : {
-        mode: "on_events" as const,
-        onEvents: [...DEFAULT_ON_EVENTS],
-        minNoProgressStreak: 2,
-        noProgressCooldown: 2,
-        noGainBackoffAfter: 2,
-        noGainCooldownUnits: 3,
-        milestoneEveryN: 4,
-        strategyEveryN: 8,
-        maxRounds: 6,
-        ...(maxReviews !== undefined ? { maxReviews } : {}),
-      };
+    : isPureMeta
+      ? (config.periodic_every_n
+          ? {
+              mode: "periodic" as const,
+              everyNUnits: periodicEveryN,
+              maxRounds: 6,
+              ...(maxReviews !== undefined ? { maxReviews } : {}),
+            }
+          : {
+              mode: "on_events" as const,
+              onEvents: [] as string[],
+              maxRounds: 6,
+              ...(maxReviews !== undefined ? { maxReviews } : {}),
+            })
+      : {
+          mode: "on_events" as const,
+          onEvents: [...DEFAULT_ON_EVENTS],
+          minNoProgressStreak: 2,
+          noProgressCooldown: 2,
+          noGainBackoffAfter: 2,
+          noGainCooldownUnits: 3,
+          milestoneEveryN: 4,
+          strategyEveryN: 8,
+          maxRounds: 6,
+          ...(maxReviews !== undefined ? { maxReviews } : {}),
+        };
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<unknown> | unknown }>();
   const originalRegister = pi.registerCommand?.bind(pi);
   const wrappedPi = new Proxy(pi, {
@@ -599,7 +671,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     reviewPrompts: {
       engineering_l1_l3: readFileSync(new URL("./pi_adapt_prompt_engineering.md", import.meta.url), "utf8"),
       strategy_l4_l5: readFileSync(new URL("./pi_adapt_prompt_strategy.md", import.meta.url), "utf8"),
-      unified: readFileSync(new URL("./pi_adapt_prompt_unified.md", import.meta.url), "utf8"),
+      unified: readFileSync(new URL(isPureMeta ? "./pi_adapt_prompt_pure_meta.md" : "./pi_adapt_prompt_unified.md", import.meta.url), "utf8"),
     },
     prime: [1, 2, 3, 4].map(() => full),
     projectionThreshold: 12000,
@@ -621,6 +693,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     allowedLayers,
     allowedCarriers: config.allowed_carriers,
     seedMethodSkill,
+    starterPack,
     enforceUsageForRevise: config.enforce_usage_for_revise ?? "off",
     // Frontier's default cadence is event-driven rather than periodic; a review can also run
     // immediately after a settled unit when the host reports adapt_due on the sync receipt.

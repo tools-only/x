@@ -63,7 +63,7 @@ export type CompiledWorkflow = {
   abi: typeof WORKFLOW_FORMAT;
   compilerVersion: string;
   javascript: string;
-  entrypoints: { solveStep: boolean; afterSettle: boolean };
+  entrypoints: { solveStep: boolean; beforeSubmit?: boolean; afterSettle: boolean };
 };
 
 export type WorkflowSnapshot = {
@@ -253,9 +253,10 @@ export async function compileWorkflow(source: string, timeoutMs = 15000, signal?
 export async function executeWorkflow(options: {
   source?: string;
   compiled?: CompiledWorkflow;
-  entrypoint: "solveStep" | "afterSettle";
+  entrypoint: "solveStep" | "beforeSubmit" | "afterSettle";
   snapshot: WorkflowSnapshot;
   outcome?: SettleOutcome;
+  candidate?: Record<string, unknown>;
   handlers: WorkflowHandlers;
   maxOps?: number;
   timeoutMs?: number;
@@ -334,6 +335,7 @@ export async function executeWorkflow(options: {
           entrypoint: options.entrypoint,
           snapshot: options.snapshot,
           outcome: options.outcome ?? null,
+          candidate: options.candidate ?? null,
         },
       },
       resourceLimits: { maxOldGenerationSizeMb: 128, stackSizeMb: 4 },
@@ -423,6 +425,28 @@ export async function dryRunWorkflowCandidate(options: {
           missedFailures: 0,
           counterexample: { kind: "policy_error", unitId: options.snapshot.state.unitId, error: "op budget exceeded during dry-run" },
           reason: `dry-run rejected orchestration/${options.candidate.name}: solveStep exceeded workflow op budget`,
+        };
+      }
+    }
+    if (compiled.entrypoints.beforeSubmit) {
+      tested++;
+      const res = await executeWorkflow({
+        compiled,
+        entrypoint: "beforeSubmit",
+        snapshot: options.snapshot,
+        candidate: { code: "", sha256: "" },
+        handlers: stubHandlers,
+        maxOps: 16,
+        timeoutMs: 3000,
+      });
+      if (res.ops.some(op => op.error?.includes("op budget exceeded"))) {
+        return {
+          ok: false,
+          samplesTested: tested,
+          falsePositives: 0,
+          missedFailures: 0,
+          counterexample: { kind: "policy_error", unitId: options.snapshot.state.unitId, error: "beforeSubmit op budget exceeded during dry-run" },
+          reason: `dry-run rejected orchestration/${options.candidate.name}: beforeSubmit exceeded workflow op budget`,
         };
       }
     }

@@ -54,6 +54,9 @@ export type TrialOutcome = {
   score?: number | null;
   authoritative?: boolean;
   interventions?: number;
+  invocations?: number;
+  reads?: number;
+  shown?: boolean;
   componentError?: boolean;
   receiptMetrics?: Record<string, number>;
   publicBreakdown?: Record<string, number>;
@@ -190,7 +193,10 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     || predicate.metric.startsWith("breakdown:");
   const compare: SuccessPredicateCompare = predicate.compare
     ?? (isBaselineMetric && (predicate.direction === "increase" || predicate.direction === "decrease") ? "vs_baseline" : "window_end");
-  const adopted = trial.deltas.some(delta => (delta.interventions ?? 0) > 0);
+  const isExecutableCarrier = trial.kind === "tool" || trial.kind === "subagent" || trial.kind === "orchestration";
+  const adopted = isExecutableCarrier
+    ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0 || (delta.invocations ?? 0) > 0)
+    : trial.deltas.some(delta => (delta.interventions ?? 0) > 0 || (delta.reads ?? 0) > 0 || delta.shown === true);
   const auth = trial.deltas.filter(delta => delta.authoritative !== false);
   const valid = auth.filter(delta => delta.valid);
   const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);

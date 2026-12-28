@@ -15,6 +15,8 @@ export type DryRunSample = {
   artifactHash?: string;
   summary?: string;
   sourceRef?: string;
+  score?: number | null;
+  failureKind?: string;
 };
 
 export type DryRunCounterexample = {
@@ -44,9 +46,21 @@ function hasUsableArtifact(value: unknown): boolean {
   return Boolean(value && typeof value === "object");
 }
 
+function isNonContentFailure(payload: Record<string, unknown>): boolean {
+  if (payload.duplicate === true || payload.infraError === true || payload.infra_error === true) return true;
+  const kind = typeof payload.failureKind === "string" ? payload.failureKind : "";
+  if (kind === "duplicate" || kind === "infra_error") return true;
+  const status = typeof payload.status === "string" ? payload.status.toLowerCase() : "";
+  if (status === "duplicate" || status === "environment_error" || status === "infra_fault") return true;
+  const summary = typeof payload.summary === "string" ? payload.summary.toLowerCase() : "";
+  if (/\bduplicate\b/.test(summary) || /environment_error|infra_fault|http\s*50[23]|\b502\b|\b503\b/.test(summary)) return true;
+  return false;
+}
+
 export function extractHistoricalSamples(
   log: EventLogView,
   maxPerClass = 2,
+  options?: { resolveArtifact?: (artifactHash: string) => unknown },
 ): { positives: DryRunSample[]; negatives: DryRunSample[] } {
   const events = log.list();
   const inputByUnit = new Map<number, KernelEvent>();
@@ -61,41 +75,77 @@ export function extractHistoricalSamples(
       }
     }
   }
-  const positives: DryRunSample[] = [];
-  const negatives: DryRunSample[] = [];
-  const seenKeys = new Set<string>();
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
-    if (positives.length >= maxPerClass && negatives.length >= maxPerClass) break;
-    const artifactHash = typeof event.payload.artifactHash === "string" ? event.payload.artifactHash : undefined;
+  const resolveUnitArtifact = (event: KernelEvent, artifactHash?: string): unknown => {
     let artifact = evaluatedByUnit.get(event.unitId);
     if (!hasUsableArtifact(artifact)) {
       const inputEvent = inputByUnit.get(event.unitId);
       const fallbackArt = inputEvent?.payload.artifact ?? inputEvent?.payload.raw;
-      if (!hasUsableArtifact(fallbackArt)) continue;
-      if (artifactHash && /^[0-9a-f]{64}$/i.test(artifactHash) && typeof fallbackArt === "string") {
-        const computed = createHash("sha256").update(fallbackArt).digest("hex");
-        if (computed !== artifactHash.toLowerCase()) continue;
+      if (hasUsableArtifact(fallbackArt)) {
+        const hashMatches = !artifactHash || !/^[0-9a-f]{64}$/i.test(artifactHash) || typeof fallbackArt !== "string"
+          || createHash("sha256").update(fallbackArt).digest("hex") === artifactHash.toLowerCase();
+        if (hashMatches) artifact = fallbackArt;
       }
-      artifact = fallbackArt;
     }
-    const dedupKey = artifactHash ?? `unit:${event.unitId}`;
-    if (seenKeys.has(dedupKey)) continue;
-    const valid = event.payload.valid === true;
-    if (valid && positives.length >= maxPerClass) continue;
-    if (!valid && negatives.length >= maxPerClass) continue;
-    seenKeys.add(dedupKey);
-    const sample: DryRunSample = {
+    if (!hasUsableArtifact(artifact) && artifactHash && options?.resolveArtifact) {
+      const resolved = options.resolveArtifact(artifactHash);
+      if (hasUsableArtifact(resolved)) artifact = resolved;
+    }
+    return hasUsableArtifact(artifact) ? artifact : undefined;
+  };
+  const validHashes = new Set<string>();
+  const positives: DryRunSample[] = [];
+  const negatives: DryRunSample[] = [];
+  const seenPos = new Set<string>();
+  const seenNeg = new Set<string>();
+  // Pass 1 (positive-first): record all valid hashes across the entire log so a later
+  // duplicate rejection of an earlier valid candidate can never overwrite it as negative.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
+    if (event.payload.valid !== true) continue;
+    const artifactHash = typeof event.payload.artifactHash === "string" ? event.payload.artifactHash : undefined;
+    if (artifactHash) validHashes.add(artifactHash.toLowerCase());
+    if (positives.length >= maxPerClass) continue;
+    const artifact = resolveUnitArtifact(event, artifactHash);
+    if (artifact === undefined) continue;
+    const dedupKey = artifactHash ? artifactHash.toLowerCase() : `unit:${event.unitId}`;
+    if (seenPos.has(dedupKey)) continue;
+    seenPos.add(dedupKey);
+    positives.push({
       unitId: event.unitId,
-      valid,
+      valid: true,
       input: artifact,
       artifactHash,
       summary: typeof event.payload.summary === "string" ? event.payload.summary : undefined,
       sourceRef: `events.jsonl#${event.seq}`,
-    };
-    if (valid) positives.push(sample);
-    else negatives.push(sample);
+      ...(typeof event.payload.score === "number" && Number.isFinite(event.payload.score) ? { score: event.payload.score } : {}),
+    });
+  }
+  // Pass 2: collect content-invalid negative samples, skipping duplicates, infra errors,
+  // and any artifact hash that succeeded in any valid outcome.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind !== "unit_outcome" || event.provenance !== "evaluator") continue;
+    if (negatives.length >= maxPerClass) break;
+    if (event.payload.valid === true) continue;
+    if (isNonContentFailure(event.payload as Record<string, unknown>)) continue;
+    const artifactHash = typeof event.payload.artifactHash === "string" ? event.payload.artifactHash : undefined;
+    if (artifactHash && validHashes.has(artifactHash.toLowerCase())) continue;
+    const artifact = resolveUnitArtifact(event, artifactHash);
+    if (artifact === undefined) continue;
+    const dedupKey = artifactHash ? artifactHash.toLowerCase() : `unit:${event.unitId}`;
+    if (seenNeg.has(dedupKey)) continue;
+    seenNeg.add(dedupKey);
+    negatives.push({
+      unitId: event.unitId,
+      valid: false,
+      input: artifact,
+      artifactHash,
+      summary: typeof event.payload.summary === "string" ? event.payload.summary : undefined,
+      sourceRef: `events.jsonl#${event.seq}`,
+      ...(typeof event.payload.score === "number" && Number.isFinite(event.payload.score) ? { score: event.payload.score } : {}),
+      failureKind: typeof event.payload.failureKind === "string" ? event.payload.failureKind : "content_invalid",
+    });
   }
   return { positives, negatives };
 }
@@ -105,6 +155,7 @@ export async function dryRunToolCandidate(options: {
   log: EventLogView;
   runTool: (item: Component, args: unknown) => Promise<unknown>;
   buildArgs?: (sample: DryRunSample) => unknown;
+  resolveArtifact?: (artifactHash: string) => unknown;
   maxPerClass?: number;
 }): Promise<DryRunReport> {
   const started = Date.now();
@@ -113,7 +164,9 @@ export async function dryRunToolCandidate(options: {
   if (options.candidate.kind !== "tool" || !isInvariantRole(role)) {
     return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0, positivesTested: 0, negativesTested: 0, caughtFailures: 0, latencyMs: elapsed() };
   }
-  const { positives, negatives } = extractHistoricalSamples(options.log, options.maxPerClass ?? 2);
+  const { positives, negatives } = extractHistoricalSamples(options.log, options.maxPerClass ?? 2, {
+    resolveArtifact: options.resolveArtifact,
+  });
   if (positives.length + negatives.length === 0) {
     return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0, positivesTested: 0, negativesTested: 0, caughtFailures: 0, latencyMs: elapsed() };
   }

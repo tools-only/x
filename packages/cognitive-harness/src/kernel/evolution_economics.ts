@@ -6,6 +6,7 @@ export type TokenLedger = {
   ctx_tax_tokens: number;
   adapt_tokens: number;
   waste_tokens: number;
+  failed_unit_tokens: number;
   total_tokens: number;
 };
 
@@ -107,6 +108,10 @@ export class EvolutionEconomicsStore {
         max_units: maxUnits ?? loaded.max_units,
         max_horizon: maxHorizon,
         dual_eta: dualEta,
+        ledger: {
+          ...loaded.ledger,
+          failed_unit_tokens: loaded.ledger.failed_unit_tokens ?? 0,
+        },
       };
     } else {
       this.state = {
@@ -131,6 +136,7 @@ export class EvolutionEconomicsStore {
           ctx_tax_tokens: 0,
           adapt_tokens: 0,
           waste_tokens: 0,
+          failed_unit_tokens: 0,
           total_tokens: 0,
         },
         components: {},
@@ -197,6 +203,16 @@ export class EvolutionEconomicsStore {
     if (n <= 0) return 0;
     this.state.ledger.exec_tokens -= n;
     this.state.ledger.waste_tokens += n;
+    this.persist();
+    return n;
+  }
+
+  recordFailedUnitTokens(tokens: number): number {
+    // Objective sub-attribution of already-accounted execution tokens for failed units.
+    // Does not label informative failures as waste and does not double-count total_tokens.
+    const n = Math.max(0, Math.floor(Number(tokens) || 0));
+    if (n <= 0) return 0;
+    this.state.ledger.failed_unit_tokens = (this.state.ledger.failed_unit_tokens ?? 0) + n;
     this.persist();
     return n;
   }

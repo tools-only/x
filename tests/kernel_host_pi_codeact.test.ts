@@ -2428,7 +2428,10 @@ test("Loop 1: .harness_tools import invocation flows back as bound_use(via=harne
   const importUses = events.filter(e => e.kind === "bound_use" && e.payload?.via === "harness_tools_import" && e.actor === "task");
   assert.equal(importUses.length, 1);
   assert.equal(importUses[0].payload.ok, true);
-  assert.equal(importUses[0].payload.action_producing, true);
+  assert.equal(importUses[0].payload.invoked, true);
+  assert.equal(importUses[0].payload.invocation_mode, "manual");
+  assert.equal(importUses[0].payload.intervened, false);
+  assert.equal(importUses[0].payload.action_producing, undefined);
 
   // Verify the ADAPT dossier reports real invocations and no read_only_unused flag
   let dossierText = "";
@@ -2447,7 +2450,7 @@ test("Loop 1: .harness_tools import invocation flows back as bound_use(via=harne
   const comp = (dossier.components ?? []).find((c: any) => c.id === "tool/score_helper@v1");
   assert.ok(comp, `missing tool/score_helper@v1 in ${dossierText}`);
   assert.equal(comp.invocations, 1);
-  assert.equal(comp.action_producing, 1);
+  assert.equal(comp.action_producing, 0);
   assert.equal(comp.lifecycle_flag, undefined);
 });
 
