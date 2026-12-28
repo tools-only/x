@@ -51,12 +51,48 @@ def _remaining_turn_budget(wall_limit: float, started: float, *, now: float | No
         return max(15.0, remaining - WALL_SETTLE_GRACE_S)
     return max(30.0, remaining)
 
+_SENSITIVE_REPO_SUBDIRS = ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git")
+
+
+def _sensitive_bwrap_mask_paths(
+    repo_root: Path | str | None,
+    *,
+    benchmark_dir: Path | str | None = None,
+    candidates_dir: Path | str | None = None,
+    env_frontier_root: str | None = None,
+) -> list[Path]:
+    """Collect sensitive benchmark/repo paths to mask inside ``bwrap``."""
+    roots: list[Path] = []
+    for raw in (repo_root, env_frontier_root):
+        if raw and str(raw).strip():
+            p = Path(str(raw).strip()).expanduser().resolve()
+            if p not in roots:
+                roots.append(p)
+    masks: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved not in seen and resolved.exists():
+            seen.add(resolved)
+            masks.append(resolved)
+
+    for root in roots:
+        for sub in _SENSITIVE_REPO_SUBDIRS:
+            add(root / sub)
+    if benchmark_dir:
+        add(Path(benchmark_dir))
+    if candidates_dir:
+        add(Path(candidates_dir))
+    return masks
+
+
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
     "evolution_arm": "full",
     "review_mode": "unified",
     "max_turns_per_iteration": 25,
-    "isolation_mode": "container",
+    "isolation_mode": "auto",
     "enable_python_tool": False,
     "enable_codemode": True,
     "advisory_trials": True,
@@ -1160,17 +1196,16 @@ class CognitivePiAlgorithm(Algorithm):
         eval_timeout = self._eval_timeout_seconds()
         if eval_timeout is not None:
             env["FRONTIER_EVAL_TIMEOUT_S"] = str(eval_timeout)
+        cfg_obj = getattr(self, "cfg", None)
+        cfg_get = (lambda k: cfg_obj.get(k) if isinstance(cfg_obj, dict) else getattr(cfg_obj, k, None)) if cfg_obj is not None else (lambda _k: None)
         eval_python = (
             os.environ.get("FRONTIER_EVAL_PYTHON")
-            or getattr(getattr(self, "cfg", None), "eval_python", None)
-            or getattr(getattr(self, "cfg", None), "python_executable", None)
+            or cfg_get("eval_python")
+            or cfg_get("python_executable")
             or sys.executable
         )
         if eval_python:
             env["FRONTIER_EVAL_PYTHON"] = str(eval_python)
-        host_root = os.environ.get("FRONTIER_ENGINEERING_ROOT")
-        if host_root:
-            env["FRONTIER_ENGINEERING_ROOT"] = host_root
         return env
 
     @staticmethod
@@ -1780,7 +1815,6 @@ class CognitivePiAlgorithm(Algorithm):
             "target_sha": target_sha,
             "best_file": str((archive_dir / ("best" + Path(target_name).suffix)).resolve()),
             "staged_files": staged_files,
-            "frontier_engineering_root": os.environ.get("FRONTIER_ENGINEERING_ROOT") or None,
             **hw,
             **({"eval_timeout_s": eval_timeout} if eval_timeout is not None else {}),
             "best_score": status.get("best_score"),
@@ -1964,12 +1998,7 @@ class CognitivePiAlgorithm(Algorithm):
             facts.append(f"eval_timeout_s={eval_timeout:g}")
         staged = list(staged_files or [])
         staged_desc = ", ".join(staged) if staged else "(none)"
-        has_root = bool(frontier_root if frontier_root is not None else os.environ.get("FRONTIER_ENGINEERING_ROOT"))
-        access_line = (
-            "Host root: os.environ['FRONTIER_ENGINEERING_ROOT']."
-            if has_root else
-            "Only workspace and ./task_files/ are accessible."
-        )
+        access_line = "Only workspace and ./task_files/ are accessible."
         batch_hint = (
             "Use `codemode` to batch read/bash/job tool calls in JS async code — pass object args (e.g. `await tools.bash({command: '...'})`) and do NOT `JSON.parse` tool results (already objects/strings), e.g. `const [a, b] = await Promise.all([tools.read({path: 'work/a.py'}), tools.bash({command: 'ls work'})]); return {a, b};`; then call `submit_candidate` separately."
             if codemode_active else
@@ -2313,8 +2342,10 @@ class CognitivePiAlgorithm(Algorithm):
         if not workspace_target.exists():
             workspace_target.write_text(initial.read_text(encoding="utf-8"), encoding="utf-8")
         task_text = ""
+        bundle_benchmark_dir: Path | None = None
         try:
             bundle = extract_task_bundle(self.cfg, Path(self.repo_root), workspace_target_name=target_name)
+            bundle_benchmark_dir = getattr(bundle, "benchmark_dir", None)
             stage_workspace(bundle, workspace, target_name=target_name)
             task_text = bundle.task_doc_bytes.decode("utf-8", "replace")
             if getattr(bundle, "constraints_text", ""):
@@ -2453,12 +2484,19 @@ class CognitivePiAlgorithm(Algorithm):
                     base = pi_base_command(cli, state_dir=state_dir, extension_path=EXTENSION_PATH,
                                            provider=PROVIDER, model=model, cfg=self.cfg,
                                            enable_codemode=codemode_active)
+                    masked_paths = _sensitive_bwrap_mask_paths(
+                        self.repo_root,
+                        benchmark_dir=bundle_benchmark_dir,
+                        candidates_dir=candidates_dir,
+                        env_frontier_root=os.environ.get("FRONTIER_ENGINEERING_ROOT"),
+                    )
                     isolated = build_isolated_command(
                         base, cli_info=cli, repo_root=Path(self.repo_root), workspace_dir=workspace,
                         state_dir=state_dir, agent_dir=agent_dir, config_path=config_path,
                         task_files_dir=task_files, archive_dir=archive_dir, harness_tools_dir=harness_tools,
                         isolation_mode=str(options["isolation_mode"]),
                         extra_rw_binds=[state_dir],
+                        masked_paths=masked_paths,
                         extra_env=latest_runtime_env)
                     metadata = getattr(isolated, "metadata", {}) or {}
                     tracker.run_meta.update({"proxy_port": proxy.url,

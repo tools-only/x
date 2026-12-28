@@ -114,6 +114,17 @@ _SECRET_SUFFIXES = (
     "_API_KEY", "_API_TOKEN", "_AUTH_TOKEN", "_SECRET_KEY", "_SECRET",
     "_TOKEN", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS", "_PRIVATE_KEY",
 )
+_BLOCKED_BENCHMARK_ENV = frozenset({
+    "FRONTIER_ENGINEERING_ROOT",
+    "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR",
+    "FRONTIER_EVAL_UNIFIED_BENCHMARK_DIR",
+    "FRONTIER_EVAL_UNIFIED_CANDIDATE_PATH",
+    "JOBSHOP_BENCHMARK_JSON",
+})
+
+
+def _is_blocked_benchmark_env(name: str) -> bool:
+    return name.upper() in _BLOCKED_BENCHMARK_ENV
 
 #: Allowlisted environment variables used in strict ``bwrap`` mode.
 _PASSTHROUGH_ENV = frozenset({
@@ -122,7 +133,6 @@ _PASSTHROUGH_ENV = frozenset({
     "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
     "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "USER", "USERNAME",
     "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-    "FRONTIER_ENGINEERING_ROOT",
     "FRONTIER_EVAL_PYTHON",
     "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
     "LD_LIBRARY_PATH", "CPATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CC", "CXX",
@@ -538,13 +548,13 @@ def build_clean_env(
     env: dict[str, str] = {}
     for name, value in parent.items():
         upper = name.upper()
-        if upper in _INJECTED_ENV or _is_secret_env(name):
+        if upper in _INJECTED_ENV or _is_secret_env(name) or _is_blocked_benchmark_env(name):
             continue
         if inherit_non_secret or upper in _PASSTHROUGH_ENV or (inherit_home and upper in _HOME_VARS):
             env[name] = value
     for name, value in (extra or {}).items():
-        if name.upper() in _INJECTED_ENV or _is_secret_env(name):
-            raise ValueError(f"refusing to inject protected/secret environment variable {name!r}")
+        if name.upper() in _INJECTED_ENV or _is_secret_env(name) or _is_blocked_benchmark_env(name):
+            raise ValueError(f"refusing to inject protected/secret/benchmark-source environment variable {name!r}")
         env[name] = str(value)
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["FRONTIER_PI_CONFIG"] = str(config_path)
@@ -618,6 +628,48 @@ def _plan_bwrap_mounts(
     return mounts
 
 
+def _plan_sensitive_masks(
+    masked_paths: Sequence[Path | str],
+    *,
+    protected_roots: Sequence[Path],
+) -> tuple[list[str], int]:
+    """Return bwrap mount args that hide sensitive host/benchmark paths.
+
+    Directories are covered with an empty ``--tmpfs`` and files with
+    ``--ro-bind /dev/null``.  Any candidate that equals or is an ancestor of
+    a protected root (workspace, state, agent dir, Pi CLI package, staged
+    inputs, or writable binds) is skipped so runtime execution is never broken.
+    """
+    protected = [p.resolve() for p in protected_roots]
+
+    def protects_target(candidate: Path) -> bool:
+        return any(candidate == root or candidate in root.parents for root in protected)
+
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for raw in masked_paths:
+        if not raw:
+            continue
+        resolved = Path(raw).resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(resolved)
+    unique.sort(key=lambda p: (len(p.parts), str(p)))
+
+    mounts: list[str] = []
+    count = 0
+    for target in unique:
+        if not target.exists() or target == Path(target.anchor) or protects_target(target):
+            continue
+        if target.is_dir():
+            mounts += ["--tmpfs", str(target)]
+            count += 1
+        elif target.is_file():
+            mounts += ["--ro-bind", "/dev/null", str(target)]
+            count += 1
+    return mounts, count
+
+
 def build_isolated_command(
     base_argv: Sequence[str],
     *,
@@ -635,6 +687,7 @@ def build_isolated_command(
     probe: Any = None,
     extra_ro_binds: Sequence[Path | str] = (),
     extra_rw_binds: Sequence[Path | str] = (),
+    masked_paths: Sequence[Path | str] = (),
     inherit_home: bool = False,
     extra_env: Mapping[str, str] | None = None,
 ) -> IsolatedCommand:
@@ -716,6 +769,14 @@ def build_isolated_command(
             extra_rw_binds=[Path(p) for p in extra_rw_binds],
             allowed_read_roots=allowed_roots,
         )
+        protected_roots = [
+            workspace, state, agent, Path(cli_info.package_dir).resolve(),
+            *[Path(p).resolve() for p in (task_files_dir, archive_dir, harness_tools_dir) if p],
+            *[Path(p).resolve() for p in extra_rw_binds],
+        ]
+        mask_args, masked_count = _plan_sensitive_masks(masked_paths, protected_roots=protected_roots)
+        bwrap_args += mask_args
+        metadata["masked_paths_count"] = masked_count
         # Writable agent state (model config, session) and workspace.  ``/``
         # is already RO so these overlays are what make them writable.
         bwrap_args += ["--bind", str(agent), str(agent)]

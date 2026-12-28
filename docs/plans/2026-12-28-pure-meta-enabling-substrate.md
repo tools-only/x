@@ -74,3 +74,18 @@
   - Python（4 文件：`test_frontier_pi_recovery`、`test_frontier_pi_infra`、`test_harness_ctx_cache`、`test_frontier_pure_meta_env`）：初跑 109 通过/2 失败（空 `pareto_tags` 残留及旧 Slice 2 测试硬编码 `./work/` 提示断言），修复后复跑对应测试与 `test_slice5a` 5/5 通过；全集 **111 通过（2 skipped，17 个既有 GBK warning）**。
   - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
 - **四层证据边界**：功能正确（通过）、全链路可达（局部接线通过，真实链路未验证）、自主采用（未验证）、净收益（未验证）。
+
+## v3 增补：P0 + P1 benchmark 防泄露与隔离加固（`tesla-pure-meta-v3`）
+
+- **问题与命题**：审查本地 `Frontier-Engineering` 基准仓（如 `JobShop/abz/frontier_eval/constraints.txt`、`verification/evaluate.py`、`frontier_eval/evaluate_unified.py`）确认 `optimum`/`lower_bound`/`upper_bound` 元数据与 `baseline_archive/` 属于官方明确禁止向候选/Agent 暴露的评分真值与历史参考解；但此前版本在环境、提示词与隔离层存在两处漏洞：(1) `FRONTIER_ENGINEERING_ROOT` 被写入子进程环境、`state.json`、每轮 prompt 与 `pi_extension.ts` 提示；(2) `DEFAULTS["isolation_mode"]` 默认 `"container"`（无文件系统隔离），且 `bwrap` 的 `--ro-bind / /` 未遮蔽基准仓敏感子目录与同级 `candidates/`。
+- **改动范围（纯评测/隔离底座，零 Harness 启发式）**：
+  1. `integrations/frontier_engineering/pi_launcher.py`：从 `_PASSTHROUGH_ENV` 移除 `FRONTIER_ENGINEERING_ROOT`；新增 `_BLOCKED_BENCHMARK_ENV`（拦截 `FRONTIER_ENGINEERING_ROOT`、`FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR`、`FRONTIER_EVAL_UNIFIED_BENCHMARK_DIR`、`FRONTIER_EVAL_UNIFIED_CANDIDATE_PATH`、`JOBSHOP_BENCHMARK_JSON`），在 `build_clean_env` 严格/容器双模式均剥离且拒绝经 `extra` 注入；新增 `_plan_sensitive_masks` 与 `build_isolated_command(..., masked_paths=...)`，在 `bwrap` 下按 `--tmpfs`（目录）/ `--ro-bind /dev/null`（文件）遮蔽敏感路径，并自动跳过任何 `workspace`/`state`/`agent`/Pi CLI 等受保护根及其祖先。
+  2. `integrations/frontier_engineering/pi_algorithm.py`：`DEFAULTS["isolation_mode"]` 由 `"container"` 改为 `"auto"`；移除 `_build_runtime_env`、`_write_state_snapshot`、`_prompt_text` 对 `FRONTIER_ENGINEERING_ROOT` 的透传与提示；新增 `_sensitive_bwrap_mask_paths` 并在 `launch()` 传入 `benchmarks`/`baseline_archive`/`frontier_eval`/`leaderboard`/`.git`、`bundle.benchmark_dir` 与 `candidates_dir`。
+  3. `integrations/frontier_engineering/pi_extension.ts`：`syncFrontierEnv` 主动删除既有受阻基准环境变量并拒绝同步；移除 `runtimeEnvHint` 与 `onBeforeToolCall` 的 `FRONTIER_ENGINEERING_ROOT` 提示。
+  4. `tests/domain_adapters.test.ts`、`tests/test_frontier_pi_infra.py`：更新并新增防泄露与 `bwrap` 遮蔽回归单测。
+- **未覆盖边界（P2 后续项）**：评测 venv 侧信道（如含 `job_shop_lib`/`ortools` 的 `FRONTIER_EVAL_PYTHON`）与无 `bwrap` Docker 容器的宿主挂载隔离仍待单独处理；极少数任务（如 `CarAerodynamicsSensing`）若需公开参考资产应改由 `stage_workspace` 按公开白名单拷入 `./task_files/`。
+- **验证状态**：
+  - Node（4 文件：`domain_adapters`、`kernel_pure_meta_primitives`、`kernel_host_pi_codeact`、`kernel_component_lifecycle`）：**107/107 通过**。
+  - Python（3 文件：`test_frontier_pi_infra`、`test_frontier_cognitive_pi`、`test_frontier_pi_recovery`）：**112 通过，2 skipped，2 失败**（`test_frontier_pi_infra` 与 `test_frontier_pi_recovery` 全绿，新增防泄露与 `bwrap` 遮蔽单测全绿；`test_frontier_cognitive_pi` 中 2 项失败均为既有历史断言：`test_scenario_6_native_contract_and_adapt_review` 断言默认关闭的 `pareto_anchors`、`test_pi_110_max_wall_none_duplicate_and_repeated_adapt` 断言 ADAPT 含 `codemode`，与 P0+P1 加固无关）。同时顺带修复 `pi_algorithm._build_runtime_env` 对 `dict`/`AttrDict` cfg 使用 `getattr(..., "eval_python")` 触发 `KeyError` 的 v1 隐患。
+  - `npm run check:boundaries`：**零新增违规**（仅剩基线 `6a62e84` 既有 4 条 `best_score` 引用）。
+- **四层证据边界**：功能正确（通过）、全链路可达（局部接线通过，真实 Linux `bwrap` 与真实 provider 链路未验证）、自主采用（未验证）、净收益（未验证）。

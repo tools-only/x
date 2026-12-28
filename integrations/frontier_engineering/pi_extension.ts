@@ -108,16 +108,28 @@ const SAFE_THREAD_CAP_VARS = new Set([
   "RAYON_NUM_THREADS",
 ]);
 const BLOCKED_ENV_PATTERNS = /(_API_KEY|_API_TOKEN|_AUTH_TOKEN|_SECRET_KEY|_SECRET|PASSWORD|CREDENTIAL)$/i;
+const BLOCKED_BENCHMARK_ENV_VARS = new Set([
+  "FRONTIER_ENGINEERING_ROOT",
+  "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR",
+  "FRONTIER_EVAL_UNIFIED_BENCHMARK_DIR",
+  "FRONTIER_EVAL_UNIFIED_CANDIDATE_PATH",
+  "JOBSHOP_BENCHMARK_JSON",
+]);
 
 /** Synchronize dynamic FRONTIER_* / HARNESS_* task/evaluation environment variables
  *  (and safely merge PYTHONPATH) into the live Pi Node process so every subsequent
  *  bash/python subprocess reads fresh paths and imports harness_ctx directly. */
 export function syncFrontierEnv(config: FrontierPiConfig): void {
+  for (const existingKey of Object.keys(process.env)) {
+    if (BLOCKED_BENCHMARK_ENV_VARS.has(existingKey.toUpperCase())) {
+      delete process.env[existingKey];
+    }
+  }
   const entries = config.runtime_env;
   if (entries && typeof entries === "object") {
     for (const [key, value] of Object.entries(entries)) {
       if (typeof value !== "string" || BLOCKED_ENV_PATTERNS.test(key)) continue;
-      if (key === "FRONTIER_PI_CONFIG") continue;
+      if (key === "FRONTIER_PI_CONFIG" || BLOCKED_BENCHMARK_ENV_VARS.has(key.toUpperCase())) continue;
       if (key === "PYTHONPATH") {
         const incoming = value.split(delimiter).filter(Boolean);
         const existing = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
@@ -486,16 +498,13 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
     cacheDir: resolve(config.workspace_root, ".harness_cache"),
     stateFilePath: config.state_file,
     compactMemoryInlineMaxChars: 600,
-    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for raw ledger/storage: ctx.state()/official_ledger()/local_ledger()/log_experiment()/solutions()/diff_solutions()/extract_symbol()/run_bench()/profile()/cache_put/get/list()/task_state()/proposals()/note_need() (HARNESS_CACHE_DIR persists across parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR, and FRONTIER_ENGINEERING_ROOT (when set on host).",
+    runtimeEnvHint: "Use `import harness_ctx as ctx` (on PYTHONPATH) for raw ledger/storage: ctx.state()/official_ledger()/local_ledger()/log_experiment()/solutions()/diff_solutions()/extract_symbol()/run_bench()/profile()/cache_put/get/list()/task_state()/proposals()/note_need() (HARNESS_CACHE_DIR persists across parent switches). Live os.environ vars: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_TASK_FILES_DIR, FRONTIER_BEST_FILE, FRONTIER_STATE_FILE, FRONTIER_LAST_EVAL_JSON, FRONTIER_EVAL_PYTHON, FRONTIER_HOST_CPUS, HARNESS_LEDGER_FILE, HARNESS_BRANCHES_DIR, HARNESS_CACHE_DIR.",
     onBeforeToolCall({ toolName, input }) {
       if (toolName !== "bash" || typeof input.command !== "string") return;
       // Catch whole-root or out-of-workspace filesystem searches before spawning Bash.
       const broadFind = /(?:^|[\s;&|(`])(?:\/usr\/bin\/|\/bin\/)?find\s+(?:-[HLP]\s+)*(?:\/|"\/"|'\/'|\.\.(?:\/[^\s;&|)]*)?|~(?:\/[^\s;&|)]*)?|\/(?:home|root|workspace|usr|var|opt|etc|tmp)(?:\/)?)(?=\s|[;&|)]|$)/;
       if (broadFind.test(input.command)) {
-        const hasHostRoot = Boolean(process.env.FRONTIER_ENGINEERING_ROOT);
-        const hint = hasHostRoot
-          ? "Read os.environ['FRONTIER_ENGINEERING_ROOT'] or check ./task_files/ directly (os.environ['FRONTIER_TASK_FILES_DIR']) instead of scanning the filesystem."
-          : "Search only inside ./task_files/ (find ./task_files -name '<filename>'). Files outside this workspace and ./task_files/ are not accessible; do not scan external directories.";
+        const hint = "Search only inside ./task_files/ (find ./task_files -name '<filename>'). Files outside this workspace and ./task_files/ are not accessible; do not scan external directories.";
         return { block: true, reason: `Out-of-workspace find was skipped. ${hint}` };
       }
     },

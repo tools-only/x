@@ -261,13 +261,16 @@ test("frontier adapter reads flat and wrapped receipts identically", () => {
   assert.equal(noIterAdapter.closeUnit({ valid: true, score: 1 }).unitId, 1);
 });
 
-test("Frontier stops direct whole-filesystem searches and points to staged inputs", async () => {
+test("Frontier stops direct whole-filesystem searches and strips benchmark-root env", async () => {
   const { buildWorkspacePolicy, syncFrontierEnv } = await import("../integrations/frontier_engineering/pi_extension.ts");
   const prevRoot = process.env.FRONTIER_ENGINEERING_ROOT;
-  delete process.env.FRONTIER_ENGINEERING_ROOT;
+  const prevSource = process.env.FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR;
+  const prevJson = process.env.JOBSHOP_BENCHMARK_JSON;
+  process.env.FRONTIER_ENGINEERING_ROOT = "/data/frontier-eng";
   try {
     const policy = buildWorkspacePolicy({ workspace_root: "ws", output_dir: "out" } as FrontierPiConfig);
-    assert.match(String(policy.runtimeEnvHint ?? ""), /FRONTIER_STATE_FILE.*FRONTIER_LAST_EVAL_JSON.*FRONTIER_ENGINEERING_ROOT/);
+    assert.match(String(policy.runtimeEnvHint ?? ""), /FRONTIER_STATE_FILE.*FRONTIER_LAST_EVAL_JSON/);
+    assert.doesNotMatch(String(policy.runtimeEnvHint ?? ""), /FRONTIER_ENGINEERING_ROOT/);
     const check = (command: string) => policy.onBeforeToolCall!({ toolName: "bash", input: { command } });
     for (const command of [
       "find / -name benchmark_instances.json",
@@ -276,16 +279,22 @@ test("Frontier stops direct whole-filesystem searches and points to staged input
       "find /home -name benchmark_instances.json",
       "find ~ -name benchmark_instances.json",
     ]) {
-      assert.match(check(command)?.reason ?? "", /find \.\/task_files/);
+      const reason = check(command)?.reason ?? "";
+      assert.match(reason, /find \.\/task_files/);
+      assert.doesNotMatch(reason, /FRONTIER_ENGINEERING_ROOT/);
     }
     assert.equal(check("find ./task_files -name benchmark_instances.json"), undefined);
     assert.equal(check("find . -name '*.py'"), undefined);
     assert.equal(check("python compare.py"), undefined);
-    // syncFrontierEnv updates safe FRONTIER_* variables while refusing secrets and FRONTIER_PI_CONFIG.
+    // syncFrontierEnv updates safe FRONTIER_* variables while refusing secrets, FRONTIER_PI_CONFIG,
+    // and benchmark-source root variables (and proactively deletes pre-existing benchmark root vars).
     syncFrontierEnv({
       runtime_env: {
         FRONTIER_ITERATION: "3",
         FRONTIER_LAST_EVAL_JSON: '{"valid":true,"score":95.5}',
+        FRONTIER_ENGINEERING_ROOT: "/should/not/set",
+        FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR: "/should/not/set",
+        JOBSHOP_BENCHMARK_JSON: "/should/not/set",
         FRONTIER_API_KEY: "should-not-set",
         FRONTIER_PI_CONFIG: "should-not-overwrite",
         OTHER_VAR: "ignored",
@@ -293,12 +302,20 @@ test("Frontier stops direct whole-filesystem searches and points to staged input
     } as FrontierPiConfig);
     assert.equal(process.env.FRONTIER_ITERATION, "3");
     assert.equal(process.env.FRONTIER_LAST_EVAL_JSON, '{"valid":true,"score":95.5}');
+    assert.equal(process.env.FRONTIER_ENGINEERING_ROOT, undefined);
+    assert.equal(process.env.FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR, undefined);
+    assert.equal(process.env.JOBSHOP_BENCHMARK_JSON, undefined);
     assert.equal(process.env.FRONTIER_API_KEY, undefined);
     assert.equal(process.env.OTHER_VAR, undefined);
   } finally {
     delete process.env.FRONTIER_ITERATION;
     delete process.env.FRONTIER_LAST_EVAL_JSON;
     if (prevRoot !== undefined) process.env.FRONTIER_ENGINEERING_ROOT = prevRoot;
+    else delete process.env.FRONTIER_ENGINEERING_ROOT;
+    if (prevSource !== undefined) process.env.FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR = prevSource;
+    else delete process.env.FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR;
+    if (prevJson !== undefined) process.env.JOBSHOP_BENCHMARK_JSON = prevJson;
+    else delete process.env.JOBSHOP_BENCHMARK_JSON;
   }
 });
 

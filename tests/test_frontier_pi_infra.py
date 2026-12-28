@@ -1078,10 +1078,12 @@ def test_mirror_archive_twice_with_best_anchor_succeeds(tmp_path):
     assert (archive / "best.py").read_text(encoding="utf-8") == "c1\n"
 
 
-def test_build_clean_env_preserves_frontier_engineering_root_and_strips_secrets(tmp_path):
+def test_build_clean_env_strips_benchmark_root_and_secrets(tmp_path):
     source = {
         "PATH": "/usr/bin",
         "FRONTIER_ENGINEERING_ROOT": "/data/frontier-eng",
+        "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR": "/data/frontier-eng/benchmarks/JobShop/abz",
+        "JOBSHOP_BENCHMARK_JSON": "/data/frontier-eng/benchmarks/JobShop/data/benchmark_instances.json",
         "PYTHONPATH": "/opt/venv/lib",
         "LD_LIBRARY_PATH": "/usr/local/cuda/lib64",
         "CUDA_VISIBLE_DEVICES": "0,1",
@@ -1096,7 +1098,9 @@ def test_build_clean_env_preserves_frontier_engineering_root_and_strips_secrets(
         config_path=tmp_path / "cfg.json",
         source=source,
     )
-    assert strict["FRONTIER_ENGINEERING_ROOT"] == "/data/frontier-eng"
+    assert "FRONTIER_ENGINEERING_ROOT" not in strict
+    assert "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR" not in strict
+    assert "JOBSHOP_BENCHMARK_JSON" not in strict
     assert strict["PYTHONPATH"] == "/opt/venv/lib"
     assert strict["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64"
     assert strict["CUDA_VISIBLE_DEVICES"] == "0,1"
@@ -1111,9 +1115,24 @@ def test_build_clean_env_preserves_frontier_engineering_root_and_strips_secrets(
         source=source,
     )
     assert container_env["CUSTOM_BENCHMARK_CACHE"] == "/tmp/bench-cache"
-    assert container_env["FRONTIER_ENGINEERING_ROOT"] == "/data/frontier-eng"
+    assert "FRONTIER_ENGINEERING_ROOT" not in container_env
+    assert "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR" not in container_env
+    assert "JOBSHOP_BENCHMARK_JSON" not in container_env
     for secret in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MY_SERVICE_TOKEN", "DB_PASSWORD"):
         assert secret not in container_env
+
+    for blocked in (
+        "FRONTIER_ENGINEERING_ROOT",
+        "FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR",
+        "JOBSHOP_BENCHMARK_JSON",
+    ):
+        with pytest.raises(ValueError):
+            pi_launcher.build_clean_env(
+                agent_dir=tmp_path / "agent",
+                config_path=tmp_path / "cfg.json",
+                extra={blocked: "/leak"},
+                source={},
+            )
 
 
 def test_tracker_max_consecutive_duplicates_zero_disables_circuit_breaker(tmp_path):
@@ -1450,6 +1469,173 @@ def test_tracker_note_infra_error_preserves_progress_and_iterations(tmp_path):
     assert tracker.attempted_iterations == 0
     assert tracker.no_progress_streak == 0
     assert tracker.stop_reason is None
+
+
+def test_isolation_bwrap_masks_sensitive_paths_and_protects_workspace(tmp_path):
+    fake_repo = tmp_path / "Frontier-Engineering"
+    for sub in ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git", ".venvs"):
+        (fake_repo / sub).mkdir(parents=True, exist_ok=True)
+    make_pi_package(fake_repo, "1.10.0")
+    info = pi_launcher.resolve_pi_cli(make_cfg(), fake_repo)
+    output_dir = tmp_path / "out"
+    workspace = output_dir / "workspace"
+    state_dir = output_dir / "harness_pi"
+    agent_dir = state_dir / ".pi-agent"
+    candidates = output_dir / "candidates"
+    candidates.mkdir(parents=True, exist_ok=True)
+
+    masked = [
+        fake_repo / "benchmarks",
+        fake_repo / "baseline_archive",
+        fake_repo / "frontier_eval",
+        fake_repo / "leaderboard",
+        fake_repo / ".git",
+        candidates,
+        # Must be safely skipped because they are ancestors of protected roots:
+        fake_repo,
+        output_dir,
+    ]
+    cmd = pi_launcher.build_isolated_command(
+        ["node", "cli.js"],
+        cli_info=info,
+        repo_root=fake_repo,
+        workspace_dir=workspace,
+        state_dir=state_dir,
+        agent_dir=agent_dir,
+        config_path=state_dir / "frontier-pi-config.json",
+        task_files_dir=workspace / "task_files",
+        archive_dir=workspace / ".archive",
+        harness_tools_dir=workspace / ".harness_tools",
+        isolation_mode="bwrap",
+        probe=lambda *_args: True,
+        bwrap_path="bwrap",
+        masked_paths=masked,
+    )
+    argv = cmd.argv
+    tmpfs_targets = {argv[i + 1] for i, token in enumerate(argv) if token == "--tmpfs" and i + 1 < len(argv)}
+    for sub in ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git"):
+        assert str((fake_repo / sub).resolve()) in tmpfs_targets
+    assert str(candidates.resolve()) in tmpfs_targets
+    assert str((fake_repo / ".venvs").resolve()) not in tmpfs_targets
+    assert str(fake_repo.resolve()) not in tmpfs_targets
+    assert str(output_dir.resolve()) not in tmpfs_targets
+    assert cmd.metadata["masked_paths_count"] == 6
+    # Every --tmpfs mask for sensitive dirs precedes --bind workspace / --bind state.
+    bind_ws_idx = next(i for i in range(len(argv) - 1) if argv[i] == "--bind" and argv[i + 1] == str(workspace.resolve()))
+    for sub in ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git"):
+        target = str((fake_repo / sub).resolve())
+        mask_idx = next(i for i in range(len(argv) - 1) if argv[i] == "--tmpfs" and argv[i + 1] == target)
+        assert mask_idx < bind_ws_idx
+
+
+def test_pi_algorithm_defaults_and_anti_leakage_surface(tmp_path, monkeypatch):
+    import importlib
+    import types
+
+    if "frontier_eval.algorithms.base" not in sys.modules:
+        try:
+            importlib.import_module("frontier_eval.algorithms.base")
+            importlib.import_module("frontier_eval.tasks.base")
+        except ImportError:
+            fe = types.ModuleType("frontier_eval")
+            algs = types.ModuleType("frontier_eval.algorithms")
+            alg_base = types.ModuleType("frontier_eval.algorithms.base")
+            tasks = types.ModuleType("frontier_eval.tasks")
+            task_base = types.ModuleType("frontier_eval.tasks.base")
+            alg_base.Algorithm = type("Algorithm", (), {})
+            task_base.Task = type("Task", (), {})
+            fe.algorithms = algs
+            fe.tasks = tasks
+            algs.base = alg_base
+            tasks.base = task_base
+            sys.modules.setdefault("frontier_eval", fe)
+            sys.modules.setdefault("frontier_eval.algorithms", algs)
+            sys.modules.setdefault("frontier_eval.algorithms.base", alg_base)
+            sys.modules.setdefault("frontier_eval.tasks", tasks)
+            sys.modules.setdefault("frontier_eval.tasks.base", task_base)
+
+    from integrations.frontier_engineering import pi_algorithm
+
+    assert pi_algorithm.DEFAULTS["isolation_mode"] == "auto"
+
+    fake_repo = tmp_path / "Frontier-Engineering"
+    for sub in ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git", ".venvs"):
+        (fake_repo / sub).mkdir(parents=True, exist_ok=True)
+    bench_dir = fake_repo / "benchmarks" / "JobShop" / "abz"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    candidates_dir = tmp_path / "out" / "candidates"
+    candidates_dir.mkdir(parents=True, exist_ok=True)
+
+    masks = pi_algorithm._sensitive_bwrap_mask_paths(
+        tmp_path / "harness_repo",
+        benchmark_dir=bench_dir,
+        candidates_dir=candidates_dir,
+        env_frontier_root=str(fake_repo),
+    )
+    resolved_masks = set(masks)
+    for sub in ("benchmarks", "baseline_archive", "frontier_eval", "leaderboard", ".git"):
+        assert (fake_repo / sub).resolve() in resolved_masks
+    assert bench_dir.resolve() in resolved_masks
+    assert candidates_dir.resolve() in resolved_masks
+    assert (fake_repo / ".venvs").resolve() not in resolved_masks
+
+    monkeypatch.setenv("FRONTIER_ENGINEERING_ROOT", str(fake_repo))
+    alg = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    alg.cfg = AttrDict({"algorithm": AttrDict({}), "task": AttrDict({})})
+    alg.repo_root = str(fake_repo)
+    alg.output_dir = str(tmp_path / "out")
+
+    workspace = tmp_path / "out" / "workspace"
+    task_files = workspace / "task_files"
+    archive_dir = workspace / ".archive"
+    workspace.mkdir(parents=True, exist_ok=True)
+    task_files.mkdir(parents=True, exist_ok=True)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    (workspace / "init.py").write_text("def solve(): pass\n", encoding="utf-8")
+    state_file = tmp_path / "out" / "harness_pi" / "state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tracker = _make_tracker(tmp_path / "tracker")
+
+    runtime_env = alg._build_runtime_env(
+        workspace=workspace,
+        target_name="init.py",
+        task_files=task_files,
+        archive_dir=archive_dir,
+        state_file=state_file,
+        staged_files=["Task.md"],
+        tracker=tracker,
+        history_row=None,
+        iteration=1,
+    )
+    assert "FRONTIER_ENGINEERING_ROOT" not in runtime_env
+    assert str(fake_repo) not in json.dumps(runtime_env)
+
+    alg._write_state_snapshot(
+        state_file,
+        workspace=workspace,
+        target_name="init.py",
+        archive_dir=archive_dir,
+        staged_files=["Task.md"],
+        tracker=tracker,
+        parent={"requested": "best", "applied": "best"},
+        history_row=None,
+        history_rows=[],
+        iteration=1,
+        iterations=5,
+    )
+    state_text = state_file.read_text(encoding="utf-8")
+    state_obj = json.loads(state_text)
+    assert "frontier_engineering_root" not in state_obj
+    assert str(fake_repo) not in state_text
+
+    prompt = alg._prompt_text(
+        "Solve task", "init.py", tracker, {"requested": "best", "applied": "best"},
+        None, 1, 5, staged_files=["Task.md"], frontier_root=str(fake_repo),
+    )
+    assert "Only workspace and ./task_files/ are accessible." in prompt
+    assert "FRONTIER_ENGINEERING_ROOT" not in prompt
+    assert "Host root:" not in prompt
+
 
 
 
