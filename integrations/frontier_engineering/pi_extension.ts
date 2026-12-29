@@ -547,7 +547,7 @@ export function buildWorkspacePolicy(config: FrontierPiConfig): PiWorkspacePolic
       ? { maxShellTimeoutSeconds: config.max_bash_timeout_seconds } : {}),
     ...(config.enable_async_jobs !== false ? {
       asyncJobs: {
-        executionFacts: config.job_execution_facts === true,
+        executionFacts: config.job_execution_facts ?? ((config.evolution_arm || "pure_meta") === "pure_meta"),
         enabled: true,
         ...(typeof config.max_concurrent_jobs === "number" && config.max_concurrent_jobs > 0 ? { maxConcurrentJobs: Math.floor(config.max_concurrent_jobs) } : {}),
         ...(typeof config.max_job_wall_seconds === "number" && config.max_job_wall_seconds > 0 ? { maxJobWallSeconds: Math.floor(config.max_job_wall_seconds) } : {}),
@@ -701,7 +701,7 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
     projectionEnabled: config.reasoning_projection === true,
     settlementEnabled: true,
     evolutionEnabled,
-    historicalTraceReplay: config.historical_trace_replay === true,
+    historicalTraceReplay: config.historical_trace_replay ?? isPureMeta,
     allowComponentPublication,
     autoBind,
     continuityMode,

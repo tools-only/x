@@ -415,7 +415,7 @@ def test_phase3_pure_meta_matrix_dry_run_and_command_isolation(tmp_path: Path) -
         ]) == 0
         planned = {c["arm_id"]: c["command"] for c in json.loads((output / "plan_commands.json").read_text(encoding="utf-8"))}
         assert f"+algorithm.{flag}=true" in planned[arm]
-        assert not any(f"+algorithm.{flag}=" in token for token in planned["B1"])
+        assert f"+algorithm.{flag}=false" in planned["B1"]
         only_algorithm = lambda cmd: {token for token in cmd if token.startswith("+algorithm.")}
         assert only_algorithm(planned[arm]) - only_algorithm(planned["B1"]) == {f"+algorithm.{flag}=true"}
-        assert only_algorithm(planned["B1"]) <= only_algorithm(planned[arm])
+        assert only_algorithm(planned["B1"]) - only_algorithm(planned[arm]) == {f"+algorithm.{flag}=false"}

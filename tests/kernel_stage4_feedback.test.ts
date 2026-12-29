@@ -93,7 +93,12 @@ test("automatic cancellation reaches the next TASK prompt once", async t => {
 });
 
 test("B2 optionally checks synchronized history and reports uncovered evidence", async t => {
-  assert.equal(frontier(t, {}).tools.has("replay_history"), false);
+  assert.equal(frontier(t, {}).tools.has("replay_history"), true);
+  assert.match(frontier(t, {}).tools.get("start_job").description, /configured_max_wall_s=600/);
+  assert.equal(frontier(t, { historical_trace_replay: false }).tools.has("replay_history"), false);
+  assert.doesNotMatch(frontier(t, { job_execution_facts: false }).tools.get("start_job").description, /configured_max_wall_s/);
+  assert.equal(frontier(t, { evolution_arm: "full" }).tools.has("replay_history"), false);
+  assert.equal(frontier(t, { evolution_arm: "static_matched" }).tools.has("replay_history"), false);
   const { settle, tools, root } = frontier(t, { historical_trace_replay: true });
   await settle(1, { score: 99.141 });
   await settle(2, { score: 99.4417 });
@@ -115,7 +120,7 @@ test("B2 optionally checks synchronized history and reports uncovered evidence",
 });
 
 test("B2 can check job terminal facts with job feedback disabled", async t => {
-  const { tools, sync } = frontier(t, { historical_trace_replay: true });
+  const { tools, sync } = frontier(t, { historical_trace_replay: true, job_execution_facts: false });
   await sync({ type: "input", task: { prompt: "first", iteration: 1 } });
   const started = await tools.get("start_job").execute("job", { command: 'node -e "setTimeout(()=>{},10000)"', max_wall_s: 3000 });
   assert.ok(!started.isError);

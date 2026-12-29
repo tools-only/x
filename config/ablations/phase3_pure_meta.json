@@ -58,7 +58,9 @@
       "token_lambda": 0.0,
       "consistency_mode": "full",
       "effort_tier": "E0",
-      "lock_effort": false
+      "lock_effort": false,
+      "job_execution_facts": false,
+      "historical_trace_replay": false
     },
     "B1": {
       "label": "Pure Meta / Arm B (pure_meta default: auto_bind=true, no MWLE, no Starter Pack, neutral prompt/triggers)",
@@ -74,7 +76,9 @@
       "token_lambda": 0.0,
       "consistency_mode": "full",
       "effort_tier": "E0",
-      "lock_effort": false
+      "lock_effort": false,
+      "job_execution_facts": false,
+      "historical_trace_replay": false
     },
     "B1_job_facts": {
       "label": "Pure Meta + job execution facts",
@@ -90,7 +94,8 @@
       "consistency_mode": "full",
       "effort_tier": "E0",
       "lock_effort": false,
-      "job_execution_facts": true
+      "job_execution_facts": true,
+      "historical_trace_replay": false
     },
     "B2": {
       "label": "Pure Meta + retrospective trace calibration",
@@ -106,7 +111,8 @@
       "consistency_mode": "full",
       "effort_tier": "E0",
       "lock_effort": false,
-      "historical_trace_replay": true
+      "historical_trace_replay": true,
+      "job_execution_facts": false
     },
     "B1_periodic": {
       "label": "Pure Meta + Neutral Periodic Reflection (every 3 units; no MWLE, no Starter Pack, no heuristic triggers)",
@@ -123,7 +129,9 @@
       "token_lambda": 0.0,
       "consistency_mode": "full",
       "effort_tier": "E0",
-      "lock_effort": false
+      "lock_effort": false,
+      "job_execution_facts": false,
+      "historical_trace_replay": false
     },
     "C": {
       "label": "Human Starter Pack baseline (no self-evolution)",
@@ -154,7 +162,9 @@
       "token_lambda": 0.0,
       "consistency_mode": "full",
       "effort_tier": "E0",
-      "lock_effort": false
+      "lock_effort": false,
+      "job_execution_facts": false,
+      "historical_trace_replay": false
     },
     "L_full": {
       "label": "Legacy Full comparator (MWLE eta=0.7 + Starter Pack + heuristic schedule)",

@@ -10,7 +10,7 @@ def test_stage4_replay_reaches_next_model_request_and_submission(tmp_path):
     def respond(body):
         ids = {m.get('tool_call_id') for m in _tool_messages(body)}
         seen.update(ids)
-        if 'submit_candidate' not in _tool_names(body):
+        if not {'submit_candidate', 'replay_history'} <= set(_tool_names(body)):
             return _text_turn('unexpected tool surface')
         if 'stage4-first-submit' not in submissions:
             if 'stage4-first-write' not in seen:
@@ -33,7 +33,7 @@ def test_stage4_replay_reaches_next_model_request_and_submission(tmp_path):
         return _tool_turn('stage4-next-submit', 'submit_candidate', {'decision': f"replay receipt {report['counterexample_refs'][0]}"})
 
     run = run_algorithm(tmp_path, evolution_arm='pure_meta', iterations=2, responder=respond,
-                        extra_algorithm={'historical_trace_replay': True, 'best_confirmation_evaluations': 1})
+                        extra_algorithm={'best_confirmation_evaluations': 1})
     assert replay_results, ([m for b in run['sse'].requests for m in _tool_messages(b)])
     assert submissions == ['stage4-first-submit', 'stage4-next-submit']
     assert any('return 42' in path.read_text(encoding='utf-8') for path in run['task'].evaluations)
