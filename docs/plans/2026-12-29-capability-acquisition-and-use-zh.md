@@ -156,6 +156,10 @@ V-2 此前只覆盖 TASK 侧。审阅侧的**测量**缺口是对称的：`adapt
 **诚实边界**：这是地板值，不代表形态 B。仓库内无历史 run 产物（`adapt-requests.jsonl` 零份），真实分布须等下一次付费运行；本切片交付的是**测量能力**，不是形态 B 的归因。
 
 > **自我更正（同日）**：本节初稿写"形态 B 的 737k ADAPT token 正是花在这里"——**不成立**。dossier 受 ≤12000 字符硬顶约束（约 3000 token），737k 需要约 245 次审阅才能由 dossier 单独解释，与实际审阅次数不是一个量级。**形态 B 的 token 绝大部分不在装配的提示词里，而在审阅会话内部的轮次**：每轮模型输出、工具结果、多 pass 与多 round 累加。这一归因**现有记录就能回答**——`recordProcess({type:"usage", actor:"adapt"})` 逐条记了每轮用量，`evolutionEconomics.recordAdaptTokens` 做了聚合；缺的是把它按 pass/round/工具切开，不是缺数据。**在那之前不得把形态 B 归因于 dossier 规模。**
+>
+> **已补齐该归因所需的计量（切片 -1-6，2026-12-30，`22422e8`）**：原记录只有 `round`，既无 `pass`（双轨审阅每个 pass 的 round 都从 1 重新开始，两者无法区分），也没有任何"本轮实际重发了多少上下文"的量。现在每轮 `usage` 记 `prompt_chars`（`systemPrompt` + 序列化后的 `messages`）与 `messages_count`，每条 `tool` 记 `result_chars`（**全长，不是 300 字符预览**），且每个 pass 发出的全部记录带 `pass` 与 `reflect_track`。
+>
+> **这使一个具体机制变得可证伪**：`evolution_session.ts` 的 `messages` 只增不减，任一轮拉进来的工具结果会在其后每一轮**被重新发送**，因此审阅成本随"早期轮次拉了多少证据"增长，而非随 dossier 增长。测试断言第 2 轮的 `prompt_chars` 严格大于第 1 轮，把这条增长路径钉成回归用例。真实分布仍须等下一次付费运行。
 
 ### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★ — **已解决（切片 -1-3，2026-12-30）**
 
@@ -443,6 +447,8 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 **-1-4 · TASK 的证据入口（对 V-4）。** 在 §9 定案前**不移动** `read_process_evidence` 的归属；本切片只确认 TASK 侧在历史被折叠后能否经 `read_folded_output` 取回等价信息，并如实记录答案。通解留给 Stage E。
 
 **-1-5 · 审阅侧的装配测量（对 V-2 的另一半）。** `buildBoundaryDossier` 的收口处记 `adapt_dossier_assembly`，覆盖 compact/legacy 两模式与 native_turn/模型驱动两路径。**与 -1-1 同样只测量不改策略**。核实副产物：dossier 预算与丢弃阶梯**本就存在**，G-c 因此改为"TASK 侧能否照搬审阅侧既有阶梯"。**已完成（2026-12-30，`bbe9bd5`）→ §1.2**。
+
+**-1-6 · 审阅成本的归因计量。** 每轮 `usage` 加 `prompt_chars`/`messages_count`，每条 `tool` 加 `result_chars`，全部记录加 `pass`/`reflect_track`。**只测量，不改轮次预算或选择行为**；它是形态 B 归因的前提，而 -1-5 的核实证明 dossier 不是形态 B 的出处。**已完成（2026-12-30，`22422e8`）→ §1.2**。
 
 ### 5.2 批次 0 的切片（按序）
 
