@@ -12,7 +12,7 @@
 | [对齐修复方案](2026-12-29-self-evolution-alignment-remediation-zh.md) | 批次 A–D 的**切片细节** | 细节以该文为准 |
 | [遗留事项](../self-evolution-open-items-2026-12-29-zh.md) | 各事项的**状态** | 状态以该文为准 |
 | [架构审查](../self-evolution-architecture-review-2026-12-29-zh.md) | 缺陷清单与根因链 | 事实以该文为准 |
-| [进化合同设计](2026-12-29-epoch-process-profile-evolution-contract.md) | epoch / 两层账本的目标形态 | 受 §8 修宪决定阻塞 |
+| [进化合同设计](2026-12-29-epoch-process-profile-evolution-contract.md) | epoch / 两层账本的目标形态 | 受 §9 修宪决定阻塞 |
 
 ---
 
@@ -34,15 +34,13 @@ C_t = P(T_t, H_t, E_t, K_t, S_t, B_t)
 
 （任务与目标、行动与实验历史、环境反馈、知识与假设、自身能力与运行状态、剩余资源与约束，由装配策略 `P` 组织）。
 
-Session 内的自进化因此有三个作用对象：
-
-| 对象 | 含义 | 本方案前一稿的覆盖 |
+| 对象 | 含义 | 覆盖批次 |
 |---|---|---|
-| **Information** | 改变 Agent 能获得的信息 | 部分 |
-| **Action** | 改变 Agent 能执行的操作 | 主要覆盖 |
-| **Context Policy `P`** | 改变信息与操作**如何被组织、选择和使用** | **未覆盖** |
+| **Information** | 改变 Agent 能获得的信息 | 轴 I（批次 -1） |
+| **Action** | 改变 Agent 能执行的操作 | 轴 II（批次 0） |
+| **Context Policy `P`** | 改变信息与操作**如何被组织、选择和使用** | 批次 -1 修对它；**Stage E 才让它可进化**（§6、§7） |
 
-两个 Agent 即便模型、工具、历史、预算完全相同，只要 `P` 不同，任务表现就可能显著不同。**`P` 既是自进化发生的基础，也是自进化应当优化的对象。** 这是本稿相对前一稿的核心变更。
+两个 Agent 即便模型、工具、历史、预算完全相同，只要 `P` 不同，任务表现就可能显著不同。**`P` 既是自进化发生的基础，也是自进化应当优化的对象。**
 
 ### 0.3 自进化的三类价值
 
@@ -61,8 +59,8 @@ L1–L5 分层设计的本意正是覆盖这三类；后续抽象换了形式，
 
 | 形态 | 现象 | 机械解释 |
 |---|---|---|
-| **A · 冷启动零沉淀** | Phase 3 Pilot `B1`：19 次 heredoc、6 次 `cat >`、9 次 `.replace`，`defined_total = 0` | 见 §2 轴 II（沉淀摩擦）与 §1 轴 I（看不见重复） |
-| **B · 行政件膨胀** | 旧版 14 轮烧 737k adapt token，产出 `shown=11 / used=0` 的 memory、调用 0 次的提交门禁、28 错 17 的去重门禁 | **见 §1.1 V-1——主臂上 ADAPT 的结论对 TASK 结构性不可见** |
+| **A · 冷启动零沉淀** | Phase 3 Pilot `B1`：19 次 heredoc、6 次 `cat >`、9 次 `.replace`，`defined_total = 0` | §2 轴 II 的沉淀摩擦 + §1 轴 I 的"看不见重复" |
+| **B · 行政件膨胀** | 旧版 14 轮烧 737k adapt token，产出 `shown=11 / used=0` 的 memory、调用 0 次的提交门禁、28 错 17 的去重门禁 | **§1.1 V-1——主臂上 ADAPT 的结论对 TASK 结构性不可见** |
 
 两组数据来自他人提供的运行复盘，**本文作者未核对原始产物**（[遗留事项 B3](../self-evolution-open-items-2026-12-29-zh.md)）。排序依赖这两组数字；若核对后不成立，排序须重做。
 
@@ -74,40 +72,49 @@ L1–L5 分层设计的本意正是覆盖这三类；后续抽象换了形式，
 
 ## 1. 轴 I · 认知状态（Information + Context Policy）
 
-**Agent 是按它看到的东西行动的，不是按 `events.jsonl` 里记了什么行动的。** 记录不等于呈现。本轴的四个缺陷都已核实到行。
+**Agent 是按它看到的东西行动的，不是按 `events.jsonl` 里记了什么行动的。** 记录不等于呈现。四个缺陷均已核实到行。
 
 ### 1.1 V-1 · `starter_pack` 把认知基础设施与求解策略绑在一个开关上 ★
 
-`pi_algorithm.py:142`：
+`pi_algorithm.py:142`：`_default_starter_pack(arm) = arm not in {"pure_meta", "static_matched", "pure_reason", "fixed"}` —— **`pure_meta` 默认 false**；`config/ablations/phase3_pure_meta.json` 中 `A`/`B0`/`B1`/`B1_job_facts`/`B2`/`B1_periodic` 显式为 `false`，仅 `C`/`D`/`L_full` 为 `true`。
 
-```
-_default_starter_pack(arm) = arm not in {"pure_meta", "static_matched", "pure_reason", "fixed"}
-```
-
-**`pure_meta` 默认为 false**；`config/ablations/phase3_pure_meta.json` 中 `A`/`B0`/`B1`/`B1_job_facts`/`B2`/`B1_periodic` 显式为 `false`，仅 `C`/`D`/`L_full` 为 `true`。
-
-而 `starterPackEnabled`（`host_pi.ts:361`）同时关闭四样东西：
+`starterPackEnabled`（`host_pi.ts:361`）同时关闭四样东西：
 
 | 位点 | 被关闭 | 性质 |
 |---|---|---|
 | `:6353` | **`Latest ADAPT handoff` 不进入 TASK 提示词** | 认知基础设施 |
-| `:6435` | `decisionBrief`（任务×能力整合视图，`task_state.ts:863`） | 认知基础设施 + 引导 |
+| `:6435` | `decisionBrief`（任务×能力整合视图，`task_state.ts:863`） | 基础设施 + 引导 |
 | `:6139` | `orient_next_step` 工具**不注册** | 动作入口 |
 | `:373` | `seedMethodSkill` | 人工求解策略 |
 
-**后果（形态 B 的机械解释）**：在主 pure_meta 臂上，ADAPT 写的 note、改动清单、抽象建议全部止步于被关闭的 `adaptHandoff`。**唯一能抵达 TASK 的 ADAPT 产物是组件本身**——自动挂载的工具、注入的 memory、拦截器。
+**后果（形态 B 的机械解释）**：主 pure_meta 臂上，ADAPT 写的 note、改动清单、抽象建议全部止步于被关闭的 `adaptHandoff`。**唯一能抵达 TASK 的 ADAPT 产物是组件本身**——自动挂载的工具、注入的 memory、拦截器。于是一个理性的 ADAPT 必然收敛到造拦截器与贴纸：**那是仅有的、有投递通道的输出形态。建议会蒸发，门禁不会。**
 
-于是一个理性的 ADAPT 必然收敛到造拦截器与贴纸：**那是仅有的、有投递通道的输出形态。建议会蒸发，门禁不会。** 烧 737k token 产出行政件是机制的必然结果，不是模型的偏好。
-
-这同时是 `pure_meta` 实验的公平性与可解释性问题：被比较的 A 与 B\* 全部缺少整合决策视图，而 `D`/`L_full` 有，**"starter pack 的内容"与"是否拥有基础认知条件"被混在同一个因子里**。
+同时这是 `pure_meta` 实验的公平性问题：被比较的 A 与 B\* 全部缺少整合决策视图，`D`/`L_full` 有，**"starter pack 的内容"与"是否拥有基础认知条件"被混在同一个因子里**。
 
 ### 1.2 V-2 · 上下文装配无总预算，且遥测口径错误 ★
 
 `host_pi.ts:6512` 以一个模板串拼接约 16 段（executionSurface、unitEconomics、selfViewBlock、continuity、inline、candidates、adaptHandoff、autoActiveSummary、组件索引、待审组件、loop phase、controls、latestCheck、latestMethod、latestCompletion、latestRole），**全程无聚合字符上限**。`projectionThreshold = 12000`（`:451`）管的是推理投影，不是提示词装配。
 
-局部预算在 Frontier 上还被收紧：`pi_extension.ts:563` 设 `compactMemoryInlineMaxChars: 600`，`host_pi.ts:6265-6270` 据此算出 `memCap = 600`、`stateCap = Math.min(600, Math.max(400, 600)) = 600`，传给 `continuity.render(stateCap)` 与 `renderWorldState(ws, stateCap)`。
+局部预算在 Frontier 上被收紧：`pi_extension.ts:563` 设 `compactMemoryInlineMaxChars: 600`，`host_pi.ts:6265-6270` 据此算出 `memCap = 600`、`stateCap = Math.min(600, Math.max(400, 600)) = 600`，传给 `continuity.render(stateCap)` 与 `renderWorldState(ws, stateCap)`。
 
-**而 `:6496` 的 `continuity_delivery.max_chars` 在非 rolling_summary 模式下恒记 `2400`——与实际传入的 600 差 4 倍。** 这意味着**当前无法从运行日志判断真实上下文压力**，G-c（零值呈现切分点）所需的数据不存在。
+**而 `:6496` 的 `continuity_delivery.max_chars` 在非 rolling_summary 模式下恒记 `2400`——与实际传入的 600 差 4 倍。** 当前**无法从运行日志判断真实上下文压力**，G-c 所需的数据不存在。
+
+#### 已实测（切片 -1-1 落地后，6 单元脚本化运行，`pure_meta`，无已发布组件）★
+
+| TASK 提示词分段 | 字符 | 占比 |
+|---|---:|---:|
+| continuity（9 段合计 2322） | 2323 | 61.0% |
+| self_view | 661 | 17.4% |
+| execution_surface | 599 | 15.7% |
+| unit_economics | 207 | 5.4% |
+| base / 残差 | 16 | 0.4% |
+| inline_materials / candidates / **adapt_handoff** / auto_active / callable_index / needs_review | 0 | 0% |
+
+continuity 内部：`episodes` 824、`shared_state` 661、**`continuity` 568（`state_cap=600`，已在截断）**、`experiment_state` 181、`world_state` 84。
+
+**本次测量揭示的新问题**：唯一受上限约束的渲染器产出的是**第三大**的段，而比它更大的两段（`episodes` 824、`shared_state` 661）**完全没有上限**。也就是说 600 这个 cap 并不控制提示词规模，它只决定 Knowledge 视图能活下来多少，同时让历史自由增长。**与 V-3 合起来看：被截断的恰是承载瓶颈线索的那一段。**
+
+这是地板值：真实运行有已发布组件、memory 与 ADAPT handoff 时，`inline_materials` / `callable_index` / `auto_active` 都会非零，总量更大、continuity 占比更低。`adapt_handoff=0` 与 V-1 一致，但本次运行未必触发过 ADAPT，**不作为 V-1 的独立证据**。
 
 ### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★
 
@@ -116,41 +123,39 @@ _default_starter_pack(arm) = arm not in {"pure_meta", "static_matched", "pure_re
 | 路径 | 行为 |
 |---|---|
 | 无压力（`:118`） | `digests.slice(-2)` —— 保留**最新**两条 |
-| 有压力（`:148` + `:156`） | `entries` 先取每组的 `slice(0,1)`，digests 组的第一条是**最旧**一条；`slice(1)` 之后的落在尾部先被砍 |
+| 有压力（`:148` + `:156`） | `entries` 先取每组 `slice(0,1)`，digests 组第一条是**最旧**一条；`slice(1)` 之后落在尾部先被砍 |
 
-`recordDigest`（`:95-96`）按 `componentRef` 去重，而 ref 含版本号（`tool/<name>@v<n>:<hash>`），故同一分析器的 v1/v2/v3 是三条独立记录，按插入序排列。**在 600 字符预算下，保留的是 v1，丢弃的是 v3。**
+`recordDigest`（`:95-96`）按 `componentRef` 去重，而 ref 含版本号（`tool/<name>@v<n>:<hash>`），故同一分析器的 v1/v2/v3 是三条独立记录，按插入序排列。**在 600 字符预算下保留 v1、丢弃 v3。**
 
-附带：`render` 的过滤器（`:135-139`）在超限时，若 Agent 未声明 `priorityOrder`，`allowedKinds` **只剩 `refuted`/`failure`/`constraint`**，其余整类丢弃；若声明了，未列入的类同样被整类排除——**排序旋钮同时是过滤器**（架构审查 §3.3，原标 `○`，本文已核实为 ★）。
+附带：`render` 的过滤器（`:135-139`）超限时，若 Agent 未声明 `priorityOrder`，`allowedKinds` **只剩 `refuted`/`failure`/`constraint`**；若声明了，未列入的类同样被整类排除——**排序旋钮同时是过滤器**（架构审查 §3.3 原标 `○`，本文核实为 ★）。
 
-**这一条直接打在瓶颈发现上**：识别瓶颈所需的事实（进展停滞、重复动作形态、最新观察）恰好可能在上下文最紧时消失，**而上下文最紧时正是瓶颈存在时**。修掉 §2 的 P-2（`latestRole` 单槽）不解决本条。
+**这一条直接打在瓶颈发现上**：识别瓶颈所需的事实恰好可能在上下文最紧时消失，**而上下文最紧时正是瓶颈存在时**。修掉 P-2（`latestRole` 单槽）不解决本条。
 
 ### 1.4 V-4 · TASK 没有结构化过程证据的入口 ★
 
 `host_pi.ts:902`：`ADAPT_ONLY_TOOLS = {finish_evolution, read_process_evidence, python_inspect, python_probe}`。
 
-`read_process_evidence` 是 ADAPT 专属。Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同的方案"，在历史消息被折叠之后，**没有入口去查**。这与 §8 的模型 II（把造能力移回现场）存在直接张力：现场有了造能力的动机，却没有诊断所需的证据通道。
+Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同的方案"，在历史消息被折叠之后**没有入口去查**。这与 §9 的模型 II 直接冲突：现场有了造能力的动机，却没有诊断所需的证据通道。**Stage E 的 Inspect 原语正是这条的通解**（§6）。
 
 ### 1.5 六个认知维度（视图审计的完整性标准）
-
-视图审计不是"枚举现有段落"，而是按 Agent 下一步决策需要回答的问题来组织：
 
 | 视图 | 需要回答 | 现状 |
 |---|---|---|
 | **Task** | 我要解决什么？目标、约束、成功标准、当前阶段 | 分散 |
 | **Progress** | 我做得怎么样？当前/最佳/最近变化/剩余资源 | 部分在 unitEconomics 与 taskState，主臂缺整合 |
 | **Knowledge** | 我已经知道什么？已验证事实、当前假设、已排除假设、关键未知 | continuity，受 V-3 截断 |
-| **Self** | 我现在能做什么？能力清单、用途、调用方式、是否真实生效、最近结果、版本、哪些可改 | Self-View 有清单，缺"是否生效/最近结果" |
+| **Self** | 我现在能做什么？清单、用途、调用方式、是否真实生效、最近结果、版本、哪些可改 | 有清单，缺"是否生效/最近结果" |
 | **Process** | 我是如何工作的？最近实验、各类操作成本、哪些工具报错、上下文被什么占据 | **基本缺失**（且 V-4 无入口） |
 | **Change** | 改变自己之后发生了什么？改了什么、用在哪、随后观察到什么 | **缺失** |
 
 ### 1.6 关联优先于同屏
 
-"任务进展与能力事实同屏"不够。并列的信息仍需 Agent 自己重建关系；需要的是**关联**——最近实验用的是哪个能力版本、当前假设对应哪条观察、哪个能力的输出进入了哪次提交。
+并列的信息仍需 Agent 自己重建关系；需要的是**关联**——最近实验用的是哪个能力版本、当前假设对应哪条观察、哪个能力的输出进入了哪次提交。
 
-**这件事比看起来便宜**：`task_state.ts:863` 的 `renderDecisionBrief` 已经整合了 best / last / delta_vs_best / no_progress_streak / recent_scores / hypothesis / next_step / working_set / 当前实验 / ADAPT 判断 / 相关组件及调用方法 ★。不需要从零造，需要的是**拆开它**：
+**这件事比看起来便宜**：`task_state.ts:863` 的 `renderDecisionBrief` 已整合 best / last / delta_vs_best / no_progress_streak / recent_scores / hypothesis / next_step / working_set / 当前实验 / ADAPT 判断 / 相关组件及调用方法 ★。不需要从零造，而是**拆开它**：
 
-- **客观层**（任务事实、当前假设、能力状态与调用入口、实验↔能力↔观察的对应关系、`adaptHandoff`）→ 所有 Agent 的基础认知条件，**对所有臂开放，不受 `starter_pack` 门控**；
-- **引导层**（`orientTriggers` 的触发标签、推荐组件、行动建议）→ 继续受实验配置控制。
+- **客观层**（任务事实、当前假设、能力状态与调用入口、实验↔能力↔观察的对应关系、`adaptHandoff`）→ 基础认知条件，**对所有臂开放，不受 `starter_pack` 门控**；
+- **引导层**（`orientTriggers` 触发标签、推荐组件、行动建议）→ 继续受实验配置控制。
 
 ---
 
@@ -200,7 +205,7 @@ _default_starter_pack(arm) = arm not in {"pure_meta", "static_matched", "pure_re
 | `kernel_runtime.ts:388` | sensor 返回任意非数组对象（`{}` 即满足） | **无条件 true**，完全不看 Agent 是否用了返回值 |
 | `kernel_runtime.ts:817` | 聚合 | `\|\|=`，一旦为真永久为真 |
 
-若直接用它作判据，**系统会再次高估行政门禁、低估求解件——恰好重新制造形态 B**。本方案前一稿 §4 正是这么提的，已作废（§11）。
+若直接用它作判据，**系统会再次高估行政门禁、低估求解件——恰好重新制造形态 B**。
 
 ### 2.4 P-6 · 声明预期改善的代价是失去即时应用 ★
 
@@ -212,22 +217,22 @@ _default_starter_pack(arm) = arm not in {"pure_meta", "static_matched", "pure_re
 | 自动类组件（`preflight`/`checker`/`sensor`/`digest`） | 否 |
 | **任何携带 `success_predicate` 的组件** | **否** |
 
-即：**Agent 一旦做了科学上正确的事（声明预期改善什么），它造的能力就无法用于当下这个瓶颈。** 这是架构审查 §2"声明成功谓词在当前实现下是有害的"的**第三条危害**（该文只记了谓词算术与证据不足判失败两条）。
+即：**Agent 一旦做了科学上正确的事（声明预期改善什么），它造的能力就无法用于当下这个瓶颈。** 这是架构审查 §2"声明成功谓词在当前实现下是有害的"的**第三条危害**。
 
 ### 2.5 P-4 的爆炸半径受配置闸门限制 ★
 
-`kernelEnabled() = workspacePolicy?.enablePythonTool !== false`（`:449`）；`pi_algorithm.py:96` 将 Frontier 的 `enable_python_tool` 默认设为 `False`，此时 dry-run 走 `pythonSubprocessInvoke`，不进那条链。两个挂起测试在 `tests/test_frontier_cognitive_pi.py:228-229` 显式打开该开关（注释原文 "default leaves it off"）。**P-4 卡的是默认关闭的配置，不是主实验臂**，优先级最低。
+`kernelEnabled() = workspacePolicy?.enablePythonTool !== false`（`:449`）；`pi_algorithm.py:96` 将 Frontier 的 `enable_python_tool` 默认设为 `False`，此时 dry-run 走 `pythonSubprocessInvoke`，不进那条链。两个挂起测试在 `tests/test_frontier_cognitive_pi.py:228-229` 显式打开该开关（注释原文 "default leaves it off"）。**P-4 卡的是默认关闭的配置**，优先级最低。
 
 ### 2.6 已排除的假设 ★
 
-- **"做减法不可用"不成立。** `allowRetireAnyKind: true` 已设于 `pi_extension.ts:751` 与 `continual_learning_bench/extension.ts:164`，`:5750` 的门禁对两臂均已放开。
-- **"ADAPT 是唯一的造能力窗口"不准确。** `reflect_component` 受 `allowComponentPublication` 控制（`:455`，默认开），TASK 可发布；被屏蔽的是 ADAPT 期间的解题工具（`:903`）。详见 §8。
+- **"做减法不可用"不成立。** `allowRetireAnyKind: true` 已设于 `pi_extension.ts:751` 与 `continual_learning_bench/extension.ts:164`。
+- **"ADAPT 是唯一的造能力窗口"不准确。** `reflect_component` 受 `allowComponentPublication` 控制（`:455`，默认开），TASK 可发布；被屏蔽的是 ADAPT 期间的解题工具（`:903`）。
 - **`test_scenario_6` 已归因** ○：`78a2048` 移除 `pareto_anchors`，测试仍断言旧字段。
-- **`test_scenario_3` 不能用 V-1 解释。** 该测试用 `evolution_arm="full"`，而 `full` 不在 `_default_starter_pack` 的排除集内，`starter_pack` 默认为 **true**，`adaptHandoff` 未被关闭。该失败**仍未归因**。
+- **`test_scenario_3` 不能用 V-1 解释。** 该测试用 `evolution_arm="full"`，`full` 不在 `_default_starter_pack` 排除集内，`starter_pack` 默认 **true**。该失败**仍未归因**。
 
 ### 2.7 P-1 的隐含假设尚无证据
 
-P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩擦高而未沉淀"。形态 A 的数字只能证明 Agent 在用脚本工作，不能证明脚本语义同构、适合复用、Agent 已意识到可复用、或发布接口是主因。五种情形里 `source_path` 只完整解决一种（已有可复用函数、复制成本高）；硬编码实验参数只部分解决；"多脚本共享逻辑但 Agent 未意识到"很有限——**后者恰恰依赖轴 I 的 Process 视图**。故 P-1 作为低成本首个实验推进，证据出现前不认定为根因。
+形态 A 的数字只能证明 Agent 在用脚本工作，不能证明脚本语义同构、适合复用、Agent 已意识到可复用、或发布接口是主因。五种情形里 `source_path` 只完整解决一种；"多脚本共享逻辑但 Agent 未意识到"很有限——**后者恰恰依赖轴 I 的 Process 视图**。故 P-1 作为低成本首个实验推进，证据出现前不认定为根因。
 
 ---
 
@@ -237,14 +242,16 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 
 | 层 | 含义 | 证据来源 | 现状 |
 |---|---|---|---|
-| **Exposure** | 能力进入 Agent 可见范围 | 提示词注入、工具挂载 | 已有（`shown`）；**但受 V-2/V-3 截断影响，"已注入"不等于"已可见"** |
+| **Exposure** | 能力进入 Agent 可见范围 | 提示词注入、工具挂载 | 已有（`shown`）；**受 V-2/V-3 截断影响，"已注入"≠"已可见"** |
 | **Invocation** | 能力真实执行 | 工具调用、自动运行 | 已有（`invocations`），自动件恒 ≥1，不可单独作判据 |
 | **Consumption** | 能力产出**进入了任务执行过程** | 输出被用于实验、候选、决策或提交 | **缺口** |
 | **Improvement** | 能力改善了任务表现 | 质量提高、成本降低、原失败被解决 | 需谓词（批次 A）与臂级比较 |
 
-**最小改法（不新增一等对象，第十一条）**：`bound_use` 已有 `action_producing` 字段（`:1697,1702` ★），语义恰为"该次使用产出了动作"，但手动调用路径从不传它（`:1684` ★）。处置是让手动调用也能携带 Consumption 事实，并把 `kernel_runtime.ts:388` 的无条件 `changed_action: true` 降级为 Invocation 层事实。
+**批次 0 的最小改法（不新增一等对象，第十一条）**：`bound_use` 已有 `action_producing` 字段（`:1697,1702` ★），语义恰为"该次使用产出了动作"，但手动调用路径从不传它（`:1684` ★）。处置是让手动调用也能携带 Consumption 事实，并把 `kernel_runtime.ts:388` 的无条件 `changed_action: true` 降级为 Invocation 层事实。
 
-> **此处必须克制**：宿主不得判断"这次调用是否真的有用"——那是语义裁决。宿主只记录**可机械确定的关联**（该次调用的输出是否出现在后续提交/实验/决策的输入中）。"有没有用"由 Agent 用谓词自己定义。
+> **此处必须克制**：宿主不得判断"这次调用是否真的有用"——那是语义裁决。宿主只记录**可机械确定的关联**。
+
+**结构性解法在 Stage E**（§6.4）：代码数据流中能力之间的依赖在产物边界上本身就是可观察的，不需要靠标志位推断。批次 0 的改法是过渡措施。
 
 ---
 
@@ -254,7 +261,7 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 
 > 解除 V-1 的绑定、修正 V-2 的预算与遥测、统一 V-3 的新近度策略后，Agent 将能观察到自身求解过程（Process/Change 视图），并出现基于该观察的动作改变。
 
-**证伪**：真实运行中 ADAPT 结论抵达 TASK 后，TASK 的后续动作分布与未抵达时无可观察差异。
+**证伪**：ADAPT 结论抵达 TASK 后，TASK 的后续动作分布与未抵达时无可观察差异。
 
 ### H-Reuse（轴 II 路径 I）
 
@@ -266,13 +273,15 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 
 > 消除 P-5、P-6 后，Agent 将出现"声明瓶颈 → 造能力 → 在同一单元用于该瓶颈 → 该瓶颈指标改善"的完整链条，且至少一次成功与复用次数无关。
 
-**证伪**：不出现任何完整链条；或所有链条的第三步缺失（能力一律要等下一单元才被使用）。
+**证伪**：不出现任何完整链条；或所有链条的第三步缺失。
 
 **明确排除的误判**：一次性、高成本、仅调用一次但消除了瓶颈的能力，**计为 H-Break 成立**。
 
+**递进（能力组合）不在本假设的证伪条件内**，其机制见 §6.5；在 Stage E 之前不作为验收项。
+
 ### 方法学风险 ◇
 
-`[Self-View]` 把 `shown / invocations / errors` 直接呈给 TASK，而证伪判据涉及组件构成。**被考核的指标写在被考核者眼前**，该层就不再是"无脚本引导的自主识别"（开发流程 §3）。处置二选一，运行前须定（§9 G-H）：(a) 呈现与判据脱钩，判据取 Agent 未被呈现的量；(b) 保留呈现并在报告中降格为"受引导的采用"。**倾向 (a)。**
+`[Self-View]` 把 `shown / invocations / errors` 直接呈给 TASK，而证伪判据涉及组件构成。**被考核的指标写在被考核者眼前**，该层就不再是"无脚本引导的自主识别"（开发流程 §3）。处置二选一，运行前须定（§10 G-H）：(a) 呈现与判据脱钩，判据取 Agent 未被呈现的量；(b) 保留呈现并在报告中降格为"受引导的采用"。**倾向 (a)。**
 
 ---
 
@@ -283,34 +292,36 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 1. **轴 I 先于轴 II。** Agent 看不见自己卡在哪、也看不见 ADAPT 的结论时，轴 II 的全部改动都无处落地；且 V-2 的遥测错误使我们**读不出**任何改动的效果。
 2. **路径 II 的结构阻塞先于路径 I 的摩擦**（P-5/P-6 先于 P-1）。
 3. 其余沿用[对齐修复方案](2026-12-29-self-evolution-alignment-remediation-zh.md) §0 的可测量性依赖排序。
+4. **Stage E 放在最后。** 它是架构重构而非缺陷修复，且其收益需要前面几批的读数才能判断；提前做会把"机制是否有效"与"架构是否更优"混成一个因子。
 
 | 批次 | 内容 |
 |---|---|
-| **-1（本稿新增）** | 认知状态：V-2 遥测与预算 → V-1 解绑 → V-3 新近度 → V-4 证据入口 → 视图审计 |
+| **-1** | 认知状态：V-2 遥测与预算 → V-1 解绑 → V-3 新近度 → V-4 证据入口 → 视图审计 |
 | **0** | 瓶颈闭环与获取：P-6 即时应用 → P-5 Consumption 记账 → P-1 现场提升 → P-2 观察注入 → P-3 → 对照臂配置 |
 | A | 恢复判决可解释性（对齐方案 §1） |
 | B | 把诊断权还给 Agent（对齐方案 §2） |
 | C | 接上断线（对齐方案 §3） |
 | D | 补维度（对齐方案 §4） |
+| **E（最后）** | Code-native 重构，见 §6 |
 | — | P-4 死锁：配置专项，不进主线 |
 
 ### 5.1 批次 -1 的切片（按序）
 
-**-1-1 · 修遥测与建立预算（对 V-2）。** 先让 `continuity_delivery.max_chars` 如实反映传入 `render()` 的值（当前记 2400、实际 600）。按 §1.5 六维度枚举 TASK 提示词全部段落，实测**字符与实际 token 占用**，给装配一个总预算与**显式的丢弃顺序**。
+**-1-1 · 修遥测与建立预算（对 V-2）。** 先让 `continuity_delivery.max_chars` 如实反映传入 `render()` 的值。按 §1.5 六维度枚举 TASK 提示词全部段落，实测**字符与实际 token 占用**，给装配一个总预算与**显式的丢弃顺序**。
 
-> 这一条排在最前，因为它是唯一能让后续所有改动"被读出来"的前提。G-c 所需的数据也由它产生。
+> 排在最前，因为它是唯一能让后续所有改动"被读出来"的前提。G-c 所需的数据也由它产生。
 
-**-1-2 · 拆分 `starter_pack`（对 V-1）。** 按 §1.6 把 `renderDecisionBrief` 拆为客观层与引导层：客观层（含 `adaptHandoff`）对所有臂开放，引导层（`orientTriggers` 标签、推荐组件、行动建议）继续受实验配置控制。`orient_next_step` 的注册归属需一并定（它是动作入口，不是视图）。
+**-1-2 · 拆分 `starter_pack`（对 V-1）。** 按 §1.6 把 `renderDecisionBrief` 拆为客观层与引导层：客观层（含 `adaptHandoff`）对所有臂开放，引导层继续受实验配置控制。`orient_next_step` 的注册归属一并定（它是动作入口，不是视图）。
 
-> **这是本批次收益最大的一条**：它给 ADAPT 的结论建立回传通道，直接攻击形态 B 的机械成因；同时消除 `pure_meta` 实验把"基础认知条件"与"人工求解策略"混为一个因子的混杂。
+> **本批次收益最大的一条**：给 ADAPT 的结论建立回传通道，直接攻击形态 B 的机械成因；同时消除 `pure_meta` 实验的因子混杂。
 
-**-1-3 · 统一新近度策略（对 V-3）。** 有压力与无压力两条路径必须采用同一方向；`render` 的"每组先取第一条"改为按新近度取；`priorityOrder` 不得兼任过滤器——排序归排序，可见性归可见性。
+**-1-3 · 统一新近度策略（对 V-3）。** 有压力与无压力两条路径必须同方向；`render` 的"每组先取第一条"改为按新近度取；`priorityOrder` 不得兼任过滤器——排序归排序，可见性归可见性。
 
-**-1-4 · TASK 的证据入口（对 V-4）。** 在 §8 定案前**不移动** `read_process_evidence` 的归属；本切片只做一件事：确认 TASK 侧在历史被折叠后能否经 `read_folded_output` 取回等价信息，并如实记录答案。若不能，该缺口随 §8 一并定案。
+**-1-4 · TASK 的证据入口（对 V-4）。** 在 §9 定案前**不移动** `read_process_evidence` 的归属；本切片只确认 TASK 侧在历史被折叠后能否经 `read_folded_output` 取回等价信息，并如实记录答案。通解留给 Stage E。
 
 ### 5.2 批次 0 的切片（按序）
 
-**0-1 · 即时应用（P-6）。** 候选见 §9 G-P6；倾向"允许发布者在创造该组件的同一单元显式调用一次，记为试用，不计入谓词窗口"。**这是让路径 II 闭环的唯一改动。**
+**0-1 · 即时应用（P-6）。** 候选见 §10 G-P6；倾向"允许发布者在创造该组件的同一单元显式调用一次，记为试用，不计入谓词窗口"。**这是让路径 II 闭环的唯一改动。**
 
 **0-2 · Consumption 记账（P-5）。** 按 §3，只修正记账归属，不新增判断逻辑。
 
@@ -318,7 +329,7 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 
 > **唯一需要仔细设计的是安全边界**：路径解析后必须仍位于 `workspaceRoot` 内（防 `..` 与符号链接穿越）、不得命中 `denyPaths`、不得读取受保护产物。按第十条之一不得引入任务特定的路径约定。
 
-**0-4 · 观察注入（P-2）。** `latestRole` 改为按 `${role}:${tool}` 键控的有界 Map，只刷新当前 role 的条目，`retire` 时同步清除，渲染全部活跃观察并设确定上限。**注意：本切片不解决 V-3**，两者须一起才有效。
+**0-4 · 观察注入（P-2）。** `latestRole` 改为按 `${role}:${tool}` 键控的有界 Map，只刷新当前 role 的条目，`retire` 时同步清除，渲染全部活跃观察并设确定上限。**本切片不解决 V-3**，两者须一起才有效。
 
 **0-5 · P-3** 机械修复。
 
@@ -331,91 +342,172 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 | `B2` | false | **true** | — | false |
 | `B1_periodic` | false | false | **3** | false |
 
-**没有任何臂同时具备周期楼层与任一 Stage 4 特性。** 处置：保留现有臂不动，新增 `pure_meta + periodic_every_n=3 + job_execution_facts=true + historical_trace_replay=true`；`starter_pack` 的取值在 -1-2 落地后重新确定（届时客观层不再由它门控）。
+**没有任何臂同时具备周期楼层与任一 Stage 4 特性。** 处置：保留现有臂不动，新增 `pure_meta + periodic_every_n=3 + job_execution_facts=true + historical_trace_replay=true`；`starter_pack` 取值在 -1-2 落地后重新确定。
 
-> 更正：他人报告称"`B1` 只开 `job_execution_facts=true`"，实为 `B1_job_facts`；`B1` 两项皆关。结论不受影响。
+> 更正：他人报告称"`B1` 只开 `job_execution_facts=true`"，实为 `B1_job_facts`；`B1` 两项皆关。
 
 ### 5.3 费前验收门槛
 
-- **批次 -1**：遥测值与实际传入值一致的断言；各段字符/token 实测产物落盘；丢弃顺序的定向用例（含"超限时最新观察必须保留"）；`priorityOrder` 不再整类排除未列入的事实；客观层对 `starter_pack=false` 的臂可见、引导层不可见。
+- **批次 -1**：遥测值与实际传入值一致的断言；各段字符/token 实测产物落盘；丢弃顺序定向用例（含"超限时最新观察必须保留"）；`priorityOrder` 不再整类排除；客观层对 `starter_pack=false` 的臂可见、引导层不可见。
 - **批次 0**：同单元试用可达且不计入谓词窗口；`source_path` 安全负例（`..`、符号链接、`denyPaths`）；多 `sensor`/`digest` 与 `checker` 共存不被清空；Consumption 事实在手动求解器路径产生、在空输出 sensor 路径不产生。
 - 每条修复做**单点变异**确认有测试守护（恢复旧行为 → 对应用例失败）。
 - `npm run check:boundaries` 零新增违规；`tsc` 与既存 21 个失败测试**只与基线比对，不声称通过**。
 
 ---
 
-## 6. `P` 作为可进化对象（本方案不实现，须先定边界）
+## 6. Stage E（最后阶段）· Code-native 重构
 
-§0.2 把 Context Policy 列为第三个作用对象，但批次 -1 只是**把 `P` 修对**，仍由宿主固定装配。让 Agent 发布改变自身上下文装配的组件（保留策略、折叠规则、检索方式、视图组织）是真正的新设计。
+**定位：这是架构重构，不是缺陷修复。** 它的价值主要在于**简化与删除**，而不是增加机制。放在最后有两个理由：其收益需要批次 -1/0 的读数才能判断；提前做会把"机制是否有效"与"架构是否更优"混成一个因子。
 
-**不在本方案实现**，原因不是优先级，而是**必须先回答"宿主保留哪些不可让渡的装配权"**——否则 Agent 可以把自己饿死（例如声明一个把失败事实全部过滤掉的保留策略）。注意 V-3 表明这不是假想风险：`priorityOrder` 这个已存在的旋钮**已经**能整类排除事实。
+### 6.1 主张
 
-定案前的最小一步已包含在 -1-3：把"排序"与"可见性"分开，使 Agent 的声明只能改变顺序，不能改变可见性。
+> 把 Coding Environment 作为 Agent 工作与自进化的统一环境——通过编程观察世界、表达知识、执行任务、构建能力、改变策略、管理上下文、改进自己。
+
+模型负责创造和修改程序，程序负责执行已明确的计算与控制逻辑，真实环境负责提供反馈。
+
+四个逻辑原语（**映射到现有机制，不新建**）：
+
+| 原语 | 含义 | 现有载体 |
+|---|---|---|
+| **Inspect** | 以编程方式访问自身、任务与环境 | `harness_ctx`、`read_process_evidence`、CodeMode 的 `searchTools()`/`describeTool()` |
+| **Execute** | 编写并执行授权范围内的程序 | CodeMode、`python_inspect`、`bash`、workflow worker |
+| **Persist** | 保存代码、知识、数据与计算状态 | `.harness_tools`、`cache_put`/`cache_reuse`、工作区 |
+| **Bind** | 让已有程序在后续执行中自然生效 | 现有 `role` / `when` / `mount` / workflow |
+
+### 6.2 已核实的阻断点
+
+| # | 位点 | 证据 | 阻断 |
+|---|---|---|---|
+| **E-1** | `ctx.step()`（`host_pi.ts:4336-4346`）只把 skills/prompts/memories/instruction 推进 `plan`（instruction 截 400 字符、feedback 截 300），返回 `{staged:true}`，**不触发模型推理** | ★ | Code as Policy 无法在程序中请求新判断 |
+| **E-2** | `ctx.runTool()` 把完整结果交给程序，但写回 `plan` 的只有 `summary: rendered.slice(0,300)`（`:4373`） | ★ | **程序 → 模型的回传通道只有 300 字符**；策略算得再多也交付不回去 |
+| **E-3** | 后台任务在 `new_unit_started`（`:4222`）、`unit_submitted`（`:7116`）、`early_stop`（`:6019`）、`session_shutdown`（`:5401`）四处 `cancelAllRunning` | ★ | **提交即取消**，跨单元常驻计算不存在 |
+
+E-1/E-2 说明 `workflow-ts-v1` 当前**不是**可用的 Code as Policy 基底，瓶颈不在策略语言而在回传。E-3 说明 **Code as Service 的第一版必须走缓存/文件系统，不能依赖常驻进程**——`cache_reuse` 的跨进程复用已被他人用合成数据验证可行 ○。
+
+### 6.3 Capability 抽象的简化（本阶段的主要产出）
+
+```
+Capability = Implementation + Interface + Binding
+```
+
+同一个 `analyze(data)`，通过改变它与执行环境的关系即可获得不同用途：立即调用、导入模块、暴露为工具、挂载为观察器、作为 Policy 的组成部分、作为有状态服务。
+
+**关键收益是取消"写第一行代码前就得决定它是 library 还是 sensor 还是 tool"的分类决策。** `source_path`（P-1）降低的是抄代码的成本；取消分类决策降低的是**决策本身**，对形态 A 的打击更直接。
+
+**本阶段用这个框架做减法，不做加法**：据此判定 `Component` / `Skill` / `Tool` / `Workflow` / `Memory` / `Context` 这些 kind 中哪些应当合并或删除（§10 G-K）。**不得引入新的 registry / binder / selector**（第十一条）——Binding 必须落在已有的 `role` / `when` / `mount` 上。
+
+### 6.4 对判据的影响
+
+代码数据流中 `features = analyzer.extract(...)` → `model.predict(features)` 的依赖在**产物边界上本身可观察**，Runtime 可在工具调用、实验执行与产物引用边界记录 produce / consume 关系。这比 §3 的标志位方案自然得多。
+
+**诚实边界**：普通函数内部的数据流 Runtime 默认观察不到，第一版只覆盖现有可观测边界，其余**保留为未知**，不建立全程序数据追踪。
+
+### 6.5 递进机制（本方案此前承认的缺口）
+
+造 Evaluator → 有了快速反馈才谈得上自动搜索 → 有了自动搜索才谈得上优化搜索策略。**这是"前一次进化如何促进下一次"的第一个具体机制**，而非"按需沉淀集成"。
+
+Stage E 之前不作为验收项（§4）。
+
+### 6.6 Stage E 的切片
+
+| 切片 | 内容 | 前置 |
+|---|---|---|
+| E-a | 审计 CodeMode / Python / Workflow / 子进程 / 后台任务五类执行环境的实际能力与差异 | 与批次 -1 的视图审计合并执行 |
+| E-b | 以 `harness_ctx` 为统一入口，收敛任务事实、自身能力、历史证据的编程访问 | E-a |
+| E-c | 修 E-2 的回传通道与 E-1 的 `step()` 语义 | E-a；需定回传预算 |
+| E-d | 打通函数 / 模块 / 工具之间的低摩擦复用（Interface + Binding） | 批次 0 的 P-1 |
+| E-e | CodeMode 能发现并调用动态创建的能力 | E-d |
+| E-f | 允许 Agent 编写决定后续观察内容的代码（Code as Context） | **G-P 定案**（§7） |
+| E-g | 有状态计算走 cache / workspace / job（受 E-3 约束） | — |
+| E-h | Agent 自主编写实验、验证、回放的路径；`replay` 须区分历史重算 / 脚本回放 / 重新调模型 | 批次 A |
+| E-i | 按真实需求出现后再支持跨单元常驻服务 | E-3 的生命周期改造 |
+| E-j | 据 §6.3 判定 kind 的合并与删除 | G-K |
+
+### 6.7 Stage E 的代价（必须预先声明）
+
+- **归因进一步退化。** `P` 由 Agent 编写后，上下文策略成为逐运行不同的变量；叠加能力集本就由 Agent 决定，结论会退化为"有效"而说不出"为何有效"。PI 已接受可分离性让位，但此处是**叠加**，须在报告中写明。
+- **预算压力上升。** Agent 写的视图每单元都跑，§1.2 的总预算因此更紧急而非更不紧急。
+- **饿死风险。** 见 §7。
 
 ---
 
-## 7. C1 的处置变更：从"无解"改为"账本覆盖面"
+## 7. `P` 的让渡边界（Stage E 的前置，必须先定）
 
-[遗留事项 C1](../self-evolution-open-items-2026-12-29-zh.md) 记为"唯一的实质缺口，无不引入宿主判断的解法"，理由是守恒账本只抓精确动作指纹。
+批次 -1 只是**把 `P` 修对**，仍由宿主固定装配。Stage E 的 E-f 才让 Agent 编写上下文组织代码。
 
-**本文主张该结论可放宽，且不需要宿主做语义裁决**：不要求宿主判断"这两个脚本是否同类"，而是把**原始动作形态**如实记进过程账本（`heredoc` 次数、`cat >` 次数、`.replace` 次数、同一路径的重复写入次数），由 Agent 自己看见并判断——这正是 §1.5 的 **Process 视图**。形态 A 的数字（19/6/9）本身就是这种记录。
+**在此之前必须回答"宿主保留哪些不可让渡的装配权"**，否则 Agent 可以把自己饿死（例如声明一个把失败事实全部过滤掉的保留策略）。**这不是假想风险**：V-3 表明 `priorityOrder` 这个**已经存在**的旋钮就能整类排除事实。
 
-这把无解的宿主裁决问题换成了**账本覆盖面 + 视图可见性**问题。宿主仍不发明"什么算重复"的定义（第四条、第五条）。
+定案前的最小一步已含在 -1-3：把"排序"与"可见性"分开，使 Agent 的声明只能改变顺序、不能改变可见性。
 
-**诚实边界**：设计主张，**未实现、未验证**。前提是"Agent 看见原始动作形态后会自行抽象"，而这正是 H-View 与 H-Reuse 要检验的。在有结论前不得声称 C1 已解决。
+完整定案为 **G-P**（§10）：哪些事实无条件可见、不受任何 Agent 策略影响。这是 Code as Context 的安全设计核心，**不是脚注**。
 
 ---
 
-## 8. 修宪决定：职责定位与代码权限必须分开（阻塞 epoch 账本）
+## 8. C1 的处置：本方案的主张已被 Stage E 取代
+
+[遗留事项 C1](../self-evolution-open-items-2026-12-29-zh.md) 记为"唯一的实质缺口，无不引入宿主判断的解法"。
+
+**本方案前一稿的主张**：把原始动作形态（`heredoc` 次数、`cat >` 次数、`.replace` 次数、同一路径重复写入次数）如实记进过程账本，由 Agent 自己判断。
+
+**该主张劣于 Stage E 的解法，已降级为过渡方案。** 原因：它要求**宿主猜哪些动作形态重要**。Stage E 的 Inspect 原语更优——宿主只保证原始事实完整 + 提供编程访问路径（E-b），**由 Agent 写分析程序、自己定义什么算重复**。今天分析脚本重复，明天可以分析上下文浪费、工具失败率、实验投入产出、搜索空间覆盖率。
+
+两种解法都**未实现、未验证**；在 H-View / H-Reuse 有结论前不得声称 C1 已解决。遗留事项 C1 的状态描述维持不变。
+
+---
+
+## 9. 修宪决定：职责定位与代码权限必须分开（阻塞 epoch 账本）
 
 | | 现状 ★ |
 |---|---|
 | **代码权限** | `reflect_component` 不限 ADAPT，受 `allowComponentPublication` 控制（`:455`，默认开）；Python `@tool` 现场发布路径存在（`:2302`、`:4166`） |
 | **职责定位** | 宪法"审视改自身、求解归现场"把造能力归于 ADAPT；`:903` 屏蔽 ADAPT 期间的解题工具；`:902` 把 `read_process_evidence` 定为 ADAPT 专属 |
-| **结构阻塞** | 即便权限允许，P-6 使"当场造、当场用"在带谓词时不可能；V-1 使 ADAPT 的结论到不了 TASK |
-
-两种模型：
+| **结构阻塞** | P-6 使"当场造、当场用"在带谓词时不可能；V-1 使 ADAPT 的结论到不了 TASK |
 
 - **模型 I（现行宪法）**：ADAPT 是造能力主场，TASK 只解题。账本记"审视产出了什么"；**但 V-1 必须修**——否则该模型连自己的产物都投递不出去。
-- **模型 II（本方案诊断指向）**：TASK 现场即用即沉淀，ADAPT 收敛为做减法、做抽象、做升维（三者都是局部视野做不到的）。账本记"现场沉淀了什么、是否用于创造它的瓶颈、改善了什么"；**且 V-4 必须修**——现场要诊断就需要证据入口。
+- **模型 II（本方案诊断指向）**：TASK 现场即用即沉淀，ADAPT 收敛为做减法、做抽象、做升维。账本记"现场沉淀了什么、是否用于创造它的瓶颈、改善了什么"；**且 V-4 必须修**。
 
 **两层开放账本要记什么取决于处在哪个模型。** 故 epoch 账本（[进化合同设计](2026-12-29-epoch-process-profile-evolution-contract.md) 切片 1–2）须等本决定；**批次 -1 与批次 0 可立即开工**——V-1/V-2/V-3、P-5/P-6 在两个模型下都是缺陷，只有 V-4 的归属取决于定案。
 
+Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），但**不构成对本决定的预判**：§6 的四原语在模型 I 下同样成立，只是 Inspect 的开放范围不同。
+
 ---
 
-## 9. 待决（需用户决策）
+## 10. 待决（需用户决策）
 
-- **G-0 · ADAPT 的职责边界**（§8，模型 I vs II）。**最高优先，阻塞 epoch 账本与切片 -1-4。**
-- **G-P6 · 即时应用的实现方式**。(a) 谓词组件也立即 live，窗口从下一单元起算；(b) 保留 `pending`，允许创造单元内显式试用一次且不计入窗口；(c) 等新抽象。**倾向 (b)**：不改变窗口可比性，又让即时应用可能，且"试用"与"生效"分离本身就是如实记账。阻塞切片 0-1。
-- **G-P · `P` 的让渡边界**（§6）。宿主保留哪些不可让渡的装配权。定案前不实现 `P` 的可进化化。
+- **G-0 · ADAPT 的职责边界**（§9，模型 I vs II）。**最高优先，阻塞 epoch 账本与切片 -1-4。**
+- **G-P6 · 即时应用的实现方式**。(a) 谓词组件也立即 live，窗口从下一单元起算；(b) 保留 `pending`，允许创造单元内显式试用一次且不计入窗口；(c) 等新抽象。**倾向 (b)**。阻塞切片 0-1。
 - **G-H · 呈现与判据是否脱钩**（§4）。运行前须定。
-- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**其所需数据由切片 -1-1 产生**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
-- 沿用原待决：G1（adapter 指标表）、G3（过程量与质量量的主次）、G4（cassette 分歧策略默认值）、C2（`live().at(-1)` 替代所有权规则）、C3（`pending` 三个消费者的替代方案——**注意 G-P6 会改变 `pending` 语义，两者须一并定**）。
+- **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
+- **G-K · 哪些 kind 应当合并或删除**（§6.3）。Stage E 的 E-j 前须定。
+- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 产生**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
+- 沿用原待决：G1（adapter 指标表）、G3（过程量与质量量的主次）、G4（cassette 分歧策略默认值）、C2（`live().at(-1)` 替代所有权规则）、C3（`pending` 三个消费者的替代方案——**G-P6 会改变 `pending` 语义，两者须一并定**）。
 
 ---
 
-## 10. 不做什么
+## 11. 不做什么
 
 沿用[对齐修复方案](2026-12-29-self-evolution-alignment-remediation-zh.md) §5 的全部边界（不碰 Meta-evolution、不引入新 registry/binder/selector、不在自进化核心加任务分支、不假装修好既存基线、不把宿主簿记转嫁给 Agent、不动 `host_serve.ts`），另加：
 
-- **不做三臂对照作为前置。** 经 PI 判断，独立消融的可分离性让位于核心机制。代价是"是否有效"与"为何有效"只能分开结论，须在报告中写明。
+- **不做三臂对照作为前置。** 经 PI 判断，独立消融的可分离性让位于核心机制；代价须在报告中写明。
 - **不用 `changed_action` 当判据**（§2.3）。
 - **不让宿主判断"这次调用是否有用"**（§3）。
 - **不以复用次数否定一次性能力扩展或问题重构**（§0.3、§4）。
-- **不在 G-P 定案前让 `P` 可进化**（§6）。
+- **不在 G-P 定案前让 `P` 可进化**（§7）。
 - **不在 G-0 定案前触碰 `:902`/`:903` 的工具归属。**
 - **不把 P-4 当主线阻塞项**（§2.5）。
-- **不新增 `allowRetireAnyKind` 相关改动**（§2.6，空操作）。
+- **不把 Stage E 提前。** 它是重构不是修复；提前做会污染批次 -1/0 的单因素归因。
+- **Stage E 内不建全程序数据追踪**（§6.4），不新建 binder（§6.3）。
 
 ---
 
-## 11. 验收与证据层级
+## 12. 验收与证据层级
 
 | 批次 | 功能正确 | 全链路可达 | 自主采用 | 净收益 |
 |---|---|---|---|---|
 | -1 | 定向回归 + 遥测一致性断言 + 字符/token 实测产物 | 需真实 Pi 链路确认各视图段实际到达模型 | **需普通真实运行**，检验 H-View | 不适用 |
 | 0 | 定向回归 + 安全负例 + 单点变异 | 需确认同单元试用、`source_path`、观察注入、Consumption 事实到达 | **需普通真实运行**，检验 H-Reuse / H-Break | 不适用 |
 | A–D | 见对齐方案 §6 | 同 | 同 | 同 |
+| E | 各切片定向回归 + 执行环境差异审计产物 | 需确认程序↔模型回传通道与动态能力发现可达 | 需普通真实运行，观察递进链条（§6.5） | **须与前面批次分开结论**（§6.7） |
 
 **付费波次未授权。** 沿用 [Stage 4 记录](2026-12-29-stage4-experiment-feedback-and-replay.md)的运行前协议：缺供应商侧可验证的费用/用量上限不得运行；任一额度、版本漂移、泄漏、失控即停。
 
@@ -423,22 +515,24 @@ P-1 成立的前提是"TASK 已写出有复用价值的原型，只因发布摩�
 
 ---
 
-## 12. 对先前判断的更正
+## 13. 对先前判断的更正
 
 1. **命题等同于"推理卸载"——过窄**（§0.1、§0.3）。
-2. **自进化只作用于信息与动作——漏了 Context Policy `P`**（§0.2）。前一稿把视图问题当作提示词预算调参，而非一等进化对象。
+2. **自进化只作用于信息与动作——漏了 Context Policy `P`**（§0.2）。
 3. **"用 `changed_action` 作判据"——错**（§2.3）。
 4. **"唯一能做 in-band crystallization 的入口是坏的"——错。** P-4 受 `enable_python_tool` 闸门限制，Frontier 默认关闭（§2.5）。
-5. **"`sensor`/`digest` 天然 100% 真实使用"——错**（P-2，且其 `changed_action` 是无条件写入）。
+5. **"`sensor`/`digest` 天然 100% 真实使用"——错**（P-2，且其 `changed_action` 无条件写入）。
 6. **"做减法不可用"——错**（§2.6）。
-7. **"ADAPT 是唯一的造能力窗口"——不准确**（§8）。
-8. **"P-1 是首要阻塞点"——降级。** 其隐含假设无证据（§2.7），且轴 I 与路径 II 的结构阻塞优先（§5）。
+7. **"ADAPT 是唯一的造能力窗口"——不准确**（§9）。
+8. **"P-1 是首要阻塞点"——降级**（§2.7、§5）。
 9. **"视图问题的解法是审计 + 预算"——不足。** 遗漏关联、阶段性、Agent 自主调整与效果验证四项（§1.5、§1.6、§6）。
-10. **用 V-1 解释 `test_scenario_3` 的失败——错。** 该测试 `evolution_arm="full"`，`starter_pack` 默认为 true（§2.6）。该失败仍未归因。
-11. **"独立消融的可分离性必须先于核心机制"——经 PI 判断不采纳**（§10）。
+10. **用 V-1 解释 `test_scenario_3` 的失败——错**（§2.6）。该失败仍未归因。
+11. **"把原始动作形态记进账本"是 C1 的最优解——不是。** 它要求宿主猜哪些形态重要；Stage E 的 Inspect 更优（§8）。
+12. **"`workflow-ts-v1` 已具备 Code as Policy 语义"——不成立。** E-1/E-2 表明 `step()` 不触发推理、回传只有 300 字符（§6.2）。
+13. **"独立消融的可分离性必须先于核心机制"——经 PI 判断不采纳**（§11）。
 
 ---
 
 ## 更新约定
 
-随批次推进更新：事项解决时标注解决方式与证据后移除，不静默删除。新发现的未决事项追加到 §9。本文与[对齐修复方案](2026-12-29-self-evolution-alignment-remediation-zh.md)、[遗留事项](../self-evolution-open-items-2026-12-29-zh.md)的职责分工见文首表格；同一事项在多处出现时按该表定优先级。
+随批次推进更新：事项解决时标注解决方式与证据后移除，不静默删除。新发现的未决事项追加到 §10。本文与[对齐修复方案](2026-12-29-self-evolution-alignment-remediation-zh.md)、[遗留事项](../self-evolution-open-items-2026-12-29-zh.md)的职责分工见文首表格；同一事项在多处出现时按该表定优先级。

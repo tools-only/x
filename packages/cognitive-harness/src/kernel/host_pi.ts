@@ -6476,24 +6476,29 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         recordProcess({ type: "cache_exposed", refs: derivedCacheIndex.refs, count: derivedCacheIndex.refs.length });
       }
     }
-    const continuityBlock = continuityMode === "rolling_summary"
-      ? rollingSummary.render(continuityMaxChars)
+    const continuitySegments: Array<[string, string]> = continuityMode === "rolling_summary"
+      ? [["rolling_summary", rollingSummary.render(continuityMaxChars)]]
       : [
-          backgroundJobsBlock,
-          sharedStateBlock,
-          experimentStateBlock,
-          derivedCacheIndex.text,
-          workflowPlanBlock,
-          episodes.render(),
-          system.continuity.render(stateCap, factPriorityOrder.length ? { priorityOrder: factPriorityOrder } : undefined),
-          renderWorldState(ws, stateCap),
-          renderDiagnosticSummary(system.diagnostics()),
-        ].filter(Boolean).join("\n");
+          ["background_jobs", backgroundJobsBlock],
+          ["shared_state", sharedStateBlock],
+          ["experiment_state", experimentStateBlock],
+          ["derived_cache", derivedCacheIndex.text],
+          ["workflow_plan", workflowPlanBlock],
+          ["episodes", episodes.render()],
+          ["continuity", system.continuity.render(stateCap, factPriorityOrder.length ? { priorityOrder: factPriorityOrder } : undefined)],
+          ["world_state", renderWorldState(ws, stateCap)],
+          ["diagnostics", renderDiagnosticSummary(system.diagnostics())],
+        ];
+    const continuityBlock = continuitySegments.map(([, text]) => text).filter(Boolean).join("\n");
+    // The structured block has no aggregate cap: stateCap bounds only the two renderers it is passed
+    // to, so reporting it as the block's max_chars (previously a hardcoded 2400) made the recorded
+    // context pressure unreadable. Per-segment sizes are the input the assembly budget needs.
     recordProcess({
       type: "continuity_delivery",
       mode: continuityMode,
       chars: continuityBlock.length,
-      max_chars: continuityMode === "rolling_summary" ? continuityMaxChars : 2400,
+      ...(continuityMode === "rolling_summary" ? { max_chars: continuityMaxChars } : { state_cap: stateCap }),
+      segment_chars: Object.fromEntries(continuitySegments.filter(([, text]) => text).map(([name, text]) => [name, text.length])),
     });
     const renderedContinuity = continuityMode === "rolling_summary"
       ? `\n${continuityBlock}`
@@ -6510,6 +6515,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         })()
       : "";
     const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}`;
+    // The TASK system prompt is assembled from independently bounded segments with no aggregate cap.
+    // Sizing each one is the input an assembly budget and an explicit drop order need; the residual
+    // covers the loop phase, control hints and latest-* lines that the template renders inline.
+    const promptSegmentChars: Record<string, number> = {
+      base: (event.systemPrompt || "").length,
+      execution_surface: (executionSurface || "").length,
+      unit_economics: (unitEconomics || "").length,
+      self_view: selfViewBlock.length,
+      continuity: renderedContinuity.length,
+      inline_materials: inline.length,
+      candidates: candidates.length,
+      adapt_handoff: adaptHandoff.length,
+      auto_active: autoActiveSummary.length,
+      callable_index: index.length,
+      needs_review: review.length,
+    };
+    recordProcess({
+      type: "task_prompt_assembly",
+      total_chars: systemPrompt.length,
+      segment_chars: promptSegmentChars,
+      residual_chars: systemPrompt.length - Object.values(promptSegmentChars).reduce((sum, chars) => sum + chars, 0),
+    });
     const completions = asyncJobCfg?.executionFacts ? jobManager?.drainUnreadCompleted(2) ?? [] : [];
     if (completions.length) recordProcess({ type: "job_feedback_delivered", via: "task_prompt", job_ids: completions.map(job => job.job_id) });
     const taskSystemPrompt = systemPrompt + formatJobCompletionNotice(completions);
