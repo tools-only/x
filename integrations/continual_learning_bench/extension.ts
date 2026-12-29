@@ -64,7 +64,10 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
     ? "none"
     : process.env.CLBENCH_EVOLUTION_POLICY_MODE?.trim() === "mwle"
       ? "mwle"
-      : preset?.evolutionPolicyMode) ?? (preset?.evolutionEnabled === false ? "none" : "mwle");
+      : preset?.evolutionPolicyMode) ?? "none";
+  const starterPack = process.env.CLBENCH_STARTER_PACK !== undefined
+    ? process.env.CLBENCH_STARTER_PACK === "1"
+    : (preset?.starterPack ?? false);
   const tokenLambda = process.env.CLBENCH_TOKEN_LAMBDA !== undefined && process.env.CLBENCH_TOKEN_LAMBDA !== ""
     ? Number(process.env.CLBENCH_TOKEN_LAMBDA)
     : preset?.tokenLambda ?? 0;
@@ -96,18 +99,42 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
           lockPeriodic: true,
           ...(preset.maxAdaptReviews !== undefined ? { maxReviews: preset.maxAdaptReviews } : {}),
         }
-      : preset.maxAdaptReviews
-        ? {
-            mode: "periodic" as const,
-            everyNUnits: 1,
-            maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
-            strategyEveryN: Number(process.env.CLBENCH_STRATEGY_EVERY_N ?? 30),
-            maxReviews: preset.maxAdaptReviews,
-          }
-        : onEventsDefault
+      : preset.disableHeuristicSchedule
+        ? (process.env.CLBENCH_PERIODIC_EVERY_N
+            ? {
+                mode: "periodic" as const,
+                everyNUnits: Number(process.env.CLBENCH_PERIODIC_EVERY_N),
+                maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
+                ...(preset.maxAdaptReviews ? { maxReviews: preset.maxAdaptReviews } : {}),
+              }
+            : {
+                mode: "on_events" as const,
+                onEvents: [] as string[],
+                maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
+                ...(preset.maxAdaptReviews ? { maxReviews: preset.maxAdaptReviews } : {}),
+              })
+        : preset.maxAdaptReviews
+          ? {
+              mode: "periodic" as const,
+              everyNUnits: 1,
+              maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
+              strategyEveryN: Number(process.env.CLBENCH_STRATEGY_EVERY_N ?? 30),
+              maxReviews: preset.maxAdaptReviews,
+            }
+          : onEventsDefault
     : process.env.CLBENCH_EVOLUTION_MODE === "on_events"
       ? onEventsDefault
-      : undefined;
+      : process.env.CLBENCH_PERIODIC_EVERY_N
+        ? {
+            mode: "periodic" as const,
+            everyNUnits: Number(process.env.CLBENCH_PERIODIC_EVERY_N),
+            maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
+          }
+        : {
+            mode: "on_events" as const,
+            onEvents: [] as string[],
+            maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
+          };
   return installPiHost(pi, { root, adapter: new CLBenchAdapter(), reviewPrompt: readFileSync(new URL("./adapt_prompt.md", import.meta.url), "utf8"),
     prime: [1, 2, 3, 4].map(number => process.env[`CLBENCH_PRIME_P${number}`] === "1"),
     projectionThreshold: Number(process.env.CLBENCH_REASONING_PROJECTION_THRESHOLD ?? 12000),
@@ -122,6 +149,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       continuityMode: preset.continuityMode,
       ...(preset.continuityMaxChars !== undefined ? { continuityMaxChars: preset.continuityMaxChars } : {}),
     } : {}),
+    starterPack,
     consistencyMode,
     evolutionPolicyMode,
     ...(policyEta !== undefined && Number.isFinite(policyEta) && policyEta >= 0 ? { policyEta } : {}),

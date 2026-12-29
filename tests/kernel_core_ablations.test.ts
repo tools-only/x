@@ -523,3 +523,40 @@ test("A4 periodic_adaptation CL arm uses periodicEveryN default 8 and maxRounds 
     }
   });
 });
+
+test("CLBench defaults to pure_meta neutral path when CLBENCH_ABLATION_ARM is unset or pure_meta", async () => {
+  for (const armEnv of [undefined, "pure_meta"]) {
+    const root = mkdtempSync(join(tmpdir(), "lh-cl-default-"));
+    const { api, tools, commands, hooks } = makeFakePi();
+    await withEnv({
+      CLBENCH_RUN_ROOT: root,
+      CLBENCH_ABLATION_ARM: armEnv,
+      CLBENCH_EVOLUTION: "1",
+      CLBENCH_EVOLUTION_MODE: undefined,
+      CLBENCH_EVOLUTION_POLICY_MODE: undefined,
+      CLBENCH_STARTER_PACK: undefined,
+      CLBENCH_PERIODIC_EVERY_N: undefined,
+      CLBENCH_PRIME_P1: "1",
+      CLBENCH_PRIME_P2: "1",
+      CLBENCH_PRIME_P3: "1",
+      CLBENCH_PRIME_P4: "1",
+    }, async () => {
+      try {
+        installClBench(api);
+        const action = await tools.get("submit_response").execute("a-1", { action: { answer: 1 } });
+        appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({
+          sequence: 1, type: "receipt",
+          receipt: { action_id: action.details.action_id, status: "rejected", episode_complete: true, run_complete: false },
+        }) + "\n");
+        await commands.get("_cognitive_sync").handler("1");
+        const sync = JSON.parse(readFileSync(join(root, "sync-1.json"), "utf8"));
+        assert.equal(sync.adapt_due, false, `unexpected heuristic adapt_due for arm=${String(armEnv)}`);
+        assert.equal(existsSync(join(root, "evolution-policy-state.json")), false, "default/pure_meta must not enable MWLE");
+        const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
+        assert.doesNotMatch(prompt, /Latest ADAPT handoff/, "default/pure_meta must not inject Starter Pack handoff");
+      } finally {
+        hooks.get("session_shutdown")?.();
+      }
+    });
+  }
+});

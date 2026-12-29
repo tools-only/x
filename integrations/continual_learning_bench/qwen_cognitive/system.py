@@ -45,6 +45,8 @@ _ABLATION_ALIASES = {
     "no_continuity": "rolling_summary",
     "unified_no_policy": "unified_no_policy",
     "no_policy": "unified_no_policy",
+    "pure_meta": "pure_meta",
+    "arm_b": "pure_meta",
     "mwle_frozen": "mwle_frozen",
     "mwle_eta0": "mwle_frozen",
     "policy_frozen": "mwle_frozen",
@@ -56,7 +58,7 @@ _ABLATION_ALIASES = {
 def _normalize_ablation_arm(raw: str | None) -> str:
     cleaned = str(raw or "").strip().lower()
     if not cleaned:
-        return "full"
+        return "pure_meta"
     resolved = _ABLATION_ALIASES.get(cleaned)
     if resolved is None:
         raise ValueError(f"unknown ablation_arm: {raw!r}")
@@ -344,6 +346,10 @@ class QwenCognitiveSystem(ContinualLearningSystem):
             **({"CLBENCH_TOKEN_BUDGET": str(self.token_budget)} if self.token_budget is not None else {}),
             **({"CLBENCH_CONSISTENCY_MODE": self.consistency_mode} if self.consistency_mode else {}),
             "CLBENCH_ENFORCE_ESCALATION_GUARD": "1" if self.enforce_escalation_guard else "0",
+            "HARNESS_STARTER_PACK": os.environ.get(
+                "HARNESS_STARTER_PACK",
+                "0" if self.ablation_arm in {"pure_meta", "static_matched", "pure_reason"} else "1",
+            ),
             **({"CLBENCH_FAIL_FAST_ON_ERROR": "1" if self.fail_fast_on_error else "0"} if self.fail_fast_on_error is not None else {}),
             **{f"CLBENCH_PRIME_P{number}": "1" for number in range(1, 5)},
         })
