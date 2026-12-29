@@ -235,7 +235,7 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 | **P-1** | `reflect_component` 无 `source_path`，`body` 只接受内联字符串/对象（`:5693-5694`；全仓零匹配） | ★ | 路径 I 摩擦 — **已实现（切片 0-3，2026-12-30）** |
 | **P-2** | `latestRole` 是单变量（`:592`），`runRole` 每次进入先清空（`:2084`），渲染只一行（`:6512`）；提交时 `checker`（`:7116`）抹掉 receipt 阶段 `digest`（`:4479`） | ★ | 赋能件造了也不起作用 |
 | **P-3** | `python_probe` 以未定义的 `sequence` 作回退（`:5678`） | ★ | 探针可用性 — **已修（切片 0-5，2026-12-30）**，tsc 错误由 48 降至 47，该条精确消失 |
-| **P-7** | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 |
+| ~~**P-7**~~ | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 — **已解决（0-7，`50f68b8`）** |
 | **P-4** | dry-run 在 `python.run` 回调内二次进入，而 `wasi_python_kernel.ts:19` 有 `chain` 串行队列 → 构造性死锁 | ★ 机制 / ○ 归因 | 受配置闸门限制，§2.5 |
 | **P-5** | `changed_action` 四处写入语义互斥，§2.3 | ★ | 路径 II 第 4 问 |
 | **P-6** | 携带 `success_predicate` 的组件被推入 `pending`，当轮不生效（`kernel_runtime.ts:348`） | ★ | 路径 II 第 3 问 |
@@ -253,6 +253,20 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 而 `runRole`（`host_pi.ts:2100`）校验的是 `typeof output.done === "boolean"`。**两个校验器要求互斥的返回形状**：按任一契约单独书写都会被另一个拒绝；只有同时返回 `{'ok': ..., 'done': ...}` 才能既发布又被判有效。
 
 这不是 dry-run 的边缘情形，是**契约自相矛盾**。对齐修复方案批次 A 的 A3（dry-run 按角色分派）只覆盖其中一半，发布门禁那一半未被记录。
+
+> **已解决（切片 0-7，2026-12-30，`50f68b8`）**：门禁按 role 拆分。`integrations/frontier_engineering/frontier_adapter.ts` 的 AST 脚本原先把 `checker` / `preflight` / `invariant` 当同一契约，但宿主并不给它们同一契约——`runRole`（`host_pi.ts:2111`）对 checker 校验 `done` 并传 `{task, draft, sequence}`（`:7227`），preflight/invariant 才是 `{'ok': bool}`，且只有 precheck 收到 `{'code': <source>}`。修正后 `contract_key` 随 role 取 `done`/`ok`，`code` 参数要求只对 preflight/invariant 生效。**修改落在域适配器而非内核**，符合第十条之一。
+>
+> **实测揭示门禁不只是过严，而是对 checker 反向**（红控表，`git archive HEAD` 基线 vs 修改后）：
+>
+> | 候选（role=checker） | 修改前 | 修改后 |
+> |---|---|---|
+> | `{'done': bool(draft)}`（文档契约，读 `draft`） | **拒绝**（"accessed args keys ['draft'] without reading 'code'"） | 发布 |
+> | `{'ok': True}`（`runRole` 每次自动运行都会判无效） | **发布** | 拒绝 |
+> | preflight / invariant 全部用例 | 不变 | 不变 |
+>
+> 即旧门禁**恰好放行了运行时必然失效的那一种，拒绝了唯一能生效的那一种**。这解释了为何 Evaluation 维度在历次运行中没有任何成功样本——它不是"Agent 不写 checker"，而是写对了也发不出去、发出去的必然无效。
+>
+> 唯一被修改的既有断言（`frontier_domain_policy.test.ts:572`）主语不变：`lint_bool` 仍是被拒的 role=checker，只是拒绝信息里的键名随 role 变。依据是 `runRole` 与工具说明，不是新代码。
 
 ### 2.3 P-5 · `changed_action` 无法承担判据语义 ★
 
@@ -433,6 +447,8 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 **0-4 · 观察注入（P-2）。** `latestRole` 改为按 `${role}:${tool}` 键控的有界 Map，只刷新当前 role 的条目，`retire` 时同步清除，渲染全部活跃观察并设确定上限。**本切片不解决 V-3**，两者须一起才有效。
 
 **0-5 · P-3** 机械修复。
+
+**0-7 · checker 契约门禁按 role 拆分（P-7）。** 发布门禁与 `runRole` 对 checker 要求互斥的返回形状；按宿主实际契约拆分，内核不动。**已完成（2026-12-30，`50f68b8`）→ §2.2a**。
 
 **0-6 · 对照臂配置。** 实际取值 ★：
 
@@ -681,6 +697,8 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 14. **"E-2 是 `runTool` 的返回值太小"——口径不准。** 程序内部拿到完整值，截断只发生在写回 `plan` 交付给模型的那一跳（§6.2a 结论三）。
 15. **"ADAPT 有持久 Python 内核可用"——在实验配置下不成立。** `enable_python_tool` 默认 false ⇒ `python_inspect` 不注册，ADAPT 实际只有每次全新子进程的 `python_probe`（§6.2a 结论二）。
 16. **"形态 A 主要是动机问题"——不足。** TASK 与 ADAPT 执行基底不相交是同等量级的结构成因（§6.2a 结论一）。
+17. **"P-7 是发布门禁过严"——低估。** 实测它对 checker **反向**：放行运行时必然失效的 `{'ok':…}`，拒绝唯一有效的 `{'done':…}`（§2.2a）。
+18. **"V-2 是 TASK 提示词的问题"——只说了一半。** ADAPT dossier 有完全对称的缺口，且形态 B 的 token 花在那一侧（§1.2）。
 
 ---
 
