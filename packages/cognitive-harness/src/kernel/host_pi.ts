@@ -995,8 +995,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   // Postel (Slice 4): `{"controls": {...}}` and `{"policy": {"controls": {...}}}` say the same thing,
   // so the tool surface rewrites the shallow spelling into the canonical one instead of rejecting the
-  // caller for host bookkeeping. Only a controls-only object is rewritten; anything carrying
-  // guards/use/flow/evolution keeps the explicit legacy rejection the gate still enforces.
+  // caller for host bookkeeping. Anything carrying guards/use/flow/evolution keeps the explicit legacy
+  // rejection the gate still enforces. Sibling keys of `controls` (adapt_every and the rest of the
+  // review policy) are carried through unchanged: dropping them silently reverted an explicit cadence
+  // to reviewPolicy()'s legacy adapt_every=1.
   const canonicalDeclarativeBody = (body: unknown): unknown => {
     if (typeof body !== "string") return body;
     const trimmed = body.trimStart();
@@ -1006,23 +1008,29 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const controls = values.controls;
     if (!controls || typeof controls !== "object" || Array.isArray(controls)) return body;
     if (["policy", "guards", "use", "flow", "evolution"].some(key => Object.hasOwn(values, key))) return body;
-    return JSON.stringify({ policy: { controls } });
+    const siblings = { ...values };
+    delete siblings.controls;
+    return JSON.stringify({ ...siblings, policy: { controls } });
   };
   // Only an explicit `adapt_every` in a declarative body overrides the host's default
   // on_events schedule. `adapt_on_failure` alone must not silently fall back to
   // reviewPolicy()'s legacy adapt_every=1 (every-boundary) cadence under on_events.
-  const hasExplicitDeclarativeAdaptEvery = (body: string): boolean => {
+  // Each key is checked separately so defaulting a cadence never discards a declared
+  // failure trigger (and vice versa).
+  const declaresReviewKey = (body: string, key: "adapt_every" | "adapt_on_failure"): boolean => {
     const trimmed = body.trim();
     if (trimmed.startsWith("{")) {
       try {
         const values = JSON.parse(trimmed) as Record<string, unknown>;
-        return Object.hasOwn(values, "adapt_every");
+        return Object.hasOwn(values, key);
       } catch {
         return false;
       }
     }
-    return body.split(/\r?\n/).some(line => /^adapt_every\s*:/.test(line));
+    const declaration = new RegExp(`^${key}\\s*:`);
+    return body.split(/\r?\n/).some(line => declaration.test(line));
   };
+  const hasExplicitDeclarativeAdaptEvery = (body: string): boolean => declaresReviewKey(body, "adapt_every");
   let pendingEvolution: {
     sequence: number;
     task: Record<string, unknown>;
@@ -5093,11 +5101,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             recomputeControls();
           }
           // A periodic host default must not inherit the legacy every-boundary/failure policy.
-          // Explicit declarative policies and executed workflows retain their scheduling ownership.
+          // Scheduling ownership follows an explicit schedule claim, not the body format: a
+          // controls-only declarative body says nothing about cadence, so the host floor still
+          // applies. Executable policies, executed workflows and bodies declaring adapt_every keep
+          // ownership.
           if (defaultEvo?.mode === "periodic" && !defaultEvo.lockPeriodic &&
-              (!orchestration || isWorkflowSource(orchestration.body))) {
+              (!orchestration || isWorkflowSource(orchestration.body)
+                || (!isExecutablePolicy(orchestration.body) && !hasExplicitDeclarativeAdaptEvery(orchestration.body)))) {
             policy.adapt_every = Math.max(1, Number(defaultEvo.everyNUnits ?? 4) || 4);
-            policy.adapt_on_failure = defaultEvo.onEvents?.includes("invalid") ?? false;
+            if (!orchestration || !declaresReviewKey(orchestration.body, "adapt_on_failure")) {
+              policy.adapt_on_failure = defaultEvo.onEvents?.includes("invalid") ?? false;
+            }
           }
           const maxReviews = Math.max(0, Number(defaultEvo?.maxReviews ?? 0) || 0);
           if (!receipt.run_complete && options.evolutionEnabled) {

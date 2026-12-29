@@ -52,6 +52,73 @@ test("pure meta uses only the configured floor, including a non-periodic failure
   }
 });
 
+// Regression for the two root causes of the periodic floor collapsing to every-boundary review:
+// (1) scheduling ownership was keyed on the body format rather than on an explicit schedule claim,
+// so a controls-only body suppressed the host floor and inherited reviewPolicy()'s adapt_every=1;
+// (2) canonicalDeclarativeBody() dropped sibling keys of `controls`, so a declared cadence vanished
+// before reaching the scheduler. Both land on "review every unit".
+test("declarative orchestration bodies keep or defer to the host periodic floor", async t => {
+  const cases: Array<{ label: string; body?: string; due: number[] }> = [
+    { label: "no orchestration", due: [3, 6] },
+    { label: "controls only", body: JSON.stringify({ controls: { phase: "EXPLORE" } }), due: [3, 6] },
+    { label: "adapt_every only", body: JSON.stringify({ adapt_every: 4 }), due: [4, 8] },
+    { label: "top-level controls + adapt_every", due: [4, 8],
+      body: JSON.stringify({ controls: { phase: "EXPLORE" }, adapt_every: 4 }) },
+    { label: "policy.controls + adapt_every", due: [4, 8],
+      body: JSON.stringify({ policy: { controls: { phase: "EXPLORE" } }, adapt_every: 4 }) },
+    { label: "top-level controls + adapt_every + adapt_on_failure=false", due: [4, 8],
+      body: JSON.stringify({ controls: { phase: "EXPLORE" }, adapt_every: 4, adapt_on_failure: false }) },
+  ];
+  for (const { label, body, due: expected } of cases) {
+    const { settle, tools } = frontier(t, { periodic_every_n: 3 });
+    if (body !== undefined) {
+      const published = await tools.get("reflect_component").execute("define",
+        { op: "define", kind: "orchestration", name: "sched", summary: "schedule", body });
+      assert.ok(!published.isError, `${label}: ${JSON.stringify(published)}`);
+    }
+    const due: number[] = [];
+    for (let i = 1; i <= 8; i++) if ((await settle(i)).adapt_due) due.push(i);
+    assert.deepEqual(due, expected, label);
+  }
+});
+
+// Defaulting the cadence from the host floor must not discard a declared failure trigger.
+test("host periodic floor defaults the cadence without overwriting a declared adapt_on_failure", async t => {
+  const { settle, tools } = frontier(t, { periodic_every_n: 3 });
+  const published = await tools.get("reflect_component").execute("define", { op: "define", kind: "orchestration",
+    name: "sched", summary: "schedule",
+    body: JSON.stringify({ controls: { phase: "EXPLORE" }, adapt_on_failure: true }) });
+  assert.ok(!published.isError, JSON.stringify(published));
+  const due: number[] = [];
+  for (let i = 1; i <= 6; i++) {
+    if ((await settle(i, i === 2 ? { status: "rejected", valid: false } : {})).adapt_due) due.push(i);
+  }
+  assert.deepEqual(due, [2, 3, 6]);
+});
+
+test("host periodic floor leaves an executable policy's declared schedule in the recorded policy", async t => {
+  const { settle, tools } = frontier(t, { periodic_every_n: 3 });
+  const body = [
+    "// loop-policy-ts-v1",
+    'import type { PolicyResult } from "@harness/orchestration";',
+    "export function initialState() { return null; }",
+    "export function reduce(): PolicyResult {",
+    '  return { state: null, policy: { use: {}, flow: { onSettle: "inherit" }, evolution: { everyNUnits: 5, onEvents: ["invalid"], maxRounds: 1 }, controls: {} } };',
+    "}",
+  ].join("\n");
+  const published = await tools.get("reflect_component").execute("define",
+    { op: "define", kind: "orchestration", name: "sched", summary: "schedule", body });
+  assert.ok(!published.isError, JSON.stringify(published));
+  const due: number[] = [];
+  for (let i = 1; i <= 6; i++) {
+    const row = await settle(i);
+    assert.equal(row.policy.adapt_every, 5, `unit ${i}`);
+    assert.equal(row.policy.adapt_on_failure, true, `unit ${i}`);
+    if (row.adapt_due) due.push(i);
+  }
+  assert.deepEqual(due, [5]);
+});
+
 test("explicit requests coexist with the periodic floor and respect the cap and terminal receipt", async t => {
   const { settle } = frontier(t, { periodic_every_n: 3, max_adapt_reviews: 2 });
   assert.equal((await settle(1)).adapt_due, false);
