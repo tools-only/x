@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+
+function host(t: TestContext, overrides: Partial<PiHostOptions> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "dossier-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const tools = new Map<string, any>(), commands = new Map<string, any>(), hooks = new Map<string, any>();
+  installPiHost({ registerTool: (tool: any) => tools.set(tool.name, tool), on: (name: string, fn: any) => hooks.set(name, fn),
+    registerCommand: (name: string, command: any) => commands.set(name, command) } as any, {
+    root, adapter: {
+      domainId: "dossier_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt",
+        payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId: 1, valid: (raw.receipt ?? raw).status === "executed", done: false,
+        failures: 0, provenance: "evaluator", summary: "settled" }),
+    },
+    reviewPrompt: "ADAPT review", prime: [true, true, true, true], evolutionEnabled: true,
+    submission: { name: "submit_candidate", detailsKey: "candidate" }, queryMarker: "## Current task query",
+    workspacePolicy: { workspaceRoot, enableWorkTool: false },
+    ...overrides,
+  } as PiHostOptions);
+  const rows = (file: string) => readFileSync(join(root, file), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const append = (event: object) => appendFileSync(join(root, "public-events.jsonl"), JSON.stringify(event) + "\n");
+
+  // Reaches an ADAPT boundary the same way the existing codeact dossier test does.
+  async function reviewOnce() {
+    append({ sequence: 1, type: "input", task: { target: "x.py" } });
+    await commands.get("_cognitive_sync").handler("1");
+    const action = await tools.get("submit_candidate").execute("a1", { action: { answer: "a" } });
+    assert.ok(!action.isError, JSON.stringify(action));
+    append({ sequence: 2, type: "receipt", receipt: { action_id: action.details.action_id, action: { answer: "a" },
+      status: "executed", episode_complete: true, run_complete: false, score: 1 } });
+    await commands.get("_cognitive_sync").handler("2");
+    assert.equal(JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8")).adapt_due, true);
+
+    let delivered = "";
+    await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
+      streamSimple: (_model: any, request: any) => {
+        delivered = request.messages?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content ?? "";
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
+          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
+        ] }) };
+      },
+    } });
+    assert.ok(delivered.length > 0, "the review must have received a dossier");
+    return delivered;
+  }
+  return { root, rows, reviewOnce };
+}
+
+// The dossier is the ADAPT counterpart of the TASK system prompt and has the same defect V-2 named on
+// the TASK side: adapt-requests.jsonl records its total size and the *names* of its sections, but no
+// section has a measured size. 形态 B (737k ADAPT tokens with shown=11 / used=0) is spent here, and
+// without per-section sizes neither an assembly budget nor a drop order has data to be designed against.
+function assertAccountsForEverySection(record: any, delivered: string) {
+  assert.ok(record, "expected an adapt_dossier_assembly record");
+  // Ties the measurement to the text that actually reached the review model, not to an intermediate value.
+  assert.equal(record.total_chars, delivered.length);
+
+  const sections = record.section_chars as Record<string, number>;
+  assert.ok(sections && typeof sections === "object", `expected section_chars, got ${JSON.stringify(record)}`);
+  const names = Object.keys(sections);
+  assert.ok(names.length > 0, "expected at least one measured section");
+  for (const [name, chars] of Object.entries(sections)) {
+    assert.ok(Number.isInteger(chars) && chars > 0, `section ${name} must report a positive char count, got ${chars}`);
+  }
+  // Sections are top-level JSON keys, so the accounting is exact rather than approximate: anything
+  // other than zero means a section was missed or double-counted.
+  assert.equal(record.residual_chars, 0,
+    `section_chars plus JSON punctuation must account for the whole dossier: ${JSON.stringify(sections)}`);
+  assert.deepEqual(names, Object.keys(JSON.parse(delivered)), "every delivered section must be measured, in order");
+}
+
+test("the compact ADAPT dossier reports its delivered size and accounts for it section by section", async t => {
+  const { rows, reviewOnce } = host(t);
+  const delivered = await reviewOnce();
+
+  const record = rows("process-evidence.jsonl").findLast((event: any) => event.type === "adapt_dossier_assembly");
+  assert.equal(record?.mode, "compact");
+  assert.equal(record?.actor, "adapt", "the dossier is built before evolutionController is set, so the actor must be explicit");
+  assert.equal(record?.boundary_sequence, 2);
+  assertAccountsForEverySection(record, delivered);
+});
+
+test("the legacy ADAPT dossier is measured on the same terms", async t => {
+  const { rows, reviewOnce } = host(t, { dossierMode: "legacy" } as Partial<PiHostOptions>);
+  const delivered = await reviewOnce();
+
+  const record = rows("process-evidence.jsonl").findLast((event: any) => event.type === "adapt_dossier_assembly");
+  assert.equal(record?.mode, "legacy");
+  assertAccountsForEverySection(record, delivered);
+});

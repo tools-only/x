@@ -3166,6 +3166,36 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       changed_components: Array<{ kind: string; name: string; version: number; role?: string; summary?: string; retired?: boolean }>;
     },
   ) => {
+    // The dossier is the ADAPT counterpart of the TASK system prompt and carries the same gap V-2
+    // named there: adapt-requests.jsonl records a total size and the list of section names, but no
+    // section has a measured size, so an assembly budget and a drop order have nothing to be designed
+    // against. Sections are top-level JSON keys, so they can be sized exactly instead of enumerated
+    // by hand. Measurement only: nothing here drops or reorders a section.
+    const measureDossier = (text: string, mode: "compact" | "legacy") => {
+      const parsed = (() => {
+        try {
+          const value = JSON.parse(text) as unknown;
+          return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+        } catch { return undefined; }
+      })();
+      const sections = parsed ? Object.entries(parsed).map(([key, value]) => [key, JSON.stringify(value)?.length ?? 0] as const) : [];
+      // Braces, one colon per key, and the commas between pairs: what is left over after the keys
+      // and values are counted. A non-zero residual means a section escaped the accounting.
+      const punctuation = 2 + Math.max(0, sections.length - 1)
+        + sections.reduce((sum, [key]) => sum + JSON.stringify(key).length + 1, 0);
+      recordProcess({
+        type: "adapt_dossier_assembly",
+        // Built before evolutionController is set, so the actor cannot be inferred from isAdaptActive().
+        actor: "adapt",
+        boundary_sequence: boundary.sequence, reflect_track: passTrack, pass: passIndex, mode,
+        total_chars: text.length,
+        ...(parsed ? {
+          section_chars: Object.fromEntries(sections),
+          residual_chars: text.length - punctuation - sections.reduce((sum, [, chars]) => sum + chars, 0),
+        } : {}),
+      });
+      return text;
+    };
     ingestExportedToolUses();
     ingestCacheEvents();
     const processEvents = records(processPath).filter(event => event.sequence <= boundary.sequence);
@@ -3240,7 +3270,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         catch { return {}; }
       })();
       const described = adapterDefaultEvolution();
-      return buildCompactDossier({
+      return measureDossier(buildCompactDossier({
         passTrack, passSignals, pass1Handoff, boundary, brief, system, evidence,
         triggerMode: boundary.triggerMode,
         reviews, checks, processEvents, findings: findingsSnap,
@@ -3291,7 +3321,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           })),
         reviewContinuation: readReviewContinuation(),
         records, root,
-      });
+      }), "compact");
     }
     const liveComponents = components.list().map(item => ({
       kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status,
@@ -3319,7 +3349,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       return ev;
     });
-    return JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
+    return measureDossier(JSON.stringify({ completed_task: boundary.task, public_receipt: boundary.receipt,
       trigger_signals: passSignals,
       reflect_track: passTrack,
       pass_index: passIndex,
@@ -3367,7 +3397,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         history_access: "read_process_evidence(source, offset, limit, event_type, actor, from_tail, raw); compact views by default, raw:true for full records; bounded to ~6000 chars per call",
         limitations: "Exposure is not semantic use; author checks are not benchmark scores; unmeasured progress and costs are unknown." },
       previous_review: existsSync(resolve(root, "evolution-latest.json"))
-        ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null });
+        ? JSON.parse(readFileSync(resolve(root, "evolution-latest.json"), "utf8")) : null }), "legacy");
   };
   const runPendingEvolution = async (ctx: any): Promise<{ ok: boolean; error?: string; controls?: Record<string, unknown> }> => {
     const boundary = pendingEvolution;
