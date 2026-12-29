@@ -597,6 +597,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const MAX_ROLE_OUTPUTS = 6;
   const ROLE_OUTPUT_CHARS = 500;
   const ROLE_OUTPUTS_TOTAL_CHARS = 1200;
+  // Matches the largest body the publish surface already accepts (the 12KB workflow source).
+  const SOURCE_PATH_MAX_CHARS = 12000;
   // Everything a workflow preparation did is frozen here at the boundary that produced it:
   // component version/hash and input sequence are copied, never re-read later, so a settlement or a
   // dossier line cannot credit a version the agent published afterwards (01-minimum-loop B).
@@ -5702,12 +5704,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "op may be upsert: the host picks define or redefine from whether the component exists. "
       + "tool: def <name>(args) returning JSON (or role='library' for a reusable multi-function/class Python module exported to .harness_tools/<name>.py); optional test_args runs a real pre-publish verification call (for role='library': {code} or {fn, args?, kwargs?}); preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
       + "Optional pure=true marks a deterministic tool component whose results may be reused by execution identity; equivalence_key and reuse={input_version, seed, env_version, evaluator_version, scope} supply optional reuse-key metadata. "
+      + "source_path: instead of body, pass a workspace-relative path to a file you already wrote and ran (define/redefine/upsert only); the host reads it as the body, so a script that worked can be promoted without re-typing it. "
       + "memory: <=2000 chars; check:tool:<name> receives {task, receipt, sequence, body, summary, memory} and returns {\"status\":\"supported\"|\"counterexample\"|\"unknown\",\"witness\":\"...\"} (common synonyms accepted). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
       + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB) or // workflow-ts-v1 (exporting optional solveStep(ctx), beforeSubmit(candidate, ctx), afterSettle(outcome, ctx)); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
       + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions'|'metrics:<key>'|'breakdown:<key>', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
+      source_path: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
       role: Type.Optional(Type.Union([
         Type.Literal("digest"), Type.Literal("checker"), Type.Literal("preflight"),
@@ -5757,9 +5761,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (args.op === "upsert") args.op = exists(args.kind, args.name) ? "redefine" : "define";
       else if (args.op === "define" && exists(args.kind, args.name)) args.op = "redefine";
       else if (args.op === "redefine" && !exists(args.kind, args.name)) args.op = "define";
-      if (args.body !== undefined && typeof args.body !== "string") args.body = JSON.stringify(args.body);
-      if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
       try {
+        // Promote a file the task already wrote and ran instead of making the caller re-type it as an
+        // escaped JSON string. It reuses the read tool's own guard, so this grants no access the agent
+        // does not already have: it removes transcription cost, not a restriction.
+        if (args.source_path !== undefined) {
+          if (args.op !== "define" && args.op !== "redefine") throw new Error("source_path is only valid for define, redefine or upsert");
+          if (args.body !== undefined) throw new Error("pass either body or source_path, not both");
+          const target = guardRead(args.source_path);
+          if (!existsSync(target) || !statSync(target).isFile()) throw new Error(`source_path is not a readable file: ${args.source_path}`);
+          const source = readFileSync(target, "utf8");
+          if (!source.trim()) throw new Error(`source_path is empty: ${args.source_path}`);
+          if (source.length > SOURCE_PATH_MAX_CHARS)
+            throw new Error(`source_path is ${source.length} characters; a component body must stay under ${SOURCE_PATH_MAX_CHARS}`);
+          args.body = source;
+          recordProcess({ type: "component_source_promoted", kind: args.kind, name: args.name,
+            path: String(args.source_path), chars: source.length });
+        }
+        if (args.body !== undefined && typeof args.body !== "string") args.body = JSON.stringify(args.body);
+        if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
         if (!args.name) throw new Error("component name is required");
         if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
           throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);

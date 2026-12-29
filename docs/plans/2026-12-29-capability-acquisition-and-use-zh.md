@@ -205,7 +205,7 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 
 | # | 位点 | 证据 | 阻断 |
 |---|---|---|---|
-| **P-1** | `reflect_component` 无 `source_path`，`body` 只接受内联字符串/对象（`:5693-5694`；全仓零匹配） | ★ | 路径 I 摩擦 |
+| **P-1** | `reflect_component` 无 `source_path`，`body` 只接受内联字符串/对象（`:5693-5694`；全仓零匹配） | ★ | 路径 I 摩擦 — **已实现（切片 0-3，2026-12-30）** |
 | **P-2** | `latestRole` 是单变量（`:592`），`runRole` 每次进入先清空（`:2084`），渲染只一行（`:6512`）；提交时 `checker`（`:7116`）抹掉 receipt 阶段 `digest`（`:4479`） | ★ | 赋能件造了也不起作用 |
 | **P-3** | `python_probe` 以未定义的 `sequence` 作回退（`:5678`） | ★ | 探针可用性 — **已修（切片 0-5，2026-12-30）**，tsc 错误由 48 降至 47，该条精确消失 |
 | **P-7** | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 |
@@ -396,6 +396,10 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 **0-3 · `source_path`（P-1）。** `op` 为 `define`/`redefine`/`upsert` 时允许传工作区相对路径，与 `body` 二选一。
 
 > **唯一需要仔细设计的是安全边界**：路径解析后必须仍位于 `workspaceRoot` 内（防 `..` 与符号链接穿越）、不得命中 `denyPaths`、不得读取受保护产物。按第十条之一不得引入任务特定的路径约定。
+>
+> **已实现（2026-12-30）**：复用 `read` 工具自己的守卫 `guardRead`（`host_pi.ts:1085`），**因此不授予 Agent 任何它现在没有的读权限**——只省去手抄，不放宽限制。另加：与 `body` 互斥、仅 `define`/`redefine`/`upsert` 可用、必须是可读文件、非空、不超过 12000 字符（与发布面已接受的最大正文一致），并记 `component_source_promoted` 过程证据。
+>
+> **未覆盖的一条，如实声明**：`guardRead` 的 `within(wsRoot, target)` 用的是**词法解析路径**，`denyPaths` 才走 `realpath`。因此工作区内一个指向外部的符号链接仍可被读取。这是 `read` 工具的既有性质而非本切片引入，但"防符号链接穿越"这条**未达成**；测试也未覆盖（Windows 下创建符号链接需提权）。要补就该在 `guardRead` 上统一加 `realpath` 校验，影响面大于本切片，单列。
 
 **0-4 · 观察注入（P-2）。** `latestRole` 改为按 `${role}:${tool}` 键控的有界 Map，只刷新当前 role 的条目，`retire` 时同步清除，渲染全部活跃观察并设确定上限。**本切片不解决 V-3**，两者须一起才有效。
 
