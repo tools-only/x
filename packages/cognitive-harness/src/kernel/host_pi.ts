@@ -589,7 +589,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let latestCheck: { sequence: number; memory: string; version: number; status: string; witness: string } | undefined;
   let latestCompletion: { sequence: number; tool: string; status: string; progress?: number; error?: string } | undefined;
   let latestMethod: { sequence: number; skill: string; status: string; output?: unknown; error?: string } | undefined;
-  let latestRole: { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string } | undefined;
+  type RoleOutput = { sequence: number; role: string; tool: string; version: number; status: string; output?: unknown; error?: string };
+  // Keyed by `${role}:${tool}` and bounded. A single slot meant the checker run on submit erased the
+  // digest produced on the receipt, and several observers overwrote one another inside one run, so an
+  // automatically mounted observer could do its work and still deliver nothing to the next prompt.
+  const latestRoleOutputs = new Map<string, RoleOutput>();
+  const MAX_ROLE_OUTPUTS = 6;
+  const ROLE_OUTPUT_CHARS = 500;
+  const ROLE_OUTPUTS_TOTAL_CHARS = 1200;
   // Everything a workflow preparation did is frozen here at the boundary that produced it:
   // component version/hash and input sequence are copied, never re-read later, so a settlement or a
   // dossier line cannot credit a version the agent published afterwards (01-minimum-loop B).
@@ -2081,7 +2088,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
-    latestRole = undefined;
+    // Only this hook's entries are refreshed; another role's observation must survive. Clearing them
+    // up front also drops entries for tools that no longer match (retired, ineligible, policy-denied).
+    for (const key of [...latestRoleOutputs.keys()]) if (key.startsWith(`${role}:`)) latestRoleOutputs.delete(key);
     const wantSensor = isSensorRole(role);
     const matching = components.list("tool").filter(tool => eligible(tool)
       && (wantSensor ? isSensorRole(roleOf(tool)) : roleOf(tool) === "checker")
@@ -2119,9 +2128,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         system.continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(output), lastSeq);
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "observation", payload: { component: item, output } }]);
       }
-      latestRole = { sequence, role, tool: item.name, version: item.version, status: valid ? "ok" : "error",
+      const roleEntry: RoleOutput = { sequence, role, tool: item.name, version: item.version, status: valid ? "ok" : "error",
         ...(valid ? { output } : { error }) };
-      writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(latestRole) + "\n", { flag: "a" });
+      latestRoleOutputs.set(`${role}:${item.name}`, roleEntry);
+      while (latestRoleOutputs.size > MAX_ROLE_OUTPUTS) {
+        latestRoleOutputs.delete(latestRoleOutputs.keys().next().value as string);
+      }
+      writeFileSync(resolve(root, "role-checks.jsonl"), JSON.stringify(roleEntry) + "\n", { flag: "a" });
     }
   };
   const compactPreview = (value: unknown, limit = 160): string | undefined => {
@@ -4813,7 +4826,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           cycle + 1,
           options.scopeTransitionMode === "same_scope_local_only" ? { sameScopeLocalOnly: true } : undefined,
         );
-        latestRole = undefined;
+        latestRoleOutputs.clear();
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
           const deadIdx = orchestrationOrder.indexOf(loopComponentName);
           if (deadIdx !== -1) orchestrationOrder.splice(deadIdx, 1);
@@ -5675,7 +5688,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (!isAdaptActive()) {
             return result("python_probe is only valid during an active ADAPT review", true);
           }
-          return runAdaptPythonProbe(activeAdaptTurn?.boundary.sequence ?? sequence, args?.code);
+          // `sequence` is not bound in this scope, so the fallback threw a ReferenceError whenever
+          // evolutionController was set without activeAdaptTurn — the non-native ADAPT path, on which
+          // this tool is the only probe available (it registers only when the Python kernel is off).
+          return runAdaptPythonProbe(activeAdaptTurn?.boundary.sequence ?? syncedSequence, args?.code);
         },
       });
     }
@@ -6514,7 +6530,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ].join("\n");
         })()
       : "";
-    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${latestRole ? `\n${latestRole.role.toUpperCase()} at public event ${latestRole.sequence}: ${latestRole.tool} ${latestRole.status}${latestRole.error ? `: ${latestRole.error}` : `: ${JSON.stringify(latestRole.output).slice(0, 500)}`}` : ""}`;
+    // Every live observer's latest output is delivered, newest first, under a definite per-entry and
+    // total cap. Entries whose tool is no longer live are dropped here, so a retired observer stops
+    // being quoted without needing a hook on every retire path.
+    const roleObservations = (() => {
+      const liveOutputs = [...latestRoleOutputs.values()].filter(entry => active.some(item =>
+        item.kind === "tool" && item.name === entry.tool && item.version === entry.version && eligible(item)));
+      const kept: string[] = [];
+      let total = 0;
+      for (const entry of liveOutputs.reverse()) {
+        const line = `${entry.role.toUpperCase()} at public event ${entry.sequence}: ${entry.tool} ${entry.status}`
+          + (entry.error ? `: ${entry.error.slice(0, ROLE_OUTPUT_CHARS)}` : `: ${JSON.stringify(entry.output).slice(0, ROLE_OUTPUT_CHARS)}`);
+        if (total + line.length + 1 > ROLE_OUTPUTS_TOTAL_CHARS) break;
+        total += line.length + 1;
+        kept.push(line);
+      }
+      return kept.length ? `\n${kept.join("\n")}` : "";
+    })();
+    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${roleObservations}`;
     // The TASK system prompt is assembled from independently bounded segments with no aggregate cap.
     // Sizing each one is the input an assembly budget and an explicit drop order need; the residual
     // covers the loop phase, control hints and latest-* lines that the template renders inline.
@@ -6530,6 +6563,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       auto_active: autoActiveSummary.length,
       callable_index: index.length,
       needs_review: review.length,
+      role_observations: roleObservations.length,
     };
     recordProcess({
       type: "task_prompt_assembly",

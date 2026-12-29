@@ -207,10 +207,25 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 |---|---|---|---|
 | **P-1** | `reflect_component` 无 `source_path`，`body` 只接受内联字符串/对象（`:5693-5694`；全仓零匹配） | ★ | 路径 I 摩擦 |
 | **P-2** | `latestRole` 是单变量（`:592`），`runRole` 每次进入先清空（`:2084`），渲染只一行（`:6512`）；提交时 `checker`（`:7116`）抹掉 receipt 阶段 `digest`（`:4479`） | ★ | 赋能件造了也不起作用 |
-| **P-3** | `python_probe` 以未定义的 `sequence` 作回退（`:5678`） | ★ | 探针可用性 |
+| **P-3** | `python_probe` 以未定义的 `sequence` 作回退（`:5678`） | ★ | 探针可用性 — **已修（切片 0-5，2026-12-30）**，tsc 错误由 48 降至 47，该条精确消失 |
+| **P-7** | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 |
 | **P-4** | dry-run 在 `python.run` 回调内二次进入，而 `wasi_python_kernel.ts:19` 有 `chain` 串行队列 → 构造性死锁 | ★ 机制 / ○ 归因 | 受配置闸门限制，§2.5 |
 | **P-5** | `changed_action` 四处写入语义互斥，§2.3 | ★ | 路径 II 第 4 问 |
 | **P-6** | 携带 `success_predicate` 的组件被推入 `pending`，当轮不生效（`kernel_runtime.ts:348`） | ★ | 路径 II 第 3 问 |
+
+### 2.2a P-7 · 文档所述的 checker 契约不可发布 ★（切片 0-4 实现时实证）
+
+架构审查 §4.3 记的是"写对的 checker 会在 **dry-run** 被拒绝，条件是存在带产物的历史有效样本"。实际运行给出更强的结论：**发布门禁本身就拒绝它，无需任何历史样本**。
+
+发布 `def done_check(args): return {'done': False}`（`reflect_component` 说明里写明的 checker 契约）返回：
+
+```
+Error: preflight/checker tool done_check must return a JSON object containing boolean 'ok'
+```
+
+而 `runRole`（`host_pi.ts:2100`）校验的是 `typeof output.done === "boolean"`。**两个校验器要求互斥的返回形状**：按任一契约单独书写都会被另一个拒绝；只有同时返回 `{'ok': ..., 'done': ...}` 才能既发布又被判有效。
+
+这不是 dry-run 的边缘情形，是**契约自相矛盾**。对齐修复方案批次 A 的 A3（dry-run 按角色分派）只覆盖其中一半，发布门禁那一半未被记录。
 
 ### 2.3 P-5 · `changed_action` 无法承担判据语义 ★
 

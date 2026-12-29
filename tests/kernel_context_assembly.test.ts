@@ -94,6 +94,38 @@ test("task prompt assembly reports the delivered size and accounts for it segmen
     `residual must not be negative (double-counted segment): ${assembly.residual_chars}, ${JSON.stringify(segments)}`);
 });
 
+// A single latestRole slot was cleared on entry to every runRole call, so the checker that runs on
+// submit erased the digest produced on the input sync and several observers overwrote one another
+// inside one run. An automatically mounted observer could therefore do its work and still deliver
+// nothing to the next prompt — which is why enabling observers was not enough on its own.
+test("a checker run does not erase the digest observation from the same unit", async t => {
+  const { tools, commands, startTask, root } = frontier(t);
+  const publish = (name: string, role: string, body: string) => tools.get("reflect_component").execute(`p-${name}`,
+    { op: "define", kind: "tool", name, role, body, summary: `${role} observer`, scope: "run" });
+  for (const [name, role, returns] of [
+    ["seen_digest", "digest", "{'seen': True}"],
+    ["other_digest", "digest", "{'other': True}"],
+    // The publish gate demands a boolean `ok` from a checker while runRole validates a boolean
+    // `done`, so a checker written to either contract alone is rejected by the other (see §4.3 of the
+    // architecture review). Returning both keeps this test about observation delivery.
+    ["done_check", "checker", "{'ok': True, 'done': False}"],
+  ] as const) {
+    const published = await publish(name, role, `def ${name}(args):\n    return ${returns}`);
+    assert.ok(!published.isError, `${name} (${role}): ${JSON.stringify(published)}`);
+  }
+
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "opt", iteration: 1 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("1");
+  writeFileSync(join(root, "..", "workspace", "solver.py"), "answer = 1\n");
+  const submitted = await tools.get("submit_candidate").execute("s1", {});
+  assert.ok(!submitted.isError, JSON.stringify(submitted));
+
+  const prompt = (await startTask()).systemPrompt;
+  assert.match(prompt, /DIGEST at public event \d+: seen_digest/, `first digest missing:\n${prompt.slice(-1200)}`);
+  assert.match(prompt, /DIGEST at public event \d+: other_digest/, `second digest missing:\n${prompt.slice(-1200)}`);
+  assert.match(prompt, /CHECKER at public event \d+: done_check/, `checker observation missing:\n${prompt.slice(-1200)}`);
+});
+
 test("rolling summary delivery keeps reporting its own aggregate cap", async t => {
   const { settle, rows, startTask } = frontier(t, { continuity_mode: "rolling_summary" });
   await settle(1);
