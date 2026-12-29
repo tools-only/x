@@ -3,8 +3,14 @@ import type { ServeRequest } from "../../packages/cognitive-harness/src/kernel/h
 import type { DomainAdapter, PublishCandidate, UnitOutcome } from "../../packages/cognitive-harness/src/kernel/domain_adapter.ts";
 import { frontierEvidence } from "./env_adapter.ts";
 
+// The three roles this gate covers do not share one contract. The host validates {'done': bool} for a
+// checker (host_pi.ts runRole) and {'ok': bool} for preflight/invariant, and only the precheck is handed
+// {'code': <source>} -- a checker receives {task, draft, sequence}. Demanding 'code' and 'ok' from all
+// three rejected every checker written to the contract the reflect_component description states.
 const CHECKER_CONTRACT_AST_SCRIPT = `import ast, json, sys
 fn_name = sys.argv[1]
+role = sys.argv[2] if len(sys.argv) > 2 else ""
+contract_key = "done" if role == "checker" else "ok"
 try:
     tree = ast.parse(sys.stdin.read())
 except SyntaxError:
@@ -59,14 +65,15 @@ def static_non_ok_return(expr):
             return False
         if any(not (isinstance(key, ast.Constant) and isinstance(key.value, str)) for key in expr.keys):
             return False
-        return not any(isinstance(key, ast.Constant) and key.value == "ok" for key in expr.keys)
+        return not any(isinstance(key, ast.Constant) and key.value == contract_key for key in expr.keys)
     return False
 
-if accessed and "code" not in accessed:
-    print(json.dumps({"ok": False, "reason": f"preflight/checker tool {fn_name} accessed args keys {accessed} without reading 'code'; automatic precheck passes {{'code': <source>}}, so read args['code'] or args.get('code', '')" }))
+if role != "checker" and accessed and "code" not in accessed:
+    print(json.dumps({"ok": False, "reason": f"preflight/invariant tool {fn_name} accessed args keys {accessed} without reading 'code'; automatic precheck passes {{'code': <source>}}, so read args['code'] or args.get('code', '')" }))
     sys.exit(0)
 if returns and all(static_non_ok_return(expr) for expr in returns):
-    print(json.dumps({"ok": False, "reason": f"preflight/checker tool {fn_name} must return a JSON object containing boolean 'ok' (e.g. {{'ok': True}} or {{'ok': False, 'error': '...'}})" }))
+    example = "{'done': False}" if contract_key == "done" else "{'ok': True}"
+    print(json.dumps({"ok": False, "reason": f"{role or 'preflight'} tool {fn_name} must return a JSON object containing boolean '{contract_key}' (e.g. {example} or {{'{contract_key}': False, 'error': '...'}})" }))
     sys.exit(0)
 print(json.dumps({"ok": True}))
 `;
@@ -76,7 +83,7 @@ export function validateFrontierCheckerCandidate(candidate: PublishCandidate): {
   const role = String(candidate.host?.auto_scope?.role ?? "");
   if (!["checker", "preflight", "invariant"].includes(role)) return { ok: true };
   for (const bin of ["python", "python3"]) {
-    const run = spawnSync(bin, ["-I", "-c", CHECKER_CONTRACT_AST_SCRIPT, candidate.name],
+    const run = spawnSync(bin, ["-I", "-c", CHECKER_CONTRACT_AST_SCRIPT, candidate.name, role],
       { input: candidate.body, encoding: "utf8", timeout: 5000, windowsHide: true });
     if ((run.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
     if (run.status === 0 && run.stdout.trim()) {

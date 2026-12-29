@@ -569,7 +569,11 @@ test("Evolve surfaces usage counts, blocks blind revision of unexercised skills,
 
     mode = "bad_checker_ret";
     const blockedRet = await invoke({ op: "evolve", feedback: { valid: true, score: 0.5 } });
-    assert.match(String(blockedRet.runtime_error), /containing boolean 'ok'/);
+    // lint_bool is declared role="checker" and returns a bare bool, so it is still refused and the
+    // subject of this assertion is unchanged; only the key named in the refusal follows the role.
+    // runRole validates `done` for a checker and the reflect_component description states
+    // "checker-> {'done': bool}", so demanding 'ok' named a key the host never reads here (P-7).
+    assert.match(String(blockedRet.runtime_error), /containing boolean 'done'/);
     assert.equal(new LayeredComponents(components.root).current("tool", "lint_bool"), undefined);
 
     mode = "good_checker";
