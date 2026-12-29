@@ -1637,6 +1637,39 @@ def test_pi_algorithm_defaults_and_anti_leakage_surface(tmp_path, monkeypatch):
     assert "Host root:" not in prompt
 
 
+def test_archive_relative_handles_posix_and_windows_paths():
+    from integrations.frontier_engineering import pi_algorithm
+
+    assert pi_algorithm._archive_relative("a/b/candidate_001.py") == ".archive/candidate_001.py"
+    assert pi_algorithm._archive_relative(r"C:\tmp\run\candidate_002.py") == ".archive/candidate_002.py"
+    assert pi_algorithm._archive_relative(r"mix/dir\candidate_003.py") == ".archive/candidate_003.py"
+
+
+def test_run_clbench_bounded_cross_platform_helpers(tmp_path):
+    from tools import run_clbench_bounded
+
+    # Missing venv falls back to sys.executable on both platforms.
+    assert run_clbench_bounded.resolve_python(tmp_path, platform="linux") == sys.executable
+    assert run_clbench_bounded.resolve_python(tmp_path, platform="win32") == sys.executable
+
+    posix_py = tmp_path / ".venv" / "bin" / "python"
+    posix_py.parent.mkdir(parents=True, exist_ok=True)
+    posix_py.write_text("", encoding="utf-8")
+    assert run_clbench_bounded.resolve_python(tmp_path, platform="linux") == str(posix_py)
+
+    win_py = tmp_path / ".venv" / "Scripts" / "python.exe"
+    win_py.parent.mkdir(parents=True, exist_ok=True)
+    win_py.write_text("", encoding="utf-8")
+    assert run_clbench_bounded.resolve_python(tmp_path, platform="win32") == str(win_py)
+
+    assert run_clbench_bounded.process_group_kwargs(platform="linux") == {"start_new_session": True}
+    if sys.platform == "win32":
+        import subprocess
+        assert run_clbench_bounded.process_group_kwargs(platform="win32") == {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+        }
+
+
 
 
 

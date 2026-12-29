@@ -5105,12 +5105,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           // controls-only declarative body says nothing about cadence, so the host floor still
           // applies. Executable policies, executed workflows and bodies declaring adapt_every keep
           // ownership.
-          if (defaultEvo?.mode === "periodic" && !defaultEvo.lockPeriodic &&
-              (!orchestration || isWorkflowSource(orchestration.body)
-                || (!isExecutablePolicy(orchestration.body) && !hasExplicitDeclarativeAdaptEvery(orchestration.body)))) {
-            policy.adapt_every = Math.max(1, Number(defaultEvo.everyNUnits ?? 4) || 4);
-            if (!orchestration || !declaresReviewKey(orchestration.body, "adapt_on_failure")) {
-              policy.adapt_on_failure = defaultEvo.onEvents?.includes("invalid") ?? false;
+          const isExecPolicy = Boolean(orchestration && isExecutablePolicy(orchestration.body));
+          const execEvo = isExecPolicy ? activePolicy?.evolution : undefined;
+          const execClaimsSchedule = Boolean(
+            execEvo && (execEvo.mode !== undefined || execEvo.everyNUnits !== undefined || execEvo.onEvents !== undefined),
+          );
+          if (defaultEvo?.mode === "periodic" && !defaultEvo.lockPeriodic) {
+            const periodicEveryN = Math.max(1, Number(defaultEvo.everyNUnits ?? 4) || 4);
+            const periodicOnFailure = defaultEvo.onEvents?.includes("invalid") ?? false;
+            if (!orchestration || isWorkflowSource(orchestration.body)
+                || (!isExecPolicy && !hasExplicitDeclarativeAdaptEvery(orchestration.body))) {
+              policy.adapt_every = periodicEveryN;
+              if (!orchestration || !declaresReviewKey(orchestration.body, "adapt_on_failure")) {
+                policy.adapt_on_failure = periodicOnFailure;
+              }
+            } else if (isExecPolicy) {
+              if (execEvo?.mode === undefined && execEvo?.everyNUnits === undefined) {
+                policy.adapt_every = periodicEveryN;
+              }
+              if (execEvo?.mode === undefined && execEvo?.onEvents === undefined) {
+                policy.adapt_on_failure = periodicOnFailure;
+              }
             }
           }
           const maxReviews = Math.max(0, Number(defaultEvo?.maxReviews ?? 0) || 0);
@@ -5140,9 +5155,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 // default event/cooldown decision instead of silently cancelling the review.
                 due = afterSettleState === "executed" ? (scheduledRounds ?? 0) > 0 : defaultDue();
                 if (due && (!policy.adapt_rounds || policy.adapt_rounds < 1)) policy.adapt_rounds = defaultEvo?.maxRounds ?? 6;
-              } else if (orchestration && isExecutablePolicy(orchestration.body)) {
+              } else if (isExecPolicy) {
                 if (policyDue || (scheduledRounds ?? 0) > 0) due = true;
-                else if (activePolicy?.evolution?.everyNUnits === 0 && !activePolicy?.evolution?.onEvents?.length && defaultEvo?.mode === "on_events") {
+                else if (!execClaimsSchedule && defaultEvo?.mode === "periodic") {
+                  due = (policy.adapt_every > 0 && reviewBoundary % policy.adapt_every === 0) || (policy.adapt_on_failure && failed);
+                } else if (execEvo?.everyNUnits === 0 && !execEvo?.onEvents?.length && defaultEvo?.mode === "on_events") {
                   due = defaultEvolutionEvents.length > 0;
                 }
               } else if (orchestration) {

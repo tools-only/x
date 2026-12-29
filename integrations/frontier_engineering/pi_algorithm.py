@@ -639,7 +639,8 @@ def _delta_summary(delta: dict[str, Any] | None) -> str:
 
 
 def _archive_relative(name: str) -> str:
-    return f".archive/{name.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]}"
+    base = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    return f".archive/{base}"
 
 
 def _is_within(child: Path, root: Path) -> bool:

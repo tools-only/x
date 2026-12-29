@@ -197,3 +197,38 @@ test("extractHistoricalSamples uses evaluatedArtifact instead of mismatched pare
   assert.equal(report.ok, true);
   assert.equal(report.samplesTested, 2);
 });
+
+test("dryRunToolCandidate passes sha256 and target_sha256 when sample.artifactHash is present", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-sha-"));
+  const log = new core.EventLog(join(dir, "events.jsonl"));
+  const goodCode = "def solve(): return 1\n";
+  const goodHash = createHash("sha256").update(goodCode).digest("hex");
+  const badCode = "def solve(): return -1\n";
+  const badHash = createHash("sha256").update(badCode).digest("hex");
+  log.append({ unitId: 1, actor: "system", kind: "input", payload: { artifact: goodCode } });
+  log.append({
+    unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 1, valid: true, done: false, failures: 0, artifactHash: goodHash, summary: "ok" },
+  });
+  log.append({ unitId: 2, actor: "system", kind: "input", payload: { artifact: badCode } });
+  log.append({
+    unitId: 2, actor: "system", kind: "unit_outcome", provenance: "evaluator",
+    payload: { unitId: 2, valid: false, done: false, failures: 1, artifactHash: badHash, summary: "bad" },
+  });
+  const seen: Array<Record<string, unknown>> = [];
+  const report = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "sha_guard", body: "def sha_guard(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "preflight" } } },
+    log,
+    runTool: async (_item, args) => {
+      const rec = args as Record<string, unknown>;
+      seen.push(rec);
+      return { ok: rec.sha256 === goodHash && rec.target_sha256 === goodHash };
+    },
+  });
+  assert.equal(report.ok, true);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]?.sha256, goodHash);
+  assert.equal(seen[0]?.target_sha256, goodHash);
+  assert.equal(seen[1]?.sha256, badHash);
+  assert.equal(seen[1]?.target_sha256, badHash);
+});

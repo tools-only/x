@@ -1,15 +1,32 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { getQuickJS } from "quickjs-emscripten";
+type QuickJSModule = typeof import("quickjs-emscripten");
+let quickJsModulePromise: Promise<QuickJSModule> | undefined;
+
+async function loadQuickJS() {
+  if (!quickJsModulePromise) {
+    quickJsModulePromise = import("quickjs-emscripten").catch(err => {
+      quickJsModulePromise = undefined;
+      throw err;
+    });
+  }
+  const mod = await quickJsModulePromise;
+  return mod.getQuickJS();
+}
 
 export const MAX_TRACE_SAMPLES = 8;
 export type TraceSample = { ref: string | number; facts: Record<string, unknown> };
 
 /** A fresh, host-free JS context per record; no workflow tools or environment actions. */
-export async function replayTrace(rows: readonly TraceSample[], predicate: string, budgetMs: number) {
+export async function replayTrace(
+  rows: readonly TraceSample[],
+  predicate: string,
+  budgetMs: number,
+  getQuickJSFn: () => ReturnType<QuickJSModule["getQuickJS"]> = loadQuickJS,
+) {
   const started = performance.now();
   const deadline = started + Math.min(2000, budgetMs);
-  const js = await getQuickJS();
+  const js = await getQuickJSFn();
   const counts = { passed: 0, counterexamples: 0, not_applicable: 0, errors: 0, unexecuted: 0 };
   const counterexample_refs: TraceSample["ref"][] = [];
   for (const { ref, facts } of rows.slice(0, MAX_TRACE_SAMPLES)) {

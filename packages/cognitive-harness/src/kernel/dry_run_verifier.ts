@@ -186,6 +186,7 @@ export async function dryRunToolCandidate(options: {
   };
   const toArgs = options.buildArgs ?? ((sample: DryRunSample) => ({
     code: typeof sample.input === "string" ? sample.input : JSON.stringify(sample.input),
+    ...(sample.artifactHash ? { sha256: sample.artifactHash, target_sha256: sample.artifactHash } : {}),
   }));
   let tested = 0;
   for (const sample of positives) {

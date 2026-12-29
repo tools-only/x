@@ -119,6 +119,39 @@ test("host periodic floor leaves an executable policy's declared schedule in the
   assert.deepEqual(due, [5]);
 });
 
+test("host periodic floor applies when an executable policy omits evolution scheduling", async t => {
+  const { settle, tools } = frontier(t, { periodic_every_n: 3 });
+  const body = [
+    "// loop-policy-ts-v1",
+    'import type { PolicyResult } from "@harness/orchestration";',
+    "export function initialState() { return null; }",
+    "export function reduce(): PolicyResult {",
+    '  return { state: null, policy: { use: {}, flow: { onSettle: "inherit" }, controls: {} } };',
+    "}",
+  ].join("\n");
+  const published = await tools.get("reflect_component").execute("define",
+    { op: "define", kind: "orchestration", name: "sched", summary: "controls-only exec policy", body });
+  assert.ok(!published.isError, JSON.stringify(published));
+  const due: number[] = [];
+  for (let i = 1; i <= 6; i++) {
+    const row = await settle(i, i === 2 ? { status: "rejected", valid: false } : {});
+    assert.equal(row.policy.adapt_every, 3, `unit ${i}`);
+    assert.equal(row.policy.adapt_on_failure, false, `unit ${i}`);
+    if (row.adapt_due) due.push(i);
+  }
+  assert.deepEqual(due, [3, 6]);
+});
+
+test("replayTrace loads QuickJS lazily and surfaces loader failures without crashing", async () => {
+  const { replayTrace } = await import("../packages/cognitive-harness/src/kernel/historical_trace_replay.ts");
+  await assert.rejects(
+    () => replayTrace([{ ref: 1, facts: { score: 1 } }], "r => r.score === 1", 500, async () => {
+      throw new Error("Cannot find module 'quickjs-emscripten'");
+    }),
+    /quickjs-emscripten/,
+  );
+});
+
 test("explicit requests coexist with the periodic floor and respect the cap and terminal receipt", async t => {
   const { settle } = frontier(t, { periodic_every_n: 3, max_adapt_reviews: 2 });
   assert.equal((await settle(1)).adapt_due, false);

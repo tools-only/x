@@ -812,8 +812,13 @@ export function installFrontierPi(pi: ExtensionAPI, config: FrontierPiConfig): v
         const sha256 = createHash("sha256").update(Buffer.from(read.code, "utf8")).digest("hex");
         const action: Record<string, unknown> = { path: requested, code: read.code, sha256,
           ...(typeof args?.decision === "string" ? { decision: args.decision } : {}) };
-        const prepared: PiSubmissionPrepResult = { ok: true, action, artifactSha256: sha256, preflightArgs: { code: read.code },
-          allowRetest: args?.allow_retest === true ? true : undefined };
+        const prepared: PiSubmissionPrepResult = {
+          ok: true,
+          action,
+          artifactSha256: sha256,
+          preflightArgs: { code: read.code, sha256, target_sha256: sha256 },
+          allowRetest: args?.allow_retest === true ? true : undefined,
+        };
         return prepared;
       },
     },
