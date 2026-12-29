@@ -105,10 +105,10 @@ test("a checker run does not erase the digest observation from the same unit", a
   for (const [name, role, returns] of [
     ["seen_digest", "digest", "{'seen': True}"],
     ["other_digest", "digest", "{'other': True}"],
-    // The publish gate demands a boolean `ok` from a checker while runRole validates a boolean
-    // `done`, so a checker written to either contract alone is rejected by the other (see §4.3 of the
-    // architecture review). Returning both keeps this test about observation delivery.
-    ["done_check", "checker", "{'ok': True, 'done': False}"],
+    // The documented checker contract, published through the real Frontier gate (pi_extension wires
+    // validateCandidate to it). It needed `{'ok': True, 'done': False}` until the gate was split by
+    // role: `ok` alone passed publication and then failed runRole, `done` alone was refused outright.
+    ["done_check", "checker", "{'done': False}"],
   ] as const) {
     const published = await publish(name, role, `def ${name}(args):\n    return ${returns}`);
     assert.ok(!published.isError, `${name} (${role}): ${JSON.stringify(published)}`);
