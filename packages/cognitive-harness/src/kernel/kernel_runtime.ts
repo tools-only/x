@@ -777,7 +777,10 @@ export function createSelfEvolutionSystem(options: {
       const settled = log.list().find(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId);
       if (settled) return settled.payload as unknown as typeof outcome;
       activate();
-      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; interventions: number; changed_action: boolean }>();
+      // The declared shape predates the split of the merged counter into reads/invocations: the facts
+      // built below already carry both and trial settlement reads them back, so omitting them here made
+      // the compiler contradict the code at four sites without changing what runs.
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; interventions: number; changed_action: boolean }>();
       const proposalRequestId = outcome.domainFacts?.proposalRequestId;
       const precheckRequestId = outcome.domainFacts?.precheckRequestId;
       const sourceEvents = log.list().filter(event => event.actor !== "review" && (
