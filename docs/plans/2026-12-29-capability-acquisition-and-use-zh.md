@@ -239,9 +239,26 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 
 最后一条是**下游后果**：trial 判决依赖 intervention 计数，计数恒 0 → 证据不足 → 永远 `inconclusive`，**本地 trial 无法晋升**。
 
-**方向明确且无意图冲突**：这些测试编码的是契约，是实现漂移了——实现后来新增了 `reads` / `invocations` 两个计数器（期望对象里没有这两个键），却同时停止为普通使用递增 `interventions`。按 §3 的阶梯，`invocations` 属 Invocation 层、`interventions` 应为"Agent 自主选择使用"（即非 automatic 的成功使用，机械可判定），`changed_action` 才是 Consumption 层。
+#### 更正（同日，实现中两次证伪自己的诊断）★
 
-**与 G-V1 的处境不同**：那次是我要把代码推离测试所述意图，这次是把代码推回测试所述契约，故不需要额外决策。实现与变异验证放在下一轮（它影响 trial 判决，值得单独一轮做干净）。
+**先前写的"测试编码契约、实现漂移"是错的。** 实测驳回了两版诊断：
+
+- 试把 `interventions` 重定义为"非 automatic 的成功调用"：修好 1 条失败、弄坏 1 条原本通过的（`digest and memory verification` 的 `interventions` 由 2 变 4，sensor 路径重复计数），净零。已回退。
+- 继续查发现四条失败的期望对象里**根本没有 `reads` / `invocations` 两个键**，而实际值里有。所以 `interventions` 原是**合并计数器**（read 与 invocation 都算），后被拆成三个，**是测试陈旧而非实现漂移**。
+
+**真正的结构：存在两套并行的归因系统，而门控 trial 晋升的是贫乏的那一套。** ★
+
+| | 系统 A · `componentAttribution()`（`kernel_runtime.ts:453-618`） | 系统 B · `close()` 里的 `components` map（`:780-819`） |
+|---|---|---|
+| 词表 | `reads` / `invocations` / `invocations_manual` / `invocations_automatic` / `interventions` / `action_producing` | `shown` / `reads` / `invocations` / `interventions` / `changed_action` |
+| 消费者 | **ADAPT dossier**（`host_pi_compact_dossier.ts:117,143,177,198`） | **trial 判决与晋升**（`:823-847`） |
+| 状态 | 已是 §3 的四层阶梯 | 类型声明停留在拆分前（缺 `reads`/`invocations`，正是那 2 个既存 tsc 错误）；`interventions` 在手动路径上无生产者 |
+
+由此一并解释：trial 永远 `inconclusive`、两个既存 tsc 错误、四条陈旧测试，以及一个更要紧的事实——**宿主给 Agent 看的归因比它自己用来判决晋升的归因更丰富。**
+
+**§3 "Consumption 缺口"需限定**：`action_producing` 在系统 A 中已存在并被填充（`host_pi.ts:1702`、`arc_layered_components.ts:386`），缺口只在系统 B，即判决路径。
+
+**待决（G-ATTR）**：两套词表哪一套作为结算与判决的真值源。(a) 让 trial 判决改用系统 A 的词表，系统 B 收敛为它的投影，并同步更新四条陈旧测试；(b) 把系统 A 的字段补进系统 B，两套各自保留；(c) 维持现状并承认 trial 晋升在当前实现下不可达。**倾向 (a)**，但它改变晋升判据，须你定。
 
 ### 2.4 P-6 · 声明预期改善的代价是失去即时应用 ★
 
@@ -518,6 +535,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
   **这不是期望写错，是对实验臂语义的分歧。** 解除门控会重新定义一个正在被测量、且已产出过数据的臂，故实现已回退（改动与红控均已验证可行：解除门控后 handoff 如期进入提示词，回退前测试在旧码上失败）。
 
   候选：(a) 认定 handoff 为基础设施，解除门控并改写三处断言，同时声明此前各臂数据在该维度不可比；(b) 维持门控，承认模型 I 下 ADAPT 结论无投递通道，并在形态 B 的解释中如实记载这是设计选择而非缺陷；(c) 新增一个"基础设施开"的对照臂，不动既有臂。**倾向 (a)**，但须你定。
+- **G-ATTR · 结算与判决以哪一套归因词表为真值源**（§2.3，2026-12-30 实现时发现）。系统 A 已是四层阶梯并喂给 dossier，系统 B 贫乏却门控 trial 晋升。三候选见 §2.3，**倾向 (a)**。**阻塞切片 0-2 与 5 条既存失败的清理。**
 - **G-P6 · 即时应用的实现方式**。(a) 谓词组件也立即 live，窗口从下一单元起算；(b) 保留 `pending`，允许创造单元内显式试用一次且不计入窗口；(c) 等新抽象。**倾向 (b)**。阻塞切片 0-1。
 - **G-H · 呈现与判据是否脱钩**（§4）。运行前须定。
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
