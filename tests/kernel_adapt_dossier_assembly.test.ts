@@ -31,7 +31,8 @@ function host(t: TestContext, overrides: Partial<PiHostOptions> = {}) {
   const append = (event: object) => appendFileSync(join(root, "public-events.jsonl"), JSON.stringify(event) + "\n");
 
   // Reaches an ADAPT boundary the same way the existing codeact dossier test does.
-  async function reviewOnce() {
+  // `script` replies per round; the default finishes immediately in one round.
+  async function reviewOnce(script?: (round: number) => Array<Record<string, unknown>>) {
     append({ sequence: 1, type: "input", task: { target: "x.py" } });
     await commands.get("_cognitive_sync").handler("1");
     const action = await tools.get("submit_candidate").execute("a1", { action: { answer: "a" } });
@@ -41,13 +42,14 @@ function host(t: TestContext, overrides: Partial<PiHostOptions> = {}) {
     await commands.get("_cognitive_sync").handler("2");
     assert.equal(JSON.parse(readFileSync(join(root, "sync-2.json"), "utf8")).adapt_due, true);
 
+    const finish = [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }];
     let delivered = "";
+    let round = 0;
     await commands.get("_cognitive_adapt").handler("", { model: { id: "fixture", provider: "fixture" }, modelRegistry: {
       streamSimple: (_model: any, request: any) => {
-        delivered = request.messages?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content ?? "";
-        return { result: async () => ({ stopReason: "toolUse", usage: {}, content: [
-          { type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } },
-        ] }) };
+        if (++round === 1) delivered = request.messages?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content ?? "";
+        const content = script?.(round) ?? finish;
+        return { result: async () => ({ stopReason: "toolUse", usage: {}, content }) };
       },
     } });
     assert.ok(delivered.length > 0, "the review must have received a dossier");
@@ -88,6 +90,36 @@ test("the compact ADAPT dossier reports its delivered size and accounts for it s
   assert.equal(record?.actor, "adapt", "the dossier is built before evolutionController is set, so the actor must be explicit");
   assert.equal(record?.boundary_sequence, 2);
   assertAccountsForEverySection(record, delivered);
+});
+
+// The dossier is capped at 12000 chars, so it cannot be where a 737k-token review goes. What is
+// uncapped is the review conversation: every tool result stays in `messages` and is resent on every
+// later round. Without the resent size per round, and without the pass a round belongs to, the cost
+// of a review cannot be attributed to anything -- which is the measurement failure mode B needs.
+test("ADAPT usage is attributable to a pass and reports the context resent on each round", async t => {
+  const { rows, reviewOnce } = host(t);
+  await reviewOnce(round => round === 1
+    ? [{ type: "toolCall", id: "r1", name: "read_process_evidence", arguments: { source: "process", limit: 5 } }]
+    : [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }]);
+
+  const usage = rows("process-evidence.jsonl").filter((event: any) => event.type === "usage" && event.actor === "adapt" && event.round);
+  assert.equal(usage.length, 2, `expected one usage record per round, got ${JSON.stringify(usage.map((u: any) => u.round))}`);
+  for (const record of usage) {
+    assert.equal(record.pass, 1, `usage must name its pass: ${JSON.stringify(record)}`);
+    assert.ok(typeof record.reflect_track === "string" && record.reflect_track,
+      `usage must name its track, otherwise rounds from different passes are indistinguishable: ${JSON.stringify(record)}`);
+    assert.ok(Number.isInteger(record.prompt_chars) && record.prompt_chars > 0,
+      `usage must report the context actually resent, got ${record.prompt_chars}`);
+  }
+  // The whole point: round 2 carries round 1's tool result as well, so the resent context grows.
+  assert.ok(usage[1].prompt_chars > usage[0].prompt_chars,
+    `the resent context must be observed growing across rounds: ${usage.map((u: any) => u.prompt_chars).join(" -> ")}`);
+
+  // A tool result is counted at full size, not at the 300-char preview the trace keeps.
+  const toolRecord = rows("process-evidence.jsonl").find((event: any) => event.type === "tool" && event.actor === "adapt");
+  assert.ok(toolRecord, "expected an adapt tool record");
+  assert.ok(Number.isInteger(toolRecord.result_chars) && toolRecord.result_chars > 0,
+    `tool records must size their result, got ${JSON.stringify(toolRecord.result_chars)}`);
 });
 
 test("the legacy ADAPT dossier is measured on the same terms", async t => {

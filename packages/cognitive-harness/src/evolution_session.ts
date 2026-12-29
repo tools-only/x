@@ -106,6 +106,10 @@ export async function runEvolutionSession(options: {
   let nextExperiment: PinnedExperimentInput | undefined;
   try {
     for (let round = 1; options.maxRounds === 0 || spent < options.maxRounds; round++) {
+      // Every tool result stays in `messages` and is resent on every later round, so the cost of a
+      // review grows with what earlier rounds pulled in. Recording the size actually sent is the only
+      // way to attribute that cost; the dossier is capped and cannot account for it.
+      let promptChars = 0;
       const reply: any = await deadline.run(() => {
         const request = {
         systemPrompt: options.systemPrompt,
@@ -124,12 +128,14 @@ export async function runEvolutionSession(options: {
             })) }),
         }],
         };
+        promptChars = options.systemPrompt.length + JSON.stringify(messages).length;
         options.captureRequest?.(JSON.parse(JSON.stringify({ round, model: options.model.id,
           provider: options.model.provider, reasoning: options.thinking ?? null, request })));
         return options.modelRegistry.streamSimple(options.model, request,
           { signal: controller.signal, ...(options.thinking ? { reasoning: options.thinking } : {}) }).result();
       });
-      options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason });
+      options.record({ type: "usage", round, model: options.model.id, provider: options.model.provider, usage: reply.usage ?? {}, stop_reason: reply.stopReason,
+        prompt_chars: promptChars, messages_count: messages.length });
       if (controller.signal.aborted || reply.stopReason === "error" || reply.stopReason === "aborted") {
         terminationReason = deadline.terminationReason ?? (reply.stopReason === "aborted" ? "abort" : "error");
         throw new Error(reply.errorMessage ?? `ADAPT ${terminationReason}`);
@@ -206,6 +212,8 @@ export async function runEvolutionSession(options: {
         options.record({ type: "tool", round, name: call.name, arguments: call.arguments ?? {},
           ...(call.name === "read_process_evidence" ? {} : { result, preview: result.content[0]?.text?.slice(0, 300) }),
           ...(result.format_error ? { format_error: true } : {}),
+          // Full size, not the preview: this is what joins `messages` and is resent every later round.
+          result_chars: JSON.stringify(result.content ?? []).length,
           ok: !result.isError });
         messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError: Boolean(result.isError), timestamp: Date.now() });
       }

@@ -3569,7 +3569,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               ...captured,
             }) + "\n", { flag: "a", mode: 0o600 });
           },
-          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: passMaxRounds, signal: evolutionController.signal, record });
+          systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: passMaxRounds, signal: evolutionController.signal,
+          // Rounds restart at 1 in every pass, so without the pass a dual-track review's records
+          // cannot be told apart and its cost cannot be attributed to a track.
+          record: item => record({ ...item, pass: passIndex, reflect_track: passTrack }) });
       } finally { evolutionController = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
