@@ -89,7 +89,7 @@ def _sensitive_bwrap_mask_paths(
 
 #: Defaults per docs/plans/2026-12-16-frontier-cognitive-pi-route-a.md (Phase 3).
 DEFAULTS: dict[str, Any] = {
-    "evolution_arm": "full",
+    "evolution_arm": "pure_meta",
     "review_mode": "unified",
     "max_turns_per_iteration": 25,
     "isolation_mode": "auto",
@@ -103,8 +103,10 @@ DEFAULTS: dict[str, Any] = {
     "max_consecutive_duplicates": 2,
     "max_identical_tool_repeats": 4,
     "plateau_switch_after": 0,
-    "max_keep_draft_without_improvement": 3,
+    "max_keep_draft_without_improvement": 0,
     "emit_derived_ledger_views": False,
+    "starter_pack": None,
+    "auto_bind": None,
     "allow_agent_stop": False,
     "no_progress_stop_rounds": 0,
     "max_wall_seconds": None,
@@ -128,11 +130,18 @@ DEFAULTS: dict[str, Any] = {
     "bash_timeout_seconds": 120,
     "max_bash_timeout_seconds": 300,
     "enable_async_jobs": True,
+    "job_execution_facts": False,
+    "historical_trace_replay": False,
     "max_concurrent_jobs": 2,
     "max_job_wall_seconds": 600,
     "max_job_wait_seconds": 60,
     "block_long_sleep_seconds": 60,
 }
+
+
+def _default_starter_pack(arm: str) -> bool:
+    return arm not in {"pure_meta", "static_matched", "pure_reason", "fixed"}
+
 
 EVOLUTION_ARMS: dict[str, list[str]] = {
     "fixed": [],
@@ -145,6 +154,7 @@ EVOLUTION_ARMS: dict[str, list[str]] = {
     "periodic_adaptation": ["L1", "L2", "L3", "L4", "L5"],
     "rolling_summary": ["L1", "L2", "L3", "L4", "L5"],
     "unified_no_policy": ["L1", "L2", "L3", "L4", "L5"],
+    "pure_meta": ["L1", "L2", "L3", "L4", "L5"],
     "mwle_frozen": ["L1", "L2", "L3", "L4", "L5"],
     "no_consistency": ["L1", "L2", "L3", "L4", "L5"],
     "full": ["L1", "L2", "L3", "L4", "L5"],
@@ -1206,6 +1216,10 @@ class CognitivePiAlgorithm(Algorithm):
         )
         if eval_python:
             env["FRONTIER_EVAL_PYTHON"] = str(eval_python)
+        raw_sp = self.cfg.algorithm.get("starter_pack")
+        arm_name = str(self.cfg.algorithm.get("evolution_arm") or DEFAULTS["evolution_arm"])
+        starter_pack_enabled = _default_starter_pack(arm_name) if raw_sp is None else bool(raw_sp)
+        env["HARNESS_STARTER_PACK"] = "1" if starter_pack_enabled else "0"
         return env
 
     @staticmethod
@@ -1968,7 +1982,8 @@ class CognitivePiAlgorithm(Algorithm):
                      frontier_root: str | None = None,
                      codemode_active: bool = False,
                      history_rows: list[dict[str, Any]] | None = None,
-                     last_overwritten_draft: str | None = None) -> str:
+                     last_overwritten_draft: str | None = None,
+                     starter_pack: bool | None = None) -> str:
         status = tracker.status()
         best = status.get("best_score")
         last_score = (history_row or {}).get("relative_score", (history_row or {}).get("score"))
@@ -2004,7 +2019,17 @@ class CognitivePiAlgorithm(Algorithm):
             if codemode_active else
             "Batch related checks/benchmarks in one script."
         )
-        facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.log_experiment(...), ctx.cache_put/get/list(...), ctx.task_state(), ctx.proposals(), ctx.note_need(summary, scope='engineering')")
+        cfg_alg = getattr(getattr(self, "cfg", None), "algorithm", None) or {}
+        if starter_pack is not None:
+            sp_enabled = bool(starter_pack)
+        elif cfg_alg.get("starter_pack") is not None:
+            sp_enabled = bool(cfg_alg.get("starter_pack"))
+        else:
+            sp_enabled = _default_starter_pack(str(cfg_alg.get("evolution_arm") or DEFAULTS["evolution_arm"]))
+        if sp_enabled:
+            facts.append("codeact=ctx.solutions(), ctx.diff_solutions(a,b), ctx.extract_symbol(ref,name), ctx.run_bench(...), ctx.profile(...), ctx.log_experiment(...), ctx.cache_put/get/list(...), ctx.task_state(), ctx.proposals(), ctx.note_need(summary, scope='engineering')")
+        else:
+            facts.append("codeact=ctx.state(), ctx.official_ledger(), ctx.local_ledger(), ctx.run_health(), ctx.solutions(), ctx.read_solution(), ctx.cache_put/get/list(...)")
         eval_summary = self._compact_eval_summary(history_row)
         ledger_lines = self._format_official_ledger(history_rows, limit=3)
         parts = [
@@ -2047,9 +2072,14 @@ class CognitivePiAlgorithm(Algorithm):
                     pb_chars += len(piece)
                 compact_prev["public_breakdown"] = pb_compact
             parts.append("Previous official evaluation: " + json.dumps(compact_prev, ensure_ascii=False, default=str)[:1050])
+        codeact_hint = (
+            "CodeAct state: `import harness_ctx as ctx` (raw ledger/storage: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.log_experiment(...)`, `ctx.solutions()`, `ctx.run_bench(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to record an unmet need. "
+            if sp_enabled else
+            "CodeAct state: `import harness_ctx as ctx` (raw objective data/storage primitives: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.run_health()`, `ctx.solutions()`, `ctx.read_solution()`, `ctx.cache_put/get/list(...)`). "
+        )
         parts.append(
             f"Target: {target_name} | ./task_files/: {staged_desc} | Best: ./.archive/best{Path(target_name).suffix}. {access_line}\n"
-            "CodeAct state: `import harness_ctx as ctx` (raw ledger/storage: `ctx.state()`, `ctx.official_ledger()`, `ctx.local_ledger()`, `ctx.log_experiment(...)`, `ctx.solutions()`, `ctx.run_bench(...)`, `ctx.task_state()`, `ctx.proposals(active_only=True)`, `ctx.cache_put/get(...)`); call `ctx.note_need(summary, scope='engineering')` to record an unmet need. "
+            f"{codeact_hint}"
             "Env: FRONTIER_TARGET_FILE, FRONTIER_TARGET_SHA, FRONTIER_EVAL_PYTHON, FRONTIER_STATE_FILE (`json.load` for full history/metrics), FRONTIER_LAST_EVAL_JSON (`json.loads` for latest official evaluation metrics). "
             f"{batch_hint} call submit_candidate once before budget runs out."
         )
@@ -2124,6 +2154,8 @@ class CognitivePiAlgorithm(Algorithm):
             "bash_timeout_seconds": bash_timeout_s,
             "max_bash_timeout_seconds": max_bash_timeout_s,
             "enable_async_jobs": bool(options.get("enable_async_jobs", True)),
+            "job_execution_facts": bool(options.get("job_execution_facts", False)),
+            "historical_trace_replay": bool(options.get("historical_trace_replay", False)),
             "max_concurrent_jobs": int(options.get("max_concurrent_jobs", 2)),
             "max_job_wall_seconds": int(options.get("max_job_wall_seconds", 600)),
             "max_job_wait_seconds": int(options.get("max_job_wait_seconds", 60)),
@@ -2135,11 +2167,12 @@ class CognitivePiAlgorithm(Algorithm):
             "allowed_evolution_layers": EVOLUTION_ARMS[arm],
             **({"allowed_carriers": allowed_carriers} if allowed_carriers is not None else {}),
             **({"allow_component_publication": False} if arm in {"static_matched", "pure_reason"} else {}),
-            **({"auto_bind": False} if arm in {"fixed", "pure_reason", "static_matched", "no_auto_binding"} else {}),
+            **({"auto_bind": bool(options["auto_bind"])} if options.get("auto_bind") is not None else ({"auto_bind": False} if arm in {"fixed", "pure_reason", "static_matched", "no_auto_binding"} else {})),
             **({"continuity_mode": "rolling_summary"} if arm == "rolling_summary" else {}),
             "continuity_max_chars": int(options.get("continuity_max_chars") or 8192),
             **({"consistency_mode": str(options["consistency_mode"])} if options.get("consistency_mode") else ({"consistency_mode": "legacy_unverified"} if arm == "no_consistency" else {})),
-            **({"evolution_policy_mode": str(options["evolution_policy_mode"])} if options.get("evolution_policy_mode") else ({"evolution_policy_mode": "none"} if arm in {"unified_no_policy", "pure_reason", "static_matched", "fixed"} else {})),
+            **({"evolution_policy_mode": str(options["evolution_policy_mode"])} if options.get("evolution_policy_mode") else ({"evolution_policy_mode": "none"} if arm in {"unified_no_policy", "pure_meta", "pure_reason", "static_matched", "fixed"} else {})),
+            "starter_pack": _default_starter_pack(arm) if options.get("starter_pack") is None else bool(options.get("starter_pack")),
             **({"policy_eta": float(options["policy_eta"])} if options.get("policy_eta") is not None else ({"policy_eta": 0.0} if arm == "mwle_frozen" else {})),
             "enforce_escalation_guard": bool(options.get("enforce_escalation_guard", False)),
             **({"fail_fast_on_error": bool(options["fail_fast_on_error"])} if options.get("fail_fast_on_error") is not None else {}),
@@ -2148,7 +2181,7 @@ class CognitivePiAlgorithm(Algorithm):
             "max_units": int(iterations),
             **({"periodic_every_n": int(options["periodic_every_n"])} if options.get("periodic_every_n") is not None else ({"periodic_every_n": 4} if arm == "periodic_adaptation" else {})),
             **({"max_adapt_reviews": int(options["max_adapt_reviews"])} if options.get("max_adapt_reviews") is not None else {}),
-            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill")) if self.cfg.algorithm.get("seed_method_skill") is not None else arm not in {"fixed", "pure_reason", "static_matched", "l1_l3"},
+            "seed_method_skill": bool(self.cfg.algorithm.get("seed_method_skill")) if self.cfg.algorithm.get("seed_method_skill") is not None else ((_default_starter_pack(arm) if options.get("starter_pack") is None else bool(options.get("starter_pack"))) and arm not in {"fixed", "pure_reason", "l1_l3"}),
             "reasoning_projection": bool(self.cfg.algorithm.get("reasoning_projection", False)),
             "enforce_usage_for_revise": str(self.cfg.algorithm.get("enforce_usage_for_revise", "off")),
             "allow_agent_stop": bool(options["allow_agent_stop"]),
@@ -2357,6 +2390,13 @@ class CognitivePiAlgorithm(Algorithm):
         initial_copy.write_text(workspace_target.read_text(encoding="utf-8"), encoding="utf-8")
 
         options = {key: self._option(key) for key in DEFAULTS}
+        if str(options["evolution_arm"]) == "pure_meta":
+            if "starter_pack" not in self.cfg.algorithm:
+                options["starter_pack"] = False
+            if "max_keep_draft_without_improvement" not in self.cfg.algorithm:
+                options["max_keep_draft_without_improvement"] = 0
+        if options["starter_pack"] is None:
+            options["starter_pack"] = _default_starter_pack(str(options["evolution_arm"]))
         iterations = max(1, int(self.cfg.algorithm.get("iterations") or 3))
         configured_wall = self.cfg.algorithm.get("max_wall_seconds", DEFAULTS["max_wall_seconds"])
         wall_limit = math.inf if configured_wall is None else float(configured_wall)
@@ -2419,6 +2459,7 @@ class CognitivePiAlgorithm(Algorithm):
         proxy = StreamingBudgetProxy(
             upstream_base=str(self.cfg.llm.api_base), api_key=str(self.cfg.llm.api_key),
             max_model_calls=call_limit,
+            max_upstream_attempts=call_limit,
             deadline=(started + wall_limit) if math.isfinite(wall_limit) else None,
             timeout=llm_timeout,
             max_retries=int(options["proxy_max_retries"]),
@@ -2457,7 +2498,7 @@ class CognitivePiAlgorithm(Algorithm):
                     history_row=history_row, options=options, history_rows=rows,
                     iteration=iteration, iterations=iterations, staged_files=staged_files,
                     codemode_active=codemode_active,
-                    remaining_model_calls=(max(0, call_limit - int(getattr(proxy, "calls", 0))) if call_limit > 0 else None),
+                    remaining_model_calls=(max(0, call_limit - int(getattr(proxy, "upstream_attempts", getattr(proxy, "calls", 0)))) if call_limit > 0 else None),
                     remaining_wall_s=(max(0.0, wall_limit - (time.monotonic() - started))
                                       if math.isfinite(wall_limit) else None),
                     last_overwritten_draft=last_overwritten_draft,
@@ -2694,7 +2735,7 @@ class CognitivePiAlgorithm(Algorithm):
                 if math.isfinite(wall_limit) and wall_limit > 120.0 and wall_remaining <= WALL_SETTLE_GRACE_S:
                     tracker.finish("wall_time_exhausted", "reserved settle grace window", completed=True)
                     break
-                if wall_remaining <= 0 or int(getattr(proxy, "calls", 0)) >= effective_call_limit:
+                if wall_remaining <= 0 or int(getattr(proxy, "upstream_attempts", getattr(proxy, "calls", 0))) >= effective_call_limit:
                     break
                 if tracker.stop_reason:
                     break
@@ -2776,7 +2817,8 @@ class CognitivePiAlgorithm(Algorithm):
                                            self._last_eval_row(history_rows), iteration, iterations,
                                            staged_files=staged_files, codemode_active=codemode_active,
                                            history_rows=history_rows,
-                                           last_overwritten_draft=last_overwritten_draft)
+                                           last_overwritten_draft=last_overwritten_draft,
+                                           starter_pack=bool(options["starter_pack"]))
                 action: dict[str, Any] | None = None
                 action_id: str | None = None
                 early_stop: dict[str, Any] | None = None
@@ -2795,7 +2837,7 @@ class CognitivePiAlgorithm(Algorithm):
                     if (
                         action is None
                         and early_stop is None
-                        and int(getattr(proxy, "calls", 0)) < effective_call_limit
+                        and int(getattr(proxy, "upstream_attempts", getattr(proxy, "calls", 0))) < effective_call_limit
                         and not bool(getattr(proxy, "circuit_open", False))
                     ):
                         turn_stop, _, _ = _last_assistant_stop(turn_events)
@@ -2832,7 +2874,7 @@ class CognitivePiAlgorithm(Algorithm):
                         )
                         action, action_id, early_stop = _extract_rpc_outcome(retry_events)
                         retry_stop, _, _ = _last_assistant_stop(retry_events)
-                        if action is None and early_stop is None and retry_stop == "length" and int(getattr(proxy, "calls", 0)) < effective_call_limit:
+                        if action is None and early_stop is None and retry_stop == "length" and int(getattr(proxy, "upstream_attempts", getattr(proxy, "calls", 0))) < effective_call_limit:
                             if bool(options["lock_reasoning_effort"]):
                                 tracker.run_meta["thinking_lock_preserved"] = int(tracker.run_meta.get("thinking_lock_preserved", 0)) + 1
                                 thinking_lowered = False

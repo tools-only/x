@@ -141,6 +141,10 @@ _RETRYABLE_UPSTREAM_STATUSES = frozenset({502, 503, 504})
 _MAX_LATENCY_SAMPLES = 500
 
 
+class _AttemptBudgetExhausted(Exception):
+    pass
+
+
 class StreamingBudgetProxy:
     """Local OpenAI-compatible proxy that enforces model-call and wall-clock budgets.
 
@@ -155,6 +159,7 @@ class StreamingBudgetProxy:
         api_key: str,
         *,
         max_model_calls: int = 0,
+        max_upstream_attempts: int = 0,
         deadline: float | None = None,
         host: str = "127.0.0.1",
         timeout: float = 120.0,
@@ -187,6 +192,8 @@ class StreamingBudgetProxy:
 
         self._lock = threading.Lock()
         self.calls = 0
+        self.max_upstream_attempts = max(0, int(max_upstream_attempts))
+        self.upstream_attempts = 0
         self.reserved = 0
         self.rejected = 0
         self.refunded_calls = 0
@@ -286,6 +293,19 @@ class StreamingBudgetProxy:
         with self._lock:
             self.reserved = max(0, self.reserved - 1)
 
+    def _reserve_upstream_attempt(self) -> None:
+        with self._lock:
+            if time.monotonic() >= self.deadline:
+                reason = "wall_clock_budget_exhausted"
+            elif self.max_upstream_attempts and self.upstream_attempts >= self.max_upstream_attempts:
+                reason = "upstream_attempt_budget_exhausted"
+            else:
+                self.upstream_attempts += 1
+                return
+            self.rejected += 1
+            self.last_reject_reason = reason
+            raise _AttemptBudgetExhausted(reason)
+
     def _refund_call(self) -> None:
         with self._lock:
             self.calls = max(0, self.calls - 1)
@@ -341,6 +361,8 @@ class StreamingBudgetProxy:
         with self._lock:
             return {
                 "calls": self.calls,
+                "upstream_attempts": self.upstream_attempts,
+                "max_upstream_attempts": self.max_upstream_attempts,
                 "rejected": self.rejected,
                 "refunded_calls": self.refunded_calls,
                 "upstream_errors": self.upstream_errors,
@@ -365,6 +387,7 @@ class StreamingBudgetProxy:
 
     def _open_upstream(self, method: str, path: str, headers: Mapping[str, str],
                        body: bytes, *, max_wait: float | None = None) -> http.client.HTTPConnection:
+        self._reserve_upstream_attempt()
         parsed = urlsplit(self.upstream_base)
         connection_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         remaining = self._remaining_seconds()
@@ -512,6 +535,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             else:
                 proxy.non_stream_requests += 1
                 self._handle_non_streaming(method, body)
+        except _AttemptBudgetExhausted as error:
+            proxy._refund_call()
+            try:
+                self._send_json(429, _error_body(str(error), "rate_limit_exceeded", 429))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -1423,7 +1452,7 @@ class FrontierEvalTracker:
         calibration_mode: bool = False,
         initial_artifact: Path | str | None = None,
         model: str | None = None,
-        evolution_arm: str = "full",
+        evolution_arm: str = "pure_meta",
         iterations: int | None = None,
         run_meta: Mapping[str, Any] | None = None,
     ) -> None:

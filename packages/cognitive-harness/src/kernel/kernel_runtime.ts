@@ -18,7 +18,7 @@ import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_
 import type { TaskPythonRuntime } from "../pi_task_python.ts";
 import type { DomainAdapter } from "./domain_adapter.ts";
 import type { HostPort } from "./host_port.ts";
-import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunSample } from "./dry_run_verifier.ts";
+import { dryRunPolicyCandidate, dryRunToolCandidate, dryRunWorkflowCandidate, extractHistoricalSamples, type DryRunReport, type DryRunSample } from "./dry_run_verifier.ts";
 import { ControlPlane, type ControlBudgets } from "./control_plane.ts";
 import { matchesWhen, projectWorldState, type WorldStateCheck, type WorldStateSnapshot } from "./world_state.ts";
 import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, compileWorkflow, executeWorkflow, type WorkflowHandlers, type WorkflowSnapshot } from "./workflow_runtime.ts";
@@ -73,7 +73,7 @@ export function normalizeCheckVerdict(value: unknown): CheckVerdict {
 }
 export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
-  reads: number; invocations: number; action_producing: number;
+  reads: number; invocations: number; invocations_manual: number; invocations_automatic: number; interventions: number; action_producing: number;
   outcomes_after: number; valid_after: number; baseline_score: number | null; score_first: number | null;
   score_last: number | null; score_delta: number | null;
   best_before: number | null; best_after: number | null; best_delta: number | null;
@@ -160,6 +160,7 @@ export function createSelfEvolutionSystem(options: {
     return { uses, shown, currentUses, currentShown, automaticUses, currentAutomaticUses };
   };
   const control = new ControlPlane({ budgets: options.controlBudgets, log });
+  const dryRunReports = new Map<string, DryRunReport>();
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
     componentUsage,
@@ -167,19 +168,28 @@ export function createSelfEvolutionSystem(options: {
     objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
       || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),
     validate: async candidate => {
+      const reportKey = `${candidate.kind}/${candidate.name}`;
+      dryRunReports.delete(reportKey);
       const adapterCheck = await options.adapter.validateCandidate?.(candidate, log);
       if (adapterCheck && !adapterCheck.ok) return adapterCheck;
       if (options.dryRun?.enabled) {
         if (candidate.kind === "tool" && options.runTool) {
+          const resolveArtifact = options.adapter.resolveArtifact
+            ? (hash: string) => options.adapter.resolveArtifact!(hash)
+            : undefined;
           const report = await dryRunToolCandidate({
             candidate,
             log,
             runTool: options.runTool,
             buildArgs: options.dryRun.buildToolArgs,
+            resolveArtifact,
           });
+          dryRunReports.set(reportKey, report);
           if (!report.ok) return { ok: false, reason: report.reason };
-          const historical = extractHistoricalSamples(log);
-          if (report.samplesTested > 0 && historical.positives.length > 0 && historical.negatives.length > 0)
+          const historical = extractHistoricalSamples(log, 2, { resolveArtifact });
+          if (report.samplesTested > 0 && (report.caughtFailures ?? 0) > 0
+            && report.falsePositives === 0 && report.missedFailures === 0
+            && historical.positives.length > 0 && historical.negatives.length > 0)
             return { ok: true, dryRunProof: { outcome: "supported" as const,
               evidenceRefs: [...historical.positives, ...historical.negatives].map(sample => sample.sourceRef!),
               witness: `initial dry-run discriminated ${report.samplesTested} historical samples` } };
@@ -188,6 +198,7 @@ export function createSelfEvolutionSystem(options: {
             candidate,
             snapshot: buildWorkflowSnapshot(),
           });
+          dryRunReports.set(reportKey, report);
           if (!report.ok) return { ok: false, reason: report.reason };
         } else if (candidate.kind === "orchestration" && isExecutablePolicy(candidate.body)) {
           const report = await dryRunPolicyCandidate({
@@ -198,6 +209,7 @@ export function createSelfEvolutionSystem(options: {
             tempDir: options.runDir,
             validateEffective: options.dryRun.validatePolicy,
           });
+          dryRunReports.set(reportKey, report);
           if (!report.ok) return { ok: false, reason: report.reason };
         }
       }
@@ -480,7 +492,7 @@ export function createSelfEvolutionSystem(options: {
       if (!row) {
         const win = windows.get(key);
         row = { _key: key, _hash: String(ref.hash ?? ""), ref: key, shown: 0, used_explicit: 0, used_automatic: 0,
-          reads: 0, invocations: 0, action_producing: 0,
+          reads: 0, invocations: 0, invocations_manual: 0, invocations_automatic: 0, interventions: 0, action_producing: 0,
           outcomes_after: 0, valid_after: 0, baseline_score: null, score_first: null, score_last: null, score_delta: null,
           best_before: null, best_after: null, best_delta: null, rel_best_delta: null, rel_score_delta: null,
           elapsed_ms: null, _anchorSeq: win?.startSeq, _endSeq: win?.endSeq ?? Infinity,
@@ -515,15 +527,23 @@ export function createSelfEvolutionSystem(options: {
         } else if (event.kind === "bound_use" && event.payload.ok !== false) {
           const row = rowFor(ref, event.seq, event.ts);
           row.invocations++;
-          if (event.payload.action_producing === true) row.action_producing++;
-          if (automaticUse(event.payload)) row.used_automatic++;
-          else row.used_explicit++;
+          const isAuto = automaticUse(event.payload) || event.payload.invocation_mode === "automatic";
+          if (isAuto) { row.invocations_automatic++; row.used_automatic++; }
+          else { row.invocations_manual++; row.used_explicit++; }
+          if (event.payload.intervened === true || event.payload.action_producing === true) {
+            row.interventions++;
+            row.action_producing++;
+          }
           if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
         } else if (event.kind === "receipt" && event.payload.control_consumption === true) {
           const row = rowFor(ref, event.seq, event.ts);
           row.invocations++;
+          row.invocations_automatic++;
           row.used_automatic++;
-          if (event.payload.changed_action === true) row.action_producing++;
+          if (event.payload.changed_action === true) {
+            row.interventions++;
+            row.action_producing++;
+          }
           if (typeof event.unitId === "number" && Number.isFinite(event.unitId)) row._usedUnitIds.add(event.unitId);
         }
       }
@@ -594,7 +614,8 @@ export function createSelfEvolutionSystem(options: {
         ...(row.predicate_evaluation ? { predicate_evaluation: row.predicate_evaluation } : {}),
         ...(row.provisional_comparison ? { provisional_comparison: row.provisional_comparison } : {}),
         shown: row.shown, used_explicit: row.used_explicit, used_automatic: row.used_automatic,
-        reads: row.reads, invocations: row.invocations, action_producing: row.action_producing,
+        reads: row.reads, invocations: row.invocations, invocations_manual: row.invocations_manual,
+        invocations_automatic: row.invocations_automatic, interventions: row.interventions, action_producing: row.action_producing,
         outcomes_after: row.outcomes_after, valid_after: row.valid_after,
         baseline_score: baseline, score_first: first, score_last: last,
         score_delta: scoreDelta,
@@ -607,6 +628,9 @@ export function createSelfEvolutionSystem(options: {
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate, control, facts,
     append, activate, live, componentUsage, componentAttribution,
+    lastDryRunReport(kind: Kind, name: string): DryRunReport | undefined {
+      return dryRunReports.get(`${kind}/${name}`);
+    },
     worldState(extra?: { noProgressStreak?: number }): WorldStateSnapshot {
       return projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak: extra?.noProgressStreak });
     },
@@ -648,13 +672,13 @@ export function createSelfEvolutionSystem(options: {
       append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "workflow_trial", payload: decision as unknown as Record<string, unknown> }]);
       return decision;
     },
-    async runWorkflow(entrypoint: "solveStep" | "afterSettle", opts: {
-      handlers: WorkflowHandlers; outcome?: SettleOutcome; noProgressStreak?: number; timeoutMs?: number;
+    async runWorkflow(entrypoint: "solveStep" | "beforeSubmit" | "afterSettle", opts: {
+      handlers: WorkflowHandlers; outcome?: SettleOutcome; candidate?: Record<string, unknown>; noProgressStreak?: number; timeoutMs?: number;
       signal?: AbortSignal; requestId?: string; optional?: boolean;
     }) {
       const active = system.activeWorkflow();
       const compiled = await compileWorkflow(active.body, 15000, opts.signal);
-      if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle")) {
+      if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle" || entrypoint === "beforeSubmit")) {
         return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true, source: active.component };
       }
       const snapshot = buildWorkflowSnapshot(opts.noProgressStreak);
@@ -663,6 +687,7 @@ export function createSelfEvolutionSystem(options: {
         entrypoint,
         snapshot,
         outcome: opts.outcome,
+        candidate: opts.candidate,
         handlers: opts.handlers,
         maxOps: control.getMaxWorkflowOpsPerStep(),
         timeoutMs: opts.timeoutMs,
@@ -670,7 +695,7 @@ export function createSelfEvolutionSystem(options: {
       });
       if (active.component) {
         append([{ unitId: snapshot.state.unitId, requestId: opts.requestId, actor: "system", kind: "receipt",
-          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: true, changed_action: res.ops.length > 0 } }]);
+          payload: { component: active.component, entrypoint, ops: res.ops.length, intervention: false, changed_action: false } }]);
         store.recordInvocation("orchestration", active.component.name, 0, snapshot.state.unitId, { ok: true });
       }
       return { ...res, skipped: false, source: active.component };
@@ -747,7 +772,7 @@ export function createSelfEvolutionSystem(options: {
       const result = await system.evaluatePolicy({ kind: "tools_completed", ...batch });
       if (result.reviewRounds && options.host) await options.host.callModelForReview({ context: JSON.stringify(system.diagnostics()), maxRounds: result.reviewRounds });
     },
-    close(raw: unknown) {
+    close(raw: unknown, beforeSubmitCalls: readonly string[] = []) {
       const outcome = options.adapter.closeUnit(raw);
       const settled = log.list().find(event => event.kind === "unit_outcome" && event.unitId === outcome.unitId);
       if (settled) return settled.payload as unknown as typeof outcome;
@@ -759,23 +784,36 @@ export function createSelfEvolutionSystem(options: {
         typeof proposalRequestId === "string"
           ? event.requestId === proposalRequestId || typeof precheckRequestId === "string" && event.requestId === precheckRequestId
           : event.unitId === outcome.unitId));
-      for (const event of sourceEvents) {
+      // Pi explicitly links its observed attempts within this unit. The external
+      // proposal ID remains authoritative for other request-scoped evidence.
+      const linkedCalls = new Set(beforeSubmitCalls);
+      const beforeSubmitEvents = log.list().filter(event => event.unitId === outcome.unitId
+        && event.actor === "system" && event.kind === "bound_use" && event.payload.via === "workflow_before_submit"
+        && event.requestId !== undefined && linkedCalls.has(event.requestId));
+      const seenBeforeSubmitCalls = new Set<string>();
+      for (const event of new Map([...sourceEvents, ...beforeSubmitEvents].map(event => [event.seq, event])).values()) {
         const ref = event.payload.component as Component | undefined;
         if (!ref) continue;
         const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
+        if (event.kind === "bound_use" && event.payload.via === "workflow_before_submit" && event.requestId) {
+          const callKey = `${key}:${event.requestId}`;
+          if (seenBeforeSubmitCalls.has(callKey)) continue;
+          seenBeforeSubmitCalls.add(callKey);
+        }
         const activation = log.list().find(entry => {
           const component = entry.payload.component as Component | undefined;
           return entry.kind === "activation" && component?.kind === ref.kind && component.name === ref.name
             && component.version === ref.version && component.hash === ref.hash;
         });
         if (activation && event.seq < activation.seq) continue;
-        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, interventions: 0, changed_action: false };
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, interventions: 0, changed_action: false };
         facts.shown ||= event.kind === "component_exposure";
-        if (event.kind === "component_read"
-            // An automatic role run (sensor/digest/checker) is an observation the host makes on its own,
-            // not a change the agent chose: it counts as use for attribution but not as an intervention.
-            || event.kind === "bound_use" && event.payload.ok === true && event.payload.automatic !== true
-            || event.kind === "receipt" && event.payload.intervention === true) facts.interventions++;
+        if (event.kind === "component_read") facts.reads++;
+        if (event.kind === "bound_use" && event.payload.ok === true) facts.invocations++;
+        if ((event.kind === "bound_use" && event.payload.ok === true && (event.payload.intervened === true || event.payload.action_producing === true))
+            || (event.kind === "receipt" && (event.payload.intervened === true || event.payload.intervention === true || event.payload.changed_action === true))) {
+          facts.interventions++;
+        }
         facts.changed_action ||= event.payload.changed_action === true;
         components.set(key, facts);
       }
@@ -785,6 +823,9 @@ export function createSelfEvolutionSystem(options: {
       const settledTrials = trials.recordAll(activeTrial => {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
+        const invocations = trialFacts?.invocations ?? 0;
+        const reads = trialFacts?.reads ?? 0;
+        const shown = trialFacts?.shown ?? false;
         const componentError = log.list().some(event =>
           event.unitId === outcome.unitId
           && event.kind === "bound_use"
@@ -794,6 +835,7 @@ export function createSelfEvolutionSystem(options: {
           && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
           score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
+          invocations, reads, shown,
           ...(outcome.receiptMetrics ? { receiptMetrics: outcome.receiptMetrics } : {}),
           ...(outcome.publicBreakdown ? { publicBreakdown: outcome.publicBreakdown } : {}),
           ...(outcome.noisy === true ? { noisy: true } : {}),

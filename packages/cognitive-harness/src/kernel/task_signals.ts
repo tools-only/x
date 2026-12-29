@@ -416,3 +416,37 @@ export function deriveScoreSummary(receipts: unknown[]): ScoreSummary {
     latestIsBest,
   };
 }
+
+export type ScoreProgress = {
+  previousBestScore?: number;
+  previousBestRef?: string;
+  scoreProgress?: number;
+  relativeProgress?: number;
+};
+
+/** Improvement against the best evidence available before the latest receipt.
+ * Independent of deltaVsBest, whose anchor intentionally includes the latest receipt. */
+export function deriveScoreProgress(receipts: unknown[]): ScoreProgress {
+  const latest = receipts.at(-1) as ReceiptLike | undefined;
+  const eligible = (r: ReceiptLike) => isScoredValidReceipt(r) && !isCacheHitReceipt(r) && r.infra_error !== true;
+  if (!latest || typeof latest !== "object" || !eligible(latest)) return {};
+  const direction = (r: ReceiptLike) => text(r.score_direction) ?? "max";
+  const dir = direction(latest);
+  if (dir !== "max" && dir !== "min") return {};
+  const sign = dir === "min" ? -1 : 1;
+  let previous: ReceiptLike | undefined;
+  for (const raw of receipts.slice(0, -1)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const prior = raw as ReceiptLike;
+    if (!eligible(prior) || receiptScopeKey(prior) !== receiptScopeKey(latest) || direction(prior) !== dir) continue;
+    if (!previous || sign * receiptScore(prior)! > sign * receiptScore(previous)!) previous = prior;
+  }
+  if (!previous) return {};
+  const previousBestScore = receiptScore(previous)!;
+  const scoreProgress = roundFinite(sign * (receiptScore(latest)! - previousBestScore));
+  const previousBestRef = receiptRef(previous);
+  return { previousBestScore, scoreProgress,
+    ...(previousBestRef ? { previousBestRef } : {}),
+    ...(previousBestScore !== 0 ? { relativeProgress: scoreProgress / Math.abs(previousBestScore) } : {}),
+  };
+}

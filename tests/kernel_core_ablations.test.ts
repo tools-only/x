@@ -84,8 +84,10 @@ function makeFrontierConfig(root: string, arm: FrontierPiConfig["evolution_arm"]
 }
 
 test("ablation preset normalization and aliases", () => {
-  assert.equal(normalizeAblationArm(undefined), "full");
-  assert.equal(normalizeAblationArm(""), "full");
+  assert.equal(normalizeAblationArm(undefined), "pure_meta");
+  assert.equal(normalizeAblationArm(""), "pure_meta");
+  assert.equal(normalizeAblationArm("full"), "full");
+  assert.equal(normalizeAblationArm("arm_b"), "pure_meta");
   assert.equal(normalizeAblationArm("no_evolution"), "static_matched");
   assert.equal(normalizeAblationArm("l1_l3_only"), "l1_l3");
   assert.equal(normalizeAblationArm("manual_only"), "no_auto_binding");

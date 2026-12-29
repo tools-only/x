@@ -551,6 +551,8 @@ const signalFacts = (summary: Record<string, unknown>): string[] => {
   if (summary.best_ref !== undefined) add("best_ref", summary.best_ref);
   if (summary.best_scope !== undefined) add("best_scope", summary.best_scope);
   add("delta_vs_parent", summary.last_delta_vs_parent);
+  add("previous_best", summary.previous_best_score);
+  add("score_progress", summary.score_progress);
   add("no_progress_streak", summary.no_progress_streak);
   add("small_positive_gain_streak", summary.small_positive_gain_streak);
   add("plateau", summary.plateau_active);

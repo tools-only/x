@@ -1920,6 +1920,18 @@ def cache_summary() -> dict[str, Any]:
 
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
+    if os.environ.get("HARNESS_STARTER_PACK", "0").strip() != "1":
+        return (
+            "harness_ctx (raw objective data and storage primitives):\n"
+            "  ctx.state() -> dict  # live host read-only snapshot\n"
+            "  ctx.official_ledger(limit=None) -> list[dict]  # source='official'\n"
+            "  ctx.local_ledger(limit=None, branch=None, verdict=None, lever_class=None)\n"
+            "  ctx.run_health() -> dict  # objective eval/duplicate/incomplete counters\n"
+            "  ctx.solutions(limit=None, valid_only=False) -> list[dict]  # official lineage\n"
+            "  ctx.read_solution(ref='best') -> str\n"
+            "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
+            "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(...) / ctx.cache_reuse(execution_identity, compute, ...)"
+        )
     return (
         "harness_ctx (CodeAct state helper; official=RO, local=append-only):\n"
         "  ctx.state() -> dict  # live host read-only snapshot\n"

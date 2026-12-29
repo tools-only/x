@@ -45,16 +45,21 @@ test("dryRunToolCandidate returns counterexample on false positive and missed fa
   assert.equal(strict.counterexample?.unitId, 1);
   assert.match(strict.reason ?? "", /false positive on historical valid unit #1/);
 
-  // No-op checker misses historical failure unit #2.
+  // No-op checker misses historical failure unit #2: published without veto, with advisory report.
   const noop = await core.dryRunToolCandidate({
     candidate: { kind: "tool", name: "noop", body: "def noop(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "checker" } } },
     log,
     runTool: async () => ({ ok: true }),
   });
-  assert.equal(noop.ok, false);
+  assert.equal(noop.ok, true);
+  assert.equal(noop.positivesTested, 1);
+  assert.equal(noop.negativesTested, 1);
+  assert.equal(noop.caughtFailures, 0);
+  assert.equal(noop.missedFailures, 1);
   assert.equal(noop.counterexample?.kind, "missed_failure");
   assert.equal(noop.counterexample?.unitId, 2);
-  assert.match(noop.reason ?? "", /missed all 1 historical failure/);
+  assert.equal(typeof noop.latencyMs, "number");
+  assert.match(noop.advisory ?? "", /replay_advisory.*caught 0\/1 historical failure/);
 
   // Discriminating checker passes both historical valid and invalid units.
   const good = await core.dryRunToolCandidate({
@@ -64,6 +69,47 @@ test("dryRunToolCandidate returns counterexample on false positive and missed fa
   });
   assert.equal(good.ok, true);
   assert.equal(good.samplesTested, 2);
+  assert.equal(good.caughtFailures, 1);
+  assert.equal(good.missedFailures, 0);
+  assert.equal(typeof good.latencyMs, "number");
+});
+
+test("createSelfEvolutionSystem publishes future-facing preflight without veto and without fake supported proof", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-future-preflight-"));
+  const system = core.createSelfEvolutionSystem({
+    adapter: {
+      domainId: "mock",
+      describe: () => ({ taskPrompt: "mock", nativeTools: [], unitName: "unit", budgets: {} }),
+      onInput: () => [],
+      onReceipt: () => [],
+      closeUnit: (u: any) => ({ unitId: u, valid: true, done: false, failures: 0, provenance: "evaluator", summary: "ok" }),
+    } as any,
+    runDir: dir,
+    runTool: async () => ({ ok: true }),
+    dryRun: { enabled: true },
+  });
+  seedHistory(system.log);
+  const item = await system.publish({
+    kind: "tool",
+    name: "future_guard",
+    body: "def future_guard(a): return {'ok': True}",
+    scope: "run",
+    host: { auto_scope: { role: "preflight" } },
+  });
+  assert.equal(item.name, "future_guard");
+  const report = system.lastDryRunReport("tool", "future_guard");
+  assert.equal(report?.ok, true);
+  assert.equal(report?.caughtFailures, 0);
+  assert.equal(report?.missedFailures, 1);
+  assert.match(report?.advisory ?? "", /published without veto/);
+  // Must NOT record a supported dryRunProof when 0 historical failures were caught.
+  const mem = await system.publish({
+    kind: "memory",
+    name: "unverified_mem",
+    body: "Some claim\ncheck:tool:future_guard\n",
+    scope: "run",
+  });
+  assert.notEqual(mem._host?.proof?.outcome, "supported");
 });
 
 test("dryRunPolicyCandidate validates executable policies against historical snapshots without polluting live state", async () => {

@@ -52,11 +52,14 @@ def safe_ratio(num: int | float, den: int | float) -> float | None:
 
 
 def analyze_run(run_dir: Path) -> dict[str, Any]:
-    process_events = read_jsonl(run_dir / "process-evidence.jsonl")
-    proposals = read_jsonl(run_dir / "proposals.jsonl")
-    decisions = read_jsonl(run_dir / "orchestration-decisions.jsonl")
-    policy_state = read_json(run_dir / "evolution-policy-state.json")
-    econ_state = read_json(run_dir / "evolution-economics-state.json")
+    pi_root = run_dir / "harness_pi" if (run_dir / "harness_pi").is_dir() and not (run_dir / "process-evidence.jsonl").is_file() else run_dir
+    process_events = read_jsonl(pi_root / "process-evidence.jsonl")
+    events_log = read_jsonl(pi_root / "events.jsonl")
+    proposals = read_jsonl(pi_root / "proposals.jsonl")
+    decisions = read_jsonl(pi_root / "orchestration-decisions.jsonl")
+    policy_path = pi_root / "evolution-policy-state.json"
+    policy_state = read_json(policy_path)
+    econ_state = read_json(pi_root / "evolution-economics-state.json")
 
     # --- 1. Inter-role consistency (proposals & linked settlement) ---
     proposal_created = [e for e in process_events if e.get("type") == "proposal_created"]
@@ -160,9 +163,23 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             "lambda": (econ_state or {}).get("lambda"),
             "ref_unit_tokens": (econ_state or {}).get("ref_unit_tokens"),
             "avg_adapt_tokens": (econ_state or {}).get("avg_adapt_tokens"),
+            "failed_unit_tokens": (econ_ledger or {}).get("failed_unit_tokens") if isinstance(econ_ledger, dict) else None,
             "ledger": econ_ledger,
             "context_tax_demotions": len(demotions),
             "payback_skips": len(payback_skips),
+        },
+        "phase3_hygiene": {
+            "mwle_state_present": policy_path.is_file(),
+            "decision_briefs_shown": len(brief_events),
+            "request_evolution_calls": sum(1 for e in process_events if e.get("type") in ("task_evolution_requested", "request_evolution")),
+            "dry_run_replays": sum(1 for e in process_events if e.get("type") == "dry_run_replay"),
+            "before_submit_interventions": sum(
+                1 for e in events_log
+                if e.get("kind") == "bound_use"
+                and isinstance(e.get("payload"), dict)
+                and e["payload"].get("via") == "workflow_before_submit"
+                and e["payload"].get("intervened") is True
+            ),
         },
         "evolution_policy": {
             "mode": (policy_state or {}).get("mode"),

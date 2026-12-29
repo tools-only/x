@@ -1947,7 +1947,7 @@ test("host reads the default run ledger without workspace policy and exposes a n
     experiment_id: "loc-1", hypothesis: "reuse previous work", next_step: "read the saved branch", verdict: "inconclusive",
   }) + "\n");
   writeFileSync(join(root, "evolution-latest.json"), JSON.stringify({ sequence: 2, decision: "no_change", note: "No change was warranted" }));
-  const { hooks } = makeHost({ root });
+  const { hooks } = makeHost({ root, starterPack: true });
   const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
   assert.match(prompt, /next_step: read the saved branch/);
   assert.match(prompt, /Latest ADAPT handoff \(event 2\): note=No change was warranted/);
@@ -2428,7 +2428,10 @@ test("Loop 1: .harness_tools import invocation flows back as bound_use(via=harne
   const importUses = events.filter(e => e.kind === "bound_use" && e.payload?.via === "harness_tools_import" && e.actor === "task");
   assert.equal(importUses.length, 1);
   assert.equal(importUses[0].payload.ok, true);
-  assert.equal(importUses[0].payload.action_producing, true);
+  assert.equal(importUses[0].payload.invoked, true);
+  assert.equal(importUses[0].payload.invocation_mode, "manual");
+  assert.equal(importUses[0].payload.intervened, false);
+  assert.equal(importUses[0].payload.action_producing, undefined);
 
   // Verify the ADAPT dossier reports real invocations and no read_only_unused flag
   let dossierText = "";
@@ -2447,7 +2450,7 @@ test("Loop 1: .harness_tools import invocation flows back as bound_use(via=harne
   const comp = (dossier.components ?? []).find((c: any) => c.id === "tool/score_helper@v1");
   assert.ok(comp, `missing tool/score_helper@v1 in ${dossierText}`);
   assert.equal(comp.invocations, 1);
-  assert.equal(comp.action_producing, 1);
+  assert.equal(comp.action_producing, 0);
   assert.equal(comp.lifecycle_flag, undefined);
 });
 
@@ -4012,7 +4015,7 @@ test("Orient Decision Brief appears in TASK user input only when triggered and w
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    root, workspaceRoot, evolutionEnabled: true, starterPack: true, prime: [true, true, true, true], reviewMode: "unified",
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress", "duplicate", "improved"], minNoProgressStreak: 1,
       noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
@@ -4126,7 +4129,7 @@ test("Orient accept activates the linked experiment and surfaces the recommended
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    root, workspaceRoot, evolutionEnabled: true, starterPack: true, prime: [true, true, true, true], reviewMode: "unified",
     defaultEvolution: { mode: "on_events", onEvents: ["invalid", "no_progress", "duplicate", "improved"], minNoProgressStreak: 1,
       noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 6 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
@@ -4255,7 +4258,7 @@ test("Orient triggers on stale TASK state and no-progress signals; no-progress s
   mkdirSync(workspaceRoot, { recursive: true });
   let unitNow = 1;
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: false,
+    root, workspaceRoot, evolutionEnabled: false, starterPack: true,
     adapter: {
       domainId: "dsl_test",
       describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
@@ -4403,7 +4406,7 @@ test("P0-B: unscored executions stay unscored and never raise no-progress or unl
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    root, workspaceRoot, evolutionEnabled: true, starterPack: true, prime: [true, true, true, true], reviewMode: "unified",
     earlyStop: { enabled: true, toolName: "stop_search", minNoProgressStreak: 1 },
     defaultEvolution: { mode: "on_events", onEvents: ["improved", "no_progress"], minNoProgressStreak: 1,
       noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
@@ -4526,7 +4529,7 @@ test("P0-C: claim hygiene separates basis, probes, activity, certificates and cl
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    root, workspaceRoot, evolutionEnabled: true, starterPack: true, prime: [true, true, true, true], reviewMode: "unified",
     defaultEvolution: { mode: "on_events", onEvents: ["improved", "no_progress"], minNoProgressStreak: 1,
       noProgressCooldown: 1, milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
@@ -4751,7 +4754,7 @@ test("P1: receipt measures stay per-metric, direction-aware and scope-bounded", 
   const workspaceRoot = join(root, "workspace");
   mkdirSync(workspaceRoot, { recursive: true });
   const host = makeHost({
-    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true], reviewMode: "unified",
+    root, workspaceRoot, evolutionEnabled: true, starterPack: true, prime: [true, true, true, true], reviewMode: "unified",
     defaultEvolution: { mode: "on_events", onEvents: ["improved"], minNoProgressStreak: 99, noProgressCooldown: 1,
       milestoneEveryN: 0, strategyEveryN: 0, maxRounds: 4 },
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },

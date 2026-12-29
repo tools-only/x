@@ -330,3 +330,92 @@ def test_step1_evolution_policy_config_and_runner(tmp_path: Path) -> None:
     assert r3_cl_cmds["P2g"]["env_overrides"]["CLBENCH_ENFORCE_ESCALATION_GUARD"] == "1"
     idx = r3_cl_cmds["P2g"]["command"].index("--system.enforce-escalation-guard")
     assert r3_cl_cmds["P2g"]["command"][idx + 1] == "true"
+
+
+def test_phase3_pure_meta_matrix_dry_run_and_command_isolation(tmp_path: Path) -> None:
+    import run_core_ablations as runner
+
+    cfg = ROOT / "config" / "ablations" / "phase3_pure_meta.json"
+    matrix = runner._load_matrix(cfg)
+    assert runner._resolve_arms(matrix, "phase3_pilot", None) == ["A", "B1", "C"]
+    assert runner._resolve_arms(matrix, "phase3_binding", None) == ["B0", "B1"]
+
+    fe_out = tmp_path / "p3-fe"
+    rc = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "frontier",
+        "--wave", "phase3_all",
+        "--tasks", "JobShop/abz",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(fe_out),
+    ])
+    assert rc == 0
+    cmds = {c["arm_id"]: c for c in json.loads((fe_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert list(cmds.keys()) == ["A", "B0", "B1", "B1_periodic", "C", "D", "L_full"]
+    for arm_id in ("A", "B0", "B1"):
+        assert "+algorithm.starter_pack=false" in cmds[arm_id]["command"]
+        assert "+algorithm.max_keep_draft_without_improvement=0" in cmds[arm_id]["command"]
+    for arm_id in ("C", "D", "L_full"):
+        assert "+algorithm.starter_pack=true" in cmds[arm_id]["command"]
+    for arm_id in ("A", "B0", "B1", "C", "D"):
+        assert "+algorithm.evolution_policy_mode=none" in cmds[arm_id]["command"]
+        assert "+algorithm.max_keep_draft_without_improvement=0" in cmds[arm_id]["command"]
+    assert "+algorithm.auto_bind=false" in cmds["B0"]["command"]
+    assert "+algorithm.auto_bind=true" in cmds["B1"]["command"]
+    assert "+algorithm.evolution_policy_mode=mwle" in cmds["L_full"]["command"]
+
+    cl_out = tmp_path / "p3-cl"
+    rc_cl = runner.main([
+        "--config", str(cfg),
+        "--benchmark", "clbench",
+        "--wave", "phase3_pilot",
+        "--tasks", "exploitable_poker",
+        "--repeats", "1",
+        "--no-block-randomize",
+        "--dry-run",
+        "--output", str(cl_out),
+    ])
+    assert rc_cl == 0
+    cl_cmds = {c["arm_id"]: c for c in json.loads((cl_out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert cl_cmds["A"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "0"
+    assert cl_cmds["B1"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "0"
+    assert cl_cmds["B1"]["env_overrides"]["HARNESS_STARTER_PACK"] == "0"
+    assert cl_cmds["C"]["env_overrides"]["CLBENCH_STARTER_PACK"] == "1"
+    assert cl_cmds["C"]["env_overrides"]["HARNESS_STARTER_PACK"] == "1"
+
+    assert runner._resolve_arms(matrix, "phase4_coldstart", None) == ["B1", "B1_periodic"]
+    assert runner._resolve_arms(matrix, "phase4_pilot", None) == ["A", "B1", "B1_periodic", "C"]
+    p4_fe = tmp_path / "p4-fe"
+    assert runner.main([
+        "--config", str(cfg), "--benchmark", "frontier", "--wave", "phase4_coldstart",
+        "--tasks", "JobShop/abz", "--repeats", "1", "--no-block-randomize", "--dry-run", "--output", str(p4_fe),
+    ]) == 0
+    p4_fe_cmds = {c["arm_id"]: c for c in json.loads((p4_fe / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert "+algorithm.periodic_every_n=3" in p4_fe_cmds["B1_periodic"]["command"]
+    assert not any("periodic_every_n" in tok for tok in p4_fe_cmds["B1"]["command"])
+
+    p4_cl = tmp_path / "p4-cl"
+    assert runner.main([
+        "--config", str(cfg), "--benchmark", "clbench", "--wave", "phase4_coldstart",
+        "--tasks", "exploitable_poker", "--repeats", "1", "--no-block-randomize", "--dry-run", "--output", str(p4_cl),
+    ]) == 0
+    p4_cl_cmds = {c["arm_id"]: c for c in json.loads((p4_cl / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert p4_cl_cmds["B1_periodic"]["env_overrides"]["CLBENCH_PERIODIC_EVERY_N"] == "3"
+    assert "--system.periodic-every-n" in p4_cl_cmds["B1_periodic"]["command"]
+    assert "CLBENCH_PERIODIC_EVERY_N" not in p4_cl_cmds["B1"]["env_overrides"]
+
+    for wave, arm, flag in [("phase4_jobs", "B1_job_facts", "job_execution_facts"),
+                            ("phase4_replay", "B2", "historical_trace_replay")]:
+        output = tmp_path / wave
+        assert runner.main([
+            "--config", str(cfg), "--benchmark", "frontier", "--wave", wave,
+            "--tasks", "JobShop/abz", "--no-block-randomize", "--dry-run", "--output", str(output),
+        ]) == 0
+        planned = {c["arm_id"]: c["command"] for c in json.loads((output / "plan_commands.json").read_text(encoding="utf-8"))}
+        assert f"+algorithm.{flag}=true" in planned[arm]
+        assert not any(f"+algorithm.{flag}=" in token for token in planned["B1"])
+        only_algorithm = lambda cmd: {token for token in cmd if token.startswith("+algorithm.")}
+        assert only_algorithm(planned[arm]) - only_algorithm(planned["B1"]) == {f"+algorithm.{flag}=true"}
+        assert only_algorithm(planned["B1"]) <= only_algorithm(planned[arm])

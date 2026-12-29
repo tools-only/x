@@ -238,6 +238,7 @@ async function compileWorkflow(source: string) {
   const abi = readFileSync(new URL("./kernel/workflow_abi.d.ts", import.meta.url), "utf8");
   const file = ts.createSourceFile("/workflow.ts", source, ts.ScriptTarget.ES2022, true);
   let hasSolveStep = false;
+  let hasBeforeSubmit = false;
   let hasAfterSettle = false;
   function inspect(node: import("typescript").Node) {
     if (ts.isImportDeclaration(node)) {
@@ -251,9 +252,10 @@ async function compileWorkflow(source: string) {
       || (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Function")) {
       throw Error("runtime imports/exports and dynamic code evaluation are forbidden");
     }
-    if (ts.isFunctionDeclaration(node) && ["solveStep", "afterSettle"].includes(node.name?.text ?? "")) {
+    if (ts.isFunctionDeclaration(node) && ["solveStep", "beforeSubmit", "afterSettle"].includes(node.name?.text ?? "")) {
       if (node.asteriskToken) throw Error("workflow entrypoints cannot be generator functions");
       if (node.name?.text === "solveStep") hasSolveStep = true;
+      if (node.name?.text === "beforeSubmit") hasBeforeSubmit = true;
       if (node.name?.text === "afterSettle") hasAfterSettle = true;
     }
     ts.forEachChild(node, inspect);
@@ -262,24 +264,27 @@ async function compileWorkflow(source: string) {
   for (const stmt of file.statements) {
     if (!ts.isVariableStatement(stmt)) continue;
     for (const decl of stmt.declarationList.declarations) {
-      if (ts.isIdentifier(decl.name) && ["solveStep", "afterSettle"].includes(decl.name.text) && decl.initializer
+      if (ts.isIdentifier(decl.name) && ["solveStep", "beforeSubmit", "afterSettle"].includes(decl.name.text) && decl.initializer
         && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
         if (decl.initializer.asteriskToken) throw Error("workflow entrypoints cannot be generator functions");
         if (decl.name.text === "solveStep") hasSolveStep = true;
+        if (decl.name.text === "beforeSubmit") hasBeforeSubmit = true;
         if (decl.name.text === "afterSettle") hasAfterSettle = true;
       }
     }
   }
-  if (!hasSolveStep && !hasAfterSettle) {
-    throw Error("workflow must define solveStep and/or afterSettle");
+  if (!hasSolveStep && !hasBeforeSubmit && !hasAfterSettle) {
+    throw Error("workflow must define solveStep, beforeSubmit, and/or afterSettle");
   }
   const checkedSource = prepareTypedCheckSource(ts, source, file, {
     solveStep: { params: ["__WfCtx"] },
+    beforeSubmit: { params: ["Record<string, unknown>", "__WfCtx"] },
     afterSettle: { params: ["__WfOutcome", "__WfCtx"] },
   });
   const wrapper = [
     '\nimport type { WorkflowCtx as __WfCtx, SettleOutcome as __WfOutcome } from "@harness/workflow";',
     ...(hasSolveStep ? ["const __solveStep: (ctx: __WfCtx) => unknown = solveStep;"] : []),
+    ...(hasBeforeSubmit ? ["const __beforeSubmit: (candidate: Record<string, unknown>, ctx: __WfCtx) => unknown = beforeSubmit;"] : []),
     ...(hasAfterSettle ? ["const __afterSettle: (outcome: __WfOutcome, ctx: __WfCtx) => unknown = afterSettle;"] : []),
   ].join("\n");
   const virtual = new Map([["/workflow_globals.d.ts", WORKFLOW_GLOBALS_DTS], ["/workflow.ts", checkedSource + wrapper], ["/workflow_abi.d.ts", abi]]);
@@ -320,19 +325,23 @@ async function compileWorkflow(source: string) {
     abi: WORKFLOW_FORMAT,
     compilerVersion,
     javascript,
-    entrypoints: { solveStep: hasSolveStep, afterSettle: hasAfterSettle },
+    entrypoints: { solveStep: hasSolveStep, beforeSubmit: hasBeforeSubmit, afterSettle: hasAfterSettle },
     artifactHash: sourceHash(JSON.stringify([WORKFLOW_FORMAT, compilerVersion, srcDigest, javascript])),
   };
 }
 
 async function runWorkflow(input: {
-  compiled: { javascript: string; entrypoints: { solveStep: boolean; afterSettle: boolean } };
-  entrypoint: "solveStep" | "afterSettle";
+  compiled: { javascript: string; entrypoints: { solveStep: boolean; beforeSubmit?: boolean; afterSettle: boolean } };
+  entrypoint: "solveStep" | "beforeSubmit" | "afterSettle";
   snapshot: { state: unknown; components: unknown[]; matched: { skill: string[]; prompt: string[] } };
   outcome?: unknown;
+  candidate?: unknown;
 }) {
   if (input.entrypoint === "solveStep" && !input.compiled.entrypoints.solveStep) {
     throw Error("workflow does not define solveStep");
+  }
+  if (input.entrypoint === "beforeSubmit" && !input.compiled.entrypoints.beforeSubmit) {
+    return { skipped: true, reason: "no beforeSubmit entrypoint" };
   }
   if (input.entrypoint === "afterSettle" && !input.compiled.entrypoints.afterSettle) {
     return { skipped: true, reason: "no afterSettle entrypoint" };
@@ -384,7 +393,11 @@ async function runWorkflow(input: {
     rpcFn.dispose();
     rpcFn = undefined;
 
-    const callExpr = input.entrypoint === "solveStep" ? "solveStep(ctx)" : "afterSettle(outcome, ctx)";
+    const callExpr = input.entrypoint === "solveStep"
+      ? "solveStep(ctx)"
+      : input.entrypoint === "beforeSubmit"
+        ? "beforeSubmit(candidate, ctx)"
+        : "afterSettle(outcome, ctx)";
     const code = `(function(){"use strict";
 const serialize=JSON.stringify, parse=JSON.parse;
 const own=Object.getOwnPropertyDescriptors, keys=Reflect.ownKeys, proto=Object.getPrototypeOf;
@@ -411,6 +424,7 @@ const strictJson=(function(){
 Math.random=undefined; globalThis.eval=undefined; globalThis.Function=undefined;
 const __snapshot=${JSON.stringify(input.snapshot)};
 const outcome=${JSON.stringify(input.outcome ?? null)};
+const candidate=${JSON.stringify(input.candidate ?? null)};
 async function __callRpc(op,args){
   const raw=await __rpc(op,serialize(args===undefined?null:args));
   return parse(raw);

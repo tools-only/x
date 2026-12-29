@@ -131,6 +131,7 @@ def test_harness_ctx_state_ledger_branches_and_plateau(tmp_path, monkeypatch):
     assert len(pv["refuted_directions"]) == 1
     assert len(pv["active_branches"]) == 1
     assert len(pv["official_recent"]) == 2
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
     assert "log_experiment" in ctx.help()
 
     # Slice 4: artifact_digest (direct AST parse + snapshot) and run_health().
@@ -275,6 +276,7 @@ def test_slice5a_solutions_views_diff_extract(tmp_path, monkeypatch):
     assert any(b["path"] == "work/branch.py" for b in br)
     pv = ctx.plateau_view()
     assert isinstance(pv, dict)
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
     assert "solutions" in ctx.help() and "diff_solutions" in ctx.help()
 
 
@@ -348,6 +350,7 @@ def test_slice5b_profile_and_run_bench(tmp_path, monkeypatch):
     assert "error=" in str(_last.get("conclusion") or _last.get("bench") or "")
 
     # profile + run_bench mentioned in help
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
     assert "profile" in ctx.help() and "run_bench" in ctx.help()
 
 
@@ -376,4 +379,8 @@ def test_slice6_note_need_and_needs_excluded_from_local_ledger(tmp_path, monkeyp
     remaining = ctx.needs(limit=5)
     assert [n["id"] for n in remaining] == [row["id"]]
     assert len(ctx.local_ledger()) == 2
+    monkeypatch.delenv("HARNESS_STARTER_PACK", raising=False)
+    assert "ctx.official_ledger(" in ctx.help()
+    assert "ctx.note_need(" not in ctx.help()
+    monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
     assert "note_need" in ctx.help()

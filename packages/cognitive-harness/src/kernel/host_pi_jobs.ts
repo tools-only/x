@@ -7,6 +7,7 @@ export interface ManagedJobEvent {
   kind: "job_started" | "job_completed" | "job_canceled";
   job: AsyncJobSummary;
   reason?: string;
+  executionFacts: { requested_wall_s: number; end_reason?: string };
 }
 
 export interface ManagedJobManagerOptions {
@@ -20,6 +21,7 @@ export interface ManagedJobManagerOptions {
   maxWaitSeconds?: number;
   remainingWallSeconds?: () => number | undefined;
   onEvent?: (event: ManagedJobEvent) => void;
+  executionFacts?: boolean;
 }
 
 interface ManagedJobRecord {
@@ -31,6 +33,9 @@ interface ManagedJobRecord {
   startedAtMs: number;
   endedAtMs: number | null;
   maxWallS: number;
+  requestedWallS: number;
+  wallLimitReasons: string[];
+  endReason?: string;
   exitCode: number | null;
   logRef: string;
   logPath: string;
@@ -121,6 +126,7 @@ export class ManagedJobManager {
   private readonly onEvent?: (event: ManagedJobEvent) => void;
   private readonly jobs = new Map<string, ManagedJobRecord>();
   private seq = 0;
+  private readonly executionFacts: boolean;
 
   constructor(options: ManagedJobManagerOptions) {
     this.cwd = resolve(options.cwd);
@@ -135,6 +141,7 @@ export class ManagedJobManager {
     this.maxWaitSeconds = Math.max(1, Math.floor(options.maxWaitSeconds ?? 60));
     this.remainingWallSeconds = options.remainingWallSeconds ?? (() => undefined);
     this.onEvent = options.onEvent;
+    this.executionFacts = options.executionFacts === true;
   }
 
   private toSummary(record: ManagedJobRecord): AsyncJobSummary {
@@ -145,6 +152,12 @@ export class ManagedJobManager {
       state: record.state,
       elapsed_s: Math.round(Math.max(0, endMs - record.startedAtMs) / 100) / 10,
       max_wall_s: record.maxWallS,
+      ...(this.executionFacts ? {
+        requested_wall_s: record.requestedWallS,
+        configured_max_wall_s: this.maxJobWallSeconds,
+        wall_limit_reasons: record.wallLimitReasons,
+        ...(record.endReason ? { end_reason: record.endReason } : {}),
+      } : {}),
       exit_code: record.exitCode,
       log_ref: record.logRef,
       log_bytes: record.logBytes,
@@ -172,6 +185,12 @@ export class ManagedJobManager {
       exit_code: record.exitCode,
       elapsed_s: elapsedS,
       max_wall_s: record.maxWallS,
+      ...(this.executionFacts ? {
+        requested_wall_s: record.requestedWallS,
+        configured_max_wall_s: this.maxJobWallSeconds,
+        wall_limit_reasons: record.wallLimitReasons,
+        ...(record.endReason ? { end_reason: record.endReason } : {}),
+      } : {}),
       log_ref: record.logRef,
       log_bytes: record.logBytes,
       command_preview: record.commandPreview,
@@ -207,7 +226,9 @@ export class ManagedJobManager {
   private emit(kind: ManagedJobEvent["kind"], record: ManagedJobRecord, reason?: string): void {
     if (!this.onEvent) return;
     try {
-      this.onEvent({ kind, job: this.toSummary(record), ...(reason ? { reason } : {}) });
+      this.onEvent({ kind, job: this.toSummary(record), ...(reason ? { reason } : {}), executionFacts: {
+        requested_wall_s: record.requestedWallS, ...(record.endReason ? { end_reason: record.endReason } : {}),
+      } });
     } catch {
       // Telemetry callbacks must never break job transitions.
     }
@@ -270,6 +291,11 @@ export class ManagedJobManager {
       startedAtMs: Date.now(),
       endedAtMs: null,
       maxWallS: Math.round(effWall * 100) / 100,
+      requestedWallS: requestedWall,
+      wallLimitReasons: [
+        ...(requestedWall > this.maxJobWallSeconds ? ["configured_max"] : []),
+        ...(typeof remWall === "number" && Number.isFinite(remWall) && Math.max(1, remWall - 15) < Math.max(1, Math.min(requestedWall, this.maxJobWallSeconds)) ? ["remaining_wall_reserve"] : []),
+      ],
       exitCode: null,
       logRef: id,
       logPath,
@@ -308,6 +334,7 @@ export class ManagedJobManager {
       if (record.wallTimer) { clearTimeout(record.wallTimer); record.wallTimer = null; }
       this.appendLog(record, `\n[job_spawn_error: ${String(err)}]\n`);
       record.state = "failed";
+      record.endReason = "spawn_error";
       record.endedAtMs = Date.now();
       record.child = null;
       this.finalizeResult(record);
@@ -320,6 +347,7 @@ export class ManagedJobManager {
       if (record.wallTimer) { clearTimeout(record.wallTimer); record.wallTimer = null; }
       record.exitCode = typeof code === "number" ? code : null;
       record.state = code === 0 ? "succeeded" : "failed";
+      record.endReason = code === 0 ? "exited_zero" : "nonzero_exit";
       record.endedAtMs = Date.now();
       record.child = null;
       this.finalizeResult(record);
@@ -330,6 +358,7 @@ export class ManagedJobManager {
     record.wallTimer = setTimeout(() => {
       if (record.state !== "running") return;
       record.state = "timed_out";
+      record.endReason = "wall_timeout";
       record.endedAtMs = Date.now();
       record.wallTimer = null;
       const proc = record.child;
@@ -457,8 +486,9 @@ export class ManagedJobManager {
     }
     if (record.wallTimer) { clearTimeout(record.wallTimer); record.wallTimer = null; }
     record.state = "canceled";
+    record.endReason = reason;
     record.endedAtMs = Date.now();
-    record.announced = true;
+    record.announced = this.executionFacts ? reason === "agent_canceled" : true;
     const proc = record.child;
     record.child = null;
     terminateChild(proc);
@@ -487,8 +517,8 @@ export class ManagedJobManager {
       .map(job => this.toSummary(job));
   }
 
-  drainUnreadCompleted(): AsyncJobSummary[] {
-    const unread = [...this.jobs.values()].filter(job => isTerminalJobState(job.state) && !job.announced);
+  drainUnreadCompleted(limit = Infinity): AsyncJobSummary[] {
+    const unread = [...this.jobs.values()].filter(job => isTerminalJobState(job.state) && !job.announced).slice(0, limit);
     const summaries = unread.map(job => this.toSummary(job));
     for (const job of unread) {
       job.announced = true;

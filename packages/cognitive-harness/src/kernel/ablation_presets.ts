@@ -9,6 +9,7 @@ export const CANONICAL_ABLATION_ARMS = [
   "periodic_adaptation",
   "rolling_summary",
   "unified_no_policy",
+  "pure_meta",
   "mwle_frozen",
   "no_consistency",
 ] as const;
@@ -31,6 +32,8 @@ const ABLATION_ALIASES: Record<string, AblationArm> = {
   no_continuity: "rolling_summary",
   unified_no_policy: "unified_no_policy",
   no_policy: "unified_no_policy",
+  pure_meta: "pure_meta",
+  arm_b: "pure_meta",
   mwle_frozen: "mwle_frozen",
   mwle_eta0: "mwle_frozen",
   policy_frozen: "mwle_frozen",
@@ -54,6 +57,8 @@ export type AblationPreset = {
   allowedLayers: readonly CapabilityLayer[];
   autoBind: boolean;
   seedMethodSkill: boolean;
+  starterPack?: boolean;
+  disableHeuristicSchedule?: boolean;
   continuityMode: "structured" | "rolling_summary";
   continuityMaxChars?: number;
   lockPeriodic: boolean;
@@ -71,7 +76,7 @@ export type AblationPreset = {
 
 export function normalizeAblationArm(raw?: string | null): AblationArm {
   const cleaned = String(raw ?? "").trim().toLowerCase();
-  if (!cleaned) return "full";
+  if (!cleaned) return "pure_meta";
   const resolved = ABLATION_ALIASES[cleaned];
   if (!resolved) {
     throw new Error(
@@ -95,6 +100,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "mwle",
@@ -112,6 +118,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "mwle",
@@ -129,6 +136,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: [],
         autoBind: false,
         seedMethodSkill: false,
+        starterPack: false,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "none",
@@ -145,6 +153,25 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
+        continuityMode: "structured",
+        lockPeriodic: false,
+        evolutionPolicyMode: "none",
+        consistencyMode: "full",
+        tokenLambda: 0,
+        enforceEscalationGuard: false,
+        failFastOnError: false,
+      };
+    case "pure_meta":
+      return {
+        arm,
+        evolutionEnabled: true,
+        allowComponentPublication: true,
+        allowedLayers: fullLayers,
+        autoBind: true,
+        seedMethodSkill: false,
+        starterPack: false,
+        disableHeuristicSchedule: true,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "none",
@@ -161,6 +188,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: false,
         evolutionPolicyMode: "mwle",
@@ -177,6 +205,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: [],
         autoBind: false,
         seedMethodSkill: false,
+        starterPack: false,
         continuityMode: "structured",
         lockPeriodic: false,
       };
@@ -188,6 +217,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: lowerLayers,
         autoBind: true,
         seedMethodSkill: false,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: false,
       };
@@ -199,6 +229,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: false,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: false,
       };
@@ -210,6 +241,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "structured",
         lockPeriodic: true,
         periodicEveryN: Math.max(1, Math.floor(opts.periodicEveryN ?? 4)),
@@ -223,6 +255,7 @@ export function resolveAblationPreset(arm: AblationArm, opts: AblationPresetOpti
         allowedLayers: fullLayers,
         autoBind: true,
         seedMethodSkill: true,
+        starterPack: true,
         continuityMode: "rolling_summary",
         continuityMaxChars: Math.max(64, Math.floor(opts.continuityMaxChars ?? 8192)),
         lockPeriodic: false,

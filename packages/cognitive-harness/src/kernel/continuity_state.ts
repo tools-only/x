@@ -1,8 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { FactLedger } from "../fact_ledger.ts";
+import { VALID_FACT_KINDS, type FactKind, type FactLedger } from "../fact_ledger.ts";
 import type { EpisodeStore } from "../episodic_store.ts";
 import type { KernelEvent, Provenance } from "./event_log.ts";
+
+function factPriorityMap(priorityOrder?: readonly FactKind[]): Record<FactKind, number> {
+  const validRequested = (priorityOrder ?? []).filter((kind): kind is FactKind => VALID_FACT_KINDS.includes(kind));
+  const orderedKinds = [...new Set<FactKind>([...validRequested, ...VALID_FACT_KINDS])];
+  return Object.fromEntries(orderedKinds.map((kind, index) => [kind, index])) as Record<FactKind, number>;
+}
 
 export interface OpenQuestion {
   id: string; statement: string; status: "open" | "closed"; openedSeq: number; updatedSeq: number;
@@ -98,10 +104,10 @@ export class ContinuityStateStore {
       delete state.operational.latestFailure;
     return state;
   }
-  anchors(): string {
+  anchors(options?: { priorityOrder?: readonly FactKind[] }): string {
     const state = this.renderedState();
+    const priority = factPriorityMap(options?.priorityOrder);
     const facts = this.sources.facts.list().sort((a, b) => {
-      const priority = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
       return priority[a.kind] - priority[b.kind] || b.step - a.step;
     });
     const latest = facts.reduce<typeof facts[number] | undefined>((found, fact) => !found || fact.step > found.step ? fact : found, undefined);
@@ -123,12 +129,16 @@ export class ContinuityStateStore {
     }
     return JSON.stringify(base);
   }
-  render(maxChars = 2400): string {
-    const text = this.anchors();
+  render(maxChars = 2400, options?: { priorityOrder?: readonly FactKind[] }): string {
+    const text = this.anchors(options);
     if (text.length <= maxChars) return text;
-    const priority = { refuted: 0, failure: 1, constraint: 2, confirmed: 3, hypothesis: 4 };
+    const priority = factPriorityMap(options?.priorityOrder);
+    const requestedKinds = (options?.priorityOrder ?? []).filter((kind): kind is FactKind => VALID_FACT_KINDS.includes(kind));
+    const allowedKinds: readonly FactKind[] = requestedKinds.length > 0
+      ? [...new Set<FactKind>([...requestedKinds, "refuted", "failure", "constraint"])]
+      : ["refuted", "failure", "constraint"];
     const groups = [
-      this.sources.facts.list().filter(fact => ["refuted", "failure", "constraint"].includes(fact.kind))
+      this.sources.facts.list().filter(fact => allowedKinds.includes(fact.kind))
         .sort((a, b) => priority[a.kind] - priority[b.kind] || b.step - a.step)
         .map(fact => ({ prefix: `[${fact.kind}] ${fact.sourceRef ?? this.state.epistemic.factsRef} `, text: fact.text })),
       this.state.epistemic.openQuestions.filter(question => question.status === "open")

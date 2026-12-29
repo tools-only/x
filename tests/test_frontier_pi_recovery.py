@@ -1220,13 +1220,13 @@ def test_loop1_plateau_capability_gap_and_urgent_spread(tmp_path):
     )
     assert "plateau_capability_gap" not in {d["kind"] for d in healthy}
 
-    # Verify _prompt_text exposes ctx.note_need
+    # Verify the legacy Starter Pack still exposes ctx.note_need
     class _FakeTracker:
         def status(self):
             return {"best_score": 99.94, "no_progress_streak": 2, "evaluated": 2, "plateau_active": True}
 
     algo = object.__new__(pi_algorithm.CognitivePiAlgorithm)
-    algo.cfg = type("Cfg", (), {"algorithm": {}})()
+    algo.cfg = type("Cfg", (), {"algorithm": {"starter_pack": True}})()
     algo._eval_timeout_seconds = lambda: 60.0
     algo._host_hardware_facts = lambda: {}
     algo._compact_eval_summary = lambda row: None
@@ -1525,6 +1525,7 @@ def test_prompt_text_includes_codeact_facts_and_codemode_contract(tmp_path):
         10,
         staged_files=[],
         codemode_active=True,
+        starter_pack=True,
     )
     assert "codeact=ctx.solutions()" in prompt
     assert "ctx.task_state()" in prompt

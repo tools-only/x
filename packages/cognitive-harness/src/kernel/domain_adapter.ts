@@ -19,6 +19,9 @@ export type UnitOutcome = {
   receiptMetrics?: Record<string, number>;
   publicBreakdown?: Record<string, number>;
   noisy?: boolean;
+  duplicate?: boolean;
+  infraError?: boolean;
+  failureKind?: "content_invalid" | "duplicate" | "infra_error" | "other";
 };
 export interface DomainAdapter {
   readonly domainId: string;
@@ -37,6 +40,7 @@ export interface DomainAdapter {
   /** Optional compact track-specific briefing facts supplied by the domain adapter. */
   reviewBrief?(track: "engineering_l1_l3" | "strategy_l4_l5"): Record<string, unknown>;
   validateCandidate?(candidate: PublishCandidate, log: EventLog): { ok: boolean; reason?: string } | Promise<{ ok: boolean; reason?: string }>;
+  resolveArtifact?(artifactHash: string): unknown;
   /** Process execution policy for run_process actions; omitted means the kernel default
    *  (/usr/bin/g++ plus direct /scratch programs, 4000 ms per-action timeout cap). */
   processPolicy?(): {
