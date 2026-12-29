@@ -26,6 +26,8 @@
 
 **证据边界**：全部使用脚本化回执，只到"功能正确"。真实 provider 下的行为与成本损失见 B2。
 
+上表以 `4bf53e0` 为基线，测量于 rebase 之前。本分支随后 rebase 到 `aafcea9`，CL-Bench 测试新增 4 个失败；已确认由 `aafcea9` 自身引入、与本修复无关，见 G5。
+
 ### A2. 更正：可执行策略曾被守卫放宽误伤（已修）
 
 此前按判断保留了"可执行策略也被赋予宿主楼层值"，理由是它只是兜底值。**该判断有误**：`// loop-policy-ts-v1` 会先把自己声明的 `evolution.everyNUnits` / `onEvents` 写入 `policy`，随后被楼层覆盖。实际调度走 `policyDue`，不受影响；但 `orchestration-decisions.jsonl` 与 dossier 会向 Agent 显示错误节奏（声明 5，显示 3）。
@@ -160,6 +162,8 @@
 
 基线即失败，涉及组件发布、反思式外科手术、PPT 与 process 类用例，**未逐条归因**。
 
+该计数以 `4bf53e0` 为基线。本分支 rebase 到 `aafcea9` 之后变为 25 个，新增的 4 个已完整归因，见 G5。
+
 ---
 
 ## G. 需要用户决策
@@ -179,6 +183,33 @@
 ### G4. 切片 1（cassette）的分歧续跑策略默认值
 
 设计记录要求支持"遇分歧即停"与"照原响应继续"两种策略，未定默认值。
+
+### G5. `aafcea9` 的 CL-Bench 进化兜底配置使 4 个测试失败（已定位，待决策）
+
+**归因**（三树对照 + 单点回退，2026-12-29）：
+
+| 树 | 结果 |
+|---|---|
+| `4bf53e0`（`aafcea9` 的父提交） | 4/4 通过 |
+| `aafcea9`（不含本轮 P0 修复） | 4/4 失败 |
+| `ee8e2bf`（P0 修复 rebase 之后） | 4/4 失败，断言文本与 `aafcea9` 逐字相同 |
+
+在当前树上**只**把 `integrations/continual_learning_bench/extension.ts` 末尾分支由 `{mode:"on_events", onEvents:[], maxRounds:4}` 改回 `aafcea9` 之前的 `undefined`，4 个全部通过。**与本轮 P0 修复无关。**
+
+失败用例：`tests/clbench_extension.test.ts:102,172`、`tests/clbench_domain_policy.test.ts:299,465`。四者都不设 `CLBENCH_PERIODIC_EVERY_N`、`CLBENCH_EVOLUTION_MODE` 或 preset，因而都走该兜底分支。
+
+**两路后果**：
+
+1. `onEvents: []` → `defaultEvolutionEvents` 为空 → `host_pi.ts:5156-5157` 的 `due = defaultEvolutionEvents.length > 0` 恒为 false，默认路径上 ADAPT **永不触发**（击中其中三例）。
+2. `maxRounds: 4` → `host_pi.ts:5205-5206` 将其写入 `policy.adapt_rounds`，**覆盖可执行策略声明的 `maxRounds: 0`**（该用例中 0 的语义是不限轮数），击中 `clbench_domain_policy.test.ts:299`，断言 `4 !== 0`。
+
+**判断**：第 2 条与本轮 P0 同属"宿主兜底值覆盖组件显式声明"。本轮修复把可执行策略排除出了 `adapt_every` / `adapt_on_failure` 楼层，但未排除 `:5205` 的 `adapt_rounds` 注入。第 1 条是意图冲突而非单纯缺陷：`aafcea9` 的提交信息称目标是阻止静默回落到 `adapt_every=1`，但 `onEvents: []` 不是"中性"而是"关闭"；这三个用例编码的恰是旧的每轮触发行为。
+
+**风险（未在真实运行中核实）**：真实 pure_meta 跑 CL-Bench 时若不设 `CLBENCH_PERIODIC_EVERY_N`，该臂将完全不自进化，消融实验会无声失效。
+
+**候选**：(a) 只修 `:5205` 的 `adapt_rounds` 注入；(b) 另给 CL-Bench 默认路径一个显式周期楼层，与 Frontier pure_meta 对称；(c) 维持现状并改写这四个用例的期望。
+
+**2026-12-29 决定**：暂不动代码，记录待决。**合入 `main` 前须有结论。**
 
 ---
 
