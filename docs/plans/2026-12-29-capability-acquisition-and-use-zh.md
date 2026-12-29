@@ -429,7 +429,16 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 - **批次 -1**：遥测值与实际传入值一致的断言；各段字符/token 实测产物落盘；丢弃顺序定向用例（含"超限时最新观察必须保留"）；`priorityOrder` 不再整类排除；客观层对 `starter_pack=false` 的臂可见、引导层不可见。
 - **批次 0**：同单元试用可达且不计入谓词窗口；`source_path` 安全负例（`..`、符号链接、`denyPaths`）；多 `sensor`/`digest` 与 `checker` 共存不被清空；Consumption 事实在手动求解器路径产生、在空输出 sensor 路径不产生。
 - 每条修复做**单点变异**确认有测试守护（恢复旧行为 → 对应用例失败）。
-- `npm run check:boundaries` 零新增违规；`tsc` 与既存 21 个失败测试**只与基线比对，不声称通过**。
+- `npm run check:boundaries` 零新增违规；`tsc` 与既存失败测试**只与基线比对，不声称通过**。
+
+**实测基线 ★（2026-12-30，提交 `ea5327d` 之后）**：
+
+| 检查 | 值 | 备注 |
+|---|---|---|
+| `npm run check:boundaries` | **4 条既存违规** | 全部为 `best_score` 的 domain-specific kernel contract（`host_pi.ts:2566`/`:4641`/`:4642`、`task_state.ts:546`）。本方案已落地的全部切片**零新增**。 |
+| `npx tsc -p tsconfig.harness.json --noEmit` | **43 个错误**（修正前 47） | `kernel_runtime.ts:780` 的声明缺 `reads`/`invocations` 一处即贡献 4 个；已修正（见下）。 |
+
+> **顺带修正（2026-12-30，`ea5327d`）**：`kernel_runtime.ts:780` 的 Map 值类型仍是拆分前的 `{shown, interventions, changed_action}`，而 `:809` 构造的 facts 已带 `reads`/`invocations`、`:811-812` 自增、trial 结算在 `:826-827` 回读。**这是 G-ATTR 在类型层面的直接证据**：若按声明执行，两个计数器恒为 0，正是 §2.3 记录的"trial 晋升不可达"症状。按保持行为的方向加宽声明（收窄会破坏 trial 结算）。**本修正不决定 G-ATTR**，只是让声明不再否认代码既有的行为。型别修正的单点控制只能是编译器本身：还原声明后 4 个错误复现。
 
 ---
 
