@@ -133,20 +133,23 @@ export class ContinuityStateStore {
     const text = this.anchors(options);
     if (text.length <= maxChars) return text;
     const priority = factPriorityMap(options?.priorityOrder);
-    const requestedKinds = (options?.priorityOrder ?? []).filter((kind): kind is FactKind => VALID_FACT_KINDS.includes(kind));
-    const allowedKinds: readonly FactKind[] = requestedKinds.length > 0
-      ? [...new Set<FactKind>([...requestedKinds, "refuted", "failure", "constraint"])]
-      : ["refuted", "failure", "constraint"];
+    // priorityOrder decides precedence only. Excluding unlisted kinds turned an ordering knob into a
+    // visibility filter: declaring an order deleted whole categories, and declaring nothing left just
+    // three. Every kind now competes and the per-entry budget below decides what fits. The default
+    // order of VALID_FACT_KINDS still ranks refuted/failure/constraint ahead of the rest.
+    // Time-ordered groups are reversed so the head of each group is the most recent entry: anchors()
+    // keeps the tail of every list (slice(-N)), so taking the head here used to surface the oldest
+    // digest or episode and drop the newest — the two paths disagreed on direction.
     const groups = [
-      this.sources.facts.list().filter(fact => allowedKinds.includes(fact.kind))
+      this.sources.facts.list()
         .sort((a, b) => priority[a.kind] - priority[b.kind] || b.step - a.step)
         .map(fact => ({ prefix: `[${fact.kind}] ${fact.sourceRef ?? this.state.epistemic.factsRef} `, text: fact.text })),
-      this.state.epistemic.openQuestions.filter(question => question.status === "open")
+      this.state.epistemic.openQuestions.filter(question => question.status === "open").reverse()
         .map(question => ({ prefix: `open_question ${question.id} ${question.evidenceRefs.join(" ")} `,
           text: `${question.statement} ${question.nextCheck ?? ""}` })),
-      this.state.capability.activeRefs.map(ref => ({ prefix: "component ", text: JSON.stringify(ref) })),
-      this.state.operational.digests.map(digest => ({ prefix: `digest ${digest.componentRef} `, text: digest.output })),
-      this.sources.episodes.list().map(episode => ({ prefix: `episode input@${episode.inputSequence} receipt@${episode.receiptSequence} `,
+      [...this.state.capability.activeRefs].reverse().map(ref => ({ prefix: "component ", text: JSON.stringify(ref) })),
+      [...this.state.operational.digests].reverse().map(digest => ({ prefix: `digest ${digest.componentRef} `, text: digest.output })),
+      [...this.sources.episodes.list()].reverse().map(episode => ({ prefix: `episode input@${episode.inputSequence} receipt@${episode.receiptSequence} `,
         text: episode.outcome })),
     ];
     const entries = [

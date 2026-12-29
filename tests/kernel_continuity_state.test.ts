@@ -80,6 +80,45 @@ test("long-running continuity keeps priority evidence and recovery references wi
   assert.equal(JSON.parse(view.split("\n")[0].slice("state ".length)).stateRef, store.filePath);
 });
 
+// anchors() keeps the tail of every list (digests.slice(-2), activeRefs.slice(-5), episodes.slice(-2))
+// while the compression path took the head of each group, so the two paths disagreed on direction and
+// a tight budget surfaced the oldest observation while dropping the newest.
+test("compressed continuity surfaces the newest digest, matching the uncompressed path", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-digest-recency-"));
+  const facts = new core.FactLedger(join(root, "facts.json"), 200);
+  const store = new core.ContinuityStateStore(join(root, "state.json"), { facts, episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  for (const version of [1, 2, 3]) store.recordDigest(`tool/analyzer@v${version}:h${version}`, `analyzer report v${version}`, version);
+  for (let i = 0; i < 20; i++) facts.record({ scope: "run", kind: "failure", key: `pad_${i}`,
+    text: `padding failure ${i}`, step: i + 1, sourceRef: `events.jsonl#${i + 1}` });
+
+  assert.ok(store.anchors().length > 600, "test needs the uncompressed view to exceed the budget");
+  const view = store.render(600);
+  assert.ok(view.length <= 600);
+  assert.match(view, /analyzer report v3/, "the newest digest must survive compression");
+  assert.doesNotMatch(view, /analyzer report v1/, "the oldest digest must not displace the newest");
+});
+
+// priorityOrder is an ordering knob. Excluding unlisted kinds made it a visibility filter: declaring
+// an order deleted whole fact categories and declaring nothing left only refuted/failure/constraint.
+test("compressed continuity orders fact kinds without deleting the unlisted ones", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-fact-visibility-"));
+  const facts = new core.FactLedger(join(root, "facts.json"), 200);
+  facts.record({ scope: "run", kind: "failure", key: "boundary", text: "boundary case fails", step: 1, sourceRef: "events.jsonl#1" });
+  for (let i = 0; i < 20; i++) facts.record({ scope: "run", kind: "confirmed", key: `confirmed_${i}`,
+    text: `confirmed observation ${i}`, step: i + 2, sourceRef: `events.jsonl#${i + 2}` });
+  const store = new core.ContinuityStateStore(join(root, "state.json"), { facts, episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+
+  assert.ok(store.anchors().length > 2400, "test needs the uncompressed view to exceed the budget");
+  const view = store.render(2400);
+  assert.ok(view.length <= 2400);
+  assert.match(view, /boundary case fails/, "the default order still ranks evidentiary kinds first");
+  assert.match(view, /confirmed observation/, "an unlisted kind must compete for budget, not be deleted");
+
+  // An agent-declared order may change precedence; it must not make a failure invisible.
+  const declared = store.render(2400, { priorityOrder: ["hypothesis"] });
+  assert.match(declared, /boundary case fails/, "declaring an order must not hide a failure");
+});
+
 test("budgeted fact rendering includes more than four facts without corrupting exact references", () => {
   const facts = new core.FactLedger(join(mkdtempSync(join(tmpdir(), "kernel-facts-")), "facts.json"));
   for (let i = 0; i < 7; i++) facts.record({ scope: "run", kind: "refuted", key: `counter_${i}`, text: `counterexample ${i}`, step: i, sourceRef: `events.jsonl#${i}` });

@@ -71,10 +71,21 @@ test("Phase 1: ContinuityStateStore honors custom factPriorityOrder in anchors()
   const customAnchors = JSON.parse(store.anchors({ priorityOrder: ["hypothesis", "confirmed"] }));
   assert.equal(customAnchors.facts[0].kind, "hypothesis");
 
-  // Truncated render() with default order omits hypothesis.
+  // Intent changed 2026-12-30: this assertion used to be "default order omits hypothesis", which the
+  // kind filter achieved by deleting the category regardless of budget. The architecture review
+  // classified that as a "do not filter" violation, so priorityOrder now orders only and the budget
+  // alone decides visibility. Default order must therefore rank refuted ahead of hypothesis without
+  // removing it when both fit.
   const defaultTruncated = store.render(700);
-  assert.ok(!defaultTruncated.includes("[hypothesis]"));
   assert.ok(defaultTruncated.includes("[refuted]"));
+  assert.ok(defaultTruncated.includes("[hypothesis]"), `a lower-priority kind must not be deleted:\n${defaultTruncated}`);
+  assert.ok(defaultTruncated.indexOf("[refuted]") < defaultTruncated.indexOf("[hypothesis]"),
+    `refuted must outrank hypothesis under the default order:\n${defaultTruncated}`);
+
+  // A budget that cannot hold every fact drops the lowest-priority one on cost, not on kind.
+  const tightTruncated = store.render(420);
+  assert.ok(tightTruncated.includes("[refuted]"));
+  assert.ok(!tightTruncated.includes("[hypothesis]"), `expected hypothesis priced out, not filtered:\n${tightTruncated}`);
 
   // Truncated render() with custom priorityOrder promotes hypothesis into the rendered output.
   const customTruncated = store.render(700, { priorityOrder: ["hypothesis", "confirmed"] });

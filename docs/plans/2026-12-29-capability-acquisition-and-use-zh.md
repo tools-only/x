@@ -116,7 +116,15 @@ continuity 内部：`episodes` 824、`shared_state` 661、**`continuity` 568（`
 
 这是地板值：真实运行有已发布组件、memory 与 ADAPT handoff 时，`inline_materials` / `callable_index` / `auto_active` 都会非零，总量更大、continuity 占比更低。`adapt_handoff=0` 与 V-1 一致，但本次运行未必触发过 ADAPT，**不作为 V-1 的独立证据**。
 
-### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★
+### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★ — **已解决（切片 -1-3，2026-12-30）**
+
+> **解决方式**：`continuity_state.ts` 的压缩路径改为按新近度取每组头部（与 `anchors()` 的 `slice(-N)` 同向），并移除 `allowedKinds` 过滤——`priorityOrder` 只决定次序，可见性交给预算。`VALID_FACT_KINDS` 的默认序本就把 `refuted`/`failure`/`constraint` 排在前，故失败事实不会因此降级。
+>
+> **证据**：新增两个定向用例；**正交单点变异**确认各自独立被守住（只恢复过滤器 → 仅可见性用例失败；只恢复取头序 → 仅新近度用例失败）。回归 510 例 490 通过，失败 20 条与基线逐条相同，零新增；tsc 48 / 边界 4 与基线一致。
+>
+> **一处意图变更须留痕**：`kernel_phase1_honest_boundaries.test.ts:74-76` 原断言"默认序下截断会省略 hypothesis"，该性质是靠**无视预算删除整类**实现的。架构审查 §3.3 已独立将其判定为违反第四条（不筛选），故本轮按新意图改写该断言为"默认序下 refuted 排在 hypothesis 之前且不删除它"，并补一条"预算吃紧时按成本而非按类别淘汰"（`render(420)`）。**这是意图变更，不是为通过而改期望值。**
+
+以下为修复前的记录，保留以支撑 §1.2 的测量与 §5.1 的排序理由。
 
 `continuity_state.ts` 内有两套方向相反的新近度策略：
 
