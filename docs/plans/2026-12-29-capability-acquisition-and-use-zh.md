@@ -116,6 +116,33 @@ continuity 内部：`episodes` 824、`shared_state` 661、**`continuity` 568（`
 
 这是地板值：真实运行有已发布组件、memory 与 ADAPT handoff 时，`inline_materials` / `callable_index` / `auto_active` 都会非零，总量更大、continuity 占比更低。`adapt_handoff=0` 与 V-1 一致，但本次运行未必触发过 ADAPT，**不作为 V-1 的独立证据**。
 
+#### V-2 的另一半：ADAPT dossier 同样无分段尺寸 ★（切片 -1-5，2026-12-30）
+
+V-2 此前只覆盖 TASK 侧。**审阅侧有完全对称的缺口**：`adapt-requests.jsonl` 记了 `dossier_chars` 与 `sections_present`（**只有段落名单，没有任何段落尺寸**），且该记录只在 `_cognitive_adapt_begin` 的 native_turn 路径写；模型驱动路径（`runPendingEvolution` → `captureRequest`）连名单都没有。**形态 B 的 737k ADAPT token 正是花在这里**，而无分段尺寸则预算与丢弃顺序同样无从设计。
+
+> **已实现（2026-12-30，`bbe9bd5`）**：在 `buildBoundaryDossier` 的**两条返回路径共同的收口处**记 `adapt_dossier_assembly`（`total_chars` / `section_chars` / `residual_chars`），因而 compact 与 legacy 两种模式、native_turn 与模型驱动两条路径**一并覆盖**。dossier 是 JSON，段落即顶层键，故**逐段尺寸可精确求得**，不像 TASK 侧需手工枚举——`residual_chars` 为 0 当且仅当键、值与 JSON 标点合起来正好等于交付串，漏记或重复记都会立刻暴露。**只测量，不丢弃、不重排。**
+
+**已实测（地板值；脚本化单元元边界，`compact`/`unified` 轨，零已发布组件）★**
+
+| dossier 段落 | 字符 | 占比 |
+|---|---:|---:|
+| `objective_facts` | 699 | 25.5% |
+| `task_signals` | 426 | 15.5% |
+| `task_state` | 238 | 8.7% |
+| `control_surface` | 232 | 8.5% |
+| `kernel_cadence` | 218 | 7.9% |
+| `evolution_economics` | 201 | 7.3% |
+| `proposal_funnel` | 117 | 4.3% |
+| `recent_state_updates` | 90 | 3.3% |
+| `cadence_and_budget` | 79 | 2.9% |
+| 其余 7 段（`recent_failures_and_checks` 34、`latest_receipt` 20、`l4_and_continuity` 20、`workspace_delta` 17、`trigger_mode` 16、`trigger_signals` 12、`reflect_track` 9） | 128 | 4.7% |
+| **JSON 键名与标点** | **315** | **11.5%** |
+| 合计 | 2743 | 100% |
+
+**本次测量揭示的两点**：其一，16 段中**有 11.5% 是序列化开销**（键名、冒号、逗号、花括号），这是任何段落预算都无法削减的固定成本，设计预算时必须先扣掉；其二，冷启动状态下占比最高的两段 `objective_facts` + `task_signals` 合计 41%，而它们恰是**宿主计算出来的客观轨迹**，不随组件数量增长——真实运行中组件注册表与过程证据会膨胀，这两段的占比会被稀释，**但 315 字符的结构开销会随段落数线性增加**。
+
+**诚实边界**：这是地板值，不代表形态 B。仓库内无历史 run 产物（`adapt-requests.jsonl` 零份），真实分布须等下一次付费运行；本切片交付的是**测量能力**，不是形态 B 的归因。
+
 ### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★ — **已解决（切片 -1-3，2026-12-30）**
 
 > **解决方式**：`continuity_state.ts` 的压缩路径改为按新近度取每组头部（与 `anchors()` 的 `slice(-N)` 同向），并移除 `allowedKinds` 过滤——`priorityOrder` 只决定次序，可见性交给预算。`VALID_FACT_KINDS` 的默认序本就把 `refuted`/`failure`/`constraint` 排在前，故失败事实不会因此降级。
@@ -387,6 +414,8 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 **-1-4 · TASK 的证据入口（对 V-4）。** 在 §9 定案前**不移动** `read_process_evidence` 的归属；本切片只确认 TASK 侧在历史被折叠后能否经 `read_folded_output` 取回等价信息，并如实记录答案。通解留给 Stage E。
 
+**-1-5 · 审阅侧的装配测量（对 V-2 的另一半）。** `buildBoundaryDossier` 的收口处记 `adapt_dossier_assembly`，覆盖 compact/legacy 两模式与 native_turn/模型驱动两路径。**与 -1-1 同样只测量不改策略**；dossier 预算与丢弃顺序同属 G-c，须一并定。**已完成（2026-12-30，`bbe9bd5`）→ §1.2**。
+
 ### 5.2 批次 0 的切片（按序）
 
 **0-1 · 即时应用（P-6）。** 候选见 §10 G-P6；倾向"允许发布者在创造该组件的同一单元显式调用一次，记为试用，不计入谓词窗口"。**这是让路径 II 闭环的唯一改动。**
@@ -426,7 +455,7 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 ### 5.3 费前验收门槛
 
-- **批次 -1**：遥测值与实际传入值一致的断言；各段字符/token 实测产物落盘；丢弃顺序定向用例（含"超限时最新观察必须保留"）；`priorityOrder` 不再整类排除；客观层对 `starter_pack=false` 的臂可见、引导层不可见。
+- **批次 -1**：遥测值与实际传入值一致的断言；各段字符/token 实测产物落盘；丢弃顺序定向用例（含"超限时最新观察必须保留"）；`priorityOrder` 不再整类排除；客观层对 `starter_pack=false` 的臂可见、引导层不可见；**ADAPT dossier 的分段计量 `residual_chars` 恒为 0，且两种 dossier 模式均被覆盖**。
 - **批次 0**：同单元试用可达且不计入谓词窗口；`source_path` 安全负例（`..`、符号链接、`denyPaths`）；多 `sensor`/`digest` 与 `checker` 共存不被清空；Consumption 事实在手动求解器路径产生、在空输出 sensor 路径不产生。
 - 每条修复做**单点变异**确认有测试守护（恢复旧行为 → 对应用例失败）。
 - `npm run check:boundaries` 零新增违规；`tsc` 与既存失败测试**只与基线比对，不声称通过**。
@@ -598,7 +627,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
 - **G-K · 哪些 kind 应当合并或删除**（§6.3）。Stage E 的 E-j 前须定。
 - **G-ENV · 执行基底的隔离如何解除**（§6.2a 结论一，**新增 2026-12-30**）。TASK 与 ADAPT 的执行环境不相交是形态 A 的结构成因之一，三条候选路径：(a) 给 TASK 一个与 ADAPT 同形的受限 Python 环境（把 `python_probe` 从 `ADAPT_ONLY_TOOLS` 移出并保留只读/回滚约束）——改动最小且直接作用于"解题的不造能力"，**本席倾向**；(b) 给 ADAPT 一条只读的 shell/codemode 通道——作用于"造能力的不解题"，但违反"ADAPT 是受限读/反思窗口"的既有边界；(c) 承认隔离是设计性质，转而让 `source_path` + `test_args` 承担全部验证——此路须先解决结论四所述的验证成本。**选 (a) 或 (b) 都会改变所有 arm 的工具面，已跑数据在该维度上不可比。**
-- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 产生**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
+- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 与 -1-5 产生，TASK 与 ADAPT 两侧须一并定**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
 - 沿用原待决：G1（adapter 指标表）、G3（过程量与质量量的主次）、G4（cassette 分歧策略默认值）、C2（`live().at(-1)` 替代所有权规则）、C3（`pending` 三个消费者的替代方案——**G-P6 会改变 `pending` 语义，两者须一并定**）。
 
 ---
