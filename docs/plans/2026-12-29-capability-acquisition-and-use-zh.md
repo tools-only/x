@@ -139,7 +139,15 @@ continuity 内部：`episodes` 824、`shared_state` 661、**`continuity` 568（`
 
 **这一条直接打在瓶颈发现上**：识别瓶颈所需的事实恰好可能在上下文最紧时消失，**而上下文最紧时正是瓶颈存在时**。修掉 P-2（`latestRole` 单槽）不解决本条。
 
-### 1.4 V-4 · TASK 没有结构化过程证据的入口 ★
+### 1.4 V-4 · TASK 没有结构化过程证据的入口 ★ — **已核实（切片 -1-4，2026-12-30）**
+
+> **结论：`read_folded_output` 不是等价替代。** 三处差距，均已核实到行：
+>
+> 1. **粒度**：`read_process_evidence` 暴露五类**结构化来源**（`process` / `reviews` / `checks` / `findings` / `public`），可按 `event_type`、`actor` 过滤并分页（`host_pi.ts:2227-2235`）；`read_folded_output` 只按 ref 取**单条工具输出的归档全文**（`:6681`、`readFoldedArtifact`）。路径 II 第 1 问需要的是跨单元聚合，TASK 做不到。
+> 2. **可发现性**：ref 只在发生折叠/溢出的那一刻随提示词给出（`:1543`、`:6593`）。`foldedArtifactByKey` 仅用于存储、去重与**在提示词里报一个数量**（`:1287`），**全仓没有任何枚举 ref 的入口**。于是 Agent 被告知"folded_outputs=N archived，调 `read_folded_output(ref)` 可恢复"，却无法得知那 N 个 ref 是什么——ref 一旦滚出上下文即不可恢复。
+> 3. **覆盖面**：只有被折叠或溢出的输出才会归档。未折叠的输出根本没有 ref，无从恢复。
+>
+> **本切片按方案只核实不改**（通解留给 Stage E 的 Inspect）。但第 2 条是一个独立的、与 G-0 无关的表面缺陷：**宣告了可恢复性却不提供寻址方式**。窄修方案是在 `:1287` 已有的那行里附上最近若干个 ref（其余计数），不新增工具、不扩大证据访问范围。**需你批准后再做**，因为它会改变所有臂的提示词字节。
 
 `host_pi.ts:902`：`ADAPT_ONLY_TOOLS = {finish_evolution, read_process_evidence, python_inspect, python_probe}`。
 
@@ -214,6 +222,26 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 | `kernel_runtime.ts:817` | 聚合 | `\|\|=`，一旦为真永久为真 |
 
 若直接用它作判据，**系统会再次高估行政门禁、低估求解件——恰好重新制造形态 B**。
+
+#### 核实于切片 0-2（2026-12-30）：P-5 还有反向的一半，且它瘫痪了 trial 晋升 ★
+
+`kernel_runtime.ts:813` 只在 `intervened === true || action_producing === true` 时计入 intervention，而手动调用路径从不传这两者（`host_pi.ts:1684` 硬编码 `intervened: false`）。**于是 `interventions` 对 Agent 自己的调用恒为 0。**
+
+`tests/kernel_toy_e2e.test.ts` 里 5 条既存失败全部由此单一根因解释：
+
+| 用例 | 实际 | 期望 |
+|---|---|---|
+| settlement reports exact component facts | `reads:1, invocations:0, interventions:0` | `interventions:1` |
+| automatic role runs count as use but not as interventions | `0` | `1` |
+| settlement attributes repeated-unit component use | `reads:1, invocations:1, interventions:0` | `interventions:2` |
+| workflow execution receipt carries proposal identity | `0` | `1` |
+| successful local trials do not export their exact component | `inconclusive` | `promoted` |
+
+最后一条是**下游后果**：trial 判决依赖 intervention 计数，计数恒 0 → 证据不足 → 永远 `inconclusive`，**本地 trial 无法晋升**。
+
+**方向明确且无意图冲突**：这些测试编码的是契约，是实现漂移了——实现后来新增了 `reads` / `invocations` 两个计数器（期望对象里没有这两个键），却同时停止为普通使用递增 `interventions`。按 §3 的阶梯，`invocations` 属 Invocation 层、`interventions` 应为"Agent 自主选择使用"（即非 automatic 的成功使用，机械可判定），`changed_action` 才是 Consumption 层。
+
+**与 G-V1 的处境不同**：那次是我要把代码推离测试所述意图，这次是把代码推回测试所述契约，故不需要额外决策。实现与变异验证放在下一轮（它影响 trial 判决，值得单独一轮做干净）。
 
 ### 2.4 P-6 · 声明预期改善的代价是失去即时应用 ★
 
