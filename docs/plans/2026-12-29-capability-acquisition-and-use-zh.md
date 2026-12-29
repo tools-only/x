@@ -457,10 +457,33 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 | # | 位点 | 证据 | 阻断 |
 |---|---|---|---|
 | **E-1** | `ctx.step()`（`host_pi.ts:4336-4346`）只把 skills/prompts/memories/instruction 推进 `plan`（instruction 截 400 字符、feedback 截 300），返回 `{staged:true}`，**不触发模型推理** | ★ | Code as Policy 无法在程序中请求新判断 |
-| **E-2** | `ctx.runTool()` 把完整结果交给程序，但写回 `plan` 的只有 `summary: rendered.slice(0,300)`（`:4373`） | ★ | **程序 → 模型的回传通道只有 300 字符**；策略算得再多也交付不回去 |
+| **E-2** | `ctx.runTool()` 把完整 `checked.value` 返回给程序（`:4390`），但写回 `plan.toolOutputs` 的只有 `summary: rendered.slice(0,300)`（`:4388`） | ★ | **瓶颈在"程序 → 模型"这一跳，不在程序内部**（口径更正见 §6.2a 结论三）；策略算得再多也交付不回去 |
 | **E-3** | 后台任务在 `new_unit_started`（`:4222`）、`unit_submitted`（`:7116`）、`early_stop`（`:6019`）、`session_shutdown`（`:5401`）四处 `cancelAllRunning` | ★ | **提交即取消**，跨单元常驻计算不存在 |
 
 E-1/E-2 说明 `workflow-ts-v1` 当前**不是**可用的 Code as Policy 基底，瓶颈不在策略语言而在回传。E-3 说明 **Code as Service 的第一版必须走缓存/文件系统，不能依赖常驻进程**——`cache_reuse` 的跨进程复用已被他人用合成数据验证可行 ○。
+
+### 6.2a E-a 审计结果：五类执行环境的能力面 ★（切片 E-a，2026-12-30，纯核实零改动）
+
+| 维度 | CodeMode (`codemode`) | 持久 Python (`python_inspect`) | 子进程 Probe (`python_probe`) | Workflow Worker | 后台任务 (`start_job`…) |
+|---|---|---|---|---|---|
+| 注册闸门 | `workspacePolicy.codemodeActive`（`host_pi.ts:113`，提示 `:1294`） | `kernelEnabled()` = `enablePythonTool !== false`（`:449`），注册于 `:5633` | `workspacePolicy && !kernelEnabled()`（`:3492`/`:5682`）——**与 `python_inspect` 互斥** | 由 host 在 `solveStep`/`beforeSubmit`/`afterSettle` 调起（`:4345`/`:7112`/`:5030`） | `jobManager` 存在（`:6750`） |
+| TASK 可调 | **是** | **否**——在 `ADAPT_ONLY_TOOLS`（`:911`），`session_start` 时被 `stripAdaptOnlyTools()`（`:918`）剥离 | **否**——同上，且运行时再拦 `isAdaptActive()`（`:5690`） | 非工具，TASK 单元开始时自动执行 | **是** |
+| ADAPT 可调 | **否**——`ADAPT_BLOCKED_TASK_TOOLS`（`:912`）含 `codemode` | 是 | 是（`runAdaptPythonProbe` `:927`） | 否 | **否**——`:912` 含 `start_job`/`wait_job`/`get_job`/`cancel_job` |
+| 跨调用状态 | 无 | 同进程持久 | **无**：每次 fresh 子进程（`:945`）；仅 `.harness_cache/` + `task-state.json` + `proposals.jsonl` 经环境变量透传（`:949-956`） | **无**：每次新建 Worker 并 `terminate()`（`workflow_runtime.ts:357`）；仅按源哈希缓存编译产物（`:245-249`） | 进程常驻，但受 E-3 四处 `cancelAllRunning` 截断 |
+| 环境写权限 | 完整 shell | 自述"Environment actions are disabled" | 受保护目标文件改动被快照比对并**回滚**（`:958-973`） | 无直接 FS，只能经 RPC 回调 host | 完整 shell |
+| 时间/规模上限 | 单元 turn 预算（嵌套调用豁免 `:1294`） | 单元 turn 预算 | 60s（`:947` `min(60s, max(30s, pythonTimeoutMs))`） | 默认 120s、`maxOps=16`（`:266-267`）、128MB 堆/4MB 栈（`:341`） | `max_wall_s`，受剩余 run time 约束 |
+| **交付给模型的上限** | 正常 tool result（折叠后可 `read_folded_output` 分页 ≤8000 恢复） | 同左 | 同左 | instruction 400 / feedback 300（`:4355`/`:4358`）、`runTool` summary 300（`:4388`）、`runAgent` answer 350（`:4398`） | `log_ref`/`result_ref` 经 `read_folded_output` 恢复，**无硬上限** |
+| 能否发布组件 | 经 `reflect_component` 可 | 描述自述可用 `@tool` 发布（`:3463`/`:5637`） | 否 | **否**——`runTool` 只能取**已发布**组件（`components.current("tool", name)` `:4363`） | 否 |
+
+**结论一（E-a 的主要发现）：Push/Pull 的根因在执行基底，比先前认定的更硬。**
+TASK 与 ADAPT 的执行环境**不相交**：TASK 持有 shell / codemode / job 而**没有任何 Python 入口**（四个 `ADAPT_ONLY_TOOLS` 全被剥离）；ADAPT 持有 Python 而**没有 shell / codemode / job**。即"写能力的一侧跑不了任务的真实代码路径，跑任务的一侧进不了写能力的环境"——§0.4 形态 A 的成因不止于动机，也是基底隔离的直接后果。
+
+**结论二：实验配置下所谓"持久 Python kernel"并不存在。**
+Frontier `enable_python_tool` 默认 false（`pi_algorithm.py:96`），`kernelEnabled()` 因而为假，`python_inspect` **根本不注册**；ADAPT 唯一的执行环境是 `python_probe`——每次调用全新子进程、无跨调用状态。所有以"持久内核"为前提的设计都不适用于已跑过的 arm 数据。
+
+**结论三：对 E-2 的更正。** 回传瓶颈只在"程序 → 模型"这一跳：workflow 体内部拿到的是**完整** `checked.value`（`:4390`），300 字符的截断发生在写回 `plan.toolOutputs` 时（`:4388`）。因此 E-c 的修法不是"放大 `runTool` 的返回值"，而是给 workflow 一条**把自己算出的结论显式交付给下一轮提示**的通道，并且该通道必须计入 §1.2 的装配预算，否则等于拿掉一个事实上在起作用的上限。
+
+**结论四：`source_path`（P-1）的作用域因此被限定。** 它让 TASK 把 shell/codemode 里已跑通的脚本提拔为组件，但 TASK 侧除 `test_args` 外没有验证环境；ADAPT 侧有验证环境却看不到 TASK 的执行上下文。P-1 降低了誊写成本，**没有**降低验证成本。
 
 ### 6.3 Capability 抽象的简化（本阶段的主要产出）
 
@@ -490,7 +513,7 @@ Stage E 之前不作为验收项（§4）。
 
 | 切片 | 内容 | 前置 |
 |---|---|---|
-| E-a | 审计 CodeMode / Python / Workflow / 子进程 / 后台任务五类执行环境的实际能力与差异 | 与批次 -1 的视图审计合并执行 |
+| ~~E-a~~ | 审计 CodeMode / Python / Workflow / 子进程 / 后台任务五类执行环境的实际能力与差异 | **已完成（2026-12-30）→ §6.2a** |
 | E-b | 以 `harness_ctx` 为统一入口，收敛任务事实、自身能力、历史证据的编程访问 | E-a |
 | E-c | 修 E-2 的回传通道与 E-1 的 `step()` 语义 | E-a；需定回传预算 |
 | E-d | 打通函数 / 模块 / 工具之间的低摩擦复用（Interface + Binding） | 批次 0 的 P-1 |
@@ -565,6 +588,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 - **G-H · 呈现与判据是否脱钩**（§4）。运行前须定。
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
 - **G-K · 哪些 kind 应当合并或删除**（§6.3）。Stage E 的 E-j 前须定。
+- **G-ENV · 执行基底的隔离如何解除**（§6.2a 结论一，**新增 2026-12-30**）。TASK 与 ADAPT 的执行环境不相交是形态 A 的结构成因之一，三条候选路径：(a) 给 TASK 一个与 ADAPT 同形的受限 Python 环境（把 `python_probe` 从 `ADAPT_ONLY_TOOLS` 移出并保留只读/回滚约束）——改动最小且直接作用于"解题的不造能力"，**本席倾向**；(b) 给 ADAPT 一条只读的 shell/codemode 通道——作用于"造能力的不解题"，但违反"ADAPT 是受限读/反思窗口"的既有边界；(c) 承认隔离是设计性质，转而让 `source_path` + `test_args` 承担全部验证——此路须先解决结论四所述的验证成本。**选 (a) 或 (b) 都会改变所有 arm 的工具面，已跑数据在该维度上不可比。**
 - 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 产生**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
 - 沿用原待决：G1（adapter 指标表）、G3（过程量与质量量的主次）、G4（cassette 分歧策略默认值）、C2（`live().at(-1)` 替代所有权规则）、C3（`pending` 三个消费者的替代方案——**G-P6 会改变 `pending` 语义，两者须一并定**）。
 
@@ -616,6 +640,9 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 11. **"把原始动作形态记进账本"是 C1 的最优解——不是。** 它要求宿主猜哪些形态重要；Stage E 的 Inspect 更优（§8）。
 12. **"`workflow-ts-v1` 已具备 Code as Policy 语义"——不成立。** E-1/E-2 表明 `step()` 不触发推理、回传只有 300 字符（§6.2）。
 13. **"独立消融的可分离性必须先于核心机制"——经 PI 判断不采纳**（§11）。
+14. **"E-2 是 `runTool` 的返回值太小"——口径不准。** 程序内部拿到完整值，截断只发生在写回 `plan` 交付给模型的那一跳（§6.2a 结论三）。
+15. **"ADAPT 有持久 Python 内核可用"——在实验配置下不成立。** `enable_python_tool` 默认 false ⇒ `python_inspect` 不注册，ADAPT 实际只有每次全新子进程的 `python_probe`（§6.2a 结论二）。
+16. **"形态 A 主要是动机问题"——不足。** TASK 与 ADAPT 执行基底不相交是同等量级的结构成因（§6.2a 结论一）。
 
 ---
 
