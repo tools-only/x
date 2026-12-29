@@ -414,7 +414,13 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 | `B2` | false | **true** | — | false |
 | `B1_periodic` | false | false | **3** | false |
 
-**没有任何臂同时具备周期楼层与任一 Stage 4 特性。** 处置：保留现有臂不动，新增 `pure_meta + periodic_every_n=3 + job_execution_facts=true + historical_trace_replay=true`；`starter_pack` 取值在 -1-2 落地后重新确定。
+**没有任何臂同时具备周期楼层与任一 Stage 4 特性。**
+
+> **已实现（2026-12-30）**：新增 `B1_periodic_stage4`（`B1_periodic` 的逐字副本，仅翻转两个 Stage 4 标志），以及新 wave `phase4_stage4_floor: [B1_periodic, B1_periodic_stage4]`——**现有臂与现有 wave 一律未动**，故这是一对干净的单因素对照。`tools/run_core_ablations.py:136-148` 已透传这两个标志与 `periodic_every_n`，**无需任何代码改动即已接线**。
+>
+> 新增不变量测试 `test_a_periodic_arm_exercises_the_stage4_feedback_features`：断言存在"楼层 + 两个 Stage 4 特性"的臂、该臂有一个仅差这两个因子的 floor-only 对照、且可由某个 wave 触达。红控在旧配置上以 `assert set()` 失败。**这道断言的作用是防止该缺口被再次无声制造出来**，因为它正是这样产生的。
+>
+> `starter_pack` 取值仍沿用 `false`，待 G-V1 定案后重新确定。
 
 > 更正：他人报告称"`B1` 只开 `job_execution_facts=true`"，实为 `B1_job_facts`；`B1` 两项皆关。
 

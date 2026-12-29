@@ -26,6 +26,7 @@
     "phase4_pilot": ["A", "B1", "B1_periodic", "C"],
     "phase4_jobs": ["B1", "B1_job_facts"],
     "phase4_replay": ["B1", "B2"],
+    "phase4_stage4_floor": ["B1_periodic", "B1_periodic_stage4"],
     "phase3_all": ["A", "B0", "B1", "B1_periodic", "C", "D", "L_full"]
   },
   "variants": {
@@ -132,6 +133,25 @@
       "lock_effort": false,
       "job_execution_facts": false,
       "historical_trace_replay": false
+    },
+    "B1_periodic_stage4": {
+      "label": "Pure Meta + Neutral Periodic Reflection + Stage 4 feedback (job execution facts and historical trace replay both on; the only arm where a periodic floor and the Stage 4 features coexist)",
+      "rq": ["Phase4", "H1", "H2"],
+      "frontier_arm": "pure_meta",
+      "clbench_arm": "pure_meta",
+      "auto_bind": true,
+      "starter_pack": false,
+      "periodic_every_n": 3,
+      "max_keep_draft_without_improvement": 0,
+      "evolution_policy_mode": "none",
+      "fail_fast_on_error": false,
+      "enforce_escalation_guard": false,
+      "token_lambda": 0.0,
+      "consistency_mode": "full",
+      "effort_tier": "E0",
+      "lock_effort": false,
+      "job_execution_facts": true,
+      "historical_trace_replay": true
     },
     "C": {
       "label": "Human Starter Pack baseline (no self-evolution)",

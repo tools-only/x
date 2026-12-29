@@ -419,3 +419,45 @@ def test_phase3_pure_meta_matrix_dry_run_and_command_isolation(tmp_path: Path) -
         only_algorithm = lambda cmd: {token for token in cmd if token.startswith("+algorithm.")}
         assert only_algorithm(planned[arm]) - only_algorithm(planned["B1"]) == {f"+algorithm.{flag}=true"}
         assert only_algorithm(planned["B1"]) - only_algorithm(planned[arm]) == {f"+algorithm.{flag}=false"}
+
+
+def test_a_periodic_arm_exercises_the_stage4_feedback_features() -> None:
+    """Stage 4 feedback was split across arms that have no periodic floor.
+
+    ``B1_periodic`` was the only arm with a floor and it had both Stage 4 features off, while the two
+    arms that enabled one of them (``B1_job_facts``, ``B2``) had no floor. Job feedback and historical
+    trace replay therefore never ran in a configuration that also reviews on a cadence. This asserts
+    the pairing exists so the gap cannot be reintroduced silently.
+    """
+    matrix = json.loads((ROOT / "config/ablations/phase3_pure_meta.json").read_text(encoding="utf-8"))
+    variants = matrix["variants"]
+
+    covered = {
+        name
+        for name, variant in variants.items()
+        if variant.get("periodic_every_n")
+        and variant.get("job_execution_facts")
+        and variant.get("historical_trace_replay")
+    }
+    assert covered, "no arm pairs a periodic review floor with the Stage 4 feedback features"
+
+    # The pairing is only interpretable against a floor-only arm differing in nothing else.
+    for name in covered:
+        variant = variants[name]
+        baseline = next(
+            (
+                other
+                for other in variants.values()
+                if other.get("periodic_every_n") == variant.get("periodic_every_n")
+                and not other.get("job_execution_facts")
+                and not other.get("historical_trace_replay")
+                and other.get("frontier_arm") == variant.get("frontier_arm")
+                and other.get("starter_pack") == variant.get("starter_pack")
+            ),
+            None,
+        )
+        assert baseline is not None, f"{name} has no single-factor floor-only counterpart"
+
+    assert any(
+        set(arms) & covered for arms in matrix["waves"].values()
+    ), "the Stage 4 floor arm is not reachable from any wave"
