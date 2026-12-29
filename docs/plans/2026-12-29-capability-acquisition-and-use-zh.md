@@ -273,7 +273,7 @@ Agent 在 TASK 现场若意识到"我是不是已经试过十几个本质相同�
 | **P-1** | `reflect_component` 无 `source_path`，`body` 只接受内联字符串/对象（`:5693-5694`；全仓零匹配） | ★ | 路径 I 摩擦 — **已实现（切片 0-3，2026-12-30）** |
 | **P-2** | `latestRole` 是单变量（`:592`），`runRole` 每次进入先清空（`:2084`），渲染只一行（`:6512`）；提交时 `checker`（`:7116`）抹掉 receipt 阶段 `digest`（`:4479`） | ★ | 赋能件造了也不起作用 |
 | **P-3** | `python_probe` 以未定义的 `sequence` 作回退（`:5678`） | ★ | 探针可用性 — **已修（切片 0-5，2026-12-30）**，tsc 错误由 48 降至 47，该条精确消失 |
-| ~~**P-7**~~ | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 — **已解决（0-7，`50f68b8`）** |
+| **P-7** | 按文档写的 checker **根本无法发布**：发布门禁要求返回布尔 `ok`，而 `reflect_component` 的说明写的是 `checker-> {'done': bool}` | ★ 运行实证 | 能力创造的 Evaluation 维度 — 发布门禁一半已解决（0-7，`50f68b8`）；**dry-run 一半仍在否决，转 G-ROLE** |
 | **P-4** | dry-run 在 `python.run` 回调内二次进入，而 `wasi_python_kernel.ts:19` 有 `chain` 串行队列 → 构造性死锁 | ★ 机制 / ○ 归因 | 受配置闸门限制，§2.5 |
 | **P-5** | `changed_action` 四处写入语义互斥，§2.3 | ★ | 路径 II 第 4 问 |
 | **P-6** | 携带 `success_predicate` 的组件被推入 `pending`，当轮不生效（`kernel_runtime.ts:348`） | ★ | 路径 II 第 3 问 |
@@ -305,6 +305,26 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 > 即旧门禁**恰好放行了运行时必然失效的那一种，拒绝了唯一能生效的那一种**。这解释了为何 Evaluation 维度在历次运行中没有任何成功样本——它不是"Agent 不写 checker"，而是写对了也发不出去、发出去的必然无效。
 >
 > 唯一被修改的既有断言（`frontier_domain_policy.test.ts:572`）主语不变：`lint_bool` 仍是被拒的 role=checker，只是拒绝信息里的键名随 role 变。依据是 `runRole` 与工具说明，不是新代码。
+
+> **更正（同日，自我推翻）：0-7 只解决了一半，"P-7 已解决"说过头了。** 发布门禁放行之后，**dry-run 接着否决同一个组件**。实测（种入一条历史有效样本后）：
+>
+> | 候选 | dry-run |
+> |---|---|
+> | role=checker，返回 `{'done': False}`（文档契约） | **否决**：`false positive on historical valid unit #1 (output={"done":false})` |
+> | role=checker，返回 `{'ok': True}` | 通过 |
+> | role=invariant，返回 `{'ok': True}` | 通过 |
+>
+> 根因：`dry_run_verifier.ts:164` 用 `isInvariantRole(role)` 判定适用范围，而该谓词（`layered_orchestration_contract.ts:10`）**包含 `checker`**；随后 `:196`/`:235` 判的是 `output.ok`。这就是架构审查 §4.3 预言的那一半，条件（存在历史有效样本）也完全吻合。
+>
+> **这暴露出仓库里有两套互不相容的 "checker" 定义**：
+>
+> | | 定义 A（dry-run + 旧发布门禁 + 两条既有测试） | 定义 B（`runRole` + 工具说明 + 提交前守卫集合） |
+> |---|---|---|
+> | 返回契约 | `{'ok': bool}` | `{'done': bool, violations?}` |
+> | 运行时机 | 作为候选产物的闸门，对历史样本做假阳性分析 | **提交之后**运行，只记录观察 |
+> | 能否阻断提交 | 隐含"能" | **不能**——`host_pi.ts:7107` 的守卫集合显式只取 `preflight`/`invariant` |
+>
+> dry-run 的假阳性分析是为"会阻断提交的闸门"设计的；checker 阻断不了任何东西，对它做这项分析是**范畴错误**。但 `kernel_dry_run_verifier.test.ts:49` 与 `:192` 两条既有测试恰恰以 role=checker + `{'ok':…}` 编码了定义 A，因此这不是单点修复而是定义取舍——**转为待决项 G-ROLE（§10）**，与 G-V1 同类处理：不单方面改写编码了相反意图的测试。
 
 ### 2.3 P-5 · `changed_action` 无法承担判据语义 ★
 
@@ -488,7 +508,7 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 **0-5 · P-3** 机械修复。
 
-**0-7 · checker 契约门禁按 role 拆分（P-7）。** 发布门禁与 `runRole` 对 checker 要求互斥的返回形状；按宿主实际契约拆分，内核不动。**已完成（2026-12-30，`50f68b8`）→ §2.2a**。
+**0-7 · checker 契约门禁按 role 拆分（P-7 的发布门禁一半）。** 发布门禁与 `runRole` 对 checker 要求互斥的返回形状；按宿主实际契约拆分，内核不动。**已完成（2026-12-30，`50f68b8`）→ §2.2a**。**另一半（dry-run 仍按 `ok` 否决 checker）经实证仍在阻断，转 G-ROLE。**
 
 **0-6 · 对照臂配置。** 实际取值 ★：
 
@@ -682,6 +702,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 - **G-H · 呈现与判据是否脱钩**（§4）。运行前须定。
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
 - **G-K · 哪些 kind 应当合并或删除**（§6.3）。Stage E 的 E-j 前须定。
+- **G-ROLE · `checker` 采用哪一套定义**（§2.2a，**新增 2026-12-30**）。仓库里有两套互不相容的定义：A（dry-run + 两条既有测试）把它当 `{'ok': bool}` 闸门并做历史假阳性分析；B（`runRole` + 工具说明 + `host_pi.ts:7107` 守卫集合）把它当提交后、返回 `{'done': bool}`、不阻断任何东西的观察器。**只要两套并存，按文档写的 checker 就发不出去**（0-7 之后发布门禁放行，dry-run 接着否决）。候选：(a) 采用定义 B——`dry_run_verifier.ts:164` 的适用范围收窄为 `preflight`/`invariant`（与 `:7107` 的守卫集合一致），改写 `kernel_dry_run_verifier.test.ts:49`/`:192` 两条断言，**本席倾向**，理由是假阳性分析只对能阻断提交的闸门成立；(b) 采用定义 A——改 `runRole` 与工具说明，让 checker 返回 `ok`，但这与"提交后观察器"的运行时机矛盾；(c) 承认 checker 事实上不可用，Evaluation 维度留空并在报告中写明。**(a) 不改变 preflight/invariant 的任何行为，爆炸半径限于 checker。**
 - **G-FOLD · 审阅会话要不要折叠历史工具结果**（§1.2，**新增 2026-12-30**）。实测一次 8 轮审阅发送 103,906 字符而只读入 21,672（放大 4.8 倍，随轮数二次增长），`messages` 全程只增不减。三条候选：(a) 照搬 TASK 侧 `foldIntraEpisodeToolResults`——保留最近 N 条全文，较旧的折成引用，**而 ADAPT 本就持有 `read_folded_output` 可原样取回**，因此是有损外观、无损信息，**本席倾向**；(b) 给审阅会话一个总字符上限，超限即停止拉证据并要求收尾；(c) 不动，承认这是"证据深度"的代价。**(a) 与 (b) 都会改变所有臂的审阅行为，已跑数据在审阅成本维度不可比**；但 (c) 的代价是形态 B 无法被结构性缓解，只能靠调 `adapt_rounds`。
 - **G-ENV · 执行基底的隔离如何解除**（§6.2a 结论一，**新增 2026-12-30**）。TASK 与 ADAPT 的执行环境不相交是形态 A 的结构成因之一，三条候选路径：(a) 给 TASK 一个与 ADAPT 同形的受限 Python 环境（把 `python_probe` 从 `ADAPT_ONLY_TOOLS` 移出并保留只读/回滚约束）——改动最小且直接作用于"解题的不造能力"，**本席倾向**；(b) 给 ADAPT 一条只读的 shell/codemode 通道——作用于"造能力的不解题"，但违反"ADAPT 是受限读/反思窗口"的既有边界；(c) 承认隔离是设计性质，转而让 `source_path` + `test_args` 承担全部验证——此路须先解决结论四所述的验证成本。**选 (a) 或 (b) 都会改变所有 arm 的工具面，已跑数据在该维度上不可比。**
 - 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 与 -1-5 产生；问法已收窄为"TASK 侧能否照搬 ADAPT 侧在产的丢弃阶梯"**，见 §1.2）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
@@ -739,6 +760,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 15. **"ADAPT 有持久 Python 内核可用"——在实验配置下不成立。** `enable_python_tool` 默认 false ⇒ `python_inspect` 不注册，ADAPT 实际只有每次全新子进程的 `python_probe`（§6.2a 结论二）。
 16. **"形态 A 主要是动机问题"——不足。** TASK 与 ADAPT 执行基底不相交是同等量级的结构成因（§6.2a 结论一）。
 17. **"P-7 是发布门禁过严"——低估。** 实测它对 checker **反向**：放行运行时必然失效的 `{'ok':…}`，拒绝唯一有效的 `{'done':…}`（§2.2a）。
+17a. **"0-7 解决了 P-7"——说过头了（当日自我推翻）。** 发布门禁放行后 dry-run 接着否决同一组件；根因是两套不相容的 checker 定义，转 G-ROLE（§2.2a）。
 18. **"V-2 是 TASK 提示词的问题"——只说了一半。** ADAPT dossier 有对称的**测量**缺口（§1.2）。
 19. **"审阅侧与 TASK 侧的预算缺口对称"——错，方向相反。** ADAPT 侧已有分轨道硬上限、五级丢弃阶梯、受保护段与 `omitted_sections` 通知；缺预算的只有 TASK 侧（§1.2）。
 20. **"形态 B 的 737k ADAPT token 花在 dossier 上"——错（本方案自己写下又自己推翻）。** dossier ≤12000 字符封顶，量级对不上；token 在审阅会话的轮次内部，且现有 `usage` 记录足以归因（§1.2）。**已实测定位**：放大器是 `messages` 的逐轮重发，8 轮审阅放大 4.8 倍、二次增长，28 次审阅即可解释 737k。
