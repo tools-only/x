@@ -118,7 +118,19 @@ continuity 内部：`episodes` 824、`shared_state` 661、**`continuity` 568（`
 
 #### V-2 的另一半：ADAPT dossier 同样无分段尺寸 ★（切片 -1-5，2026-12-30）
 
-V-2 此前只覆盖 TASK 侧。**审阅侧有完全对称的缺口**：`adapt-requests.jsonl` 记了 `dossier_chars` 与 `sections_present`（**只有段落名单，没有任何段落尺寸**），且该记录只在 `_cognitive_adapt_begin` 的 native_turn 路径写；模型驱动路径（`runPendingEvolution` → `captureRequest`）连名单都没有。**形态 B 的 737k ADAPT token 正是花在这里**，而无分段尺寸则预算与丢弃顺序同样无从设计。
+V-2 此前只覆盖 TASK 侧。审阅侧的**测量**缺口是对称的：`adapt-requests.jsonl` 记了 `dossier_chars` 与 `sections_present`（**只有段落名单，没有任何段落尺寸**），且该记录只在 `_cognitive_adapt_begin` 的 native_turn 路径写；模型驱动路径（`runPendingEvolution` → `captureRequest`）连名单都没有。
+
+**但预算缺口不对称——而且方向与原判断相反。** 核实 `host_pi_compact_dossier.ts` 后：ADAPT 侧**已经具备 TASK 侧所缺的全部机制**。
+
+| 机制 | ADAPT dossier | TASK 提示词 |
+|---|---|---|
+| 聚合硬上限 | **有**：`COMPACT_DOSSIER_LIMITS`（`:9`）= engineering 8000 / strategy 6000 / unified 12000 字符 | **无**（§1.2 正文） |
+| 显式丢弃顺序 | **有**：五级阶梯，末级按 `lowerPriority` → 体积逐段驱逐（`:1061-1078`） | **无** |
+| 受保护段集合 | **有**：`protectedSections` 按轨道分（`:1046-1048`） | **无** |
+| 丢弃行为可观测 | **有**：`omitted_sections` 保证上报，装不下就先驱逐别的段也要留住这个通知（`:1093-1114`） | **无** |
+| 降级不破坏可解析性 | **有**：显式声明"永不按字节截断 JSON"（`:1044`） | 不适用 |
+
+**因此 §1.2 要为 TASK 侧设计的"总预算 + 显式丢弃顺序"不必从零发明**：审阅侧已有一套在产的先例，含分轨道上限、受保护段、低优先集合与丢弃通知。G-c 应当按"能否照搬这套阶梯"来问，而不是开放式设计。
 
 > **已实现（2026-12-30，`bbe9bd5`）**：在 `buildBoundaryDossier` 的**两条返回路径共同的收口处**记 `adapt_dossier_assembly`（`total_chars` / `section_chars` / `residual_chars`），因而 compact 与 legacy 两种模式、native_turn 与模型驱动两条路径**一并覆盖**。dossier 是 JSON，段落即顶层键，故**逐段尺寸可精确求得**，不像 TASK 侧需手工枚举——`residual_chars` 为 0 当且仅当键、值与 JSON 标点合起来正好等于交付串，漏记或重复记都会立刻暴露。**只测量，不丢弃、不重排。**
 
@@ -142,6 +154,8 @@ V-2 此前只覆盖 TASK 侧。**审阅侧有完全对称的缺口**：`adapt-re
 **本次测量揭示的两点**：其一，16 段中**有 11.5% 是序列化开销**（键名、冒号、逗号、花括号），这是任何段落预算都无法削减的固定成本，设计预算时必须先扣掉；其二，冷启动状态下占比最高的两段 `objective_facts` + `task_signals` 合计 41%，而它们恰是**宿主计算出来的客观轨迹**，不随组件数量增长——真实运行中组件注册表与过程证据会膨胀，这两段的占比会被稀释，**但 315 字符的结构开销会随段落数线性增加**。
 
 **诚实边界**：这是地板值，不代表形态 B。仓库内无历史 run 产物（`adapt-requests.jsonl` 零份），真实分布须等下一次付费运行；本切片交付的是**测量能力**，不是形态 B 的归因。
+
+> **自我更正（同日）**：本节初稿写"形态 B 的 737k ADAPT token 正是花在这里"——**不成立**。dossier 受 ≤12000 字符硬顶约束（约 3000 token），737k 需要约 245 次审阅才能由 dossier 单独解释，与实际审阅次数不是一个量级。**形态 B 的 token 绝大部分不在装配的提示词里，而在审阅会话内部的轮次**：每轮模型输出、工具结果、多 pass 与多 round 累加。这一归因**现有记录就能回答**——`recordProcess({type:"usage", actor:"adapt"})` 逐条记了每轮用量，`evolutionEconomics.recordAdaptTokens` 做了聚合；缺的是把它按 pass/round/工具切开，不是缺数据。**在那之前不得把形态 B 归因于 dossier 规模。**
 
 ### 1.3 V-3 · 压力下保留最旧的观察，丢弃最新 ★ — **已解决（切片 -1-3，2026-12-30）**
 
@@ -428,7 +442,7 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 **-1-4 · TASK 的证据入口（对 V-4）。** 在 §9 定案前**不移动** `read_process_evidence` 的归属；本切片只确认 TASK 侧在历史被折叠后能否经 `read_folded_output` 取回等价信息，并如实记录答案。通解留给 Stage E。
 
-**-1-5 · 审阅侧的装配测量（对 V-2 的另一半）。** `buildBoundaryDossier` 的收口处记 `adapt_dossier_assembly`，覆盖 compact/legacy 两模式与 native_turn/模型驱动两路径。**与 -1-1 同样只测量不改策略**；dossier 预算与丢弃顺序同属 G-c，须一并定。**已完成（2026-12-30，`bbe9bd5`）→ §1.2**。
+**-1-5 · 审阅侧的装配测量（对 V-2 的另一半）。** `buildBoundaryDossier` 的收口处记 `adapt_dossier_assembly`，覆盖 compact/legacy 两模式与 native_turn/模型驱动两路径。**与 -1-1 同样只测量不改策略**。核实副产物：dossier 预算与丢弃阶梯**本就存在**，G-c 因此改为"TASK 侧能否照搬审阅侧既有阶梯"。**已完成（2026-12-30，`bbe9bd5`）→ §1.2**。
 
 ### 5.2 批次 0 的切片（按序）
 
@@ -643,7 +657,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
 - **G-K · 哪些 kind 应当合并或删除**（§6.3）。Stage E 的 E-j 前须定。
 - **G-ENV · 执行基底的隔离如何解除**（§6.2a 结论一，**新增 2026-12-30**）。TASK 与 ADAPT 的执行环境不相交是形态 A 的结构成因之一，三条候选路径：(a) 给 TASK 一个与 ADAPT 同形的受限 Python 环境（把 `python_probe` 从 `ADAPT_ONLY_TOOLS` 移出并保留只读/回滚约束）——改动最小且直接作用于"解题的不造能力"，**本席倾向**；(b) 给 ADAPT 一条只读的 shell/codemode 通道——作用于"造能力的不解题"，但违反"ADAPT 是受限读/反思窗口"的既有边界；(c) 承认隔离是设计性质，转而让 `source_path` + `test_args` 承担全部验证——此路须先解决结论四所述的验证成本。**选 (a) 或 (b) 都会改变所有 arm 的工具面，已跑数据在该维度上不可比。**
-- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 与 -1-5 产生，TASK 与 ADAPT 两侧须一并定**）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
+- 沿用对齐方案 §7：G-a（payback gate 归属）、G-b（执行前审视边界）、G-c（零值呈现切分点与默认顺序，**所需数据由 -1-1 与 -1-5 产生；问法已收窄为"TASK 侧能否照搬 ADAPT 侧在产的丢弃阶梯"**，见 §1.2）、G-d（CL-Bench 兜底，**合入 `main` 前须有结论**）。
 - 沿用原待决：G1（adapter 指标表）、G3（过程量与质量量的主次）、G4（cassette 分歧策略默认值）、C2（`live().at(-1)` 替代所有权规则）、C3（`pending` 三个消费者的替代方案——**G-P6 会改变 `pending` 语义，两者须一并定**）。
 
 ---
@@ -698,7 +712,9 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 15. **"ADAPT 有持久 Python 内核可用"——在实验配置下不成立。** `enable_python_tool` 默认 false ⇒ `python_inspect` 不注册，ADAPT 实际只有每次全新子进程的 `python_probe`（§6.2a 结论二）。
 16. **"形态 A 主要是动机问题"——不足。** TASK 与 ADAPT 执行基底不相交是同等量级的结构成因（§6.2a 结论一）。
 17. **"P-7 是发布门禁过严"——低估。** 实测它对 checker **反向**：放行运行时必然失效的 `{'ok':…}`，拒绝唯一有效的 `{'done':…}`（§2.2a）。
-18. **"V-2 是 TASK 提示词的问题"——只说了一半。** ADAPT dossier 有完全对称的缺口，且形态 B 的 token 花在那一侧（§1.2）。
+18. **"V-2 是 TASK 提示词的问题"——只说了一半。** ADAPT dossier 有对称的**测量**缺口（§1.2）。
+19. **"审阅侧与 TASK 侧的预算缺口对称"——错，方向相反。** ADAPT 侧已有分轨道硬上限、五级丢弃阶梯、受保护段与 `omitted_sections` 通知；缺预算的只有 TASK 侧（§1.2）。
+20. **"形态 B 的 737k ADAPT token 花在 dossier 上"——错（本方案自己写下又自己推翻）。** dossier ≤12000 字符封顶，量级对不上；token 在审阅会话的轮次内部，且现有 `usage` 记录足以归因（§1.2）。
 
 ---
 
