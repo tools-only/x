@@ -3432,7 +3432,7 @@ test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors 
   assert.ok(activeTools.includes("update_task_state"));
   assert.ok(!activeTools.includes("respond_proposal"));
   assert.ok(!activeTools.includes("bash"));
-  assert.ok(!activeTools.includes("codemode"));
+  assert.ok(activeTools.includes("codemode"));
   assert.ok(!activeTools.includes("start_job"));
   assert.ok(!activeTools.includes("write"));
   assert.ok(!activeTools.includes("edit"));
@@ -3461,9 +3461,10 @@ test("Phase 3: native-turn ADAPT reuses Pi tools, blocks task mutations, honors 
   assert.equal((hooks.get("tool_call")({ toolName: "orient_next_step", input: { decision: "continue", reason: "x" } })).block, true);
   assert.ok(!activeTools.includes("orient_next_step"));
 
-  // ADAPT keeps read/reflect tools but removes general shell/codemode/job execution.
+  // ADAPT keeps read/reflect tools and codemode, but removes general shell/job execution,
+  // and codemode's nested calls stay held to the same ADAPT set (parentToolCallId re-enters this gate).
   assert.equal((hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } })).block, true);
-  assert.equal((hooks.get("tool_call")({ toolName: "codemode", input: { code: "1+1" } })).block, true);
+  assert.equal((hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" }, parentToolCallId: "cm1" })).block, true);
   // Reuses maxToolCallsPerUnit=2 (allows 2 tool calls, blocks the 3rd, still exempts finish_evolution).
   assert.equal(hooks.get("tool_call")({ toolName: "read", input: { path: targetFile } }), undefined);
   assert.equal(hooks.get("tool_call")({ toolName: "reflect_component", input: {} }), undefined);

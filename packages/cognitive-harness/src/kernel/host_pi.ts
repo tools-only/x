@@ -910,10 +910,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let activeAdaptTurn: AdaptActiveTurn | undefined;
   const isAdaptActive = () => Boolean(evolutionController || activeAdaptTurn);
   const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect", "python_probe"]);
-  const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool, "request_evolution", "bash", "powershell", "codemode", "start_job", "wait_job", "get_job", "cancel_job"]);
+  const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool, "request_evolution", "bash", "powershell", "start_job", "wait_job", "get_job", "cancel_job"]);
+  // codemode is allowed, but its nested tool_call events still carry parentToolCallId through this
+  // same gate (checked before the nested-call branch below), so a body is held to this ADAPT set too.
   const ADAPT_ALLOWED_TOOLS = new Set([
     "read", "grep", "find", "ls", "read_component", "search_components", "reflect_component",
-    "read_process_evidence", "read_folded_output", "finish_evolution", "python_inspect", "python_probe", "consult", "update_task_state",
+    "read_process_evidence", "read_folded_output", "finish_evolution", "python_inspect", "python_probe", "consult", "update_task_state", "codemode",
   ]);
   if (options.evolutionEnabled && options.historicalTraceReplay) ADAPT_ALLOWED_TOOLS.add("replay_history");
   const stripAdaptOnlyTools = () => {
@@ -1414,7 +1416,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (activeAdaptTurn && (ADAPT_BLOCKED_TASK_TOOLS().has(name) || !ADAPT_ALLOWED_TOOLS.has(name))) {
       return {
         block: true as const,
-        reason: "ADAPT review is a bounded read/reflect pass: task workspace mutation and general shell/codemode/job execution are disabled; use read/read_component/read_process_evidence/reflect_component/respond_proposal/finish_evolution",
+        reason: "ADAPT review is a bounded read/reflect pass: task workspace mutation, shell, and job execution are disabled; codemode is available but its nested calls are held to the same ADAPT set. Use read/read_component/read_process_evidence/reflect_component/respond_proposal/finish_evolution",
       };
     }
     if (!isAdaptActive() && providerCircuitTripped && !isStop) {
