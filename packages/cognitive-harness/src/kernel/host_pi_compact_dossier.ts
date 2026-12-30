@@ -265,7 +265,7 @@ export function workspaceDelta(wsRoot: string | undefined, list: (subdir: string
   const scripts = files.filter(rel => /\.(py|sh|ps1|js|ts)$/.test(rel) && !rel.startsWith(".harness_tools/")).slice(0, 12);
   const harnessTools = existsSync(resolve(wsRoot, ".harness_tools"))
     ? (list(".harness_tools", 40))
-      .filter(rel => rel.endsWith(".py") && !rel.endsWith("/__init__.py") && !rel.endsWith("/harness_ctx.py"))
+      .filter(rel => rel.endsWith(".py") && !rel.endsWith("/__init__.py") && !rel.endsWith("/harness_ctx.py") && !rel.endsWith("/workspace_tool_ast.py"))
       .map(rel => rel.replace(/^\.harness_tools\//, "").replace(/\.py$/, ""))
     : [];
   let total_bytes = 0;

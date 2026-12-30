@@ -5162,7 +5162,7 @@ test("component module state survives cells until the mirrored set changes", asy
   } finally { host.close(); }
 });
 
-function makeAdaptCapableHost(root: string, workspaceRoot: string, extraWorkspacePolicy: Record<string, unknown> = {}) {
+function makeAdaptCapableHost(root: string, workspaceRoot: string, extraWorkspacePolicy: Record<string, unknown> = {}, extraOptions: Partial<PiHostOptions> = {}) {
   const tools = new Map<string, any>();
   const hooks = new Map<string, any>();
   const commands = new Map<string, any>();
@@ -5190,6 +5190,7 @@ function makeAdaptCapableHost(root: string, workspaceRoot: string, extraWorkspac
     queryMarker: "## Current task query",
     workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, ...extraWorkspacePolicy },
     defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+    ...extraOptions,
   });
   return {
     tools, hooks, commands,
@@ -5350,4 +5351,472 @@ test("enablePythonTool=true keeps the persistent python tool and python_probe st
     assert.ok(tools.has("python"), "the persistent python tool must register when enablePythonTool=true");
     assert.equal(tools.has("python_probe"), false, "python_probe must not register when the kernel is enabled");
   } finally { hooks.get("session_shutdown")?.(); }
+});
+
+function probeToolCode(body: string): string {
+  const ctxSrcDir = join(process.cwd(), "packages", "cognitive-harness", "src");
+  return [
+    "import sys",
+    `sys.path.insert(0, ${JSON.stringify(ctxSrcDir)})`,
+    "import harness_ctx as ctx",
+    body,
+  ].join("\n");
+}
+
+function publishStats(root: string, name: string): { consecutive_publish_failures: number; last_publish_error?: string } | undefined {
+  const stats = JSON.parse(readFileSync(join(root, "components", "stats.json"), "utf8"));
+  return stats[`tool/${name}`];
+}
+
+test("a python_probe @ctx.tool publishes: the component is stored, mounted as a callable tool, and mirrored to .harness_tools/<name>.py", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  try {
+    const probeRes = await tools.get("python_probe").execute("p1", {
+      code: probeToolCode([
+        "@ctx.tool",
+        "def double_it(args):",
+        "    return {'result': args['x'] * 2}",
+        "",
+        "print('defined')",
+      ].join("\n")),
+    });
+    assert.equal(Boolean(probeRes.isError), false, JSON.stringify(probeRes));
+    const payload = JSON.parse(probeRes.content[0].text);
+    assert.deepEqual(payload.rejected, []);
+    assert.equal(payload.published.length, 1);
+    assert.equal(payload.published[0].name, "double_it");
+    assert.equal(payload.published[0].version, 1);
+
+    assert.ok(tools.has("double_it"), "a published tool must be mounted as a native callable tool");
+    const call = await tools.get("double_it").execute("c1", { args: { x: 5 } });
+    assert.equal(Boolean(call.isError), false, JSON.stringify(call));
+    assert.deepEqual(JSON.parse(call.content[0].text), { result: 10 });
+
+    assert.ok(existsSync(join(exportDir, "double_it.py")), "published tool must be mirrored to .harness_tools/<name>.py");
+    assert.match(readFileSync(join(exportDir, "double_it.py"), "utf8"), /def double_it/);
+
+    const read = await tools.get("read_component").execute("r1", { kind: "tool", name: "double_it" });
+    assert.equal(Boolean(read.isError), false, JSON.stringify(read));
+    const component = JSON.parse(read.content[0].text);
+    assert.equal(component.name, "double_it");
+    assert.equal(component.version, 1);
+  } finally { /* no hooks cleanup needed: makeAdaptCapableHost tests close over tools/hooks directly */ }
+});
+
+test("a capability published by one python_probe is importable and callable from a later python_probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-reuse-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const define = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "@ctx.tool",
+      "def triple_it(args):",
+      "    return {'result': args['x'] * 3}",
+    ].join("\n")),
+  });
+  assert.equal(Boolean(define.isError), false, JSON.stringify(define));
+
+  const use = await tools.get("python_probe").execute("p2", {
+    code: [
+      "import sys",
+      `sys.path.insert(0, ${JSON.stringify(exportDir)})`,
+      "import triple_it as mod",
+      "print(mod.triple_it({'x': 4}))",
+    ].join("\n"),
+  });
+  assert.equal(Boolean(use.isError), false, JSON.stringify(use));
+  const payload = JSON.parse(use.content[0].text);
+  assert.match(payload.stdout, /\{'result': 12\}/, "the capability written by the first probe must be importable and callable from a later probe");
+});
+
+test("python_probe @ctx.tool with a reserved name is rejected, the probe result says so, and recordPublishFailure recorded it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-reserved-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot);
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "@ctx.tool",
+      "def bash(args):",
+      "    return {'ok': True}",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, "a rejected publication must mark the probe result as needing attention");
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.deepEqual(payload.published, []);
+  assert.equal(payload.rejected.length, 1);
+  assert.equal(payload.rejected[0].name, "bash");
+  assert.match(payload.rejected[0].rejected, /reserved tool name/);
+  assert.equal(tools.has("bash"), false, "a reserved name must never get mounted as a published tool");
+
+  const stats = publishStats(root, "bash");
+  assert.ok(stats, "recordPublishFailure must create a stats entry for the rejected name");
+  assert.equal(stats!.consecutive_publish_failures, 1);
+  assert.match(stats!.last_publish_error ?? "", /reserved tool name/);
+});
+
+test("python_probe @ctx.tool publication is refused when allowComponentPublication is false, with the reason visible in the probe result", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-disabled-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, {}, { allowComponentPublication: false });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "@ctx.tool",
+      "def quad_it(args):",
+      "    return {'result': args['x'] * 4}",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true);
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.equal(payload.published.length, 0);
+  assert.equal(payload.rejected.length, 1);
+  assert.match(payload.rejected[0].rejected, /online evolution is disabled/);
+  assert.equal(tools.has("quad_it"), false);
+});
+
+test("a python_probe that publishes and also tampers with a protected target leaves no half-applied state", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-tamper-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "def solve(): return 1\n", "utf8");
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { protectedTargetFiles: [targetFile], exportToolsDir: exportDir });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "@ctx.tool",
+      "def quint_it(args):",
+      "    return {'result': args['x'] * 5}",
+      "",
+      `open(${JSON.stringify(targetFile)}, 'w').write('TAMPERED')`,
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true);
+  assert.match(probeRes.content[0].text, /reverted/i);
+  assert.match(probeRes.content[0].text, /publication requests discarded: quint_it/);
+  assert.equal(readFileSync(targetFile, "utf8"), "def solve(): return 1\n", "the tampered target must be reverted");
+  assert.equal(tools.has("quint_it"), false, "a publication from a tampering probe must not be mounted");
+  assert.equal(existsSync(join(exportDir, "quint_it.py")), false, "a publication from a tampering probe must not be mirrored");
+
+  const stats = publishStats(root, "quint_it");
+  assert.ok(stats, "the discarded publication must still be recorded as a publish failure");
+  assert.match(stats!.last_publish_error ?? "", /tampered/i);
+});
+
+test("a python_probe @ctx.tool bundles the same-cell helpers its entry reaches, and the published tool works when invoked", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-helper-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  // No sys.path edit: the probe must find harness_ctx and its validator in the mirror, as in a real run.
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: [
+      "import harness_ctx as ctx",
+      "def offset(value):",
+      "    return value + 1",
+      "def scale(value):",
+      "    return offset(value) * 10",
+      "def unrelated(value):",
+      "    return value",
+      "@ctx.tool",
+      "def scaled(args):",
+      "    return {'result': scale(args['x'])}",
+    ].join("\n"),
+  });
+  assert.equal(Boolean(probeRes.isError), false, JSON.stringify(probeRes));
+  assert.deepEqual(JSON.parse(probeRes.content[0].text).rejected, []);
+
+  const call = await tools.get("scaled").execute("c1", { args: { x: 5 } });
+  assert.equal(Boolean(call.isError), false, JSON.stringify(call));
+  assert.deepEqual(JSON.parse(call.content[0].text), { result: 60 });
+  assert.doesNotMatch(readFileSync(join(exportDir, "scaled.py"), "utf8"), /def unrelated/);
+  assert.ok(existsSync(join(exportDir, "workspace_tool_ast.py")), "the validator must survive the mirror cleanup");
+});
+
+test("a python_probe @ctx.tool that references an undefined name is rejected at publish time, as the kernel path rejects it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-unresolved-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: [
+      "import harness_ctx as ctx",
+      "scratch_value = 17",
+      "@ctx.tool",
+      "def leaky(args):",
+      "    return [scratch_value for _ in args]",
+    ].join("\n"),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.match(payload.stderr, /unresolved tool dependencies: scratch_value/);
+  assert.deepEqual(payload.published, []);
+  assert.equal(tools.has("leaky"), false);
+  assert.equal(existsSync(join(exportDir, "leaky.py")), false);
+});
+
+test("enablePythonTool=true: the persistent kernel's @tool publish_tool path (host_pi.ts publish_tool handler) is unaffected by python_probe publication", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-kernel-publish-unaffected-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeHost({ root, workspaceRoot,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: exportDir, enablePythonTool: true } });
+  assert.equal(tools.has("python_probe"), false, "python_probe must stay absent when the kernel is on");
+  const pub = await tools.get("python").execute("p1", { code: "@tool\ndef sext_it(args):\n    return {'result': args['x'] * 6}" });
+  assert.equal(Boolean(pub.isError), false, JSON.stringify(pub));
+  assert.ok(tools.has("sext_it"), "the kernel's own @tool publish path must still mount the published tool");
+  assert.ok(existsSync(join(exportDir, "sext_it.py")), "the kernel's own @tool publish path must still mirror to .harness_tools/<name>.py");
+});
+
+test("python_probe @ctx.tool publishes the def it decorates, not an earlier def of the same name", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-samename-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "import functools",
+      "def passthrough(fn):",
+      "    @functools.wraps(fn)",
+      "    def inner(args):",
+      "        return fn(args)",
+      "    return inner",
+      "def pick(args):",
+      "    return {'which': 'first'}",
+      "@ctx.tool",
+      "@passthrough",
+      "def pick(args):",
+      "    return {'which': 'second'}",
+    ].join("\n")),
+  });
+  assert.equal(Boolean(probeRes.isError), false, JSON.stringify(probeRes));
+  assert.deepEqual(JSON.parse(probeRes.content[0].text).rejected, []);
+
+  const published = readFileSync(join(exportDir, "pick.py"), "utf8");
+  assert.match(published, /'second'/);
+  assert.doesNotMatch(published, /'first'/);
+  const call = await tools.get("pick").execute("c1", { args: {} });
+  assert.deepEqual(JSON.parse(call.content[0].text), { which: "second" });
+});
+
+test("a python_probe that publishes and then raises leaves no component behind and reports the requests discarded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-raise-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "@ctx.tool",
+      "def first_half(args):",
+      "    return {}",
+      "@ctx.tool",
+      "def second_half(args):",
+      "    return {}",
+      "raise RuntimeError('verification failed')",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.deepEqual(payload.published, []);
+  assert.deepEqual(payload.rejected.map((item: any) => item.name), ["first_half", "second_half"]);
+  for (const item of payload.rejected) assert.match(item.rejected, /exit code 1\); publication was discarded/);
+  for (const name of ["first_half", "second_half"]) {
+    assert.equal(tools.has(name), false);
+    assert.equal(existsSync(join(exportDir, `${name}.py`)), false);
+    const read = await tools.get("read_component").execute("r1", { kind: "tool", name });
+    assert.equal(read.isError, true, JSON.stringify(read));
+  }
+});
+
+test("a decorator-side rejection reaches rejected[] and recordPublishFailure with its own reason, beside discarded requests", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-invalid-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot);
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "scratch_value = 17",
+      "@ctx.tool",
+      "def sound(args):",
+      "    return {}",
+      "@ctx.tool",
+      "def leaky(args):",
+      "    return scratch_value",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.match(payload.stderr, /Traceback[\s\S]*unresolved tool dependencies: scratch_value/);
+  assert.deepEqual(payload.published, []);
+  assert.deepEqual(payload.rejected.map((item: any) => item.name), ["sound", "leaky"]);
+  assert.match(payload.rejected[0].rejected, /publication was discarded/);
+  assert.equal(payload.rejected[1].rejected, "ValueError: unresolved tool dependencies: scratch_value");
+  assert.match(publishStats(root, "leaky")?.last_publish_error ?? "", /unresolved tool dependencies/);
+  assert.equal(tools.has("leaky"), false);
+});
+
+test("a caught decorator-side option error is still reported, and is not treated as a publication request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-options-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot);
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "def bad_scope(args):",
+      "    return {}",
+      "def bad_keyword(args):",
+      "    return {}",
+      "for attempt in (lambda: ctx.tool(scope='bogus')(bad_scope), lambda: ctx.tool(scop='run')(bad_keyword)):",
+      "    try:",
+      "        attempt()",
+      "    except ValueError:",
+      "        pass",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.equal(payload.exit_code, 0);
+  assert.deepEqual(payload.published, []);
+  assert.deepEqual(payload.rejected, [
+    { name: "bad_scope", rejected: "ValueError: invalid @tool scope" },
+    { name: "bad_keyword", rejected: "ValueError: @tool accepts only scope, layer and role keywords" },
+  ]);
+  assert.equal(publishStats(root, "bad_scope")?.consecutive_publish_failures, 1);
+  assert.equal(tools.has("bad_scope") || tools.has("bad_keyword"), false);
+});
+
+test("an ADAPT python_probe cannot revise an existing tool through @ctx.tool, while new ADAPT tools and TASK revisions still publish", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-adapt-revise-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const probe = async (name: string, value: string) => {
+    const res = await tools.get("python_probe").execute("p", {
+      code: probeToolCode(["@ctx.tool", `def ${name}(args):`, `    return '${value}'`].join("\n")),
+    });
+    return { isError: Boolean(res.isError), ...JSON.parse(res.content[0].text) };
+  };
+  const version = async (name: string) =>
+    JSON.parse((await tools.get("read_component").execute("r", { kind: "tool", name })).content[0].text).version;
+  try {
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+
+    assert.equal((await probe("revisable", "v1")).published[0].version, 1);
+    const taskRevision = await probe("revisable", "v2");
+    assert.equal(taskRevision.isError, false, JSON.stringify(taskRevision));
+    assert.equal(taskRevision.published[0].version, 2, "a TASK probe may still revise an existing tool");
+
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    assert.equal(JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8")).ok, true);
+    const revision = await probe("revisable", "v3");
+    assert.equal(revision.isError, true, JSON.stringify(revision));
+    assert.deepEqual(revision.published, []);
+    assert.deepEqual(revision.rejected, [{ name: "revisable", rejected: "Error: revise existing tools with reflect_component in ADAPT" }]);
+    assert.equal(await version("revisable"), 2);
+    assert.match(readFileSync(join(exportDir, "revisable.py"), "utf8"), /'v2'/);
+    assert.equal(publishStats(root, "revisable")?.consecutive_publish_failures, 1);
+    assert.match(publishStats(root, "revisable")?.last_publish_error ?? "", /reflect_component in ADAPT/);
+
+    const fresh = await probe("adapt_fresh", "new");
+    assert.equal(fresh.isError, false, JSON.stringify(fresh));
+    assert.equal(fresh.published[0].version, 1, "an ADAPT probe may still define a new tool");
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "checked" }));
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("a gate rejection partway through a python_probe stops the later publications, as the kernel path does", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-stop-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir });
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode(["before_it", "bash", "after_it"]
+      .flatMap(name => ["@ctx.tool", `def ${name}(args):`, "    return {}"]).join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.deepEqual(payload.published.map((item: any) => item.name), ["before_it"]);
+  assert.deepEqual(payload.rejected.map((item: any) => item.name), ["bash", "after_it"]);
+  assert.match(payload.rejected[0].rejected, /reserved tool name/);
+  assert.equal(payload.rejected[1].rejected, "not attempted: publication stopped when bash was rejected");
+  assert.equal(tools.has("after_it"), false);
+  assert.equal(existsSync(join(exportDir, "after_it.py")), false);
+  assert.equal(publishStats(root, "after_it"), undefined, "an unattempted candidate is not a publish failure");
+
+  const next = await tools.get("python_probe").execute("p2", {
+    code: probeToolCode(["@ctx.tool", "def later_probe(args):", "    return {}"].join("\n")),
+  });
+  assert.equal(Boolean(next.isError), false, "the stop applies to one probe only");
+  assert.deepEqual(JSON.parse(next.content[0].text).published.map((item: any) => item.name), ["later_probe"]);
+});
+
+test("a python_probe rejects a stacked @ctx.tool under any import alias, as the kernel path does", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-stacked-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot);
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "from harness_ctx import tool as publish",
+      "@ctx.tool(scope='run')",
+      "@publish",
+      "def twice(args):",
+      "    return {}",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  assert.deepEqual(payload.published, []);
+  assert.equal(payload.rejected.length, 1);
+  assert.equal(payload.rejected[0].name, "twice");
+  assert.match(payload.rejected[0].rejected, /^ValueError: @tool 'twice' must be a synchronous function/);
+  assert.equal(tools.has("twice"), false);
+});
+
+test("a python_probe @ctx.tool positional argument is a recorded rejection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-probe-publish-positional-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot);
+  const probeRes = await tools.get("python_probe").execute("p1", {
+    code: probeToolCode([
+      "def one(args):",
+      "    return {}",
+      "def two(args):",
+      "    return {}",
+      "for attempt in (lambda: ctx.tool('run')(one), lambda: ctx.tool('run', 'L3')(two)):",
+      "    try:",
+      "        attempt()",
+      "    except ValueError:",
+      "        pass",
+      "@ctx.tool('run')",
+      "def decorated(args):",
+      "    return {}",
+    ].join("\n")),
+  });
+  assert.equal(probeRes.isError, true, JSON.stringify(probeRes));
+  const payload = JSON.parse(probeRes.content[0].text);
+  const reason = "ValueError: @tool accepts only scope, layer and role keywords";
+  assert.deepEqual(payload.published, []);
+  assert.deepEqual(payload.rejected, ["one", "two", "decorated"].map(name => ({ name, rejected: reason })));
+  assert.equal(publishStats(root, "decorated")?.consecutive_publish_failures, 1);
+  assert.equal(tools.has("decorated"), false);
 });

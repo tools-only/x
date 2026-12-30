@@ -1,7 +1,5 @@
 import ast
-import builtins
 import contextlib
-import dis
 import io
 import hashlib
 import json
@@ -117,15 +115,7 @@ def _cell(request):
             _bound_names.update(names)
         tree = ast.parse(code, "<python>")
         candidates = []
-        for node, decorators, imports in _workspace_decorated_functions(tree, code):
-            pos = list(node.args.posonlyargs) + list(node.args.args)
-            min_pos = len(pos) - len(node.args.defaults)
-            max_pos = float("inf") if node.args.vararg is not None else len(pos)
-            req_kw = [a.arg for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults) if d is None]
-            if len(decorators) != 1 or isinstance(node, ast.AsyncFunctionDef) or not (min_pos <= 1 <= max_pos) or req_kw:
-                raise ValueError(
-                    f"@tool {node.name!r} must be a synchronous function callable with one dict argument: def {node.name}(args): ..."
-                )
+        for node, decorators, _ in _workspace_decorated_functions(tree, code):
             scope = "run"
             role = None
             layer = None
@@ -138,33 +128,7 @@ def _cell(request):
                 scope = keywords.get("scope", ast.Constant(value="run")).value
                 layer = keywords.get("layer", ast.Constant(value=None)).value
                 role = keywords.get("role", ast.Constant(value=None)).value
-            scope, layer, role = _workspace_tool_options(scope, layer, role)
-            # Bundle only same-cell plain helpers reachable from this entry.
-            helpers = {item.name: item for item in tree.body
-                       if isinstance(item, ast.FunctionDef) and not item.decorator_list and item.name != node.name}
-            needed = set()
-            pending = [node]
-            for function_node in pending:
-                referenced = {item.id for item in ast.walk(function_node) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)}
-                for helper_name in sorted(referenced & helpers.keys() - needed):
-                    needed.add(helper_name)
-                    pending.append(helpers[helper_name])
-            helper_source = [ast.get_source_segment(code, item) for item in tree.body
-                             if isinstance(item, ast.FunctionDef) and item.name in needed]
-            source = "\n".join(item for item in imports if item) + "\n" + "\n".join([*helper_source, ast.get_source_segment(code, node)])
-            isolated = {"__name__": "__candidate__", "tool": tool}
-            exec(compile(source, "<candidate>", "exec"), isolated)
-            function = isolated[node.name]
-            available = set(function.__globals__)
-            code_objects = [function.__code__, *(isolated[name].__code__ for name in needed)]
-            for compiled in code_objects:
-                code_objects.extend(value for value in compiled.co_consts if isinstance(value, type(compiled)))
-            unresolved = {instruction.argval for compiled in code_objects for instruction in dis.get_instructions(compiled)
-                          if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME")
-                          and instruction.argval not in available and not hasattr(builtins, instruction.argval)}
-            if unresolved:
-                raise ValueError("unresolved tool dependencies: " + ", ".join(sorted(unresolved)))
-            candidates.append((node.name, source, scope, layer, role))
+            candidates.append(_workspace_tool_candidate(tree, code, node, tool, scope, layer, role, stacked=len(decorators) != 1))
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             exec(compile(tree, "<python>", "exec"), _namespace)

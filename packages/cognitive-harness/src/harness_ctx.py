@@ -13,6 +13,8 @@ import ast
 import datetime as _dt
 import difflib
 import hashlib
+import importlib.util
+import inspect
 import json
 import os
 import re as _re
@@ -98,6 +100,75 @@ def _relative_posix(path: Path, base: Path) -> str:
         return path.resolve().relative_to(base.resolve()).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def _probe_publish_request_path() -> Path | None:
+    raw = os.environ.get("HARNESS_PUBLISH_REQUESTS_FILE") or ""
+    return Path(raw.strip()) if raw.strip() else None
+
+
+def _workspace_tool_ast():
+    # By path: a workspace file of the same name must not shadow the host's validator.
+    path = Path(__file__).with_name("workspace_tool_ast.py")
+    spec = importlib.util.spec_from_file_location("workspace_tool_ast", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _append_publish_request(path: Path, rec: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=True) + "\n")
+
+
+def _is_tool_decorator(expr: ast.expr, namespace: dict[str, Any]) -> bool:
+    # Resolved against the probe's own globals, so every import alias counts.
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    if isinstance(expr, ast.Name):
+        return namespace.get(expr.id) is tool
+    return isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) \
+        and getattr(namespace.get(expr.value.id), expr.attr, None) is tool
+
+
+def tool(fn=None, *extra, scope="run", layer=None, role=None, **unknown):
+    """Publish fn as a reusable versioned tool when called from inside a python_probe. Usage: `import
+    harness_ctx as ctx` then `@ctx.tool` (or `@ctx.tool(scope=..., layer=..., role=...)`) on a top-level
+    `def name(args): ...`. The candidate is built and validated as the persistent kernel's @tool does it
+    (same-cell helpers bundled, unresolved dependencies raise here), then passes the same
+    publishWorkspace gate host-side; gate rejections surface in the probe's tool result. Outside a probe
+    this is inert and returns fn unchanged."""
+    if extra or (fn is not None and not callable(fn)):
+        # Deferred to the function application, so the rejection is recorded under its name.
+        fn, unknown = None, {**unknown, "positional": True}
+    if fn is None:
+        return lambda f: tool(f, scope=scope, layer=layer, role=role, **unknown)
+    log_path = _probe_publish_request_path()
+    source_raw = os.environ.get("HARNESS_PROBE_SOURCE_FILE") or ""
+    if log_path is None or not source_raw.strip():
+        return fn
+    try:
+        if unknown:
+            raise ValueError("@tool accepts only scope, layer and role keywords")
+        code = Path(source_raw.strip()).read_text(encoding="utf-8")
+        tree = ast.parse(code)
+        # co_firstlineno is the first decorator's line, node.lineno the def line. The probe runs from stdin.
+        target = getattr(inspect.unwrap(fn), "__code__", None)
+        node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and target is not None
+                     and target.co_filename == "<stdin>" and n.name == target.co_name
+                     and min(item.lineno for item in [n, *n.decorator_list]) == target.co_firstlineno), None)
+        if node is None:
+            raise ValueError(f"@tool {fn.__name__!r}: could not find its own top-level def in the probe source")
+        stacked = sum(_is_tool_decorator(item, inspect.unwrap(fn).__globals__) for item in node.decorator_list) > 1
+        name, source, scope, layer, role = _workspace_tool_ast()._workspace_tool_candidate(
+            tree, code, node, tool, scope, layer, role, stacked=stacked)
+    except Exception as error:
+        _append_publish_request(log_path, {"t": "publish_rejected", "name": fn.__name__,
+                                           "error": f"{type(error).__name__}: {error}"})
+        raise
+    _append_publish_request(log_path, {"t": "publish_tool", "name": name, "source": source, "scope": scope, "layer": layer, "role": role})
+    return fn
 
 
 def state() -> dict[str, Any]:
@@ -1929,6 +2000,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
             "  ctx.run_health() -> dict  # objective eval/duplicate/incomplete counters\n"
             "  ctx.solutions(limit=None, valid_only=False) -> list[dict]  # official lineage\n"
             "  ctx.read_solution(ref='best') -> str\n"
+            "  @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def(args) in a python_probe publishes a reusable versioned tool\n"
             "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
             "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(...) / ctx.cache_reuse(execution_identity, compute, ...)"
         )

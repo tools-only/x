@@ -12,7 +12,7 @@ import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runti
 import { normalizeSuccessPredicate, type SuccessPredicate } from "./trial_controller.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
 import { renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
-import { validatePythonTool, workspacePythonSource } from "../workspace_tool_bridge.ts";
+import { validatePythonTool, workspacePythonSource, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import { defaultLayerForCarrier, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { SettledReasoningProjection } from "../arc_layered_reasoning.ts";
 import { compileLoopGraph, parseLoopSpec, type CompiledLoopGraph } from "../layered_loop.ts";
@@ -62,6 +62,7 @@ import { MAX_TRACE_SAMPLES, replayTrace, traceFacts, type TraceSample } from "./
 const WORK_LIMIT = 128 * 1024;
 const FILE_LIMIT = 16 * 1024;
 const PROBE_OUTPUT_LIMIT = 8 * 1024;
+const HOST_MIRRORED_PY = ["workspace_tool_ast.py", "harness_ctx.py"];
 
 /** Run a standalone Python file in a real child process with its own process
  *  group, bounded by a wall timeout and with truncated stdout/stderr. This
@@ -392,6 +393,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const reviewContinuationPath = resolve(root, "review-continuation.json");
   const taskStatePath = resolve(root, "task-state.json");
   const proposalsPath = resolve(root, "proposals.jsonl");
+  const probePublishRequestsPath = resolve(root, "probe-publish-requests.jsonl");
+  let probePublishRequestReadBytes = 0;
   process.env.HARNESS_TASK_STATE_FILE = taskStatePath;
   process.env.HARNESS_PROPOSALS_FILE = proposalsPath;
   const readTaskStateSafe = () => readTaskState(taskStatePath);
@@ -847,19 +850,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         try { chmodSync(initPath, 0o444); } catch { /* best effort on platforms without chmod */ }
         clearExportBytecode(exportToolsDir);
       }
-      const ctxSourcePath = fileURLToPath(new URL("../harness_ctx.py", import.meta.url));
-      if (existsSync(ctxSourcePath)) {
-        const ctxBody = readFileSync(ctxSourcePath, "utf8");
-        const ctxTargetPath = resolve(exportToolsDir, "harness_ctx.py");
-        if (!existsSync(ctxTargetPath) || readFileSync(ctxTargetPath, "utf8") !== ctxBody) {
-          if (existsSync(ctxTargetPath)) try { chmodSync(ctxTargetPath, 0o644); } catch { /* ignore */ }
-          writeFileSync(ctxTargetPath, ctxBody, "utf8");
-          try { chmodSync(ctxTargetPath, 0o444); } catch { /* best effort */ }
+      for (const hostFile of HOST_MIRRORED_PY) {
+        const sourcePath = fileURLToPath(new URL(`../${hostFile}`, import.meta.url));
+        if (!existsSync(sourcePath)) continue;
+        const hostBody = readFileSync(sourcePath, "utf8");
+        const targetPath = resolve(exportToolsDir, hostFile);
+        if (!existsSync(targetPath) || readFileSync(targetPath, "utf8") !== hostBody) {
+          if (existsSync(targetPath)) try { chmodSync(targetPath, 0o644); } catch { /* ignore */ }
+          writeFileSync(targetPath, hostBody, "utf8");
+          try { chmodSync(targetPath, 0o444); } catch { /* best effort */ }
           clearExportBytecode(exportToolsDir);
         }
       }
       for (const entry of readdirSync(exportToolsDir)) {
-        if (entry === "__init__.py" || entry === "harness_ctx.py" || !entry.endsWith(".py") || names.has(entry)) continue;
+        if (entry === "__init__.py" || HOST_MIRRORED_PY.includes(entry) || !entry.endsWith(".py") || names.has(entry)) continue;
         try { unlinkSync(resolve(exportToolsDir, entry)); } catch { /* best effort */ }
         clearExportBytecode(exportToolsDir);
       }
@@ -1014,6 +1018,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           HARNESS_CACHE_EVENT_LOG: cacheEventLogPath,
           HARNESS_TASK_STATE_FILE: taskStatePath,
           HARNESS_PROPOSALS_FILE: proposalsPath,
+          HARNESS_PUBLISH_REQUESTS_FILE: probePublishRequestsPath,
+          HARNESS_PROBE_SOURCE_FILE: probeRef,
         },
       });
       let tampered = false;
@@ -1032,15 +1038,28 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           } catch { /* best effort revert */ }
         }
       }
+      // As in the persistent kernel, publication requires the whole run to succeed; a failed or
+      // tampering probe must not leave a half-applied set behind.
+      const discardReason = tampered ? "python_probe tampered with a protected target file; publication was discarded"
+        : out.timed_out ? "python_probe timed out; publication was discarded"
+        : out.exit_code !== 0 ? `python_probe failed (exit code ${out.exit_code}); publication was discarded`
+        : undefined;
+      const publishOutcomes = await ingestProbePublishRequests(discardReason);
       ingestCacheEvents();
       const probeActor = isAdaptActive() ? "adapt" : "task";
       if (tampered) {
         recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt, target_tampered: true });
-        return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
+        const discarded = publishOutcomes.filter(outcome => outcome.rejected === discardReason).map(outcome => outcome.name);
+        const invalid = publishOutcomes.filter(outcome => outcome.rejected !== discardReason);
+        return result(`python_probe is read-only and modified a protected target file; changes were reverted${
+          discarded.length ? `; publication requests discarded: ${discarded.join(", ")}` : ""}${
+          invalid.length ? `; publication rejected: ${invalid.map(outcome => `${outcome.name}: ${outcome.rejected}`).join("; ")}` : ""}`, true);
       }
       recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt });
-      return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
-        out.timed_out || out.exit_code !== 0);
+      const published = publishOutcomes.filter(outcome => !outcome.rejected);
+      const rejected = publishOutcomes.filter(outcome => outcome.rejected);
+      return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out, published, rejected },
+        out.timed_out || out.exit_code !== 0 || rejected.length > 0);
     } catch (error) {
       return result(String(error), true);
     }
@@ -1342,7 +1361,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const archiveFiles = countWorkspaceFiles(".archive");
     const harnessToolsDir = resolve(wsRoot!, ".harness_tools");
     const harnessTools = existsSync(harnessToolsDir)
-      ? readdirSync(harnessToolsDir).filter(name => name.endsWith(".py") && name !== "__init__.py" && name !== "harness_ctx.py").length
+      ? readdirSync(harnessToolsDir).filter(name => name.endsWith(".py") && name !== "__init__.py" && !HOST_MIRRORED_PY.includes(name)).length
       : 0;
     const taskListing = taskList.length
       ? `: ${taskList.join(", ")}${taskFiles > taskList.length ? ", ..." : ""}`
@@ -2191,6 +2210,68 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }) + "\n", { flag: "a" });
       } catch { /* best-effort audit */ }
     }
+  };
+  /** Drain the records a python_probe's `harness_ctx.tool` decorator wrote this run and run each
+   *  publish_tool request through the same gate and bookkeeping the persistent kernel's @tool
+   *  publication path uses (host_pi.ts publish_tool handler): prime[0]/allowComponentPublication guards,
+   *  reserved-name rejection, publishWorkspace, recordChange, the component_change process record,
+   *  mountTool, syncExportTools, recordPublishFailure on error. publish_rejected records keep the
+   *  decorator's own reason. With a `discardReason` every publish_tool request is rejected unapplied.
+   *  A gate rejection stops the later requests, as the kernel bridge raises on the first one. */
+  const ingestProbePublishRequests = async (discardReason: string | undefined): Promise<Array<{ name: string; version?: number; unchanged?: boolean; rejected?: string }>> => {
+    const outcomes: Array<{ name: string; version?: number; unchanged?: boolean; rejected?: string }> = [];
+    if (!existsSync(probePublishRequestsPath)) return outcomes;
+    let buf: Buffer;
+    try {
+      const size = statSync(probePublishRequestsPath).size;
+      if (size < probePublishRequestReadBytes) probePublishRequestReadBytes = 0;
+      if (size === probePublishRequestReadBytes) return outcomes;
+      buf = readFileSync(probePublishRequestsPath).subarray(probePublishRequestReadBytes, size);
+    } catch { return outcomes; }
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl < 0) return outcomes;
+    const chunk = buf.subarray(0, lastNl + 1).toString("utf8");
+    probePublishRequestReadBytes += lastNl + 1;
+    let stoppedBy: string | undefined;
+    for (const line of chunk.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec: WorkspaceToolRequest & { error?: unknown };
+      try { rec = JSON.parse(trimmed); } catch { continue; }
+      if (rec.t !== "publish_tool" && rec.t !== "publish_rejected") continue;
+      const name = String(rec.name ?? "");
+      const refusal = rec.t === "publish_rejected" ? String(rec.error) : discardReason;
+      if (refusal !== undefined) {
+        components.recordPublishFailure(name, cycle, cycle, refusal);
+        outcomes.push({ name, rejected: refusal });
+        continue;
+      }
+      if (stoppedBy !== undefined) {
+        outcomes.push({ name, rejected: `not attempted: publication stopped when ${stoppedBy} was rejected` });
+        continue;
+      }
+      try {
+        if (!prime[0]) throw new Error("automatic tool publication requires P1");
+        if (!allowComponentPublication) throw new Error("online evolution is disabled: @tool publication is blocked in this arm");
+        if (reserved.includes(name)) throw new Error("reserved tool name");
+        const previous = components.current("tool", name);
+        // The rule the ADAPT kernel entry already enforces: a revision during ADAPT goes through
+        // reflect_component, which is where the trial and its predicate get registered.
+        if (previous && isAdaptActive()) throw new Error("revise existing tools with reflect_component in ADAPT");
+        const item = await system.publishWorkspace(rec);
+        if (previous?.version === item.version) { outcomes.push({ name, version: item.version, unchanged: true }); continue; }
+        components.recordChange("tool", name, cycle, cycle);
+        recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: previous ? "redefine" : "define" });
+        mountTool(name);
+        syncExportTools();
+        outcomes.push({ name, version: item.version });
+      } catch (error) {
+        components.recordPublishFailure(name, cycle, cycle, String(error));
+        outcomes.push({ name, rejected: String(error) });
+        stoppedBy = name;
+      }
+    }
+    return outcomes;
   };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
@@ -3629,7 +3710,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const adaptProbeTool = workspacePolicy && !kernelEnabled()
       ? {
           name: "python_probe",
-          description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+          description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
           parameters: Type.Object({ code: Type.String() }),
           execute: async (args: Record<string, any>) => runAdaptPythonProbe(boundary.sequence, args?.code),
         }
@@ -5837,7 +5918,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         name: "python_probe",
         label: "python_probe",
         executionMode: "sequential",
-        description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+        description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
         parameters: Type.Object({ code: Type.String() }),
         execute: async (_id: string, args: Record<string, any>) => {
           // `sequence` is not bound in this scope, so the fallback threw a ReferenceError whenever
