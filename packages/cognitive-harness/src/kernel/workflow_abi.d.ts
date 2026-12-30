@@ -56,6 +56,7 @@ export type EvolveOptions = {
   trigger?: string;
   inquiry?: unknown;
   focus?: string[];
+  diagnostic_ref?: string;
 };
 
 export type SettleOutcome = {

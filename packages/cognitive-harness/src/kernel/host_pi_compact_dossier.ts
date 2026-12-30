@@ -585,10 +585,20 @@ export function buildCompactDossier(input: Record<string, any>): string {
       const orientProbes = events.filter(event => event.type === "orient_decision" && event.decision === "probe")
         .map(event => omitEmpty({ sequence: event.sequence, via: "orient_next_step", tool: event.probe_tool, reason: clip(event.reason, 80) }));
       const allProbes = [...probes, ...orientProbes].sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)).slice(-4);
-      if (!orient.length && !allProbes.length) return {};
+      // Without the signal that triggered it, a diagnosis-driven request reaches the reviewer
+      // indistinguishable from a free-roaming one; resolved=false is the host's own verdict on it.
+      const evolutionRequests = events.filter(event => event.type === "task_evolution_requested").slice(-2)
+        .map(event => omitEmpty({
+          sequence: event.sequence,
+          reason: clip(event.reason, 120),
+          diagnostic_ref: event.diagnostic_ref,
+          diagnostic_ref_resolved: event.diagnostic_ref_resolved,
+        }));
+      if (!orient.length && !allProbes.length && !evolutionRequests.length) return {};
       return {
         orient_decisions: orient.length ? orient : undefined,
         probe_usage: allProbes.length ? { count: probes.length + orientProbes.length, recent: allProbes } : undefined,
+        evolution_requests: evolutionRequests.length ? evolutionRequests : undefined,
       };
     })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),

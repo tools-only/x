@@ -627,7 +627,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let activeWorkflowPlan: ActiveWorkflowPlan | undefined;
   let solveStepEvolveRequest: { component: string; version: number; hash?: string; inputSequence?: number; trigger?: string; focus?: string[] } | undefined;
-  let taskEvolutionRequest: { sequence: number; reason: string; focus?: string[] } | undefined;
+  let taskEvolutionRequest: { sequence: number; reason: string; focus?: string[]; diagnosticRef?: string; diagnosticRefResolved?: boolean } | undefined;
   const workflowPlans = new Map<number, ActiveWorkflowPlan>();
   // Distinguishes several workflow preparations inside one unit by call identity, not by recency.
   let workflowCallsThisUnit = 0;
@@ -636,6 +636,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   /** A rejection about how a request was spelled or enveloped, not about what it meant:
    *  ADAPT does not pay a thinking round for these (see runEvolutionSession formatGraceRounds). */
   const formatRejection = (value: unknown) => ({ ...result(value, true), format_error: true });
+  // Shared by request_evolution and workflow evolve(): a diagnostic_ref must name a signal with a
+  // non-zero count on the Diagnostics line, or an exact failure signature/action fingerprint/component
+  // ref, before ADAPT can be told it is diagnosis-driven rather than free-roaming.
+  const resolveDiagnosticRef = (raw: unknown): { ref: string; present: boolean; resolved: boolean } => {
+    const ref = String(raw ?? "").trim();
+    if (!ref) return { ref, present: false, resolved: false };
+    const snapshot = system.diagnostics();
+    const resolved = [
+      // TASK sees these as `name=count` on the Diagnostics line; a zero count is not a signal.
+      ...renderDiagnosticSummary(snapshot).split(" ").slice(1).filter(token => !token.endsWith("=0"))
+        .flatMap(token => [token, token.split("=")[0]]),
+      ...snapshot.repetition.repeatedActionFingerprints.map(item => item.fingerprint),
+      ...snapshot.stagnation.repeatedFailureSignatures.map(item => item.signature),
+      ...snapshot.capabilityFriction.failingTools.map(item => item.ref),
+      ...snapshot.capabilityFriction.unusedShownComponents.map(item => item.ref),
+      ...snapshot.epistemicGaps.unverifiedMemories,
+      ...snapshot.epistemicGaps.contradictedComponents,
+      ...snapshot.cognitiveProfile.revisedUnsupportedMemories,
+    ].includes(ref);
+    return { ref, present: true, resolved };
+  };
   const mounted = new Set<string>();
   const mountedDescriptions = new Map<string, string>();
   const boundToolSamples = new Map<string, { version: number; example: string }>();
@@ -1112,7 +1133,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     extraStrategyPass: boolean;
     /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
     trackLabel?: string;
-    agentRequest?: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] };
+    agentRequest?: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[]; diagnosticRef?: string; diagnosticRefResolved?: boolean };
     cadenceSnapshot: {
       review_boundary: number;
       units_since_strategy_review: number;
@@ -5342,7 +5363,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           const pendingSolveEvolve = solveStepEvolveRequest;
           const pendingTaskEvolve = taskEvolutionRequest;
-          let activeAgentRequest: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] } | undefined;
+          let activeAgentRequest: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[]; diagnosticRef?: string; diagnosticRefResolved?: boolean } | undefined;
           if (!receipt.run_complete && options.evolutionEnabled && !defaultEvo?.lockPeriodic) {
             if (pendingTaskEvolve) {
               if (maxReviews > 0 && adaptReviewsTriggered >= maxReviews) {
@@ -5355,6 +5376,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   source: "task_tool",
                   reason: pendingTaskEvolve.reason,
                   ...(pendingTaskEvolve.focus?.length ? { focus: pendingTaskEvolve.focus } : {}),
+                  ...(pendingTaskEvolve.diagnosticRef
+                    ? { diagnosticRef: pendingTaskEvolve.diagnosticRef, diagnosticRefResolved: pendingTaskEvolve.diagnosticRefResolved }
+                    : {}),
                 };
               }
             } else if (afterSettleState !== "executed" && pendingSolveEvolve) {
@@ -6284,9 +6308,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     name: "request_evolution",
     label: "request_evolution",
     executionMode: "sequential",
-    description: "Request an isolated global self-review pass at the end of the current unit. Fails cleanly when evolution scheduling is disabled or locked to a periodic cadence.",
+    description: "Request an isolated global bottleneck diagnosis at the end of the current unit. Trigger it from a diagnostic signal (repeated failure signature, stagnation, repeated actions, tool errors), not to recap the unit, and name that signal in diagnostic_ref. Fails cleanly when evolution scheduling is disabled or locked to a periodic cadence.",
     parameters: Type.Object({
       reason: Type.String(),
+      diagnostic_ref: Type.Optional(Type.String({ description: "Signal behind this request: a name with a non-zero count on the Diagnostics line, or an exact failure signature, action fingerprint or component ref." })),
       focus: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_id, args) {
@@ -6302,12 +6327,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const focus = Array.isArray(args?.focus)
         ? args.focus.map((item: unknown) => String(item ?? "").trim()).filter(Boolean)
         : undefined;
-      taskEvolutionRequest = { sequence: syncedSequence, reason, ...(focus?.length ? { focus } : {}) };
+      const diagnosticRef = resolveDiagnosticRef(args?.diagnostic_ref);
+      taskEvolutionRequest = { sequence: syncedSequence, reason, ...(focus?.length ? { focus } : {}),
+        ...(diagnosticRef.present ? { diagnosticRef: diagnosticRef.ref, diagnosticRefResolved: diagnosticRef.resolved } : {}) };
       recordProcess({
         type: "task_evolution_requested",
         sequence: syncedSequence,
         reason,
         ...(focus?.length ? { focus } : {}),
+        ...(diagnosticRef.present ? { diagnostic_ref: diagnosticRef.ref } : {}),
+        diagnostic_ref_present: diagnosticRef.present,
+        diagnostic_ref_resolved: diagnosticRef.resolved,
+        // Advisory only: a wrong hard gate would turn a recoverable miss into an unrecoverable one.
+        would_block: !diagnosticRef.resolved,
       });
       return result({ ok: true, scheduled: true, deferred_to_settle: true });
     },
@@ -6698,7 +6730,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             "[Self-View]",
             `mounted_components=${active.length} (tool=${countByKind("tool")}, workflow=${countByKind("orchestration")}, memory=${countByKind("memory")}, skill=${countByKind("skill")}, subagent=${countByKind("subagent")}, prompt=${countByKind("prompt")}) | auto_bind=${autoBindEnabled}`,
             "writable_surface: reflect_component(op=\"upsert\"|\"define\"|\"redefine\"|\"restore\"|\"retire\") for tool (def <name>(args), optional role=\"preflight\"|\"invariant\"|\"checker\"|\"digest\"|\"sensor\"|\"library\"), memory (optional check:tool:<name>), skill, prompt, subagent (via consult), orchestration ({\"controls\":{...}}, // loop-policy-ts-v1, or // workflow-ts-v1 exporting solveStep/beforeSubmit/afterSettle).",
-            "reflection_window: call request_evolution(reason, focus?) to schedule an isolated global reflection pass with full trajectory evidence at unit settlement.",
+            "diagnosis_window: when a diagnostic signal shows a bottleneck (repeated failure signature, stagnation, repeated actions, tool errors), call request_evolution(reason, diagnostic_ref, focus?) to schedule an isolated global diagnosis with full trajectory evidence at unit settlement.",
           ].join("\n");
         })()
       : "";
@@ -7295,7 +7327,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     return { ok: false, error: String(err) };
                   }
                 },
-                evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown }) => {
+                evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown; diagnostic_ref?: unknown }) => {
                   const defaultEvoNow = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
                   if (!options.evolutionEnabled || defaultEvoNow?.lockPeriodic) {
                     return { ok: false, error: "evolution scheduling is disabled or locked to periodic cadence" };
@@ -7304,7 +7336,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   const focus = Array.isArray(evolveOpts?.focus)
                     ? evolveOpts.focus.map(item => String(item).trim()).filter(Boolean)
                     : undefined;
-                  taskEvolutionRequest = { sequence: syncedSequence, reason: trigger, ...(focus?.length ? { focus } : {}) };
+                  const diagnosticRef = resolveDiagnosticRef(evolveOpts?.diagnostic_ref);
+                  taskEvolutionRequest = { sequence: syncedSequence, reason: trigger, ...(focus?.length ? { focus } : {}),
+                    ...(diagnosticRef.present ? { diagnosticRef: diagnosticRef.ref, diagnosticRefResolved: diagnosticRef.resolved } : {}) };
+                  recordProcess({
+                    type: "task_evolution_requested",
+                    sequence: syncedSequence,
+                    reason: trigger,
+                    ...(focus?.length ? { focus } : {}),
+                    ...(diagnosticRef.present ? { diagnostic_ref: diagnosticRef.ref } : {}),
+                    diagnostic_ref_present: diagnosticRef.present,
+                    diagnostic_ref_resolved: diagnosticRef.resolved,
+                    // Advisory only: a wrong hard gate would turn a recoverable miss into an unrecoverable one.
+                    would_block: !diagnosticRef.resolved,
+                  });
                   return { ok: true, value: { scheduled: true, deferred_to_settle: true } };
                 },
               },
