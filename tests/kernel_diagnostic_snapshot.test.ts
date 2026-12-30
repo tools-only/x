@@ -109,6 +109,25 @@ test("successful outcomes reset streaks and prechecks do not become external fai
   assert.match(core.renderDiagnosticSummary(result), /unprechecked_failures=1/);
 });
 
+test("summary counts repeated failure signature groups without exposing their content", () => {
+  const root = mkdtempSync(join(tmpdir(), "kernel-diag-signatures-"));
+  const log = new core.EventLog(join(root, "events.jsonl"));
+  const state = new core.ContinuityStateStore(join(root, "state.json"), {
+    facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")) });
+  const summary = () => core.renderDiagnosticSummary(core.diagnosticSnapshot({ log, continuity: state.snapshot() }));
+  const fail = (unitId: number, failureSignature: string) => log.append({ unitId, actor: "system", kind: "unit_outcome",
+    provenance: "evaluator", payload: { valid: false, failureSignature } });
+  assert.match(summary(), / failure_signatures=0 /);
+  fail(1, "TypeError");
+  fail(2, "ValueError");
+  assert.match(summary(), / failure_signatures=0 /);
+  fail(3, "TypeError");
+  fail(4, "ValueError");
+  fail(5, "TypeError");
+  assert.match(summary(), / failure_signatures=2 /);
+  assert.doesNotMatch(summary(), /TypeError|ValueError/);
+});
+
 test("diagnostics expose cognitiveProfile layer balance, component counts, and revised unsupported memories", () => {
   const root = mkdtempSync(join(tmpdir(), "kernel-diag-profile-"));
   const log = new core.EventLog(join(root, "events.jsonl"));

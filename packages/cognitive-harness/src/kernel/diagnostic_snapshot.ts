@@ -164,6 +164,7 @@ export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
   const signals = [
     ["repeated_actions", snapshot.repetition.repeatedActionFingerprints.length],
     ["no_progress", snapshot.stagnation.noProgressStreak], ["invalid_units", snapshot.stagnation.consecutiveInvalidUnits],
+    ["failure_signatures", snapshot.stagnation.repeatedFailureSignatures.length],
     ["unverified_memories", snapshot.epistemicGaps.unverifiedMemories.length], ["contradicted", snapshot.epistemicGaps.contradictedComponents.length],
     ["revised_unsupported_memories", snapshot.cognitiveProfile.revisedUnsupportedMemories.length],
     ["open_questions", snapshot.epistemicGaps.openQuestionCount], ["unprechecked_failures", snapshot.capabilityFriction.unprecheckedExternalFailures],
