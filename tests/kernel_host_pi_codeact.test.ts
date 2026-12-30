@@ -5820,3 +5820,221 @@ test("a python_probe @ctx.tool positional argument is a recorded rejection", asy
   assert.equal(publishStats(root, "decorated")?.consecutive_publish_failures, 1);
   assert.equal(tools.has("decorated"), false);
 });
+
+function processRecords(root: string): any[] {
+  return readFileSync(join(root, "process-evidence.jsonl"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+}
+
+function registeredTrials(root: string, name: string): any[] {
+  const state = JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"));
+  return state.trials.filter((trial: any) => trial.name === name);
+}
+
+test("the reflect_component form path keeps its results, trial registration, mirror and process records", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-reflect-form-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir }, { allowRetireAnyKind: true });
+  const reflect = async (args: Record<string, unknown>) => {
+    const res = await tools.get("reflect_component").execute("f", args);
+    return [Boolean(res.isError), res.content[0].text];
+  };
+  const body = (value: number) => `def scorer(args):\n    return {'n': ${value}}`;
+
+  assert.deepEqual(await reflect({ op: "define", kind: "tool", name: "Scorer", body: body(1), test_args: {} }),
+    [false, "tool/scorer v1 active (verified with test_args)"]);
+  assert.deepEqual(await reflect({ op: "define", kind: "tool", name: "scorer", body: body(2),
+    success_predicate: { metric: "score", direction: "increase", window: 2 } }), [false, "tool/scorer v2 active"]);
+  const predicate = { metric: "score", direction: "increase", compare: "vs_baseline", window: 2 };
+  assert.deepEqual(registeredTrials(root, "scorer").map(trial => [trial.version, trial.status, trial.predicate]),
+    [[2, "trial", predicate]]);
+  const [refused, reason] = await reflect({ op: "define", kind: "tool", name: "bash", body: "def bash(args):\n    return {}" });
+  assert.equal(refused, true);
+  assert.match(reason as string, /^Error: reserved tool name/);
+  assert.equal(publishStats(root, "bash")?.consecutive_publish_failures, 1);
+  assert.deepEqual(await reflect({ op: "restore", kind: "tool", name: "scorer", version: 1 }), [false, "tool/scorer v3 active"]);
+  assert.match(readFileSync(join(exportDir, "scorer.py"), "utf8"), /'n': 1/);
+  assert.deepEqual(await reflect({ op: "retire", kind: "tool", name: "scorer" }), [false, "tool/scorer v4 retired"]);
+  assert.equal(existsSync(join(exportDir, "scorer.py")), false);
+
+  const records = processRecords(root);
+  assert.deepEqual(records.filter(item => item.type === "component_change").map(item => [item.op, item.version]),
+    [["define", 1], ["redefine", 2], ["restore", 3], ["retire", 4]]);
+  assert.deepEqual(records.filter(item => item.type === "predicate_declared").map(item => [item.component, item.predicate]),
+    [["tool/scorer@v2", predicate]]);
+});
+
+async function probeJson(tools: Map<string, any>, ...lines: string[]) {
+  const res = await tools.get("python_probe").execute("p", { code: probeToolCode(lines.join("\n")) });
+  return { res, payload: JSON.parse(res.content[0].text) };
+}
+
+async function componentHead(tools: Map<string, any>, name: string) {
+  const res = await tools.get("read_component").execute("r", { kind: "tool", name });
+  if (res.isError) return res.content[0].text as string;
+  const item = JSON.parse(res.content[0].text);
+  return { version: item.version as number, retired: Boolean(item.retired) };
+}
+
+function toolDef(name: string, value: string): string[] {
+  return ["@ctx.tool", `def ${name}(args):`, `    return '${value}'`];
+}
+
+function pyBody(name: string, value: string): string {
+  return JSON.stringify(`def ${name}(args):\n    return '${value}'`);
+}
+
+function reflectHost(prefix: string, policy: Record<string, unknown> = {}, extra: Partial<PiHostOptions> = {}) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  return { root, workspaceRoot, exportDir,
+    ...makeAdaptCapableHost(root, workspaceRoot, { exportToolsDir: exportDir, ...policy }, extra) };
+}
+
+test("a python_probe ctx.retire retires a component with the same effect as the reflect_component form", async () => {
+  const run = async (mode: "form" | "code") => {
+    const host = reflectHost(`codeact-reflect-retire-${mode}-`, {}, { allowRetireAnyKind: true });
+    await probeJson(host.tools, ...toolDef("helper", "v1"));
+    assert.equal(existsSync(join(host.exportDir, "helper.py")), true);
+    let text: string;
+    if (mode === "form") {
+      text = (await host.tools.get("reflect_component").execute("f", { op: "retire", kind: "tool", name: "helper" })).content[0].text;
+    } else {
+      const { res, payload } = await probeJson(host.tools, "ctx.retire('tool', 'helper')");
+      assert.equal(Boolean(res.isError), false, JSON.stringify(payload));
+      assert.equal(res.mutated, true);
+      assert.deepEqual(payload.rejected, []);
+      assert.deepEqual(payload.reflected.map((item: any) => [item.op, item.kind, item.name]), [["retire", "tool", "helper"]]);
+      text = payload.reflected[0].result;
+    }
+    const call = await host.tools.get("helper").execute("c", { args: {} });
+    return { text, head: await componentHead(host.tools, "helper"), callRefused: Boolean(call.isError),
+      mirrored: existsSync(join(host.exportDir, "helper.py")),
+      changes: processRecords(host.root).filter(item => item.type === "component_change").map(item => [item.op, item.name, item.version]) };
+  };
+  const form = await run("form");
+  assert.equal(form.text, "tool/helper v2 retired");
+  assert.equal(form.mirrored, false);
+  assert.equal(form.callRefused, true);
+  assert.deepEqual(await run("code"), form);
+});
+
+test("an ADAPT python_probe revises a tool through ctx.revise and the success predicate's trial is registered", async () => {
+  const { root, tools, hooks, commands } = reflectHost("codeact-reflect-trial-");
+  try {
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+    await probeJson(tools, ...toolDef("scorer", "v1"));
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    assert.equal(JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8")).ok, true);
+
+    const { res, payload } = await probeJson(tools,
+      `ctx.revise('tool', 'scorer', body=${pyBody("scorer", "v2")},`,
+      "           success_predicate={'metric': 'score', 'direction': 'increase', 'window': 2})");
+    assert.equal(Boolean(res.isError), false, JSON.stringify(payload));
+    assert.deepEqual(payload.reflected, [{ op: "upsert", kind: "tool", name: "scorer", result: "tool/scorer v2 active" }]);
+    const predicate = { metric: "score", direction: "increase", compare: "vs_baseline", window: 2 };
+    assert.deepEqual(registeredTrials(root, "scorer").map(trial => [trial.version, trial.status, trial.predicate]),
+      [[2, "trial", predicate]]);
+    assert.deepEqual(processRecords(root).filter(item => item.type === "predicate_declared").map(item => [item.component, item.actor]),
+      [["tool/scorer@v2", "adapt"]]);
+
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ assistant_text: "revised" }));
+    const review = JSON.parse(readFileSync(join(root, "evolution-latest.json"), "utf8"));
+    assert.deepEqual(review.mutations, ["reflect_component"]);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("a refused reflect request surfaces its reason in the probe result and stops the requests after it", async () => {
+  const { root, tools } = reflectHost("codeact-reflect-refused-");
+  await probeJson(tools, ...toolDef("helper", "v1"));
+  const { res, payload } = await probeJson(tools,
+    "ctx.retire('tool', 'helper')",
+    `ctx.revise('tool', 'other', body=${pyBody("other", "v1")})`,
+    ...toolDef("later", "v1"));
+  assert.equal(res.isError, true);
+  assert.equal(Boolean(res.mutated), false);
+  assert.deepEqual(payload.reflected, []);
+  assert.deepEqual(payload.published, []);
+  assert.deepEqual(payload.rejected.map((item: any) => item.name), ["later", "helper", "other"]);
+  assert.equal(payload.rejected[0].rejected, "not attempted: publication stopped when retire tool/helper was rejected");
+  assert.match(payload.rejected[1].rejected, /retire is only available for orchestration/);
+  assert.equal(payload.rejected[2].rejected, "not attempted: requests stopped when retire tool/helper was rejected");
+  assert.deepEqual(await componentHead(tools, "helper"), { version: 1, retired: false });
+  assert.equal(tools.has("other") || tools.has("later"), false);
+  assert.match(publishStats(root, "helper")?.last_publish_error ?? "", /retire is only available/);
+
+  const schema = await probeJson(tools, `ctx.revise('tool', 'other', body=${pyBody("other", "v1")}, layer='L9')`);
+  assert.equal(schema.res.isError, true);
+  assert.match(schema.payload.rejected[0].rejected, /Validation failed for tool "reflect_component"[\s\S]*layer/);
+  assert.equal(tools.has("other"), false, "a value the form's schema refuses must not be stored from code");
+
+  const typo = await probeJson(tools, `ctx.revise('tool', 'other', body=${pyBody("other", "v1")}, sucess_predicate={})`);
+  assert.equal(typo.res.isError, true);
+  assert.match(typo.payload.stderr, /unknown component field\(s\): sucess_predicate/);
+  assert.equal(tools.has("other"), false);
+
+  const gated = reflectHost("codeact-reflect-hook-", { onBeforeToolCall: ({ toolName }: { toolName: string }) =>
+    toolName === "reflect_component" ? { block: true, reason: "host policy refuses reflection" } : undefined });
+  const blocked = await probeJson(gated.tools, `ctx.revise('tool', 'other', body=${pyBody("other", "v1")})`);
+  assert.equal(blocked.res.isError, true);
+  assert.match(blocked.payload.rejected[0].rejected, /host policy refuses reflection/);
+  assert.equal(gated.tools.has("other"), false);
+
+  const frozen = reflectHost("codeact-reflect-disabled-", {}, { allowComponentPublication: false });
+  const disabled = await probeJson(frozen.tools, `ctx.revise('tool', 'other', body=${pyBody("other", "v1")})`);
+  assert.match(disabled.payload.rejected[0].rejected, /online evolution is disabled/);
+  assert.equal(frozen.tools.has("other"), false);
+});
+
+test("publications and reflect requests from one python_probe apply in call order", async () => {
+  const { tools, exportDir } = reflectHost("codeact-reflect-order-", {}, { allowRetireAnyKind: true });
+  const published = await probeJson(tools, ...toolDef("flip", "v1"), "ctx.retire('tool', 'flip')");
+  assert.equal(Boolean(published.res.isError), false, JSON.stringify(published.payload));
+  assert.deepEqual(published.payload.reflected.map((item: any) => item.result), ["tool/flip v2 retired"]);
+  assert.equal(await componentHead(tools, "flip"), "Error: component not found");
+
+  const republished = await probeJson(tools, "ctx.restore('tool', 'flip', 1)", "ctx.retire('tool', 'flip')", ...toolDef("flip", "v2"));
+  assert.equal(Boolean(republished.res.isError), false, JSON.stringify(republished.payload));
+  assert.deepEqual(republished.payload.reflected.map((item: any) => item.result),
+    ["tool/flip v3 active", "tool/flip v4 retired"]);
+  assert.equal(republished.payload.published[0].version, 5);
+  assert.deepEqual(await componentHead(tools, "flip"), { version: 5, retired: false });
+  assert.match(readFileSync(join(exportDir, "flip.py"), "utf8"), /'v2'/);
+});
+
+test("a python_probe that fails or tampers has its reflect requests discarded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-reflect-discard-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "x = 1\n", "utf8");
+  const { tools } = makeAdaptCapableHost(root, workspaceRoot, { protectedTargetFiles: [targetFile] }, { allowRetireAnyKind: true });
+  await probeJson(tools, ...toolDef("helper", "v1"));
+  const requests = ["ctx.retire('tool', 'helper')", `ctx.revise('tool', 'newbie', body=${pyBody("newbie", "v1")})`];
+
+  const failed = await probeJson(tools, ...requests, "raise RuntimeError('verification failed')");
+  assert.equal(failed.res.isError, true);
+  assert.deepEqual(failed.payload.reflected, []);
+  assert.deepEqual(failed.payload.rejected.map((item: any) => [item.op, item.name]), [["retire", "helper"], ["upsert", "newbie"]]);
+  for (const item of failed.payload.rejected) assert.match(item.rejected, /exit code 1\); reflect request was discarded/);
+  assert.match(publishStats(root, "newbie")?.last_publish_error ?? "", /discarded/);
+
+  const tampered = await tools.get("python_probe").execute("p", {
+    code: probeToolCode([...requests, `open(${JSON.stringify(targetFile)}, 'w').write('TAMPERED')`].join("\n")),
+  });
+  assert.equal(tampered.isError, true);
+  assert.match(tampered.content[0].text, /reflect requests discarded: retire tool\/helper, upsert tool\/newbie/);
+  assert.equal(readFileSync(targetFile, "utf8"), "x = 1\n");
+
+  const clean = await probeJson(tools, "print('nothing requested')");
+  assert.deepEqual([clean.payload.reflected, clean.payload.rejected], [[], []], "discarded requests must not replay later");
+  assert.deepEqual(await componentHead(tools, "helper"), { version: 1, retired: false });
+  assert.equal(tools.has("newbie"), false);
+});

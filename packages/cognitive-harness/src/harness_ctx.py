@@ -107,6 +107,11 @@ def _probe_publish_request_path() -> Path | None:
     return Path(raw.strip()) if raw.strip() else None
 
 
+def _probe_reflect_request_path() -> Path | None:
+    raw = os.environ.get("HARNESS_REFLECT_REQUESTS_FILE") or ""
+    return Path(raw.strip()) if raw.strip() else None
+
+
 def _workspace_tool_ast():
     # By path: a workspace file of the same name must not shadow the host's validator.
     path = Path(__file__).with_name("workspace_tool_ast.py")
@@ -116,10 +121,12 @@ def _workspace_tool_ast():
     return module
 
 
-def _append_publish_request(path: Path, rec: dict[str, Any]) -> None:
+def _append_request(path: Path, rec: dict[str, Any]) -> None:
+    # NaN/Infinity would be a line the host cannot parse, dropping the request without a word.
+    line = json.dumps(rec, ensure_ascii=True, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=True) + "\n")
+        fh.write(line + "\n")
 
 
 def _is_tool_decorator(expr: ast.expr, namespace: dict[str, Any]) -> bool:
@@ -164,11 +171,49 @@ def tool(fn=None, *extra, scope="run", layer=None, role=None, **unknown):
         name, source, scope, layer, role = _workspace_tool_ast()._workspace_tool_candidate(
             tree, code, node, tool, scope, layer, role, stacked=stacked)
     except Exception as error:
-        _append_publish_request(log_path, {"t": "publish_rejected", "name": fn.__name__,
-                                           "error": f"{type(error).__name__}: {error}"})
+        _append_request(log_path, {"t": "publish_rejected", "name": fn.__name__,
+                                   "error": f"{type(error).__name__}: {error}"})
         raise
-    _append_publish_request(log_path, {"t": "publish_tool", "name": name, "source": source, "scope": scope, "layer": layer, "role": role})
+    _append_request(log_path, {"t": "publish_tool", "name": name, "source": source, "scope": scope, "layer": layer, "role": role})
     return fn
+
+
+_REFLECT_FIELDS = frozenset({
+    "body", "source_path", "summary", "role", "readonly", "pure", "equivalence_key", "reuse",
+    "when", "test_args", "success_predicate", "layer", "scope",
+})
+
+
+def _request_reflect(op: str, kind: str, name: str, fields: dict[str, Any], **required: Any) -> None:
+    # A misspelled success_predicate passed through would publish with no trial, silently.
+    unknown = sorted(set(fields) - _REFLECT_FIELDS)
+    if unknown:
+        raise TypeError(f"unknown component field(s): {', '.join(unknown)}")
+    log_path = _probe_reflect_request_path()
+    if log_path is None:
+        raise RuntimeError("ctx.revise/restore/retire work only inside a python_probe")
+    publish_path = _probe_publish_request_path()
+    # Where this call falls among the @ctx.tool publications, so the host applies both in call order.
+    after = publish_path.stat().st_size if publish_path is not None and publish_path.exists() else 0
+    _append_request(log_path, {"t": "reflect", "after_publish": after,
+                               "args": {"op": op, "kind": kind, "name": name, **required, **fields}})
+
+
+def revise(kind: str, name: str, **fields: Any) -> None:
+    """Define or redefine a component from inside a python_probe, e.g. ctx.revise("tool", "x", body=source,
+    success_predicate={"metric": "score", "direction": "increase"}). Takes reflect_component's fields.
+    Applied after the probe exits, through the same handler; the probe result reports the outcome."""
+    _request_reflect("upsert", kind, name, fields)
+
+
+def restore(kind: str, name: str, version: int, **fields: Any) -> None:
+    """Restore an earlier version of a component; applied after the python_probe exits."""
+    _request_reflect("restore", kind, name, fields, version=version)
+
+
+def retire(kind: str, name: str) -> None:
+    """Retire a component; applied after the python_probe exits."""
+    _request_reflect("retire", kind, name, {})
 
 
 def state() -> dict[str, Any]:
@@ -2001,6 +2046,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
             "  ctx.solutions(limit=None, valid_only=False) -> list[dict]  # official lineage\n"
             "  ctx.read_solution(ref='best') -> str\n"
             "  @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def(args) in a python_probe publishes a reusable versioned tool\n"
+            "  ctx.revise(kind, name, body=..., success_predicate=...) / ctx.restore(kind, name, version) / ctx.retire(kind, name) in a python_probe: reflect_component operations, applied after the probe exits\n"
             "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
             "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(...) / ctx.cache_reuse(execution_identity, compute, ...)"
         )

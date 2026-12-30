@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { LayeredComponents, normalizeComponentName, type Component, type CompositionCaller, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { normalizeSuccessPredicate, type SuccessPredicate } from "./trial_controller.ts";
@@ -395,6 +396,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const proposalsPath = resolve(root, "proposals.jsonl");
   const probePublishRequestsPath = resolve(root, "probe-publish-requests.jsonl");
   let probePublishRequestReadBytes = 0;
+  const probeReflectRequestsPath = resolve(root, "probe-reflect-requests.jsonl");
+  let probeReflectRequestReadBytes = 0;
   process.env.HARNESS_TASK_STATE_FILE = taskStatePath;
   process.env.HARNESS_PROPOSALS_FILE = proposalsPath;
   const readTaskStateSafe = () => readTaskState(taskStatePath);
@@ -1019,6 +1022,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           HARNESS_TASK_STATE_FILE: taskStatePath,
           HARNESS_PROPOSALS_FILE: proposalsPath,
           HARNESS_PUBLISH_REQUESTS_FILE: probePublishRequestsPath,
+          HARNESS_REFLECT_REQUESTS_FILE: probeReflectRequestsPath,
           HARNESS_PROBE_SOURCE_FILE: probeRef,
         },
       });
@@ -1040,26 +1044,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       // As in the persistent kernel, publication requires the whole run to succeed; a failed or
       // tampering probe must not leave a half-applied set behind.
-      const discardReason = tampered ? "python_probe tampered with a protected target file; publication was discarded"
-        : out.timed_out ? "python_probe timed out; publication was discarded"
-        : out.exit_code !== 0 ? `python_probe failed (exit code ${out.exit_code}); publication was discarded`
+      const discardCause = tampered ? "python_probe tampered with a protected target file"
+        : out.timed_out ? "python_probe timed out"
+        : out.exit_code !== 0 ? `python_probe failed (exit code ${out.exit_code})`
         : undefined;
-      const publishOutcomes = await ingestProbePublishRequests(discardReason);
+      const { published: publishOutcomes, reflected: reflectOutcomes, publicationDiscard } = await ingestProbeRequests(discardCause);
       ingestCacheEvents();
       const probeActor = isAdaptActive() ? "adapt" : "task";
       if (tampered) {
         recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt, target_tampered: true });
-        const discarded = publishOutcomes.filter(outcome => outcome.rejected === discardReason).map(outcome => outcome.name);
-        const invalid = publishOutcomes.filter(outcome => outcome.rejected !== discardReason);
+        const discarded = publishOutcomes.filter(outcome => outcome.rejected === publicationDiscard).map(outcome => outcome.name);
+        const invalid = publishOutcomes.filter(outcome => outcome.rejected !== publicationDiscard);
         return result(`python_probe is read-only and modified a protected target file; changes were reverted${
           discarded.length ? `; publication requests discarded: ${discarded.join(", ")}` : ""}${
-          invalid.length ? `; publication rejected: ${invalid.map(outcome => `${outcome.name}: ${outcome.rejected}`).join("; ")}` : ""}`, true);
+          invalid.length ? `; publication rejected: ${invalid.map(outcome => `${outcome.name}: ${outcome.rejected}`).join("; ")}` : ""}${
+          reflectOutcomes.length ? `; reflect requests discarded: ${reflectOutcomes.map(outcome => `${outcome.op} ${outcome.kind}/${outcome.name}`).join(", ")}` : ""}`, true);
       }
       recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt });
       const published = publishOutcomes.filter(outcome => !outcome.rejected);
-      const rejected = publishOutcomes.filter(outcome => outcome.rejected);
-      return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out, published, rejected },
+      const reflected = reflectOutcomes.filter(outcome => !outcome.rejected);
+      const rejected = [...publishOutcomes, ...reflectOutcomes].filter(outcome => outcome.rejected);
+      const output: ReturnType<typeof result> & { mutated?: boolean } = result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out, published, reflected, rejected },
         out.timed_out || out.exit_code !== 0 || rejected.length > 0);
+      // The non-native ADAPT session counts a reflect_component call by name; this is its equivalent.
+      if (reflected.length > 0) output.mutated = true;
+      return output;
     } catch (error) {
       return result(String(error), true);
     }
@@ -2211,43 +2220,93 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch { /* best-effort audit */ }
     }
   };
-  /** Drain the records a python_probe's `harness_ctx.tool` decorator wrote this run and run each
-   *  publish_tool request through the same gate and bookkeeping the persistent kernel's @tool
-   *  publication path uses (host_pi.ts publish_tool handler): prime[0]/allowComponentPublication guards,
-   *  reserved-name rejection, publishWorkspace, recordChange, the component_change process record,
-   *  mountTool, syncExportTools, recordPublishFailure on error. publish_rejected records keep the
-   *  decorator's own reason. With a `discardReason` every publish_tool request is rejected unapplied.
-   *  A gate rejection stops the later requests, as the kernel bridge raises on the first one. */
-  const ingestProbePublishRequests = async (discardReason: string | undefined): Promise<Array<{ name: string; version?: number; unchanged?: boolean; rejected?: string }>> => {
-    const outcomes: Array<{ name: string; version?: number; unchanged?: boolean; rejected?: string }> = [];
-    if (!existsSync(probePublishRequestsPath)) return outcomes;
+  const readNewRequestLines = (path: string, readBytes: number) => {
+    const lines: Array<{ text: string; end: number }> = [];
+    if (!existsSync(path)) return { lines, readBytes };
     let buf: Buffer;
     try {
-      const size = statSync(probePublishRequestsPath).size;
-      if (size < probePublishRequestReadBytes) probePublishRequestReadBytes = 0;
-      if (size === probePublishRequestReadBytes) return outcomes;
-      buf = readFileSync(probePublishRequestsPath).subarray(probePublishRequestReadBytes, size);
-    } catch { return outcomes; }
-    const lastNl = buf.lastIndexOf(0x0a);
-    if (lastNl < 0) return outcomes;
-    const chunk = buf.subarray(0, lastNl + 1).toString("utf8");
-    probePublishRequestReadBytes += lastNl + 1;
+      const size = statSync(path).size;
+      if (size < readBytes) readBytes = 0;
+      if (size === readBytes) return { lines, readBytes };
+      buf = readFileSync(path).subarray(readBytes, size);
+    } catch { return { lines, readBytes }; }
+    let start = 0;
+    for (let newline = buf.indexOf(0x0a); newline >= 0; newline = buf.indexOf(0x0a, start)) {
+      lines.push({ text: buf.toString("utf8", start, newline).trim(), end: readBytes + newline + 1 });
+      start = newline + 1;
+    }
+    return { lines, readBytes: readBytes + start };
+  };
+  type PublishOutcome = { name: string; version?: number; unchanged?: boolean; rejected?: string };
+  type ReflectOutcome = { op: string; kind: string; name: string; result?: string; rejected?: string };
+  /** Drain the records a python_probe wrote through `harness_ctx`. publish_tool requests run through the
+   *  same gate and bookkeeping the persistent kernel's @tool publication path uses (host_pi.ts publish_tool
+   *  handler): prime[0]/allowComponentPublication guards, reserved-name rejection, publishWorkspace,
+   *  recordChange, the component_change process record, mountTool, syncExportTools, recordPublishFailure
+   *  on error. publish_rejected records keep the decorator's own reason. reflect requests run through
+   *  reflectComponent. With a `discardCause` every request is rejected unapplied.
+   *
+   *  Both files drain as one sequence in the order the probe issued the calls (a reflect record carries the
+   *  publish file's size at its call), and the first gate rejection stops the rest, as the kernel bridge
+   *  raises on the first one. What gets applied is therefore always a prefix of the program's own calls;
+   *  draining one file and then the other could retire what the program had just republished. */
+  const ingestProbeRequests = async (discardCause: string | undefined) => {
+    const published: PublishOutcome[] = [];
+    const reflected: ReflectOutcome[] = [];
+    const publications = readNewRequestLines(probePublishRequestsPath, probePublishRequestReadBytes);
+    probePublishRequestReadBytes = publications.readBytes;
+    const reflections = readNewRequestLines(probeReflectRequestsPath, probeReflectRequestReadBytes);
+    probeReflectRequestReadBytes = reflections.readBytes;
+    const parse = (line: { text: string }): any => { try { return JSON.parse(line.text); } catch { return undefined; } };
+    const records: any[] = [];
+    let next = 0;
+    for (const line of reflections.lines) {
+      const rec = parse(line);
+      if (rec?.t !== "reflect") continue;
+      while (next < publications.lines.length && publications.lines[next]!.end <= rec.after_publish) records.push(parse(publications.lines[next++]!));
+      records.push(rec);
+    }
+    records.push(...publications.lines.slice(next).map(parse));
+    const publicationDiscard = discardCause && `${discardCause}; publication was discarded`;
+    const reflectDiscard = discardCause && `${discardCause}; reflect request was discarded`;
     let stoppedBy: string | undefined;
-    for (const line of chunk.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let rec: WorkspaceToolRequest & { error?: unknown };
-      try { rec = JSON.parse(trimmed); } catch { continue; }
-      if (rec.t !== "publish_tool" && rec.t !== "publish_rejected") continue;
+    for (const rec of records) {
+      if (rec?.t === "reflect") {
+        const op = String(rec.args?.op), kind = String(rec.args?.kind), name = normalizeComponentName(rec.args?.name);
+        const reject = (reason: string) => reflected.push({ op, kind, name, rejected: reason });
+        if (reflectDiscard !== undefined) {
+          if (kind === "tool") components.recordPublishFailure(name, cycle, cycle, reflectDiscard);
+          reject(reflectDiscard);
+          continue;
+        }
+        if (stoppedBy !== undefined) {
+          reject(`not attempted: requests stopped when ${stoppedBy} was rejected`);
+          continue;
+        }
+        try {
+          // Pi validates arguments against the schema before execute, and the host policy hook can refuse
+          // the tool by name; calling the handler directly would skip both.
+          const args = validateToolArguments(reflectTool, { type: "toolCall", id: "probe-reflect", name: "reflect_component", arguments: rec.args });
+          const blocked = workspacePolicy?.onBeforeToolCall?.({ toolName: "reflect_component", input: args }) as { block: true; reason: string } | undefined;
+          if (blocked?.block) throw new Error(blocked.reason);
+          const outcome = await reflectComponent(args);
+          const text = outcome.content[0]!.text;
+          if (!outcome.isError) { reflected.push({ op, kind, name, result: text }); continue; }
+          reject(text);
+        } catch (error) { reject(String(error)); }
+        stoppedBy = `${op} ${kind}/${name}`;
+        continue;
+      }
+      if (rec?.t !== "publish_tool" && rec?.t !== "publish_rejected") continue;
       const name = String(rec.name ?? "");
-      const refusal = rec.t === "publish_rejected" ? String(rec.error) : discardReason;
+      const refusal = rec.t === "publish_rejected" ? String(rec.error) : publicationDiscard;
       if (refusal !== undefined) {
         components.recordPublishFailure(name, cycle, cycle, refusal);
-        outcomes.push({ name, rejected: refusal });
+        published.push({ name, rejected: refusal });
         continue;
       }
       if (stoppedBy !== undefined) {
-        outcomes.push({ name, rejected: `not attempted: publication stopped when ${stoppedBy} was rejected` });
+        published.push({ name, rejected: `not attempted: publication stopped when ${stoppedBy} was rejected` });
         continue;
       }
       try {
@@ -2259,19 +2318,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         // reflect_component, which is where the trial and its predicate get registered.
         if (previous && isAdaptActive()) throw new Error("revise existing tools with reflect_component in ADAPT");
         const item = await system.publishWorkspace(rec);
-        if (previous?.version === item.version) { outcomes.push({ name, version: item.version, unchanged: true }); continue; }
+        if (previous?.version === item.version) { published.push({ name, version: item.version, unchanged: true }); continue; }
         components.recordChange("tool", name, cycle, cycle);
         recordProcess({ type: "component_change", kind: "tool", name, version: item.version, op: previous ? "redefine" : "define" });
         mountTool(name);
         syncExportTools();
-        outcomes.push({ name, version: item.version });
+        published.push({ name, version: item.version });
       } catch (error) {
         components.recordPublishFailure(name, cycle, cycle, String(error));
-        outcomes.push({ name, rejected: String(error) });
+        published.push({ name, rejected: String(error) });
         stoppedBy = name;
       }
     }
-    return outcomes;
+    return { published, reflected, publicationDiscard };
   };
   const runRole = async (role: "digest" | "sensor" | "checker" | "invariant", args: Record<string, unknown>, sequence: number) => {
     if (!prime[0]) return;
@@ -3710,7 +3769,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const adaptProbeTool = workspacePolicy && !kernelEnabled()
       ? {
           name: "python_probe",
-          description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+          description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. ctx.revise(kind, name, body=..., success_predicate=..., ...) (defines or redefines), ctx.restore(kind, name, version) and ctx.retire(kind, name) are the reflect_component operations as calls: applied after the probe exits, in call order, through the same gates and trial registration; the result reports reflected/rejected. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
           parameters: Type.Object({ code: Type.String() }),
           execute: async (args: Record<string, any>) => runAdaptPythonProbe(boundary.sequence, args?.code),
         }
@@ -5918,7 +5977,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         name: "python_probe",
         label: "python_probe",
         executionMode: "sequential",
-        description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
+        description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). 'import harness_ctx as ctx' then @ctx.tool (or @ctx.tool(scope=..., layer=..., role=...)) on a top-level def publishes it as a reusable versioned tool the same way the persistent kernel's @tool does; the result reports published/rejected with the rejection reason. ctx.revise(kind, name, body=..., success_predicate=..., ...) (defines or redefines), ctx.restore(kind, name, version) and ctx.retire(kind, name) are the reflect_component operations as calls: applied after the probe exits, in call order, through the same gates and trial registration; the result reports reflected/rejected. Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
         parameters: Type.Object({ code: Type.String() }),
         execute: async (_id: string, args: Record<string, any>) => {
           // `sequence` is not bound in this scope, so the fallback threw a ReferenceError whenever
@@ -5969,308 +6028,309 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       })),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
-    async execute(_id, rawArgs) {
-      if (!allowComponentPublication) {
-        return result("online evolution is disabled: component publication is blocked in this arm", true);
+    execute: (_id: string, rawArgs: Record<string, any>) => reflectComponent(rawArgs),
+  };
+  const reflectComponent = async (rawArgs: any) => {
+    if (!allowComponentPublication) {
+      return result("online evolution is disabled: component publication is blocked in this arm", true);
+    }
+    if (options.enforceEscalationGuard === true && evolutionPolicy?.mode === "escalate_higher" && isAdaptActive()) {
+      const opCheck = String(rawArgs.op ?? "").toLowerCase();
+      const kindCheck = String(rawArgs.kind ?? "");
+      const resolvedLayer = String(rawArgs.layer ?? components.current(kindCheck as Kind, normalizeComponentName(rawArgs.name))?.layer ?? defaultLayerForCarrier(kindCheck as CarrierKind));
+      const isLow = resolvedLayer === "L1" || resolvedLayer === "L2" || resolvedLayer === "L3";
+      if (isLow && opCheck !== "retire" && opCheck !== "restore") {
+        return result(
+          `MWLE escalate_higher active: low layers (${resolvedLayer}) are saturated after consecutive non-improving revisions. Only retire/restore is allowed on L1-L3 this review; consider L4-L5 interventions or finish_evolution(decision="no_change").`,
+          true,
+        );
       }
-      if (options.enforceEscalationGuard === true && evolutionPolicy?.mode === "escalate_higher" && isAdaptActive()) {
-        const opCheck = String(rawArgs.op ?? "").toLowerCase();
-        const kindCheck = String(rawArgs.kind ?? "");
-        const resolvedLayer = String(rawArgs.layer ?? components.current(kindCheck as Kind, normalizeComponentName(rawArgs.name))?.layer ?? defaultLayerForCarrier(kindCheck as CarrierKind));
-        const isLow = resolvedLayer === "L1" || resolvedLayer === "L2" || resolvedLayer === "L3";
-        if (isLow && opCheck !== "retire" && opCheck !== "restore") {
-          return result(
-            `MWLE escalate_higher active: low layers (${resolvedLayer}) are saturated after consecutive non-improving revisions. Only retire/restore is allowed on L1-L3 this review; consider L4-L5 interventions or finish_evolution(decision="no_change").`,
-            true,
-          );
+    }
+    // Postel (Slice 4): the host knows what is bookkeeping. `upsert` (and either of define/redefine
+    // used on the wrong side of existence) routes to the real operation; a body given as an object
+    // is serialized here instead of forcing the caller to escape JSON by hand; the name is folded
+    // to the canonical spelling before any lookup so a lookup and a publish agree.
+    const exists = (kind: string, name: string) => Boolean(components.current(kind as Kind, normalizeComponentName(name)));
+    const args: any = { ...rawArgs };
+    args.name = normalizeComponentName(rawArgs.name);
+    if (args.op === "upsert") args.op = exists(args.kind, args.name) ? "redefine" : "define";
+    else if (args.op === "define" && exists(args.kind, args.name)) args.op = "redefine";
+    else if (args.op === "redefine" && !exists(args.kind, args.name)) args.op = "define";
+    try {
+      // Promote a file the task already wrote and ran instead of making the caller re-type it as an
+      // escaped JSON string. It reuses the read tool's own guard, so this grants no access the agent
+      // does not already have: it removes transcription cost, not a restriction.
+      if (args.source_path !== undefined) {
+        if (args.op !== "define" && args.op !== "redefine") throw new Error("source_path is only valid for define, redefine or upsert");
+        if (args.body !== undefined) throw new Error("pass either body or source_path, not both");
+        const target = guardRead(args.source_path);
+        if (!existsSync(target) || !statSync(target).isFile()) throw new Error(`source_path is not a readable file: ${args.source_path}`);
+        const source = readFileSync(target, "utf8");
+        if (!source.trim()) throw new Error(`source_path is empty: ${args.source_path}`);
+        if (source.length > SOURCE_PATH_MAX_CHARS)
+          throw new Error(`source_path is ${source.length} characters; a component body must stay under ${SOURCE_PATH_MAX_CHARS}`);
+        args.body = source;
+        recordProcess({ type: "component_source_promoted", kind: args.kind, name: args.name,
+          path: String(args.source_path), chars: source.length });
+      }
+      if (args.body !== undefined && typeof args.body !== "string") args.body = JSON.stringify(args.body);
+      if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
+      if (!args.name) throw new Error("component name is required");
+      if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
+        throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);
+      if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
+      if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
+      if (args.kind === "tool" && reserved.includes(args.name))
+        throw new Error("reserved tool name");
+      if (args.kind === "orchestration") {
+        if (!prime[2]) throw new Error("orchestration requires P3");
+        if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
+        if (args.op !== "retire") {
+          const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
+          if (isWorkflowSource(body)) {
+            await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
+          } else if (isExecutablePolicy(body)) {
+            await compilePolicy(body);
+            const { refs } = buildExecutablePolicyView(false, false);
+            const policyBounds = {
+              nativeAllowed: [], nativeRequired: [],
+              componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
+              maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
+            };
+            const dryRun = await dryRunPolicyCandidate({
+              candidate: { kind: "orchestration", name: args.name, body, scope: args.scope ?? "run" },
+              log: system.log,
+              eligible: refs,
+              bounds: policyBounds,
+              tempDir: root,
+              validateEffective: effective => options.validateControls?.(effective.controls ?? {}),
+            });
+            if (!dryRun.ok) throw new Error(dryRun.reason ?? "invalid orchestration policy");
+          } else {
+            reviewPolicy(body);
+            options.validateControls?.(declarativeControls(body) ?? {});
+          }
+          const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
+          if (args.op !== "restore" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
+            throw new Error("orchestration candidate previously rolled back");
         }
       }
-      // Postel (Slice 4): the host knows what is bookkeeping. `upsert` (and either of define/redefine
-      // used on the wrong side of existence) routes to the real operation; a body given as an object
-      // is serialized here instead of forcing the caller to escape JSON by hand; the name is folded
-      // to the canonical spelling before any lookup so a lookup and a publish agree.
-      const exists = (kind: string, name: string) => Boolean(components.current(kind as Kind, normalizeComponentName(name)));
-      const args: any = { ...rawArgs };
-      args.name = normalizeComponentName(rawArgs.name);
-      if (args.op === "upsert") args.op = exists(args.kind, args.name) ? "redefine" : "define";
-      else if (args.op === "define" && exists(args.kind, args.name)) args.op = "redefine";
-      else if (args.op === "redefine" && !exists(args.kind, args.name)) args.op = "define";
-      try {
-        // Promote a file the task already wrote and ran instead of making the caller re-type it as an
-        // escaped JSON string. It reuses the read tool's own guard, so this grants no access the agent
-        // does not already have: it removes transcription cost, not a restriction.
-        if (args.source_path !== undefined) {
-          if (args.op !== "define" && args.op !== "redefine") throw new Error("source_path is only valid for define, redefine or upsert");
-          if (args.body !== undefined) throw new Error("pass either body or source_path, not both");
-          const target = guardRead(args.source_path);
-          if (!existsSync(target) || !statSync(target).isFile()) throw new Error(`source_path is not a readable file: ${args.source_path}`);
-          const source = readFileSync(target, "utf8");
-          if (!source.trim()) throw new Error(`source_path is empty: ${args.source_path}`);
-          if (source.length > SOURCE_PATH_MAX_CHARS)
-            throw new Error(`source_path is ${source.length} characters; a component body must stay under ${SOURCE_PATH_MAX_CHARS}`);
-          args.body = source;
-          recordProcess({ type: "component_source_promoted", kind: args.kind, name: args.name,
-            path: String(args.source_path), chars: source.length });
-        }
-        if (args.body !== undefined && typeof args.body !== "string") args.body = JSON.stringify(args.body);
-        if (args.kind === "orchestration" && args.body !== undefined) args.body = canonicalDeclarativeBody(args.body);
-        if (!args.name) throw new Error("component name is required");
-        if (Object.hasOwn(args, "role") && (args.kind !== "tool" || ![null, "", ...TOOL_ROLES].includes(args.role)))
-          throw new Error("invalid tool role" + MINIMAL_TOOL_TEMPLATE);
-        if (args.op === "retire" && args.kind !== "orchestration" && !options.allowRetireAnyKind) throw new Error("retire is only available for orchestration");
-        if (args.kind === "tool" && !prime[0]) throw new Error("Python tool publication requires P1");
-        if (args.kind === "tool" && reserved.includes(args.name))
-          throw new Error("reserved tool name");
-        if (args.kind === "orchestration") {
-          if (!prime[2]) throw new Error("orchestration requires P3");
-          if (args.op === "retire" && !eligible(components.current("orchestration", args.name))) throw new Error("orchestration is not active");
-          if (args.op !== "retire") {
-            const body = args.op === "restore" ? components.read("orchestration", args.name, args.version!).body : args.body ?? "";
-            if (isWorkflowSource(body)) {
-              await import("./workflow_runtime.ts").then(m => m.compileWorkflow(body));
-            } else if (isExecutablePolicy(body)) {
-              await compilePolicy(body);
-              const { refs } = buildExecutablePolicyView(false, false);
-              const policyBounds = {
-                nativeAllowed: [], nativeRequired: [],
-                componentsAllowed: refs.filter(ref => ref.kind === "tool").map(ref => ref.name),
-                maxActionsPerPass: 0, maxActionsPerCall: 0, remainingPassActions: 0,
-              };
-              const dryRun = await dryRunPolicyCandidate({
-                candidate: { kind: "orchestration", name: args.name, body, scope: args.scope ?? "run" },
-                log: system.log,
-                eligible: refs,
-                bounds: policyBounds,
-                tempDir: root,
-                validateEffective: effective => options.validateControls?.(effective.controls ?? {}),
-              });
-              if (!dryRun.ok) throw new Error(dryRun.reason ?? "invalid orchestration policy");
-            } else {
-              reviewPolicy(body);
-              options.validateControls?.(declarativeControls(body) ?? {});
-            }
-            const rejectFormat = isWorkflowSource(body) ? WORKFLOW_FORMAT : isExecutablePolicy(body) ? POLICY_FORMAT : undefined;
-            if (args.op !== "restore" && components.isCandidateRejected("orchestration", args.name, body, 1, undefined, rejectFormat))
-              throw new Error("orchestration candidate previously rolled back");
+      if (args.kind === "tool") {
+        const body = args.op === "restore" ? components.read("tool", args.name, args.version!).body : args.body ?? "";
+      }
+      const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore" && !isExecutablePolicy(args.body ?? "") && !isWorkflowSource(args.body ?? "")
+        ? compileLoopGraph(parseLoopSpec(args.body ?? ""), loop) : undefined;
+      const previousOrchestration = args.kind === "orchestration" ? components.current("orchestration", args.name) : undefined;
+      const previousTool = args.kind === "tool" ? components.current("tool", args.name) : undefined;
+      const restoredTool = args.kind === "tool" && args.op === "restore"
+        ? components.read("tool", args.name, args.version!) : undefined;
+      const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
+      const rawOrchBody = restored?.body ?? args.body ?? "";
+      let cleanSummary = String(restored?.summary ?? args.summary ?? "").replace(/\s+/g, " ").trim();
+      if (args.kind === "skill" && !cleanSummary) {
+        cleanSummary = rawOrchBody.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 120) || args.name;
+      }
+      const toolPreviousHost = args.kind === "tool" ? (restoredTool ?? previousTool)?._host : undefined;
+      const toolRole = args.kind === "tool"
+        ? (Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {}))
+        : undefined;
+      const toolReadonly = args.kind === "tool"
+        ? (Object.hasOwn(args, "readonly") ? (args.readonly === true ? true : undefined) : toolPreviousHost?.auto_scope?.readonly)
+        : undefined;
+      const toolPure = args.kind === "tool"
+        ? (Object.hasOwn(args, "pure") ? (args.pure === true ? true : undefined) : toolPreviousHost?.auto_scope?.pure)
+        : undefined;
+      const toolEquivalenceKey = args.kind === "tool"
+        ? (Object.hasOwn(args, "equivalence_key")
+          ? (typeof args.equivalence_key === "string" && args.equivalence_key.trim() ? args.equivalence_key.trim() : undefined)
+          : toolPreviousHost?.auto_scope?.equivalence_key)
+        : undefined;
+      const toolReuse = args.kind === "tool"
+        ? (args.reuse && typeof args.reuse === "object" && !Array.isArray(args.reuse)
+          ? args.reuse as Record<string, unknown>
+          : toolPreviousHost?.auto_scope?.reuse)
+        : undefined;
+      const { role: _prevRole, readonly: _prevReadonly, pure: _prevPure, equivalence_key: _prevEquivalenceKey, reuse: _prevReuse, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
+      const normalizedPredicate: SuccessPredicate | undefined = args.op !== "retire"
+        ? normalizeSuccessPredicate(args.success_predicate)
+        : undefined;
+      const baseHost = args.kind === "tool"
+        ? { ...toolPreviousHost, auto_scope: {
+          ...restToolAutoScope,
+          ...(toolRole ? { role: toolRole } : {}),
+          ...(toolReadonly ? { readonly: true } : {}),
+          ...(toolPure ? { pure: true } : {}),
+          ...(toolEquivalenceKey ? { equivalence_key: toolEquivalenceKey } : {}),
+          ...(toolReuse && typeof toolReuse === "object" && !Array.isArray(toolReuse) && Object.keys(toolReuse).length ? { reuse: toolReuse } : {}),
+        } }
+        : restored?._host;
+      const publishHost = normalizedPredicate
+        ? { ...(baseHost ?? {}), success_predicate: normalizedPredicate }
+        : baseHost;
+      let verifiedWithTestArgs = false;
+      if (args.kind === "tool" && args.op !== "retire" && args.test_args !== undefined) {
+        validatePythonTool(args.name, rawOrchBody, toolRole);
+        if (toolRole === "library") {
+          const ta = args.test_args as Record<string, unknown>;
+          let testScript: string;
+          if (typeof ta.code === "string" && ta.code.trim()) {
+            testScript = `${rawOrchBody}\n\n${ta.code}\n`;
+          } else if (typeof ta.fn === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ta.fn)) {
+            const fnArgs = Array.isArray(ta.args) ? ta.args : [];
+            const fnKwargs = ta.kwargs && typeof ta.kwargs === "object" && !Array.isArray(ta.kwargs) ? ta.kwargs : {};
+            testScript = [
+              rawOrchBody,
+              "import json as _lib_json",
+              `_lib_res = ${ta.fn}(*_lib_json.loads(${JSON.stringify(JSON.stringify(fnArgs))}), **_lib_json.loads(${JSON.stringify(JSON.stringify(fnKwargs))}))`,
+              "print(_lib_json.dumps(_lib_res, default=str))",
+            ].join("\n");
+          } else {
+            throw new Error("library pre-publish test_args must specify either {code: '...'} or {fn: '<name>', args?: [...], kwargs?: {...}}");
+          }
+          const out = await runNativePythonSubprocess(testScript, {
+            cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
+            timeoutMs: Math.min(30_000, pythonTimeoutMs),
+            python: workspacePolicy?.pythonCommand,
+          });
+          if (out.timed_out || out.exit_code !== 0) {
+            throw new Error(`library pre-publish test_args failed: ${(out.stderr || out.stdout || "non-zero exit").trim().slice(0, 400)}`);
+          }
+        } else {
+          const probe = !kernelEnabled()
+            ? await pythonSubprocessInvoke(args.name, rawOrchBody, args.test_args as Record<string, unknown>)
+            : (await restorePythonState(), (await python.run({ invoke: { name: args.name, source: rawOrchBody, args: args.test_args } },
+              async () => ({ error: "host access is disabled during pre-publish test_args" }))).result);
+          if (probe.error) throw new Error(`tool pre-publish test_args failed: ${probe.error}`);
+          if (probe.value === undefined) throw new Error("tool pre-publish test_args failed: tool returned undefined (expected JSON-serializable value)");
+          try {
+            const encoded = JSON.stringify(probe.value);
+            if (encoded === undefined) throw new Error("value is not JSON-serializable");
+          } catch (serErr) {
+            throw new Error(`tool pre-publish test_args failed: result not JSON-serializable (${String(serErr)})`);
+          }
+          if ((toolRole === "preflight" || toolRole === "invariant") && typeof (probe.value as Record<string, unknown> | null)?.ok !== "boolean") {
+            throw new Error("tool pre-publish test_args failed: preflight/invariant must return {'ok': bool}");
+          }
+          if (toolRole === "checker" && typeof (probe.value as Record<string, unknown> | null)?.done !== "boolean") {
+            throw new Error("tool pre-publish test_args failed: checker must return {'done': bool}");
           }
         }
-        if (args.kind === "tool") {
-          const body = args.op === "restore" ? components.read("tool", args.name, args.version!).body : args.body ?? "";
-        }
-        const nextLoop = args.kind === "orchestration" && prime[2] && args.op !== "restore" && !isExecutablePolicy(args.body ?? "") && !isWorkflowSource(args.body ?? "")
-          ? compileLoopGraph(parseLoopSpec(args.body ?? ""), loop) : undefined;
-        const previousOrchestration = args.kind === "orchestration" ? components.current("orchestration", args.name) : undefined;
-        const previousTool = args.kind === "tool" ? components.current("tool", args.name) : undefined;
-        const restoredTool = args.kind === "tool" && args.op === "restore"
-          ? components.read("tool", args.name, args.version!) : undefined;
-        const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
-        const rawOrchBody = restored?.body ?? args.body ?? "";
-        let cleanSummary = String(restored?.summary ?? args.summary ?? "").replace(/\s+/g, " ").trim();
-        if (args.kind === "skill" && !cleanSummary) {
-          cleanSummary = rawOrchBody.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.slice(0, 120) || args.name;
-        }
-        const toolPreviousHost = args.kind === "tool" ? (restoredTool ?? previousTool)?._host : undefined;
-        const toolRole = args.kind === "tool"
-          ? (Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {}))
-          : undefined;
-        const toolReadonly = args.kind === "tool"
-          ? (Object.hasOwn(args, "readonly") ? (args.readonly === true ? true : undefined) : toolPreviousHost?.auto_scope?.readonly)
-          : undefined;
-        const toolPure = args.kind === "tool"
-          ? (Object.hasOwn(args, "pure") ? (args.pure === true ? true : undefined) : toolPreviousHost?.auto_scope?.pure)
-          : undefined;
-        const toolEquivalenceKey = args.kind === "tool"
-          ? (Object.hasOwn(args, "equivalence_key")
-            ? (typeof args.equivalence_key === "string" && args.equivalence_key.trim() ? args.equivalence_key.trim() : undefined)
-            : toolPreviousHost?.auto_scope?.equivalence_key)
-          : undefined;
-        const toolReuse = args.kind === "tool"
-          ? (args.reuse && typeof args.reuse === "object" && !Array.isArray(args.reuse)
-            ? args.reuse as Record<string, unknown>
-            : toolPreviousHost?.auto_scope?.reuse)
-          : undefined;
-        const { role: _prevRole, readonly: _prevReadonly, pure: _prevPure, equivalence_key: _prevEquivalenceKey, reuse: _prevReuse, ...restToolAutoScope } = (toolPreviousHost?.auto_scope ?? {}) as Record<string, unknown>;
-        const normalizedPredicate: SuccessPredicate | undefined = args.op !== "retire"
-          ? normalizeSuccessPredicate(args.success_predicate)
-          : undefined;
-        const baseHost = args.kind === "tool"
-          ? { ...toolPreviousHost, auto_scope: {
-            ...restToolAutoScope,
-            ...(toolRole ? { role: toolRole } : {}),
-            ...(toolReadonly ? { readonly: true } : {}),
+        verifiedWithTestArgs = true;
+      }
+      const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
+        : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
+          summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
+          scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
+          legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
+      system.activate();
+      if (item.kind === "tool") {
+        const previousHost = (restoredTool ?? previousTool)?._host;
+        const role = Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {});
+        const readonlyFlag = Object.hasOwn(args, "readonly")
+          ? (args.readonly === true ? true : undefined)
+          : previousHost?.auto_scope?.readonly;
+        components.refreshHostMeta("tool", item.name, { ...previousHost,
+          ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
+          binding_state: "bound",
+          binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
+          auto_scope: {
+            ...previousHost?.auto_scope,
+            role,
+            ...(readonlyFlag ? { readonly: true } : {}),
             ...(toolPure ? { pure: true } : {}),
             ...(toolEquivalenceKey ? { equivalence_key: toolEquivalenceKey } : {}),
             ...(toolReuse && typeof toolReuse === "object" && !Array.isArray(toolReuse) && Object.keys(toolReuse).length ? { reuse: toolReuse } : {}),
-          } }
-          : restored?._host;
-        const publishHost = normalizedPredicate
-          ? { ...(baseHost ?? {}), success_predicate: normalizedPredicate }
-          : baseHost;
-        let verifiedWithTestArgs = false;
-        if (args.kind === "tool" && args.op !== "retire" && args.test_args !== undefined) {
-          validatePythonTool(args.name, rawOrchBody, toolRole);
-          if (toolRole === "library") {
-            const ta = args.test_args as Record<string, unknown>;
-            let testScript: string;
-            if (typeof ta.code === "string" && ta.code.trim()) {
-              testScript = `${rawOrchBody}\n\n${ta.code}\n`;
-            } else if (typeof ta.fn === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ta.fn)) {
-              const fnArgs = Array.isArray(ta.args) ? ta.args : [];
-              const fnKwargs = ta.kwargs && typeof ta.kwargs === "object" && !Array.isArray(ta.kwargs) ? ta.kwargs : {};
-              testScript = [
-                rawOrchBody,
-                "import json as _lib_json",
-                `_lib_res = ${ta.fn}(*_lib_json.loads(${JSON.stringify(JSON.stringify(fnArgs))}), **_lib_json.loads(${JSON.stringify(JSON.stringify(fnKwargs))}))`,
-                "print(_lib_json.dumps(_lib_res, default=str))",
-              ].join("\n");
-            } else {
-              throw new Error("library pre-publish test_args must specify either {code: '...'} or {fn: '<name>', args?: [...], kwargs?: {...}}");
-            }
-            const out = await runNativePythonSubprocess(testScript, {
-              cwd: workspacePolicy?.workspaceRoot ?? wsRoot ?? process.cwd(),
-              timeoutMs: Math.min(30_000, pythonTimeoutMs),
-              python: workspacePolicy?.pythonCommand,
-            });
-            if (out.timed_out || out.exit_code !== 0) {
-              throw new Error(`library pre-publish test_args failed: ${(out.stderr || out.stdout || "non-zero exit").trim().slice(0, 400)}`);
-            }
-          } else {
-            const probe = !kernelEnabled()
-              ? await pythonSubprocessInvoke(args.name, rawOrchBody, args.test_args as Record<string, unknown>)
-              : (await restorePythonState(), (await python.run({ invoke: { name: args.name, source: rawOrchBody, args: args.test_args } },
-                async () => ({ error: "host access is disabled during pre-publish test_args" }))).result);
-            if (probe.error) throw new Error(`tool pre-publish test_args failed: ${probe.error}`);
-            if (probe.value === undefined) throw new Error("tool pre-publish test_args failed: tool returned undefined (expected JSON-serializable value)");
-            try {
-              const encoded = JSON.stringify(probe.value);
-              if (encoded === undefined) throw new Error("value is not JSON-serializable");
-            } catch (serErr) {
-              throw new Error(`tool pre-publish test_args failed: result not JSON-serializable (${String(serErr)})`);
-            }
-            if ((toolRole === "preflight" || toolRole === "invariant") && typeof (probe.value as Record<string, unknown> | null)?.ok !== "boolean") {
-              throw new Error("tool pre-publish test_args failed: preflight/invariant must return {'ok': bool}");
-            }
-            if (toolRole === "checker" && typeof (probe.value as Record<string, unknown> | null)?.done !== "boolean") {
-              throw new Error("tool pre-publish test_args failed: checker must return {'done': bool}");
-            }
-          }
-          verifiedWithTestArgs = true;
-        }
-        const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
-          : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
-            summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
-            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
-            legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
-        system.activate();
-        if (item.kind === "tool") {
-          const previousHost = (restoredTool ?? previousTool)?._host;
-          const role = Object.hasOwn(args, "role") ? args.role || undefined : roleOf(restoredTool ?? previousTool ?? {});
-          const readonlyFlag = Object.hasOwn(args, "readonly")
-            ? (args.readonly === true ? true : undefined)
-            : previousHost?.auto_scope?.readonly;
-          components.refreshHostMeta("tool", item.name, { ...previousHost,
-            ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
-            binding_state: "bound",
-            binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
-            auto_scope: {
-              ...previousHost?.auto_scope,
-              role,
-              ...(readonlyFlag ? { readonly: true } : {}),
-              ...(toolPure ? { pure: true } : {}),
-              ...(toolEquivalenceKey ? { equivalence_key: toolEquivalenceKey } : {}),
-              ...(toolReuse && typeof toolReuse === "object" && !Array.isArray(toolReuse) && Object.keys(toolReuse).length ? { reuse: toolReuse } : {}),
-            } });
-        }
-        components.recordChange(item.kind, item.name, cycle, cycle);
-        if (args.op !== "retire" && (item.layer === "L4" || item.layer === "L5" || item.kind === "orchestration" || item.kind === "subagent")) {
-          unitsSinceL4L5Action = 0;
-        }
-        recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
-        if (normalizedPredicate && args.op !== "retire") {
-          recordProcess({
-            type: "predicate_declared",
-            component: `${item.kind}/${item.name}@v${item.version}`,
-            predicate: normalizedPredicate,
-          });
-        }
-        if (item.kind === "memory" && latestCheck?.memory === item.name) latestCheck = undefined;
-        if (item.kind === "orchestration") {
-          const prevIdx = orchestrationOrder.indexOf(item.name);
-          if (item.retired) {
-            if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
-            if (loopComponentName === item.name) {
-              latestCompletion = undefined;
-              latestMethod = undefined;
-              activePolicy = undefined;
-              activeRawPolicy = undefined;
-              const remaining = orchestrationOrder.slice().reverse()
-                .find(name => eligible(components.current("orchestration", name)));
-              loopComponentName = remaining
-                ?? components.list("orchestration").filter(orch => eligible(orch)).at(-1)?.name;
-              const nextOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-              loop = nextOrch && !isExecutablePolicy(nextOrch.body) && !isWorkflowSource(nextOrch.body)
-                ? compileLoopGraph(parseLoopSpec(nextOrch.body), undefined) : undefined;
-            }
-            const activeExecOrch = activePolicy && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
-            recomputeControls({ execPolicy: activePolicy, execSource: activeExecOrch, recordEvent: true });
-          } else {
-            if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
-            orchestrationOrder.push(item.name);
+          } });
+      }
+      components.recordChange(item.kind, item.name, cycle, cycle);
+      if (args.op !== "retire" && (item.layer === "L4" || item.layer === "L5" || item.kind === "orchestration" || item.kind === "subagent")) {
+        unitsSinceL4L5Action = 0;
+      }
+      recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
+      if (normalizedPredicate && args.op !== "retire") {
+        recordProcess({
+          type: "predicate_declared",
+          component: `${item.kind}/${item.name}@v${item.version}`,
+          predicate: normalizedPredicate,
+        });
+      }
+      if (item.kind === "memory" && latestCheck?.memory === item.name) latestCheck = undefined;
+      if (item.kind === "orchestration") {
+        const prevIdx = orchestrationOrder.indexOf(item.name);
+        if (item.retired) {
+          if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
+          if (loopComponentName === item.name) {
             latestCompletion = undefined;
             latestMethod = undefined;
-            if (isWorkflowSource(item.body) || !isExecutablePolicy(item.body)) {
-              if (loopComponentName === item.name) {
-                activePolicy = undefined;
-                activeRawPolicy = undefined;
-              }
-              loop = isWorkflowSource(item.body) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
-              loopComponentName = item.name;
-              recomputeControls({ recordEvent: true });
-            } else {
-              loopComponentName = item.name;
-            }
+            activePolicy = undefined;
+            activeRawPolicy = undefined;
+            const remaining = orchestrationOrder.slice().reverse()
+              .find(name => eligible(components.current("orchestration", name)));
+            loopComponentName = remaining
+              ?? components.list("orchestration").filter(orch => eligible(orch)).at(-1)?.name;
+            const nextOrch = loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+            loop = nextOrch && !isExecutablePolicy(nextOrch.body) && !isWorkflowSource(nextOrch.body)
+              ? compileLoopGraph(parseLoopSpec(nextOrch.body), undefined) : undefined;
           }
+          const activeExecOrch = activePolicy && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
+          recomputeControls({ execPolicy: activePolicy, execSource: activeExecOrch, recordEvent: true });
         } else {
-          refreshActivePolicyRef(item, Boolean(item.retired));
-        }
-        if (item.kind === "tool") mountTool(item.name);
-        if (item.kind === "tool") syncExportTools();
-        if (activeAdaptTurn) activeAdaptTurn.mutations.push("reflect_component");
-        const unverifiedMemoryNotice = (() => {
-          if (item.retired || item.kind !== "memory" || consistencyMode === "legacy_unverified") return "";
-          if (item.status === "confirmed") return "";
-          const hasCheckTool = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.test(String(item.body ?? ""));
-          if (hasCheckTool) {
-            const latestCheckForItem = [...records(resolve(root, "memory-checks.jsonl"))].reverse()
-              .find(rec => rec.memory === item.name && rec.version === item.version);
-            if (latestCheckForItem?.status === "supported") return "";
+          if (prevIdx !== -1) orchestrationOrder.splice(prevIdx, 1);
+          orchestrationOrder.push(item.name);
+          latestCompletion = undefined;
+          latestMethod = undefined;
+          if (isWorkflowSource(item.body) || !isExecutablePolicy(item.body)) {
+            if (loopComponentName === item.name) {
+              activePolicy = undefined;
+              activeRawPolicy = undefined;
+            }
+            loop = isWorkflowSource(item.body) ? loop : nextLoop ?? compileLoopGraph(parseLoopSpec(item.body), loop);
+            loopComponentName = item.name;
+            recomputeControls({ recordEvent: true });
+          } else {
+            loopComponentName = item.name;
           }
-          const promotedByTrial = (typeof system.trials?.all === "function" ? system.trials.all() : []).some((t: any) =>
-            t?.kind === "memory" && t?.name === item.name && t?.version === item.version
-            && t?.status === "promoted" && Boolean(t?.predicate));
-          return promotedByTrial
-            ? ""
-            : " (unverified memory is offered only as a candidate to verify, not injected as established fact, until check:tool:<name> returns supported or the memory is confirmed)";
-        })();
-        const dryRunReport = args.op === "retire" ? undefined : system.lastDryRunReport(item.kind, item.name);
-        if (dryRunReport && dryRunReport.samplesTested > 0) {
-          recordProcess({
-            type: "dry_run_replay",
-            component: `${item.kind}/${item.name}@v${item.version}`,
-            report: dryRunReport,
-          });
         }
-        const dryRunNote = dryRunReport && dryRunReport.samplesTested > 0
-          ? ` | replay: tested=${dryRunReport.samplesTested}, caught=${dryRunReport.caughtFailures ?? 0}/${dryRunReport.negativesTested ?? 0}, fp=${dryRunReport.falsePositives}, ms=${dryRunReport.latencyMs ?? 0}${dryRunReport.advisory ? ` (${dryRunReport.advisory})` : ""}`
-          : "";
-        return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}${unverifiedMemoryNotice}${dryRunNote}`);
-      } catch (error) {
-        const failure = String(error);
-        if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
-        const hint = failure.includes("[Minimal valid") ? "" : args.kind === "tool" ? MINIMAL_TOOL_TEMPLATE : args.kind === "orchestration" ? MINIMAL_ORCHESTRATION_TEMPLATES : "";
-        return isFormatFailure(failure) ? formatRejection(failure + hint) : result(failure + hint, true);
+      } else {
+        refreshActivePolicyRef(item, Boolean(item.retired));
       }
-    },
+      if (item.kind === "tool") mountTool(item.name);
+      if (item.kind === "tool") syncExportTools();
+      if (activeAdaptTurn) activeAdaptTurn.mutations.push("reflect_component");
+      const unverifiedMemoryNotice = (() => {
+        if (item.retired || item.kind !== "memory" || consistencyMode === "legacy_unverified") return "";
+        if (item.status === "confirmed") return "";
+        const hasCheckTool = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.test(String(item.body ?? ""));
+        if (hasCheckTool) {
+          const latestCheckForItem = [...records(resolve(root, "memory-checks.jsonl"))].reverse()
+            .find(rec => rec.memory === item.name && rec.version === item.version);
+          if (latestCheckForItem?.status === "supported") return "";
+        }
+        const promotedByTrial = (typeof system.trials?.all === "function" ? system.trials.all() : []).some((t: any) =>
+          t?.kind === "memory" && t?.name === item.name && t?.version === item.version
+          && t?.status === "promoted" && Boolean(t?.predicate));
+        return promotedByTrial
+          ? ""
+          : " (unverified memory is offered only as a candidate to verify, not injected as established fact, until check:tool:<name> returns supported or the memory is confirmed)";
+      })();
+      const dryRunReport = args.op === "retire" ? undefined : system.lastDryRunReport(item.kind, item.name);
+      if (dryRunReport && dryRunReport.samplesTested > 0) {
+        recordProcess({
+          type: "dry_run_replay",
+          component: `${item.kind}/${item.name}@v${item.version}`,
+          report: dryRunReport,
+        });
+      }
+      const dryRunNote = dryRunReport && dryRunReport.samplesTested > 0
+        ? ` | replay: tested=${dryRunReport.samplesTested}, caught=${dryRunReport.caughtFailures ?? 0}/${dryRunReport.negativesTested ?? 0}, fp=${dryRunReport.falsePositives}, ms=${dryRunReport.latencyMs ?? 0}${dryRunReport.advisory ? ` (${dryRunReport.advisory})` : ""}`
+        : "";
+      return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}${unverifiedMemoryNotice}${dryRunNote}`);
+    } catch (error) {
+      const failure = String(error);
+      if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);
+      const hint = failure.includes("[Minimal valid") ? "" : args.kind === "tool" ? MINIMAL_TOOL_TEMPLATE : args.kind === "orchestration" ? MINIMAL_ORCHESTRATION_TEMPLATES : "";
+      return isFormatFailure(failure) ? formatRejection(failure + hint) : result(failure + hint, true);
+    }
   };
   pi.registerTool(reflectTool);
   // earlyStop: the Agent may stop searching when it judges the plateau settled.
