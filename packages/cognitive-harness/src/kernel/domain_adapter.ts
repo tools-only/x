@@ -21,6 +21,8 @@ export type UnitOutcome = {
   noisy?: boolean;
   duplicate?: boolean;
   infraError?: boolean;
+  submitted?: boolean;
+  evaluated?: boolean;
   failureKind?: "content_invalid" | "duplicate" | "infra_error" | "other";
 };
 export interface DomainAdapter {

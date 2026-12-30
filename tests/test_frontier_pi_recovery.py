@@ -91,6 +91,35 @@ def test_receipt_exposes_evaluated_parent_gain_only():
     assert "delta_vs_parent" not in algorithm._receipt_for({**entry, "valid": False}, "sha", 4)
 
 
+def test_receipt_for_exposes_submitted_evaluated_infra_error_and_noise():
+    algorithm = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+
+    normal_entry = {"valid": True, "decision": "accepted", "relative_score": 1.0,
+                     "metrics": {}, "noise": False}
+    normal_receipt = algorithm._receipt_for(normal_entry, "sha", 2)
+    assert normal_receipt["submitted"] is True
+    assert normal_receipt["evaluated"] is True
+    assert "infra_error" not in normal_receipt
+    assert normal_receipt["noise"] is False
+
+    exception_entry = {"valid": False, "score": None, "baseline": None,
+                        "evaluation_source": "infra_fault", "outcome": "infra_fault",
+                        "diagnostic": "evaluator error: boom", "metrics": {"elapsed_s": 0.1}}
+    exception_receipt = algorithm._receipt_for(exception_entry, "sha", 3)
+    assert exception_receipt["submitted"] is True
+    assert exception_receipt["evaluated"] is False
+    assert exception_receipt["infra_error"] is True
+    assert "noise" not in exception_receipt
+
+    timeout_entry = {"valid": False, "decision": "invalid_candidate", "relative_score": None,
+                      "failure_kind": "timeout", "timed_out": True,
+                      "metrics": {"elapsed_s": 30.0, "failure_kind": "timeout", "timed_out": True}}
+    timeout_receipt = algorithm._receipt_for(timeout_entry, "sha", 4)
+    assert timeout_receipt["submitted"] is True
+    assert timeout_receipt["evaluated"] is True
+    assert "infra_error" not in timeout_receipt
+
+
 def test_resolve_model_max_tokens_defaults_and_overrides():
     assert pi_algorithm._resolve_model_max_tokens(AttrDict(algorithm=AttrDict(), llm=AttrDict())) == 16384
     assert pi_algorithm._resolve_model_max_tokens(AttrDict(algorithm=AttrDict(), llm=AttrDict(max_tokens=None))) == 16384

@@ -2306,13 +2306,19 @@ class CognitivePiAlgorithm(Algorithm):
         else:
             summary = f"invalid candidate ({decision or 'validation'}): {diagnostic[:300] or 'no diagnostic'}"
         elapsed = float(((entry.get("metrics") or {}).get("elapsed_s")) or 0.0)
+        infra_error = entry.get("evaluation_source") == "infra_fault" or decision == "infra_fault"
         # The iteration travels at the top level so the Pi adapter can correlate
         # this receipt with the input of the same unit (unitId = iteration).
         receipt: dict[str, Any] = {"status": "executed" if valid else "rejected", "score": score,
                 "improved": bool(improved and valid), "valid": valid, "decision": decision,
                 "sha256": sha256, "summary": summary, "diagnostic": diagnostic,
                 "elapsed_ms": round(elapsed * 1000.0, 1), "metrics": dict(entry.get("metrics") or {}),
-                "episode_complete": True, "run_complete": False, "final": False}
+                "episode_complete": True, "run_complete": False, "final": False,
+                "submitted": True, "evaluated": not infra_error}
+        if infra_error:
+            receipt["infra_error"] = True
+        if isinstance(entry.get("noise"), bool):
+            receipt["noise"] = entry["noise"]
         if no_progress_streak is not None:
             receipt["no_progress_streak"] = int(no_progress_streak)
         if iteration is not None:
@@ -2967,6 +2973,7 @@ class CognitivePiAlgorithm(Algorithm):
                             "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                             "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
                             "final": False, "iteration": iteration,
+                            "submitted": True, "evaluated": False,
                         }, iteration=iteration)
                         pending_receipt = None
                         consecutive_infra_errors = 0
@@ -2991,6 +2998,7 @@ class CognitivePiAlgorithm(Algorithm):
                                 "no_progress_streak": tracker.no_progress_streak,
                                 "valid": False, "improved": False, "episode_complete": True,
                                 "run_complete": False, "final": False, "iteration": iteration,
+                                "submitted": False, "evaluated": False,
                             }
                         else:
                             consecutive_infra_errors = 0
@@ -3003,6 +3011,7 @@ class CognitivePiAlgorithm(Algorithm):
                                 "no_progress_streak": tracker.no_progress_streak,
                                 "valid": False, "improved": False, "episode_complete": True,
                                 "run_complete": False, "final": False, "iteration": iteration,
+                                "submitted": False, "evaluated": False,
                             }
                         if no_sub_diag:
                             none_payload["diagnostic"] = no_sub_diag
@@ -3110,7 +3119,8 @@ class CognitivePiAlgorithm(Algorithm):
                                    "decision": entry["decision"], "valid": False,
                                    "diagnostic": entry.get("validation_diagnostic", ""), "improved": False,
                                    "elapsed_ms": 0.0, "episode_complete": True, "run_complete": False,
-                                   "final": False, "iteration": iteration}
+                                   "final": False, "iteration": iteration,
+                                   "submitted": True, "evaluated": False}
                         if dup_hypothesis:
                             receipt["hypothesis"] = dup_hypothesis
                         if action_id:

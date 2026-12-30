@@ -338,6 +338,8 @@ export class FrontierPiAdapter implements DomainAdapter {
       ...(feedback.noise === true ? { noisy: true } : {}),
       ...(isDuplicate ? { duplicate: true } : {}),
       ...(isInfra ? { infraError: true } : {}),
+      ...(typeof feedback.submitted === "boolean" ? { submitted: feedback.submitted } : {}),
+      ...(typeof feedback.evaluated === "boolean" ? { evaluated: feedback.evaluated } : {}),
       ...(failureKind ? { failureKind } : {}),
       summary: String(feedback.validation_diagnostic ?? raw?.summary ?? feedback.summary ?? raw?.pass_result?.facts?.join("; ") ?? ""),
       artifactHash: typeof feedback.sha256 === "string" ? feedback.sha256 : typeof raw?.sha256 === "string" ? raw.sha256 : undefined,
