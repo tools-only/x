@@ -1075,6 +1075,7 @@ test("compact_dual_track engineering dossier: milestone pass carries engineering
       reviewBrief: () => ({ budget_facts: { iteration: 5, iterations: 30, remaining_units: 25, remaining_model_calls: 12 } }),
     },
   });
+  writeFileSync(join(root, "memory-checks.jsonl"), JSON.stringify({ sequence: 1, memory: "seeded", version: 1, status: "counterexample", witness: "w" }) + "\n");
   const captured: Array<{ system: string; text: string }> = [];
   const adapterReg = () => ({ streamSimple: (_model: any, req: any) => {
     const msg = (req.messages ?? []).find((m: any) => m.role === "user") ?? req.messages?.[0];
@@ -1710,6 +1711,7 @@ test("host_pi mirrors harness_ctx.py without inflating L1 tool count, injects ca
   await host.tools.get("reflect_component").execute("m2", {
     op: "define", kind: "memory", name: "unverified_claim", body: "UNVERIFIED_BODY_TOKEN local boundary looks flat", summary: "unverified note",
   });
+  writeFileSync(join(root, "memory-checks.jsonl"), JSON.stringify({ sequence: 0, memory: "long_note", version: 1, status: "supported", witness: "w" }) + "\n");
   const started = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
   const prompt = String(started.systemPrompt);
   assert.match(prompt, /harness_tools=\.\/\.harness_tools \(RO, 0 live L1 tools importable in bash\/python\)/);

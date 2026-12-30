@@ -642,7 +642,7 @@ test("Legacy unified dossier gives neutral L1-L5 guidance, surfaces evolution_po
     assert.ok(dossier.evolution_policy);
     const keys = Object.keys(dossier);
     assert.ok(keys.indexOf("evolution_policy") < keys.indexOf("process_evidence"));
-    assert.ok(toolOutputs.some(text => text.includes("on-demand index only; unverified memory is not auto-injected")));
+    assert.ok(toolOutputs.some(text => text.includes("unverified memory is offered only as a candidate to verify")));
     assert.ok(toolOutputs.some(text => text.includes("skill/idle_skill") && text.includes("retired")));
   } finally { hooks.get("session_shutdown")?.(); }
 });

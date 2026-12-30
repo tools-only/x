@@ -4875,7 +4875,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           cycle + 1,
           options.scopeTransitionMode === "same_scope_local_only" ? { sameScopeLocalOnly: true } : undefined,
         );
-        latestRoleOutputs.clear();
+        // The checker runs at submit, so the next unit's prompt is the first that can show its verdict.
+        for (const [key, entry] of latestRoleOutputs) if (entry.role !== "checker") latestRoleOutputs.delete(key);
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
           const deadIdx = orchestrationOrder.indexOf(loopComponentName);
           if (deadIdx !== -1) orchestrationOrder.splice(deadIdx, 1);
@@ -6056,14 +6057,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (hasCheckTool) {
             const latestCheckForItem = [...records(resolve(root, "memory-checks.jsonl"))].reverse()
               .find(rec => rec.memory === item.name && rec.version === item.version);
-            if (latestCheckForItem?.status !== "counterexample") return "";
+            if (latestCheckForItem?.status === "supported") return "";
           }
           const promotedByTrial = (typeof system.trials?.all === "function" ? system.trials.all() : []).some((t: any) =>
             t?.kind === "memory" && t?.name === item.name && t?.version === item.version
             && t?.status === "promoted" && Boolean(t?.predicate));
           return promotedByTrial
             ? ""
-            : " (on-demand index only; unverified memory is not auto-injected until verified via check:tool:<name> or confirmed)";
+            : " (unverified memory is offered only as a candidate to verify, not injected as established fact, until check:tool:<name> returns supported or the memory is confirmed)";
         })();
         const dryRunReport = args.op === "retire" ? undefined : system.lastDryRunReport(item.kind, item.name);
         if (dryRunReport && dryRunReport.samplesTested > 0) {
@@ -6298,7 +6299,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const hasCheckTool = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.test(String(item.body ?? ""));
       if (hasCheckTool) {
         const latestForItem = [...memoryChecksAll].reverse().find(rec => rec.memory === item.name && rec.version === item.version);
-        if (latestForItem?.status !== "counterexample") return true;
+        if (latestForItem?.status === "supported") return true;
       }
       return trialListAll.some((t: any) =>
         t?.kind === "memory" && t?.name === item.name && t?.version === item.version

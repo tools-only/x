@@ -11,6 +11,7 @@ node_modules/
 runs/
 output/
 tmp/
+.tmp/
 .pytest-tmp-*/
 .pytest-jev-*/
 .env

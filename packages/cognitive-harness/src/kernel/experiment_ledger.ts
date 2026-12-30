@@ -376,7 +376,8 @@ export function computeLocalTrend(
     ? rows.filter(row => row.artifact_ref === branch || row.branch === branch)
     : rows;
   const picked: number[] = [];
-  for (const row of filtered) {
+  for (let i = filtered.length - 1; i >= 0 && picked.length < 3; i--) {
+    const row = filtered[i];
     const metrics = row.metrics ?? {};
     const candidates = [metrics.score, metrics.median, (row as any).score];
     let value: number | null = null;
@@ -384,7 +385,6 @@ export function computeLocalTrend(
       if (typeof raw === "number" && Number.isFinite(raw)) { value = raw; break; }
     }
     if (value !== null) picked.push(value);
-    if (picked.length >= 3) break;
   }
   const recent = picked.reverse();
   if (!recent.length) return undefined;

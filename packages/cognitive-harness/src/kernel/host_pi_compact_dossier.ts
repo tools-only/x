@@ -654,7 +654,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     })();
     const repeatedFailureSignatures = (diagnosticsSnapshot?.stagnation?.repeatedFailureSignatures ?? []).map((item: Record<string, any>) =>
       ({ signature: clip(item.signature, 80), count: item.count })).slice(0, 5);
-    const recentChecks = (checks ?? []).filter((check: Record<string, any>) => check.status !== "supported" && check.status !== "ok");
+    const recentChecks = (checks ?? []).filter((check: Record<string, any>) => typeof check.status === "string" && check.status !== "supported" && check.status !== "ok");
     const flaggedChecks = recentChecks.slice(-5);
     const compactPinned = input.pinnedExperiment && typeof input.pinnedExperiment === "object"
       ? omitEmpty({
@@ -677,7 +677,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
       }),
       recent_failures_and_checks: omitEmpty({
         failure_signatures: repeatedFailureSignatures,
-        recent_checks: flaggedChecks.length ? flaggedChecks.slice(-5).map((check: Record<string, any>) => ({ sequence: check.sequence, memory: check.memory, status: check.status, witness: clip(check.witness, 80) })) : undefined,
+        recent_checks: flaggedChecks.length ? flaggedChecks.map((check: Record<string, any>) => ({ sequence: check.sequence, memory: check.memory, status: check.status, witness: clip(check.witness, 80) })) : undefined,
         local_ok_official_failed: input.localOkOfficialFailedCount,
       }),
       workspace_delta: input.workspacePolicy ? workspaceDelta(input.workspaceRoot, input.listWorkspaceFiles) : undefined,
