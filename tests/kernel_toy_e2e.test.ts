@@ -226,9 +226,15 @@ test("settlement reports exact component facts and excludes review reads and fai
   const outcome = run.close(1);
   const facts = outcome.domainFacts?.components as Array<Record<string, unknown>>;
   assert.ok(facts);
+  // The expectation omitted `reads` and `invocations` altogether while naming interventions: 1, which
+  // dates it to before the merged use counter was split into three (G-ATTR). The single event this
+  // unit contributes for this exact hash is a task read, so the post-split truth is reads: 1 and no
+  // intervention; the review read, the failed call, the unit-2 read and the other-hash read stay
+  // excluded, which is what the title is about.
   assert.deepEqual(facts.find(ref => ref.hash === component.hash), {
     kind: "skill", name: "method", version: component.version, hash: component.hash,
-    shown: true, interventions: 1, changed_action: false,
+    shown: true, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0,
+    interventions: 0, changed_action: false,
   });
   assert.deepEqual(run.close(1), outcome);
   assert.deepEqual(run.log.list().find(event => event.kind === "unit_outcome")?.payload.domainFacts, outcome.domainFacts);
@@ -248,8 +254,15 @@ test("automatic role runs count as use but not as interventions", async () => {
   // The automatic role run is still attribution usage, so the component is seen as used...
   assert.equal(run.componentUsage("tool", "digest").uses, 2);
   assert.equal(run.componentUsage("tool", "digest").automaticUses, 1);
-  // ...but only the agent's own call is an intervention that counts toward a trial verdict.
-  assert.equal(facts!.interventions, 1);
+  // ...and the counter that carries "the agent's own call" is invocations_manual, not interventions:
+  // neither bound_use declares intervened/action_producing, and the title itself says an automatic run
+  // is not an intervention. Before the split both were one merged counter, which is why the old
+  // expectation read interventions: 1 (G-ATTR). invocations_manual is what the promotion gate now
+  // treats as adoption, so the test's stated intent is preserved on the counter that carries it.
+  assert.equal(facts!.invocations, 2);
+  assert.equal(facts!.invocations_manual, 1);
+  assert.equal(facts!.invocations_automatic, 1);
+  assert.equal(facts!.interventions, 0);
   assert.equal(facts!.shown, true);
 });
 
@@ -270,13 +283,16 @@ test("settlement attributes repeated-unit component use to the proposal and prec
     { unitId: 1, requestId: "other", actor: "task", kind: "component_read", payload: { component } },
   ]);
   const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
+  // Same staleness: the old interventions: 2 is the merged counter's view of one read plus one call.
   assert.deepEqual(facts.find(ref => ref.name === "method"), {
     kind: "skill", name: "method", version: component.version, hash: component.hash,
-    shown: true, interventions: 2, changed_action: false,
+    shown: true, reads: 1, invocations: 1, invocations_manual: 1, invocations_automatic: 0,
+    interventions: 0, changed_action: false,
   });
   assert.deepEqual(facts.find(ref => ref.version === revised.version), {
     kind: "skill", name: "method", version: revised.version, hash: revised.hash,
-    shown: false, interventions: 1, changed_action: false,
+    shown: false, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0,
+    interventions: 0, changed_action: false,
   });
 });
 
@@ -297,7 +313,15 @@ test("workflow execution receipt carries the proposal request identity into sett
     (event.payload.component as { name?: string } | undefined)?.name === workflow.name);
   assert.equal(receipt?.requestId, "proposal");
   const facts = run.close(1).domainFacts?.components as Array<Record<string, unknown>>;
-  assert.equal(facts.find(item => item.name === "method")?.interventions, 1);
+  // What this test is about is the requestId routing: with proposalRequestId set, settlement scopes
+  // its facts by request rather than by unit, so the workflow's row must be present at all. The old
+  // interventions: 1 had no producer even before the split — the workflow's own execution receipt
+  // declares intervention:false and changed_action:false (kernel_runtime.ts:704) — so the row is
+  // asserted on presence and on the zero it honestly carries (G-ATTR).
+  const workflowFacts = facts.find(item => item.name === "method");
+  assert.ok(workflowFacts, `the proposal request must route the workflow row into settlement: ${JSON.stringify(facts)}`);
+  assert.equal(workflowFacts.interventions, 0);
+  assert.equal(workflowFacts.changed_action, false);
 });
 
 test("successful local trials stay out of the shared library without recorded intervention", async () => {

@@ -55,6 +55,8 @@ export type TrialOutcome = {
   authoritative?: boolean;
   interventions?: number;
   invocations?: number;
+  /** Successful calls the agent made itself, as opposed to ones a hook or workflow made for it. */
+  invocationsManual?: number;
   reads?: number;
   shown?: boolean;
   componentError?: boolean;
@@ -420,10 +422,18 @@ export class TrialController {
     const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
     const shouldRollback = invalidStreak >= (this.options.invalidStreak ?? 2);
+    // Promotion used to require `interventions > 0`, which the manual call path never produces
+    // (host_pi hardcodes intervened:false there), so a tool the agent called itself could not be
+    // promoted however well it worked. Adoption is now the same notion evaluateSuccessPredicate
+    // already uses: the agent's own successful call for an executable carrier, a read for a passive
+    // one. Exposure stays excluded — being shown is not being used (G-ATTR).
+    const adopted = trial.deltas.some(delta => (delta.interventions ?? 0) > 0
+      || (delta.invocationsManual ?? 0) > 0
+      || (trial.kind !== "tool" && trial.kind !== "subagent" && trial.kind !== "orchestration" && (delta.reads ?? 0) > 0));
     const verdict: TrialState["status"] | undefined = this.options.advisoryOnly
       ? trial.remaining <= 0 ? "inconclusive" : undefined
       : shouldRollback || trial.remaining <= 0 && regressed ? "rolled_back" : trial.remaining <= 0
-      ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0) && valid.length > 0
+      ? adopted && valid.length > 0
         && (trial.baselineScore === undefined || (trial.kind === "prompt" || trial.kind === "orchestration" ? improved : scores.length > 0))
         ? "promoted" : "inconclusive" : undefined;
     const advisoryObservation: TrialState["advisoryObservation"] = this.options.advisoryOnly && verdict === "inconclusive"

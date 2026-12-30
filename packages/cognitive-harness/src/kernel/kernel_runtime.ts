@@ -786,7 +786,10 @@ export function createSelfEvolutionSystem(options: {
       // The declared shape predates the split of the merged counter into reads/invocations: the facts
       // built below already carry both and trial settlement reads them back, so omitting them here made
       // the compiler contradict the code at four sites without changing what runs.
-      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; interventions: number; changed_action: boolean; trial_invocations?: number }>();
+      // Carries componentAttribution's manual/automatic split (G-ATTR): the verdict path used to see
+      // only a merged `invocations` plus an `interventions` counter with no producer on the manual
+      // path, so an agent's own successful call could not reach a promotion decision at all.
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; invocations_manual: number; invocations_automatic: number; interventions: number; changed_action: boolean; trial_invocations?: number }>();
       const proposalRequestId = outcome.domainFacts?.proposalRequestId;
       const precheckRequestId = outcome.domainFacts?.precheckRequestId;
       const sourceEvents = log.list().filter(event => event.actor !== "review" && (
@@ -820,7 +823,7 @@ export function createSelfEvolutionSystem(options: {
         // predicate, whose window opens with this same unit. It is therefore recorded on its own
         // counter: attributable as a trial, absent from everything trial settlement reads (P-6 / G-P6).
         const preActivation = Boolean(activation && event.seq < activation.seq);
-        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, interventions: 0, changed_action: false };
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, invocations_manual: 0, invocations_automatic: 0, interventions: 0, changed_action: false };
         if (preActivation) {
           if (event.kind === "bound_use" && event.payload.ok === true) {
             facts.trial_invocations = (facts.trial_invocations ?? 0) + 1;
@@ -830,7 +833,13 @@ export function createSelfEvolutionSystem(options: {
         }
         facts.shown ||= event.kind === "component_exposure";
         if (event.kind === "component_read") facts.reads++;
-        if (event.kind === "bound_use" && event.payload.ok === true) facts.invocations++;
+        if (event.kind === "bound_use" && event.payload.ok === true) {
+          facts.invocations++;
+          // Same predicate componentAttribution uses, so the two systems cannot disagree on what
+          // counts as the agent's own call.
+          if (automaticUse(event.payload) || event.payload.invocation_mode === "automatic") facts.invocations_automatic++;
+          else facts.invocations_manual++;
+        }
         if ((event.kind === "bound_use" && event.payload.ok === true && (event.payload.intervened === true || event.payload.action_producing === true))
             || (event.kind === "receipt" && (event.payload.intervened === true || event.payload.intervention === true || event.payload.changed_action === true))) {
           facts.interventions++;
@@ -845,6 +854,7 @@ export function createSelfEvolutionSystem(options: {
         const trialFacts = components.get(`${activeTrial.kind}/${activeTrial.name}@v${activeTrial.version}:${activeTrial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
         const invocations = trialFacts?.invocations ?? 0;
+        const invocationsManual = trialFacts?.invocations_manual ?? 0;
         const reads = trialFacts?.reads ?? 0;
         const shown = trialFacts?.shown ?? false;
         const componentError = log.list().some(event =>
@@ -856,7 +866,7 @@ export function createSelfEvolutionSystem(options: {
           && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
           score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
-          invocations, reads, shown,
+          invocations, invocationsManual, reads, shown,
           ...(outcome.receiptMetrics ? { receiptMetrics: outcome.receiptMetrics } : {}),
           ...(outcome.publicBreakdown ? { publicBreakdown: outcome.publicBreakdown } : {}),
           ...(outcome.noisy === true ? { noisy: true } : {}),
