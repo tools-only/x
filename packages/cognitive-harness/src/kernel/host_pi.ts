@@ -107,7 +107,7 @@ export type PiWorkspacePolicy = {
   denyPaths?: string[];
   /** 成功执行后计入 localVerificationsThisUnit 的工具名，默认 ["python"]。 */
   localVerificationTools?: string[];
-  /** 是否注册内置 python 持久工具，默认 true。 */
+  /** 是否注册内置 python 持久工具，默认 false。 */
   enablePythonTool?: boolean;
   /** 是否在本次会话启用了 Pi codemode 批处理工具。 */
   codemodeActive?: boolean;
@@ -169,6 +169,8 @@ export type PiSubmissionPrepResult =
 export type PiHostOptions = {
   root: string; adapter: import("./domain_adapter.ts").DomainAdapter; reviewPrompt: string;
   historicalTraceReplay?: boolean;
+  /** 供不传 workspacePolicy 的宿主显式开启内置 python 持久工具，默认 false。 */
+  enablePythonTool?: boolean;
   prime: boolean[]; projectionThreshold?: number; projectionEnabled?: boolean; settlementEnabled?: boolean; evolutionEnabled?: boolean;
   allowComponentPublication?: boolean;
   autoBind?: boolean;
@@ -442,11 +444,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const consultCallsThisUnit = { count: 0 };
   const pythonTimeoutMs = workspacePolicy?.pythonTimeoutMs ?? 10000;
   const pythonLimits = taskPythonLimits({ timeout_ms: pythonTimeoutMs });
+  const kernelEnabled = () => options.enablePythonTool === true || workspacePolicy?.enablePythonTool === true;
   const python = new PythonKernel({ format: TASK_PYTHON_FORMAT,
     source: workspacePythonSource(),
-    limits: { timeout_ms: pythonTimeoutMs }, effective_limits: pythonLimits, runtime: taskPythonRuntimeIdentity() },
+    // Getter: the identity probe spawns `python` and can throw, so only a kernel that actually starts may run it.
+    limits: { timeout_ms: pythonTimeoutMs }, effective_limits: pythonLimits, get runtime() { return taskPythonRuntimeIdentity(); } },
     undefined, false, workspacePolicy?.pythonCwd);
-  const kernelEnabled = () => workspacePolicy?.enablePythonTool !== false;
   const projection = new SettledReasoningProjection();
   const projectionThreshold = options.projectionThreshold ?? 12000;
   if (!Number.isSafeInteger(projectionThreshold) || projectionThreshold < 1) throw new Error("invalid reasoning projection threshold");
@@ -4350,8 +4353,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch (error) { return result(String(error), true); }
     },
   };
-  // Wave 1 (no-agent-python-default / python-subprocess): when workspacePolicy sets
-  // enablePythonTool=false, L1 tools run per-invocation in real subprocesses
+  // Wave 1 (no-agent-python-default / python-subprocess): unless the host options or workspacePolicy
+  // set enablePythonTool=true, L1 tools run per-invocation in real subprocesses
   // (pythonSubprocessInvoke) and the host never starts the long-lived kernel.
   if (kernelEnabled()) pi.registerTool(pythonTool);
   else python.close();
@@ -6083,7 +6086,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           components.refreshHostMeta("tool", item.name, { ...previousHost,
             ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
             binding_state: "bound",
-            binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}`,
+            ...(kernelEnabled() ? { binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}` } : {}),
             auto_scope: {
               ...previousHost?.auto_scope,
               role,

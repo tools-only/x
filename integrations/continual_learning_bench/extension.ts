@@ -136,6 +136,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
             maxRounds: Number(process.env.CLBENCH_ADAPT_MAX_ROUNDS ?? 4),
           };
   return installPiHost(pi, { root, adapter: new CLBenchAdapter(), reviewPrompt: readFileSync(new URL("./adapt_prompt.md", import.meta.url), "utf8"),
+    enablePythonTool: true,
     prime: [1, 2, 3, 4].map(number => process.env[`CLBENCH_PRIME_P${number}`] === "1"),
     projectionThreshold: Number(process.env.CLBENCH_REASONING_PROJECTION_THRESHOLD ?? 12000),
     projectionEnabled: process.env.CLBENCH_REASONING_PROJECTION === "1", settlementEnabled: process.env.CLBENCH_ACTION_CYCLE_SETTLEMENT === "1",
