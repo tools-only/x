@@ -692,13 +692,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "    while frame is not None:",
       "        found = frame.f_globals.get(\"__harness_component__\")",
       "        if found is not None:",
-      "            return found",
+      // A copy: `found` is the module's own marker, shared by every function in it.
+      "            return dict(found, fn=frame.f_code.co_name)",
       "        path = frame.f_globals.get(\"__file__\")",
       "        if path and _ht_os.path.dirname(_ht_os.path.abspath(path)) == _ht_os.path.dirname(_ht_os.path.abspath(__file__)):",
       "            with open(path, encoding=\"utf-8\") as fh:",
       "                stamp = fh.readline()[2:].strip().partition(\":\")",
       "            if stamp[0].isdigit():",
-      "                return {\"name\": _ht_os.path.basename(path)[:-3], \"version\": int(stamp[0]), \"hash\": stamp[2]}",
+      "                return {\"name\": _ht_os.path.basename(path)[:-3], \"version\": int(stamp[0]), \"hash\": stamp[2], \"fn\": frame.f_code.co_name}",
       "        frame = frame.f_back",
       "    return None",
     ];
@@ -784,6 +785,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       `                        "tool": ${nameLit},`,
       `                        "version": ${version},`,
       `                        "hash": ${hashLit},`,
+      `                        "fn": ${nameLit},`,
       `                        "ok": _ht_ok,`,
       `                        "elapsed_ms": int((_ht_time.monotonic() - _ht_t0) * 1000),`,
       `                        "ts": int(_ht_time.time() * 1000),`,
@@ -2094,6 +2096,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!raw || typeof raw !== "object") return undefined;
     const claim = raw as Record<string, unknown>;
     const name = typeof claim.name === "string" ? claim.name : "";
+    const entry = typeof claim.fn === "string" && claim.fn ? { fn: claim.fn } : {};
     const published = (version: number) => {
       try {
         const item = components.read("tool", name, version);
@@ -2102,11 +2105,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     };
     if (claim.version !== undefined) {
       const item = published(Number(claim.version));
-      return item ? { kind: "tool", name, version: item.version } : undefined;
+      return item ? { kind: "tool", name, version: item.version, ...entry } : undefined;
     }
     for (let version = components.current("tool", name)?.version ?? 0; version >= 1; version--) {
       const item = published(version);
-      if (item && !item.retired) return { kind: "tool", name, version };
+      if (item && !item.retired) return { kind: "tool", name, version, ...entry };
     }
     return external;
   };
@@ -2159,8 +2162,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       } catch { /* best-effort mirror */ }
       try {
         const caller = compositionCaller(rec.caller);
+        const entry = typeof rec.fn === "string" && rec.fn ? { fn: rec.fn } : {};
         // A component calling itself is recursion or a library's internal call, not composition.
-        if (caller && caller.name !== item.name) components.recordCompositionEdge(caller, { kind: "tool", name: item.name, version: item.version }, ok);
+        if (caller && caller.name !== item.name) components.recordCompositionEdge(caller, { kind: "tool", name: item.name, version: item.version, ...entry }, ok);
       } catch { /* best-effort measurement */ }
       try {
         writeFileSync(processPath, JSON.stringify({

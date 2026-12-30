@@ -67,10 +67,10 @@ export type LineageEntry = {
   note?: string;
   updated_at: string;
 };
-export type CompositionCaller = { kind: Kind; name: string; version: number } | { kind: "external"; name: null; version: null };
+export type CompositionCaller = { kind: Kind; name: string; version: number; fn?: string } | { kind: "external"; name: null; version: null; fn?: never };
 export type CompositionEdge = {
   caller: CompositionCaller;
-  callee: { kind: Kind; name: string; version: number };
+  callee: { kind: Kind; name: string; version: number; fn?: string };
   ok: boolean;
   count: number;
   first_at: string;
@@ -282,7 +282,7 @@ export class LayeredComponents {
     renameSync(temp, file);
   }
   recordCompositionEdge(caller: CompositionCaller, callee: CompositionEdge["callee"], ok: boolean): CompositionEdge {
-    const same = (a: CompositionCaller, b: CompositionCaller) => a.kind === b.kind && a.name === b.name && a.version === b.version;
+    const same = (a: CompositionCaller, b: CompositionCaller) => a.kind === b.kind && a.name === b.name && a.version === b.version && a.fn === b.fn;
     const at = nowIso();
     let edge = this.edges.find(item => item.ok === ok && same(item.caller, caller) && same(item.callee, callee));
     if (!edge) this.edges.push(edge = { caller, callee, ok, count: 0, first_at: at, last_at: at });
