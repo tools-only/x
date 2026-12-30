@@ -814,7 +814,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (entry === "__init__.py" || entry === "harness_ctx.py" || !entry.endsWith(".py") || names.has(entry)) continue;
         try { unlinkSync(resolve(exportToolsDir, entry)); } catch { /* best effort */ }
       }
-    } catch { /* export mirror is best-effort; never break publication */ }
+    } catch (error) { // export mirror is best-effort; never break publication
+      try { recordProcess({ type: "export_tools_error", component: "harness_tools", error: String(error) }); } catch { /* evidence is best-effort too */ }
+    }
   };
   if (exportToolsDir) {
     const existingPyPath = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
@@ -822,7 +824,6 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       process.env.PYTHONPATH = [exportToolsDir, ...existingPyPath].join(delimiter);
     }
     if (exportToolUseLogPath) process.env.HARNESS_TOOL_USE_LOG = exportToolUseLogPath;
-    syncExportTools();
   }
   if (workspacePolicy?.workspaceRoot) process.env.HARNESS_WORKSPACE = resolve(workspacePolicy.workspaceRoot);
   else if (!process.env.HARNESS_WORKSPACE) process.env.HARNESS_WORKSPACE = resolve(root);
@@ -1584,6 +1585,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
+  syncExportTools();
   let controlSource: ReturnType<typeof components.current>;
   let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
   const consumedControlKeys = new Set<string>();
@@ -6518,7 +6520,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
         ].join("\n")
       : "";
-    const suppressBrief = !starterPackEnabled || continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
+    // The other two conditions are unrelated to the Starter Pack and still suppress the block whole:
+    // rolling_summary has its own aggregate budget, and legacy_unverified must not gain a view its
+    // comparator never had. starter_pack now decides only which layer is rendered (V-1 / G-V1).
+    const suppressBrief = continuityMode === "rolling_summary" || consistencyMode === "legacy_unverified";
     const briefState = decisionSnapshot.state;
     const briefProposals = decisionSnapshot.proposals;
     const briefSignals = decisionSnapshot.signals;
@@ -6529,6 +6534,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
     const decisionBrief = !suppressBrief && briefTriggers.length > 0
       ? renderDecisionBrief({
+        guidance: starterPackEnabled,
         triggers: briefTriggers,
         signalSummary: briefSignals,
         state: briefState,
@@ -6547,7 +6553,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (freshBrief) {
       lastBriefEmittedKey = briefKey;
       recordProcess({
-        type: "decision_brief_shown",
+        // `decision_briefs_shown=0` is a declared pure-meta hygiene criterion
+        // (config/ablations/phase3_pure_meta.json), so the objective layer reports under its own type
+        // rather than widening what that criterion counts.
+        type: starterPackEnabled ? "decision_brief_shown" : "objective_brief_shown",
         triggers: briefTriggers,
         chars: decisionBrief.length,
         active_experiment: Boolean(activeExperimentView()),

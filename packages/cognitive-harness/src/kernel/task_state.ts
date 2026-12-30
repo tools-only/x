@@ -871,6 +871,11 @@ export function renderDecisionBrief(input: {
   resolveBasis?: EvidenceBasisResolver;
   certificateStatus?: (ref: string) => CertificateStatusView;
   charLimit?: number;
+  /** false renders the objective layer only: the facts the host computed and the claims the agent and
+   *  the review made themselves, without the trigger labels, the orientation instruction, the
+   *  recommended components or the respond_proposal call-to-action. Those steer what to do next and
+   *  stay behind the Starter Pack; the facts are a basic cognitive condition (V-1 / G-V1). */
+  guidance?: boolean;
 }): string {
   const lines: string[] = [];
   const { state, proposals } = input;
@@ -880,8 +885,9 @@ export function renderDecisionBrief(input: {
   const facts = input.signalSummary ? signalFacts(input.signalSummary).filter(fact => briefKeys.includes(fact.split("=")[0])) : [];
   const pending = proposals.filter(item => item.status === "proposed" || item.status === "deferred");
   const accepted = proposals.filter(item => item.status === "accepted");
-  lines.push(`[Decision Brief] triggers=${input.triggers.join(",")}`);
-  lines.push("(decision-point view of the same state as [Shared Task State]; orientation is optional — continue, accept, reject, defer, or probe are all valid. Use orient_next_step to record a decision, or just act.)");
+  const guidance = input.guidance !== false;
+  lines.push(guidance ? `[Decision Brief] triggers=${input.triggers.join(",")}` : "[Decision Brief]");
+  if (guidance) lines.push("(decision-point view of the same state as [Shared Task State]; orientation is optional — continue, accept, reject, defer, or probe are all valid. Use orient_next_step to record a decision, or just act.)");
   if (facts.length) lines.push(`objective facts: ${facts.join("; ")}`.slice(0, 500));
   const commitment: string[] = [];
   if (view.hypothesis) commitment.push(`hypothesis: ${clip(view.hypothesis, 180)}`);
@@ -918,8 +924,10 @@ export function renderDecisionBrief(input: {
     lines.push(`current experiment: ${exp.id} (proposal ${exp.proposal_id ?? "?"}, attempt ${attempt}/${exp.ttl ?? "?"}) — ${clip(exp.test, 160)}; hypothesis: ${clip(exp.hypothesis, 120)}; expected: ${clip(exp.expected, 100)}${exp.falsifier ? `; falsifier: ${clip(exp.falsifier, 80)}` : ""}; the next submission is linked to this experiment`);
   }
   for (const proposal of pending.slice(-2)) {
-    lines.push(`pending proposal ${proposal.id} [${proposal.status}]${proposal.recommended_components?.length ? ` recommended_components: ${proposal.recommended_components.join(", ")}` : ""}: hypothesis: ${clip(proposal.hypothesis, 120)}; test: ${clip(proposal.test, 140)}; expected: ${clip(proposal.expected, 100)}${proposal.falsifier ? `; falsifier: ${clip(proposal.falsifier, 80)}` : ""}`);
-    lines.push(`  decide with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...) or orient_next_step(decision=...)`);
+    // The proposal itself is the review's own output, like the ADAPT handoff; the recommended
+    // components and the call-to-action are what steer, so only those two are withheld.
+    lines.push(`pending proposal ${proposal.id} [${proposal.status}]${guidance && proposal.recommended_components?.length ? ` recommended_components: ${proposal.recommended_components.join(", ")}` : ""}: hypothesis: ${clip(proposal.hypothesis, 120)}; test: ${clip(proposal.test, 140)}; expected: ${clip(proposal.expected, 100)}${proposal.falsifier ? `; falsifier: ${clip(proposal.falsifier, 80)}` : ""}`);
+    if (guidance) lines.push(`  decide with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...) or orient_next_step(decision=...)`);
   }
   for (const proposal of accepted.slice(-2)) {
     lines.push(`accepted proposal ${proposal.id}: ${clip(proposal.test, 140)} (awaiting its linked submission receipt)`);

@@ -135,9 +135,12 @@ test("Phase 2: host_pi starterPack=false delivers the ADAPT handoff but still su
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "go", iteration: 1 } }) + "\n");
   await commands.get("_cognitive_sync").handler("1");
   const started = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
-  assert.equal(started.message, undefined, "starterPack=false must still suppress the Decision Brief message");
   assert.ok(String(started.systemPrompt).includes("Latest ADAPT handoff (event 1): note=Bounds are the bottleneck"),
     `starterPack=false must still deliver the review's own conclusions:\n${String(started.systemPrompt).slice(-600)}`);
+  // -1-2b: the brief is no longer withheld whole from this arm, only its guidance layer is. No
+  // triggers fire in this fixture, so there is no brief at all here; the layer split itself is
+  // asserted in kernel_decision_brief_layers.test.ts.
+  assert.equal(started.message, undefined, "no orient trigger fires in this fixture, so no brief is due");
 
   const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const inj = proc.find(e => e.type === "component_injection" && e.name === "brief_rule");
