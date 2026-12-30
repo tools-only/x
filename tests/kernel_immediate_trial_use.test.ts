@@ -58,6 +58,31 @@ test("an automatic component is still withheld until the activation boundary", a
     "it must become live once the boundary has passed");
 });
 
+// J3 / G-P6 on the path that matters. The three tests above drive createSelfEvolutionSystem directly,
+// which never performs the host's eager activation: reflect_component calls system.activate() right
+// after system.publish(), so on the real host the trial is already open when the publisher makes its
+// same-unit call. That call then counted as adoption and spent a window unit, which is why P-6 could
+// not be closed on the kernel change alone. The trial now records the unit it opened in and excludes
+// it, so the rule holds however early activation happens.
+test("an eagerly activated trial still does not score the publisher's own call as adoption", async t => {
+  const calls: string[] = [];
+  const sys = system(t, calls);
+  await sys.publish(predicateTool("eager"));
+  // Exactly what host_pi does immediately after publishing.
+  sys.activate();
+  assert.equal(sys.trials.current()?.status, "trial");
+
+  await sys.invokeTool("tool", "eager", {});
+  const outcome = sys.close({ unitId: sys.continuity.snapshot().unitId, score: 1 }) as any;
+
+  const facts = (outcome.domainFacts?.components ?? []).find((c: any) => c.name === "eager");
+  assert.ok(facts, `expected component facts: ${JSON.stringify(outcome.domainFacts)}`);
+  assert.equal(facts.trial_invocations, 1, "the publisher's own call is a trial");
+  assert.equal(facts.invocations, 0, "and must not be read as adoption just because activation ran first");
+  const delta = sys.trials.current()?.deltas.at(-1);
+  assert.equal(delta?.invocationsManual ?? 0, 0, `the window must not see it either: ${JSON.stringify(delta)}`);
+});
+
 // The predicate window opens with the publishing unit (activate() runs at the top of close()), so the
 // publisher's own trial call must not be counted as adoption — but it must still be attributable,
 // which dropping pre-activation events outright made impossible.

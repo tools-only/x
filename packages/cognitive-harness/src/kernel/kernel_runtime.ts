@@ -817,12 +817,24 @@ export function createSelfEvolutionSystem(options: {
           return entry.kind === "activation" && component?.kind === ref.kind && component.name === ref.name
             && component.version === ref.version && component.hash === ref.hash;
         });
-        // activate() runs at the top of close(), so a use made in the unit that published the
-        // component always precedes its activation event. Dropping it outright left the publisher's
-        // own trial call invisible; counting it into `invocations` would instead feed it to the
-        // predicate, whose window opens with this same unit. It is therefore recorded on its own
-        // counter: attributable as a trial, absent from everything trial settlement reads (P-6 / G-P6).
-        const preActivation = Boolean(activation && event.seq < activation.seq);
+        // A use made in the unit that published the component is the publisher trying out what it
+        // just wrote, not adoption. Ordering against the activation event cannot express that on its
+        // own: host_pi calls activate() immediately after publish, so the call lands *after*
+        // activation there and was scored as adoption (G-P6 / J3). The publication event is what
+        // actually marks the boundary, so the use is classified by the unit it was published in, and
+        // recorded on its own counter: attributable as a trial, absent from everything trial
+        // settlement reads. The window itself is untouched — only this call's classification moves.
+        const publisherTrialCall = event.kind === "bound_use" && event.payload.ok === true && (() => {
+          const publication = log.list().find(entry => {
+            const component = entry.payload as Partial<Component> | undefined;
+            return entry.kind === "publication" && component?.kind === ref.kind && component.name === ref.name
+              && component.version === ref.version && component.hash === ref.hash;
+          });
+          return publication !== undefined && publication.unitId === event.unitId && event.seq > publication.seq;
+        })();
+        // Only the publisher's own call is reclassified. Exposure, reads and receipts in that unit
+        // are ordinary evidence and keep their existing treatment.
+        const preActivation = Boolean(activation && event.seq < activation.seq) || publisherTrialCall;
         const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, invocations_manual: 0, invocations_automatic: 0, interventions: 0, changed_action: false };
         if (preActivation) {
           if (event.kind === "bound_use" && event.payload.ok === true) {
