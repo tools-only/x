@@ -105,7 +105,18 @@ L1–L5 分层设计的本意正是覆盖这三类；后续抽象换了形式，
 >
 > 后两条**在新旧两树都通过**，说明它们守的是引导层、与本改动正交；pure_meta 卫生因此并未被削弱，只是改由真正属于 Starter Pack 的那一层来守。
 >
-> **仍未做（拆为 -1-2b）**：`decisionBrief` 本身（`:6504` 的 `suppressBrief`、`task_state.ts:863` 的 `renderDecisionBrief`）尚未按客观层/引导层切开，`orient_next_step` 的归属（动作入口，非视图）也未定。那是一次较大的重构，与本切片的单因素归因分开进行。
+> **第 2、3 项已解决（切片 -1-2b，2026-12-30，`61b21d1`）**：`starter_pack` 不再决定 brief **是否存在**，只决定**渲染哪一层**。
+>
+> | 层 | 内容 | 对 `starter_pack=false` 的臂 |
+> |---|---|---|
+> | 客观层 | `objective facts`、`TASK commitment`（Agent 自己记的假设/下一步/working_set）、`ADAPT view`（审阅自己的瓶颈与观察）、`claims` 与矛盾状态、`current experiment`、`relevant resources`（能力清单**含调用入口**）、`last orient decision`、待决提案**本身** | **可见** |
+> | 引导层 | 触发标签 `triggers=`、"使用 `orient_next_step`" 的指示句、`recommended_components`、`decide with respond_proposal(...)` 的行动号召 | 仍受门控 |
+>
+> **`orient_next_step` 的归属已定：维持门控。** 它是**动作入口而非视图**，正是 V-1 所作的区分，故归引导层；-1-2a 已把它作为门控的见证点。
+>
+> brief 的另外两个抑制条件**未动**，仍整块抑制：`rolling_summary` 有自己的聚合预算，`legacy_unverified` 不得获得其对照从未有过的视图。
+>
+> **遥测口径守住了纯元卫生判据**：`decision_briefs_shown=0` 是 `config/ablations/phase3_pure_meta.json` 明示的判据，故客观层改报 `objective_brief_shown`，**该判据语义不变、消融配置无需改动**。
 
 ### 1.2 V-2 · 上下文装配无总预算，且遥测口径错误 ★
 
@@ -547,7 +558,7 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 > **本批次收益最大的一条**：给 ADAPT 的结论建立回传通道，直接攻击形态 B 的机械成因；同时消除 `pure_meta` 实验的因子混杂。
 >
-> **拆为两步执行。-1-2a（`adaptHandoff` 解除门控）已完成（2026-12-30，`4c7a8e1`）→ §1.1**；**-1-2b（`decisionBrief` 按客观层/引导层切开，并定 `orient_next_step` 的归属）未开始**，它是较大的重构，与 -1-2a 的单因素归因分开。
+> **拆为两步执行，均已完成**：**-1-2a**（`adaptHandoff` 解除门控，`4c7a8e1`）与 **-1-2b**（`decisionBrief` 按客观层/引导层切开、`orient_next_step` 维持门控，`61b21d1`）→ §1.1。
 
 **-1-3 · 统一新近度策略（对 V-3）。** 有压力与无压力两条路径必须同方向；`render` 的"每组先取第一条"改为按新近度取；`priorityOrder` 不得兼任过滤器——排序归排序，可见性归可见性。
 
@@ -763,7 +774,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 > **连带结果**：P-6、P-7 关闭；`kernel_toy_e2e` 的 5 条既存失败清零；tsc 由 47 降至 43。**仍待决**：G-0、G-H、G-P、G-K、G-ENV、G-FOLD、折叠引用枚举，以及沿用的 G-a/G-b/G-c/G-d 与 G1/G3/G4/C2/C3。
 
 - **G-0 · ADAPT 的职责边界**（§9，模型 I vs II）。**最高优先，阻塞 epoch 账本与切片 -1-4。**
-- ~~**G-V1 · `adaptHandoff` 属于认知基础设施还是人工脚手架**~~ — **已决 (a) 并实现 `adaptHandoff` 部分（`4c7a8e1`）**，见 §1.1；`decisionBrief` 的切分仍待做（-1-2b）。原文备查：（§1.1）。
+- ~~**G-V1 · `adaptHandoff` 属于认知基础设施还是人工脚手架**~~ — **已决 (a) 并全部实现**（`4c7a8e1` + `61b21d1`），见 §1.1。原文备查：（§1.1）。
 
   本方案 §1.1 把它归为基础设施（内容全部是 ADAPT 自己的 `note` 与改动组件的接线，零人工种子、零宿主建议），据此应对所有臂开放。但代码库里**三处既有断言明确编码相反意图**：`kernel_core_ablations.test.ts:556`（"default/pure_meta must not inject Starter Pack handoff"）、`kernel_phase2_pure_meta_and_hooks.test.ts:129`（"starterPack=false must suppress adaptHandoff prose"）与 `:273`。原作者把 handoff 视为人工脚手架，而 `pure_meta` 的定义正是"无人工脚手架的臂"。
 
