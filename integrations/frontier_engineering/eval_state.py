@@ -22,6 +22,13 @@ Public API
     Attributes: ``url``, ``port``, ``calls``, ``rejected``, ``usage`` (list of
     upstream usage dicts), ``usage_totals``, ``stream_requests``,
     ``non_stream_requests``, ``upstream_errors``, ``injected_usage_failed``.
+    Cassette record/replay is enabled by ``FRONTIER_CASSETTE_DIR`` together
+    with ``FRONTIER_CASSETTE_MODE=record|replay``.  Replay never contacts the
+    upstream and matches by request arrival index, not content; the first
+    request that differs from the recording beyond clock noise is written to
+    ``first_divergence.json`` and ``FRONTIER_CASSETTE_ON_DIVERGENCE=stop|continue``
+    (default ``stop``) decides whether recorded responses are still served.
+    Cassettes contain full prompts and responses.
 ``extract_task_bundle(cfg, repo_root, *, workspace_target_name=None) -> TaskBundle``
     Loads the ``unified`` task spec (``load_unified_task_spec``), resolves the
     agent-visible files (``Task.md`` first, then ``spec.agent_files``), and
@@ -68,11 +75,13 @@ Public API
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import http.client
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import stat
@@ -139,6 +148,32 @@ def _is_timeout_error(error: BaseException) -> bool:
 
 _RETRYABLE_UPSTREAM_STATUSES = frozenset({502, 503, 504})
 _MAX_LATENCY_SAMPLES = 500
+_CASSETTE_COUNTERS = ("calls", "rejected", "refunded_calls", "upstream_attempts", "upstream_errors",
+                      "upstream_timeouts", "upstream_5xx", "upstream_retries", "stream_requests",
+                      "non_stream_requests")
+_NUMBER = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+# Quotes may be backslash-escaped (JSON inside prompt text); the replacement must keep the body parseable.
+_VOLATILE_PATTERNS = (
+    ("time_number_json",
+     re.compile(r'(?P<key>"(?:remaining_wall_seconds|remaining_wall_s|last_official_eval_s|top_eval_s|eval_s|'
+                r'elapsed_seconds|elapsed_median_s|elapsed_ms|elapsed_s|wall_s|eval_timeout_s|latest_budget_pct|'
+                r'eval_budget_pct|top_budget_pct|budget_pct|headroom_s)(?P<quote>\\*")\s*:\s*)' + _NUMBER),
+     r"\g<key>\g<quote><t>\g<quote>"),
+    ("time_number_kv",
+     re.compile(r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])|(?<=\\u[0-9a-f]{4}))"
+                r"(?P<key>(?:remaining_wall_seconds|remaining_wall_s|last_official_eval_s|top_eval_s|eval_s|"
+                r"elapsed_seconds|elapsed_ms|elapsed_s|wall_left_s|task_tool_wall_s|"
+                r"latest_budget_pct|eval_budget_pct|top_budget_pct|budget_pct|headroom_s)=)" + _NUMBER),
+     r"\g<key><t>"),
+    ("host_load_array",
+     re.compile(r'(?P<key>"host_load(?P<quote>\\*")\s*:\s*\[)\s*(?:null|' + _NUMBER + r")\s*,\s*(?:null|"
+                + _NUMBER + r")\s*\]"),
+     r"\g<key>\g<quote><t>\g<quote>]"),
+    ("iso_timestamp",
+     re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
+     "<timestamp>"),
+)
+_MAX_VOLATILE_SAMPLES = 50
 
 
 class _AttemptBudgetExhausted(Exception):
@@ -215,6 +250,7 @@ class StreamingBudgetProxy:
         self._thread: threading.Thread | None = None
         self.port: int = 0
         self.last_reject_reason: str | None = None
+        self._init_cassette()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> "StreamingBudgetProxy":
@@ -248,6 +284,10 @@ class StreamingBudgetProxy:
                 pass
         if thread is not None:
             thread.join(timeout=5)
+        if self.cassette_mode == "record":
+            # Handler threads are daemons; let them finish writing their entries.
+            with self._cassette_idle:
+                self._cassette_idle.wait_for(lambda: self._cassette_inflight == 0, timeout=5)
 
     def __enter__(self) -> "StreamingBudgetProxy":
         return self.start()
@@ -280,13 +320,18 @@ class StreamingBudgetProxy:
             if time.monotonic() >= self.deadline:
                 self.rejected += 1
                 self.last_reject_reason = "wall_clock_budget_exhausted"
+                self._note("rejected")
+                self._note("reject_reason", self.last_reject_reason)
                 return False, self.last_reject_reason
             if self.max_model_calls and self.calls >= self.max_model_calls:
                 self.rejected += 1
                 self.last_reject_reason = "model_call_budget_exhausted"
+                self._note("rejected")
+                self._note("reject_reason", self.last_reject_reason)
                 return False, self.last_reject_reason
             self.calls += 1
             self.reserved += 1
+            self._note("calls")
             return True, None
 
     def _release(self) -> None:
@@ -301,15 +346,20 @@ class StreamingBudgetProxy:
                 reason = "upstream_attempt_budget_exhausted"
             else:
                 self.upstream_attempts += 1
+                self._note("upstream_attempts")
                 return
             self.rejected += 1
             self.last_reject_reason = reason
+            self._note("rejected")
+            self._note("reject_reason", reason)
             raise _AttemptBudgetExhausted(reason)
 
     def _refund_call(self) -> None:
         with self._lock:
             self.calls = max(0, self.calls - 1)
             self.refunded_calls += 1
+            self._note("calls", -1)
+            self._note("refunded_calls")
 
     def _record_upstream_success(self) -> None:
         with self._lock:
@@ -319,10 +369,13 @@ class StreamingBudgetProxy:
     def _record_upstream_failure(self, *, is_timeout: bool = False, is_5xx: bool = False) -> None:
         with self._lock:
             self.upstream_errors += 1
+            self._note("upstream_errors")
             if is_timeout:
                 self.upstream_timeouts += 1
+                self._note("upstream_timeouts")
             if is_5xx:
                 self.upstream_5xx += 1
+                self._note("upstream_5xx")
             self.consecutive_upstream_errors += 1
             if (
                 self.circuit_breaker_threshold > 0
@@ -340,12 +393,14 @@ class StreamingBudgetProxy:
             return
         with self._usage_lock:
             self.usage.append(dict(usage))
+        self._note("usage", dict(usage))
 
     def _record_latency(self, entry: Mapping[str, Any]) -> None:
         with self._usage_lock:
             self.call_latencies.append(dict(entry))
             if len(self.call_latencies) > _MAX_LATENCY_SAMPLES:
                 del self.call_latencies[:-_MAX_LATENCY_SAMPLES]
+        self._note("latency", dict(entry))
 
     def telemetry_summary(self) -> dict[str, Any]:
         with self._usage_lock:
@@ -378,6 +433,194 @@ class StreamingBudgetProxy:
                 "total_ms_p50": _percentile(total_vals, 50.0),
                 "total_ms_p90": _percentile(total_vals, 90.0),
             }
+
+    # -- cassette ----------------------------------------------------------
+    def _init_cassette(self) -> None:
+        mode = os.environ.get("FRONTIER_CASSETTE_MODE") or None
+        directory = os.environ.get("FRONTIER_CASSETTE_DIR") or None
+        self.cassette_mode: str | None = mode
+        self.first_divergence: dict[str, Any] | None = None
+        self._cassette_tls = threading.local()
+        self._cassette_next_index = 0
+        self._cassette_inflight = 0
+        self._cassette_idle = threading.Condition()
+        if mode is None and directory is None:
+            return
+        if mode not in ("record", "replay") or directory is None:
+            raise ValueError("cassette needs FRONTIER_CASSETTE_DIR and FRONTIER_CASSETTE_MODE=record|replay; "
+                             f"got dir={directory!r} mode={mode!r}")
+        self._cassette_dir = Path(directory).resolve()
+        if mode == "record":
+            self._cassette_dir.mkdir(parents=True, exist_ok=True)
+            if any(self._cassette_dir.glob("request_*.json")):
+                raise ValueError(f"refusing to record over an existing cassette: {self._cassette_dir}")
+            return
+        self._cassette_on_divergence = os.environ.get("FRONTIER_CASSETTE_ON_DIVERGENCE") or "stop"
+        if self._cassette_on_divergence not in ("stop", "continue"):
+            raise ValueError("FRONTIER_CASSETTE_ON_DIVERGENCE must be stop|continue, "
+                             f"got {self._cassette_on_divergence!r}")
+        self._cassette_entries: dict[int, dict[str, Any]] = {}
+        for file in self._cassette_dir.glob("request_*.json"):
+            entry = json.loads(file.read_text(encoding="utf-8"))
+            self._cassette_entries[entry["request_index"]] = entry
+        if not self._cassette_entries:
+            raise ValueError(f"no cassette to replay in {self._cassette_dir}")
+        (self._cassette_dir / "first_divergence.json").unlink(missing_ok=True)
+        (self._cassette_dir / "volatile_differences.json").unlink(missing_ok=True)
+        self._cassette_volatile: dict[str, Any] = {"volatile_only_requests": 0, "pattern_hits": {}, "requests": []}
+
+    def _next_request_index(self) -> int:
+        with self._lock:
+            index = self._cassette_next_index
+            self._cassette_next_index += 1
+            return index
+
+    def _cassette_capture(self) -> dict[str, Any] | None:
+        """The entry being recorded on this handler thread, if any."""
+        return getattr(self._cassette_tls, "capture", None)
+
+    def _note(self, key: str, value: Any = 1) -> None:
+        capture = self._cassette_capture()
+        if capture is None:
+            return
+        if key in ("usage", "latency"):
+            capture[key].append(value)
+        elif key == "reject_reason":
+            capture[key] = value
+        else:
+            capture["counters"][key] = capture["counters"].get(key, 0) + value
+
+    def _begin_record(self, method: str, path: str, body: bytes) -> None:
+        with self._cassette_idle:
+            self._cassette_inflight += 1
+        self._cassette_tls.capture = {
+            "request_index": self._next_request_index(),
+            "method": method,
+            "path": path,
+            "request_body": body.decode("utf-8", "surrogateescape"),
+            "status_code": None,
+            "content_type": None,
+            # str: length-delimited body; list: SSE lines in forwarding order.
+            "response": "",
+            "usage": [],
+            "latency": [],
+            "counters": {},
+            "reject_reason": None,
+        }
+
+    def _commit_record(self) -> None:
+        capture = self._cassette_tls.capture
+        self._cassette_tls.capture = None
+        try:
+            self._write_cassette_file(f"request_{capture['request_index']:06d}.json", capture)
+        finally:
+            with self._cassette_idle:
+                self._cassette_inflight -= 1
+                self._cassette_idle.notify_all()
+
+    def _write_cassette_file(self, name: str, data: Mapping[str, Any]) -> None:
+        target = self._cassette_dir / name
+        temporary = target.with_name(f"{name}.tmp")
+        temporary.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(temporary, target)
+
+    def _replay_entry(self, method: str, path: str, body: bytes) -> tuple[dict[str, Any] | None, str]:
+        """Return ``(recorded entry, "")`` or ``(None, refusal message)``."""
+        index = self._next_request_index()
+        entry = self._cassette_entries.get(index)
+        current = body.decode("utf-8", "surrogateescape")
+        if entry is None:
+            self._report_divergence(index, "no_recorded_response", None, (method, path, current))
+            return None, f"cassette_has_no_response_for_request_{index}"
+        recorded = (entry["method"], entry["path"], entry["request_body"])
+        canonical, recorded_canonical = self._canonical_body(current), self._canonical_body(recorded[2])
+        if ((method, path) != recorded[:2]
+                or self._normalize_volatile(canonical) != self._normalize_volatile(recorded_canonical)):
+            self._report_divergence(index, "request_changed", recorded, (method, path, current))
+        elif canonical != recorded_canonical:
+            self._report_volatile(index, recorded_canonical, canonical)
+        with self._lock:
+            diverged = self.first_divergence
+            if (self._cassette_on_divergence == "stop" and diverged is not None
+                    and index >= diverged["request_index"]):
+                return None, f"cassette_diverged_at_request_{diverged['request_index']}"
+            for key, delta in entry["counters"].items():
+                if key in _CASSETTE_COUNTERS:
+                    setattr(self, key, getattr(self, key) + delta)
+            if entry["reject_reason"]:
+                self.last_reject_reason = entry["reject_reason"]
+        for usage in entry["usage"]:
+            self._record_usage(usage)
+        for latency in entry["latency"]:
+            self._record_latency(latency)
+        return entry, ""
+
+    def _report_divergence(self, index: int, reason: str, recorded: tuple[str, str, str] | None,
+                           current: tuple[str, str, str]) -> None:
+        def lines(request: tuple[str, str, str] | None) -> list[str]:
+            if request is None:
+                return []
+            method, path, body = request
+            if recorded is not None:
+                body = self._normalize_volatile(self._canonical_body(body))
+            try:
+                value = json.loads(body)
+            except ValueError:
+                value = body
+            return [f"{method} {path}", *self._diff_lines(value, "body")]
+
+        diff = "\n".join(difflib.unified_diff(lines(recorded), lines(current), "recorded", "current",
+                                              lineterm=""))
+        with self._lock:
+            if self.first_divergence is not None and self.first_divergence["request_index"] <= index:
+                return
+            self.first_divergence = {
+                "request_index": index,
+                "reason": reason,
+                "on_divergence": self._cassette_on_divergence,
+                "volatile_only_before": self._cassette_volatile["volatile_only_requests"],
+                "normalized": recorded is not None,
+                "diff": diff,
+            }
+            self._write_cassette_file("first_divergence.json", self.first_divergence)
+
+    def _report_volatile(self, index: int, recorded: str, current: str) -> None:
+        fired = [name for name, pattern, _ in _VOLATILE_PATTERNS
+                 if [m.group(0) for m in pattern.finditer(recorded)] != [m.group(0) for m in pattern.finditer(current)]]
+        with self._lock:
+            ledger = self._cassette_volatile
+            ledger["volatile_only_requests"] += 1
+            for name in fired:
+                ledger["pattern_hits"][name] = ledger["pattern_hits"].get(name, 0) + 1
+            if len(ledger["requests"]) < _MAX_VOLATILE_SAMPLES:
+                ledger["requests"].append({"request_index": index, "patterns": fired})
+            self._write_cassette_file("volatile_differences.json", ledger)
+
+    @staticmethod
+    def _normalize_volatile(body: str) -> str:
+        for _, pattern, replacement in _VOLATILE_PATTERNS:
+            body = pattern.sub(replacement, body)
+        return body
+
+    @staticmethod
+    def _canonical_body(body: str) -> str:
+        try:
+            return json.dumps(json.loads(body), sort_keys=True)
+        except ValueError:
+            return body
+
+    @staticmethod
+    def _diff_lines(value: Any, where: str) -> list[str]:
+        """One line per leaf, and per text line inside strings, so a prompt edit diffs narrowly."""
+        if isinstance(value, dict) and value:
+            return [line for key in sorted(value)
+                    for line in StreamingBudgetProxy._diff_lines(value[key], f"{where}.{key}")]
+        if isinstance(value, list) and value:
+            return [line for position, item in enumerate(value)
+                    for line in StreamingBudgetProxy._diff_lines(item, f"{where}[{position}]")]
+        if isinstance(value, str):
+            return [f"{where}: {part}" for part in value.split("\n")]
+        return [f"{where} = {json.dumps(value)}"]
 
     # -- upstream ----------------------------------------------------------
     def _remaining_seconds(self) -> float:
@@ -442,6 +685,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     # -- helpers -----------------------------------------------------------
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
         data = json.dumps(payload).encode("utf-8")
+        capture = self.proxy._cassette_capture()
+        if capture is not None:
+            capture.update(status_code=status, content_type="application/json", response=data.decode("utf-8"))
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -519,6 +765,48 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             payload = None
         streaming = bool(payload and payload.get("stream") is True)
 
+        if proxy.cassette_mode == "replay":
+            self._replay(method, body)
+        elif proxy.cassette_mode == "record":
+            proxy._begin_record(method, self.path, body)
+            try:
+                self._forward_request(method, body, payload, streaming)
+            finally:
+                proxy._commit_record()
+        else:
+            self._forward_request(method, body, payload, streaming)
+
+    def _replay(self, method: str, body: bytes) -> None:
+        entry, refusal = self.proxy._replay_entry(method, self.path, body)
+        if entry is None:
+            # 400 so that OpenAI-style clients do not retry the refusal.
+            self._send_json(400, _error_body(refusal, "cassette_divergence", 400))
+            return
+        self.close_connection = True
+        if entry["status_code"] is None:
+            return
+        response = entry["response"]
+        pieces = [response] if isinstance(response, str) else response
+        encoded = [piece.encode("utf-8", "surrogateescape") for piece in pieces]
+        self.send_response(entry["status_code"])
+        if entry["content_type"]:
+            self.send_header("Content-Type", entry["content_type"])
+        if isinstance(response, str):
+            self.send_header("Content-Length", str(len(encoded[0])))
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for piece in encoded:
+                self.wfile.write(piece)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _forward_request(self, method: str, body: bytes, payload: dict[str, Any] | None,
+                         streaming: bool) -> None:
+        proxy = self.proxy
         if proxy.circuit_open:
             self._send_json(503, _error_body("upstream_circuit_open", "upstream_error", 503))
             return
@@ -531,9 +819,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             if streaming:
                 proxy.stream_requests += 1
+                proxy._note("stream_requests")
                 self._handle_streaming(method, payload or {}, body)
             else:
                 proxy.non_stream_requests += 1
+                proxy._note("non_stream_requests")
                 self._handle_non_streaming(method, body)
         except _AttemptBudgetExhausted as error:
             proxy._refund_call()
@@ -577,6 +867,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             time.sleep(backoff)
                         with proxy._lock:
                             proxy.upstream_retries += 1
+                            proxy._note("upstream_retries")
                         retries_done += 1
                         continue
                 break
@@ -597,6 +888,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         time.sleep(backoff)
                     with proxy._lock:
                         proxy.upstream_retries += 1
+                        proxy._note("upstream_retries")
                     retries_done += 1
                     continue
             return upstream, response, None, retries_done, ttfb_ms
@@ -656,6 +948,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             decoded = None
         if isinstance(decoded, dict) and isinstance(decoded.get("usage"), dict):
             proxy._record_usage(decoded["usage"])
+        capture = proxy._cassette_capture()
+        if capture is not None:
+            capture.update(status_code=response.status, content_type=response.getheader("Content-Type"),
+                           response=raw.decode("utf-8", "surrogateescape"))
         self._forward_headers(response, streaming=False, rewritten_length=len(raw))
         try:
             self.wfile.write(raw)
@@ -767,12 +1063,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+        capture = proxy._cassette_capture()
+        if capture is not None:
+            capture.update(status_code=response.status, response=[],
+                           content_type=response.getheader("Content-Type", "text/event-stream"))
         if response.status >= 400:
             # Non-stream error body: forward as-is so the client sees the status.
             try:
                 remainder = response.read()
             except Exception:  # noqa: BLE001
                 remainder = b""
+            if capture is not None:
+                capture["response"].append(remainder.decode("utf-8", "surrogateescape"))
             try:
                 self.wfile.write(remainder)
                 self.wfile.flush()
@@ -788,6 +1090,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     break
                 got_any_chunk = True
                 proxy.bytes_upstream += len(line)
+                if capture is not None:
+                    capture["response"].append(line.decode("utf-8", "surrogateescape"))
                 # Forward immediately, before any parsing, to preserve latency.
                 try:
                     self.wfile.write(line)
