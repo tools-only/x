@@ -379,12 +379,16 @@ export class EvolutionPolicyStore {
     if (pending.window_reverted) {
       reward = -1;
       reason = "reverted_or_harm";
-    } else if (pending.window_improved) {
+    } else if (pending.window_improved && pending.window_invoked) {
       reward = 1;
       reason = "confirmed_win";
     } else if (!pending.window_comparable && pending.window_invoked && (errorReduced || (tokenReduced && !errorIncreased))) {
       reward = 1;
       reason = "confirmed_win_efficiency";
+    } else if (pending.window_improved) {
+      // An uninvoked layer gets no credit for the gain, but a gain is not evidence of harm either.
+      reward = 0;
+      reason = "inconclusive_improved_without_invocation";
     } else if (errorIncreased) {
       reward = -1;
       reason = "harm_or_error_increase";

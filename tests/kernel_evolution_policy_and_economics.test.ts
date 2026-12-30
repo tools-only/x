@@ -139,6 +139,25 @@ test("Injected material without attributable semantic use remains neutral, not d
   assert.equal(result.reason, "inconclusive_material_exposure");
 });
 
+test("An improving window earns a confirmed win only if the mutated layer was invoked", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mwle-improved-attribution-"));
+  const settle = (name: string, invoked: boolean) => {
+    const store = new EvolutionPolicyStore(join(dir, `${name}.json`));
+    store.recordReviewCompleted({ sequence: 1, boundary: 1, changedLayers: ["L1"], decision: "evolved", window: 1 });
+    return store.observeUnit({ sequence: 2, comparable: true, improved: true, valid: true, unitErrors: 0, unitTokens: 100,
+      mutatedLayerInvoked: invoked, trialReverted: false });
+  };
+
+  const used = settle("used", true);
+  assert.equal(used.reward, 1);
+  assert.equal(used.reason, "confirmed_win");
+
+  const unused = settle("unused", false);
+  assert.deepEqual({ reward: unused.reward, reason: unused.reason },
+    { reward: 0, reason: "inconclusive_improved_without_invocation" });
+  assert.equal(unused.weights.L1, 0.2);
+});
+
 test("TrialController failFastOnError rolls back immediately on failing component error", () => {
   const dir = mkdtempSync(join(tmpdir(), "ff-trial-"));
   const components = new LayeredComponents(join(dir, "components"));
