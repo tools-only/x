@@ -13,8 +13,13 @@ _bound_names = set()
 _invocations = []
 
 
+def _component_marker(name, source):
+    # Exported wrappers read this from the calling frame to name the component that called them.
+    return {"name": name, "hash": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+
+
 def _bound(name, source):
-    namespace = {"__name__": "__bound_tool__", "tool": tool}
+    namespace = {"__name__": "__bound_tool__", "tool": tool, "__harness_component__": _component_marker(name, source)}
     exec(compile(source, "<bound-tool>", "exec"), namespace)
     function = namespace[name]
 
@@ -75,6 +80,7 @@ _namespace["harness"] = _Harness()
 def _invoke(request):
     namespace = {"__name__": "__bound_tool__", "tool": tool}
     try:
+        namespace["__harness_component__"] = _component_marker(request["name"], request["source"])
         exec(compile(request["source"], "<bound-tool>", "exec"), namespace)
         value = namespace[request["name"]](request["args"])
         json.dumps(value, allow_nan=False)
