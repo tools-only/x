@@ -114,12 +114,21 @@ export function isValidPredicateMetric(metric: unknown): metric is SuccessPredic
 const round6 = (value: number): number => Number(value.toFixed(6));
 const relRatio = (delta: number, anchor: number): number | null => (anchor !== 0 ? round6(delta / Math.abs(anchor)) : null);
 
+// The one statement of what a predicate may say. The host advertises this set to the model; a field
+// present in only one of the two is a bar the agent can declare and the kernel will never apply.
+export const SUCCESS_PREDICATE_FIELDS = ["metric", "direction", "compare", "threshold", "target",
+  "min_delta", "min_rel_delta", "window", "require_adoption"] as const;
+
 export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("success_predicate must be an object");
   }
   const record = raw as Record<string, unknown>;
+  const unknown = Object.keys(record).filter(key => !(SUCCESS_PREDICATE_FIELDS as readonly string[]).includes(key));
+  if (unknown.length > 0) {
+    throw new Error(`success_predicate has unknown field(s): ${unknown.join(", ")}; allowed: ${SUCCESS_PREDICATE_FIELDS.join(", ")}`);
+  }
   const metric = record.metric as SuccessPredicateMetric;
   const direction = record.direction as SuccessPredicateDirection;
   if (!isValidPredicateMetric(metric)) {
