@@ -324,8 +324,10 @@ export class LayeredComponents {
     });
   }
   lineageFor(kind?: Kind, name?: string): LineageEntry[] {
-    return this.lineage.filter(item => (!kind || item.kind === kind) && (!name || item.name === name));
+    // "rejected" rows never became a version; version lookups (some by body_hash alone) must not hit them.
+    return this.lineage.filter(item => item.verdict !== "rejected" && (!kind || item.kind === kind) && (!name || item.name === name));
   }
+  rejectedCandidates(): LineageEntry[] { return this.lineage.filter(item => item.verdict === "rejected"); }
   isRejectedHash(kind: Kind, name: string, bodyHash: string, level: number): LineageEntry | undefined {
     return [...this.lineage].reverse().find(item =>
       item.kind === kind && item.name === name && item.body_hash === bodyHash
@@ -337,7 +339,7 @@ export class LayeredComponents {
     return this.isRejectedHash(kind, name, bodyHash, level);
   }
   renderLineageSummary(level: number, maxEntries = 8): string {
-    const relevant = this.lineage.filter(item => item.level === level || item.verdict === "rolled_back" || item.verdict === "epistemic_falsified").slice(-maxEntries);
+    const relevant = this.lineage.filter(item => item.verdict !== "rejected" && (item.level === level || item.verdict === "rolled_back" || item.verdict === "epistemic_falsified")).slice(-maxEntries);
     if (!relevant.length) return "";
     return relevant.map(item => {
       const parent = item.parent_version !== null ? `<-v${item.parent_version}` : "";

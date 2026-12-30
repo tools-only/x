@@ -211,7 +211,7 @@ export class EvolutionGate {
       ? { ...restored._host, auto_scope: { ...restored._host.auto_scope, role, ...(readonlyFlag ? { readonly: true } : {}) } }
       : workspaceToolCandidate({ t: "publish_tool", name: change.name, source: body, scope: "run", layer, role, readonly: readonlyFlag }).host) : restored?._host;
     const when = typeof change.when === "string" ? change.when : restored?.when;
-    const published = await gate.publish({ kind, name: change.name, body, layer: restored?.layer ?? layer,
+    const published = await gate.admit({ kind, name: change.name, body, layer: restored?.layer ?? layer,
       scope: restored?.scope ?? (change.scope === undefined ? "run" : change.scope as ScopeInput),
       summary: restored?.summary ?? String(change.summary ?? ""), verify, when,
       host,
@@ -248,7 +248,18 @@ export class EvolutionGate {
     } catch (error) {
       if (error !== VALIDATE_ROLLBACK) throw error;
     }
+    for (const issue of issues) this.recordRejection(changes[issue.index], issue);
     return issues;
+  }
+
+  /** Call only outside store.transaction: a rolled-back staging copy would take the record with it. */
+  private recordRejection(raw: unknown, issue: Omit<ChangeValidationIssue, "index">): void {
+    const body = (raw as { body?: unknown } | null)?.body;
+    const kind = (issue.kind ?? "") as Kind, name = issue.name ?? "";
+    this.store.recordLineage({ id: `${kind}/${name}@rejected:${componentBodyHash(JSON.stringify([raw, issue.error]))}`,
+      kind, name, version: 0, parent_version: null, level: this.options.level ?? 1, step: 0,
+      body_hash: typeof body === "string" ? componentBodyHash(body) : "", hypothesis_tag: `${kind}/${name}`,
+      verdict: "rejected", note: issue.op ? `${issue.op}: ${issue.error}` : issue.error });
   }
 
   async applyChanges(changes: unknown[]): Promise<Array<{ item: Component; unchanged: boolean }>> {
@@ -277,13 +288,28 @@ export class EvolutionGate {
         });
         applied.push({ index, ...result });
       } catch (error) {
-        issues.push({ index, ...describeRawChange(raw), error: error instanceof Error ? error.message : String(error) });
+        const issue = { index, ...describeRawChange(raw), error: error instanceof Error ? error.message : String(error) };
+        issues.push(issue);
+        this.recordRejection(raw, issue);
       }
     }
     return { applied, issues };
   }
 
   async publish(candidate: PublishCandidate): Promise<{ item: Component; unchanged: boolean }> {
+    try {
+      return await this.admit(candidate);
+    } catch (error) {
+      // A failing record write must not replace the error the caller is owed.
+      try {
+        this.recordRejection(candidate, { ...describeRawChange(candidate), error: error instanceof Error ? error.message : String(error) });
+      } catch {}
+      throw error;
+    }
+  }
+
+  /** publish() minus the rejection record, for staged stores: there the transaction's caller records it. */
+  private async admit(candidate: PublishCandidate): Promise<{ item: Component; unchanged: boolean }> {
     const resolved = resolveEvolutionLayer({ kind: candidate.kind, requestedLayer: candidate.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
     if (!resolved.ok) throw new Error("error" in resolved ? resolved.error : "invalid evolution candidate");

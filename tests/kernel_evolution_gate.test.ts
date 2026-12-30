@@ -476,3 +476,55 @@ test("partial batch apply commits valid cognitive entries even when a sibling to
   assert.equal(store.current("skill", "small_stream_first")?.version, 1);
   assert.equal(store.current("tool", "sha256_hotpath_check"), undefined);
 });
+
+test("gate rejections persist in lineage past the validation rollback without blocking a corrected resubmission", async () => {
+  const root = join(mkdtempSync(join(tmpdir(), "gate-rejections-")), "components");
+  const store = new core.LayeredComponents(root);
+  const gate = new core.EvolutionGate(store, { allowedLayers: ["L2"], allowedCarriers: ["memory"] });
+  const reopened = () => new core.LayeredComponents(root);
+  const unnamed = { op: "add", kind: "memory", name: null, body: "no name", layer: "L2", ...changeMetadata };
+  const bare = { op: "add", kind: "memory", name: "law", body: "fact", layer: "L2" };
+  const missing = "missing required change metadata: rationale, use_when, expectation — rationale (why this component exists), use_when (when the model should reach for it), expectation (what observable outcome it predicts). Resubmit the same change with these fields.";
+
+  assert.deepEqual(await gate.validateChanges([unnamed, 7]), [
+    { index: 0, op: "add", kind: "memory", error: "component name is required" },
+    { index: 1, error: "invalid component change" },
+  ]);
+  assert.deepEqual(reopened().rejectedCandidates().map(entry => entry.note), ["add: component name is required", "invalid component change"]);
+
+  const partial = await gate.applyChangesPartial([bare]);
+  assert.deepEqual(partial, { applied: [], issues: [{ index: 0, op: "add", kind: "memory", name: "law", error: missing }] });
+  assert.equal(reopened().rejectedCandidates().at(-1)?.note, `add: ${missing}`);
+
+  const corrected = await gate.applyChangesPartial([{ ...bare, ...changeMetadata }]);
+  assert.equal(corrected.applied.length, 1);
+  assert.equal(reopened().rejectedCandidates().length, 3);
+  assert.deepEqual(reopened().lineageFor("memory", "law").map(entry => entry.version), [1]);
+  assert.equal(reopened().lineageFor().find(entry => entry.body_hash === corrected.applied[0]!.item.hash)?.version, 1);
+  assert.doesNotMatch(reopened().renderLineageSummary(1), /rejected/);
+});
+
+test("a direct publish rejection rethrows unchanged, persists, and does not block resubmission", async () => {
+  const root = join(mkdtempSync(join(tmpdir(), "gate-publish-rejected-")), "components");
+  const store = new core.LayeredComponents(root);
+  const failure = new Error("domain replay failed");
+  let failing = true;
+  const gate = createGate(store, { allowedLayers: ["L1"], allowedCarriers: ["tool"],
+    validate: () => { if (failing) throw failure; return { ok: true }; } });
+  const candidate = { kind: "tool" as const, name: "run", body: "def run(args):\n    return args", scope: "run" as const };
+
+  await assert.rejects(gate.publish(candidate), error => error === failure);
+  const reopened = new core.LayeredComponents(root);
+  assert.equal(reopened.rejectedCandidates().length, 1);
+  assert.equal(reopened.rejectedCandidates()[0]?.name, "run");
+  assert.equal(reopened.rejectedCandidates()[0]?.note, "domain replay failed");
+  assert.equal(reopened.current("tool", "run"), undefined);
+
+  failing = false;
+  assert.equal((await gate.publish(candidate)).item.version, 1);
+  assert.equal(new core.LayeredComponents(root).rejectedCandidates().length, 1);
+
+  store.recordLineage = () => { throw new Error("disk full"); };
+  failing = true;
+  await assert.rejects(gate.publish(candidate), error => error === failure);
+});
