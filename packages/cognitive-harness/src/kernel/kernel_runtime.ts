@@ -713,7 +713,7 @@ export function createSelfEvolutionSystem(options: {
       if (result.error) throw Error(result.error);
       return result.output;
     },
-    diagnostics: () => diagnosticSnapshot({ log, continuity: continuity.snapshot(), rejectedLineageHashes: store.lineageFor().filter(entry => entry.verdict === "rolled_back").map(entry => entry.body_hash) }),
+    diagnostics: () => diagnosticSnapshot({ log, continuity: continuity.snapshot(), rejectedLineageHashes: store.lineageFor().filter(entry => entry.verdict === "rolled_back").map(entry => entry.body_hash), gateRejections: store.rejectedCandidates().length }),
     async publish(candidate: PublishCandidate) {
       // An edited active workflow is a method change: with a pinned replay set configured, it must be probed
       // before it can steer the loop. Without a replay set (the serve path today) publication is unchanged.

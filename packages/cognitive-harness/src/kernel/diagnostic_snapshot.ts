@@ -31,7 +31,7 @@ export interface DiagnosticSnapshot {
   };
   resourceAndEvolution: {
     resourcesSinceLastReview: ReturnType<EventLogView["resourceBreakdown"]>;
-    reviewsCompleted: number; consecutiveNoChangeReviews: number; rejectedLineageHashes: number;
+    reviewsCompleted: number; consecutiveNoChangeReviews: number; rejectedLineageHashes: number; gateRejections: number;
   };
   cognitiveProfile: {
     activeByLayer: Record<CapabilityLayer, number>;
@@ -41,7 +41,7 @@ export interface DiagnosticSnapshot {
   };
 }
 
-export function diagnosticSnapshot(options: { log: EventLogView; continuity: ContinuityState; rejectedLineageHashes?: readonly string[] }): DiagnosticSnapshot {
+export function diagnosticSnapshot(options: { log: EventLogView; continuity: ContinuityState; rejectedLineageHashes?: readonly string[]; gateRejections?: number }): DiagnosticSnapshot {
   const events = options.log.list();
   const actions = events.filter(event => event.kind === "action");
   const groups = new Map<string, DiagnosticSnapshot["repetition"]["repeatedActionFingerprints"][number]>();
@@ -150,7 +150,7 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
     },
     resourceAndEvolution: { resourcesSinceLastReview: options.log.resourceBreakdown(reviews.at(-1)?.seq ?? 0),
       reviewsCompleted: reviews.length, consecutiveNoChangeReviews: noChangeReviews,
-      rejectedLineageHashes: new Set(options.rejectedLineageHashes ?? []).size },
+      rejectedLineageHashes: new Set(options.rejectedLineageHashes ?? []).size, gateRejections: options.gateRejections ?? 0 },
     cognitiveProfile: {
       activeByLayer,
       toolOrchestrationOrSupportedMemoryCount,
@@ -169,6 +169,7 @@ export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
     ["revised_unsupported_memories", snapshot.cognitiveProfile.revisedUnsupportedMemories.length],
     ["open_questions", snapshot.epistemicGaps.openQuestionCount], ["unprechecked_failures", snapshot.capabilityFriction.unprecheckedExternalFailures],
     ["unused_shown", snapshot.capabilityFriction.unusedShownComponents.length], ["failing_tools", snapshot.capabilityFriction.failingTools.length],
+    ["gate_rejections", snapshot.resourceAndEvolution.gateRejections],
   ];
   return `Diagnostics: ${signals.map(([name, count]) => `${name}=${count}`).join(" ")}`;
 }

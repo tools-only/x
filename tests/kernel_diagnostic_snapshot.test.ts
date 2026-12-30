@@ -253,3 +253,20 @@ test("tools/behavioral_probe.mjs extracts real run decision fixtures and scores 
   assert.deepEqual(result.adoption.diagnosticFocus, ["capabilityFriction"]);
   assert.equal(result.hardening.executableCount, 1);
 });
+
+test("the Diagnostics line carries the gate rejection count and nothing about the candidates", async () => {
+  const system = core.createSelfEvolutionSystem({ runDir: mkdtempSync(join(tmpdir(), "kernel-diag-gate-")),
+    adapter: { describe: () => ({ nativeTools: [], budgets: {} }) } as unknown as core.DomainAdapter });
+  const summary = () => core.renderDiagnosticSummary(system.diagnostics());
+  assert.equal(system.diagnostics().resourceAndEvolution.gateRejections, 0);
+  assert.match(summary(), / gate_rejections=0$/);
+
+  await system.applyChangesPartial([{ op: "add", kind: "memory", name: "law", body: "fact" }]);
+  await assert.rejects(system.publish({ kind: "tool", name: "broken", body: "" }));
+
+  assert.equal(system.diagnostics().resourceAndEvolution.gateRejections, 2);
+  assert.equal(system.diagnostics().resourceAndEvolution.rejectedLineageHashes, 0);
+  assert.match(summary(), /^Diagnostics:(?: [a-z_]+=\d+)+$/);
+  assert.match(summary(), / gate_rejections=2$/);
+  assert.doesNotMatch(summary(), /law|broken|required/);
+});
