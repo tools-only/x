@@ -211,6 +211,10 @@ def test_isolation_auto_uses_bwrap_when_probe_succeeds(tmp_path):
     assert str((tmp_path / "workspace" / "task_files").resolve()) in joined
     assert str((tmp_path / "workspace" / ".archive").resolve()) in joined
     assert str((tmp_path / "workspace" / ".harness_tools").resolve()) in joined
+    modes = {argv[i + 1]: token for i, token in enumerate(argv) if token in ("--bind", "--ro-bind")}
+    assert modes[str((tmp_path / "workspace" / "task_files").resolve())] == "--ro-bind"
+    assert modes[str((tmp_path / "workspace" / ".archive").resolve())] == "--ro-bind"
+    assert modes[str((tmp_path / "workspace" / ".harness_tools").resolve())] == "--bind"
     # secrets stripped, only PI_CODING_AGENT_DIR + FRONTIER_PI_CONFIG injected
     for secret in ("OPENAI_API_KEY", "OPENAI_API_BASE", "COGNITIVE_MODEL_API_KEY", "ANTHROPIC_API_KEY"):
         assert secret not in cmd.env

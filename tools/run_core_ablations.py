@@ -13,7 +13,9 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +100,14 @@ def _build_schedule(
     return entries
 
 
+def _periodic_every_n_for(variant: dict[str, Any], arm_key: str, cli_value: int) -> int | None:
+    # The CLI value stays off other arms so their undeclared "no periodic floor" baseline survives.
+    if str(variant.get(arm_key)) == "periodic_adaptation":
+        return cli_value
+    declared = variant.get("periodic_every_n")
+    return int(declared) if declared is not None else None
+
+
 def _build_frontier_command(
     entry: dict[str, Any],
     variant: dict[str, Any],
@@ -131,10 +141,9 @@ def _build_frontier_command(
     ]
     if max_wall_seconds is not None and max_wall_seconds > 0:
         cmd.append(f"+algorithm.max_wall_seconds={max_wall_seconds}")
-    if variant["frontier_arm"] == "periodic_adaptation":
-        cmd.append(f"+algorithm.periodic_every_n={periodic_every_n}")
-    elif variant.get("periodic_every_n") is not None:
-        cmd.append(f"+algorithm.periodic_every_n={int(variant['periodic_every_n'])}")
+    realized_periodic = _periodic_every_n_for(variant, "frontier_arm", periodic_every_n)
+    if realized_periodic is not None:
+        cmd.append(f"+algorithm.periodic_every_n={realized_periodic}")
     if max_adapt_reviews > 0:
         cmd.append(f"+algorithm.max_adapt_reviews={max_adapt_reviews}")
     for key in ("review_mode", "evolution_policy_mode", "consistency_mode"):
@@ -173,10 +182,9 @@ def _build_clbench_command(
         "CLBENCH_LOCK_THINKING": "1" if variant.get("lock_effort") else "0",
         "CLBENCH_CONTINUITY_MAX_CHARS": str(continuity_max_chars),
     }
-    if arm_name == "periodic_adaptation":
-        env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(periodic_every_n)
-    elif variant.get("periodic_every_n") is not None:
-        env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(int(variant["periodic_every_n"]))
+    realized_periodic = _periodic_every_n_for(variant, "clbench_arm", periodic_every_n)
+    if realized_periodic is not None:
+        env_overrides["CLBENCH_PERIODIC_EVERY_N"] = str(realized_periodic)
     if variant.get("starter_pack") is not None:
         sp_flag = "1" if variant["starter_pack"] else "0"
         env_overrides["CLBENCH_STARTER_PACK"] = sp_flag
@@ -219,10 +227,8 @@ def _build_clbench_command(
         "--system.lock_thinking", "true" if variant.get("lock_effort") else "false",
         "--system.continuity_max_chars", str(continuity_max_chars),
     ]
-    if arm_name == "periodic_adaptation":
-        cmd.extend(["--system.periodic_every_n", str(periodic_every_n)])
-    elif variant.get("periodic_every_n") is not None:
-        cmd.extend(["--system.periodic_every_n", str(int(variant["periodic_every_n"]))])
+    if realized_periodic is not None:
+        cmd.extend(["--system.periodic_every_n", str(realized_periodic)])
     if max_adapt_reviews > 0:
         cmd.extend(["--system.max_adapt_reviews", str(max_adapt_reviews)])
     for key in ("evolution_policy_mode", "consistency_mode"):
@@ -236,6 +242,60 @@ def _build_clbench_command(
             cmd.extend([f"--system.{key}", "true" if variant[key] else "false"])
     cmd = [arg.replace("_", "-") if arg.startswith("--system.") else arg for arg in cmd]
     return cmd, env_overrides
+
+
+def _import_frontier_algorithm() -> Any:
+    for path in (str(REPO), str(REPO / "src")):
+        if path not in sys.path:
+            sys.path.append(path)
+    try:
+        import frontier_eval.algorithms.base  # noqa: F401
+        import frontier_eval.tasks.base  # noqa: F401
+    except ImportError:
+        # Only the base classes are needed to reach the integration's config resolution.
+        for name in ("frontier_eval", "frontier_eval.algorithms", "frontier_eval.algorithms.base",
+                     "frontier_eval.tasks", "frontier_eval.tasks.base"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+        sys.modules["frontier_eval.algorithms.base"].Algorithm = type("Algorithm", (), {})
+        sys.modules["frontier_eval.tasks.base"].Task = type("Task", (), {})
+    from integrations.frontier_engineering import pi_algorithm
+
+    return pi_algorithm
+
+
+def _frontier_effective_config(command: list[str]) -> dict[str, Any]:
+    """Resolve a command's flags through the integration's own code, so the report cannot drift from a run."""
+    pi_algorithm = _import_frontier_algorithm()
+    overrides: dict[str, Any] = {}
+    for token in command:
+        name, separator, raw = token.lstrip("+").partition("=")
+        if separator and name.startswith("algorithm."):
+            try:
+                overrides[name.removeprefix("algorithm.")] = json.loads(raw)
+            except json.JSONDecodeError:
+                overrides[name.removeprefix("algorithm.")] = raw
+    algorithm = object.__new__(pi_algorithm.CognitivePiAlgorithm)
+    algorithm.cfg = types.SimpleNamespace(
+        algorithm=overrides, llm=types.SimpleNamespace(api_base="http://127.0.0.1:0", model="unused"),
+    )
+    options = {key: algorithm._option(key) for key in pi_algorithm.DEFAULTS}
+    tracker = types.SimpleNamespace(
+        best_metrics={},
+        status=lambda: {"no_progress_streak": 0},
+        evaluated_artifact_hashes=lambda: {},
+        retest_budget_summary=lambda: {"retested_artifact_hashes": []},
+    )
+    with tempfile.TemporaryDirectory() as scratch_dir:
+        scratch = Path(scratch_dir)
+        algorithm.output_dir = scratch_dir
+        config_path = scratch / "frontier-pi-config.json"
+        algorithm._write_config(
+            config_path, state_dir=scratch, workspace=scratch, task_files=scratch, archive_dir=scratch,
+            harness_tools=scratch, output=scratch, target_name="solver.py", task_text="",
+            tracker=tracker, parent={}, history_row=None, options=options,
+        )
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    return {key: payload.get(key, options[key]) for key in pi_algorithm.DEFAULTS}
 
 
 def _normalize_frontier_summary(run_dir: Path, entry: dict[str, Any], variant: dict[str, Any], model: str, effort: str, git_head: str) -> dict[str, Any]:
@@ -291,8 +351,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Write manifest and commands without launching runs (default).")
     parser.add_argument("--execute", action="store_true", help="Execute live runs (requires --confirm-budget).")
     parser.add_argument("--confirm-budget", action="store_true", help="Explicit confirmation for paid live execution.")
+    parser.add_argument(
+        "--print-effective-config", action="store_true",
+        help="Frontier only: print each arm's resolved flags against the direct-run defaults, then exit.",
+    )
     args = parser.parse_args(argv)
 
+    if args.print_effective_config and (args.execute or args.benchmark != "frontier"):
+        parser.error("--print-effective-config requires --benchmark frontier and cannot be combined with --execute")
     if args.execute and not args.confirm_budget:
         parser.error("paid run requires --execute --confirm-budget; omit --execute for dry-run")
     if args.execute and args.dry_run:
@@ -305,6 +371,18 @@ def main(argv: list[str] | None = None) -> int:
     arms = _resolve_arms(matrix, args.wave, args.arms)
     if args.benchmark != "frontier" and any("clbench_arm" not in matrix["variants"][arm] for arm in arms):
         parser.error("the selected arms include a Frontier-only variant")
+    for arm in arms:
+        supported = matrix["variants"][arm].get("benchmarks")
+        if supported is not None and args.benchmark not in supported:
+            parser.error(f"variant {arm} is declared for benchmarks {supported} only, not {args.benchmark!r}")
+    arm_key = "frontier_arm" if args.benchmark == "frontier" else "clbench_arm"
+    if args.periodic_every_n is not None and not any(
+        matrix["variants"][arm].get(arm_key) == "periodic_adaptation" for arm in arms
+    ):
+        parser.error(
+            "--periodic-every-n only reaches the periodic_adaptation arm, and none is selected; "
+            "other arms use their own declared periodic_every_n, so set that per-variant field in the config"
+        )
     tasks = [item.strip() for item in args.tasks.split(",") if item.strip()]
     if not tasks:
         parser.error("--tasks must list at least one task")
@@ -316,19 +394,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     max_adapt_reviews = args.max_adapt_reviews if args.max_adapt_reviews is not None else int(defaults["max_adapt_reviews"])
     continuity_max_chars = args.continuity_max_chars if args.continuity_max_chars is not None else int(defaults["continuity_max_chars"])
+    periodic_every_n_by_arm = {
+        arm: _periodic_every_n_for(matrix["variants"][arm], arm_key, periodic_every_n) for arm in arms
+    }
 
-    git_head = _git_head()
-    schedule_entries = _build_schedule(tasks, arms, args.repeats, args.seed, not args.no_block_randomize)
-    output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-
-    planned: list[dict[str, Any]] = []
-    for index, entry in enumerate(schedule_entries, 1):
+    def build(entry: dict[str, Any], run_id: str, run_dir: Path) -> tuple[list[str], dict[str, str], str, str]:
         variant = matrix["variants"][entry["arm_id"]]
         effort = effort_e1 if variant["effort_tier"] == "E1" else effort_e0
-        slug = entry["task"].replace("/", "__").replace("\\", "__")
-        run_id = f"{index:03d}-{entry['arm_id']}-r{entry['repeat_idx']}-{slug}"
-        run_dir = output / run_id
         if args.benchmark == "frontier":
             cmd, env_overrides = _build_frontier_command(
                 entry,
@@ -361,6 +433,57 @@ def main(argv: list[str] | None = None) -> int:
                 schedule=args.schedule,
             )
             cwd = str(REPO)
+        return cmd, env_overrides, cwd, effort
+
+    def probe(arm: str) -> tuple[list[str], dict[str, str]]:
+        entry = {"arm_id": arm, "task": tasks[0], "repeat_idx": 0}
+        return build(entry, "probe", output / "probe")[:2]
+
+    output = args.output.resolve()
+    distinct_arms = list(dict.fromkeys(arms))
+    # Probing the builders, not a hand-kept field list: whatever they drop cannot distinguish two arms.
+    if len(distinct_arms) > 1 and len({json.dumps(probe(arm), sort_keys=True) for arm in distinct_arms}) == 1:
+        variants = [matrix["variants"][arm] for arm in distinct_arms]
+        dropped = sorted(
+            key for key in set().union(*variants) - {"label", "rq", "benchmarks"}
+            if len({json.dumps(variant.get(key), sort_keys=True) for variant in variants}) > 1
+        )
+        parser.error(
+            f"arms {', '.join(distinct_arms)} are indistinguishable on benchmark {args.benchmark!r}: "
+            f"they generate identical commands and env; differing variant fields not forwarded: "
+            f"{', '.join(dropped) or '(none differ)'}"
+        )
+
+    if args.print_effective_config:
+        direct = _frontier_effective_config([])
+        report: dict[str, Any] = {
+            "note": "null means the Python side sets nothing and pi_extension.ts applies its own default",
+            "direct_run": direct,
+            "arms": {},
+        }
+        for arm in distinct_arms:
+            effective = _frontier_effective_config(probe(arm)[0])
+            report["arms"][arm] = {
+                "effective": effective,
+                "differs_from_direct_run": {
+                    key: {"direct_run": direct[key], "arm": value}
+                    for key, value in effective.items() if value != direct[key]
+                },
+            }
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    git_head = _git_head()
+    schedule_entries = _build_schedule(tasks, arms, args.repeats, args.seed, not args.no_block_randomize)
+    output.mkdir(parents=True, exist_ok=True)
+
+    planned: list[dict[str, Any]] = []
+    for index, entry in enumerate(schedule_entries, 1):
+        variant = matrix["variants"][entry["arm_id"]]
+        slug = entry["task"].replace("/", "__").replace("\\", "__")
+        run_id = f"{index:03d}-{entry['arm_id']}-r{entry['repeat_idx']}-{slug}"
+        run_dir = output / run_id
+        cmd, env_overrides, cwd, effort = build(entry, run_id, run_dir)
         planned.append({
             "index": index,
             "run_id": run_id,
@@ -371,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
             "effort_tier": variant["effort_tier"],
             "effort": effort,
             "lock_effort": bool(variant.get("lock_effort")),
+            "periodic_every_n": periodic_every_n_by_arm[entry["arm_id"]],
             "cwd": cwd,
             "env_overrides": env_overrides,
             "command": cmd,
@@ -393,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "effort_e0": effort_e0,
         "effort_e1": effort_e1,
         "periodic_every_n": periodic_every_n,
+        "periodic_every_n_by_arm": periodic_every_n_by_arm,
         "max_adapt_reviews": max_adapt_reviews,
         "continuity_max_chars": continuity_max_chars,
         "total_runs": len(planned),
@@ -416,6 +541,8 @@ def main(argv: list[str] | None = None) -> int:
     summary_path = output / "summary.jsonl"
     for item in planned:
         env = os.environ.copy()
+        # An ambient value would hand a review cadence to arms the manifest records as having none.
+        env.pop("CLBENCH_PERIODIC_EVERY_N", None)
         env.update(item["env_overrides"])
         if args.benchmark == "frontier":
             existing_pp = env.get("PYTHONPATH", "")

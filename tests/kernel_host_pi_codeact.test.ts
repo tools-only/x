@@ -300,6 +300,24 @@ test("exportToolsDir mirrors active L1 tools and updates on retire", async () =>
   void tools2;
 });
 
+test("exportToolsDir write failures are recorded as process evidence without breaking install or publication", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-export-fail-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  writeFileSync(exportDir, "not a directory");
+  const { tools } = makeHost({ root, workspaceRoot,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: exportDir, enablePythonTool: true } });
+  const failures = () => readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter(event => event.type === "export_tools_error");
+  assert.equal(failures().length, 1);
+  assert.equal(failures()[0].component, "harness_tools");
+  assert.match(failures()[0].error, /EEXIST|ENOTDIR/);
+  const pub = await tools.get("python").execute("p1", { code: "@tool\ndef echo_tool(args):\n    return {'echo': args['x']}" });
+  assert.equal(Boolean(pub.isError), false, JSON.stringify(pub));
+  assert.ok(failures().length >= 2);
+});
+
 test("tool waits use interval union and preserve missing durations", () => {
   assert.deepEqual(summarizeToolWaits([
     { tool: "bash", start_ms: 1000, end_ms: 41000 },

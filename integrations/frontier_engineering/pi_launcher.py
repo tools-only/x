@@ -40,8 +40,8 @@ Public API
       --ro-bind / / -- true``; builds a bind-mount sandbox (RO ``/`` + fresh
       ``/tmp``/``/dev``/``/proc``; RW ``workspace_dir`` and ``state_dir``,
       with any host ancestor of ``state_dir`` outside the allowed roots hidden
-      behind an empty tmpfs; RO overlays for ``task_files_dir``, ``.archive``
-      and ``.harness_tools`` inside the workspace; ``--chdir <workspace_dir>``;
+      behind an empty tmpfs; RO overlays for ``task_files_dir`` and ``.archive``,
+      RW bind for ``.harness_tools`` inside the workspace; ``--chdir <workspace_dir>``;
       never ``--unshare-net`` so the local budget proxy stays reachable).
       Explicit ``bwrap`` without a working sandbox raises
       ``IsolationUnavailableError``.
@@ -782,8 +782,13 @@ def build_isolated_command(
         bwrap_args += ["--bind", str(agent), str(agent)]
         bwrap_args += ["--bind", str(workspace), str(workspace)]
         bwrap_args += ["--bind", str(state), str(state)]
+        # Writable: the harness writes exported tools here whenever the agent publishes one.
+        if harness_tools_dir:
+            resolved = Path(harness_tools_dir).resolve()
+            resolved.mkdir(parents=True, exist_ok=True)
+            bwrap_args += ["--bind", str(resolved), str(resolved)]
         # Kernel-enforced read-only overlays for the staged immutable inputs.
-        for path in (task_files_dir, archive_dir, harness_tools_dir):
+        for path in (task_files_dir, archive_dir):
             if path:
                 resolved = Path(path).resolve()
                 resolved.mkdir(parents=True, exist_ok=True)

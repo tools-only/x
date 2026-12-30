@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -461,3 +462,177 @@ def test_a_periodic_arm_exercises_the_stage4_feedback_features() -> None:
     assert any(
         set(arms) & covered for arms in matrix["waves"].values()
     ), "the Stage 4 floor arm is not reachable from any wave"
+
+
+@pytest.mark.parametrize(
+    ("config", "benchmark", "wave"),
+    [
+        ("phase3_pure_meta.json", "frontier", "phase4_jobs"),
+        ("core_ablations.json", "clbench", "wave1"),
+    ],
+)
+def test_periodic_every_n_flag_that_reaches_no_arm_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], config: str, benchmark: str, wave: str
+) -> None:
+    import run_core_ablations as runner
+
+    out = tmp_path / "rejected"
+    with pytest.raises(SystemExit) as excinfo:
+        runner.main([
+            "--config", str(ROOT / "config" / "ablations" / config),
+            "--benchmark", benchmark, "--wave", wave, "--tasks", "t",
+            "--periodic-every-n", "3", "--dry-run", "--output", str(out),
+        ])
+    assert excinfo.value.code != 0
+    assert "--periodic-every-n only reaches the periodic_adaptation arm" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("benchmark", ["frontier", "clbench"])
+def test_periodic_every_n_flag_reaches_periodic_adaptation_arm_in_mixed_wave(tmp_path: Path, benchmark: str) -> None:
+    import run_core_ablations as runner
+
+    out = tmp_path / "mixed"
+    assert runner.main([
+        "--benchmark", benchmark, "--wave", "wave2", "--tasks", "t", "--repeats", "1",
+        "--periodic-every-n", "5", "--dry-run", "--output", str(out),
+    ]) == 0
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    cmds = {c["arm_id"]: c for c in json.loads((out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert manifest["periodic_every_n_by_arm"] == {"A3": None, "A4": 5, "A5": None}
+    assert {arm: c["periodic_every_n"] for arm, c in cmds.items()} == manifest["periodic_every_n_by_arm"]
+    if benchmark == "frontier":
+        assert "+algorithm.periodic_every_n=5" in cmds["A4"]["command"]
+    else:
+        assert cmds["A4"]["env_overrides"]["CLBENCH_PERIODIC_EVERY_N"] == "5"
+        command = cmds["A4"]["command"]
+        assert command[command.index("--system.periodic-every-n") + 1] == "5"
+
+
+@pytest.mark.parametrize("benchmark", ["frontier", "clbench"])
+def test_manifest_records_realized_periodic_every_n_per_arm(tmp_path: Path, benchmark: str) -> None:
+    import run_core_ablations as runner
+
+    out = tmp_path / "coldstart"
+    assert runner.main([
+        "--config", str(ROOT / "config" / "ablations" / "phase3_pure_meta.json"),
+        "--benchmark", benchmark, "--wave", "phase4_coldstart", "--tasks", "t", "--repeats", "1",
+        "--dry-run", "--output", str(out),
+    ]) == 0
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    planned = json.loads((out / "plan_commands.json").read_text(encoding="utf-8"))
+    assert manifest["periodic_every_n_by_arm"] == {"B1": None, "B1_periodic": 3}
+    assert {c["arm_id"]: c["periodic_every_n"] for c in planned} == {"B1": None, "B1_periodic": 3}
+
+
+def test_live_clbench_runs_do_not_inherit_an_ambient_periodic_cadence(tmp_path: Path) -> None:
+    """A null cadence in the manifest must mean the run had none, not merely that the runner sent none."""
+    import run_core_ablations as runner
+
+    captured: dict[str, dict[str, str]] = {}
+
+    def fake_run(command, **kwargs):
+        if "--run-id" in command:
+            captured[command[command.index("--run-id") + 1]] = dict(kwargs["env"])
+        return types.SimpleNamespace(returncode=0)
+
+    out = tmp_path / "live"
+    with mock.patch.dict(os.environ, {"CLBENCH_PERIODIC_EVERY_N": "1"}), \
+            mock.patch.object(runner.subprocess, "run", side_effect=fake_run):
+        assert runner.main([
+            "--config", str(ROOT / "config" / "ablations" / "phase3_pure_meta.json"),
+            "--benchmark", "clbench", "--wave", "phase4_coldstart", "--tasks", "t", "--repeats", "1",
+            "--no-block-randomize", "--execute", "--confirm-budget", "--output", str(out),
+        ]) == 0
+
+    run_ids = {c["arm_id"]: c["run_id"] for c in json.loads((out / "plan_commands.json").read_text(encoding="utf-8"))}
+    assert set(run_ids) == {"B1", "B1_periodic"}
+    assert "CLBENCH_PERIODIC_EVERY_N" not in captured[run_ids["B1"]]
+    assert captured[run_ids["B1_periodic"]]["CLBENCH_PERIODIC_EVERY_N"] == "3"
+
+
+def _run_launcher(out: Path, config: Path | str, benchmark: str, *selection: str) -> int:
+    import run_core_ablations as runner
+
+    return runner.main([
+        "--config", str(ROOT / "config" / "ablations" / config),
+        "--benchmark", benchmark, *selection, "--tasks", "t", "--repeats", "1",
+        "--no-block-randomize", "--output", str(out),
+    ])
+
+
+@pytest.mark.parametrize(
+    ("config", "selection", "expected"),
+    [
+        (
+            "phase3_pure_meta.json",
+            ("--wave", "phase4_stage4_floor"),
+            "arms B1_periodic, B1_periodic_stage4 are indistinguishable on benchmark 'clbench': they generate "
+            "identical commands and env; differing variant fields not forwarded: "
+            "historical_trace_replay, job_execution_facts",
+        ),
+        (
+            "step1_evolution_policy.json",
+            ("--arms", "P0,P1"),
+            "variant P0 is declared for benchmarks ['frontier'] only, not 'clbench'",
+        ),
+        (
+            "step1_evolution_policy.json",
+            ("--arms", "P0"),
+            "variant P0 is declared for benchmarks ['frontier'] only, not 'clbench'",
+        ),
+    ],
+)
+def test_clbench_rejects_uninterpretable_selections(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], config: str, selection: tuple[str, str], expected: str
+) -> None:
+    out = tmp_path / "rejected"
+    with pytest.raises(SystemExit) as excinfo:
+        _run_launcher(out, config, "clbench", *selection)
+    assert excinfo.value.code != 0
+    assert expected in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_indistinguishable_arms_are_rejected_without_a_benchmarks_declaration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    matrix = json.loads((ROOT / "config/ablations/step1_evolution_policy.json").read_text(encoding="utf-8"))
+    del matrix["variants"]["P0"]["benchmarks"]
+    config = tmp_path / "undeclared.json"
+    config.write_text(json.dumps(matrix), encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        _run_launcher(tmp_path / "rejected", config, "clbench", "--arms", "P0,P1")
+    assert "differing variant fields not forwarded: review_mode" in capsys.readouterr().err
+
+
+def test_frontier_stage4_floor_still_differs_only_in_the_stage4_flags(tmp_path: Path) -> None:
+    out = tmp_path / "floor"
+    assert _run_launcher(out, "phase3_pure_meta.json", "frontier", "--wave", "phase4_stage4_floor") == 0
+    planned = {
+        c["arm_id"]: {token for token in c["command"] if token.startswith("+algorithm.")}
+        for c in json.loads((out / "plan_commands.json").read_text(encoding="utf-8"))
+    }
+    assert planned["B1_periodic_stage4"] - planned["B1_periodic"] == {
+        "+algorithm.job_execution_facts=true", "+algorithm.historical_trace_replay=true",
+    }
+    assert planned["B1_periodic"] - planned["B1_periodic_stage4"] == {
+        "+algorithm.job_execution_facts=false", "+algorithm.historical_trace_replay=false",
+    }
+
+
+def test_print_effective_config_exposes_the_direct_run_stage4_discrepancy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "effective"
+    assert _run_launcher(
+        out, "phase3_pure_meta.json", "frontier", "--arms", "B1,B1_periodic_stage4", "--print-effective-config",
+    ) == 0
+    report = json.loads(capsys.readouterr().out)
+    b1 = report["arms"]["B1"]["differs_from_direct_run"]
+    stage4 = report["arms"]["B1_periodic_stage4"]["differs_from_direct_run"]
+    for flag in ("job_execution_facts", "historical_trace_replay"):
+        assert b1[flag] == {"direct_run": True, "arm": False}
+        assert flag not in stage4
+    assert not out.exists()
