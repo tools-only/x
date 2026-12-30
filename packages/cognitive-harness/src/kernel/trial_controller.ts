@@ -15,7 +15,15 @@ export type SuccessPredicate = {
   metric: SuccessPredicateMetric;
   direction: SuccessPredicateDirection;
   compare?: SuccessPredicateCompare;
+  /** Legacy single knob. It used to serve as the comparison anchor AND the minimum improvement at
+   *  once, which made non-negative counters unsatisfiable (`failures decrease threshold=1` demanded a
+   *  reduction strictly greater than 1 from an anchor of 1). It is now read as `target` alone. */
   threshold?: number;
+  /** The absolute line the observation must reach. */
+  target?: number;
+  /** The minimum improvement over the anchor. Orthogonal to `target`: one says "at least this good",
+   *  the other says "at least this much better than before". */
+  min_delta?: number;
   min_rel_delta?: number;
   window?: number;
   require_adoption?: boolean;
@@ -27,9 +35,14 @@ export type PredicateEvaluation = {
   compare: SuccessPredicateCompare;
   observed: number | null;
   anchor: number | null;
+  target: number | null;
+  min_delta: number | null;
   abs_delta: number | null;
   rel_delta: number | null;
   adopted: boolean;
+  /** The evidence needed to judge was absent, which is not the same as judging against. A caller must
+   *  not roll a component back on this: it never got its test. */
+  inconclusive: boolean;
   reason: string;
 };
 export type ProvisionalComparison = {
@@ -127,6 +140,14 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
     }
     threshold = record.threshold;
   }
+  for (const field of ["target", "min_delta"] as const) {
+    if (record[field] !== undefined && record[field] !== null
+      && (typeof record[field] !== "number" || !Number.isFinite(record[field] as number))) {
+      throw new Error(`success_predicate.${field} must be a finite number`);
+    }
+  }
+  const target = record.target as number | undefined ?? undefined;
+  const minDelta = record.min_delta as number | undefined ?? undefined;
   let minRelDelta: number | undefined;
   if (record.min_rel_delta !== undefined && record.min_rel_delta !== null) {
     if (typeof record.min_rel_delta !== "number" || !Number.isFinite(record.min_rel_delta)) {
@@ -153,6 +174,8 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
     direction,
     compare,
     ...(threshold !== undefined ? { threshold } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(minDelta !== undefined ? { min_delta: minDelta } : {}),
     ...(minRelDelta !== undefined ? { min_rel_delta: minRelDelta } : {}),
     ...(window !== undefined ? { window } : {}),
     ...(requireAdoption !== undefined ? { require_adoption: requireAdoption } : {}),
@@ -203,14 +226,25 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
   const valid = auth.filter(delta => delta.valid);
   const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
   const wantLow = predicate.direction === "decrease" || predicate.direction === "at_most";
+  // Three orthogonal inputs where there used to be one `threshold` doing two jobs (J0):
+  //   anchor    — what the observation is compared against (a baseline or a previous best)
+  //   target    — the absolute line it must reach
+  //   minDelta  — how much better than the anchor it must be
+  const target = predicate.target ?? predicate.threshold ?? null;
+  const minDelta = predicate.min_delta ?? null;
+  // window_end asks whether the component still holds at the end of its window, so it reads the last
+  // observation. Taking Math.max let a trial that scored 3 then 1 pass `at_least 2` on the 3.
+  const pick = (values: number[]) => values.length === 0 ? null
+    : compare === "window_end" ? values[values.length - 1]
+    : wantLow ? Math.min(...values) : Math.max(...values);
   let observed: number | null = null;
   let anchor: number | null = null;
   if (predicate.metric === "score") {
-    observed = scores.length > 0 ? (wantLow ? Math.min(...scores) : Math.max(...scores)) : null;
+    observed = pick(scores);
     anchor = compare === "vs_best"
       ? (typeof trial.bestBefore === "number" && Number.isFinite(trial.bestBefore) ? trial.bestBefore : (trial.baselineScore ?? null))
       : compare === "window_end"
-        ? (predicate.threshold ?? null)
+        ? null
         : (typeof trial.baselineScore === "number" && Number.isFinite(trial.baselineScore) ? trial.baselineScore : null);
   } else if (predicate.metric.startsWith("metrics:") || predicate.metric.startsWith("breakdown:")) {
     const isBreakdown = predicate.metric.startsWith("breakdown:");
@@ -220,78 +254,72 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
       const v = map?.[key];
       return typeof v === "number" && Number.isFinite(v) ? [v] : [];
     });
-    observed = vals.length > 0 ? (wantLow ? Math.min(...vals) : Math.max(...vals)) : null;
+    observed = pick(vals);
     const baseMap = isBreakdown ? trial.baselineBreakdown : trial.baselineMetrics;
     const baseVal = baseMap?.[key];
     anchor = compare === "window_end"
-      ? (predicate.threshold ?? null)
+      ? null
       : (typeof baseVal === "number" && Number.isFinite(baseVal)
         ? baseVal
-        : (vals.length >= 2 ? vals[0] : (predicate.threshold ?? null)));
+        : (vals.length >= 2 ? vals[0] : null));
   } else if (predicate.metric === "valid_rate") {
     observed = auth.length > 0 ? round6(valid.length / auth.length) : null;
-    anchor = predicate.threshold ?? 1;
   } else if (predicate.metric === "failures") {
-    observed = auth.reduce((sum, delta) => sum + (delta.failures ?? 0), 0);
-    anchor = predicate.threshold ?? 0;
+    // Counting metrics have no baseline to anchor against; the declared line is a target.
+    observed = auth.length > 0 ? auth.reduce((sum, delta) => sum + (delta.failures ?? 0), 0) : null;
   } else if (predicate.metric === "interventions") {
-    observed = trial.deltas.reduce((sum, delta) => sum + (delta.interventions ?? 0), 0);
-    anchor = predicate.threshold ?? 1;
+    observed = trial.deltas.length > 0 ? trial.deltas.reduce((sum, delta) => sum + (delta.interventions ?? 0), 0) : null;
   }
+  const countingMetric = predicate.metric === "valid_rate" || predicate.metric === "failures" || predicate.metric === "interventions";
+  const effectiveTarget = target ?? (countingMetric
+    ? (predicate.metric === "valid_rate" ? 1 : predicate.metric === "failures" ? 0 : 1)
+    : null);
   const absDelta = observed !== null && anchor !== null
     ? round6(predicate.direction === "decrease" ? (anchor - observed) : (observed - anchor))
     : null;
   const relDelta = absDelta !== null && anchor !== null ? relRatio(absDelta, anchor) : null;
-  if (predicate.require_adoption === true && !adopted) {
-    return {
-      satisfied: false,
-      metric: predicate.metric,
-      direction: predicate.direction,
-      compare,
-      observed,
-      anchor,
-      abs_delta: absDelta,
-      rel_delta: relDelta,
-      adopted,
-      reason: "not_adopted_in_window",
-    };
-  }
-  let satisfied = false;
-  let reason = "insufficient_authoritative_observations";
-  if (predicate.direction === "increase" || predicate.direction === "decrease") {
-    if (observed !== null && anchor !== null && absDelta !== null) {
-      const minAbs = predicate.threshold ?? 0;
-      const absOk = absDelta > minAbs;
-      const relOk = predicate.min_rel_delta === undefined
-        || (anchor !== 0 ? (relDelta !== null && relDelta >= predicate.min_rel_delta) : absDelta > 0);
-      satisfied = absOk && relOk;
-      reason = satisfied ? "predicate_satisfied" : "predicate_unsatisfied";
-    }
-  } else if (predicate.direction === "at_least") {
-    const target = predicate.threshold ?? anchor;
-    if (observed !== null && target !== null) {
-      satisfied = observed >= target;
-      reason = satisfied ? "predicate_satisfied" : "predicate_unsatisfied";
-    }
-  } else if (predicate.direction === "at_most") {
-    const target = predicate.threshold ?? anchor;
-    if (observed !== null && target !== null) {
-      satisfied = observed <= target;
-      reason = satisfied ? "predicate_satisfied" : "predicate_unsatisfied";
-    }
-  }
-  return {
-    satisfied,
+  const base = {
     metric: predicate.metric,
     direction: predicate.direction,
     compare,
     observed,
     anchor,
+    target: effectiveTarget,
+    min_delta: minDelta,
     abs_delta: absDelta,
     rel_delta: relDelta,
     adopted,
-    reason,
   };
+  if (predicate.require_adoption === true && !adopted) {
+    // Declared and not met: a judgement, not missing evidence.
+    return { ...base, satisfied: false, inconclusive: false, reason: "not_adopted_in_window" };
+  }
+  let satisfied = false;
+  if (observed === null) {
+    return { ...base, satisfied: false, inconclusive: true, reason: "insufficient_authoritative_observations" };
+  }
+  if (predicate.direction === "increase" || predicate.direction === "decrease") {
+    if (anchor !== null && absDelta !== null) {
+      // minDelta unset means "must actually move in the declared direction"; set, it is the bar.
+      const absOk = minDelta !== null ? absDelta >= minDelta : absDelta > 0;
+      const relOk = predicate.min_rel_delta === undefined
+        || (anchor !== 0 ? (relDelta !== null && relDelta >= predicate.min_rel_delta) : absDelta > 0);
+      satisfied = absOk && relOk;
+    } else if (effectiveTarget !== null) {
+      // No anchor to improve on — a counting metric, or window_end. The declared line still decides.
+      satisfied = predicate.direction === "decrease" ? observed <= effectiveTarget : observed >= effectiveTarget;
+    } else {
+      return { ...base, satisfied: false, inconclusive: true, reason: "no_anchor_or_target" };
+    }
+  } else {
+    const line = effectiveTarget ?? anchor;
+    if (line === null) {
+      return { ...base, satisfied: false, inconclusive: true, reason: "no_anchor_or_target" };
+    }
+    satisfied = predicate.direction === "at_least" ? observed >= line : observed <= line;
+  }
+  return { ...base, satisfied, inconclusive: false,
+    reason: satisfied ? "predicate_satisfied" : "predicate_unsatisfied" };
 }
 
 export function trialTrackOf(kind: Component["kind"]): TrialTrack {
@@ -398,7 +426,10 @@ export class TrialController {
       let predicateEvaluation: PredicateEvaluation | undefined;
       if (trial.remaining <= 0) {
         predicateEvaluation = evaluateSuccessPredicate(trial);
-        verdict = predicateEvaluation.satisfied ? "promoted" : "rolled_back";
+        // Missing evidence is not a failed test: rolling back here banned the component's hash for a
+        // verdict it never received (J0).
+        verdict = predicateEvaluation.satisfied ? "promoted"
+          : predicateEvaluation.inconclusive ? "inconclusive" : "rolled_back";
       }
       const updated: TrialState = verdict
         ? { ...trial, status: verdict, ...(predicateEvaluation ? { predicateEvaluation } : {}) }

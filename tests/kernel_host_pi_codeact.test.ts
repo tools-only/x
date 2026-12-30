@@ -3605,11 +3605,16 @@ test("Route B: L1 role=library exports multi-function Python module with telemet
   assert.equal(Boolean(badPub.isError), true);
 
   // Publish with {fn, args} pre-publish verification and a success_predicate that will roll back.
+  // The predicate was `increase vs_best min_rel_delta=0.5`, which this run cannot decide: there is no
+  // prior scored unit, so there is no best to improve on. It rolled back only because a missing
+  // baseline used to be scored against the component — reproduction table row 3, which J0 fixes by
+  // returning `inconclusive` instead. The subject here is that a rollback removes the exported
+  // module, so the predicate is now one this run can actually fail: it scores 10 against a line of 100.
   const okPub = await host.tools.get("reflect_component").execute("lib-ok", {
     op: "define", kind: "tool", name: "math_lib", role: "library",
     body: libCode, summary: "reusable math helpers",
     test_args: { fn: "helper_add", args: [2, 3] },
-    success_predicate: { metric: "score", direction: "increase", compare: "vs_best", min_rel_delta: 0.5, window: 1 },
+    success_predicate: { metric: "score", direction: "at_least", threshold: 100, window: 1 },
   });
   assert.equal(Boolean(okPub.isError), false, JSON.stringify(okPub));
   // Must NOT be mounted as an LLM JSON tool.
