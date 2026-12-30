@@ -122,6 +122,34 @@ test("ADAPT usage is attributable to a pass and reports the context resent on ea
     `tool records must size their result, got ${JSON.stringify(toolRecord.result_chars)}`);
 });
 
+// G-FOLD. host_pi already folds older large tool results for the native_turn ADAPT path (the
+// pi.on("context") branch guarded by activeAdaptTurn), but the model-driven path builds its own
+// message array and never passes through that hook, so nothing bounded it: a scripted 8-round review
+// sent 103,906 chars to read 21,672. The fold is lossless here because ADAPT already holds
+// read_folded_output and can recover any folded result verbatim.
+test("the model-driven review folds older tool results instead of resending them whole", async t => {
+  const { rows, reviewOnce } = host(t, { intraEpisodeToolFold: { keepRecent: 1, minChars: 200, batchChars: 200 } } as Partial<PiHostOptions>);
+  await reviewOnce(round => round >= 6
+    ? [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "done" } }]
+    : [{ type: "toolCall", id: `r${round}`, name: "read_process_evidence", arguments: { source: "process", limit: 50, raw: true } }]);
+
+  const usage = rows("process-evidence.jsonl").filter((event: any) => event.type === "usage" && event.actor === "adapt" && event.round);
+  assert.ok(usage.length >= 4, `expected several rounds, got ${usage.length}`);
+
+  const fold = rows("process-evidence.jsonl").find((event: any) => event.type === "intra_episode_tool_fold");
+  assert.ok(fold, "the model-driven path must reach the same fold the native_turn path uses");
+  assert.ok(Array.isArray(fold.refs) && fold.refs.length > 0, `folded results must stay recoverable: ${JSON.stringify(fold)}`);
+  assert.ok(fold.removed_chars > 0, `the fold must actually remove resent chars: ${JSON.stringify(fold)}`);
+
+  // The point is the growth rate, not any single round: with only the most recent result kept whole,
+  // a later round must not resend everything every earlier round pulled in.
+  const pulled = rows("process-evidence.jsonl")
+    .filter((event: any) => event.type === "tool" && event.actor === "adapt" && typeof event.result_chars === "number")
+    .reduce((sum: number, event: any) => sum + event.result_chars, 0);
+  assert.ok(usage.at(-1)!.prompt_chars < pulled,
+    `the last round must no longer carry every earlier result in full: resent ${usage.at(-1)!.prompt_chars} vs ${pulled} pulled`);
+});
+
 test("the legacy ADAPT dossier is measured on the same terms", async t => {
   const { rows, reviewOnce } = host(t, { dossierMode: "legacy" } as Partial<PiHostOptions>);
   const delivered = await reviewOnce();

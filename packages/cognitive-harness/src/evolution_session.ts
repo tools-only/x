@@ -88,6 +88,11 @@ export async function runEvolutionSession(options: {
   record: (event: Record<string, unknown>) => void;
   /** Local audit sink only; never re-injected into model context. */
   captureRequest?: (snapshot: Record<string, unknown>) => void;
+  /** Fold older large tool results before resending them. Every result stays in `messages` and is
+   *  resent on every later round, so without this the cost of a review grows with what its early
+   *  rounds pulled in. The host supplies the same fold its native ADAPT turn already uses, which
+   *  leaves a recoverable ref rather than dropping text. */
+  foldMessages?: (messages: any[]) => any[];
 }): Promise<EvolutionSessionResult> {
   const deadline = createSessionDeadline(options);
   const controller = { signal: deadline.signal };
@@ -109,6 +114,11 @@ export async function runEvolutionSession(options: {
       // Every tool result stays in `messages` and is resent on every later round, so the cost of a
       // review grows with what earlier rounds pulled in. Recording the size actually sent is the only
       // way to attribute that cost; the dossier is capped and cannot account for it.
+      if (options.foldMessages) {
+        const folded = options.foldMessages(messages);
+        // Written back in place: later rounds push onto this same array.
+        if (folded !== messages) messages.splice(0, messages.length, ...folded);
+      }
       let promptChars = 0;
       const reply: any = await deadline.run(() => {
         const request = {

@@ -3570,6 +3570,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             }) + "\n", { flag: "a", mode: 0o600 });
           },
           systemPrompt: passPrompt, dossier: passDossier, tools: passTools, timeoutMs: boundary.policy.adapt_timeout_seconds * 1000, maxRounds: passMaxRounds, signal: evolutionController.signal,
+          // The native ADAPT turn already folds older large tool results through pi.on("context");
+          // this path builds its own message array and never reached that hook, so nothing bounded
+          // what it resent. Same fold, same recoverable refs (G-FOLD). Tool call ids are namespaced
+          // for folding only: the artifact store memoizes by id, and an id the TASK path already
+          // folded would otherwise resolve to that other tool's text.
+          ...(intraFoldEnabled ? { foldMessages: (messages: any[]) => {
+            const tagged = messages.map(message => message?.role === "toolResult" && typeof message.toolCallId === "string"
+              ? { ...message, toolCallId: `adapt:${boundary.sequence}:${message.toolCallId}` } : message);
+            return foldIntraEpisodeToolResults(tagged).messages.map((message: any, index: number) =>
+              message?.role === "toolResult" && typeof messages[index]?.toolCallId === "string"
+                ? { ...message, toolCallId: messages[index].toolCallId } : message);
+          } } : {}),
           // Rounds restart at 1 in every pass, so without the pass a dual-track review's records
           // cannot be told apart and its cost cannot be attributed to a track.
           record: item => record({ ...item, pass: passIndex, reflect_track: passTrack }) });
