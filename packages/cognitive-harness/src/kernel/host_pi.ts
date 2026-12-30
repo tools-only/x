@@ -1134,6 +1134,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
     trackLabel?: string;
     agentRequest?: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[]; diagnosticRef?: string; diagnosticRefResolved?: boolean };
+    /** The Diagnostics summary line at the moment this review was judged due, independent of
+     *  `triggerSignals`: a periodic tick carries no bottleneck, but the concurrent diagnostic
+     *  snapshot still rides along to ADAPT as existence/counts, not a selected cause. */
+    diagnosticContext?: string;
     cadenceSnapshot: {
       review_boundary: number;
       units_since_strategy_review: number;
@@ -5528,6 +5532,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             trackLabel: reflectTrack,
             extraStrategyPass,
             ...(pendingAgentRequest ? { agentRequest: pendingAgentRequest } : {}),
+            diagnosticContext: renderDiagnosticSummary(system.diagnostics()),
             cadenceSnapshot,
             recent: publicEvents.slice(-8).filter(item => item.sequence !== lastTaskSequence && item.sequence !== sequence), loop,
             components: components.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, summary: item.summary, scope: item.scope, status: item.status })) };

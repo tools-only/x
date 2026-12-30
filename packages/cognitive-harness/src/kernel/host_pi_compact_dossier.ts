@@ -594,11 +594,17 @@ export function buildCompactDossier(input: Record<string, any>): string {
           diagnostic_ref: event.diagnostic_ref,
           diagnostic_ref_resolved: event.diagnostic_ref_resolved,
         }));
-      if (!orient.length && !allProbes.length && !evolutionRequests.length) return {};
+      // Every trigger path (periodic included) carries the Diagnostics summary from the moment it
+      // was judged due, so a clock tick does not reach the reviewer looking indistinguishable from a
+      // named bottleneck -- or disguised as one. Counts only, same line TASK already sees.
+      const diagnosticContext = typeof boundary.diagnosticContext === "string" && boundary.diagnosticContext
+        ? boundary.diagnosticContext : undefined;
+      if (!orient.length && !allProbes.length && !evolutionRequests.length && !diagnosticContext) return {};
       return {
         orient_decisions: orient.length ? orient : undefined,
         probe_usage: allProbes.length ? { count: probes.length + orientProbes.length, recent: allProbes } : undefined,
         evolution_requests: evolutionRequests.length ? evolutionRequests : undefined,
+        diagnostic_context: diagnosticContext,
       };
     })(),
     ...(input.taskSignals && Object.keys(input.taskSignals).length ? { task_signals: input.taskSignals } : {}),
