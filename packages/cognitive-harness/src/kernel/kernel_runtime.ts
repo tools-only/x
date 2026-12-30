@@ -25,6 +25,7 @@ import { DEFAULT_WORKFLOW_V0, DEFAULT_WORKFLOW_WITHOUT_METHOD, compileWorkflow, 
 import type { SettleOutcome, WorkflowComponentRef } from "./workflow_abi.ts";
 import { compareWorkflowCandidate, type WorkflowReplayResult, type WorkflowReplaySample, type WorkflowTrialDecision } from "./workflow_trial.ts";
 import { seedMethodSkill } from "./method_skill.ts";
+import type { StateIntegrity } from "./state_integrity.ts";
 export type { DomainAdapter, UnitOutcome } from "./domain_adapter.ts";
 export type CheckVerdict = { status: "supported" | "counterexample" | "unknown"; witness?: string; explicit: boolean; note?: string };
 const VERDICT_SYNONYMS: Record<string, "supported" | "counterexample" | "unknown"> = {
@@ -102,6 +103,7 @@ export function createSelfEvolutionSystem(options: {
   seedMethodSkill?: boolean;
   /** Host-level on_events schedule (as passed in the request), distinct from the adapter default cadence. */
   onEventsSchedule?: { mode?: string; everyNUnits?: number; onEvents?: string[] };
+  stateIntegrity?: StateIntegrity;
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -217,6 +219,7 @@ export function createSelfEvolutionSystem(options: {
     } });
   const trials = new TrialController({ store, window: options.trialWindow, advisoryOnly: options.advisoryTrials, failFastOnError: options.failFastOnError });
   const trialPath = join(options.runDir, "trial-state.json");
+  options.stateIntegrity?.verify(trialPath);
   const saved = existsSync(trialPath) ? JSON.parse(readFileSync(trialPath, "utf8")) as { trial?: TrialState; trials?: TrialState[]; pending: Component[]; unused?: Record<string, number> } : undefined;
   trials.hydrate(saved?.trials ?? saved?.trial);
   trials.hydrateUnused(saved?.unused);
@@ -227,7 +230,9 @@ export function createSelfEvolutionSystem(options: {
   let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
   const persistTrial = () => {
     writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), trials: trials.exportTrials(), pending, unused: trials.exportUnused() }));
+    options.stateIntegrity?.verify(trialPath);
     renameSync(`${trialPath}.tmp`, trialPath);
+    options.stateIntegrity?.seal(trialPath);
   };
   const syncLibraryCounterexample = (item: Component) => {
     if (!library || library.root === store.root || !item._host?.proof?.counterexample) return;

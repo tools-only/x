@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { StateIntegrity } from "./state_integrity.ts";
 
 export type TokenLedger = {
   exec_tokens: number;
@@ -73,6 +74,7 @@ const DEFAULT_REF_TOKENS = 4000;
  */
 export class EvolutionEconomicsStore {
   private readonly filePath: string;
+  private readonly integrity?: StateIntegrity;
   private state: EvolutionEconomicsState;
 
   constructor(
@@ -83,9 +85,11 @@ export class EvolutionEconomicsStore {
       maxUnits?: number;
       maxHorizon?: number;
       dualEta?: number;
+      integrity?: StateIntegrity;
     },
   ) {
     this.filePath = filePath;
+    this.integrity = opts?.integrity;
     const rawLambda = typeof opts?.tokenLambda === "number" && Number.isFinite(opts.tokenLambda) && opts.tokenLambda >= 0
       ? opts.tokenLambda : 0;
     const tokenBudget = typeof opts?.tokenBudget === "number" && Number.isFinite(opts.tokenBudget) && opts.tokenBudget > 0
@@ -147,6 +151,7 @@ export class EvolutionEconomicsStore {
   }
 
   private tryLoad(): EvolutionEconomicsState | undefined {
+    this.integrity?.verify(this.filePath);
     if (!existsSync(this.filePath)) return undefined;
     try {
       return JSON.parse(readFileSync(this.filePath, "utf8")) as EvolutionEconomicsState;
@@ -159,7 +164,9 @@ export class EvolutionEconomicsStore {
     mkdirSync(dirname(this.filePath), { recursive: true });
     const tmp = `${this.filePath}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf8");
+    this.integrity?.verify(this.filePath);
     renameSync(tmp, this.filePath);
+    this.integrity?.seal(this.filePath);
   }
 
   get lambda(): number {

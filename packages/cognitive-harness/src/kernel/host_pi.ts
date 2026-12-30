@@ -32,6 +32,7 @@ import { renderDerivedCacheIndex, renderExperimentStateCard, summarizeDerivedCac
 import { RollingSummaryStore } from "./rolling_summary.ts";
 import { EvolutionPolicyStore, type EvolutionLayer } from "./evolution_policy.ts";
 import { EvolutionEconomicsStore } from "./evolution_economics.ts";
+import { StateIntegrity, type StateFact } from "./state_integrity.ts";
 export { normalizeAblationArm, resolveAblationPreset, CANONICAL_ABLATION_ARMS, type AblationArm, type AblationPreset, type AblationPresetOptions } from "./ablation_presets.ts";
 export { EvolutionPolicyStore, ALL_EVOLUTION_LAYERS, type EvolutionLayer, type EvolutionPolicyMode, type EvolutionPolicyDossierSnapshot } from "./evolution_policy.ts";
 export { EvolutionEconomicsStore, type TokenLedger, type PaybackGateDecision, type EvolutionEconomicsDossierSnapshot } from "./evolution_economics.ts";
@@ -360,8 +361,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const episodes = new EpisodeStore(resolve(root, "episode-index.json"));
   const starterPackEnabled = options.starterPack === true;
   let runToolForKernel: ((item: Component, args: unknown) => Promise<unknown>) | undefined;
+  // Guarded files are first read before recordProcess exists, so integrity facts are held until it does.
+  const earlyStateFacts: StateFact[] = [];
+  let onStateFact = (fact: StateFact) => { earlyStateFacts.push(fact); };
+  const stateIntegrity = new StateIntegrity(resolve(root, "state-integrity.json"), fact => onStateFact(fact));
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
+    stateIntegrity,
     controlBudgets: options.controlBudgets,
     components: new LayeredComponents(resolve(root, "components"), {
       limits: { prompt: 2000, subagent: 4000, orchestration: 2400, ...options.componentLimits },
@@ -469,6 +475,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     tokenLambda: options.tokenLambda ?? 0,
     tokenBudget: options.tokenBudget,
     maxUnits: options.maxUnits,
+    integrity: stateIntegrity,
   });
   let adaptReviewsTriggered = 0;
   const prime = options.prime;
@@ -1645,6 +1652,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         kind, payload: { ...event, ...(component ? { component } : {}) } }]);
     }
   };
+  onStateFact = fact => recordProcess({ actor: "host", ...fact });
+  // An integrity fact must not be able to fail host setup; later facts are caught inside the checker.
+  try { earlyStateFacts.forEach(onStateFact); } catch { /* evidence is best-effort */ }
   syncExportTools();
   let controlSource: ReturnType<typeof components.current>;
   let pendingControlConsumption: Array<{ unitId: number; payload: Record<string, unknown> }> = [];
