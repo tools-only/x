@@ -239,8 +239,14 @@ export function createSelfEvolutionSystem(options: {
     library.updateLineageVerdict(item.kind, item.name, item.version, "epistemic_falsified");
   };
   const append = (events: Array<Omit<KernelEvent, "seq" | "ts">>) => events.map(event => { const saved = log.append(event); continuity.fold(saved); return saved; });
+  // Withholding a pending component until the activation boundary is what keeps an automatic one
+  // (sensor/digest/preflight/prompt/orchestration/when-skill) from taking effect mid-unit. A component
+  // that is pending only because it declares a success_predicate is not auto-mounted by anything, so
+  // the same exclusion bought no boundary guarantee and only made it uncallable in the unit that
+  // created it — the publisher could not try out what it had just written (P-6).
   const live = () => store.list().filter(item => !["dormant", "contradicted", "quarantined", "variant_broken"].includes(item.status ?? "")
-    && !pending.some(ref => ref.kind === item.kind && ref.name === item.name && ref.hash === item.hash));
+    && !pending.some(ref => ref.kind === item.kind && ref.name === item.name && ref.hash === item.hash
+      && automaticComponent(ref)));
   if (seededMethod) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...seededMethod } }]);
   const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
     layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
@@ -780,7 +786,7 @@ export function createSelfEvolutionSystem(options: {
       // The declared shape predates the split of the merged counter into reads/invocations: the facts
       // built below already carry both and trial settlement reads them back, so omitting them here made
       // the compiler contradict the code at four sites without changing what runs.
-      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; interventions: number; changed_action: boolean }>();
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; interventions: number; changed_action: boolean; trial_invocations?: number }>();
       const proposalRequestId = outcome.domainFacts?.proposalRequestId;
       const precheckRequestId = outcome.domainFacts?.precheckRequestId;
       const sourceEvents = log.list().filter(event => event.actor !== "review" && (
@@ -808,8 +814,20 @@ export function createSelfEvolutionSystem(options: {
           return entry.kind === "activation" && component?.kind === ref.kind && component.name === ref.name
             && component.version === ref.version && component.hash === ref.hash;
         });
-        if (activation && event.seq < activation.seq) continue;
+        // activate() runs at the top of close(), so a use made in the unit that published the
+        // component always precedes its activation event. Dropping it outright left the publisher's
+        // own trial call invisible; counting it into `invocations` would instead feed it to the
+        // predicate, whose window opens with this same unit. It is therefore recorded on its own
+        // counter: attributable as a trial, absent from everything trial settlement reads (P-6 / G-P6).
+        const preActivation = Boolean(activation && event.seq < activation.seq);
         const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, interventions: 0, changed_action: false };
+        if (preActivation) {
+          if (event.kind === "bound_use" && event.payload.ok === true) {
+            facts.trial_invocations = (facts.trial_invocations ?? 0) + 1;
+            components.set(key, facts);
+          }
+          continue;
+        }
         facts.shown ||= event.kind === "component_exposure";
         if (event.kind === "component_read") facts.reads++;
         if (event.kind === "bound_use" && event.payload.ok === true) facts.invocations++;
