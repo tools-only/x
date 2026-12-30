@@ -13,7 +13,7 @@ export type Provenance = "evaluator" | "agent_precheck" | "host";
 export type KernelEventKind = "input" | "action" | "receipt" | "observation" | "unit_outcome" | "bound_use"
   | "component_exposure" | "component_read" | "publication" | "activation" | "trial" | "review"
   | "compaction" | "usage" | "budget" | "scope_changed" | "workflow_trial" | "context_report"
-  | "job_started" | "job_completed" | "job_canceled";
+  | "job_started" | "job_completed" | "job_canceled" | "decision";
 export interface KernelEvent {
   seq: number; ts: string; unitId: number; requestId?: string;
   actor: "task" | "task_child" | "review" | "system";

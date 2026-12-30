@@ -1660,14 +1660,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   });
   const recordProcess = (event: Record<string, unknown>) => {
     const unitId = event.unit_id !== undefined ? event.unit_id : system.continuity.snapshot().unitId;
-    writeFileSync(processPath, JSON.stringify({ sequence: syncedSequence, unit_id: unitId, actor: isAdaptActive() ? "adapt" : "task", timestamp: Date.now(), ...event }) + "\n", { flag: "a" });
+    const record = { sequence: syncedSequence, unit_id: unitId, actor: isAdaptActive() ? "adapt" : "task", timestamp: Date.now(), ...event };
+    writeFileSync(processPath, JSON.stringify(record) + "\n", { flag: "a" });
+    const decision = event.type === "state_update" || String(event.type).startsWith("proposal_");
     const kind = event.type === "usage" ? "usage" : event.type === "tool" ? "action"
       : event.type === "component_read" ? "component_read" : event.type === "component_exposure" ? "component_exposure"
-      : event.type === "component_injection" ? "receipt" : undefined;
+      : event.type === "component_injection" ? "receipt" : decision ? "decision" : undefined;
     if (kind) {
       const component = event.kind && event.name && event.version ? components.read(event.kind as Kind, String(event.name), Number(event.version)) : undefined;
       system.append([{ unitId: system.continuity.snapshot().unitId, actor: event.actor === "task_child" ? "task_child" : isAdaptActive() ? "review" : "task",
-        kind, payload: { ...event, ...(component ? { component } : {}) } }]);
+        // Decisions take the whole record: the public `sequence` that `seq:<n>` refs use is often not in `event`.
+        kind, payload: { ...(decision ? record : event), ...(component ? { component } : {}) } }]);
     }
   };
   syncExportTools();
