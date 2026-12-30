@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, delimiter, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -801,6 +801,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       "",
     ].join("\n");
   };
+  // Bytecode is validated by source (mtime, size), which two revisions of a component can share.
+  const clearExportBytecode = (dir: string) => {
+    try { rmSync(resolve(dir, "__pycache__"), { recursive: true, force: true }); } catch { /* best effort */ }
+  };
   const syncExportTools = () => {
     if (!exportToolsDir) return;
     try {
@@ -823,6 +827,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (existsSync(filePath)) { try { chmodSync(filePath, 0o644); } catch { /* ignore */ } }
           writeFileSync(filePath, content, "utf8");
           try { chmodSync(filePath, 0o444); } catch { /* best effort on platforms without chmod */ }
+          clearExportBytecode(exportToolsDir);
         }
       }
       const initPath = resolve(exportToolsDir, "__init__.py");
@@ -831,6 +836,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (existsSync(initPath)) try { chmodSync(initPath, 0o644); } catch { /* ignore */ }
         writeFileSync(initPath, initContent, "utf8");
         try { chmodSync(initPath, 0o444); } catch { /* best effort on platforms without chmod */ }
+        clearExportBytecode(exportToolsDir);
       }
       const ctxSourcePath = fileURLToPath(new URL("../harness_ctx.py", import.meta.url));
       if (existsSync(ctxSourcePath)) {
@@ -840,11 +846,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (existsSync(ctxTargetPath)) try { chmodSync(ctxTargetPath, 0o644); } catch { /* ignore */ }
           writeFileSync(ctxTargetPath, ctxBody, "utf8");
           try { chmodSync(ctxTargetPath, 0o444); } catch { /* best effort */ }
+          clearExportBytecode(exportToolsDir);
         }
       }
       for (const entry of readdirSync(exportToolsDir)) {
         if (entry === "__init__.py" || entry === "harness_ctx.py" || !entry.endsWith(".py") || names.has(entry)) continue;
         try { unlinkSync(resolve(exportToolsDir, entry)); } catch { /* best effort */ }
+        clearExportBytecode(exportToolsDir);
+      }
+      // A file rather than an env var: the live kernel's environment is fixed when it spawns.
+      // Written last, so the kernel never acts on a half-written mirror.
+      const generationPath = resolve(exportToolsDir, ".mirror_generation");
+      const generation = createHash("sha256")
+        .update(JSON.stringify(activeTools.map(item => ["tool", item.name, item.version, item.hash]).sort()))
+        .digest("hex").slice(0, 16);
+      if (!existsSync(generationPath) || readFileSync(generationPath, "utf8") !== generation) {
+        writeFileSync(generationPath, generation, "utf8");
       }
     } catch (error) { // export mirror is best-effort; never break publication
       try { recordProcess({ type: "export_tools_error", component: "harness_tools", error: String(error) }); } catch { /* evidence is best-effort too */ }

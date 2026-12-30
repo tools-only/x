@@ -96,6 +96,28 @@ class Kernel:
         self.cell_started = None
         self.waited = 0.0
         self.compute_started = None
+        self.mirror_generation: str | None = None
+
+    def drop_evolved_modules(self):
+        tools_dir = os.environ.get("HARNESS_TOOLS_DIR")
+        if not tools_dir:
+            return
+        try:
+            generation = Path(tools_dir, ".mirror_generation").read_text(encoding="utf-8")
+        except OSError:
+            return
+        if generation == self.mirror_generation:
+            return
+        root = os.path.normcase(os.path.realpath(tools_dir)) + os.sep
+        for name, module in list(sys.modules.items()):
+            path = getattr(module, "__dict__", {}).get("__file__")
+            # harness_ctx is the host's own file, not an evolving component, so it is exempt.
+            if name == "harness_ctx" or not isinstance(path, str):
+                continue
+            if os.path.normcase(os.path.realpath(path)).startswith(root):
+                sys.modules.pop(name, None)
+        importlib.invalidate_caches()
+        self.mirror_generation = generation
 
     # Compute time is counted only while the guest runs, not while it waits for the parent.
     def resume(self):
@@ -164,6 +186,7 @@ class Kernel:
             self.soft_timed_out = False
             self.cell_started = time.monotonic()
             self.waited = 0.0
+            self.drop_evolved_modules()
             return message["request"]
         return None
 
