@@ -565,13 +565,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   }) => {
     evolutionEconomics.recordReviewCompleted();
     if (!evolutionPolicy) return;
-    const changedLayers = info.changedComponents
-      .filter(ch => !ch.retired)
-      .map(ch => {
-        const live = components.current(ch.kind as Kind, ch.name);
-        const layer = ch.layer ?? live?.layer ?? defaultLayerForCarrier(ch.kind as CarrierKind);
-        return layer as EvolutionLayer;
-      });
+    const activeChanges = info.changedComponents.filter(ch => !ch.retired);
+    const changedLayers = activeChanges.map(ch => {
+      const live = components.current(ch.kind as Kind, ch.name);
+      const layer = ch.layer ?? live?.layer ?? defaultLayerForCarrier(ch.kind as CarrierKind);
+      return layer as EvolutionLayer;
+    });
     if (changedLayers.length > 0) {
       const avgErr = totalSettledUnitsForEcon > 0 ? totalErrorsForEcon / totalSettledUnitsForEcon : 0;
       const refTok = evolutionEconomics.snapshotForDossier().ref_unit_tokens;
@@ -579,7 +578,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         sequence: info.sequence,
         boundary: info.boundary,
         changedLayers,
-        changedComponents: info.changedComponents.filter(ch => !ch.retired),
+        changedComponents: activeChanges,
         decision: info.decision,
         window: changedLayers.includes("L5") ? 4 : 2,
         baselineErrorRate: avgErr,
@@ -3694,15 +3693,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           workflow_call: reviewedPlan.workflowCall, review_state: reviewedPlan.reviewState,
           decision: review.decision });
       }
-      const changedComponents = components.list().flatMap(item => {
-        const prior = beforeSnapshot.get(`${item.kind}/${item.name}`);
-        if (prior && prior.version === item.version && prior.hash === item.hash && prior.retired === Boolean(item.retired)) return [];
-        const role = roleOf(item);
-        return [{ kind: item.kind, name: item.name, version: item.version,
-          ...(role ? { role: String(role) } : {}),
-          summary: (item.summary ?? "").slice(0, 120),
-          ...(item.retired ? { retired: true } : {}) }];
-      });
+      const changedComponents = diffChangedComponents(beforeSnapshot);
       writeFileSync(reviewsPath, JSON.stringify({
         sequence: boundary.sequence, unit_id: system.continuity.snapshot().unitId, pass: passIndex, total_passes: totalPasses,
         reflect_track: passTrack, trigger_signals: passSignals,
