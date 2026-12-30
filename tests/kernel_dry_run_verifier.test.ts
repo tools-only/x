@@ -116,6 +116,38 @@ test("createSelfEvolutionSystem publishes future-facing preflight without veto a
   assert.notEqual(mem._host?.proof?.outcome, "supported");
 });
 
+// Full publish path, not just the verifier in isolation. The end-to-end assembly test publishes its
+// checker before any unit has settled, so samplesTested is 0 there and the veto path is never
+// reached; with history present it was, and the publish failed.
+test("a documented checker survives the whole publish path once history exists", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-checker-publish-"));
+  const system = core.createSelfEvolutionSystem({
+    adapter: {
+      domainId: "mock",
+      describe: () => ({ taskPrompt: "mock", nativeTools: [], unitName: "unit", budgets: {} }),
+      onInput: () => [],
+      onReceipt: () => [],
+      closeUnit: (u: any) => ({ unitId: u, valid: true, done: false, failures: 0, provenance: "evaluator", summary: "ok" }),
+    } as any,
+    runDir: dir,
+    runTool: async () => ({ done: false }),
+    dryRun: { enabled: true },
+  });
+  seedHistory(system.log);
+  const item = await system.publish({
+    kind: "tool",
+    name: "draft_done",
+    body: "def draft_done(args):\n    return {'done': False}",
+    scope: "run",
+    host: { auto_scope: { role: "checker" } },
+  });
+  assert.equal(item.name, "draft_done");
+  assert.equal(item._host?.auto_scope?.role, "checker");
+  assert.equal(system.store.current("tool", "draft_done")?.version, item.version);
+  // Skipped, not passed: a checker is never replayed, so it must not carry a historical verdict.
+  assert.equal(system.lastDryRunReport("tool", "draft_done")?.samplesTested, 0);
+});
+
 test("dryRunPolicyCandidate validates executable policies against historical snapshots without polluting live state", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dry-run-policy-"));
   const log = new core.EventLog(join(dir, "events.jsonl"));
