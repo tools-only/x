@@ -114,12 +114,22 @@
 `packages/cognitive-harness/src/index.ts` 只有 46 行，`package.json` 没有 `exports`/`main` 字段，**没有任何生产代码引用这个 barrel——只有测试引用它**。而 208 个测试文件里：碰 `host_pi`（真实主路径）的 **21** 个，碰 `layered_*` 的 **31** 个，碰旧宿主的 5 个。
 → 这正踩在四层证据纪律上：测试通过不等于主路径被覆盖。
 
-### 做法与顺序
-1. 先把 `index.ts` 收窄到主路径真实表面；
-2. 随后类型检查/测试失败的地方，即是**可证明**的死码，再删；
-3. 顺序反过来做会删到 `kernel_runtime` 还在用的东西（见 §1.4）。
+### 执行结果（2026-12-31）：上表大部分**不是死码**，实际可删的只有 2 个文件
 
-**明确不做**：本轮不删 `host_serve.ts`。它是上表一半死码的唯一消费者，且与 §4.3 的 86 提交分叉耦合；只标 deprecated、禁止与主路径新增双向依赖。
+本轮没有按「收窄 `index.ts` → 看什么炸」的办法做，因为那只会炸出测试、炸不出真相。改为对真实入口做**运行期导入闭包**（`tools/check_reachability.mjs`，已随本轮落库，`npm run check:reachability`）。两处使它与初稿结论不同：
+
+1. **`import type` 必须先排除**。算上类型边时，78 个源文件里有 **75 个**显示为「主路径可达」——只因 `frontier_adapter.ts` 从 `host_serve.ts` 取了一个 `ServeRequest` 类型。排除类型边后主路径闭包是 55 个。
+2. **`demo/`（189 个文件）和 `host_serve` 都是活消费者**。`host_serve.ts` 由 `integrations/frontier_engineering/algorithm.py:24` 经 `runtime.ts` spawn，是活入口；`layered_env_adapter` 与 orchestration 四件套（coordinator/persistence/projection/evaluator）被 `demo/arc_layered_extension.ts` 等真实使用。
+   **我在这上面犯了错并已回滚**：首轮扫描漏了 `demo/`，误删这 5 个模块，`tests/arc_layered_extension.test.ts` 当即炸出 `ERR_MODULE_NOT_FOUND`，已全部恢复。
+
+**真正零引用（无运行期引用、无类型引用、无符号引用）的只有两个**，已删（`ec00a54`）：
+- `kernel/fact_projection.ts`（179 行）+ `tests/kernel_fact_projection.test.ts` + barrel 行——它唯一的「生命迹象」就是 barrel 和自己的测试，正是本轮要找的形状；
+- `kernel/wasi_python_host.ts`（20 行）。
+  注意 WASI 另外三个文件（`wasi_python_kernel.ts/.py`、`wasi_python_worker.ts`）**不可删**：经 `python_workspace.ts` 挂在 `host_serve` 的 `python_wasi===true` 分支上。
+
+**结论要改写**：「不在 Pi 主路径上」**不等于**「不可达」，更不等于「可删」。初稿按前者估的约 800 行可删是错的，真实数是 199 行。剩下那 4456 行（`host_serve` 一族）不是死码，是**第二条活路径**；要动它得先决定 `algorithm.py` 那条线的去留，那是一个产品决定，不是清理动作。
+
+**明确不做**：本轮不删 `host_serve.ts`（有活 spawner），不删 `demo/`。
 
 ---
 
