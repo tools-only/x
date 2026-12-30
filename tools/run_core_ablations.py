@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import subprocess
@@ -298,10 +299,46 @@ def _frontier_effective_config(command: list[str]) -> dict[str, Any]:
     return {key: payload.get(key, options[key]) for key in pi_algorithm.DEFAULTS}
 
 
+def _scored_evaluations(run_dir: Path) -> int | None:
+    """History rows that produced a number, excluding iteration 0: the root is given, not attempted."""
+    history_path = run_dir / "history.jsonl"
+    if not history_path.is_file():
+        return None
+    scored = 0
+    for line in history_path.read_text(encoding="utf-8").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(row, dict) or int(row.get("iteration") or 0) == 0:
+            continue
+        score = row.get("regular_score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
+            scored += 1
+    return scored
+
+
 def _normalize_frontier_summary(run_dir: Path, entry: dict[str, Any], variant: dict[str, Any], model: str, effort: str, git_head: str) -> dict[str, Any]:
     result_path = run_dir / "result.json"
     data = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    # result.json has never carried valid_rate, so the field was None in every row ever written.
+    # Both terms exist, so derive it and ship the terms beside the ratio.
+    attempted = data.get("attempted_iterations")
+    attempted = attempted if isinstance(attempted, int) and not isinstance(attempted, bool) else None
+    scored = _scored_evaluations(run_dir)
+    measurable = scored is not None and attempted is not None and attempted > 0 and scored <= attempted
+    valid_rate = scored / attempted if measurable else None
+    basis = ("scored_evaluations / attempted_iterations; a scored evaluation is a history row after the "
+             "root that carries a finite regular_score")
+    if not measurable:
+        basis += "; not measured here: " + (
+            "no history.jsonl" if scored is None
+            else "no attempted_iterations in result.json" if attempted is None
+            else "attempted_iterations is 0" if attempted <= 0
+            else "more scored rows than attempted iterations")
     return {
         "run_id": run_dir.name,
         "git_head": git_head,
@@ -314,7 +351,10 @@ def _normalize_frontier_summary(run_dir: Path, entry: dict[str, Any], variant: d
         "reasoning_effort": effort,
         "primary_score": data.get("best_score"),
         "stateless_score": None,
-        "valid_rate": data.get("valid_rate"),
+        "valid_rate": valid_rate,
+        "scored_evaluations": scored,
+        "attempted_iterations": attempted,
+        "valid_rate_basis": basis,
         "eval_calls": data.get("evaluated_candidates"),
         "total_tokens": usage.get("total_tokens"),
         "reasoning_tokens": usage.get("reasoning_tokens"),
