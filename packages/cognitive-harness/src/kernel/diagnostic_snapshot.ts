@@ -35,9 +35,9 @@ export interface DiagnosticSnapshot {
   };
   cognitiveProfile: {
     activeByLayer: Record<CapabilityLayer, number>;
-    hardenedCount: number;
-    proseOnlyCount: number;
-    churningUnverifiedMemories: string[];
+    toolOrchestrationOrSupportedMemoryCount: number;
+    otherComponentCount: number;
+    revisedUnsupportedMemories: string[];
   };
 }
 
@@ -99,19 +99,19 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
     orchestration: "L5",
   };
   const activeByLayer: Record<CapabilityLayer, number> = { L1: 0, L2: 0, L3: 0, L4: 0, L5: 0 };
-  let hardenedCount = 0;
-  let proseOnlyCount = 0;
-  const churningUnverifiedMemories: string[] = [];
+  let toolOrchestrationOrSupportedMemoryCount = 0;
+  let otherComponentCount = 0;
+  const revisedUnsupportedMemories: string[] = [];
   for (const ref of active) {
     const layer = (ref.layer && ref.layer in activeByLayer ? ref.layer : defaultLayerByKind[ref.kind] ?? "L2") as CapabilityLayer;
     activeByLayer[layer]++;
-    const hardened = ref.kind === "tool"
+    const toolOrchestrationOrSupportedMemory = ref.kind === "tool"
       || ref.kind === "orchestration"
       || (ref.kind === "memory" && ref.verification === "supported");
-    if (hardened) hardenedCount++;
-    else proseOnlyCount++;
+    if (toolOrchestrationOrSupportedMemory) toolOrchestrationOrSupportedMemoryCount++;
+    else otherComponentCount++;
     if (ref.kind === "memory" && ref.verification !== "supported" && Number(ref.version ?? 1) >= 2) {
-      churningUnverifiedMemories.push(componentRef(ref));
+      revisedUnsupportedMemories.push(componentRef(ref));
     }
   }
   return {
@@ -153,9 +153,9 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
       rejectedLineageHashes: new Set(options.rejectedLineageHashes ?? []).size },
     cognitiveProfile: {
       activeByLayer,
-      hardenedCount,
-      proseOnlyCount,
-      churningUnverifiedMemories,
+      toolOrchestrationOrSupportedMemoryCount,
+      otherComponentCount,
+      revisedUnsupportedMemories,
     },
   };
 }
@@ -165,11 +165,11 @@ export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
     ["repeated_actions", snapshot.repetition.repeatedActionFingerprints.length],
     ["no_progress", snapshot.stagnation.noProgressStreak], ["invalid_units", snapshot.stagnation.consecutiveInvalidUnits],
     ["unverified_memories", snapshot.epistemicGaps.unverifiedMemories.length], ["contradicted", snapshot.epistemicGaps.contradictedComponents.length],
-    ["churning_unverified_memories", snapshot.cognitiveProfile.churningUnverifiedMemories.length],
+    ["revised_unsupported_memories", snapshot.cognitiveProfile.revisedUnsupportedMemories.length],
     ["open_questions", snapshot.epistemicGaps.openQuestionCount], ["unprechecked_failures", snapshot.capabilityFriction.unprecheckedExternalFailures],
     ["unused_shown", snapshot.capabilityFriction.unusedShownComponents.length], ["failing_tools", snapshot.capabilityFriction.failingTools.length],
-  ].filter(([, count]) => Number(count) > 0);
-  return signals.length ? `Diagnostics: ${signals.map(([name, count]) => `${name}=${count}`).join(" ")}` : "";
+  ];
+  return `Diagnostics: ${signals.map(([name, count]) => `${name}=${count}`).join(" ")}`;
 }
 
 export function renderFocusedDiagnostics(snapshot: DiagnosticSnapshot, focus?: readonly string[]): string {

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency run-trace telemetry profiler for cognitive-harness runs.
- * Reports L1-L5 active layer balance, hardened vs prose-only ratios,
- * memory churn, action ops, control-plane blocks, and model call telemetry.
+ * Reports L1-L5 active layer balance, tool/orchestration/supported-memory counts,
+ * revised unsupported memories, action ops, control-plane blocks, and model call telemetry.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -104,21 +104,21 @@ export function profileRunDir(runDir) {
   const activeRefs = readActiveComponents(roots);
 
   const activeByLayer = { L1: 0, L2: 0, L3: 0, L4: 0, L5: 0 };
-  let hardenedCount = 0;
-  let proseOnlyCount = 0;
-  const churningUnverifiedMemories = [];
+  let toolOrchestrationOrSupportedMemoryCount = 0;
+  let otherComponentCount = 0;
+  const revisedUnsupportedMemories = [];
   for (const ref of activeRefs) {
     const layer = ref.layer && Object.hasOwn(activeByLayer, ref.layer)
       ? ref.layer
       : DEFAULT_LAYER_BY_KIND[ref.kind] ?? "L2";
     activeByLayer[layer]++;
-    const hardened = ref.kind === "tool"
+    const toolOrchestrationOrSupportedMemory = ref.kind === "tool"
       || ref.kind === "orchestration"
       || (ref.kind === "memory" && ref.verification === "supported");
-    if (hardened) hardenedCount++;
-    else proseOnlyCount++;
+    if (toolOrchestrationOrSupportedMemory) toolOrchestrationOrSupportedMemoryCount++;
+    else otherComponentCount++;
     if (ref.kind === "memory" && ref.verification !== "supported" && Number(ref.version ?? 1) >= 2) {
-      churningUnverifiedMemories.push(`${ref.kind}/${ref.name}@v${ref.version ?? 1}:${ref.hash ?? ""}`);
+      revisedUnsupportedMemories.push(`${ref.kind}/${ref.name}@v${ref.version ?? 1}:${ref.hash ?? ""}`);
     }
   }
 
@@ -220,10 +220,11 @@ export function profileRunDir(runDir) {
     },
     cognitiveProfile: {
       activeByLayer,
-      hardenedCount,
-      proseOnlyCount,
-      hardenedRatio: activeRefs.length > 0 ? Number((hardenedCount / activeRefs.length).toFixed(3)) : 0,
-      churningUnverifiedMemories,
+      toolOrchestrationOrSupportedMemoryCount,
+      otherComponentCount,
+      toolOrchestrationOrSupportedMemoryRatio: activeRefs.length > 0
+        ? Number((toolOrchestrationOrSupportedMemoryCount / activeRefs.length).toFixed(3)) : 0,
+      revisedUnsupportedMemories,
     },
     telemetry: {
       componentChanges: { total: componentChangesTotal, byKind: componentChangesByKind },
@@ -257,7 +258,7 @@ function formatSummary(profile) {
     `Run Directory: ${profile.runDir}`,
     `Sources: events=${profile.sources.eventsFiles}, process=${profile.sources.processFiles}, model_trace=${profile.sources.modelTraceFiles}, active_components=${profile.sources.activeComponents}`,
     `Layers (L1-L5): L1=${cp.activeByLayer.L1} L2=${cp.activeByLayer.L2} L3=${cp.activeByLayer.L3} L4=${cp.activeByLayer.L4} L5=${cp.activeByLayer.L5}`,
-    `Hardening: hardened=${cp.hardenedCount} prose_only=${cp.proseOnlyCount} ratio=${cp.hardenedRatio} churning_unverified_memories=${cp.churningUnverifiedMemories.length}`,
+    `Components: tools_orchestrations_or_supported_memories=${cp.toolOrchestrationOrSupportedMemoryCount} other_components=${cp.otherComponentCount} ratio=${cp.toolOrchestrationOrSupportedMemoryRatio} revised_unsupported_memories=${cp.revisedUnsupportedMemories.length}`,
     `Component Changes: total=${t.componentChanges.total} ${JSON.stringify(t.componentChanges.byKind)}`,
     `Bound Uses: ok=${t.boundUses.ok}/${t.boundUses.total} exposures=${t.exposures} ${JSON.stringify(t.boundUses.byKind)}`,
     `Actions: total=${t.actions.total} blocked=${t.actions.blocked} (verify=${t.actions.verifyBeforeSubmitBlocks}, repeat=${t.actions.repeatCircuitBlocks}) unsupported=${t.actions.unsupported} ops=${JSON.stringify(t.actions.byOp)}`,

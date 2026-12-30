@@ -1314,9 +1314,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const pending = [...runningTools.values()].filter(call => call.task && call.inputSequence === lastTaskSequence).length;
     const waits = summarizeToolWaits(unitToolWaits, pending);
     const lastTool = waits.last_tool ? `${waits.last_tool.tool}:${waits.last_tool.elapsed_s}` : "unknown";
+    // The ledger, unlike the control plane counter, is persisted and includes ADAPT child usage.
+    const ledger = evolutionEconomics.snapshotForDossier().ledger;
+    const tokenLimit = options.tokenBudget || status.budgets.maxTotalTokens;
+    const cumulativeTokens = tokenLimit === undefined ? String(ledger.total_tokens) : `${ledger.total_tokens}/${tokenLimit}`;
+    const adaptShare = ledger.total_tokens > 0
+      ? `${(100 * ledger.adapt_tokens / ledger.total_tokens).toFixed(1)}%` : "no_tokens_recorded";
     return ["[Unit Economics]",
       `last_official_eval_s=${evalSeconds}; unit_tool_calls_left=${remaining}; model_calls_left=${modelLeft}; wall_left_s=${wallLeft}`,
-      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`].join("\n");
+      `task_tool_wall_s=${waits.task_tool_wall_s}; last_tool_s=${lastTool}; pending_tools=${waits.pending_tools}; unknown_duration_tools=${waits.unknown_duration_tools}`,
+      `unit_tokens=${unitTokensAccum}; cumulative_tokens=${cumulativeTokens}; adapt_token_share=${adaptShare}`].join("\n");
   };
   const readOnlyWorkspaceFile = (rawPath: unknown, startLine?: unknown, endLine?: unknown) => {
     const target = guardRead(rawPath);

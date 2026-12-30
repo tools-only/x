@@ -94,7 +94,7 @@ test("successful outcomes reset streaks and prechecks do not become external fai
   const state = new core.ContinuityStateStore(join(root, "state.json"), {
     facts: new core.FactLedger(join(root, "facts.json")), episodes: new core.EpisodeStore(join(root, "episodes.json")) });
   const empty = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
-  assert.equal(core.renderDiagnosticSummary(empty), "");
+  assert.match(core.renderDiagnosticSummary(empty), /no_progress=0 invalid_units=0/);
   const ref = { kind: "tool", name: "guard", version: 1, hash: "xyz" };
   log.append({ unitId: 1, actor: "system", kind: "unit_outcome", provenance: "evaluator", payload: { valid: false, noProgress: true } });
   log.append({ unitId: 2, requestId: "r2", actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { valid: false } });
@@ -106,10 +106,10 @@ test("successful outcomes reset streaks and prechecks do not become external fai
   assert.equal(result.stagnation.consecutiveInvalidUnits, 0);
   assert.equal(result.capabilityFriction.unprecheckedExternalFailures, 1);
   assert.deepEqual(result.capabilityFriction.precheckStats, [{ ref: "tool/guard@v1:xyz", attempts: 1, accepted: 0, elapsedMs: 7 }]);
-  assert.ok(core.renderDiagnosticSummary(result).length > 0);
+  assert.match(core.renderDiagnosticSummary(result), /unprechecked_failures=1/);
 });
 
-test("diagnostics expose cognitiveProfile layer balance, hardening counts, and churning unverified memories", () => {
+test("diagnostics expose cognitiveProfile layer balance, component counts, and revised unsupported memories", () => {
   const root = mkdtempSync(join(tmpdir(), "kernel-diag-profile-"));
   const log = new core.EventLog(join(root, "events.jsonl"));
   const state = new core.ContinuityStateStore(join(root, "state.json"), {
@@ -125,10 +125,10 @@ test("diagnostics expose cognitiveProfile layer balance, hardening counts, and c
   ]);
   const result = core.diagnosticSnapshot({ log, continuity: state.snapshot() });
   assert.deepEqual(result.cognitiveProfile.activeByLayer, { L1: 1, L2: 2, L3: 1, L4: 1, L5: 1 });
-  assert.equal(result.cognitiveProfile.hardenedCount, 3);
-  assert.equal(result.cognitiveProfile.proseOnlyCount, 3);
-  assert.deepEqual(result.cognitiveProfile.churningUnverifiedMemories, ["memory/diary@v3:h3"]);
-  assert.match(core.renderDiagnosticSummary(result), /churning_unverified_memories=1/);
+  assert.equal(result.cognitiveProfile.toolOrchestrationOrSupportedMemoryCount, 3);
+  assert.equal(result.cognitiveProfile.otherComponentCount, 3);
+  assert.deepEqual(result.cognitiveProfile.revisedUnsupportedMemories, ["memory/diary@v3:h3"]);
+  assert.match(core.renderDiagnosticSummary(result), /revised_unsupported_memories=1/);
 });
 
 test("tools/trace_profile.mjs summarizes L1-L5 layer distribution and trace telemetry", () => {
@@ -152,9 +152,9 @@ test("tools/trace_profile.mjs summarizes L1-L5 layer distribution and trace tele
 
   const profile = profileRunDir(root);
   assert.deepEqual(profile.cognitiveProfile.activeByLayer, { L1: 1, L2: 1, L3: 0, L4: 0, L5: 1 });
-  assert.equal(profile.cognitiveProfile.hardenedCount, 2);
-  assert.equal(profile.cognitiveProfile.proseOnlyCount, 1);
-  assert.deepEqual(profile.cognitiveProfile.churningUnverifiedMemories, ["memory/diary@v2:h2"]);
+  assert.equal(profile.cognitiveProfile.toolOrchestrationOrSupportedMemoryCount, 2);
+  assert.equal(profile.cognitiveProfile.otherComponentCount, 1);
+  assert.deepEqual(profile.cognitiveProfile.revisedUnsupportedMemories, ["memory/diary@v2:h2"]);
   assert.equal(profile.telemetry.actions.total, 2);
   assert.equal(profile.telemetry.actions.blocked, 1);
   assert.equal(profile.telemetry.actions.verifyBeforeSubmitBlocks, 1);
@@ -179,7 +179,7 @@ test("renderFocusedDiagnostics appends requested telemetry lenses without hiding
   const rendered = core.renderFocusedDiagnostics(snap, ["cognitiveProfile", "invalid_lens", "stagnation"]);
   assert.match(rendered, /Diagnostics:.*no_progress=1/);
   assert.match(rendered, /Focused diagnostics \(cognitiveProfile,stagnation\):/);
-  assert.match(rendered, /"hardenedCount":1/);
+  assert.match(rendered, /"toolOrchestrationOrSupportedMemoryCount":1/);
   assert.doesNotMatch(rendered, /invalid_lens/);
 });
 
