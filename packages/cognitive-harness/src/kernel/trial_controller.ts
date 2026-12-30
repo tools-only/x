@@ -70,12 +70,18 @@ export type TrialOutcome = {
   invocations?: number;
   /** Successful calls the agent made itself, as opposed to ones a hook or workflow made for it. */
   invocationsManual?: number;
+  /** Successful calls the host made because the component is installed, not because anything chose to call it. */
+  invocationsStanding?: number;
   reads?: number;
   shown?: boolean;
   componentError?: boolean;
   receiptMetrics?: Record<string, number>;
   publicBreakdown?: Record<string, number>;
   noisy?: boolean;
+  duplicate?: boolean;
+  infraError?: boolean;
+  submitted?: boolean;
+  evaluated?: boolean;
 };
 export type TrialState = Ref & {
   status: "trial" | "superseded" | "promoted" | "rolled_back" | "inconclusive";
@@ -399,11 +405,18 @@ export class TrialController {
     const targetTrack = this.resolveActiveTrack(track);
     const active = targetTrack ? this.slots.get(targetTrack) : undefined;
     if (!targetTrack || !active || active.status !== "trial") throw new Error("no active trial");
-    const invalidStreak = outcome.authoritative === false ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
+    // A verdict is a row that actually judged the trialed component's content: authoritative, and
+    // not a duplicate, an infra error, an unsubmitted unit, or one nothing was evaluated for.
+    const isVerdict = outcome.authoritative !== false
+      && outcome.duplicate !== true
+      && outcome.infraError !== true
+      && outcome.submitted !== false
+      && outcome.evaluated !== false;
+    const invalidStreak = !isVerdict ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
     const hasPredicate = Boolean(active.predicate);
     const trial: TrialState = {
       ...active,
-      remaining: active.remaining - ((hasPredicate || this.options.advisoryOnly) && outcome.authoritative === false ? 0 : 1),
+      remaining: active.remaining - ((hasPredicate || this.options.advisoryOnly) && !isVerdict ? 0 : 1),
       invalidStreak,
       deltas: [...active.deltas, outcome],
     };
@@ -457,9 +470,12 @@ export class TrialController {
     // (host_pi hardcodes intervened:false there), so a tool the agent called itself could not be
     // promoted however well it worked. Adoption is now the same notion evaluateSuccessPredicate
     // already uses: the agent's own successful call for an executable carrier, a read for a passive
-    // one. Exposure stays excluded — being shown is not being used (G-ATTR).
+    // one. Exposure stays excluded — being shown is not being used (G-ATTR). An automatic carrier
+    // is never called by the agent, so for it adoption is the standing call the host makes because
+    // the component is installed; a workflow's call to a tool is not standing and does not count.
     const adopted = trial.deltas.some(delta => (delta.interventions ?? 0) > 0
       || (delta.invocationsManual ?? 0) > 0
+      || (delta.invocationsStanding ?? 0) > 0
       || (trial.kind !== "tool" && trial.kind !== "subagent" && trial.kind !== "orchestration" && (delta.reads ?? 0) > 0));
     const verdict: TrialState["status"] | undefined = this.options.advisoryOnly
       ? trial.remaining <= 0 ? "inconclusive" : undefined

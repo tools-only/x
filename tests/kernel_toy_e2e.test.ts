@@ -233,7 +233,7 @@ test("settlement reports exact component facts and excludes review reads and fai
   // excluded, which is what the title is about.
   assert.deepEqual(facts.find(ref => ref.hash === component.hash), {
     kind: "skill", name: "method", version: component.version, hash: component.hash,
-    shown: true, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0,
+    shown: true, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0, invocations_standing: 0,
     interventions: 0, changed_action: false,
   });
   assert.deepEqual(run.close(1), outcome);
@@ -286,12 +286,12 @@ test("settlement attributes repeated-unit component use to the proposal and prec
   // Same staleness: the old interventions: 2 is the merged counter's view of one read plus one call.
   assert.deepEqual(facts.find(ref => ref.name === "method"), {
     kind: "skill", name: "method", version: component.version, hash: component.hash,
-    shown: true, reads: 1, invocations: 1, invocations_manual: 1, invocations_automatic: 0,
+    shown: true, reads: 1, invocations: 1, invocations_manual: 1, invocations_automatic: 0, invocations_standing: 0,
     interventions: 0, changed_action: false,
   });
   assert.deepEqual(facts.find(ref => ref.version === revised.version), {
     kind: "skill", name: "method", version: revised.version, hash: revised.hash,
-    shown: false, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0,
+    shown: false, reads: 1, invocations: 0, invocations_manual: 0, invocations_automatic: 0, invocations_standing: 0,
     interventions: 0, changed_action: false,
   });
 });

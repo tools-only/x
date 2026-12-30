@@ -789,7 +789,7 @@ export function createSelfEvolutionSystem(options: {
       // Carries componentAttribution's manual/automatic split (G-ATTR): the verdict path used to see
       // only a merged `invocations` plus an `interventions` counter with no producer on the manual
       // path, so an agent's own successful call could not reach a promotion decision at all.
-      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; invocations_manual: number; invocations_automatic: number; interventions: number; changed_action: boolean; trial_invocations?: number }>();
+      const components = new Map<string, { kind: Component["kind"]; name: string; version: number; hash: string; shown: boolean; reads: number; invocations: number; invocations_manual: number; invocations_automatic: number; invocations_standing: number; interventions: number; changed_action: boolean; trial_invocations?: number }>();
       const proposalRequestId = outcome.domainFacts?.proposalRequestId;
       const precheckRequestId = outcome.domainFacts?.precheckRequestId;
       const sourceEvents = log.list().filter(event => event.actor !== "review" && (
@@ -835,7 +835,7 @@ export function createSelfEvolutionSystem(options: {
         // Only the publisher's own call is reclassified. Exposure, reads and receipts in that unit
         // are ordinary evidence and keep their existing treatment.
         const preActivation = Boolean(activation && event.seq < activation.seq) || publisherTrialCall;
-        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, invocations_manual: 0, invocations_automatic: 0, interventions: 0, changed_action: false };
+        const facts = components.get(key) ?? { kind: ref.kind, name: ref.name, version: ref.version, hash: ref.hash, shown: false, reads: 0, invocations: 0, invocations_manual: 0, invocations_automatic: 0, invocations_standing: 0, interventions: 0, changed_action: false };
         if (preActivation) {
           if (event.kind === "bound_use" && event.payload.ok === true) {
             facts.trial_invocations = (facts.trial_invocations ?? 0) + 1;
@@ -851,6 +851,10 @@ export function createSelfEvolutionSystem(options: {
           // counts as the agent's own call.
           if (automaticUse(event.payload) || event.payload.invocation_mode === "automatic") facts.invocations_automatic++;
           else facts.invocations_manual++;
+          // A standing call is one the host made because the component is installed, with no
+          // per-call decision by the agent or by another component. A workflow calling a tool is
+          // automatic but not standing: the credit there belongs to the workflow.
+          if (event.payload.standing === true) facts.invocations_standing++;
         }
         if ((event.kind === "bound_use" && event.payload.ok === true && (event.payload.intervened === true || event.payload.action_producing === true))
             || (event.kind === "receipt" && (event.payload.intervened === true || event.payload.intervention === true || event.payload.changed_action === true))) {
@@ -867,6 +871,7 @@ export function createSelfEvolutionSystem(options: {
         const interventions = trialFacts?.interventions ?? 0;
         const invocations = trialFacts?.invocations ?? 0;
         const invocationsManual = trialFacts?.invocations_manual ?? 0;
+        const invocationsStanding = trialFacts?.invocations_standing ?? 0;
         const reads = trialFacts?.reads ?? 0;
         const shown = trialFacts?.shown ?? false;
         const componentError = log.list().some(event =>
@@ -878,10 +883,14 @@ export function createSelfEvolutionSystem(options: {
           && (event.payload.component as Component | undefined)?.version === activeTrial.version);
         return { unitId: outcome.unitId, valid: outcome.valid, failures: outcome.failures,
           score: outcome.score, authoritative: outcome.provenance === "evaluator", interventions,
-          invocations, invocationsManual, reads, shown,
+          invocations, invocationsManual, invocationsStanding, reads, shown,
           ...(outcome.receiptMetrics ? { receiptMetrics: outcome.receiptMetrics } : {}),
           ...(outcome.publicBreakdown ? { publicBreakdown: outcome.publicBreakdown } : {}),
           ...(outcome.noisy === true ? { noisy: true } : {}),
+          ...(outcome.duplicate === true ? { duplicate: true } : {}),
+          ...(outcome.infraError === true ? { infraError: true } : {}),
+          ...(outcome.submitted !== undefined ? { submitted: outcome.submitted } : {}),
+          ...(outcome.evaluated !== undefined ? { evaluated: outcome.evaluated } : {}),
           ...(componentError ? { componentError: true } : {}) };
       });
       for (const trial of settledTrials) {

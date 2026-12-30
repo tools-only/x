@@ -2114,15 +2114,18 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           && (output.progress === undefined || typeof output.progress === "number" && Number.isFinite(output.progress))
           && (output.violations === undefined || Array.isArray(output.violations) && output.violations.every((value: unknown) => typeof value === "string")));
       const error = valid ? "" : String(roleResult.error ?? `invalid ${role} result`);
-      const checkerIntervened = !wantSensor && Boolean(valid && (output.done === true || (Array.isArray(output.violations) && output.violations.length > 0)));
-      components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), action_producing: checkerIntervened, witness: error });
+      // Nothing reads `done` or `violations` and the submission proceeds either way, so a checker's
+      // verdict is an observation, not a block or a rewrite of the action.
+      const checkerReported = !wantSensor && Boolean(valid && (output.done === true || (Array.isArray(output.violations) && output.violations.length > 0)));
+      components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), action_producing: false, witness: error });
       // Automatic role runs happen on the input/receipt sync itself, so this records against
       // the live unitId and actor "task"; no separate event payload fold is needed.
       recordBoundUse(item, Boolean(valid), {
         via: role,
         automatic: true,
-        intervened: checkerIntervened,
-        ...(checkerIntervened ? { action_producing: true } : {}),
+        standing: true,
+        intervened: false,
+        ...(checkerReported ? { observed: true } : {}),
         ...(valid ? {} : { error: error.slice(0, 300) }),
       });
       if (!valid && item.status === "probation") components.markStatus("tool", item.name, "semantic_suspect");
@@ -7160,7 +7163,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ? `preflight_error (candidate not evaluated; revise or retire preflight ${guard.name}): ${String(guardResult.error).slice(0, 300)}`
           : String(output?.reason ?? output?.error ?? "preflight rejected");
         system.append([{ unitId: system.continuity.snapshot().unitId, actor: "system", kind: "bound_use",
-          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, trigger: "automatic", invoked: true, invocation_mode: "automatic", intervened: !valid, action_producing: !valid, output, error: guardResult.error } },
+          payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, standing: true, trigger: "automatic", invoked: true, invocation_mode: "automatic", intervened: !valid, action_producing: !valid, output, error: guardResult.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
         components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, action_producing: !valid, witness: guardFailure });
         if (!valid) return result(guardFailure, true);
