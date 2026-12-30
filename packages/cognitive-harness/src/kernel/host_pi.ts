@@ -969,7 +969,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   let activeAdaptTurn: AdaptActiveTurn | undefined;
   const isAdaptActive = () => Boolean(evolutionController || activeAdaptTurn);
-  const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect", "python_probe"]);
+  const ADAPT_ONLY_TOOLS = new Set(["finish_evolution", "read_process_evidence", "python_inspect"]);
   const ADAPT_BLOCKED_TASK_TOOLS = () => new Set(["write", "edit", options.submission.name, earlyStopTool, "request_evolution", "bash", "powershell", "codemode", "start_job", "wait_job", "get_job", "cancel_job"]);
   const ADAPT_ALLOWED_TOOLS = new Set([
     "read", "grep", "find", "ls", "read_component", "search_components", "reflect_component",
@@ -1009,7 +1009,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         python: workspacePolicy.pythonCommand,
         env: {
           ...process.env,
-          HARNESS_ACTOR: "adapt",
+          HARNESS_ACTOR: isAdaptActive() ? "adapt" : "task",
           HARNESS_CACHE_DIR: harnessCacheDir,
           HARNESS_CACHE_EVENT_LOG: cacheEventLogPath,
           HARNESS_TASK_STATE_FILE: taskStatePath,
@@ -1033,11 +1033,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
       }
       ingestCacheEvents();
+      const probeActor = isAdaptActive() ? "adapt" : "task";
       if (tampered) {
-        recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt, target_tampered: true });
+        recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt, target_tampered: true });
         return result("python_probe is read-only and modified a protected target file; changes were reverted", true);
       }
-      recordProcess({ type: "probe", actor: "adapt", tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt });
+      recordProcess({ type: "probe", actor: probeActor, tool: "python_probe", probe_ref: probeRef, exit_code: out.exit_code, timed_out: out.timed_out, elapsed_ms: Date.now() - startedAt });
       return result({ probe_ref: probeRef, stdout: out.stdout, stderr: out.stderr, exit_code: out.exit_code, timed_out: out.timed_out },
         out.timed_out || out.exit_code !== 0);
     } catch (error) {
@@ -5839,12 +5840,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         description: `Run a bounded Python verification/consolidation probe (<= 60s, target files read-only) in a real subprocess to verify candidate L1 tool logic, run cross-unit diagnostics/benchmarks, or persist reusable structured diagnostics into .harness_cache/ via harness_ctx.cache_put(ns, key, value, meta={"summary": ...}). Do not modify target files or hardcode instance-specific lookup solutions.${workspacePolicy.runtimeEnvHint ? ` ${workspacePolicy.runtimeEnvHint}` : ""}`,
         parameters: Type.Object({ code: Type.String() }),
         execute: async (_id: string, args: Record<string, any>) => {
-          if (!isAdaptActive()) {
-            return result("python_probe is only valid during an active ADAPT review", true);
-          }
           // `sequence` is not bound in this scope, so the fallback threw a ReferenceError whenever
           // evolutionController was set without activeAdaptTurn — the non-native ADAPT path, on which
           // this tool is the only probe available (it registers only when the Python kernel is off).
+          // TASK calls it outside any ADAPT turn, so both branches of the fallback are live.
           return runAdaptPythonProbe(activeAdaptTurn?.boundary.sequence ?? syncedSequence, args?.code);
         },
       });

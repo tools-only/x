@@ -746,7 +746,7 @@ test("Compact unified dossier protects l4_and_continuity, bounds parentSelection
   assert.equal(parsed.control_surface?.valid_domains?.parentSelection_more_hashes, 21);
 });
 
-test("native_turn ADAPT activates python_probe during review, strips it on end, and writes adapt-requests.jsonl audit", async () => {
+test("native_turn ADAPT activates python_probe during review, its handler also runs outside ADAPT, and adapt-requests.jsonl is audited", async () => {
   const root = mkdtempSync(join(tmpdir(), "host-native-probe-audit-"));
   const wsDir = join(root, "ws");
   mkdirSync(wsDir, { recursive: true });
@@ -785,8 +785,9 @@ test("native_turn ADAPT activates python_probe during review, strips it on end, 
   });
   try {
     assert.ok(tools.has("python_probe"));
-    const blockedOutside = await tools.get("python_probe").execute("p0", { code: "print(1)" });
-    assert.equal(blockedOutside.isError, true);
+    const calledOutsideAdapt = await tools.get("python_probe").execute("p0", { code: "print(1)" });
+    assert.equal(calledOutsideAdapt.isError, false, JSON.stringify(calledOutsideAdapt));
+    assert.match(calledOutsideAdapt.content[0].text, /"stdout":"1\\r?\\n"/);
 
     appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "q1" } }) + "\n");
     await commands.get("_cognitive_sync").handler("1");
@@ -811,7 +812,6 @@ test("native_turn ADAPT activates python_probe during review, strips it on end, 
     assert.ok(req.evolution_policy && req.evolution_policy.mode === "normal");
 
     await commands.get("_cognitive_adapt_end").handler(JSON.stringify({}));
-    assert.equal(activeTools.includes("python_probe"), false, "python_probe must be stripped after ADAPT ends");
   } finally { hooks.get("session_shutdown")?.(); }
 });
 

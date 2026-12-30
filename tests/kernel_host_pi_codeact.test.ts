@@ -5161,3 +5161,193 @@ test("component module state survives cells until the mirrored set changes", asy
     assert.equal((await host.cell(call)).text, "1");
   } finally { host.close(); }
 });
+
+function makeAdaptCapableHost(root: string, workspaceRoot: string, extraWorkspacePolicy: Record<string, unknown> = {}) {
+  const tools = new Map<string, any>();
+  const hooks = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let activeTools: string[] = [];
+  const pi: any = {
+    registerTool: (tool: any) => { tools.set(tool.name, tool); activeTools.push(tool.name); },
+    on: (name: string, fn: any) => hooks.set(name, fn),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => { activeTools = [...next]; },
+  };
+  installPiHost(pi, {
+    root,
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: 1, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId: 1, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: (raw.receipt ?? raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId: 1, valid: (raw.receipt ?? raw).status === "executed", done: false, failures: 0, provenance: "evaluator", summary: "settled" }),
+    },
+    reviewPrompt: "ADAPT review",
+    prime: [true, true, true, true],
+    evolutionEnabled: true,
+    submission: { name: "submit_candidate", detailsKey: "candidate" },
+    queryMarker: "## Current task query",
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false, ...extraWorkspacePolicy },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], milestoneEveryN: 1, maxRounds: 2 },
+  });
+  return {
+    tools, hooks, commands,
+    getActive: () => [...activeTools],
+    setActive: (next: string[]) => { activeTools = [...next]; },
+  };
+}
+
+// python_inspect does not register when the kernel is off, so the list is seeded by hand to give
+// every strip assertion a name that would survive if nothing removed it.
+const SEEDED_ACTIVE_TOOLS = ["read", "bash", "write", "submit_candidate", "python_probe", "finish_evolution", "read_process_evidence", "python_inspect"];
+
+test("session_start keeps python_probe in the TASK active list and still strips the ADAPT-only tools", () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-task-active-strip-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { hooks, getActive, setActive } = makeAdaptCapableHost(root, workspaceRoot);
+  try {
+    setActive(SEEDED_ACTIVE_TOOLS);
+    hooks.get("session_start")();
+    const active = getActive();
+    assert.ok(active.includes("python_probe"), "TASK must still be offered python_probe after session_start");
+    for (const name of ["finish_evolution", "read_process_evidence", "python_inspect"]) {
+      assert.equal(active.includes(name), false, `${name} must stay ADAPT-only`);
+    }
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("an ADAPT round trip restores python_probe to the TASK active list but not the ADAPT-only tools", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-adapt-roundtrip-active-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands, getActive, setActive } = makeAdaptCapableHost(root, workspaceRoot);
+  try {
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+
+    // Seeded without firing session_start, so the restore filter alone has to remove the ADAPT-only names.
+    setActive(SEEDED_ACTIVE_TOOLS);
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    assert.equal(JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8")).ok, true);
+    assert.equal(getActive().includes("write"), false, "the list must actually be narrowed for ADAPT");
+
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({}));
+    assert.equal(JSON.parse(readFileSync(join(root, "adapt-ack.json"), "utf8")).ok, true);
+    const active = getActive();
+    assert.ok(active.includes("write"), "the TASK list must have been restored");
+    assert.ok(active.includes("python_probe"), "TASK must still be offered python_probe after ADAPT ends");
+    for (const name of ["finish_evolution", "read_process_evidence", "python_inspect"]) {
+      assert.equal(active.includes(name), false, `${name} must not be restored to TASK`);
+    }
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("TASK can call python_probe when enablePythonTool=false and harness_ctx reads real, just-written task facts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-task-probe-facts-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeAdaptCapableHost(root, workspaceRoot);
+  try {
+    assert.ok(tools.has("python_probe"), "python_probe must be registered for the TASK-visible tool array when enablePythonTool=false");
+    assert.equal(tools.has("python"), false, "the persistent python tool must not register alongside python_probe");
+
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const setHyp = await tools.get("update_task_state").execute("u1", { hypothesis: "probe reads real task facts" });
+    assert.equal(Boolean(setHyp.isError), false, JSON.stringify(setHyp));
+    assert.deepEqual(setHyp.content ? JSON.parse(setHyp.content[0].text).accepted_fields : undefined, ["hypothesis"]);
+
+    const ctxSrcDir = join(process.cwd(), "packages", "cognitive-harness", "src");
+    const probeRes = await tools.get("python_probe").execute("p1", {
+      code: [
+        "import sys",
+        `sys.path.insert(0, ${JSON.stringify(ctxSrcDir)})`,
+        "import harness_ctx as ctx",
+        "print(ctx.task_state()['task']['hypothesis'])",
+      ].join("\n"),
+    });
+    assert.equal(Boolean(probeRes.isError), false, JSON.stringify(probeRes));
+    const payload = JSON.parse(probeRes.content[0].text);
+    assert.match(payload.stdout, /probe reads real task facts/,
+      "python_probe must read the task state TASK itself just wrote via update_task_state, not a canned value");
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("finish_evolution remains refused for TASK when enablePythonTool=false", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-task-finish-refused-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks } = makeAdaptCapableHost(root, workspaceRoot);
+  try {
+    assert.ok(tools.has("finish_evolution"));
+    const res = await tools.get("finish_evolution").execute("f1", { decision: "no_change", note: "x" });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /only valid during an active ADAPT review/);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("python_probe protected-target rollback works when TASK is the caller, not only ADAPT", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-task-probe-rollback-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const targetFile = join(workspaceRoot, "solver.py");
+  writeFileSync(targetFile, "def solve(): return 1\n", "utf8");
+  const { tools, hooks } = makeAdaptCapableHost(root, workspaceRoot, { protectedTargetFiles: [targetFile] });
+  try {
+    const tamper = await tools.get("python_probe").execute("p1", {
+      code: `open(${JSON.stringify(targetFile)}, 'w').write('TAMPERED')`,
+    });
+    assert.equal(tamper.isError, true);
+    assert.match(tamper.content[0].text, /reverted/i);
+    assert.equal(readFileSync(targetFile, "utf8"), "def solve(): return 1\n");
+
+    const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line));
+    const probeEv = proc.find(entry => entry.type === "probe" && entry.tool === "python_probe");
+    assert.ok(probeEv, "the probe call must be recorded in process evidence");
+    assert.equal(probeEv.actor, "task", "a TASK-initiated probe must be recorded as actor=task, not mislabeled adapt");
+    assert.equal(probeEv.target_tampered, true);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("ADAPT review still refuses the tools TASK alone may use after python_probe is lifted for TASK", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-adapt-still-blocked-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks, commands } = makeAdaptCapableHost(root, workspaceRoot);
+  try {
+    writeInput(root, 1, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler("1");
+    const sub = await tools.get("submit_candidate").execute("s1", { action: { x: 1 } });
+    writeReceipt(root, 2, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler("2");
+
+    await commands.get("_cognitive_adapt_begin").handler("2");
+    const blockedWrite = await hooks.get("tool_call")({ toolName: "write", input: { path: "x.py", content: "y" } });
+    assert.equal(blockedWrite?.block, true, "write must stay refused for ADAPT");
+    assert.match(blockedWrite.reason, /ADAPT review is a bounded read\/reflect pass/);
+    const blockedBash = await hooks.get("tool_call")({ toolName: "bash", input: { command: "echo hi" } });
+    assert.equal(blockedBash?.block, true, "bash must stay refused for ADAPT");
+    const allowedProbe = await hooks.get("tool_call")({ toolName: "python_probe", input: { code: "print(1)" } });
+    assert.equal(allowedProbe, undefined, "python_probe itself must remain usable by ADAPT during its own review");
+    await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "done" }));
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("enablePythonTool=true keeps the persistent python tool and python_probe stays absent (mutually exclusive)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-kernel-mode-exclusive-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks } = makeHost({
+    root, workspaceRoot, evolutionEnabled: true,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true },
+  });
+  try {
+    assert.ok(tools.has("python"), "the persistent python tool must register when enablePythonTool=true");
+    assert.equal(tools.has("python_probe"), false, "python_probe must not register when the kernel is enabled");
+  } finally { hooks.get("session_shutdown")?.(); }
+});
