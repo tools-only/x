@@ -94,7 +94,14 @@ test("Phase 2: failed_unit_tokens tracks failed unit execution cost objectively 
   assert.equal(econ.ledger.total_tokens, 1200);
 });
 
-test("Phase 2: host_pi starterPack=false suppresses Decision Brief and adaptHandoff, and component_injection sets intervention=false", async () => {
+// The assertion below was "starterPack=false must suppress adaptHandoff prose" and is now its
+// opposite. Justification is not the new code: the handoff carries only the review's own note and the
+// list of what the review itself changed — nothing a human authored — so it belongs to the objective
+// layer, while the Decision Brief message (guidance) stays gated. Gating the handoff left a review's
+// conclusions with no delivery channel on exactly the arms the experiment compares, so the only
+// review output that could reach the task was a component (V-1, the mechanical half of failure mode
+// B). Decided by the user as G-V1 option (a). Prior arm data is not comparable on this dimension.
+test("Phase 2: host_pi starterPack=false delivers the ADAPT handoff but still suppresses the Decision Brief, and component_injection sets intervention=false", async () => {
   const root = mkdtempSync(join(tmpdir(), "phase2-starter-pack-"));
   const tools = new Map<string, any>();
   const hooks = new Map<string, any>();
@@ -122,11 +129,15 @@ test("Phase 2: host_pi starterPack=false suppresses Decision Brief and adaptHand
   await tools.get("reflect_component").execute("pub-p", {
     op: "define", kind: "prompt", name: "brief_rule", summary: "standing prompt", body: "Always check bounds.",
   });
+  // The former assertion was vacuous as written: with no review on record the handoff is empty
+  // whatever the gate says. Seeding one is what makes the two layers separable here.
+  writeFileSync(join(root, "evolution-latest.json"), JSON.stringify({ sequence: 1, decision: "no_change", note: "Bounds are the bottleneck" }));
   appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 1, type: "input", task: { prompt: "go", iteration: 1 } }) + "\n");
   await commands.get("_cognitive_sync").handler("1");
   const started = await hooks.get("before_agent_start")({ systemPrompt: "BASE" });
-  assert.equal(started.message, undefined, "starterPack=false must suppress Decision Brief message");
-  assert.ok(!String(started.systemPrompt).includes("Latest ADAPT handoff"), "starterPack=false must suppress adaptHandoff prose");
+  assert.equal(started.message, undefined, "starterPack=false must still suppress the Decision Brief message");
+  assert.ok(String(started.systemPrompt).includes("Latest ADAPT handoff (event 1): note=Bounds are the bottleneck"),
+    `starterPack=false must still deliver the review's own conclusions:\n${String(started.systemPrompt).slice(-600)}`);
 
   const proc = readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const inj = proc.find(e => e.type === "component_injection" && e.name === "brief_rule");
@@ -270,7 +281,11 @@ test("Phase 2 default path: installPiHost and FrontierPiAdapter default to pure_
   assert.match(tools.get("reflect_component").description, /\/\/ workflow-ts-v1/);
   assert.match(tools.get("reflect_component").description, /beforeSubmit\(candidate, ctx\)/);
   const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
-  assert.doesNotMatch(prompt, /Latest ADAPT handoff/, "default installPiHost must keep starterPack=false");
+  // Was "default installPiHost must keep starterPack=false", witnessed through the handoff. The
+  // handoff is no longer gated on starter_pack (G-V1), so the gate is witnessed through the guidance
+  // layer instead; this host has no review on record, so the handoff would be empty regardless and
+  // asserting on it proves nothing either way.
+  assert.equal(tools.has("orient_next_step"), false, "default installPiHost must keep starterPack=false");
   assert.match(prompt, /\[Self-View\]/);
   assert.match(prompt, /mounted_components=0/);
   assert.match(prompt, /reflect_component/);

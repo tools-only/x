@@ -6419,7 +6419,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (role && change.kind !== "tool") parts.push(`role=${role}`);
       return `${change.kind}/${change.name}@v${change.version}[${parts.join(", ")}]${change.retired ? "(retired)" : ""}${change.summary ? `: ${change.summary}` : ""}`;
     };
-    const adaptHandoff = starterPackEnabled && latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
+    // The handoff carries nothing a human authored: it is the review's own note and the list of what
+    // the review itself changed. Gating it on starter_pack meant a review's conclusions had no way to
+    // reach the task on exactly the arms the experiment compares, so the only review output with a
+    // delivery channel was a component — which is the mechanical half of failure mode B (V-1). The
+    // guidance layer (orient triggers, recommended components, the Decision Brief message) stays gated.
+    const adaptHandoff = latestAdapt && (adaptChanges.length > 0 || (latestAdapt.mutations?.length ?? 0) > 0 || Boolean(latestAdapt.note?.trim()))
       ? `Latest ADAPT handoff (event ${latestAdapt.sequence ?? "?"}): ${[
         latestAdapt.note ? `note=${latestAdapt.note.slice(0, 240)}` : "",
         ...adaptChanges.map(handoffChangeLabel),

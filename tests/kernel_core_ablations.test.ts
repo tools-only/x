@@ -552,8 +552,16 @@ test("CLBench defaults to pure_meta neutral path when CLBENCH_ABLATION_ARM is un
         const sync = JSON.parse(readFileSync(join(root, "sync-1.json"), "utf8"));
         assert.equal(sync.adapt_due, false, `unexpected heuristic adapt_due for arm=${String(armEnv)}`);
         assert.equal(existsSync(join(root, "evolution-policy-state.json")), false, "default/pure_meta must not enable MWLE");
-        const prompt = (await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {})).systemPrompt;
-        assert.doesNotMatch(prompt, /Latest ADAPT handoff/, "default/pure_meta must not inject Starter Pack handoff");
+        const started = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {});
+        assert.match(started.systemPrompt, /^BASE/);
+        // Was asserted through the ADAPT handoff, which no longer belongs to the Starter Pack: it
+        // carries only the review's own note and changes, so gating it denied these very arms any
+        // channel for a review's conclusions (G-V1). The Starter Pack proper is witnessed by the
+        // guidance layer, which is what "pure_meta hygiene" is about in the first place. The brief is
+        // delivered as a message rather than prompt text, so it is checked there and not by a
+        // substring of systemPrompt, which would hold whatever the gate did.
+        assert.equal(started.message, undefined, "default/pure_meta must not deliver the Starter Pack decision brief");
+        assert.equal(tools.has("orient_next_step"), false, "default/pure_meta must not register the Starter Pack orientation tool");
       } finally {
         hooks.get("session_shutdown")?.();
       }
