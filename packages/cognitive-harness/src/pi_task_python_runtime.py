@@ -16,11 +16,16 @@ GUEST_FLAGS = ["-I", "-B", "-X", "utf8"]
 # This wrapper is evaluated by the guest subprocess, never by the host interpreter.
 # Capturing the last expression is the tool's return convention, not a dialect.
 GUEST = r'''
-import ast, contextlib, json, sys
+import ast, contextlib, json, os, sys
 
 class DiscardText:
     def write(self, text): return len(text)
     def flush(self): pass
+
+tools_dir = os.environ.get("HARNESS_TOOLS_DIR")
+# Append, never prepend: a component named like a stdlib module must not shadow it.
+if tools_dir and os.path.isdir(tools_dir) and tools_dir not in sys.path:
+    sys.path.append(tools_dir)
 
 request = json.loads(sys.stdin.buffer.read())
 namespace = {"input": request["input"], "__name__": "__main__"}

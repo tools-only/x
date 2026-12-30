@@ -67,6 +67,15 @@ export type LineageEntry = {
   note?: string;
   updated_at: string;
 };
+export type CompositionCaller = { kind: Kind; name: string; version: number; fn?: string } | { kind: "external"; name: null; version: null; fn?: never };
+export type CompositionEdge = {
+  caller: CompositionCaller;
+  callee: { kind: Kind; name: string; version: number; fn?: string };
+  ok: boolean;
+  count: number;
+  first_at: string;
+  last_at: string;
+};
 export type GuardComplianceBucket = { blocked: number; overridden: number; override_progress: number; override_negative: number };
 export type ComponentStats = {
   defined_level: number; updated_level: number; defined_step: number; updated_step: number;
@@ -205,6 +214,7 @@ export class LayeredComponents {
   private heads = new Map<string, number>();
   private metrics = new Map<string, ComponentStats>();
   private lineage: LineageEntry[] = [];
+  private edges: CompositionEdge[] = [];
   private refinementSeq = 0;
   private readonly limits: Partial<Record<Kind, number | null>>;
   constructor(readonly root: string, options: LayeredComponentsOptions = {}) {
@@ -219,6 +229,13 @@ export class LayeredComponents {
       try {
         const loaded = JSON.parse(readFileSync(lineagePath, "utf8"));
         if (Array.isArray(loaded)) this.lineage = loaded;
+      } catch {}
+    }
+    const edgesPath = join(root, "composition_edges.json");
+    if (existsSync(edgesPath)) {
+      try {
+        const loaded = JSON.parse(readFileSync(edgesPath, "utf8"));
+        if (Array.isArray(loaded)) this.edges = loaded;
       } catch {}
     }
     if (existsSync(this.refinementPath()))
@@ -241,6 +258,7 @@ export class LayeredComponents {
       this.heads = staged.heads;
       this.metrics = staged.metrics;
       this.lineage = staged.lineage;
+      this.edges = staged.edges;
       this.refinementSeq = staged.refinementSeq;
       rmSync(backup, { recursive: true, force: true });
       return result;
@@ -257,6 +275,24 @@ export class LayeredComponents {
     const file = join(this.root, "lineage.json"), temp = `${file}.tmp`;
     writeFileSync(temp, JSON.stringify(this.lineage), "utf8");
     renameSync(temp, file);
+  }
+  private saveEdges() {
+    const file = join(this.root, "composition_edges.json"), temp = `${file}.tmp`;
+    writeFileSync(temp, JSON.stringify(this.edges), "utf8");
+    renameSync(temp, file);
+  }
+  recordCompositionEdge(caller: CompositionCaller, callee: CompositionEdge["callee"], ok: boolean): CompositionEdge {
+    const same = (a: CompositionCaller, b: CompositionCaller) => a.kind === b.kind && a.name === b.name && a.version === b.version && a.fn === b.fn;
+    const at = nowIso();
+    let edge = this.edges.find(item => item.ok === ok && same(item.caller, caller) && same(item.callee, callee));
+    if (!edge) this.edges.push(edge = { caller, callee, ok, count: 0, first_at: at, last_at: at });
+    edge.count += 1;
+    edge.last_at = at;
+    this.saveEdges();
+    return structuredClone(edge);
+  }
+  compositionEdges(name?: string): CompositionEdge[] {
+    return structuredClone(this.edges.filter(edge => !name || edge.caller.name === name || edge.callee.name === name));
   }
   recordLineage(entry: Omit<LineageEntry, "updated_at">): LineageEntry {
     const full: LineageEntry = { ...entry, updated_at: nowIso() };

@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, delimiter, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
-import { LayeredComponents, normalizeComponentName, type Component, type Kind } from "../arc_layered_components.ts";
+import { LayeredComponents, normalizeComponentName, type Component, type CompositionCaller, type Kind } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { normalizeSuccessPredicate, type SuccessPredicate } from "./trial_controller.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
@@ -682,10 +682,32 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const defaultLogLit = exportToolUseLogPath ? JSON.stringify(exportToolUseLogPath) : "None";
     const nameLit = JSON.stringify(safeName);
     const hashLit = JSON.stringify(hash);
+    // The nearest frame belonging to a component names the caller. A module still running its own body has no
+    // marker yet, so it is identified by the stamp line of its exported file.
+    const callerProbe = [
+      "import os as _ht_os, sys as _ht_sys",
+      `__harness_component__ = {"name": ${nameLit}, "version": ${version}, "hash": ${hashLit}}`,
+      "def _ht_caller():",
+      "    frame = _ht_sys._getframe(2)",
+      "    while frame is not None:",
+      "        found = frame.f_globals.get(\"__harness_component__\")",
+      "        if found is not None:",
+      // A copy: `found` is the module's own marker, shared by every function in it.
+      "            return dict(found, fn=frame.f_code.co_name)",
+      "        path = frame.f_globals.get(\"__file__\")",
+      "        if path and _ht_os.path.dirname(_ht_os.path.abspath(path)) == _ht_os.path.dirname(_ht_os.path.abspath(__file__)):",
+      "            with open(path, encoding=\"utf-8\") as fh:",
+      "                stamp = fh.readline()[2:].strip().partition(\":\")",
+      "            if stamp[0].isdigit():",
+      "                return {\"name\": _ht_os.path.basename(path)[:-3], \"version\": int(stamp[0]), \"hash\": stamp[2], \"fn\": frame.f_code.co_name}",
+      "        frame = frame.f_back",
+      "    return None",
+    ];
     if (role === "library") {
       return [
         "",
         "# -- harness_tools library import telemetry (fail-open) --",
+        ...callerProbe,
         "import functools as _ht_ft, json as _ht_json, os as _ht_os, time as _ht_time",
         "def _ht_wrap_lib(_ht_fn, _ht_fn_name):",
         "    @_ht_ft.wraps(_ht_fn)",
@@ -717,6 +739,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         "                    }",
         "                    if _ht_err is not None:",
         "                        _ht_rec[\"error\"] = _ht_err",
+        "                    try:",
+        "                        _ht_rec[\"caller\"] = _ht_caller()",
+        "                    except Exception:",
+        "                        pass",
         "                    with open(_ht_log, \"a\", encoding=\"utf-8\") as _ht_fh:",
         "                        _ht_fh.write(_ht_json.dumps(_ht_rec, ensure_ascii=True) + \"\\n\")",
         "            except Exception:",
@@ -733,6 +759,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     return [
       "",
       "# -- harness_tools import telemetry (fail-open) --",
+      ...callerProbe,
       `if callable(globals().get(${nameLit})):`,
       "    import functools as _ht_ft, json as _ht_json, os as _ht_os, time as _ht_time",
       `    _ht_orig_${safeName} = globals()[${nameLit}]`,
@@ -758,18 +785,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       `                        "tool": ${nameLit},`,
       `                        "version": ${version},`,
       `                        "hash": ${hashLit},`,
+      `                        "fn": ${nameLit},`,
       `                        "ok": _ht_ok,`,
       `                        "elapsed_ms": int((_ht_time.monotonic() - _ht_t0) * 1000),`,
       `                        "ts": int(_ht_time.time() * 1000),`,
       "                    }",
       "                    if _ht_err is not None:",
       `                        _ht_rec["error"] = _ht_err`,
+      "                    try:",
+      `                        _ht_rec["caller"] = _ht_caller()`,
+      "                    except Exception:",
+      "                        pass",
       `                    with open(_ht_log, "a", encoding="utf-8") as _ht_fh:`,
       `                        _ht_fh.write(_ht_json.dumps(_ht_rec, ensure_ascii=True) + "\\n")`,
       "            except Exception:",
       "                pass",
       "",
     ].join("\n");
+  };
+  // Bytecode is validated by source (mtime, size), which two revisions of a component can share.
+  const clearExportBytecode = (dir: string) => {
+    try { rmSync(resolve(dir, "__pycache__"), { recursive: true, force: true }); } catch { /* best effort */ }
   };
   const syncExportTools = () => {
     if (!exportToolsDir) return;
@@ -784,13 +820,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const filePath = resolve(exportToolsDir, fileName);
         const body = item.body;
         const stamp = `${item.version}:${item.hash}`;
+        const footer = buildExportWrapperFooter(safeName, Number(item.version), String(item.hash ?? ""), roleOf(item));
+        // Compare whole contents: a mirror left by an older wrapper has the same stamp but reports no caller.
+        const content = `# ${stamp}\n${body}\n${footer}`;
         let changed = true;
-        try { changed = !existsSync(filePath) || !readFileSync(filePath, "utf8").startsWith(`# ${stamp}\n`); } catch { changed = true; }
+        try { changed = !existsSync(filePath) || readFileSync(filePath, "utf8") !== content; } catch { changed = true; }
         if (changed) {
           if (existsSync(filePath)) { try { chmodSync(filePath, 0o644); } catch { /* ignore */ } }
-          const footer = buildExportWrapperFooter(safeName, Number(item.version), String(item.hash ?? ""), roleOf(item));
-          writeFileSync(filePath, `# ${stamp}\n${body}\n${footer}`, "utf8");
+          writeFileSync(filePath, content, "utf8");
           try { chmodSync(filePath, 0o444); } catch { /* best effort on platforms without chmod */ }
+          clearExportBytecode(exportToolsDir);
         }
       }
       const initPath = resolve(exportToolsDir, "__init__.py");
@@ -799,6 +838,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (existsSync(initPath)) try { chmodSync(initPath, 0o644); } catch { /* ignore */ }
         writeFileSync(initPath, initContent, "utf8");
         try { chmodSync(initPath, 0o444); } catch { /* best effort on platforms without chmod */ }
+        clearExportBytecode(exportToolsDir);
       }
       const ctxSourcePath = fileURLToPath(new URL("../harness_ctx.py", import.meta.url));
       if (existsSync(ctxSourcePath)) {
@@ -808,11 +848,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           if (existsSync(ctxTargetPath)) try { chmodSync(ctxTargetPath, 0o644); } catch { /* ignore */ }
           writeFileSync(ctxTargetPath, ctxBody, "utf8");
           try { chmodSync(ctxTargetPath, 0o444); } catch { /* best effort */ }
+          clearExportBytecode(exportToolsDir);
         }
       }
       for (const entry of readdirSync(exportToolsDir)) {
         if (entry === "__init__.py" || entry === "harness_ctx.py" || !entry.endsWith(".py") || names.has(entry)) continue;
         try { unlinkSync(resolve(exportToolsDir, entry)); } catch { /* best effort */ }
+        clearExportBytecode(exportToolsDir);
+      }
+      // A file rather than an env var: the live kernel's environment is fixed when it spawns.
+      // Written last, so the kernel never acts on a half-written mirror.
+      const generationPath = resolve(exportToolsDir, ".mirror_generation");
+      const generation = createHash("sha256")
+        .update(JSON.stringify(activeTools.map(item => ["tool", item.name, item.version, item.hash]).sort()))
+        .digest("hex").slice(0, 16);
+      if (!existsSync(generationPath) || readFileSync(generationPath, "utf8") !== generation) {
+        writeFileSync(generationPath, generation, "utf8");
       }
     } catch (error) { // export mirror is best-effort; never break publication
       try { recordProcess({ type: "export_tools_error", component: "harness_tools", error: String(error) }); } catch { /* evidence is best-effort too */ }
@@ -823,6 +874,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!existingPyPath.includes(exportToolsDir)) {
       process.env.PYTHONPATH = [exportToolsDir, ...existingPyPath].join(delimiter);
     }
+    // The Python guests run with -I, which ignores PYTHONPATH.
+    process.env.HARNESS_TOOLS_DIR = exportToolsDir;
     if (exportToolUseLogPath) process.env.HARNESS_TOOL_USE_LOG = exportToolUseLogPath;
   }
   if (workspacePolicy?.workspaceRoot) process.env.HARNESS_WORKSPACE = resolve(workspacePolicy.workspaceRoot);
@@ -2037,6 +2090,31 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
     }
   };
+  /** `undefined` means the record makes no usable claim about its caller, so no edge is written. A bound
+   *  execution reports only name and source hash; code matching no published version is outside the set. */
+  const compositionCaller = (raw: unknown): CompositionCaller | undefined => {
+    const external = { kind: "external", name: null, version: null } as const;
+    if (raw === null) return external;
+    if (!raw || typeof raw !== "object") return undefined;
+    const claim = raw as Record<string, unknown>;
+    const name = typeof claim.name === "string" ? claim.name : "";
+    const entry = typeof claim.fn === "string" && claim.fn ? { fn: claim.fn } : {};
+    const published = (version: number) => {
+      try {
+        const item = components.read("tool", name, version);
+        return item.hash === claim.hash ? item : undefined;
+      } catch { return undefined; }
+    };
+    if (claim.version !== undefined) {
+      const item = published(Number(claim.version));
+      return item ? { kind: "tool", name, version: item.version, ...entry } : undefined;
+    }
+    for (let version = components.current("tool", name)?.version ?? 0; version >= 1; version--) {
+      const item = published(version);
+      if (item && !item.retired) return { kind: "tool", name, version, ...entry };
+    }
+    return external;
+  };
   const ingestExportedToolUses = () => {
     if (!exportToolUseLogPath || !existsSync(exportToolUseLogPath)) return;
     let buf: Buffer;
@@ -2084,6 +2162,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         components.recordInvocation("tool", item.name, cycle, cycle, { ok, action_producing: false, ...(errText ? { witness: errText } : {}) });
       } catch { /* best-effort mirror */ }
+      try {
+        const caller = compositionCaller(rec.caller);
+        const entry = typeof rec.fn === "string" && rec.fn ? { fn: rec.fn } : {};
+        // A component calling itself is recursion or a library's internal call, not composition.
+        if (caller && caller.name !== item.name) components.recordCompositionEdge(caller, { kind: "tool", name: item.name, version: item.version, ...entry }, ok);
+      } catch { /* best-effort measurement */ }
       try {
         writeFileSync(processPath, JSON.stringify({
           sequence: syncedSequence,
@@ -5769,7 +5853,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
       + "orchestration: {'controls':{...}} or {'policy':{'controls':{...}}} (<=2400B) or // loop-policy-ts-v1 (<=12KB) or // workflow-ts-v1 (exporting optional solveStep(ctx), beforeSubmit(candidate, ctx), afterSettle(outcome, ctx)); the body may also be the object itself rather than a JSON string. Validated immediately, effective next iteration; retire resumes defaults. Invalid bodies return minimal templates. "
-      + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions'|'metrics:<key>'|'breakdown:<key>', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, min_rel_delta?, window?, require_adoption?} — auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
+      + "Optional success_predicate: {metric: 'score'|'valid_rate'|'failures'|'interventions'|'metrics:<key>'|'breakdown:<key>', direction: 'increase'|'decrease'|'at_least'|'at_most', compare?: 'vs_baseline'|'vs_best'|'window_end', threshold?, target?, min_delta?, min_rel_delta?, window?, require_adoption?} — three orthogonal knobs: compare picks the anchor (what the observation is compared against: the baseline, the best-before score, or nothing for window_end); target is an absolute floor the observation must also reach, independent of the anchor; min_delta is how much better than the anchor is required. threshold is a legacy alias for target. All declared bars must hold; auto-retains if satisfied or auto-restores/retires if unsatisfied at window end.", parameters: Type.Object({ op: Type.Union([Type.Literal("define"), Type.Literal("redefine"), Type.Literal("upsert"), Type.Literal("restore"), Type.Literal("retire")]),
       kind: componentKinds, name: Type.String(), body: Type.Optional(Type.Union([Type.String(), Type.Record(Type.String(), Type.Any())])), summary: Type.Optional(Type.String()),
       source_path: Type.Optional(Type.String()),
       version: Type.Optional(Type.Number()),
@@ -5789,6 +5873,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         direction: Type.Union([Type.Literal("increase"), Type.Literal("decrease"), Type.Literal("at_least"), Type.Literal("at_most")]),
         compare: Type.Optional(Type.Union([Type.Literal("vs_baseline"), Type.Literal("vs_best"), Type.Literal("window_end")])),
         threshold: Type.Optional(Type.Number()),
+        target: Type.Optional(Type.Number()),
+        min_delta: Type.Optional(Type.Number()),
         min_rel_delta: Type.Optional(Type.Number()),
         window: Type.Optional(Type.Number()),
         require_adoption: Type.Optional(Type.Boolean()),

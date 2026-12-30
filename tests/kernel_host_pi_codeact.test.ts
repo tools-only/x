@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel
 import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, formatMeasuresSummary, summarizeReceiptMeasures } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
 import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
 import { normalizeSuccessPredicate } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
+import { TASK_PYTHON_FORMAT, evaluateTaskPython, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -5073,4 +5074,91 @@ test("host exposes HARNESS_TASK_STATE_FILE/HARNESS_PROPOSALS_FILE and explains i
     assert.match(String(payload.note ?? ""), /bottlenecks, tried, observations/);
     await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "done" }));
   } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("exported components are importable from the live kernel and the one-shot guest", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-tools-dir-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks } = makeHost({ root, workspaceRoot,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: exportDir, enablePythonTool: true } });
+  try {
+    for (const [name, body] of [["base_stat", "def base_stat(args):\n    return args['x'] * 2"],
+      ["derived_stat", "def derived_stat(args):\n    import base_stat\n    return base_stat.base_stat(args) * 2"]]) {
+      const published = await tools.get("reflect_component").execute(`p-${name}`, { op: "define", kind: "tool", name, body });
+      assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+    }
+    const bound = await tools.get("derived_stat").execute("c1", { args: { x: 5 } });
+    assert.equal(Boolean(bound.isError), false, JSON.stringify(bound));
+    assert.equal(bound.content[0].text, "20");
+    const limits = taskPythonLimits({ timeout_ms: 3000 });
+    const oneShot = await evaluateTaskPython({ format: TASK_PYTHON_FORMAT, limits, effective_limits: limits,
+      runtime: taskPythonRuntimeIdentity(), source: "import harness_ctx\nharness_ctx.__file__" }, {});
+    assert.equal(oneShot.value, join(exportDir, "harness_ctx.py"));
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+async function mirrorHost(prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks } = makeHost({ root, workspaceRoot, allowRetireAnyKind: true,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: exportDir, enablePythonTool: true } });
+  const reflect = async (args: Record<string, unknown>) => {
+    const reply = await tools.get("reflect_component").execute("r", { kind: "tool", ...args });
+    assert.equal(Boolean(reply.isError), false, JSON.stringify(reply));
+  };
+  const cell = async (code: string) => JSON.parse((await tools.get("python").execute("c", { code })).content[0].text);
+  return { exportDir, useLog: join(workspaceRoot, ".harness_tool_uses.jsonl"), reflect, cell,
+    close: () => hooks.get("session_shutdown")?.() };
+}
+
+test("the live kernel runs the redefined body of an imported component, not a cached one", async () => {
+  const host = await mirrorHost("codeact-stale-");
+  try {
+    await host.reflect({ op: "define", name: "base_stat", body: "def base_stat(args):\n    return 111" });
+    await host.reflect({ op: "define", name: "derived_stat",
+      body: "def derived_stat(args):\n    import base_stat\n    return base_stat.base_stat(args)" });
+    const call = "import derived_stat\nderived_stat.derived_stat({})";
+    assert.equal((await host.cell(call)).text, "111");
+
+    const mirrored = join(host.exportDir, "base_stat.py");
+    const before = statSync(mirrored);
+    await host.reflect({ op: "define", name: "base_stat", body: "def base_stat(args):\n    return 222" });
+    // Same size and same mtime is what the bytecode cache cannot tell apart; force it rather than race the clock.
+    assert.equal(statSync(mirrored).size, before.size);
+    utimesSync(mirrored, before.atime, before.mtime);
+
+    assert.equal((await host.cell(call)).text, "222");
+    const uses = readFileSync(host.useLog, "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .filter(row => row.tool === "base_stat");
+    assert.deepEqual(uses.map(row => [row.version, row.caller?.name]), [[1, "derived_stat"], [2, "derived_stat"]]);
+  } finally { host.close(); }
+});
+
+test("a retired component cannot be imported by a later cell of the live kernel", async () => {
+  const host = await mirrorHost("codeact-retired-");
+  try {
+    await host.reflect({ op: "define", name: "base_stat", body: "def base_stat(args):\n    return 111" });
+    const call = "import base_stat\nbase_stat.base_stat({})";
+    assert.equal((await host.cell(call)).text, "111");
+    await host.reflect({ op: "retire", name: "base_stat" });
+    assert.equal(existsSync(join(host.exportDir, "base_stat.py")), false);
+    assert.match(String((await host.cell(call)).error), /ModuleNotFoundError/);
+  } finally { host.close(); }
+});
+
+test("component module state survives cells until the mirrored set changes", async () => {
+  const host = await mirrorHost("codeact-state-");
+  try {
+    await host.reflect({ op: "define", name: "counter_stat",
+      body: "SEEN = []\ndef counter_stat(args):\n    SEEN.append(1)\n    return len(SEEN)" });
+    const call = "import counter_stat as module\nmodule.counter_stat({})";
+    assert.equal((await host.cell(call)).text, "1");
+    assert.equal((await host.cell(call)).text, "2");
+    await host.reflect({ op: "define", name: "base_stat", body: "def base_stat(args):\n    return 111" });
+    assert.equal((await host.cell(call)).text, "1");
+  } finally { host.close(); }
 });

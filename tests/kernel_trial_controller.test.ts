@@ -184,6 +184,32 @@ test("revising an unused component preserves its lineage unused count across ver
   assert.deepEqual(secondController.exportUnused(), {});
 });
 
+test("a declared target floor blocks promotion even when the anchor-delta test passes", () => {
+  const controller = new core.TrialController({ window: 1 });
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  controller.activate(ref, 1, {
+    baselineScore: 0.5,
+    predicate: { metric: "score", direction: "increase", compare: "vs_baseline", threshold: 0.9 },
+  });
+  const result = controller.record({ unitId: 2, valid: true, failures: 0, score: 0.51 });
+  assert.equal(result.verdict, "rolled_back");
+  assert.equal(result.trial.predicateEvaluation?.reason, "target_not_reached");
+  assert.equal(result.trial.predicateEvaluation?.observed, 0.51);
+  assert.equal(result.trial.predicateEvaluation?.target, 0.9);
+});
+
+test("without a declared target, the same anchor-delta improvement still promotes", () => {
+  const controller = new core.TrialController({ window: 1 });
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  controller.activate(ref, 1, {
+    baselineScore: 0.5,
+    predicate: { metric: "score", direction: "increase", compare: "vs_baseline" },
+  });
+  const result = controller.record({ unitId: 2, valid: true, failures: 0, score: 0.51 });
+  assert.equal(result.verdict, "promoted");
+  assert.equal(result.trial.predicateEvaluation?.reason, "predicate_satisfied");
+});
+
 test("multi-track trial controller runs tool, orchestration, and prompt trials concurrently without superseding across tracks", () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-multitrack-")), "components"));
   const toolV1 = store.reflect("add", "tool", "guard", "def guard(a): return {'ok': True}", "guard", undefined, undefined, { status: "probation" });

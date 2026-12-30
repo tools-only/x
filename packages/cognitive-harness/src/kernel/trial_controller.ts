@@ -301,6 +301,7 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     return { ...base, satisfied: false, inconclusive: false, reason: "not_adopted_in_window" };
   }
   let satisfied = false;
+  let failReason = "predicate_unsatisfied";
   if (observed === null) {
     return { ...base, satisfied: false, inconclusive: true, reason: "insufficient_authoritative_observations" };
   }
@@ -310,7 +311,12 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
       const absOk = minDelta !== null ? absDelta >= minDelta : absDelta > 0;
       const relOk = predicate.min_rel_delta === undefined
         || (anchor !== 0 ? (relDelta !== null && relDelta >= predicate.min_rel_delta) : absDelta > 0);
-      satisfied = absOk && relOk;
+      // target composes with the anchor-delta test rather than replacing it: an agent can demand both
+      // "better than the anchor" and "at least this absolute line" at once.
+      const targetOk = effectiveTarget === null
+        || (predicate.direction === "decrease" ? observed <= effectiveTarget : observed >= effectiveTarget);
+      satisfied = absOk && relOk && targetOk;
+      failReason = !targetOk ? "target_not_reached" : "predicate_unsatisfied";
     } else if (effectiveTarget !== null) {
       // No anchor to improve on — a counting metric, or window_end. The declared line still decides.
       satisfied = predicate.direction === "decrease" ? observed <= effectiveTarget : observed >= effectiveTarget;
@@ -325,7 +331,7 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     satisfied = predicate.direction === "at_least" ? observed >= line : observed <= line;
   }
   return { ...base, satisfied, inconclusive: false,
-    reason: satisfied ? "predicate_satisfied" : "predicate_unsatisfied" };
+    reason: satisfied ? "predicate_satisfied" : failReason };
 }
 
 export function trialTrackOf(kind: Component["kind"]): TrialTrack {
