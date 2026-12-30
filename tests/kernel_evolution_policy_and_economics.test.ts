@@ -171,6 +171,33 @@ test("TrialController failFastOnError rolls back immediately on failing componen
   assert.equal(components.current("tool", "helper")?.body, v1.body);
 });
 
+test("TrialController failFastOnError does not blame the component for an infra failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ff-infra-"));
+  const components = new LayeredComponents(join(dir, "components"));
+  components.reflect("define", "tool", "helper", "def helper(a): return a", "v1");
+  const v2 = components.reflect("redefine", "tool", "helper", "def helper(a): raise RuntimeError('boom')", "v2");
+  const ctrl = new TrialController({ store: components, window: 4, advisoryOnly: true, failFastOnError: true });
+  ctrl.activate(v2, 1, { baselineScore: 10 });
+  const res = ctrl.record({ unitId: 2, valid: false, failures: 1, score: null, authoritative: true, interventions: 1,
+    componentError: true, infraError: true }, "tool");
+  assert.equal(res.verdict, undefined);
+  assert.equal(res.trial.fastReverted, undefined);
+  assert.equal(components.current("tool", "helper")?.body, v2.body);
+});
+
+test("TrialController failFastOnError still reverts on a crash seen in a duplicate unit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ff-dup-"));
+  const components = new LayeredComponents(join(dir, "components"));
+  const v1 = components.reflect("define", "tool", "helper", "def helper(a): return a", "v1");
+  const v2 = components.reflect("redefine", "tool", "helper", "def helper(a): raise RuntimeError('boom')", "v2");
+  const ctrl = new TrialController({ store: components, window: 4, advisoryOnly: true, failFastOnError: true });
+  ctrl.activate(v2, 1, { baselineScore: 10 });
+  const res = ctrl.record({ unitId: 2, valid: false, failures: 1, score: null, authoritative: true, interventions: 1,
+    componentError: true, duplicate: true }, "tool");
+  assert.equal(res.verdict, "rolled_back");
+  assert.equal(components.current("tool", "helper")?.body, v1.body);
+});
+
 test("EvolutionEconomicsStore 4-bucket ledger, payback horizon decay, and context-tax demotion", () => {
   const dir = mkdtempSync(join(tmpdir(), "econ-test-"));
   const store = new EvolutionEconomicsStore(join(dir, "econ.json"), { tokenLambda: 0.4, maxUnits: 10 });

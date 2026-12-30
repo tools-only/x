@@ -244,3 +244,43 @@ test("multi-track trial controller runs tool, orchestration, and prompt trials c
   assert.equal(settled.length, 3);
   assert.ok(settled.every(entry => entry.verdict === "promoted"));
 });
+
+for (const [kind, flags] of [
+  ["duplicate", { duplicate: true }],
+  ["infra error", { infraError: true }],
+  ["unsubmitted", { submitted: false }],
+] as const) {
+  test(`${kind} observation: neither consumes the window nor enters the valid_rate denominator`, () => {
+    const controller = new core.TrialController({ window: 2 });
+    const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+    controller.activate(ref, 1, { predicate: { metric: "valid_rate", direction: "at_least", target: 1 } });
+    assert.equal(controller.record({ unitId: 2, valid: true, failures: 0 }).trial.remaining, 1);
+    assert.equal(controller.record({ unitId: 3, valid: false, failures: 1, ...flags }).trial.remaining, 1);
+    const result = controller.record({ unitId: 4, valid: true, failures: 0 });
+    assert.equal(result.trial.predicateEvaluation?.verdict_observations, 2);
+    assert.equal(result.trial.predicateEvaluation?.valid_observations, 2);
+    assert.equal(result.trial.predicateEvaluation?.observed, 1);
+    assert.equal(result.verdict, "promoted");
+  });
+
+  test(`${kind} observation: its score does not feed the verdict when no predicate is declared`, () => {
+    const controller = new core.TrialController({ window: 2 });
+    const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+    controller.activate(ref, 1, { baselineScore: 1 });
+    controller.record({ unitId: 2, valid: true, failures: 0, score: 5, interventions: 1, ...flags });
+    assert.equal(controller.record({ unitId: 3, valid: true, failures: 0, score: 0.8, interventions: 1 }).verdict, "rolled_back");
+  });
+
+  test(`${kind} observation: its score does not feed the advisory observation or comparison`, () => {
+    const controller = new core.TrialController({ window: 2, advisoryOnly: true });
+    const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+    controller.activate(ref, 1, { baselineScore: 1 });
+    controller.record({ unitId: 2, valid: true, failures: 0, score: 0.9, interventions: 1 });
+    controller.record({ unitId: 3, valid: true, failures: 0, score: 5, interventions: 1, ...flags });
+    const { trial } = controller.record({ unitId: 4, valid: true, failures: 0, score: 0.8, interventions: 1 });
+    assert.equal(trial.advisoryObservation, "observed_regressed");
+    assert.equal(trial.provisionalComparison?.window_best_score, 0.9);
+    assert.equal(trial.provisionalComparison?.valid_units, 2);
+    assert.equal(trial.provisionalComparison?.total_units, 2);
+  });
+}

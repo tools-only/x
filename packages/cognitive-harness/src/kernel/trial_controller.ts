@@ -34,6 +34,8 @@ export type PredicateEvaluation = {
   direction: SuccessPredicateDirection;
   compare: SuccessPredicateCompare;
   observed: number | null;
+  valid_observations?: number;
+  verdict_observations?: number;
   anchor: number | null;
   target: number | null;
   min_delta: number | null;
@@ -188,8 +190,18 @@ export function normalizeSuccessPredicate(raw: unknown): SuccessPredicate | unde
   };
 }
 
+// A verdict is a row that actually judged the trialed component's content: authoritative, and
+// not a duplicate, an infra error, an unsubmitted unit, or one nothing was evaluated for.
+export function isVerdictObservation(outcome: TrialOutcome): boolean {
+  return outcome.authoritative !== false
+    && outcome.duplicate !== true
+    && outcome.infraError !== true
+    && outcome.submitted !== false
+    && outcome.evaluated !== false;
+}
+
 export function buildProvisionalComparison(trial: TrialState): ProvisionalComparison {
-  const auth = trial.deltas.filter(delta => delta.authoritative !== false);
+  const auth = trial.deltas.filter(isVerdictObservation);
   const valid = auth.filter(delta => delta.valid);
   const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
   const baseline = typeof trial.baselineScore === "number" && Number.isFinite(trial.baselineScore) ? trial.baselineScore : null;
@@ -228,7 +240,7 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
   const adopted = isExecutableCarrier
     ? trial.deltas.some(delta => (delta.interventions ?? 0) > 0 || (delta.invocations ?? 0) > 0)
     : trial.deltas.some(delta => (delta.interventions ?? 0) > 0 || (delta.reads ?? 0) > 0 || delta.shown === true);
-  const auth = trial.deltas.filter(delta => delta.authoritative !== false);
+  const auth = trial.deltas.filter(isVerdictObservation);
   const valid = auth.filter(delta => delta.valid);
   const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
   const wantLow = predicate.direction === "decrease" || predicate.direction === "at_most";
@@ -295,6 +307,7 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     abs_delta: absDelta,
     rel_delta: relDelta,
     adopted,
+    ...(predicate.metric === "valid_rate" ? { valid_observations: valid.length, verdict_observations: auth.length } : {}),
   };
   if (predicate.require_adoption === true && !adopted) {
     // Declared and not met: a judgement, not missing evidence.
@@ -411,13 +424,7 @@ export class TrialController {
     const targetTrack = this.resolveActiveTrack(track);
     const active = targetTrack ? this.slots.get(targetTrack) : undefined;
     if (!targetTrack || !active || active.status !== "trial") throw new Error("no active trial");
-    // A verdict is a row that actually judged the trialed component's content: authoritative, and
-    // not a duplicate, an infra error, an unsubmitted unit, or one nothing was evaluated for.
-    const isVerdict = outcome.authoritative !== false
-      && outcome.duplicate !== true
-      && outcome.infraError !== true
-      && outcome.submitted !== false
-      && outcome.evaluated !== false;
+    const isVerdict = isVerdictObservation(outcome);
     const invalidStreak = !isVerdict ? active.invalidStreak : outcome.valid ? 0 : active.invalidStreak + 1;
     const hasPredicate = Boolean(active.predicate);
     const trial: TrialState = {
@@ -426,7 +433,10 @@ export class TrialController {
       invalidStreak,
       deltas: [...active.deltas, outcome],
     };
-    if (this.options.failFastOnError === true && outcome.componentError === true && !outcome.valid) {
+    // Not isVerdictObservation: a crash observed during a duplicate or unscored unit is still the
+    // component crashing. Only infra failure breaks the link between the crash and the component.
+    if (this.options.failFastOnError === true && outcome.componentError === true && !outcome.valid
+      && outcome.infraError !== true) {
       const updated: TrialState = { ...trial, status: "rolled_back", fastReverted: true };
       this.slots.set(targetTrack, updated);
       if (this.options.store) {
@@ -467,7 +477,7 @@ export class TrialController {
       }
       return { trial: { ...updated, deltas: [...updated.deltas] }, ...(verdict ? { verdict } : {}) };
     }
-    const valid = trial.deltas.filter(delta => delta.authoritative !== false && delta.valid);
+    const valid = trial.deltas.filter(delta => isVerdictObservation(delta) && delta.valid);
     const scores = valid.flatMap(delta => typeof delta.score === "number" && Number.isFinite(delta.score) ? [delta.score] : []);
     const improved = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) > trial.baselineScore;
     const regressed = trial.baselineScore !== undefined && scores.length > 0 && Math.max(...scores) < trial.baselineScore;
