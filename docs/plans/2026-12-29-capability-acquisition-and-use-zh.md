@@ -396,6 +396,20 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 **§3 "Consumption 缺口"需限定**：`action_producing` 在系统 A 中已存在并被填充（`host_pi.ts:1702`、`arc_layered_components.ts:386`），缺口只在系统 B，即判决路径。
 
+> **已解决（切片 0-2 / G-ATTR 选项 (a)，2026-12-30，`5af57ed`）。** 系统 B 补上系统 A 的手动/自动拆分，且**用同一个 `automaticUse` 谓词**计算，两套系统因此不可能对"什么算 Agent 自己的调用"产生分歧；晋升闸门（`trial_controller.ts:428`）由 `interventions > 0` 改为**采用**判定——可执行载体看 Agent 自己的成功调用，被动载体看 read。**曝光仍被排除**：被展示不等于被使用（§3 第四条纪律）。
+>
+> **`kernel_toy_e2e` 的 5 条既存失败全部转绿**，且只有 4 条动了测试：
+>
+> | 用例 | 处置 | 依据（文档性，非便利性） |
+> |---|---|---|
+> | successful local trials … promoted | **未动测试**，由晋升闸门修复自然转绿 | 它本就是下游后果 |
+> | settlement reports exact component facts | `interventions:1` → `reads:1` + 三个 invocation 计数为 0 | 期望对象**完全没有 `reads`/`invocations` 两个键**，说明它早于计数器拆分 |
+> | automatic role runs count as use but not as interventions | `interventions:1` → `invocations:2 / manual:1 / automatic:1 / interventions:0` | **用例标题自己断言**自动运行不是 intervention，与其期望值相反；修正后标题与期望一致 |
+> | settlement attributes repeated-unit component use | `interventions:2` → `reads:1 + invocations:1` | 同第一条；2 正是"一次 read + 一次调用"在合并计数器下的读数 |
+> | workflow execution receipt carries proposal identity | `interventions:1` → 断言该行**存在**且诚实地为 0 | workflow 自己的执行回执在 `kernel_runtime.ts:704` 明示 `intervention:false, changed_action:false`——**拆分之前这个 1 也没有生产者**；该用例的真正主语是 requestId 路由，现改为直接断言路由结果 |
+>
+> 回归：上述五个套件 66/66（原 61/66），另有 121 条跨 codeact / pure_meta / dry_run / layered_core / live_self / core_ablations / phase2 全通过；CL-Bench 与 frontier 维持 44/12；`ppt_trials` 与 `arc_thin_meta_trial` 的 2 条失败在基线树上同样存在。tsc 43、boundaries 4。
+
 **待决（G-ATTR）**：两套词表哪一套作为结算与判决的真值源。(a) 让 trial 判决改用系统 A 的词表，系统 B 收敛为它的投影，并同步更新四条陈旧测试；(b) 把系统 A 的字段补进系统 B，两套各自保留；(c) 维持现状并承认 trial 晋升在当前实现下不可达。**倾向 (a)**，但它改变晋升判据，须你定。
 
 ### 2.4 P-6 · 声明预期改善的代价是失去即时应用 ★
@@ -529,7 +543,7 @@ Error: preflight/checker tool done_check must return a JSON object containing bo
 
 **0-1 · 即时应用（P-6）。** 候选见 §10 G-P6；用户选 (b)"允许发布者在创造该组件的同一单元显式调用一次，记为试用，不计入谓词窗口"。**这是让路径 II 闭环的唯一改动。已完成（2026-12-30，`ab8fccd`）→ §2.4**，实现中发现成因有两处（`live()` 的整体排除 + 激活前事件被丢弃），缺一不可。
 
-**0-2 · Consumption 记账（P-5）。** 按 §3，只修正记账归属，不新增判断逻辑。
+**0-2 · Consumption 记账（P-5）。** 按 §3，只修正记账归属，不新增判断逻辑。**已完成（2026-12-30，`5af57ed`）→ §2.3**：判决路径补上系统 A 的手动/自动拆分并改按"采用"判定；`kernel_toy_e2e` 的 5 条既存失败清零。
 
 **0-3 · `source_path`（P-1）。** `op` 为 `define`/`redefine`/`upsert` 时允许传工作区相对路径，与 `body` 二选一。
 
@@ -724,7 +738,9 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
 
 ## 10. 待决（需用户决策）
 
-> **2026-12-30 已决四项**（用户逐项选定，均为本文所列的倾向项）：**G-ROLE** → (a) 观察器定义，**已实现**（§2.2a）；**G-ATTR** → (a) 以系统 A 为真值源、系统 B 降为投影、更新 4 条陈旧测试；**G-P6** → (b) 允许创造单元内显式试用一次且不计入谓词窗口；**G-V1** → (a) 客观层属认知基础设施，对所有臂开放，引导层继续受控，并声明此前各臂数据在该维度不可比。后三项**已解除阻塞、待实现**。
+> **2026-12-30 已决四项并全部实现**（用户逐项选定，均为本文所列的倾向项）：**G-ROLE** → (a) 观察器定义（`173a3a9`+`1b447a9`，§2.2a）；**G-P6** → (b) 创造单元内可试用、不计入谓词窗口（`ab8fccd`，§2.4）；**G-V1** → (a) 客观层对所有臂开放（`4c7a8e1`，§1.1；`decisionBrief` 的切分另列为 -1-2b）；**G-ATTR** → (a) 判决路径采用系统 A 的词表（`5af57ed`，§2.3）。
+>
+> **连带结果**：P-6、P-7 关闭；`kernel_toy_e2e` 的 5 条既存失败清零；tsc 由 47 降至 43。**仍待决**：G-0、G-H、G-P、G-K、G-ENV、G-FOLD、折叠引用枚举，以及沿用的 G-a/G-b/G-c/G-d 与 G1/G3/G4/C2/C3。
 
 - **G-0 · ADAPT 的职责边界**（§9，模型 I vs II）。**最高优先，阻塞 epoch 账本与切片 -1-4。**
 - ~~**G-V1 · `adaptHandoff` 属于认知基础设施还是人工脚手架**~~ — **已决 (a) 并实现 `adaptHandoff` 部分（`4c7a8e1`）**，见 §1.1；`decisionBrief` 的切分仍待做（-1-2b）。原文备查：（§1.1）。
@@ -734,7 +750,7 @@ Stage E 的模型 II 色彩更重（把造能力彻底移到编程现场），�
   **这不是期望写错，是对实验臂语义的分歧。** 解除门控会重新定义一个正在被测量、且已产出过数据的臂，故实现已回退（改动与红控均已验证可行：解除门控后 handoff 如期进入提示词，回退前测试在旧码上失败）。
 
   候选：(a) 认定 handoff 为基础设施，解除门控并改写三处断言，同时声明此前各臂数据在该维度不可比；(b) 维持门控，承认模型 I 下 ADAPT 结论无投递通道，并在形态 B 的解释中如实记载这是设计选择而非缺陷；(c) 新增一个"基础设施开"的对照臂，不动既有臂。**倾向 (a)**，但须你定。
-- **G-ATTR · 结算与判决以哪一套归因词表为真值源**（§2.3，2026-12-30 实现时发现）。系统 A 已是四层阶梯并喂给 dossier，系统 B 贫乏却门控 trial 晋升。三候选见 §2.3，**倾向 (a)**。**阻塞切片 0-2 与 5 条既存失败的清理。**
+- ~~**G-ATTR · 结算与判决以哪一套归因词表为真值源**~~ — **已决 (a) 并实现（`5af57ed`）**，见 §2.3；5 条既存失败已清零。原文备查：（§2.3，2026-12-30 实现时发现）。系统 A 已是四层阶梯并喂给 dossier，系统 B 贫乏却门控 trial 晋升。三候选见 §2.3，**倾向 (a)**。**阻塞切片 0-2 与 5 条既存失败的清理。**
 - ~~**G-P6 · 即时应用的实现方式**~~ — **已决 (b) 并实现（`ab8fccd`）**，见 §2.4。原文备查：(a) 谓词组件也立即 live，窗口从下一单元起算；(b) 保留 `pending`，允许创造单元内显式试用一次且不计入窗口；(c) 等新抽象。**倾向 (b)**。阻塞切片 0-1。
 - **G-H · 呈现与判据是否脱钩**（§4）。运行前须定。
 - **G-P · `P` 的让渡边界**（§7）。哪些事实无条件可见。**阻塞 Stage E 的 E-f。**
