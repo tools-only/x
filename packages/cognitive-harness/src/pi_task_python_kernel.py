@@ -40,6 +40,13 @@ def _load_runtime():
 RUNTIME = _load_runtime()
 
 
+def _append_tools_dir():
+    tools_dir = os.environ.get("HARNESS_TOOLS_DIR")
+    # Append, never prepend: a component named like a stdlib module must not shadow it.
+    if tools_dir and os.path.isdir(tools_dir) and tools_dir not in sys.path:
+        sys.path.append(tools_dir)
+
+
 def _preload_harness_ctx():
     if "harness_ctx" in sys.modules:
         return
@@ -186,6 +193,7 @@ class Kernel:
 
     def run(self):
         error = None
+        _append_tools_dir()
         _preload_harness_ctx()
         self.worker_tid = threading.get_ident()
         namespace = {"__name__": "__main__", "_rpc": self.rpc}

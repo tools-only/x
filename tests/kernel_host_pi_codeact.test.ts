@@ -10,6 +10,7 @@ import { buildComponentRegistry } from "../packages/cognitive-harness/src/kernel
 import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, formatMeasuresSummary, summarizeReceiptMeasures } from "../packages/cognitive-harness/src/kernel/task_signals.ts";
 import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
 import { normalizeSuccessPredicate } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
+import { TASK_PYTHON_FORMAT, evaluateTaskPython, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -5071,5 +5072,28 @@ test("host exposes HARNESS_TASK_STATE_FILE/HARNESS_PROPOSALS_FILE and explains i
     assert.match(String(payload.note ?? ""), /ignored non-adapt-owned field\(s\): hypothesis/);
     assert.match(String(payload.note ?? ""), /bottlenecks, tried, observations/);
     await commands.get("_cognitive_adapt_end").handler(JSON.stringify({ decision: "no_change", note: "done" }));
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
+test("exported components are importable from the live kernel and the one-shot guest", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-tools-dir-"));
+  const workspaceRoot = join(root, "workspace");
+  const exportDir = join(workspaceRoot, ".harness_tools");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, hooks } = makeHost({ root, workspaceRoot,
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, exportToolsDir: exportDir, enablePythonTool: true } });
+  try {
+    for (const [name, body] of [["base_stat", "def base_stat(args):\n    return args['x'] * 2"],
+      ["derived_stat", "def derived_stat(args):\n    import base_stat\n    return base_stat.base_stat(args) * 2"]]) {
+      const published = await tools.get("reflect_component").execute(`p-${name}`, { op: "define", kind: "tool", name, body });
+      assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+    }
+    const bound = await tools.get("derived_stat").execute("c1", { args: { x: 5 } });
+    assert.equal(Boolean(bound.isError), false, JSON.stringify(bound));
+    assert.equal(bound.content[0].text, "20");
+    const limits = taskPythonLimits({ timeout_ms: 3000 });
+    const oneShot = await evaluateTaskPython({ format: TASK_PYTHON_FORMAT, limits, effective_limits: limits,
+      runtime: taskPythonRuntimeIdentity(), source: "import harness_ctx\nharness_ctx.__file__" }, {});
+    assert.equal(oneShot.value, join(exportDir, "harness_ctx.py"));
   } finally { hooks.get("session_shutdown")?.(); }
 });

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
 import { PythonKernel } from "../packages/cognitive-harness/src/pi_task_python_kernel.ts";
-import { TASK_PYTHON_FORMAT, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
+import { TASK_PYTHON_FORMAT, evaluateTaskPython, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
 import { EvolutionGate } from "../packages/cognitive-harness/src/kernel/evolution_gate.ts";
 import { createWorkspaceKernel } from "../packages/cognitive-harness/src/kernel/python_workspace.ts";
 
@@ -182,4 +182,33 @@ test("failed cells remain inspectable for local repair without regenerating sour
     await assert.rejects(evaluate("import os\nos._exit(1)"), /kernel process ended/);
     assert.equal((await evaluate("last_failed_cell is None")).text, "True");
   } finally { kernel.close(); }
+});
+
+test("both isolated guests import from HARNESS_TOOLS_DIR, not from PYTHONPATH", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tools-dir-"));
+  writeFileSync(join(directory, "planted_component.py"), "VALUE = 7\n");
+  writeFileSync(join(directory, "colorsys.py"), "SHADOWED = True\n");
+  const limits = taskPythonLimits({ timeout_ms: 3000 });
+  const runtime = taskPythonRuntimeIdentity();
+  const program = (source: string) => ({ format: TASK_PYTHON_FORMAT, source, limits, effective_limits: limits, runtime });
+  const code = "import colorsys, planted_component\n[planted_component.VALUE, hasattr(colorsys, 'rgb_to_hsv')]";
+  const inKernel = async () => {
+    const kernel = new PythonKernel(program(workspacePythonSource()));
+    try { return (await kernel.run({ code }, async () => ({}))).result; } finally { kernel.close(); }
+  };
+  const previous = { HARNESS_TOOLS_DIR: process.env.HARNESS_TOOLS_DIR, PYTHONPATH: process.env.PYTHONPATH };
+  try {
+    process.env.HARNESS_TOOLS_DIR = directory;
+    assert.equal((await inKernel()).text, "[7, True]");
+    assert.deepEqual((await evaluateTaskPython(program(code), {})).value, [7, true]);
+    delete process.env.HARNESS_TOOLS_DIR;
+    process.env.PYTHONPATH = directory;
+    assert.match((await inKernel()).error, /ModuleNotFoundError/);
+    await assert.rejects(evaluateTaskPython(program(code), {}), /ModuleNotFoundError/);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

@@ -855,6 +855,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     if (!existingPyPath.includes(exportToolsDir)) {
       process.env.PYTHONPATH = [exportToolsDir, ...existingPyPath].join(delimiter);
     }
+    // The Python guests run with -I, which ignores PYTHONPATH.
+    process.env.HARNESS_TOOLS_DIR = exportToolsDir;
     if (exportToolUseLogPath) process.env.HARNESS_TOOL_USE_LOG = exportToolUseLogPath;
   }
   if (workspacePolicy?.workspaceRoot) process.env.HARNESS_WORKSPACE = resolve(workspacePolicy.workspaceRoot);
