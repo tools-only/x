@@ -45,9 +45,13 @@ test("dryRunToolCandidate returns counterexample on false positive and missed fa
   assert.equal(strict.counterexample?.unitId, 1);
   assert.match(strict.reason ?? "", /false positive on historical valid unit #1/);
 
-  // No-op checker misses historical failure unit #2: published without veto, with advisory report.
+  // No-op guard misses historical failure unit #2: published without veto, with advisory report.
+  // The role was "checker" and is now "preflight": the subject is the missed-failure analysis, which
+  // is role-independent, and this file already uses "checker" as prose for any guard (the
+  // discriminating case below is commented "checker" while carrying role=preflight). A real checker
+  // returns {'done': bool} and cannot veto a submission, so it is no longer in this analysis's scope.
   const noop = await core.dryRunToolCandidate({
-    candidate: { kind: "tool", name: "noop", body: "def noop(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "checker" } } },
+    candidate: { kind: "tool", name: "noop", body: "def noop(a): return {'ok': True}", scope: "run", host: { auto_scope: { role: "preflight" } } },
     log,
     runTool: async () => ({ ok: true }),
   });
@@ -189,13 +193,49 @@ test("extractHistoricalSamples uses evaluatedArtifact instead of mismatched pare
   assert.equal(negatives[0]?.unitId, 2);
   assert.equal(negatives[0]?.input, submittedInvalid);
 
+  // role was "checker", now "preflight" for the same reason as above: the subject is sample
+  // extraction over an {'ok': bool} guard, and this candidate returns 'ok', so it was never a
+  // checker by the contract runRole enforces.
   const report = await core.dryRunToolCandidate({
-    candidate: { kind: "tool", name: "kat_checker", body: "def kat_checker(a): return {'ok': 'broken_kat' not in a['code']}", scope: "run", host: { auto_scope: { role: "checker" } } },
+    candidate: { kind: "tool", name: "kat_checker", body: "def kat_checker(a): return {'ok': 'broken_kat' not in a['code']}", scope: "run", host: { auto_scope: { role: "preflight" } } },
     log,
     runTool: async (_item, args) => ({ ok: !String((args as { code?: string }).code ?? "").includes("broken_kat") }),
   });
   assert.equal(report.ok, true);
   assert.equal(report.samplesTested, 2);
+});
+
+// P-7's second half. The publish gate now admits a checker written to the documented
+// {'done': bool} contract, but dry-run then vetoed the same component: it scoped itself with
+// isInvariantRole (which includes checker) and judged output.ok, so {'done': False} read as a false
+// positive on every historically valid unit. A checker runs after the submission and blocks nothing
+// — host_pi builds its pre-submission guard set from preflight and invariant only — so the
+// would-this-have-vetoed analysis does not apply to it.
+test("dry-run does not judge a checker by the veto contract it is not bound by", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-run-checker-"));
+  const log = new core.EventLog(join(dir, "events.jsonl"));
+  seedHistory(log);
+
+  const documented = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "draft_done", body: "def draft_done(a):\n    return {'done': False}",
+      scope: "run", host: { auto_scope: { role: "checker" } } },
+    log,
+    runTool: async () => ({ done: false }),
+  });
+  assert.equal(documented.ok, true, `the documented checker contract must not be vetoed: ${documented.reason}`);
+  assert.equal(documented.samplesTested, 0, "a checker must not be replayed against historical units at all");
+  assert.equal(documented.counterexample, undefined);
+
+  // The scope change is specific to checker: a guard that really can veto is still analysed, so the
+  // false-positive protection preflight and invariant rely on is untouched.
+  const guard = await core.dryRunToolCandidate({
+    candidate: { kind: "tool", name: "strict_guard", body: "def strict_guard(a): return {'ok': False}",
+      scope: "run", host: { auto_scope: { role: "preflight" } } },
+    log,
+    runTool: async () => ({ ok: false }),
+  });
+  assert.equal(guard.ok, false);
+  assert.equal(guard.counterexample?.kind, "false_positive");
 });
 
 test("dryRunToolCandidate passes sha256 and target_sha256 when sample.artifactHash is present", async () => {

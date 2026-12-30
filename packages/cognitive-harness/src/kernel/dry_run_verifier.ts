@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Component } from "../arc_layered_components.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
-import { isInvariantRole, type EffectivePolicy, type ExactRef, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
+import { type EffectivePolicy, type ExactRef, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
 import type { EventLogView, KernelEvent } from "./event_log.ts";
 import type { PublishCandidate } from "./evolution_gate.ts";
 export { dryRunWorkflowCandidate } from "./workflow_runtime.ts";
@@ -161,7 +161,12 @@ export async function dryRunToolCandidate(options: {
   const started = Date.now();
   const elapsed = () => Math.max(0, Date.now() - started);
   const role = String(options.candidate.host?.auto_scope?.role ?? "");
-  if (options.candidate.kind !== "tool" || !isInvariantRole(role)) {
+  // The false-positive analysis below asks "would this have vetoed a historically valid unit", which
+  // only means something for a component that can veto. host_pi builds its pre-submission guard set
+  // from preflight and invariant alone; a checker runs after the submission and only records an
+  // observation, and returns {'done': bool} rather than the {'ok': bool} judged here. Scoping by
+  // isInvariantRole swept checkers in and rejected every one written to its own contract.
+  if (options.candidate.kind !== "tool" || (role !== "preflight" && role !== "invariant")) {
     return { ok: true, samplesTested: 0, falsePositives: 0, missedFailures: 0, positivesTested: 0, negativesTested: 0, caughtFailures: 0, latencyMs: elapsed() };
   }
   const { positives, negatives } = extractHistoricalSamples(options.log, options.maxPerClass ?? 2, {
