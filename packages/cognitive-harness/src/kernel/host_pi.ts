@@ -2314,9 +2314,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (!allowComponentPublication) throw new Error("online evolution is disabled: @tool publication is blocked in this arm");
         if (reserved.includes(name)) throw new Error("reserved tool name");
         const previous = components.current("tool", name);
-        // The rule the ADAPT kernel entry already enforces: a revision during ADAPT goes through
-        // reflect_component, which is where the trial and its predicate get registered.
-        if (previous && isAdaptActive()) throw new Error("revise existing tools with reflect_component in ADAPT");
+        // The rule the ADAPT kernel entry already enforces: a revision during ADAPT goes through the
+        // reflect path, which is where the trial and its predicate get registered.
+        if (previous && isAdaptActive()) throw new Error("revise existing tools with ctx.revise or reflect_component in ADAPT");
         const item = await system.publishWorkspace(rec);
         if (previous?.version === item.version) { published.push({ name, version: item.version, unchanged: true }); continue; }
         components.recordChange("tool", name, cycle, cycle);

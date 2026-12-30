@@ -5728,7 +5728,7 @@ test("an ADAPT python_probe cannot revise an existing tool through @ctx.tool, wh
     const revision = await probe("revisable", "v3");
     assert.equal(revision.isError, true, JSON.stringify(revision));
     assert.deepEqual(revision.published, []);
-    assert.deepEqual(revision.rejected, [{ name: "revisable", rejected: "Error: revise existing tools with reflect_component in ADAPT" }]);
+    assert.deepEqual(revision.rejected, [{ name: "revisable", rejected: "Error: revise existing tools with ctx.revise or reflect_component in ADAPT" }]);
     assert.equal(await version("revisable"), 2);
     assert.match(readFileSync(join(exportDir, "revisable.py"), "utf8"), /'v2'/);
     assert.equal(publishStats(root, "revisable")?.consecutive_publish_failures, 1);
