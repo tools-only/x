@@ -128,7 +128,17 @@ export async function solveStep(ctx: WorkflowCtx) {
     for (const inv of invariants) {
       const r = await ctx.runTool(inv.name, { draft: draft.value, state: st });
       const v = r.value as Record<string, unknown> | null | undefined;
-      if (r.ok && v && v.ok === false) failed.push({ name: inv.name, error: r.error, value: r.value });
+      // An invariant passes only on ok === true, the way host_pi's native pre-submission guard reads
+      // it; an answer carrying no boolean ok is a broken invariant, not consent. A transport fault
+      // stays non-vetoing on purpose, so one flaky tool cannot deadlock the attempt; it is in ops.
+      // Absent fields are left off rather than set to undefined: the worker's strict-JSON copy
+      // rejects undefined, which crashed this block's own invariant_failed return.
+      if (r.ok && v?.ok !== true) {
+        const entry: { name: string; error?: string; value?: unknown } = { name: inv.name };
+        if (r.error) entry.error = r.error;
+        if (v !== undefined && v !== null) entry.value = v;
+        failed.push(entry);
+      }
     }
     if (!failed.length) break;
     if (repair === WORKFLOW_CONFIG.maxRepairSteps) return { ok: false, error: "invariant_failed", failed };

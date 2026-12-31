@@ -278,6 +278,40 @@ test("DEFAULT_WORKFLOW_V0 drives L3 auto-mount, L1 invariant repair, null-safe t
   assert.deepEqual(capturedEvolve?.inquiry, { verdict: "need check" });
 });
 
+test("an unapproved draft is blocked with a readable invariant_failed, whether the verdict was false or absent", async () => {
+  // {} is the shape that used to pass silently: the call succeeded, so the loop read "no ok === false"
+  // as consent. {ok:false} is the ordinary refusal, whose block path carried error: undefined into the
+  // worker's strict-JSON copy and crashed instead of returning.
+  const run = async (answer: Record<string, unknown>) => {
+    const dir = mkdtempSync(join(tmpdir(), "wf-invariant-shape-"));
+    const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir });
+    await system.publish({
+      kind: "tool", name: "mute_invariant", body: "def mute_invariant(a):\n    return {}", scope: "run",
+      host: { binding_state: "bound", auto_scope: { workspace: true, role: "invariant" } },
+    });
+    system.activate();
+    const feedbacks: unknown[] = [];
+    let submitted: unknown;
+    const res = await system.runWorkflow("solveStep", {
+      handlers: {
+        step: opts => { feedbacks.push(opts.feedback); return { ok: true, value: { code: "draft_code()" } }; },
+        runTool: () => ({ ok: true, value: answer }),
+        submit: payload => { submitted = payload; return { ok: true, value: payload }; },
+      },
+    });
+    return { feedbacks, submitted, value: res.value as { ok?: boolean; error?: string; failed?: Array<{ name: string }> } };
+  };
+
+  for (const answer of [{}, { ok: false }]) {
+    const { feedbacks, submitted, value } = await run(answer);
+    assert.deepEqual((feedbacks[1] as { failed?: Array<{ name: string }> } | undefined)?.failed?.map(item => item.name),
+      ["mute_invariant"], `the repair round must name the invariant that answered ${JSON.stringify(answer)}`);
+    assert.equal(submitted, undefined, "a draft no invariant approved must not reach submit");
+    assert.deepEqual([value.ok, value.error, value.failed?.map(item => item.name)],
+      [false, "invariant_failed", ["mute_invariant"]], "the block must come back as a value, not a worker crash");
+  }
+});
+
 test("workflow replay records no_change and promotes only after deterministic comparison", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-prepromotion-"));
   const samples: core.WorkflowReplaySample[] = [
