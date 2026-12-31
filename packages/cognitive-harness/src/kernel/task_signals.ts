@@ -430,20 +430,20 @@ export function deriveScoreProgress(receipts: unknown[]): ScoreProgress {
   const latest = receipts.at(-1) as ReceiptLike | undefined;
   const eligible = (r: ReceiptLike) => isScoredValidReceipt(r) && !isCacheHitReceipt(r) && r.infra_error !== true;
   if (!latest || typeof latest !== "object" || !eligible(latest)) return {};
-  const direction = (r: ReceiptLike) => text(r.score_direction) ?? "max";
-  const dir = direction(latest);
-  if (dir !== "max" && dir !== "min") return {};
-  const sign = dir === "min" ? -1 : 1;
+  // Higher is better, here and everywhere. A receipt's score_direction used to be honored in this one
+  // reader while the trial anchors stayed max-based, so on a minimization run the progress line and
+  // the promotion decision disagreed about whether anything had improved. Supporting minimization
+  // starts at those anchors; until then one stated convention beats a reader that diverges from them.
   let previous: ReceiptLike | undefined;
   for (const raw of receipts.slice(0, -1)) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const prior = raw as ReceiptLike;
-    if (!eligible(prior) || receiptScopeKey(prior) !== receiptScopeKey(latest) || direction(prior) !== dir) continue;
-    if (!previous || sign * receiptScore(prior)! > sign * receiptScore(previous)!) previous = prior;
+    if (!eligible(prior) || receiptScopeKey(prior) !== receiptScopeKey(latest)) continue;
+    if (!previous || receiptScore(prior)! > receiptScore(previous)!) previous = prior;
   }
   if (!previous) return {};
   const previousBestScore = receiptScore(previous)!;
-  const scoreProgress = roundFinite(sign * (receiptScore(latest)! - previousBestScore));
+  const scoreProgress = roundFinite(receiptScore(latest)! - previousBestScore);
   const previousBestRef = receiptRef(previous);
   return { previousBestScore, scoreProgress,
     ...(previousBestRef ? { previousBestRef } : {}),

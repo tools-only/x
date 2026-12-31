@@ -154,11 +154,11 @@ Agent 按宪法声明谓词 → 组件暗一个单元 → 窗口内观测不足�
 
 - **verdict 写了但未回滚**：`trial_controller.ts:406` 写 verdict，`:409` 仅在 head 的 version+hash 仍匹配时才恢复（`:450-456` 同）。head 可在不 supersede trial 的情况下移动（不进 `pending` 的修订；`host_pi.ts:5858` 的直接 `reflect("retire")`）。结果：新版本留活、旧 hash 被禁、`host_pi.ts:4718-4731` 仍按"已回滚"惩罚该层。★ 该分支的条件判断已核实。
 - **基础设施故障与重复可回滚好组件**：`kernel_runtime.ts:836-842` 不向 trial 转发 `infraError`/`duplicate`；`trial_controller.ts:372,422` 下两次此类 evaluator-provenance 无效即触发回滚，且计入谓词窗口。`noisy` 被转发但从不读取。
-- **trial 假定分数越高越好**：`trial_controller.ts:420-421`、`kernel_runtime.ts:289` 用 max，而 task signals 支持 `score_direction: "min"`。最小化任务上改进读作退步。
+- **trial 假定分数越高越好**：`trial_controller.ts:420-421`、`kernel_runtime.ts:289` 用 max，而 task signals 支持 `score_direction: "min"`。最小化任务上改进读作退步。★ 已关（2026-12-31，行号对应修复前的 `226d841`）：核实后后果有两种而非一种——无谓词的 advisory 报告（`buildProvisionalComparison`）把最小化的改进读作退步，而 `compare:"vs_best"` + `direction:"decrease"` 把锚点钉在最差分上、令谓词恒真（橡皮图章）；默认的 `vs_baseline` 本身对最小化是正确的。全仓无任何生产者写 `score_direction`，故删去 `deriveScoreProgress` 中这个唯一读取点，使"越高越好"成为单一约定。支持最小化须从 trial 锚点起步，而不是再加一个与锚点背离的读者。
 - **`dormant` 实际不可逆**：`unused` 计数按名字而非版本（`:473-485`）；`resetUnused` 只对带 role 项调用（`kernel_runtime.ts:346-347`）而那些项从不计数（`:865`）；注入不算使用（`:867-870`），故每单元被注入的自动挂载 skill 可变 dormant。
 - **回报门可能永久关闭**：`evolution_economics.ts:240-245,343-345` 把每单元 `relative_progress` 都算作"进化收益"，无论是否真有进化。平台期把 `gStep` 压向 0 而样本数继续涨 → `no_progress` 审视恰在最需要时被跳过。
 - **context-tax 降级在修订后粘滞**：`evolution_economics.ts:279-285,335-337` 按 `kind/name` 键降级且只由使用清除；`host_pi.ts:6203-6208` 移出注入，`:6253` 使其不入按需索引——Agent 无从发现以便使用。
-- **抛异常的不变式算作通过**：`workflow_runtime.ts:128-132` 只在 `r.ok && v.ok === false` 记失败。守卫抛错或不可用时草稿照交。
+- **抛异常的不变式算作通过**：`workflow_runtime.ts:128-132` 只在 `r.ok && v.ok === false` 记失败。守卫抛错或不可用时草稿照交。★ 部分已关（2026-12-31）：同一判据下"裁决缺席"（返回 `{}`）此前也被读作通过，现已对齐 `host_pi` 原生守卫的 `ok === true`；并修掉该分支自身的崩溃——`invariant_failed` 返回把 `error: undefined` 带进 worker 的严格 JSON 拷贝（`layered_orchestration_worker.ts:202`），而 `r.ok &&` 保证它恒为 undefined，故护栏真正阻断提交的那一刻必崩，此前零测试覆盖。抛错/不可用**仍不否决**：那是 `kernel_workflow_runtime` 的 fault-tolerance 用例刻意固化的决定（一个抖动的不变式不应卡死整轮），是否改为 fail-closed 仍待定，改则须同时处理"如何让模型知道自己的不变式坏了"（目前只进 `ops`）。
 - **一条被证伪的 memory 压制 `no_progress` 进化**：`workflow_runtime.ts:199-200` 中 `contradictions > 0` 优先于 `no_progress`，而 `contradiction` 不在 `evolveOn`（`:96`）。
 - **workflow op 预算不可执行**：`:275-277` 返回超预算调用而不记录，使 `:420,442,464` 的检查永不为真；`ops` 仅在完成后增长（`:319`），`Promise.all` 完全绕过。
 - **层归因静默丢失**：`evolution_policy.ts:305` 每次新审视覆盖 `pending`；`:268` 在无关回滚被奖励时清空；`:233` 可能什么都没应用而 `:339-346` 仍报 `settled: true`。
