@@ -312,6 +312,26 @@ test("an unapproved draft is blocked with a readable invariant_failed, whether t
   }
 });
 
+test("revising a workflow puts the revision in force, not whichever loop was published first", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-head-order-"));
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: dir });
+  const wf = (marker: string) =>
+    `// workflow-ts-v1\nimport type { WorkflowCtx } from "@harness/workflow";\nexport async function solveStep(ctx: WorkflowCtx) { return await ctx.submit({ from: "${marker}" }); }`;
+  await system.publish({ kind: "orchestration", name: "first_loop", body: wf("first_v1"), summary: "first", scope: "run", layer: "L5" });
+  await system.publish({ kind: "orchestration", name: "second_loop", body: wf("second_v1"), summary: "second", scope: "run", layer: "L5" });
+  system.activate();
+  assert.equal(system.activeWorkflow().name, "second_loop", "the later publication starts out in force");
+
+  await system.publish({ kind: "orchestration", name: "first_loop", body: wf("first_v2"), summary: "first", scope: "run", layer: "L5" });
+  system.activate();
+  const active = system.activeWorkflow();
+  assert.deepEqual([active.name, active.version], ["first_loop", 2], "a revision must take the loop back");
+
+  let submitted: unknown;
+  await system.runWorkflow("solveStep", { handlers: { submit: payload => { submitted = payload; return { ok: true, value: payload }; } } });
+  assert.deepEqual(submitted, { from: "first_v2" }, "and the body that actually runs must be the revised one");
+});
+
 test("workflow replay records no_change and promotes only after deterministic comparison", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wf-prepromotion-"));
   const samples: core.WorkflowReplaySample[] = [

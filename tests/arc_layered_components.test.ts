@@ -18,6 +18,24 @@ test("Phase 1 ACE edits one stable entry and retires without losing history", ()
   assert.equal(store.reflect("restore", "memory", "probe", undefined, undefined, 2).body, "revised");
 });
 
+test("a revised head moves to the end of list(), so .at(-1) is the one now in force", () => {
+  const root = mkdtempSync(join(tmpdir(), "head-order-"));
+  const store = new LayeredComponents(root);
+  store.reflect("add", "memory", "first", "a1");
+  store.reflect("add", "memory", "second", "b1");
+  assert.deepEqual(store.list("memory").map(item => item.name), ["first", "second"]);
+
+  // Map.set keeps an existing key where it was, so without re-inserting the head this still ended
+  // with "second": every consumer taking .at(-1) to mean "the latest" kept the older component,
+  // while the revision reported success and its trial judged the new version.
+  store.reflect("revise", "memory", "first", "a2");
+  assert.deepEqual(store.list("memory").map(item => [item.name, item.version]), [["second", 1], ["first", 2]]);
+
+  // The order has to survive HEAD.json, or it would only hold until the next process.
+  assert.deepEqual(new LayeredComponents(root).list("memory").map(item => [item.name, item.version]),
+    [["second", 1], ["first", 2]]);
+});
+
 test("component versions persist and restore without changing old versions", () => {
   const root = mkdtempSync(join(tmpdir(), "layered-components-"));
   const store = new LayeredComponents(root);

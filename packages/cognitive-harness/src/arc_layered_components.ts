@@ -517,6 +517,7 @@ export class LayeredComponents {
     writeFileSync(this.path(item.kind, item.name, item.version), JSON.stringify(item), "utf8");
     if (activate) {
       const nextHeads = new Map(this.heads);
+      nextHeads.delete(this.key(item.kind, item.name)); // see reflect(): a revised head must move to the end
       nextHeads.set(this.key(item.kind, item.name), item.version);
       const head = join(this.root, "HEAD.json");
       writeFileSync(`${head}.tmp`, JSON.stringify(Object.fromEntries(nextHeads)), "utf8");
@@ -680,6 +681,13 @@ export class LayeredComponents {
     mkdirSync(join(this.root, kind, name), { recursive: true });
     writeFileSync(path, JSON.stringify(component), "utf8");
     const nextHeads = new Map(this.heads);
+    // Map.set on an existing key keeps that key's original position, so head order was
+    // first-publication order rather than revision recency. Consumers reading .at(-1) as "the one
+    // now in force" (kernel_runtime's workflow and executable-policy pick) therefore kept running an
+    // older component after a revision reported success, while the trial judged the new version.
+    // Re-inserting moves a revised head to the end; HEAD.json round-trips this order because the
+    // keys are non-numeric strings.
+    nextHeads.delete(this.key(kind, name));
     nextHeads.set(this.key(kind, name), next);
     const head = join(this.root, "HEAD.json"), temp = `${head}.tmp`, headsJson = JSON.stringify(Object.fromEntries(nextHeads));
     writeFileSync(temp, headsJson, "utf8");
