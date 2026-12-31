@@ -87,7 +87,7 @@ test("newly bound use joins an outcome without inventing exposure or crediting f
     validAttempts: 1, uniqueArtifacts: 1, scoreRange: [12,12] }]);
   const unscored = associateComponentOutcomes([], [], [{ requestId: "unfinished", component: ref, ok: true }]);
   assert.equal(unscored[0].evaluatedAttempts, 0);
-  assert.equal(unscored[0].explicitUseAttempts, 0);
+  assert.equal(unscored[0].explicitUseAttempts, 1);
   assert.equal(unscored[0].scoreRange, null);
 });
 

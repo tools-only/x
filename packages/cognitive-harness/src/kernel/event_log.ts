@@ -63,10 +63,13 @@ export class EventLog {
     const exposures: ProcessExposure[] = [];
     const outcomesByRequest = new Map<string, ProcessOutcome>();
     const calls: Array<{ requestId: string; component: ProcessExposure["components"][number]; ok: boolean }> = [];
+    const closedAt = new Map(this.events.filter(event => event.kind === "unit_outcome").map(event => [event.unitId, event.seq]));
     for (const event of this.events) {
       if (!event.requestId) continue;
       const payload = event.payload;
+      // An exposure appended after its unit closed has had no unit in which to be used.
       if (event.kind === "component_exposure") exposures.push({ requestId: event.requestId,
+        settled: (closedAt.get(event.unitId) ?? 0) > event.seq,
         components: payload.component ? [payload.component as ProcessExposure["components"][number]] : payload.components as ProcessExposure["components"] });
       if (event.kind === "receipt" || event.kind === "unit_outcome") {
         const targetRequestId = typeof payload.proposalRequestId === "string" && payload.proposalRequestId

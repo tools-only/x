@@ -1310,7 +1310,7 @@ const handoffBlock = retainHandoff
 const settledContext = [
   `latestAuthoritativeOutcome: ${JSON.stringify(evolutionSystem.continuity.snapshot().operational.latestAuthoritativeOutcome ?? null).slice(0, 500)}`,
   renderWorldState(worldStateSnapshot).slice(0, request.op === "evolve" ? 2000 : 1600),
-  renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus).slice(0, request.op === "evolve" ? 1200 : 800),
+  renderFocusedDiagnostics(currentDiagnostics, effectiveDiagnosticFocus, request.op === "evolve" ? undefined : "task").slice(0, request.op === "evolve" ? 1200 : 800),
   ...(request.op === "evolve" ? [factLedger.render({ scope: "run", maxChars: 500 }).slice(0, 500), episodeStore.render(300, "history.jsonl").slice(0, 300)] : []),
 ].filter(Boolean).join("\n");
 // Host-computed comparison facts (zero agent burden): sub-metric deltas/spread vs the

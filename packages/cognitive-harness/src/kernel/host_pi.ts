@@ -365,6 +365,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   let runToolForKernel: ((item: Component, args: unknown) => Promise<unknown>) | undefined;
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
+    unitRequestId: unitId => `unit:${unitId}`,
     controlBudgets: options.controlBudgets,
     components: new LayeredComponents(resolve(root, "components"), {
       limits: { prompt: 2000, subagent: 4000, orchestration: 2400, ...options.componentLimits },
@@ -6753,7 +6754,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ["episodes", episodes.render()],
           ["continuity", system.continuity.render(stateCap, factPriorityOrder.length ? { priorityOrder: factPriorityOrder } : undefined)],
           ["world_state", renderWorldState(ws, stateCap)],
-          ["diagnostics", renderDiagnosticSummary(system.diagnostics())],
+          ["diagnostics", renderDiagnosticSummary(system.diagnostics(), "task")],
         ];
     const continuityBlock = continuitySegments.map(([, text]) => text).filter(Boolean).join("\n");
     // The structured block has no aggregate cap: stateCap bounds only the two renderers it is passed

@@ -102,6 +102,8 @@ export function createSelfEvolutionSystem(options: {
   seedMethodSkill?: boolean;
   /** Host-level on_events schedule (as passed in the request), distinct from the adapter default cadence. */
   onEventsSchedule?: { mode?: string; everyNUnits?: number; onEvents?: string[] };
+  /** Grouping key for events appended without a requestId; component attribution drops unkeyed events. */
+  unitRequestId?: (unitId: number) => string;
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -238,7 +240,11 @@ export function createSelfEvolutionSystem(options: {
       ref.startsWith("events.jsonl#") ? `${resolve(log.filePath)}${ref.slice("events.jsonl".length)}` : ref) });
     library.updateLineageVerdict(item.kind, item.name, item.version, "epistemic_falsified");
   };
-  const append = (events: Array<Omit<KernelEvent, "seq" | "ts">>) => events.map(event => { const saved = log.append(event); continuity.fold(saved); return saved; });
+  const append = (events: Array<Omit<KernelEvent, "seq" | "ts">>) => events.map(event => {
+    const saved = log.append(options.unitRequestId ? { ...event, requestId: event.requestId ?? options.unitRequestId(event.unitId) } : event);
+    continuity.fold(saved);
+    return saved;
+  });
   // Withholding a pending component until the activation boundary is what keeps an automatic one
   // (sensor/digest/preflight/prompt/orchestration/when-skill) from taking effect mid-unit. A component
   // that is pending only because it declares a success_predicate is not auto-mounted by anything, so
@@ -951,7 +957,7 @@ export function createSelfEvolutionSystem(options: {
       const injected = [...byId.values()];
       for (const item of live()) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "component_exposure", payload: { component: item } }]);
       for (const item of injected) append([{ unitId: continuity.snapshot().unitId, actor: "task", kind: "receipt", payload: { component: item, injected: true, intervention: true } }]);
-      return { ...request, systemPrompt: [request.systemPrompt, description.taskPrompt, continuity.render(), renderDiagnosticSummary(system.diagnostics()), ...injected.map(item => item.body)].filter(Boolean).join("\n\n") };
+      return { ...request, systemPrompt: [request.systemPrompt, description.taskPrompt, continuity.render(), renderDiagnosticSummary(system.diagnostics(), "task"), ...injected.map(item => item.body)].filter(Boolean).join("\n\n") };
     });
     options.host.onBeforeTool(async call => {
       const guards = [...live().filter(item => item.kind === "tool" && isInvariantRole(item._host?.auto_scope?.role) && toolAllowed(item)),

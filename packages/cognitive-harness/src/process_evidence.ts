@@ -174,6 +174,8 @@ export function supportsVerification(result: unknown): boolean {
 
 export type ProcessExposure = {
   requestId: string; components: Array<{ kind: string; name: string; version: number; hash: string }>;
+  /** Whether the unit that showed them has since closed; callers that do not track closing leave it unset. */
+  settled?: boolean;
 };
 export type ProcessOutcome = {
   requestId: string; artifactHash?: string; valid?: boolean; score?: number;
@@ -184,16 +186,18 @@ export type ProcessOutcome = {
 export function associateComponentOutcomes(exposures: readonly ProcessExposure[], outcomes: readonly ProcessOutcome[], calls: readonly { requestId: string; component: ProcessExposure["components"][number]; ok: boolean }[] = []) {
   const outcomeByRequest = new Map(outcomes.map(outcome => [outcome.requestId, outcome]));
   const groups = new Map<string, { ref: ProcessExposure["components"][number]; requests: Set<string>;
-    outcomes: Map<string, ProcessOutcome>; exposed: Set<string>; used: Set<string>; checks: Map<string, NonNullable<ProcessOutcome["checks"]>[number]> }>();
+    outcomes: Map<string, ProcessOutcome>; exposed: Set<string>; used: Set<string>; settled: Set<string>; checks: Map<string, NonNullable<ProcessOutcome["checks"]>[number]> }>();
+  const tracksSettlement = exposures.some(exposure => exposure.settled !== undefined);
   for (const exposure of exposures) {
     for (const ref of exposure.components) {
       const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
       let group = groups.get(key);
       if (!group) {
-        group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), checks: new Map() };
+        group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), settled: new Set(), checks: new Map() };
         groups.set(key, group);
       }
       group.requests.add(exposure.requestId);
+      if (exposure.settled) group.settled.add(exposure.requestId);
       const outcome = outcomeByRequest.get(exposure.requestId);
       if (!outcome) continue;
       group.outcomes.set(outcome.requestId, outcome);
@@ -209,7 +213,7 @@ export function associateComponentOutcomes(exposures: readonly ProcessExposure[]
       const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
       let group = groups.get(key);
       if (!group) {
-        group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), checks: new Map() };
+        group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), settled: new Set(), checks: new Map() };
         groups.set(key, group);
       }
       group.outcomes.set(outcome.requestId, outcome);
@@ -222,14 +226,12 @@ export function associateComponentOutcomes(exposures: readonly ProcessExposure[]
     const key = `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
     let group = groups.get(key);
     if (!group) {
-      group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), checks: new Map() };
+      group = { ref, requests: new Set(), outcomes: new Map(), exposed: new Set(), used: new Set(), settled: new Set(), checks: new Map() };
       groups.set(key, group);
     }
+    group.used.add(call.requestId);
     const outcome = outcomeByRequest.get(call.requestId);
-    if (outcome) {
-      group.outcomes.set(call.requestId, outcome);
-      group.used.add(call.requestId);
-    }
+    if (outcome) group.outcomes.set(call.requestId, outcome);
   }
   return [...groups.values()].map(group => {
     const scored = [...group.outcomes.values()].filter(outcome => typeof outcome.score === "number" && Number.isFinite(outcome.score));
@@ -237,6 +239,7 @@ export function associateComponentOutcomes(exposures: readonly ProcessExposure[]
     const artifacts = new Set([...group.outcomes.values()].map(outcome => outcome.artifactHash).filter(Boolean));
     const checkValues = [...group.checks.values()];
     return { ...group.ref, shownRequests: group.requests.size,
+      ...(tracksSettlement ? { settledShownRequests: group.settled.size } : {}),
       unscoredRequests: [...group.requests].filter(id => !outcomeByRequest.has(id)).length,
       evaluatedAttempts: group.outcomes.size, exposedAttempts: group.exposed.size,
       explicitUseAttempts: group.used.size, precheckAttempts: group.checks.size,

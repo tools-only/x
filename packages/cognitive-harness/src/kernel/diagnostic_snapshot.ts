@@ -142,8 +142,8 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
     capabilityFriction: {
       unprecheckedExternalFailures: outcomes.filter(event => event.payload.valid === false
         && (!Array.isArray(event.payload.checks) || !event.payload.checks.length)).length,
-      unusedShownComponents: associations.filter(item => item.shownRequests > 0 && item.explicitUseAttempts === 0)
-        .map(item => ({ ref: componentRef(item), shownRequests: item.shownRequests })),
+      unusedShownComponents: associations.filter(item => (item.settledShownRequests ?? 0) > 0 && item.explicitUseAttempts === 0)
+        .map(item => ({ ref: componentRef(item), shownRequests: item.settledShownRequests! })),
       failingTools: [...calls.values()].filter(item => item.errors > 0),
       precheckStats: associations.filter(item => item.precheckAttempts > 0)
         .map(item => ({ ref: componentRef(item), attempts: item.precheckAttempts, accepted: item.acceptedChecks, elapsedMs: item.precheckElapsedMs })),
@@ -160,7 +160,8 @@ export function diagnosticSnapshot(options: { log: EventLogView; continuity: Con
   };
 }
 
-export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
+/** `surface: "task"` omits the unused-shown lens, which is review material only. */
+export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot, surface?: "task"): string {
   const signals = [
     ["repeated_actions", snapshot.repetition.repeatedActionFingerprints.length],
     ["no_progress", snapshot.stagnation.noProgressStreak], ["invalid_units", snapshot.stagnation.consecutiveInvalidUnits],
@@ -171,16 +172,18 @@ export function renderDiagnosticSummary(snapshot: DiagnosticSnapshot): string {
     ["unused_shown", snapshot.capabilityFriction.unusedShownComponents.length], ["failing_tools", snapshot.capabilityFriction.failingTools.length],
     ["gate_rejections", snapshot.resourceAndEvolution.gateRejections],
   ];
-  return `Diagnostics: ${signals.map(([name, count]) => `${name}=${count}`).join(" ")}`;
+  return `Diagnostics: ${signals.filter(([name]) => surface !== "task" || name !== "unused_shown").map(([name, count]) => `${name}=${count}`).join(" ")}`;
 }
 
-export function renderFocusedDiagnostics(snapshot: DiagnosticSnapshot, focus?: readonly string[]): string {
-  const summary = renderDiagnosticSummary(snapshot);
+export function renderFocusedDiagnostics(snapshot: DiagnosticSnapshot, focus?: readonly string[], surface?: "task"): string {
+  const summary = renderDiagnosticSummary(snapshot, surface);
   const validFocus = Array.isArray(focus)
     ? [...new Set(focus.filter((lens): lens is DiagnosticLens => (DIAGNOSTIC_LENSES as readonly string[]).includes(String(lens))))]
     : [];
   if (!validFocus.length) return summary;
-  const picked = Object.fromEntries(validFocus.map(lens => [lens, snapshot[lens]]));
+  const { unusedShownComponents: _reviewOnly, ...taskFriction } = snapshot.capabilityFriction;
+  const picked = Object.fromEntries(validFocus.map(lens => [lens,
+    surface === "task" && lens === "capabilityFriction" ? taskFriction : snapshot[lens]]));
   const focused = `Focused diagnostics (${validFocus.join(",")}): ${JSON.stringify(picked).slice(0, 1400)}`;
   return [summary, focused].filter(Boolean).join("\n");
 }
