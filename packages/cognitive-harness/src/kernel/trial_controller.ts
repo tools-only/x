@@ -96,6 +96,10 @@ export type TrialState = Ref & {
   provisionalComparison?: ProvisionalComparison;
   fastReverted?: boolean;
   deltas: TrialOutcome[];
+  /** Outcomes this record does not carry, because writing an open window's outcomes out would hand
+   *  the agent the live distance to its own predicate. A trial resumed from such a record cannot
+   *  honour the window it pre-registered, so it settles inconclusive. */
+  withheldDeltas?: number;
   advisoryObservation?: "observed_improved" | "observed_regressed" | "observed_neutral" | "no_intervention";
 };
 
@@ -296,6 +300,11 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     rel_delta: relDelta,
     adopted,
   };
+  // Outcomes that were never written out are missing evidence, not a failed test (J0). This is ahead
+  // of the adoption check on purpose: adoption cannot be read off outcomes that are gone either.
+  if (trial.withheldDeltas) {
+    return { ...base, satisfied: false, inconclusive: true, reason: "outcomes_withheld_before_resume" };
+  }
   if (predicate.require_adoption === true && !adopted) {
     // Declared and not met: a judgement, not missing evidence.
     return { ...base, satisfied: false, inconclusive: false, reason: "not_adopted_in_window" };

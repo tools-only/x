@@ -228,8 +228,16 @@ export function createSelfEvolutionSystem(options: {
     || Boolean(item._host?.auto_scope?.role && isAutoRole(item._host.auto_scope.role))
     || (item.kind === "skill" && Boolean(item.when));
   let pending = saved?.pending ?? (fresh ? store.list().filter(item => item.scope === "library" && item.status === "probation" && automaticComponent(item)) : []);
+  // The per-unit outcomes of an open window are the live distance to the agent's own predicate. On
+  // disk they turn a pre-registration into a target, so only the resumable skeleton leaves memory
+  // until the trial settles. A crash mid-window therefore costs the samples, not the honesty.
+  const recordableTrial = (trial: TrialState): TrialState => trial.status === "trial" && trial.deltas.length > 0
+    ? { ...trial, deltas: [], withheldDeltas: trial.deltas.length }
+    : trial;
   const persistTrial = () => {
-    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: trials.current(), trials: trials.exportTrials(), pending, unused: trials.exportUnused() }));
+    const open = trials.current();
+    writeFileSync(`${trialPath}.tmp`, JSON.stringify({ trial: open ? recordableTrial(open) : open,
+      trials: trials.exportTrials().map(recordableTrial), pending, unused: trials.exportUnused() }));
     options.stateIntegrity?.verify(trialPath);
     renameSync(`${trialPath}.tmp`, trialPath);
     options.stateIntegrity?.seal(trialPath);
@@ -901,7 +909,7 @@ export function createSelfEvolutionSystem(options: {
       for (const trial of settledTrials) {
         const trialFacts = components.get(`${trial.trial.kind}/${trial.trial.name}@v${trial.trial.version}:${trial.trial.hash}`);
         const interventions = trialFacts?.interventions ?? 0;
-        append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, interventions, ...trial.trial } }]);
+        append([{ unitId: outcome.unitId, actor: "system", kind: "trial", payload: { verdict: trial.verdict, interventions, ...recordableTrial(trial.trial) } }]);
         if (trial.verdict === "rolled_back" && library && library.root !== store.root) {
           const { kind, name, version, hash } = trial.trial;
           const durable = library.current(kind, name);

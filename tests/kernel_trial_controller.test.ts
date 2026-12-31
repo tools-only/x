@@ -244,3 +244,41 @@ test("multi-track trial controller runs tool, orchestration, and prompt trials c
   assert.equal(settled.length, 3);
   assert.ok(settled.every(entry => entry.verdict === "promoted"));
 });
+
+test("a trial resumed without the outcomes of its open window settles inconclusive, not rolled back", () => {
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  // Same predicate, same closing sample: the only difference is whether the earlier outcomes survived.
+  const intact = new core.TrialController({ window: 2 });
+  intact.activate(ref, 1, {
+    baselineScore: 0.5,
+    predicate: { metric: "score", direction: "increase", compare: "vs_baseline", threshold: 0.9 },
+  });
+  intact.record({ unitId: 2, valid: true, failures: 0, score: 0.52 });
+  const judged = intact.record({ unitId: 3, valid: true, failures: 0, score: 0.51 });
+  assert.equal(judged.verdict, "rolled_back");
+  assert.equal(judged.trial.predicateEvaluation?.reason, "target_not_reached");
+
+  const resumed = new core.TrialController({ window: 2 });
+  resumed.activate(ref, 1, {
+    baselineScore: 0.5,
+    predicate: { metric: "score", direction: "increase", compare: "vs_baseline", threshold: 0.9 },
+  });
+  resumed.record({ unitId: 2, valid: true, failures: 0, score: 0.52 });
+  resumed.hydrate(resumed.exportTrials().map(trial => ({ ...trial, deltas: [], withheldDeltas: trial.deltas.length })));
+  const result = resumed.record({ unitId: 3, valid: true, failures: 0, score: 0.51 });
+  assert.equal(result.verdict, "inconclusive");
+  assert.equal(result.trial.predicateEvaluation?.reason, "outcomes_withheld_before_resume");
+});
+
+test("withheld outcomes are missing evidence before they are an adoption judgement", () => {
+  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
+  const controller = new core.TrialController({ window: 1 });
+  controller.activate(ref, 1, {
+    baselineScore: 0.5,
+    predicate: { metric: "score", direction: "increase", compare: "vs_baseline", require_adoption: true },
+  });
+  controller.hydrate(controller.exportTrials().map(trial => ({ ...trial, deltas: [], withheldDeltas: 3 })));
+  const result = controller.record({ unitId: 2, valid: true, failures: 0, score: 0.9 });
+  assert.equal(result.verdict, "inconclusive");
+  assert.equal(result.trial.predicateEvaluation?.reason, "outcomes_withheld_before_resume");
+});

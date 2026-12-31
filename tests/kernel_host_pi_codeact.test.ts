@@ -6038,3 +6038,68 @@ test("a python_probe that fails or tampers has its reflect requests discarded", 
   assert.deepEqual(await componentHead(tools, "helper"), { version: 1, retired: false });
   assert.equal(tools.has("newbie"), false);
 });
+
+// The shared stub adapter drops `score` and pins every unit to id 1, so a trial opened against it
+// has nothing to judge and never reaches a second unit.
+function scoringHost(root: string, workspaceRoot: string) {
+  const receiptOf = (raw: any) => raw.receipt ?? raw;
+  let unitId = 0;
+  return makeHost({
+    root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: ++unitId, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId, actor: "system", kind: "receipt",
+        payload: { ...receiptOf(raw), valid: receiptOf(raw).status === "executed" } }],
+      closeUnit: (raw: any) => ({ unitId, valid: receiptOf(raw).status === "executed", done: false, failures: 0,
+        provenance: "evaluator", summary: "settled", score: receiptOf(raw).score }),
+    },
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: false },
+  });
+}
+
+test("an open trial window keeps its per-unit outcomes off disk, and writes them once the window closes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-open-window-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const { tools, commands, hooks } = scoringHost(root, workspaceRoot);
+  const settleUnit = async (inputSeq: number, score: number) => {
+    writeInput(root, inputSeq, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(inputSeq));
+    const sub = await tools.get("submit_candidate").execute(`s${inputSeq}`, { action: { v: inputSeq } });
+    writeReceipt(root, inputSeq + 1, { action_id: sub.details.action_id, status: "executed", valid: true,
+      score, episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler(String(inputSeq + 1));
+  };
+  const persisted = () => JSON.parse(readFileSync(join(root, "trial-state.json"), "utf8"))
+    .trials.find((item: any) => item.name === "method");
+  const loggedTrials = () => readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter(entry => entry.kind === "trial");
+  try {
+    await settleUnit(1, 100);
+    const defined = await tools.get("reflect_component").execute("p1", {
+      op: "define", kind: "prompt", name: "method", body: "weigh the residuals", summary: "method",
+      success_predicate: { metric: "score", direction: "increase", compare: "vs_baseline", target: 110, window: 2 },
+    });
+    assert.equal(Boolean(defined.isError), false, JSON.stringify(defined));
+
+    await settleUnit(3, 103);
+    const open = persisted();
+    assert.equal(open.status, "trial", "the window must still be open for this to mean anything");
+    assert.ok(open.remaining > 0, `remaining=${open.remaining}`);
+    // What the agent declared itself stays readable; what it scored against that line does not.
+    assert.ok(open.predicate, "the agent's own predicate stays visible");
+    assert.deepEqual(open.deltas, [], "an open window must not publish the scores it has banked");
+    assert.equal(open.withheldDeltas, 1);
+    assert.deepEqual(loggedTrials().filter(entry => entry.payload.verdict === undefined)
+      .map(entry => entry.payload.deltas), [[]], "the event log must not carry the second copy either");
+
+    await settleUnit(5, 104);
+    const closed = persisted();
+    assert.equal(closed.status, "rolled_back", "104 never reaches the declared 110");
+    assert.equal(closed.deltas.length, 2, "a settled window keeps its full record");
+    assert.equal(closed.withheldDeltas, undefined);
+    assert.deepEqual(closed.deltas.map((delta: any) => delta.score), [103, 104]);
+  } finally { hooks.get("session_shutdown")?.(); }
+});
