@@ -35,12 +35,21 @@ test("row 2: a rate at 100% satisfies a 0.8 line", () => {
 });
 
 test("row 3: a missing baseline is inconclusive, not a rollback", () => {
-  const got = evaluateSuccessPredicate(trial({ metric: "score", direction: "increase", compare: "vs_baseline" },
+  // Declares a bar, so the only thing missing is the anchor the host failed to supply.
+  const got = evaluateSuccessPredicate(trial({ metric: "score", direction: "increase", compare: "vs_baseline", min_delta: 0.1 },
     [{ score: 1 }]));
   assert.equal(got.satisfied, false);
   assert.equal(got.inconclusive, true, JSON.stringify(got));
   assert.equal(got.anchor, null);
   assert.match(got.reason, /no_anchor_or_target/);
+
+  // Declaring no bar at all is also inconclusive rather than a rollback, and says so first: the
+  // declaration is incomplete whatever evidence arrives.
+  const noBar = evaluateSuccessPredicate(trial({ metric: "score", direction: "increase", compare: "vs_baseline" },
+    [{ score: 1 }]));
+  assert.equal(noBar.satisfied, false);
+  assert.equal(noBar.inconclusive, true, JSON.stringify(noBar));
+  assert.equal(noBar.reason, "no_declared_bar");
 });
 
 test("row 4: window_end reads the last observation, not the most favourable one", () => {
@@ -67,9 +76,15 @@ test("target and min_delta are orthogonal: one is a line, the other an improveme
   assert.equal(scored(0.55, 0.5, { metric: "score", direction: "increase", min_delta: 0.2 }).satisfied, false);
   assert.equal(scored(0.75, 0.5, { metric: "score", direction: "increase", min_delta: 0.2 }).satisfied, true);
 
-  // Unset min_delta still means "must actually improve", so a flat result does not pass.
+  // Unset min_delta used to mean "must actually improve", which promoted a 0.01 move on a 0.05-sd
+  // metric. "It went up at all" is a coin flip at zero effect, so it is now no claim at all.
   assert.equal(scored(0.5, 0.5, { metric: "score", direction: "increase" }).satisfied, false);
-  assert.equal(scored(0.51, 0.5, { metric: "score", direction: "increase" }).satisfied, true);
+  const unbarred = scored(0.51, 0.5, { metric: "score", direction: "increase" });
+  assert.equal(unbarred.satisfied, false, JSON.stringify(unbarred));
+  assert.equal(unbarred.inconclusive, true, "an unfalsifiable predicate is unjudged, not failed");
+  assert.equal(unbarred.reason, "no_declared_bar");
+  // The same move passes once a magnitude is named that it actually clears.
+  assert.equal(scored(0.51, 0.5, { metric: "score", direction: "increase", min_delta: 0.01 }).satisfied, true);
 
   // target alone, with no baseline to improve on, is still judged rather than left inconclusive.
   const noBaseline = evaluateSuccessPredicate(trial({ metric: "score", direction: "increase", target: 0.9 }, [{ score: 0.95 }]));

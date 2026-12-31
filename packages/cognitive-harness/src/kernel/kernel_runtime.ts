@@ -303,6 +303,10 @@ export function createSelfEvolutionSystem(options: {
       const predicate = item._host?.success_predicate as SuccessPredicate | undefined;
       const trial = trials.activate(item, continuity.snapshot().unitId, {
         baselineScore: typeof score === "number" ? score : undefined,
+        // The whole prior series, not just its last point: the predicate anchors on as many prior
+        // observations as the window will produce, so that it compares like with like. Skipped when
+        // a caller pinned trialBaselineScore, whose chosen baseline is not ours to widen.
+        ...(options.trialBaselineScore === undefined && validScores.length > 0 ? { baselineScores: validScores } : {}),
         bestBefore,
         ...(baselineMetrics ? { baselineMetrics } : {}),
         ...(baselineBreakdown ? { baselineBreakdown } : {}),

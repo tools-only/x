@@ -198,16 +198,83 @@ test("a declared target floor blocks promotion even when the anchor-delta test p
   assert.equal(result.trial.predicateEvaluation?.target, 0.9);
 });
 
-test("without a declared target, the same anchor-delta improvement still promotes", () => {
-  const controller = new core.TrialController({ window: 1 });
-  const ref = { kind: "prompt" as const, name: "method", version: 1, hash: "a" };
-  controller.activate(ref, 1, {
-    baselineScore: 0.5,
-    predicate: { metric: "score", direction: "increase", compare: "vs_baseline" },
-  });
-  const result = controller.record({ unitId: 2, valid: true, failures: 0, score: 0.51 });
-  assert.equal(result.verdict, "promoted");
-  assert.equal(result.trial.predicateEvaluation?.reason, "predicate_satisfied");
+test("the same improvement with no declared bar is unjudged, and promotes once a bar names it", () => {
+  const run = (predicate: Record<string, unknown>) => {
+    const controller = new core.TrialController({ window: 1 });
+    controller.activate({ kind: "prompt" as const, name: "method", version: 1, hash: "a" }, 1,
+      { baselineScore: 0.5, predicate });
+    return controller.record({ unitId: 2, valid: true, failures: 0, score: 0.51 });
+  };
+  // 0.51 against 0.5 used to promote on "it went up". Nothing was declared, so nothing was tested.
+  const unbarred = run({ metric: "score", direction: "increase", compare: "vs_baseline" });
+  assert.equal(unbarred.verdict, "inconclusive");
+  assert.equal(unbarred.trial.predicateEvaluation?.reason, "no_declared_bar");
+
+  const barred = run({ metric: "score", direction: "increase", compare: "vs_baseline", min_delta: 0.01 });
+  assert.equal(barred.verdict, "promoted");
+  assert.equal(barred.trial.predicateEvaluation?.reason, "predicate_satisfied");
+});
+
+test("the anchor is the same statistic over the same number of samples as the window", () => {
+  // An extremum's expectation grows with how many samples it is taken over, so max-of-window against
+  // one prior point is biased before any effect exists. Both sides must be sized alike.
+  const run = (baseline: { baselineScore?: number; baselineScores?: number[] }) => {
+    const controller = new core.TrialController({ window: 3 });
+    controller.activate({ kind: "prompt" as const, name: "method", version: 1, hash: "a" }, 1, {
+      ...baseline,
+      predicate: { metric: "score", direction: "increase", compare: "vs_baseline", min_delta: 0.05, window: 3 },
+    });
+    let last: any;
+    for (const [i, score] of [0.62, 0.61, 0.60].entries()) {
+      last = controller.record({ unitId: i + 2, valid: true, failures: 0, score });
+    }
+    return last;
+  };
+
+  const symmetric = run({ baselineScore: 0.90, baselineScores: [0.50, 0.52, 0.90] });
+  assert.equal(symmetric.trial.predicateEvaluation?.anchor_observations, 3);
+  assert.equal(symmetric.trial.predicateEvaluation?.anchor, 0.90, "max of the last three priors");
+  assert.equal(symmetric.trial.predicateEvaluation?.observed, 0.62, "max of the three window scores");
+  assert.equal(symmetric.verdict, "rolled_back");
+
+  // With a single prior the window must shrink to match it, so the extremum cannot inflate: the
+  // comparison is one sample against one, not the best of three against one.
+  const single = run({ baselineScore: 0.52 });
+  assert.equal(single.trial.predicateEvaluation?.anchor_observations, 1);
+  assert.equal(single.trial.predicateEvaluation?.anchor, 0.52);
+  assert.equal(single.trial.predicateEvaluation?.observed, 0.60, "the matched sample, not the window max 0.62");
+});
+
+test("at zero effect the window wins half the time, whatever the window length", () => {
+  // Equal-sized samples from one distribution are exchangeable, so the overall maximum falls on
+  // either side with probability 1/2 — no noise estimate required. The old single-point anchor gave
+  // n/(n+1) instead, which got *worse* as the window grew: 74.6% at n=3, 91.1% at n=10.
+  let seed = 0x2f6e2b1;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed / 0x7fffffff;
+  };
+  const promotionRate = (window: number) => {
+    const runs = 2000;
+    let promoted = 0;
+    for (let i = 0; i < runs; i++) {
+      const controller = new core.TrialController({ window });
+      controller.activate({ kind: "prompt" as const, name: "m", version: 1, hash: "a" }, 1, {
+        baselineScores: Array.from({ length: window }, rand),
+        // A bar is required for any verdict at all; make it negligible so this measures the anchor.
+        predicate: { metric: "score", direction: "increase", compare: "vs_baseline", min_delta: 1e-9, window },
+      });
+      let last: any;
+      for (let u = 0; u < window; u++) last = controller.record({ unitId: u + 2, valid: true, failures: 0, score: rand() });
+      if (last.verdict === "promoted") promoted++;
+    }
+    return promoted / runs;
+  };
+  for (const window of [3, 10]) {
+    const rate = promotionRate(window);
+    assert.ok(rate > 0.42 && rate < 0.58,
+      `window ${window}: zero-effect promotion rate ${rate.toFixed(3)} should sit at ~0.5, not ${(window / (window + 1)).toFixed(3)}`);
+  }
 });
 
 test("multi-track trial controller runs tool, orchestration, and prompt trials concurrently without superseding across tracks", () => {

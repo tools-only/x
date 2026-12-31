@@ -37,6 +37,9 @@ export type PredicateEvaluation = {
   valid_observations?: number;
   verdict_observations?: number;
   anchor: number | null;
+  /** How many prior observations the anchor was built from. Equal to the number of window
+   *  observations `observed` used, or 0 when there was no baseline to compare against. */
+  anchor_observations?: number;
   target: number | null;
   min_delta: number | null;
   abs_delta: number | null;
@@ -90,6 +93,9 @@ export type TrialState = Ref & {
   remaining: number;
   invalidStreak: number;
   baselineScore?: number;
+  /** Prior valid scores in order. The anchor is built from the tail of this, sized to the window, so
+   *  that both sides of the comparison are the same statistic over the same number of samples. */
+  baselineScores?: number[];
   bestBefore?: number;
   baselineMetrics?: Record<string, number>;
   baselineBreakdown?: Record<string, number>;
@@ -264,15 +270,33 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
   const pick = (values: number[]) => values.length === 0 ? null
     : compare === "window_end" ? values[values.length - 1]
     : wantLow ? Math.min(...values) : Math.max(...values);
+  // `pick` takes an extremum, and an extremum's expectation grows with how many samples it is taken
+  // over. Scoring it against a single prior observation is therefore biased before any effect
+  // exists: at zero effect the window wins with probability n/(n+1) — measured 74.6% at n=3 and
+  // 91.1% at n=10. Equal-sized samples make it exactly 1/2 for any continuous distribution, since
+  // the overall maximum is equally likely to fall on either side. That argument needs no sigma.
+  const priorScores = (trial.baselineScores
+    ?? (typeof trial.baselineScore === "number" ? [trial.baselineScore] : []))
+    .filter(value => typeof value === "number" && Number.isFinite(value));
   let observed: number | null = null;
   let anchor: number | null = null;
+  let anchorObservations: number | undefined;
   if (predicate.metric === "score") {
-    observed = pick(scores);
-    anchor = compare === "vs_best"
-      ? (typeof trial.bestBefore === "number" && Number.isFinite(trial.bestBefore) ? trial.bestBefore : (trial.baselineScore ?? null))
-      : compare === "window_end"
-        ? null
-        : (typeof trial.baselineScore === "number" && Number.isFinite(trial.baselineScore) ? trial.baselineScore : null);
+    if (compare === "vs_baseline") {
+      const matched = Math.min(scores.length, priorScores.length);
+      anchorObservations = matched;
+      // matched === 0 leaves the anchor absent rather than the observation, so a predicate carrying
+      // an absolute target is still judged on it when no baseline exists.
+      observed = matched > 0 ? pick(scores.slice(-matched)) : pick(scores);
+      anchor = matched > 0 ? pick(priorScores.slice(-matched)) : null;
+    } else {
+      observed = pick(scores);
+      // vs_best anchors on the all-time best, which is conservative in the other direction: it is a
+      // maximum over more samples than the window, never fewer.
+      anchor = compare === "vs_best"
+        ? (typeof trial.bestBefore === "number" && Number.isFinite(trial.bestBefore) ? trial.bestBefore : (trial.baselineScore ?? null))
+        : null;
+    }
   } else if (predicate.metric.startsWith("metrics:") || predicate.metric.startsWith("breakdown:")) {
     const isBreakdown = predicate.metric.startsWith("breakdown:");
     const key = predicate.metric.slice(isBreakdown ? "breakdown:".length : "metrics:".length);
@@ -311,6 +335,7 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     compare,
     observed,
     anchor,
+    ...(anchorObservations !== undefined ? { anchor_observations: anchorObservations } : {}),
     target: effectiveTarget,
     min_delta: minDelta,
     abs_delta: absDelta,
@@ -328,6 +353,12 @@ export function evaluateSuccessPredicate(trial: TrialState): PredicateEvaluation
     return { ...base, satisfied: false, inconclusive: true, reason: "insufficient_authoritative_observations" };
   }
   if (predicate.direction === "increase" || predicate.direction === "decrease") {
+    // "it went up at all" is not a falsifiable claim: with a fair anchor it is a coin flip at zero
+    // effect, so promoting on it registers noise as learning. Pre-registration only binds when the
+    // predicate names a magnitude, so one that names none is left unjudged instead of promoted.
+    if (minDelta === null && predicate.min_rel_delta === undefined && effectiveTarget === null) {
+      return { ...base, satisfied: false, inconclusive: true, reason: "no_declared_bar" };
+    }
     if (anchor !== null && absDelta !== null) {
       // minDelta unset means "must actually move in the declared direction"; set, it is the bar.
       const absOk = minDelta !== null ? absDelta >= minDelta : absDelta > 0;
@@ -371,6 +402,7 @@ export class TrialController {
     advisoryOnly?: boolean; failFastOnError?: boolean } = {}) {}
   activate(ref: Ref, _unitId: number, options: {
     baselineScore?: number;
+    baselineScores?: number[];
     bestBefore?: number;
     baselineMetrics?: Record<string, number>;
     baselineBreakdown?: Record<string, number>;
@@ -386,6 +418,7 @@ export class TrialController {
       remaining: options.predicate?.window ?? this.options.window ?? 3,
       invalidStreak: 0,
       baselineScore: options.baselineScore,
+      ...(options.baselineScores?.length ? { baselineScores: [...options.baselineScores] } : {}),
       ...(typeof options.bestBefore === "number" && Number.isFinite(options.bestBefore) ? { bestBefore: options.bestBefore } : {}),
       ...(options.baselineMetrics && Object.keys(options.baselineMetrics).length > 0 ? { baselineMetrics: { ...options.baselineMetrics } } : {}),
       ...(options.baselineBreakdown && Object.keys(options.baselineBreakdown).length > 0 ? { baselineBreakdown: { ...options.baselineBreakdown } } : {}),

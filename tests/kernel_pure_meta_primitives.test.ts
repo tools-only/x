@@ -130,7 +130,8 @@ test("Pure Meta: success_predicate supports metrics:<key> and breakdown:<key>", 
   assert.throws(() => normalizeSuccessPredicate({ metric: "branch_score", direction: "increase" }));
   assert.throws(() => normalizeSuccessPredicate({ metric: "unknown:foo", direction: "increase" }));
 
-  const pMet = normalizeSuccessPredicate({ metric: "metrics:elapsed_s", direction: "decrease", window: 2 })!;
+  // min_delta is what makes this a claim rather than a hope: an unbarred direction is left unjudged.
+  const pMet = normalizeSuccessPredicate({ metric: "metrics:elapsed_s", direction: "decrease", window: 2, min_delta: 10 })!;
   const tc = new TrialController({ window: 2, advisoryOnly: true });
   tc.activate({ kind: "tool", name: "opt", version: 1, hash: "h1" }, 1, { baselineMetrics: { elapsed_s: 120 }, predicate: pMet });
   tc.record({ unitId: 2, valid: true, failures: 0, authoritative: true, receiptMetrics: { elapsed_s: 90 } });
