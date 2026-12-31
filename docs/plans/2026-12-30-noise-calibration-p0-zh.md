@@ -97,7 +97,33 @@
 
 ## 9. 未核实项
 
-- 实际运行用的是 `algorithm.py` 还是 `pi_algorithm.py` 的 paired 默认值，未确认。
+- ~~实际运行用的是 `algorithm.py` 还是 `pi_algorithm.py` 的 paired 默认值~~ → **已核实（2026-12-31）：走 `pi_algorithm.py`，默认 `True`**。见下 §10。
 - 现有 `runs/` 下 `history.jsonl` 的实际条数与 `same_artifact_scores` / `paired` 字段覆盖率，未统计。
 - `combined_score` 是否对同一程序完全确定（若确定则 σ_eval ≈ 0，但不影响 σ_unit 与门的结论）。
 - `artifact_confidence` 的既有定义与计算方式未读，可能与本文的 σ_eval 重复，应先对齐避免造第二套。
+
+## 10. 执行前置（2026-12-31 核实）：预算已授权，真正的卡点是执行环境
+
+**用户已授权**（2026-12-31）：20 轮迭代、不设 token 上限。对应 `--iterations 20 --max-model-calls 0`——`pi_algorithm.py:2411` 的 `call_limit if call_limit > 0 else math.inf` 使 0 即无上限；`--max-wall-seconds` 默认 0，不额外加墙钟限制。
+
+**§9 第一项已解决，且方向有利**：`run_core_ablations.py:132` 固定 `algorithm.name=cognitive_pi`，走的是 `pi_algorithm.py:2417` 的 `paired_evaluation=bool(... , True)`——**默认开**。`algorithm.py:181` 那个 `False` 属旧 openevolve 路径，不在这条线上。所以真实运行会带 `baseline_before`/`baseline_after`，σ_eval 的第二条独立来源与交叉校验成立，这笔钱不会白花。
+
+**应跑的臂是 A1 = `static_matched`**（`config/ablations/core_ablations.json`，"w/o Online Evolution"）：不进化，每个单元载体都未变动，天然就是 §3.2 要的 σ_unit 区间。7 任务 × 3 重复 × 20 轮 ≈ 420 单元 ≈ 100 组 4 连续单元，够估 §3.3 的经验零分布。
+
+```
+python tools/run_core_ablations.py --arms A1 --tasks <任务ID> --repeats 3 \
+  --iterations 20 --max-model-calls 0 --frontier-root <frontier-engineering 路径> \
+  --output runs/p0-sigma --execute --confirm-budget
+```
+（`--execute` 必须配 `--confirm-budget`，否则 `:403` 直接报错；默认是零 API 调用的 dry-run，可先用它核对 manifest。）
+
+**但本机跑不了，这是比预算更硬的阻塞**（均经实测）：
+
+| 前置 | 实测 |
+|---|---|
+| `frontier_eval` Python 包 | **未安装** |
+| `--frontier-root` 默认 `/root/frontier-engineering` | **不存在**（且是 Linux 路径） |
+| `bwrap`（`pi_launcher.py:807` 的沙箱） | **不存在** |
+| 平台 | `win32` |
+
+所以「B 线被预算阻塞」这个说法现在**不完整**：预算已授权，缺的是一台装有 frontier-engineering 与 `frontier_eval` 的 Linux 机器。**在环境落实之前不要再向用户索要预算授权**——那不是卡点。另仍缺 `--tasks` 的具体 ID（该参数必填，仓库内无任务清单，`frontier_eval` 未安装故也枚举不出）。
