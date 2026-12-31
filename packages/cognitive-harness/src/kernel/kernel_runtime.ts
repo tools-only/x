@@ -6,7 +6,7 @@ import { ContinuityStateStore } from "./continuity_state.ts";
 import { FactLedger } from "../fact_ledger.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { LayeredComponents, type Component, type Kind, type ProofResult } from "../arc_layered_components.ts";
-import { EvolutionGate, type PublishCandidate } from "./evolution_gate.ts";
+import { EvolutionGate, type EvolutionGateOptions, type PublishCandidate } from "./evolution_gate.ts";
 import { TrialController, type PredicateEvaluation, type ProvisionalComparison, type SuccessPredicate, type TrialState } from "./trial_controller.ts";
 import { PolicyEngine, type PolicyEvent } from "./policy_engine.ts";
 import { defaultPolicy } from "./default_policy.ts";
@@ -104,6 +104,7 @@ export function createSelfEvolutionSystem(options: {
   onEventsSchedule?: { mode?: string; everyNUnits?: number; onEvents?: string[] };
   /** Grouping key for events appended without a requestId; component attribution drops unkeyed events. */
   unitRequestId?: (unitId: number) => string;
+  openedBy?: EvolutionGateOptions["openedBy"];
 }) {
   mkdirSync(options.runDir, { recursive: true });
   const log = new EventLog(join(options.runDir, "events.jsonl"));
@@ -168,6 +169,7 @@ export function createSelfEvolutionSystem(options: {
   const gate = new EvolutionGate(store, { allowedLayers: options.allowedLayers ?? CAPABILITY_LAYERS,
     allowedCarriers: options.allowedCarriers ?? CARRIER_KINDS,
     componentUsage,
+    openedBy: options.openedBy,
     enforceUsageForRevise: options.enforceUsageForRevise ?? "off",
     objectiveCompleted: () => Boolean(options.objectiveCompleted?.()
       || log.list().some(event => event.kind === "unit_outcome" && event.provenance === "evaluator" && event.payload.done === true)),

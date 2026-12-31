@@ -2,7 +2,7 @@ import { resolveEvolutionLayer, type CapabilityLayer, type CarrierKind, type Sco
 import { validatePythonTool, workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import { taskPythonRuntimeIdentity, type TaskPythonRuntime } from "../pi_task_python.ts";
 import { toCanonicalScope } from "../capability_model.ts";
-import { LayeredComponents, normalizeComponentName, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, type ProofResult, normalizeVerifyExpr } from "../arc_layered_components.ts";
+import { LayeredComponents, normalizeComponentName, withoutOpenedBy, type HostBindingMeta, type Component, type Kind, type VerifyRuleInput, type ProofResult, type PublishingPass, normalizeVerifyExpr } from "../arc_layered_components.ts";
 import { componentBodyHash } from "../arc_layered_components.ts";
 import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isWorkflowSource } from "../layered_orchestration_contract.ts";
@@ -39,6 +39,8 @@ export type EvolutionGateOptions = { allowedLayers: readonly CapabilityLayer[]; 
   componentUsage?: (kind: Kind, name: string) => { uses: number; shown: number };
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   maxUnverifiedMemoryRevisions?: number;
+  /** The review pass in flight, if any. Only the host knows; a candidate cannot supply it. */
+  openedBy?: () => PublishingPass | undefined;
   validate?: (candidate: PublishCandidate) => { ok: boolean; reason?: string; dryRunProof?: ProofResult } | Promise<{ ok: boolean; reason?: string; dryRunProof?: ProofResult }> };
 
 const VALIDATE_ROLLBACK = Symbol("validate_rollback");
@@ -312,6 +314,8 @@ export class EvolutionGate {
 
   /** publish() minus the rejection record, for staged stores: there the transaction's caller records it. */
   private async admit(candidate: PublishCandidate): Promise<{ item: Component; unchanged: boolean }> {
+    const openedBy = this.options.openedBy?.();
+    const host = withoutOpenedBy(candidate.host);
     const resolved = resolveEvolutionLayer({ kind: candidate.kind, requestedLayer: candidate.layer,
       allowedLayers: this.options.allowedLayers, allowedCarriers: this.options.allowedCarriers });
     if (!resolved.ok) throw new Error("error" in resolved ? resolved.error : "invalid evolution candidate");
@@ -363,7 +367,8 @@ export class EvolutionGate {
     if (current && !current.retired && current.layer === resolved.layer && current.hash === bodyHash
       && toCanonicalScope(current.scope) === toCanonicalScope(candidate.scope)
       && (current.when ?? undefined) === (candidate.when?.trim() || undefined)
-      && JSON.stringify(current._host) === JSON.stringify(candidate.host)) return { item: current, unchanged: true };
+      // Who publishes is not part of what is published: a later pass repeating a version writes nothing.
+      && JSON.stringify(withoutOpenedBy(current._host)) === JSON.stringify(host)) return { item: current, unchanged: true };
     const reviseMode = this.options.enforceUsageForRevise ?? "off";
     if (current && !current.retired && !candidate.restoring && reviseMode !== "off") {
       if (this.options.componentUsage) {
@@ -395,7 +400,7 @@ export class EvolutionGate {
     }
     const item = this.store.reflect(current ? "revise" : "add", candidate.kind, candidate.name, candidate.body,
       candidate.summary ?? "Agent-authored component", undefined, candidate.verify,
-      { format, layer: resolved.layer, scope: candidate.scope, status: "active", ...(candidate.when ? { when: candidate.when } : {}), _host: candidate.host, change_meta: candidate.changeMeta });
+      { format, layer: resolved.layer, scope: candidate.scope, status: "active", ...(candidate.when ? { when: candidate.when } : {}), _host: openedBy ? { ...host, opened_by: openedBy } : host, change_meta: candidate.changeMeta });
     this.store.recordLineage({ id: `${candidate.kind}/${candidate.name}@v${item.version}`, kind: candidate.kind,
       name: candidate.name, version: item.version, parent_version: current?.version ?? null, level, step: 0,
       body_hash: item.hash, hypothesis_tag: `${candidate.kind}/${candidate.name}`, verdict: "trial" });

@@ -7,7 +7,7 @@ import { basename, delimiter, dirname, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
-import { LayeredComponents, normalizeComponentName, type Component, type CompositionCaller, type Kind } from "../arc_layered_components.ts";
+import { LayeredComponents, agentView, normalizeComponentName, withoutOpenedBy, type Component, type CompositionCaller, type Kind, type PublishingPass } from "../arc_layered_components.ts";
 import { createSelfEvolutionSystem, normalizeCheckVerdict } from "./kernel_runtime.ts";
 import { normalizeSuccessPredicate, type SuccessPredicate } from "./trial_controller.ts";
 import { DEFAULT_ON_EVENTS, isReceiptStatus, settlementOf } from "./unit_settlement.ts";
@@ -366,6 +366,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
     unitRequestId: unitId => `unit:${unitId}`,
+    openedBy: () => commandPass ?? (activeAdaptTurn && publishingPass(activeAdaptTurn.boundary, 1, activeAdaptTurn.track)),
     controlBudgets: options.controlBudgets,
     components: new LayeredComponents(resolve(root, "components"), {
       limits: { prompt: 2000, subagent: 4000, orchestration: 2400, ...options.componentLimits },
@@ -632,7 +633,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     reviewState?: "delivered" | "completed";
   };
   let activeWorkflowPlan: ActiveWorkflowPlan | undefined;
-  let solveStepEvolveRequest: { component: string; version: number; hash?: string; inputSequence?: number; trigger?: string; focus?: string[] } | undefined;
+  type NamedFriction = { diagnosticRef: string; diagnosticRefResolved: boolean };
+  let solveStepEvolveRequest: { component: string; version: number; hash?: string; inputSequence?: number; trigger?: string; focus?: string[]; friction?: NamedFriction } | undefined;
   let taskEvolutionRequest: { sequence: number; reason: string; focus?: string[]; diagnosticRef?: string; diagnosticRefResolved?: boolean } | undefined;
   const workflowPlans = new Map<number, ActiveWorkflowPlan>();
   // Distinguishes several workflow preparations inside one unit by call identity, not by recency.
@@ -662,6 +664,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...snapshot.cognitiveProfile.revisedUnsupportedMemories,
     ].includes(ref);
     return { ref, present: true, resolved };
+  };
+  const namedFriction = (raw: unknown): NamedFriction | undefined => {
+    const { ref, present, resolved } = resolveDiagnosticRef(raw);
+    return present ? { diagnosticRef: ref, diagnosticRefResolved: resolved } : undefined;
   };
   const mounted = new Set<string>();
   const mountedDescriptions = new Map<string, string>();
@@ -1144,6 +1150,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
      *  `triggerSignals`: a periodic tick carries no bottleneck, but the concurrent diagnostic
      *  snapshot still rides along to ADAPT as existence/counts, not a selected cause. */
     diagnosticContext?: string;
+    /** For publisher provenance only. Kept out of `agentRequest`, which the review dossier shows the model. */
+    openingFriction?: NamedFriction;
     cadenceSnapshot: {
       review_boundary: number;
       units_since_strategy_review: number;
@@ -1155,6 +1163,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       consecutive_incomplete_reviews: number;
     };
   } | undefined
+  // The signals are the boundary's, not a pass's prompt list, which fills in a default when its filter is empty.
+  const publishingPass = (boundary: NonNullable<typeof pendingEvolution>, pass: number, track: string): PublishingPass => ({
+    boundary_sequence: boundary.sequence,
+    review_boundary: boundary.cadenceSnapshot.review_boundary,
+    pass,
+    reflect_track: track,
+    trigger_mode: boundary.triggerMode,
+    trigger_signals: [...boundary.triggerSignals],
+    ...(boundary.openingFriction
+      ? { diagnostic_ref: boundary.openingFriction.diagnosticRef, diagnostic_ref_resolved: boundary.openingFriction.diagnosticRefResolved } : {}),
+  });
+  // Command-mode passes never set activeAdaptTurn, so they name themselves here.
+  let commandPass: PublishingPass | undefined;
     // ---- L0 workspace policy: path guard + per-cycle tool counter (domain-neutral) ----
   const wsRoot = workspacePolicy ? resolve(workspacePolicy.workspaceRoot) : undefined;
   const readonlyPaths = (workspacePolicy?.readonlyPaths ?? []).map(p => resolve(p));
@@ -3689,6 +3710,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ? Math.max(2, Math.min(boundary.policy.adapt_rounds, Math.ceil(boundary.policy.adapt_rounds / 2)))
         : boundary.policy.adapt_rounds;
       try {
+        commandPass = publishingPass(boundary, passIndex, passTrack);
         review = await runEvolutionSession({ model: auditModel, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           captureRequest: snapshot => {
@@ -3720,7 +3742,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           // Rounds restart at 1 in every pass, so without the pass a dual-track review's records
           // cannot be told apart and its cost cannot be attributed to a track.
           record: item => record({ ...item, pass: passIndex, reflect_track: passTrack }) });
-      } finally { evolutionController = undefined; }
+      } finally { evolutionController = undefined; commandPass = undefined; }
       if (includesPlan && reviewedPlan && !["error", "timeout", "abort"].includes(review.termination_reason)) {
         reviewedPlan.reviewState = review.decision === "incomplete" ? "delivered" : "completed";
         recordProcess({ type: "workflow_feedback_review", component: reviewedPlan.component,
@@ -3857,7 +3879,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const restorePythonState = async () => {
     if (!kernelEnabled() || python.alive || !syncedSequence) return false;
     const restored = await python.run({ sync: { sequence: syncedSequence, task: lastTask,
-      history: publicReceipts, public_events: history().filter(event => event.sequence <= syncedSequence), components: components.list() } }, async () => ({ error: "host access is disabled during restore" }));
+      history: publicReceipts, public_events: history().filter(event => event.sequence <= syncedSequence), components: components.list().map(agentView) } }, async () => ({ error: "host access is disabled during restore" }));
     if (restored.result.error || restored.result.synced !== syncedSequence)
       throw new Error(restored.result.error ?? "kernel restore failed");
     if (restored.fresh) kernelGeneration++;
@@ -4174,7 +4196,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const item = active(String(request.kind) as Kind, name);
         components.recordRead(item.kind, name, cycle, cycle);
         recordProcess({ type: "component_read", kind: item.kind, name, version: item.version });
-        return { result: item };
+        return { result: agentView(item) };
       }
       if (request.op === "skill_binding") {
         if (!prime[2]) throw new Error("skill execution requires P3");
@@ -4476,7 +4498,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const publicEvents = events.filter(item => item.sequence <= sequence);
       const sync = kernelEnabled()
         ? await python.run({ sync: { sequence, task: lastTask, history: publicReceipts,
-          public_events: publicEvents, components: components.list() } },
+          public_events: publicEvents, components: components.list().map(agentView) } },
           async () => ({ error: "host access is disabled during sync" }))
         : { result: { synced: sequence, fresh: false }, fresh: false };
       if (event.type === "input") {
@@ -4576,7 +4598,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       return { ok: false, error: String(err) };
                     }
                   },
-                  evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown }) => {
+                  evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown; diagnostic_ref?: unknown }) => {
                     const defaultEvoNow = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
                     const evolveAllowed = Boolean(options.evolutionEnabled && !defaultEvoNow?.lockPeriodic);
                     if (!evolveAllowed) {
@@ -4605,6 +4627,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       inputSequence: plan.inputSequence,
                       ...(trigger ? { trigger } : {}),
                       ...(focus?.length ? { focus } : {}),
+                      friction: namedFriction(evolveOpts?.diagnostic_ref),
                     };
                     recordProcess({
                       type: "workflow_evolve_request",
@@ -5039,6 +5062,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         let due = false;
         let scheduleReason: string | undefined;
         let pendingAgentRequest: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] } | undefined;
+        let afterSettleFriction: NamedFriction | undefined;
+        let openingFriction: NamedFriction | undefined;
         let triggerSignals: string[] = [];
         let triggerMode: "periodic_floor" | "demand_driven" = "periodic_floor";
         let stateDemands: Array<Record<string, any>> = [];
@@ -5206,6 +5231,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               recordProcess({ type: "auto_binding_skipped", hook: "workflow_after_settle", component: orchestration.name });
             } else try {
               let wfEvolve = false;
+              let wfFriction: NamedFriction | undefined;
               const wfRes = await system.runWorkflow("afterSettle", {
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
@@ -5244,7 +5270,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       return { ok: false, error: String(err) };
                     }
                   },
-                  evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
+                  evolve: async (evolveOpts?: { diagnostic_ref?: unknown }) => {
+                    wfEvolve = true;
+                    wfFriction = namedFriction(evolveOpts?.diagnostic_ref) ?? wfFriction;
+                    return { ok: true, value: { scheduled: true } };
+                  },
                 },
               });
               if (wfRes.source) orchestration = wfRes.source;
@@ -5255,6 +5285,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               } else {
                 afterSettleState = "executed";
                 scheduledRounds = wfEvolve ? 1 : 0;
+                afterSettleFriction = wfFriction;
               }
             } catch (error) {
               afterSettleState = "error";
@@ -5515,6 +5546,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           if (due) {
             pendingAgentRequest = activeAgentRequest;
+            // Under a locked or disabled schedule a workflow's evolve() opens nothing, so its ref names nothing.
+            openingFriction = activeAgentRequest?.diagnosticRef
+              ? { diagnosticRef: activeAgentRequest.diagnosticRef, diagnosticRefResolved: Boolean(activeAgentRequest.diagnosticRefResolved) }
+              : (activeAgentRequest?.source === "workflow_solve_step" ? pendingSolveEvolve?.friction : undefined)
+                ?? (options.evolutionEnabled && !defaultEvo?.lockPeriodic ? afterSettleFriction : undefined);
           }
         }
         emitWorkflowOutcome(due, scheduleReason ?? "not_due");
@@ -5555,6 +5591,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             trackLabel: reflectTrack,
             extraStrategyPass,
             ...(pendingAgentRequest ? { agentRequest: pendingAgentRequest } : {}),
+            ...(openingFriction ? { openingFriction } : {}),
             diagnosticContext: renderDiagnosticSummary(system.diagnostics()),
             cadenceSnapshot,
             recent: publicEvents.slice(-8).filter(item => item.sequence !== lastTaskSequence && item.sequence !== sequence), loop,
@@ -6143,7 +6180,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           const readonlyFlag = Object.hasOwn(args, "readonly")
             ? (args.readonly === true ? true : undefined)
             : previousHost?.auto_scope?.readonly;
-          components.refreshHostMeta("tool", item.name, { ...previousHost,
+          // previousHost is another version's record; who published this one is on the item just written.
+          components.refreshHostMeta("tool", item.name, { ...withoutOpenedBy(previousHost),
+            ...(item._host?.opened_by ? { opened_by: item._host.opened_by } : {}),
             ...(normalizedPredicate ? { success_predicate: normalizedPredicate } : {}),
             binding_state: "bound",
             ...(kernelEnabled() ? { binding_note: `${item.body}\0${taskPythonRuntimeIdentity().python_version}` } : {}),
@@ -6298,7 +6337,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           markExactComponentUsed(item);
         }
         recordProcess({ type: "component_read", kind: item.kind, name: item.name, version: item.version });
-        return result(item);
+        return result(agentView(item));
       } catch (error) { return result(String(error), true); }
     },
   };

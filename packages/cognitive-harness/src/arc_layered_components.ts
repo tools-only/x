@@ -16,7 +16,21 @@ export interface SkillAdmissionResult { admissible: boolean; surface: "active_pa
 export interface ScopeTransitionPolicy { keepActiveOnTransfer?: (item: Component) => boolean; sameScopeLocalOnly?: boolean }
 export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: CapabilityLayer; scope?: "level" | "game" | "library"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta; change_meta?: ChangeMetadata };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
+/** The review pass that published a version, as the host observed it. */
+export type PublishingPass = {
+  boundary_sequence: number;
+  review_boundary: number;
+  pass: number;
+  reflect_track: string;
+  trigger_mode?: string;
+  trigger_signals: string[];
+  /** Absent when the pass named no friction. */
+  diagnostic_ref?: string;
+  diagnostic_ref_resolved?: boolean;
+};
 export type HostBindingMeta = {
+  /** Absent on versions no review pass published, and on records older than this field. */
+  opened_by?: PublishingPass;
   proof?: ProofResult & { counterexample?: ProofResult };
   refs?: Array<{ kind: Kind; name: string; version?: number; callable?: string; resolved: boolean }>;
   binding_state?: BindingState;
@@ -25,6 +39,15 @@ export type HostBindingMeta = {
   compiled?: Record<string, unknown>;
   offload_verified?: boolean;
 };
+/** `opened_by` describes one version record, so a copy of the rest must not carry it along. */
+export function withoutOpenedBy(meta: HostBindingMeta | undefined): HostBindingMeta | undefined {
+  if (!meta?.opened_by) return meta;
+  const { opened_by: _, ...rest } = meta;
+  return Object.keys(rest).length ? rest : undefined;
+}
+/** The record as the model may see it: publisher provenance is host bookkeeping. */
+export const agentView = (item: Component): Component =>
+  item._host?.opened_by ? { ...item, _host: withoutOpenedBy(item._host) } : item;
 export type RefinementEvent = {
   id: string;
   t: string;
@@ -509,7 +532,8 @@ export class LayeredComponents {
     if (existing && existing.hash !== item.hash) throw Error("library component version conflict");
     const counterexample = existing?._host?.proof?.counterexample ?? item._host?.proof?.counterexample;
     const imported: Component = { ...item, scope: item.scope === "library" ? "library" : "game", status: counterexample ? "contradicted" : "probation",
-      _host: { ...item._host, proof: counterexample
+      // Pass identity is local to the run that published: its sequence numbers mean nothing elsewhere.
+      _host: { ...withoutOpenedBy(item._host), proof: counterexample
         ? { outcome: "counterexample", evidenceRefs: [...counterexample.evidenceRefs], witness: counterexample.witness, counterexample }
         : undefined } };
     return this.writeImported(!activate && existing ? existing : imported, lineage, activate);
@@ -538,7 +562,7 @@ export class LayeredComponents {
     const item = this.read(kind, name, version);
     if (item.hash !== hash) throw Error("component version changed before library promotion");
     this.exportHistoryTo(target, kind, name);
-    const libraryItem = { ...item, scope: "library" as const, status: "provisional" as const };
+    const libraryItem = { ...item, scope: "library" as const, status: "provisional" as const, _host: withoutOpenedBy(item._host) };
     target.writeImported(libraryItem, this.lineageFor(kind, name).find(entry => entry.version === version));
     return target.current(kind, name)!;
   }
@@ -615,7 +639,7 @@ export class LayeredComponents {
         ? { ...item._host, auto_scope: { ...item._host.auto_scope, cross_level_watch: undefined } }
         : item._host;
       return this.reflect("revise", "memory", name, item.body, item.summary, undefined, item.verify,
-        { status: failed ? "contradicted" : "confirmed", _host: settledHost, change_meta: item.change_meta });
+        { status: failed ? "contradicted" : "confirmed", _host: withoutOpenedBy(settledHost), change_meta: item.change_meta });
     }
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
@@ -652,7 +676,7 @@ export class LayeredComponents {
       summary = prior.summary;
       verify = prior.verify;
       retired = Boolean(prior.retired);
-      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, when: prior.when, _host: prior._host, change_meta: prior.change_meta };
+      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, when: prior.when, _host: withoutOpenedBy(prior._host), change_meta: prior.change_meta };
     }
     if (format === POLICY_FORMAT || format === WORKFLOW_FORMAT) {
       if (!body?.trim() || Buffer.byteLength(body, "utf8") > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);
