@@ -168,8 +168,9 @@ test("a version copied from an earlier one does not carry its publisher", () => 
   assert.equal(store.read("skill", "note_skill", 1)._host?.opened_by?.review_boundary, 1);
 });
 
-const rejectedRow = (version: number, window_units: number, before: number, after: number) => ({ ref: `tool/probe_tool@v${version}`,
-  pass_named: "invalid_units", counted: "units settled with valid=false", window_units, before, after });
+const rejectedRow = (version: number, window_units: number, before: number, after: number,
+  earlier: { prior: number } | { units_prior: number } = { units_prior: 0 }) => ({ ref: `tool/probe_tool@v${version}`,
+  pass_named: "invalid_units", counted: "units settled with valid=false", window_units, ...earlier, before, after });
 
 test("the friction a pass named is counted over equal windows on both sides of the publication", async () => {
   const host = makeHost();
@@ -178,13 +179,47 @@ test("the friction a pass named is counted over equal windows on both sides of t
   await host.nativeReview([tool("define", 1)]);
 
   await host.unit();
-  assert.deepEqual((await host.nativeReview([])).friction_counts, { rows: [rejectedRow(1, 1, 1, 1)] });
+  assert.deepEqual((await host.nativeReview([])).friction_counts, { rows: [rejectedRow(1, 1, 1, 1, { prior: 1 })] });
 
   host.verdict.valid = true;
   const seen = [];
   for (let n = 0; n < 4; n++) { await host.unit(); seen.push((await host.nativeReview([])).friction_counts.rows[0]); }
   // Three units existed before publication, so neither side ever grows past three.
-  assert.deepEqual(seen, [rejectedRow(1, 2, 2, 1), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1)]);
+  assert.deepEqual(seen, [rejectedRow(1, 2, 2, 1, { units_prior: 1 }), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1)]);
+});
+
+/** One settled and reviewed unit per verdict; the unit at `publishAt` asks for and publishes the version. */
+async function frictionRows(verdicts: boolean[], publishAt: number) {
+  const host = makeHost();
+  const rows = [];
+  for (const [index, valid] of verdicts.entries()) {
+    host.verdict.valid = valid;
+    const publishing = index + 1 === publishAt;
+    await host.unit(publishing ? () => host.call("request_evolution", request) : undefined);
+    const surface = await host.nativeReview(publishing ? [tool("define", 1)] : []);
+    if (index + 1 > publishAt) rows.push(surface.friction_counts.rows[0]);
+  }
+  return rows;
+}
+
+test("a friction already falling before publication shows in the window preceding the before-window", async () => {
+  // The first unit is valid so that only the three units adjacent to the before-window give prior=3.
+  const rows = await frictionRows([true, false, false, false, false, false, true, true, true, true], 7);
+  assert.deepEqual(rows.at(-1), rejectedRow(1, 3, 2, 0, { prior: 3 }));
+});
+
+test("history too short for a prior window is stated, and before and after stay equal-sized", async () => {
+  assert.deepEqual((await frictionRows([false, false, false, true, true, true], 3)).at(-1),
+    rejectedRow(1, 3, 3, 0, { units_prior: 0 }));
+  assert.deepEqual((await frictionRows([false, false, false, false, true, true, true], 4)).at(-1),
+    rejectedRow(1, 3, 3, 0, { units_prior: 1 }));
+});
+
+test("all three windows hold the same number of units", async () => {
+  // Every unit has the friction, so each count is the size of its window.
+  assert.deepEqual(await frictionRows(Array(10).fill(false), 6), [
+    rejectedRow(1, 1, 1, 1, { prior: 1 }), rejectedRow(1, 2, 2, 2, { prior: 2 }), rejectedRow(1, 3, 3, 3, { prior: 3 }),
+    rejectedRow(1, 4, 4, 4, { units_prior: 2 })]);
 });
 
 test("a publication with no graded unit after it reports an insufficient window, not a comparison", async () => {

@@ -3,20 +3,26 @@ import { processResourceBreakdown } from "../process_evidence.ts";
 import { actionFingerprint, componentRef, diagnosticSnapshot, type DiagnosticSnapshot } from "./diagnostic_snapshot.ts";
 import type { ContinuityState } from "./continuity_state.ts";
 
-/** One thing counted on both sides of one version's publication. Carries no delta or verdict. */
+/** One thing counted over equal windows around one version's publication. Carries no delta or verdict. */
 export type FrictionCount = {
   ref: string;
   /** The friction named by the review pass that published `ref`; the pass may have published others. */
   pass_named: string;
   counted?: string;
-  /** Evaluator-graded settled units on each side. */
+  /** Evaluator-graded settled units in each window. */
   window_units?: number;
+  /** The window immediately preceding the before-window. */
+  prior?: number;
   before?: number;
   after?: number;
+  calls_prior?: number;
   calls_before?: number;
   calls_after?: number;
+  shown_units_prior?: number;
   shown_units_before?: number;
   shown_units_after?: number;
+  /** Replaces the `*prior` counts when the graded units ahead of the before-window do not fill a window. */
+  units_prior?: number;
   window?: "insufficient-window";
   units_before?: number;
   units_after?: number;
@@ -134,11 +140,14 @@ export function frictionCounts(options: {
     };
     const before = side(earlier.slice(-size), 0, startSeq);
     const after = side(later.slice(0, size), startSeq, endSeq + 1);
+    // The before-window holds the friction that prompted the change, so it may be an excursion.
+    const prior = earlier.length >= 2 * size ? side(earlier.slice(-2 * size, -size), 0, startSeq) : undefined;
     for (const measure of measures) {
-      const b = measure.of(before), a = measure.of(after);
-      rows.push({ ...base, counted: measure.counted, window_units: size, before: b.count, after: a.count,
-        ...(b.calls === undefined ? {} : { calls_before: b.calls, calls_after: a.calls }),
-        ...(b.shown === undefined ? {} : { shown_units_before: b.shown, shown_units_after: a.shown }) });
+      const p = prior && measure.of(prior), b = measure.of(before), a = measure.of(after);
+      rows.push({ ...base, counted: measure.counted, window_units: size,
+        ...(p ? { prior: p.count } : { units_prior: earlier.length - size }), before: b.count, after: a.count,
+        ...(b.calls === undefined ? {} : { ...(p ? { calls_prior: p.calls } : {}), calls_before: b.calls, calls_after: a.calls }),
+        ...(b.shown === undefined ? {} : { ...(p ? { shown_units_prior: p.shown } : {}), shown_units_before: b.shown, shown_units_after: a.shown }) });
     }
   }
   return rows;
