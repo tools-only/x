@@ -236,6 +236,88 @@ test("EvolutionEconomicsStore 4-bucket ledger, payback horizon decay, and contex
   assert.equal(zeroStore.idleDemotionThreshold(), null);
 });
 
+test("context tax splits by carrier kind and sums to the ledger total", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-kind-"));
+  const store = new EvolutionEconomicsStore(join(dir, "econ.json"));
+  assert.deepEqual(store.snapshotForDossier().ctx_tax_tokens_by_kind, {});
+  assert.deepEqual(store.snapshotForDossier().taxed_without_explicit_use, { count: 0, cum_tax_tokens: 0 });
+
+  store.recordContextExposure([
+    { id: "memory/a", chars: 400 }, { id: "memory/b", chars: 800 },
+    { id: "prompt/p", chars: 200 }, { id: "skill/s", chars: 1200 }, { id: "skill/empty", chars: 0 },
+  ]);
+  store.recordContextExposure([{ id: "memory/a", chars: 400 }]);
+  store.settleUnit({ unitIndex: 1, shownComponentIds: [], usedComponentIds: ["tool/t"], unitTokens: 100, valid: true });
+
+  const snap = store.snapshotForDossier();
+  assert.deepEqual(snap.ctx_tax_tokens_by_kind, { memory: 400, prompt: 50, skill: 300 });
+  assert.equal(Object.values(snap.ctx_tax_tokens_by_kind).reduce((a, b) => a + b, 0), snap.ledger.ctx_tax_tokens);
+  assert.deepEqual(snap.taxed_without_explicit_use, { count: 4, cum_tax_tokens: 750 });
+});
+
+test("a taxed component leaves taxed_without_explicit_use once a settled unit records explicit use", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-first-use-"));
+  const store = new EvolutionEconomicsStore(join(dir, "econ.json"));
+  for (let unit = 1; unit <= 3; unit++) {
+    store.recordContextExposure([{ id: "skill/s", chars: 400 }]);
+    store.settleUnit({ unitIndex: unit, shownComponentIds: ["skill/s"], usedComponentIds: [], unitTokens: 100, valid: true });
+  }
+  assert.deepEqual(store.snapshotForDossier().taxed_without_explicit_use, { count: 1, cum_tax_tokens: 300 });
+
+  // markUsed only resets the idle streak; used_units advances at settlement.
+  store.markUsed("skill/s");
+  assert.deepEqual(store.snapshotForDossier().taxed_without_explicit_use, { count: 1, cum_tax_tokens: 300 });
+
+  store.settleUnit({ unitIndex: 4, shownComponentIds: ["skill/s"], usedComponentIds: ["skill/s"], unitTokens: 100, valid: true });
+  const snap = store.snapshotForDossier();
+  assert.deepEqual(snap.taxed_without_explicit_use, { count: 0, cum_tax_tokens: 0 });
+  assert.deepEqual(snap.ctx_tax_tokens_by_kind, { skill: 300 });
+});
+
+test("lambda=0 payback gate and demotion stay pass-through with unused context tax on record", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-zero-gate-"));
+  const store = new EvolutionEconomicsStore(join(dir, "econ.json"), { tokenLambda: 0, maxUnits: 10 });
+  store.recordContextExposure([{ id: "memory/verbose", chars: 40000 }]);
+  for (let unit = 1; unit <= 6; unit++) {
+    assert.deepEqual(store.settleUnit({ unitIndex: unit, shownComponentIds: ["memory/verbose"], usedComponentIds: [], unitTokens: 4000, valid: true }).demoted, []);
+  }
+  assert.equal(store.idleDemotionThreshold(), null);
+  assert.deepStrictEqual(store.evaluatePaybackGate({ unitIndex: 9, signals: ["milestone"], estCtxAddChars: 40000 }), {
+    allow: true,
+    tier: "deep",
+    nav_light: null,
+    nav_deep: null,
+    lambda: 0,
+    effective_horizon: 1,
+    reason: "lambda_zero_unconstrained",
+  });
+});
+
+test("a state file written before the context-tax breakdown reloads with it derived from component entries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "econ-legacy-"));
+  const path = join(dir, "econ.json");
+  const entry = (used: number, tax: number) =>
+    ({ est_ctx_tokens: 100, shown_units: 2, used_units: used, unused_streak: 0, cum_tax_tokens: tax, demoted: false });
+  writeFileSync(path, JSON.stringify({
+    version: 1, lambda: 0, initial_lambda: 0, token_budget: null, max_units: null, max_horizon: 6, dual_eta: 0.05,
+    ref_unit_tokens: 4000, ref_samples: [], avg_adapt_tokens: 4000, adapt_samples: 0, gain_prior_n0: 2,
+    gain_obs_count: 0, gain_obs_mean: 0, consecutive_skips: 0, last_unit_index: 2,
+    ledger: { exec_tokens: 1000, ctx_tax_tokens: 300, adapt_tokens: 0, waste_tokens: 0, total_tokens: 1000 },
+    components: { "memory/old": entry(0, 200), "skill/read": entry(1, 100) },
+    pending_adapt_tokens: 0,
+  }), "utf8");
+
+  const store = new EvolutionEconomicsStore(path);
+  assert.deepEqual(store.snapshotForDossier().ctx_tax_tokens_by_kind, { memory: 200, skill: 100 });
+  assert.deepEqual(store.snapshotForDossier().taxed_without_explicit_use, { count: 1, cum_tax_tokens: 200 });
+  assert.equal(store.ledger.failed_unit_tokens, 0);
+
+  store.recordContextExposure([{ id: "prompt/new", chars: 400 }]);
+  const snap = new EvolutionEconomicsStore(path).snapshotForDossier();
+  assert.deepEqual(snap.ctx_tax_tokens_by_kind, { memory: 200, skill: 100, prompt: 100 });
+  assert.equal(snap.ledger.ctx_tax_tokens, 400);
+});
+
 test("EvolutionEconomicsStore VoC gate reaches deep, light, and skip under lambda>0 and E1 dual includes ADAPT burn", () => {
   const dir = mkdtempSync(join(tmpdir(), "econ-voc-tiers-"));
 

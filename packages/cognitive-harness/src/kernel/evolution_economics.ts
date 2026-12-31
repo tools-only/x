@@ -60,6 +60,8 @@ export type EvolutionEconomicsDossierSnapshot = {
   idle_demotion_threshold: number | null;
   ledger: TokenLedger;
   demoted_components: string[];
+  ctx_tax_tokens_by_kind: Record<string, number>;
+  taxed_without_explicit_use: { count: number; cum_tax_tokens: number };
 };
 
 const round4 = (n: number): number => Number(n.toFixed(4));
@@ -458,6 +460,18 @@ export class EvolutionEconomicsStore {
     const demoted = Object.entries(this.state.components)
       .filter(([, entry]) => entry.demoted)
       .map(([id]) => id);
+    const taxByKind: Record<string, number> = {};
+    const taxedWithoutUse = { count: 0, cum_tax_tokens: 0 };
+    for (const [id, entry] of Object.entries(this.state.components)) {
+      if (entry.cum_tax_tokens <= 0) continue;
+      const kind = id.split("/")[0];
+      taxByKind[kind] = (taxByKind[kind] ?? 0) + entry.cum_tax_tokens;
+      // Not a net value: for inline prompt/memory, no explicit use record does not mean zero benefit (AGENTS.md:28); it says more about skills, which need read_component.
+      if (entry.used_units === 0) {
+        taxedWithoutUse.count += 1;
+        taxedWithoutUse.cum_tax_tokens += entry.cum_tax_tokens;
+      }
+    }
     return {
       lambda: this.state.lambda,
       ref_unit_tokens: this.state.ref_unit_tokens,
@@ -466,6 +480,8 @@ export class EvolutionEconomicsStore {
       idle_demotion_threshold: this.idleDemotionThreshold(),
       ledger: { ...this.state.ledger },
       demoted_components: demoted,
+      ctx_tax_tokens_by_kind: taxByKind,
+      taxed_without_explicit_use: taxedWithoutUse,
     };
   }
 }
