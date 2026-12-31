@@ -29,7 +29,7 @@ import { createWorkspaceKernel } from "./python_workspace.ts";
 import { workspaceToolBindings } from "../workspace_tool_bridge.ts";
 import { parseUnsupportedReasoningEffortError, resolveModelReasoningProfile, type ReasoningScope, type RuntimeReasoningOverride } from "./model_profiles.ts";
 import { workflowBudgetMs } from "./workflow_runtime.ts";
-import { formatMetadataSchemaHint } from "./evolution_gate.ts";
+import { formatMetadataSchemaHint, METADATA_FIELD_LIMITS } from "./evolution_gate.ts";
 
 export type ServeRequest = {
   op: "propose" | "evolve" | "settle" | "refresh_policy" | "precheck";
@@ -2023,9 +2023,9 @@ function collectChangeMeta(changes: unknown[]) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const entry = raw as Record<string, unknown>;
     if (typeof entry.kind === "string" && typeof entry.name === "string") {
-      const rationale = boundedMeta(entry.rationale ?? entry.why, 260);
-      const useWhen = boundedMeta(entry.use_when ?? entry.when_to_use, 220);
-      const expectation = boundedMeta(entry.expectation, 280);
+      const rationale = boundedMeta(entry.rationale ?? entry.why, METADATA_FIELD_LIMITS.rationale);
+      const useWhen = boundedMeta(entry.use_when ?? entry.when_to_use, METADATA_FIELD_LIMITS.use_when);
+      const expectation = boundedMeta(entry.expectation, METADATA_FIELD_LIMITS.expectation);
       if (rationale || useWhen || expectation) changeMeta.set(`${entry.kind}:${entry.name}`, { rationale, useWhen, expectation });
     }
   }

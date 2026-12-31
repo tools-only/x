@@ -25,6 +25,7 @@ import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView, type Policy } from "../layered_orchestration_contract.ts";
 import { renderWorldState } from "./world_state.ts";
+import { METADATA_FIELD_DESCRIPTIONS, METADATA_FIELD_LIMITS, type ChangeMetadata, type ChangeMetadataField } from "./evolution_gate.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { VALID_FACT_KINDS, type FactKind } from "../fact_ledger.ts";
@@ -5916,7 +5917,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         require_adoption: Type.Optional(Type.Boolean()),
       })),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
-      scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
+      scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])),
+      // Untyped on purpose: these are advisory, and a typed string would make argument validation reject the whole call.
+      ...Object.fromEntries(Object.entries(METADATA_FIELD_DESCRIPTIONS).map(([field, description]) =>
+        [field, Type.Optional(Type.Any({ description }))])) }),
     async execute(_id, rawArgs) {
       if (!allowComponentPublication) {
         return result("online evolution is disabled: component publication is blocked in this arm", true);
@@ -6012,6 +6016,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const restoredTool = args.kind === "tool" && args.op === "restore"
           ? components.read("tool", args.name, args.version!) : undefined;
         const restored = args.op === "restore" ? components.read(args.kind as Kind, args.name, args.version!) : undefined;
+        const metadataFields = Object.keys(METADATA_FIELD_DESCRIPTIONS) as ChangeMetadataField[];
+        const supplied: ChangeMetadata = {};
+        for (const field of metadataFields) {
+          const value = args[field];
+          if (value === undefined || value === null) continue;
+          const text = (typeof value === "string" ? value : JSON.stringify(value)).trim().slice(0, METADATA_FIELD_LIMITS[field]);
+          if (text) supplied[field] = text;
+        }
+        const changeMeta = Object.keys(supplied).length ? supplied : undefined;
+        const priorVersion = components.current(args.kind as Kind, args.name)?.version;
         const rawOrchBody = restored?.body ?? args.body ?? "";
         let cleanSummary = String(restored?.summary ?? args.summary ?? "").replace(/\s+/g, " ").trim();
         if (args.kind === "skill" && !cleanSummary) {
@@ -6104,10 +6118,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           verifiedWithTestArgs = true;
         }
-        const item = args.op === "retire" ? components.reflect("retire", args.kind as Kind, args.name)
+        const item = args.op === "retire"
+          ? components.reflect("retire", args.kind as Kind, args.name, undefined, "", undefined, undefined, { change_meta: changeMeta })
           : await system.publish({ kind: args.kind as Kind, name: args.name, body: rawOrchBody,
             summary: cleanSummary, layer: args.layer ?? restored?.layer ?? defaultLayerForCarrier(args.kind as Kind),
-            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost,
+            scope: restored?.scope ?? args.scope ?? "run", when: args.when ?? restored?.when, host: publishHost, changeMeta,
             legacyOrchestration: args.kind === "orchestration" && !isExecutablePolicy(rawOrchBody) && !isWorkflowSource(rawOrchBody) });
         system.activate();
         if (item.kind === "tool") {
@@ -6133,7 +6148,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         if (args.op !== "retire" && (item.layer === "L4" || item.layer === "L5" || item.kind === "orchestration" || item.kind === "subagent")) {
           unitsSinceL4L5Action = 0;
         }
-        recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
+        recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op,
+          // An unchanged republish writes no version, so there is no change for these to describe.
+          ...(item.version !== priorVersion ? {
+            metadata_present: metadataFields.filter(field => supplied[field]),
+            metadata_absent: metadataFields.filter(field => !supplied[field]),
+          } : {}) });
         if (normalizedPredicate && args.op !== "retire") {
           recordProcess({
             type: "predicate_declared",

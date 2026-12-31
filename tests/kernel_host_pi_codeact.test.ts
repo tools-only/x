@@ -11,6 +11,9 @@ import { deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, formatMeas
 import { renderDecisionBrief } from "../packages/cognitive-harness/src/kernel/task_state.ts";
 import { normalizeSuccessPredicate } from "../packages/cognitive-harness/src/kernel/trial_controller.ts";
 import { TASK_PYTHON_FORMAT, evaluateTaskPython, taskPythonLimits, taskPythonRuntimeIdentity } from "../packages/cognitive-harness/src/pi_task_python.ts";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
+import { METADATA_FIELD_DESCRIPTIONS, METADATA_FIELD_LIMITS, type ChangeMetadataField } from "../packages/cognitive-harness/src/kernel/evolution_gate.ts";
 
 function makeHost(overrides: Partial<PiHostOptions> & { root: string; workspaceRoot?: string }) {
   const tools = new Map<string, any>();
@@ -1416,6 +1419,79 @@ test("reflect_component folds names, routes upsert, and accepts an object body",
   assert.equal(Boolean(third.isError), false, JSON.stringify(third));
   const retired = await reflect.execute("p4", { op: "retire", kind: "orchestration", name: "my-tool" });
   assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
+});
+
+test("reflect_component change metadata is optional, persisted with the version, and its presence is recorded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-change-meta-"));
+  const { tools } = makeHost({ root, allowRetireAnyKind: true });
+  const reflect = tools.get("reflect_component");
+  const read = async (version?: number) => JSON.parse((await tools.get("read_component")
+    .execute("r", { kind: "orchestration", name: "meta", ...(version ? { version } : {}) })).content[0].text);
+  const lastChange = () => readFileSync(join(root, "process-evidence.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).findLast(event => event.type === "component_change");
+  const publish = async (args: Record<string, unknown>) => {
+    const got = await reflect.execute("p", { kind: "orchestration", name: "meta", ...args });
+    assert.equal(Boolean(got.isError), false, JSON.stringify(got));
+    return got.content[0].text;
+  };
+  const all = ["rationale", "use_when", "expectation"];
+  for (const field of all) {
+    assert.equal(reflect.parameters.properties[field].description, METADATA_FIELD_DESCRIPTIONS[field as ChangeMetadataField]);
+    assert.ok(!reflect.parameters.required.includes(field));
+  }
+
+  const bare = await publish({ op: "define", body: { controls: { phase: "VERIFY" } } });
+  assert.equal(bare, "orchestration/meta v1 active");
+  assert.equal((await read()).change_meta, undefined);
+  assert.deepEqual(lastChange().metadata_present, []);
+  assert.deepEqual(lastChange().metadata_absent, all);
+
+  const full = { rationale: "  submissions skip the check  ", use_when: "after two invalid results", expectation: "valid_rate rises" };
+  const stored = { ...full, rationale: "submissions skip the check" };
+  assert.equal(await publish({ op: "redefine", body: { controls: { phase: "EXPLOIT" } }, ...full }), "orchestration/meta v2 active");
+  assert.deepEqual((await read()).change_meta, stored);
+  assert.deepEqual(lastChange().metadata_present, all);
+  assert.deepEqual(lastChange().metadata_absent, []);
+
+  // An identical body writes no version, so the earlier version keeps its own words.
+  await publish({ op: "redefine", body: { controls: { phase: "EXPLOIT" } }, rationale: "a later thought" });
+  assert.equal(lastChange().version, 2);
+  assert.equal(lastChange().metadata_present, undefined);
+  assert.deepEqual((await read()).change_meta, stored);
+
+  // A later change does not inherit the previous change's words.
+  await publish({ op: "redefine", body: { controls: { phase: "EXPLORE" } }, use_when: "while exploring", rationale: "   " });
+  assert.deepEqual((await read()).change_meta, { use_when: "while exploring" });
+  assert.deepEqual(lastChange().metadata_present, ["use_when"]);
+  assert.deepEqual(lastChange().metadata_absent, ["rationale", "expectation"]);
+
+  await publish({ op: "retire", rationale: "no longer reached" });
+  // read_component refuses retired versions, so the retiring change is read from the store.
+  assert.deepEqual(new LayeredComponents(join(root, "components")).read("orchestration", "meta", 4).change_meta, { rationale: "no longer reached" });
+  assert.deepEqual(lastChange().metadata_present, ["rationale"]);
+  assert.deepEqual((await read(2)).change_meta, stored);
+});
+
+test("reflect_component change metadata of the wrong shape or length never rejects the call", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-change-meta-shape-"));
+  const { tools } = makeHost({ root });
+  const reflect = tools.get("reflect_component");
+  const args = { op: "define", kind: "orchestration", name: "shape", body: { controls: { phase: "VERIFY" } },
+    rationale: ["a", "b"], use_when: null, expectation: "x".repeat(1000) };
+  const validated = validateToolArguments(reflect, { type: "toolCall", id: "v", name: "reflect_component", arguments: args });
+  const got = await reflect.execute("p", validated);
+  assert.equal(Boolean(got.isError), false, JSON.stringify(got));
+  const item = JSON.parse((await tools.get("read_component").execute("r", { kind: "orchestration", name: "shape" })).content[0].text);
+  assert.deepEqual(item.change_meta, { rationale: '["a","b"]', expectation: "x".repeat(METADATA_FIELD_LIMITS.expectation) });
+});
+
+test("body-preserving host transitions carry change metadata and retire does not", () => {
+  const store = new LayeredComponents(mkdtempSync(join(tmpdir(), "change-meta-store-")));
+  const change_meta = { rationale: "kept with the body" };
+  store.reflect("add", "memory", "note", "first", "", undefined, undefined, { change_meta });
+  assert.deepEqual(store.reflect("promote", "memory", "note").change_meta, change_meta);
+  assert.equal(store.reflect("retire", "memory", "note").change_meta, undefined);
+  assert.deepEqual(store.reflect("restore", "memory", "note", undefined, "", 1).change_meta, change_meta);
 });
 
 test("a receipt that reports valid:false under an unknown status settles the unit as a failure", async () => {

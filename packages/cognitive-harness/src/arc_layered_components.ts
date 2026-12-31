@@ -3,6 +3,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSyn
 import { join } from "node:path";
 import { POLICY_FORMAT, SOURCE_BYTES, WORKFLOW_FORMAT } from "./layered_orchestration_contract.ts";
 import { isValidScopeInput, normalizeScope, type CapabilityLayer, type ScopeInput } from "./capability_model.ts";
+import type { ChangeMetadata } from "./kernel/evolution_gate.ts";
 
 type SourceFormat = typeof POLICY_FORMAT | typeof WORKFLOW_FORMAT;
 const validFormat = (kind: Kind, format: unknown) => format === undefined || kind === "orchestration" && (format === POLICY_FORMAT || format === WORKFLOW_FORMAT);
@@ -13,7 +14,7 @@ export type ProofResult = { outcome: "supported" | "counterexample" | "unknown";
 export type LifecycleStatus = "active" | "provisional" | "confirmed" | "contradicted" | "probation" | "semantic_suspect" | "quarantined" | "review_due" | "variant_broken" | "dormant";
 export interface SkillAdmissionResult { admissible: boolean; surface: "active_panel" | "index_only" | "suppressed"; reason: string; conflictsWith?: string }
 export interface ScopeTransitionPolicy { keepActiveOnTransfer?: (item: Component) => boolean; sameScopeLocalOnly?: boolean }
-export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: CapabilityLayer; scope?: "level" | "game" | "library"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta };
+export type Component = { id?: string; kind: Kind; name: string; version: number; body: string; summary: string; hash: string; format?: SourceFormat; verify?: Record<string, string>; retired?: boolean; layer?: CapabilityLayer; scope?: "level" | "game" | "library"; status?: LifecycleStatus; last_promoted_level?: number; when?: string; out_branch?: string; _host?: HostBindingMeta; change_meta?: ChangeMetadata };
 export type BindingState = "bound" | "partial" | "unbound" | "stale_ref" | "invalid_fallback";
 export type HostBindingMeta = {
   proof?: ProofResult & { counterexample?: ProofResult };
@@ -614,11 +615,11 @@ export class LayeredComponents {
         ? { ...item._host, auto_scope: { ...item._host.auto_scope, cross_level_watch: undefined } }
         : item._host;
       return this.reflect("revise", "memory", name, item.body, item.summary, undefined, item.verify,
-        { status: failed ? "contradicted" : "confirmed", _host: settledHost });
+        { status: failed ? "contradicted" : "confirmed", _host: settledHost, change_meta: item.change_meta });
     }
   }
   reflect(op: ReflectOp, kind: Kind, name: string, body?: string, summary = "", version?: number,
-          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: ScopeInput; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; when?: string; _host?: HostBindingMeta }): Component {
+          verify?: Record<string, VerifyRuleInput>, metadata?: { format?: SourceFormat; layer?: Component["layer"]; scope?: ScopeInput; status?: LifecycleStatus; last_promoted_level?: number; sources?: string[]; when?: string; _host?: HostBindingMeta; change_meta?: ChangeMetadata }): Component {
     if (!NAME.test(name)) throw Error("component name must be lowercase letters, digits or underscore");
     if (metadata?.scope !== undefined && !isValidScopeInput(metadata.scope)) throw Error("invalid component scope");
     if (metadata?.layer && !/^L[1-5]$/.test(metadata.layer)) throw Error("invalid component layer");
@@ -642,6 +643,7 @@ export class LayeredComponents {
       summary = current.summary;
       verify = current.verify;
     }
+    if ((op === "promote" || op === "demote") && current) metadata = { ...metadata, change_meta: current.change_meta };
     if (op === "restore") {
       if (!version) throw Error("restore requires a version");
       const prior = this.read(kind, name, version);
@@ -650,7 +652,7 @@ export class LayeredComponents {
       summary = prior.summary;
       verify = prior.verify;
       retired = Boolean(prior.retired);
-      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, when: prior.when, _host: prior._host };
+      metadata = { layer: prior.layer, scope: prior.scope, status: prior.status, last_promoted_level: prior.last_promoted_level, when: prior.when, _host: prior._host, change_meta: prior.change_meta };
     }
     if (format === POLICY_FORMAT || format === WORKFLOW_FORMAT) {
       if (!body?.trim() || Buffer.byteLength(body, "utf8") > SOURCE_BYTES) throw Error(`orchestration source must have 1–${SOURCE_BYTES} UTF-8 bytes`);

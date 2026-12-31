@@ -11,7 +11,7 @@ import { parseLoopSpec } from "../layered_loop.ts";
 import { applyWorkflowPatch, compileWorkflow, DEFAULT_WORKFLOW_V0 } from "./workflow_runtime.ts";
 import { validateWhenExpr } from "./world_state.ts";
 
-export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; when?: string; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean };
+export type PublishCandidate = { kind: Kind; name: string; body: string; layer?: CapabilityLayer; scope: ScopeInput; summary?: string; verify?: Record<string, string>; when?: string; host?: HostBindingMeta; legacyOrchestration?: boolean; restoring?: boolean; changeMeta?: ChangeMetadata };
 export type ChangeOp = "add" | "revise" | "retire" | "restore";
 export type ChangeMetadataField = "rationale" | "use_when" | "expectation";
 export const METADATA_FIELD_DESCRIPTIONS: Record<ChangeMetadataField, string> = {
@@ -19,6 +19,8 @@ export const METADATA_FIELD_DESCRIPTIONS: Record<ChangeMetadataField, string> = 
   use_when: "when the model should reach for it",
   expectation: "what observable outcome it predicts",
 };
+export type ChangeMetadata = Partial<Record<ChangeMetadataField, string>>;
+export const METADATA_FIELD_LIMITS: Record<ChangeMetadataField, number> = { rationale: 260, use_when: 220, expectation: 280 };
 export const REQUIRED_METADATA: Record<ChangeOp, readonly ChangeMetadataField[]> = {
   add: ["rationale", "use_when", "expectation"],
   revise: ["rationale", "use_when", "expectation"],
@@ -393,7 +395,7 @@ export class EvolutionGate {
     }
     const item = this.store.reflect(current ? "revise" : "add", candidate.kind, candidate.name, candidate.body,
       candidate.summary ?? "Agent-authored component", undefined, candidate.verify,
-      { format, layer: resolved.layer, scope: candidate.scope, status: "active", ...(candidate.when ? { when: candidate.when } : {}), _host: candidate.host });
+      { format, layer: resolved.layer, scope: candidate.scope, status: "active", ...(candidate.when ? { when: candidate.when } : {}), _host: candidate.host, change_meta: candidate.changeMeta });
     this.store.recordLineage({ id: `${candidate.kind}/${candidate.name}@v${item.version}`, kind: candidate.kind,
       name: candidate.name, version: item.version, parent_version: current?.version ?? null, level, step: 0,
       body_hash: item.hash, hypothesis_tag: `${candidate.kind}/${candidate.name}`, verdict: "trial" });
