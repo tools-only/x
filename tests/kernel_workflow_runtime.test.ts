@@ -103,6 +103,59 @@ test("WorldState separates facts (sensors), supported laws, unverified hypothese
   assert.match(summary, /Refuted \(1\): bad_claim@v1 witness=oom at size 1024/);
 });
 
+const renderFixture = (factText: string): core.WorldStateSnapshot => ({
+  unitId: 3,
+  phase: "EXPLORE",
+  invalidStreak: 1,
+  noProgressStreak: 2,
+  contradictions: 1,
+  facts: [1, 2, 3, 4].map(i => ({ key: `outcome:${i}`, text: factText })),
+  supportedLaws: [{ name: "law", version: 1, summary: "bound it", status: "supported", revisions: 1 }],
+  hypotheses: [{ name: "guess", version: 2, summary: "tile", status: "hypothesis", revisions: 2 }],
+  refuted: [{ name: "bad", version: 1, summary: "no check", status: "refuted", revisions: 1, witness: "oom",
+    checks: [{ checker: "tool/guard@v1", target: "memory/bad@v1", result: "counterexample", coverage: { evidenceRefs: ["e1"], complete: true } }] }],
+  refutedIds: ["bad"],
+  hypothesisIds: ["guess"],
+});
+
+const RENDER_HEADER = "WorldState(unit=3, phase=EXPLORE, invalid_streak=1, no_progress=2, contradictions=1)";
+
+test("renderWorldState output is byte-identical when the full render fits, including at the exact cap", () => {
+  const expected = [
+    RENDER_HEADER,
+    "Facts (4): [outcome:1] ok | [outcome:2] ok | [outcome:3] ok | [outcome:4] ok",
+    "SupportedLaws (1): law@v1 (bound it)",
+    "Hypotheses (1): guess@v2 [unverified, rev=2]",
+    "Refuted (1): bad@v1 witness=oom",
+    "Checks (1): tool/guard@v1 -> memory/bad@v1 -> counterexample [coverage 1]",
+  ].join("\n");
+  assert.equal(core.renderWorldState(renderFixture("ok")), expected);
+  assert.equal(core.renderWorldState(renderFixture("ok"), expected.length), expected);
+});
+
+test("renderWorldState over budget truncates within sections and keeps every non-empty one, marked", () => {
+  const out = core.renderWorldState(renderFixture("x".repeat(300)), 600);
+  assert.ok(out.length <= 600);
+  const lines = out.split("\n");
+  assert.equal(lines[0], RENDER_HEADER);
+  assert.match(lines[1]!, /^Facts \(4\): \[outcome:1\] x+\.\.\.\[truncated\]$/);
+  // Sections shorter than their equal share stay whole and hand the surplus to the long one.
+  assert.deepEqual(lines.slice(2), [
+    "SupportedLaws (1): law@v1 (bound it)",
+    "Hypotheses (1): guess@v2 [unverified, rev=2]",
+    "Refuted (1): bad@v1 witness=oom",
+    "Checks (1): tool/guard@v1 -> memory/bad@v1 -> counterexample [coverage 1]",
+  ]);
+  assert.ok(out.length >= 596, `surplus left unused: ${out.length}`);
+
+  const tight = core.renderWorldState(renderFixture("x".repeat(300)), 300);
+  assert.ok(tight.length <= 300);
+  for (const label of ["Facts (4):", "SupportedLaws (1):", "Hypotheses (1):", "Refuted (1):", "Checks (1):"]) {
+    assert.ok(tight.includes(`\n${label}`), label);
+  }
+  assert.match(tight, /\.\.\.\[truncated\]/);
+});
+
 test("missing optional workflow entrypoints do not record invocations and hot updates use new metadata", async () => {
   const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-entries-")) });
   const absent = `// workflow-ts-v1\n// function solveStep is mentioned only in a comment\nexport async function afterSettle(_outcome, _ctx) { return null; }`;

@@ -319,5 +319,24 @@ export function renderWorldState(state: WorldStateSnapshot, maxChars = 1600): st
       `${check.checker} -> ${check.target} -> ${check.result} [coverage ${check.coverage.evidenceRefs.length}${check.coverage.complete ? "" : ", incomplete"}]`).join("; ")}`);
   }
   const joined = lines.join("\n");
-  return joined.length <= maxChars ? joined : `${joined.slice(0, Math.max(0, maxChars - 16))}\n...[truncated]`;
+  // The fitting path stays byte-identical so existing experiment arms remain comparable.
+  if (joined.length <= maxChars) return joined;
+  const [header, ...sections] = lines;
+  const marker = "...[truncated]";
+  let budget = maxChars - header.length - sections.length;
+  let over = sections;
+  let share = 0;
+  while (over.length) {
+    share = Math.floor(budget / over.length);
+    const within = over.filter(line => line.length <= share);
+    if (!within.length) break;
+    for (const line of within) budget -= line.length;
+    over = over.filter(line => line.length > share);
+  }
+  return [header, ...sections.map(line => {
+    if (line.length <= share) return line;
+    // The section label survives even a cap too small for its share.
+    const keep = Math.max(line.indexOf(":") + 1, share - marker.length);
+    return keep + marker.length < line.length ? `${line.slice(0, keep)}${marker}` : line;
+  })].join("\n");
 }
