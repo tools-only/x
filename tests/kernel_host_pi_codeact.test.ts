@@ -6103,3 +6103,27 @@ test("an open trial window keeps its per-unit outcomes off disk, and writes them
     assert.deepEqual(closed.deltas.map((delta: any) => delta.score), [103, 104]);
   } finally { hooks.get("session_shutdown")?.(); }
 });
+
+test("the CodeAct arm withdraws the reflect_component form and evolves through code instead", async () => {
+  const form = reflectHost("codeact-arm-form-");
+  const code = reflectHost("codeact-arm-code-", {}, { enableCodeAct: true });
+  assert.equal(form.tools.has("reflect_component"), true, "the comparison arm keeps the form");
+  assert.equal(code.tools.has("reflect_component"), false, "the CodeAct arm must not offer the form");
+  // Withdrawing the offer must not withdraw the mechanism: the drain still calls that same handler.
+  await probeJson(code.tools, ...toolDef("helper", "v1"));
+  assert.deepEqual(await componentHead(code.tools, "helper"), { version: 1, retired: false });
+  const revised = await probeJson(code.tools, `ctx.revise("tool", "helper", body=${pyBody("helper", "v2")})`);
+  assert.deepEqual(revised.payload.rejected, [], JSON.stringify(revised.payload));
+  assert.deepEqual(await componentHead(code.tools, "helper"), { version: 2, retired: false });
+});
+
+test("the CodeAct arm is refused where no probe would be registered to replace the form", () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-arm-misconfig-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  // Each of these leaves python_probe unregistered, so withdrawing the form would mute the agent.
+  assert.throws(() => makeAdaptCapableHost(root, workspaceRoot, { enablePythonTool: true }, { enableCodeAct: true }),
+    /enableCodeAct requires the python_probe path/);
+  assert.throws(() => makeAdaptCapableHost(root, workspaceRoot, {}, { enableCodeAct: true, evolutionEnabled: false }),
+    /enableCodeAct requires the python_probe path/);
+});

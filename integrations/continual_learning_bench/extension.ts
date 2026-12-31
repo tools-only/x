@@ -68,6 +68,9 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
   const starterPack = process.env.CLBENCH_STARTER_PACK !== undefined
     ? process.env.CLBENCH_STARTER_PACK === "1"
     : (preset?.starterPack ?? false);
+  const enableCodeAct = process.env.CLBENCH_CODEACT !== undefined
+    ? process.env.CLBENCH_CODEACT === "1"
+    : (preset?.enableCodeAct ?? false);
   const tokenLambda = process.env.CLBENCH_TOKEN_LAMBDA !== undefined && process.env.CLBENCH_TOKEN_LAMBDA !== ""
     ? Number(process.env.CLBENCH_TOKEN_LAMBDA)
     : preset?.tokenLambda ?? 0;
@@ -150,6 +153,7 @@ export default function clBenchCognitiveExtension(pi: ExtensionAPI) {
       ...(preset.continuityMaxChars !== undefined ? { continuityMaxChars: preset.continuityMaxChars } : {}),
     } : {}),
     starterPack,
+    enableCodeAct,
     consistencyMode,
     evolutionPolicyMode,
     ...(policyEta !== undefined && Number.isFinite(policyEta) && policyEta >= 0 ? { policyEta } : {}),

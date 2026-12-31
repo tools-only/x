@@ -174,6 +174,10 @@ export type PiHostOptions = {
   historicalTraceReplay?: boolean;
   prime: boolean[]; projectionThreshold?: number; projectionEnabled?: boolean; settlementEnabled?: boolean; evolutionEnabled?: boolean;
   allowComponentPublication?: boolean;
+  /** Selects the action language rather than the mechanism: on this arm the evolution operations are
+   *  reached by writing code (harness_ctx) and the JSON form is not offered. Off by default, so the
+   *  arm that keeps the form stays the comparison it is supposed to be. */
+  enableCodeAct?: boolean;
   autoBind?: boolean;
   continuityMode?: "structured" | "rolling_summary";
   continuityMaxChars?: number;
@@ -465,6 +469,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const projectionEnabled = options.projectionEnabled;
   const settlementEnabled = options.settlementEnabled;
   const allowComponentPublication = options.allowComponentPublication !== false;
+  // ctx.revise/restore/retire reach the handler through the probe's request file, so withdrawing the
+  // JSON form where no probe will be registered would leave the arm unable to evolve at all. Refused
+  // at install rather than discovered as a mute agent halfway through a run.
+  const codeActOnly = options.enableCodeAct === true;
+  if (codeActOnly && !(workspacePolicy && !kernelEnabled() && options.evolutionEnabled && typeof pi.setActiveTools === "function")) {
+    throw new Error("enableCodeAct requires the python_probe path: a workspacePolicy, enablePythonTool=false, evolutionEnabled, and setActiveTools");
+  }
   const autoBindEnabled = options.autoBind !== false;
   const continuityMode = options.continuityMode ?? "structured";
   const continuityMaxChars = Math.max(64, Math.floor(options.continuityMaxChars ?? 8192));
@@ -6415,7 +6426,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       return isFormatFailure(failure) ? formatRejection(failure + hint) : result(failure + hint, true);
     }
   };
-  pi.registerTool(reflectTool);
+  // Built either way: the probe's drain validates against this schema and calls this handler, so the
+  // two action languages stay one mechanism. Only the offer to the model is withdrawn. The
+  // command-mode strategy pass keeps its own copy, because that pass has no probe to call instead.
+  if (!codeActOnly) pi.registerTool(reflectTool);
   // earlyStop: the Agent may stop searching when it judges the plateau settled.
   // Validated against minNoProgressStreak; evidence is attached to a terminating tool result.
   if (earlyStop?.enabled) {
