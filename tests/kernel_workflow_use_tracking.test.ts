@@ -504,3 +504,138 @@ test("workflow feedback does not borrow a prior unit's outcome for the same vers
   assert.equal(dossier.workflow_use.settlement, undefined, "unit 2's receipt must not describe unit 3");
   assert.equal(dossier.workflow_use.schedule, undefined, "unit 2's scheduling decision must not describe unit 3");
 });
+
+async function nextTaskPrompt(body: string, extraDefines: Array<Record<string, unknown>> = [], consultAnswer = "") {
+  const root = mkdtempSync(join(tmpdir(), "wf-plan-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root, workspaceRoot: ws,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 10 } });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false });
+  await publishWorkflow(commands, body, extraDefines);
+  const ctx = makeAdaptCtx(() => ({ role: "assistant", stopReason: "stop", usage: {},
+    content: [{ type: "text", text: consultAnswer }] }));
+  // The workflow's runAgent consults through the context of the last TASK turn.
+  await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("3");
+  const start = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+  return { prompt: String(start.systemPrompt), events: processEvents(root) };
+}
+
+/** The evolve trigger is recorded verbatim, which makes values seen inside the workflow observable. */
+const receiptsFrom = (events: Array<Record<string, any>>) =>
+  JSON.parse(events.find(event => event.type === "workflow_evolve_request")!.trigger);
+
+test("deliver puts a value the workflow computed into the next TASK prompt", async () => {
+  const { prompt, events } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const total = [3, 4, 5].reduce((sum, n) => sum + n, 0);",
+    "  await ctx.deliver({ total }, 'totals');",
+    "  await ctx.deliver('total is ' + total);",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"));
+  assert.ok(prompt.includes('[Workflow Plan (unit_prep_wf@v1)]\nresult(totals): {"total":12}\nresult: total is 12'), prompt);
+  assert.ok(events.some(event => event.type === "workflow_solve_step"));
+});
+
+test("the workflow plan budget keeps the earliest calls, cuts the tail and records what it dropped", async () => {
+  const { prompt, events } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const first = await ctx.deliver('A'.repeat(2000), 'first');",
+    "  const second = await ctx.deliver('B'.repeat(3000), 'second');",
+    "  const third = await ctx.deliver('TAIL_SENTINEL', 'third');",
+    "  const late = await ctx.step({ instruction: 'LATE_INSTRUCTION' });",
+    "  await ctx.evolve({ trigger: JSON.stringify([first.value, second.value, third.value, late.value]) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"));
+  const block = /\[Workflow Plan \(unit_prep_wf@v1\)\][\s\S]*?\n\[Workflow Plan truncated[^\]]*\]/.exec(prompt)![0];
+  assert.ok(block.length <= 4000, `block is ${block.length} chars`);
+  assert.ok(block.length > 3900, `block is ${block.length} chars`);
+  assert.ok(block.includes(`result(first): ${"A".repeat(2000)}\n`));
+  const kept = /result\(second\): (B+) \[cut\]/.exec(block)![1]!.length;
+  assert.ok(!prompt.includes("TAIL_SENTINEL"));
+  assert.ok(!prompt.includes("LATE_INSTRUCTION"));
+
+  const dropped = 3000 - kept + "TAIL_SENTINEL".length + "LATE_INSTRUCTION".length;
+  assert.ok(block.endsWith(`[Workflow Plan truncated at 4000 chars: 2 item(s) omitted, 1 item(s) cut short, ${dropped} chars not shown]`), block.slice(-160));
+  const fact = events.find(event => event.type === "workflow_plan_truncated")!;
+  assert.deepEqual(
+    [fact.component, fact.version, fact.budget_chars, fact.dropped_items, fact.cut_items, fact.dropped_chars],
+    ["unit_prep_wf", 1, 4000, 2, 1, dropped]);
+  assert.deepEqual(receiptsFrom(events), [
+    { staged: true, offered_chars: 2000, accepted_chars: 2000 },
+    { staged: true, offered_chars: 3000, accepted_chars: kept },
+    { staged: false, offered_chars: 13, accepted_chars: 0 },
+    { staged: false, skills: [], prompts: [], memories: [], instruction: { offered_chars: 16, accepted_chars: 0 } },
+  ]);
+});
+
+test("the workflow plan budget is spent in call order when calls overlap", async () => {
+  const { prompt } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  await Promise.all([ctx.runTool('order_probe', {}), ctx.deliver('Z'.repeat(5000))]);",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [{ op: "define", kind: "tool", name: "order_probe", summary: "probe", body: "def order_probe(args):\n    return {'seen': 'FIRST_CALL'}\n" }]);
+  assert.match(prompt, /tool\(order_probe\): \{"seen":\s*"FIRST_CALL"\}\nresult: ZZZ/);
+});
+
+test("step reports what reached the plan instead of always claiming success", async () => {
+  const { events } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const empty = await ctx.step({ instruction: '   ' });",
+    "  const short = await ctx.step({ instruction: 'early' });",
+    "  const long = await ctx.step({ instruction: 'x'.repeat(500), skills: ['s', 's'] });",
+    "  const read = (long.value as { instruction: { accepted_chars: number } }).instruction.accepted_chars;",
+    "  await ctx.evolve({ trigger: JSON.stringify([empty.value, short.value, long.value, read]) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"));
+  assert.deepEqual(receiptsFrom(events), [
+    { staged: false, skills: [], prompts: [], memories: [] },
+    { staged: true, skills: [], prompts: [], memories: [], instruction: { offered_chars: 5, accepted_chars: 5 } },
+    { staged: true, skills: ["s"], prompts: [], memories: [], instruction: { offered_chars: 500, accepted_chars: 400 } },
+    400,
+  ]);
+  assert.equal(events.find(event => event.type === "workflow_plan_truncated"), undefined);
+});
+
+test("under budget, staged materials, tool summaries and agent notes are unchanged", async () => {
+  const answer = "n".repeat(400);
+  const { prompt, events } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  await ctx.step({ skills: ['reg_skill'], prompts: ['reg_prompt'], memories: ['reg_memory'], instruction: 'do it', feedback: { kind: 'k' } });",
+    "  await ctx.runTool('reg_long', {});",
+    "  await ctx.runAgent('reg_agent', { question: 'why' });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [
+    { op: "define", kind: "skill", name: "reg_skill", summary: "s", when: "never", body: "SKILL_BODY_MARK" },
+    { op: "define", kind: "prompt", name: "reg_prompt", summary: "p", when: "never", body: "PROMPT_BODY_MARK" },
+    { op: "define", kind: "memory", name: "reg_memory", summary: "m", body: "MEMORY_BODY_MARK" },
+    { op: "define", kind: "tool", name: "reg_long", summary: "t", body: "def reg_long(args):\n    return 'q' * 400\n" },
+    { op: "define", kind: "subagent", name: "reg_agent", summary: "a", body: "Answer briefly." },
+  ], answer);
+  const summary = JSON.stringify("q".repeat(400)).slice(0, 300);
+  assert.ok(prompt.includes([
+    "[Workflow Plan (unit_prep_wf@v1)]",
+    "instruction: do it",
+    'instruction: feedback: {"kind":"k"}',
+    `tool(reg_long): ${summary}`,
+    `agent(reg_agent): ${answer.slice(0, 350)}`,
+  ].join("\n") + "\n"), prompt);
+  assert.ok(!prompt.includes("Workflow Plan truncated"));
+  for (const mark of ["SKILL_BODY_MARK", "PROMPT_BODY_MARK", "MEMORY_BODY_MARK"]) assert.ok(prompt.includes(mark), mark);
+  const prepared = events.find(event => event.type === "workflow_solve_step")!;
+  assert.deepEqual([prepared.skills, prepared.prompts, prepared.memories, prepared.tools_run], [["reg_skill"], ["reg_prompt"], ["reg_memory"], 1]);
+  assert.equal(prepared.tools[0].truncated, true);
+  assert.equal(events.find(event => event.type === "workflow_plan_truncated"), undefined);
+});

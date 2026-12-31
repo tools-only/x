@@ -80,6 +80,7 @@ export type WorkflowHandlers = {
   runAgent?: (input: AgentOptions & { name: string }, signal?: AbortSignal) => Promise<RpcHandlerResult> | RpcHandlerResult;
   evolve?: (options: EvolveOptions) => Promise<RpcHandlerResult> | RpcHandlerResult;
   submit?: (payload: unknown) => Promise<RpcHandlerResult> | RpcHandlerResult;
+  deliver?: (input: { value?: unknown; label?: unknown }) => Promise<RpcHandlerResult> | RpcHandlerResult;
 };
 
 export type WorkflowOpRecord = {
@@ -305,6 +306,10 @@ export async function executeWorkflow(options: {
           res = options.handlers.submit
             ? await options.handlers.submit(args?.payload)
             : { ok: true, value: args?.payload ?? null };
+        } else if (op === "deliver") {
+          res = options.handlers.deliver
+            ? await options.handlers.deliver(args ?? {})
+            : { ok: false, error: "deliver handler unavailable" };
         } else {
           res = { ok: false, error: `unsupported workflow op: ${op}` };
         }
@@ -390,11 +395,15 @@ export async function dryRunWorkflowCandidate(options: {
   try {
     const compiled = await compileWorkflow(options.candidate.body, 5000);
     const stubHandlers: WorkflowHandlers = {
-      step: () => ({ ok: true, value: { stub: true } }),
+      // Mirrors the live receipt shape, so a program that reads it is not rejected at publication.
+      step: opts => ({ ok: true, value: { stub: true, staged: true,
+        skills: opts.skills ?? [], prompts: opts.prompts ?? [], memories: opts.memories ?? [],
+        instruction: { offered_chars: 0, accepted_chars: 0 }, feedback: { offered_chars: 0, accepted_chars: 0 } } }),
       runTool: () => ({ ok: true, value: { ok: true } }),
       runAgent: () => ({ ok: true, value: { verdict: "stub" } }),
       evolve: opts => ({ ok: true, value: { scheduled: true, ...opts } }),
       submit: payload => ({ ok: true, value: payload ?? null }),
+      deliver: () => ({ ok: true, value: { staged: true, offered_chars: 0, accepted_chars: 0 } }),
     };
     let tested = 0;
     if (compiled.entrypoints.solveStep) {
@@ -407,14 +416,14 @@ export async function dryRunWorkflowCandidate(options: {
         maxOps: 16,
         timeoutMs: 3000,
       });
-      if (!res.ops.some(op => op.op === "step" || op.op === "submit")) {
+      if (!res.ops.some(op => op.op === "step" || op.op === "submit" || op.op === "deliver")) {
         return {
           ok: false,
           samplesTested: tested,
           falsePositives: 0,
           missedFailures: 0,
-          counterexample: { kind: "policy_error", unitId: options.snapshot.state.unitId, error: "solveStep made no step or submit calls" },
-          reason: `dry-run rejected orchestration/${options.candidate.name}: solveStep must issue at least one ctx.step or ctx.submit call`,
+          counterexample: { kind: "policy_error", unitId: options.snapshot.state.unitId, error: "solveStep made no step, submit, or deliver calls" },
+          reason: `dry-run rejected orchestration/${options.candidate.name}: solveStep must issue at least one ctx.step or ctx.submit call (ctx.deliver also counts)`,
         };
       }
       if (res.ops.some(op => op.error?.includes("op budget exceeded"))) {

@@ -286,7 +286,7 @@ export function initialState(){return null;}
 export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}
 3) Executable // workflow-ts-v1 (ABI types are pre-bound by runtime; no imports needed):
 // workflow-ts-v1
-export async function solveStep(ctx){return await ctx.step({instruction:"..."});}`;
+export async function solveStep(ctx){await ctx.step({instruction:"..."});return await ctx.deliver("what this step computed","note");}`;
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
 /**
  * Slice 4 (format grace): a rejection is a *format* slip when it is about how the request was
@@ -612,6 +612,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const ROLE_OUTPUTS_TOTAL_CHARS = 1200;
   // Matches the largest body the publish surface already accepts (the 12KB workflow source).
   const SOURCE_PATH_MAX_CHARS = 12000;
+  const WORKFLOW_PLAN_TOTAL_CHARS = 4000;
+  const WORKFLOW_PLAN_CUT_MARK = " [cut]";
+  type WorkflowPlanOmission = { items: number; cut: number; chars: number };
+  const workflowPlanHeader = (component: string, version: number) => `[Workflow Plan (${component}@v${version})]`;
+  const workflowPlanNotice = (omitted: WorkflowPlanOmission) =>
+    `[Workflow Plan truncated at ${WORKFLOW_PLAN_TOTAL_CHARS} chars: ${omitted.items} item(s) omitted, ${omitted.cut} item(s) cut short, ${omitted.chars} chars not shown]`;
   // Everything a workflow preparation did is frozen here at the boundary that produced it:
   // component version/hash and input sequence are copied, never re-read later, so a settlement or a
   // dossier line cannot credit a version the agent published afterwards (01-minimum-loop B).
@@ -626,6 +632,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     instructions: string[];
     toolOutputs: Array<{ tool: string; summary: string }>;
     agentNotes: Array<{ agent: string; answer: string }>;
+    deliveries: Array<{ label: string; value: string }>;
+    omitted: WorkflowPlanOmission;
     evolveRequested: boolean;
     inputSequence?: number;
     workflowCall?: number;
@@ -4619,6 +4627,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               instructions: [],
               toolOutputs: [],
               agentNotes: [],
+              deliveries: [],
+              omitted: { items: 0, cut: 0, chars: 0 },
               evolveRequested: false,
               inputSequence: sequence,
               workflowCall: ++workflowCallsThisUnit,
@@ -4627,11 +4637,44 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               tools: [],
             };
             const pushUnique = (list: string[], items: unknown) => {
-              if (!Array.isArray(items)) return;
+              const accepted: string[] = [];
+              if (!Array.isArray(items)) return accepted;
               for (const raw of items) {
                 const name = String(raw ?? "").trim();
-                if (name && !list.includes(name)) list.push(name);
+                if (!name || accepted.includes(name)) continue;
+                accepted.push(name);
+                if (!list.includes(name)) list.push(name);
               }
+              return accepted;
+            };
+            // The notice and the cut mark are reserved up front, so a truncated block stays within budget.
+            let planRoom = WORKFLOW_PLAN_TOTAL_CHARS - workflowPlanHeader(plan.component, plan.version).length - WORKFLOW_PLAN_CUT_MARK.length
+              - 1 - workflowPlanNotice({ items: Number.MAX_SAFE_INTEGER, cut: 1, chars: Number.MAX_SAFE_INTEGER }).length;
+            // Strict tail cut: the first line that does not fit closes the plan. Letting a later, shorter
+            // line into the leftover space would be the host choosing what survives.
+            const admit = (prefix: string, content: string): { text?: string; chars: number } => {
+              const space = plan.omitted.items || plan.omitted.cut ? -1 : planRoom - 1 - prefix.length;
+              if (content.length <= space) {
+                planRoom -= 1 + prefix.length + content.length;
+                return { text: content, chars: content.length };
+              }
+              if (space > 0) {
+                plan.omitted.cut++;
+                plan.omitted.chars += content.length - space;
+                return { text: content.slice(0, space) + WORKFLOW_PLAN_CUT_MARK, chars: space };
+              }
+              plan.omitted.items++;
+              plan.omitted.chars += content.length;
+              return { chars: 0 };
+            };
+            // The budget is spent in call order, not completion order: `turn` resolves once every call
+            // made before this one is done with the plan.
+            let earlierCalls: Promise<unknown> = Promise.resolve();
+            const inCallOrder = <R>(run: (turn: Promise<unknown>) => Promise<R>): Promise<R> => {
+              const turn = earlierCalls;
+              const done = run(turn);
+              earlierCalls = Promise.allSettled([turn, done]);
+              return done;
             };
             try {
               const wfRes = await system.runWorkflow("solveStep", {
@@ -4639,19 +4682,44 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 noProgressStreak,
                 timeoutMs: 30_000,
                 handlers: {
-                  step: async stepOpts => {
-                    pushUnique(plan.skills, stepOpts.skills);
-                    pushUnique(plan.prompts, stepOpts.prompts);
-                    pushUnique(plan.memories, stepOpts.memories);
-                    if (typeof stepOpts.instruction === "string" && stepOpts.instruction.trim()) {
-                      plan.instructions.push(stepOpts.instruction.trim().slice(0, 400));
+                  step: stepOpts => inCallOrder(async turn => {
+                    await turn;
+                    const skills = pushUnique(plan.skills, stepOpts.skills);
+                    const prompts = pushUnique(plan.prompts, stepOpts.prompts);
+                    const memories = pushUnique(plan.memories, stepOpts.memories);
+                    let instruction: { offered_chars: number; accepted_chars: number } | undefined;
+                    let feedback: { offered_chars: number; accepted_chars: number } | undefined;
+                    const offered = typeof stepOpts.instruction === "string" ? stepOpts.instruction.trim() : "";
+                    if (offered) {
+                      const { text, chars } = admit("instruction: ", offered.slice(0, 400));
+                      if (text !== undefined) plan.instructions.push(text);
+                      instruction = { offered_chars: offered.length, accepted_chars: chars };
                     }
                     if (stepOpts.feedback !== undefined) {
-                      plan.instructions.push(`feedback: ${JSON.stringify(stepOpts.feedback).slice(0, 300)}`);
+                      const serialized = JSON.stringify(stepOpts.feedback);
+                      const { text, chars } = admit("instruction: feedback: ", serialized.slice(0, 300));
+                      if (text !== undefined) plan.instructions.push(`feedback: ${text}`);
+                      feedback = { offered_chars: serialized.length, accepted_chars: chars };
                     }
-                    return { ok: true, value: { staged: true } };
-                  },
-                  runTool: async ({ name, args }) => {
+                    const staged = skills.length > 0 || prompts.length > 0 || memories.length > 0
+                      || Boolean(instruction?.accepted_chars) || Boolean(feedback?.accepted_chars);
+                    return { ok: true, value: { staged, skills, prompts, memories,
+                      ...(instruction ? { instruction } : {}), ...(feedback ? { feedback } : {}) } };
+                  }),
+                  deliver: ({ value, label }) => inCallOrder(async turn => {
+                    await turn;
+                    if (value === undefined) return { ok: false, error: "deliver requires a value" };
+                    const content = typeof value === "string" ? value.trim() : JSON.stringify(value);
+                    const tag = typeof label === "string" ? label.replace(/\s+/g, " ").trim().slice(0, 40) : "";
+                    let accepted = 0;
+                    if (content) {
+                      const { text, chars } = admit(tag ? `result(${tag}): ` : "result: ", content);
+                      if (text !== undefined) plan.deliveries.push({ label: tag, value: text });
+                      accepted = chars;
+                    }
+                    return { ok: true, value: { staged: accepted > 0, offered_chars: content.length, accepted_chars: accepted } };
+                  }),
+                  runTool: ({ name, args }) => inCallOrder(async turn => {
                     const tool = components.current("tool", name);
                     if (!eligible(tool) || !tool) {
                       plan.tools.push({ tool: name, ok: false, error: `tool unavailable: ${name}` });
@@ -4675,24 +4743,25 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     // truncated at the call site" are three different facts (01-minimum-loop B).
                     plan.tools.push({ tool: name, version: tool.version, hash: tool.hash, ok: !errText, ...(errText ? { error: errText.slice(0, 200) } : {}),
                       ...(rendered.length > 300 ? { truncated: true } : {}) });
-                    plan.toolOutputs.push({
-                      tool: name,
-                      summary: rendered.slice(0, 300),
-                    });
+                    await turn;
+                    const { text } = admit(`tool(${name}): `, rendered.slice(0, 300));
+                    if (text !== undefined) plan.toolOutputs.push({ tool: name, summary: text });
                     return errText ? { ok: false, error: errText } : { ok: true, value: checked.value };
-                  },
-                  runAgent: async opts => {
+                  }),
+                  runAgent: opts => inCallOrder(async turn => {
                     if (!prime[3] || !consultContext) return { ok: false, error: "consult unavailable at unit start" };
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
                       });
-                      plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
+                      await turn;
+                      const { text } = admit(`agent(${opts.name}): `, String(ans).slice(0, 350));
+                      if (text !== undefined) plan.agentNotes.push({ agent: opts.name, answer: text });
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
                     }
-                  },
+                  }),
                   evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown }) => {
                     const defaultEvoNow = options.defaultEvolution ?? adapterDefaultEvolution().evolution;
                     const evolveAllowed = Boolean(options.evolutionEnabled && !defaultEvoNow?.lockPeriodic);
@@ -4772,9 +4841,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   memories: plan.memories,
                   materials: plan.materials,
                   tools: plan.tools,
-                  tools_run: plan.toolOutputs.length,
+                  tools_run: plan.tools.filter(item => item.version !== undefined).length,
                   ops: wfRes.ops.length,
                 });
+                if (plan.omitted.items || plan.omitted.cut) {
+                  recordProcess({
+                    type: "workflow_plan_truncated",
+                    component: plan.component,
+                    version: plan.version,
+                    hash: plan.hash,
+                    input_sequence: plan.inputSequence,
+                    workflow_call: plan.workflowCall,
+                    budget_chars: WORKFLOW_PLAN_TOTAL_CHARS,
+                    dropped_items: plan.omitted.items,
+                    cut_items: plan.omitted.cut,
+                    dropped_chars: plan.omitted.chars,
+                  });
+                }
               }
             } catch (error) {
               recordProcess({ type: "orchestration_error", entrypoint: "solveStep", component: wf.component.name, error: String(error) });
@@ -6755,17 +6838,17 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         cacheDir: harnessCacheDir,
       })
       : "";
-    const workflowPlanBlock = activeWorkflowPlan && (
-      activeWorkflowPlan.instructions.length > 0
-      || activeWorkflowPlan.toolOutputs.length > 0
-      || activeWorkflowPlan.agentNotes.length > 0
-    )
+    const workflowPlanLines = activeWorkflowPlan
       ? [
-          `[Workflow Plan (${activeWorkflowPlan.component}@v${activeWorkflowPlan.version})]`,
           ...activeWorkflowPlan.instructions.map(line => `instruction: ${line}`),
           ...activeWorkflowPlan.toolOutputs.map(item => `tool(${item.tool}): ${item.summary}`),
           ...activeWorkflowPlan.agentNotes.map(item => `agent(${item.agent}): ${item.answer}`),
-        ].join("\n")
+          ...activeWorkflowPlan.deliveries.map(item => `result${item.label ? `(${item.label})` : ""}: ${item.value}`),
+          ...(activeWorkflowPlan.omitted.items || activeWorkflowPlan.omitted.cut ? [workflowPlanNotice(activeWorkflowPlan.omitted)] : []),
+        ]
+      : [];
+    const workflowPlanBlock = activeWorkflowPlan && workflowPlanLines.length > 0
+      ? [workflowPlanHeader(activeWorkflowPlan.component, activeWorkflowPlan.version), ...workflowPlanLines].join("\n")
       : "";
     // The other two conditions are unrelated to the Starter Pack and still suppress the block whole:
     // rolling_summary has its own aggregate budget, and legacy_unverified must not gain a view its

@@ -445,7 +445,8 @@ const ctx={
   runTool:(name,args)=>__callRpc("runTool",{name,args:args===undefined?{}:args}),
   runAgent:(name,opts)=>__callRpc("runAgent",{name,...(opts||{})}),
   evolve:(opts)=>__callRpc("evolve",opts||{}),
-  submit:(payload)=>__callRpc("submit",{payload})
+  submit:(payload)=>__callRpc("submit",{payload}),
+  deliver:(value,label)=>__callRpc("deliver",{value,label})
 };
 ${input.compiled.javascript}
 return (async function(){

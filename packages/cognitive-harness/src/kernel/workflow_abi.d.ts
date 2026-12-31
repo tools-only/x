@@ -72,9 +72,14 @@ export interface WorkflowCtx {
   state(): WorldStateSnapshot;
   components(kind?: ComponentKind, filter?: { role?: string; readonly?: boolean }): WorkflowComponentRef[];
   matched(kind: "skill" | "prompt"): string[];
+  /** In the Pi host solveStep this stages material for the next TASK prompt without calling the model, and the value is
+   *  { staged, skills, prompts, memories, instruction?, feedback? }, the last two as { offered_chars, accepted_chars }. */
   step(options?: StepOptions): Promise<RpcResult>;
   runTool(name: string, args?: Record<string, unknown>): Promise<RpcResult>;
   runAgent(name: string, options: AgentOptions): Promise<RpcResult>;
   evolve(options?: EvolveOptions): Promise<RpcResult>;
   submit(payload: unknown): Promise<RpcResult>;
+  /** Pi host solveStep only (ok:false elsewhere). Puts a value the workflow computed into the next TASK prompt.
+   *  The whole plan block has one budget, spent in call order. */
+  deliver(value: unknown, label?: string): Promise<RpcResult>;
 }
