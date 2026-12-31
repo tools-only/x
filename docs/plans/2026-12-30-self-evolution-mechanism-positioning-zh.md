@@ -69,6 +69,7 @@
 - **因果闭合**：被调用过才记收益。
 - **评价独立**：被进化者不得改评价器、阈值、租期、权限边界。
 - **拒绝率显著大于 0**：接受率近 100% 的门不是门；被拒绝的候选是产出，必须留档。
+  > **已可观察（2026-12-30）**：留档见 `ec1fd4c`，呈现见 `e598cec`（`gate_rejections` 进 Diagnostics 行，经 `rejectedCandidates()` 而非 `lineageFor()`——后者现已排除 rejected 行）。**三项已知缺口**：① `applyChanges` 整批原子拒绝不记录，`host_serve` 路径仍不可见；② id 按「候选正文＋错误」哈希，同一候选同因重复被拒只计一次；③ 该计数只增不减，故首次拒绝后 `gate_rejections` 恒能通过 `resolveDiagnosticRef`——**§6.6 第 3 条要求的非平凡性仍缺**，此缺口对所有累计型信号同样成立。
 
 ---
 
@@ -92,11 +93,15 @@
 
 | 能力 | 状态 | 证据 | 补齐内容 | σ 依赖 |
 |---|---|---|---|---|
-| V1 诊断 | ◐ | `diagnostic_snapshot.ts:77-85` 已聚合失败签名与每组件 attempts/errors | 确认并打通这些量进入 ADAPT 提案上下文的呈现点；缺则补 | 否 |
-| V2 提案 | ✓ / ◐ | `host_pi.ts:5763` 五个 op、body 自由文本、`retire` 合法 | **门层拒绝未落盘**：`evolution_gate.ts:228-252`、`:264-284` 的 issues 只在内存返回。补持久化（违反"拒绝是产出"） | 否 |
+| V1 诊断 | ✓ | **已核实并补齐（2026-12-30）**。原「未确认是否进入 ADAPT 上下文」已核实：诊断摘要本就进 continuity（`host_pi.ts:6685`）。但 `renderDiagnosticSummary` 漏列了快照早已算好的 `repeatedFailureSignatures`——瓶颈唯一的具名信号只能经 `renderFocusedDiagnostics` 显式取镜头才看得到。提交 `8930257` 补为 `failure_signatures=N`，按 §6.6 第 2 条准入线只给计数，不给排序与内容 | 触发源已可见；**触发口的定位改造见下一行** | 否 |
+| V1 触发口定位 | ✓ | **四条触发路径已全覆盖**（`70ce06c`）：实测 due 有四种——`periodic_due`(`host_pi.ts:5321`)、`event_due`(`:5359`)、`agent_requested`(`:5377`)、`workflow_evolve_request`(`:5393`)。`e262fa4` 只覆盖后两条，而生产实验跑的正是 `periodic_due`——该路径 `:5443` 的 `triggerSignals` 只有 `["periodic"]`，一个时钟读数。现无论哪条路径，判定 due 当刻的 Diagnostics 摘要都随边界经 dossier 的 `diagnostic_context` 送达 ADAPT。**刻意不并进 `triggerSignals`**：`:5448` 的 `hasNonPeriodicSignal` 由它算出并选择 reflect track，混入会静默改路由。只给计数，不给排序——「宿主呈现，Agent 判断」 | 下方为 agent 主动请求这条路径的原始改造 | 否 |
+| V1 触发口定位（agent 请求） | ✓ | **原状是反思口**：`request_evolution` 自称 "isolated global self-review pass"、Self-View 给的是 `reflection_window`，唯一输入是自由文本 `reason`——即「总结这一段看看有什么」，正是 §1 V1 明令排除的触发源。提交 `e262fa4` 改为 bottleneck diagnosis，新增可选 `diagnostic_ref`，宿主用 `resolveDiagnosticRef` 对当前快照机械核验（命中计数非零的信号名，或精确的失败签名/动作指纹/组件 ref）。workflow `evolve()` 原本直写 `taskEvolutionRequest` 绕过核验，已并入同一产地 | **advisory 起步**（§6.6 第 1 条）：缺引用或对不上仍照常排期，只记 `would_block`。引用经 dossier 的 `evolution_requests` 段送达 ADAPT——否则诊断驱动的请求与自由漫游的请求在复查方眼里无从分辨 | 否 |
+| V2 提案 | ✓ | `host_pi.ts:5763` 五个 op、body 自由文本、`retire` 合法。**门层拒绝已落盘（`ec1fd4c`）**：原先 `validateChanges`/`applyChangesPartial` 的 issues 只在内存返回，`publish()` 的拒绝理由随异常走掉。现写入既有 `lineage.json` 的 `rejected` 裁决，未新建账本；记录在 `store.transaction` 之外，否则会被 `validateChanges` 的刻意回滚一并带走 | 被拒候选只存理由与 body 哈希，不存正文；重复拒绝不计次 | 否 |
 | V3 新器官 | ✓ | — | 证据侧依赖 S8-A | 否 |
 | V4 代理模型 | ◐ | `dry_run_verifier.ts` 是雏形，但无 surrogate↔oracle 配对记录与保真度量 | ①记录每次 surrogate 预测与对应 oracle 结果；②计算保真度；③**硬约束：surrogate provenance 不得进入判决**（复用 `event_log.ts:12` 的 Provenance） | 否 |
-| V5 组合自举 | ✗ | **已核实**：`LineageEntry`（`arc_layered_components.ts:52-69`）只有 `parent_version`，纯纵向；`bound_use`（`kernel_runtime.ts:374-375`）不记调用方。唯一横向依赖是 orchestration 的 pinned `dependencies`（`layered_orchestration_coordinator.ts:34,77`），不进谱系、不覆盖 tool→tool / tool→skill | 记录**横向组合边**（组件 A 的执行引用/调用了组件 B）。这是分层主张可证伪的前提，且完全不依赖 σ | 否 |
+| V5 组合自举 | ◐ | 原状：`LineageEntry`（`arc_layered_components.ts:52-69`）只有 `parent_version`，纯纵向；`bound_use` 不记调用方。**2026-12-30 已在 `codeact-stage-e` 分支实现**（`3ddb0fe`）：导出包装器报告 caller，宿主核验后写入 `composition_edges.json`，外部调用记为 `external`，4/4 测试通过 | 边已可记；但读数前须先解决下面两行 | 否 |
+| V5 前置一 · `-I` 丢 `PYTHONPATH` | ✓ 已修 | **已执行验证**：`host_pi.ts:854-856` 把 `.harness_tools` 放进 `PYTHONPATH`，而两个 isolated guest（`pi_task_python_kernel.ts:53`、`pi_task_python_runtime.py:14`）带 `-I`，`-I` 隐含 `-E` 忽略全部 `PYTHON*`。探针：无 `-I` 时 import 成功，带 `-I` 时 `ModuleNotFoundError`。**更正一处我先前的夸大**：这不等于「默认配置下不可能」——`host_pi.ts:75` 的 `spawn(python, ["-"])` 无 `-I` 且传 `env`，而 Frontier 默认 `enable_python_tool=false` 正走这条，组件互 import 在那里本就可用。封锁只对两个 isolated guest 成立 | 已改走非 `PYTHON*` 的 `HARNESS_TOOLS_DIR`，guest 侧 **append**（非 prepend，使组件永不可遮蔽 stdlib）。提交 `7bdbea9` | 否 |
+| V5 前置二 · 常驻内核的陈旧 import | ✗ | **已执行验证，两层缓存**：①`sys.modules` 在进程生命周期内缓存模块；②字节码缓存按 (mtime, size) 判新旧，而组件两版常**同秒写入且字节数相同**，故 `importlib.invalidate_caches()` 也无效，只有删 `__pycache__` 才拿到新版。内核 spawn 为 `["-I", host]`，**无 `-B`**，会写字节码。探针：redefine 后仍返 v1；retire 并删文件后**仍可调用**返 v1 | **这不只是测量问题，是进化正确性问题**：判决在评 v2 而执行的是 v1（违反因果闭合），且退役不退役（击穿 S3 租期）；组合边会把收益记给未执行的版本。已定方案：镜像集变更时宿主清 `__pycache__` 并下发 generation 标记，guest 丢弃导出目录内全部模块——即**能力的模块级状态不跨越进化事件存活**，未变更时不付代价 | 否 |
 | V6 摩擦卸载 | ◐ | `settleUnit` 每单元调用（`host_pi.ts:4816`），但 `tokenLambda` 默认 0（`host_pi.ts:469`）→ payback gate 恒 `allow`（`evolution_economics.ts:379-389`），收益不净算成本 | 至少记录净额；λ 标定另议 | 弱 |
 | V7 模式内容 | ◐ | `evolution_policy.ts` mwle 权重 | 明确声明"模式内容可进化 / 调度交 bandit"的边界 | 否 |
 
@@ -107,7 +112,7 @@
 | S1 σ | ✗ | 见 P0 | 同 P0 | — |
 | S2 留出/密封集 | ✗ | 全仓 NOT FOUND；`task_signals.ts:23` 的 `"public-set@v1"` 只是作用域标签 | 任务分割；密封集只用于最终报数 | 否 |
 | S3 租期 | ◐ | dormancy 标记要求 `!advisoryOnly`（`trial_controller.ts:540`），默认路径关闭 | 租期衰减与 advisory 解耦；宿主侧策略，不走 Agent 提案 | 否 |
-| S5 记录 | ◐ | 纵向有；横向缺（同 V5）；拒绝部分缺（同 V2） | 同上 | 否 |
+| S5 记录 | ◐ | 纵向有；横向边已可记（同 V5）；**拒绝已落盘（同 V2，`ec1fd4c`）** | 余下为 V5 前置二（陈旧 import）解决后方可读数 | 否 |
 | S6 预注册 | ◐ | 机制存在且设计正确（Agent 声明、宿主机械求值） | 补 `target`/`min_delta`/`evidence_channel`（同 P3） | 否 |
 | S7 外部评价 | ✓ / ◐ | provenance 机制完整（`kernel_runtime.ts:290-291`、`:885`）。但 `evolution_gate.ts:357-360` 以**存在** `verify` 对象（而非该规则通过）判定 verified | 收紧为"规则通过"；并加 V4 的 surrogate 禁令 | 否 |
 | S8-A 反事实通道 | ✗ | 无。现有单通道按统计形态设计 | 基于 `historical_trace_replay.ts` 与 `AGENTS.md` 的 matched-prefix fork 建通道 A | 是 |
@@ -217,7 +222,13 @@
 
 **两条线并行，不是串行。** 上一版把变异轴全挂在 σ 之后，是错的。
 
-- **A 线（不依赖 σ，可立即开工）**：V5 横向组合边 + `unconsumed_signals`（并列第一，均最便宜且零 σ 依赖）→ **S3 租期 + 零改写绑定（同批，见 §6.7）** → V4 surrogate 记录与禁令 → V2 拒绝落盘 → V1 诊断量接入 → P1、P3。
+- **A 线（不依赖 σ，可立即开工）**：~~V5 横向组合边~~（`3ddb0fe`/`271d939`）+ `unconsumed_signals`（**受阻，见下**）→ **S3 租期 + 零改写绑定（同批，见 §6.7）** → V4 surrogate 记录与禁令 → ~~V2 拒绝落盘~~（`ec1fd4c`）→ ~~V1 诊断量接入~~（`8930257`，触发口定位 `e262fa4`）→ ~~P1、P3~~（`420d011`）。
+
+  > **`unconsumed_signals` 受阻（2026-12-30 实测）**：本项原估「最便宜」，前提是产生面与引用面同在 EventLog。**该前提不成立**——`evidence_refs` 写在 `process-evidence.jsonl`，18 份 `events.jsonl`（474 条事件）里一条都没有；且 `evidence_refs` 中的 `seq:<n>` 是**公开回执序号**，与 EventLog 的 `seq` 不是一套编号。按现状硬算差集，结果恒等于「产生过的信号总数」，面板会谎称全部无人消费。
+  > 两条路：**A** 把 `state_update`/`proposal_*` 也写进 EventLog（动 `host_pi.ts` 的事件写入面，不新增账本）；**B** 让 `diagnosticSnapshot` 读第二本账（与冗余收敛方向相反）。**已选 A，管道已落地（`6b49d2d`，镜像为 `decision` 事件，`process-evidence.jsonl` 逐字节不变）。编号无须重编**——`seq:<n>` 用的公开序号在写入时就加进了记录，对账走 `payload.sequence`。
+  > **指标口径仍未定，定之前有三个实测出的坑**：① 宿主自己也写带引用的 `state_update`（`payload.actor: "host"`），那是自动引用不是决策引用，且 EventLog 顶层 `actor` 对它记的是 `task`；② `proposal_*` 过程事件**根本不带** `evidence_refs`，只有 `state_update` 带；③ 只有顶层 `evidence_refs` 被携带，`bottlenecks`/`tried` 内嵌的不会进。
+  > 另注：FactLedger 的事实有 `scope`+`key` 标识，但现存引用格式只有 `proposal:` / `seq:` / `action:` 三种，**没有引用事实的形式**——按事实硬算差集同样会恒等于总数。
+  > 另：**组件级的 Push/Pull 缝隙其实已经在面板里**——`unused_shown`（`capabilityFriction.unusedShownComponents`，判据 `shownRequests>0 && explicitUseAttempts===0`）。缺的只是事实/信号级那一半。
 - **B 线（依赖 σ）**：P0 标定 → P2 → S8-A 通道 → S9 自动消融。
 - **底座线（与上两线正交，见 §6）**：读面分区与隔离构造属负债，须在用户态代码执行扩面**之前**到位；代码执行边界的 record/replay（§6.3 第 5 项）同此时序，且不可逆；`source_path` 零改写放宽排在 S3 租期之后。
 
@@ -244,7 +255,7 @@
 - `root/evolution-economics-state.json` 对 Agent 进程是否可写（S11）。
 - TypeBox 是否在 `normalizeSuccessPredicate` 之前剥离未声明键（影响 P3 的实现方式）。
 - `tools/run_core_ablations.py`、`tools/eval_ablation_metrics.py` 未通读，跨臂比较是否存在待确认（影响 S9 的工作量，不影响结论）。
-- V1 诊断量是否已进入 ADAPT 提案上下文，未确认。
+- ~~V1 诊断量是否已进入 ADAPT 提案上下文，未确认。~~ **已核实（2026-12-30）**：摘要经 `host_pi.ts:6685` 进 continuity；触发请求的诊断引用经 dossier 的 `evolution_requests` 段进 ADAPT。过程中查出 `boundary.agentRequest` 全仓无人读取（只写字段），故引用不能挂在它上面，须走 dossier 的 process-event 白名单。
 - §6 的底座迁移约束为设计推导，未经实现验证；`harness_ctx` 现有读面是否已包含留出相关量（影响 §6.3 第 1 项的工作量）未核查。
 - `bwrap` 在 Linux 的实测可用性、`python3` 回退路径、持久 `python_inspect` 死锁范围，均按已知问题引用，本轮未复现。
 - 本文定量结论来自离线探针，均为函数与接线级证据；provider 层行为需真实运行验证。
