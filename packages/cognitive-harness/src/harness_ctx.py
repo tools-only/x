@@ -180,7 +180,7 @@ def tool(fn=None, *extra, scope="run", layer=None, role=None, **unknown):
 
 _REFLECT_FIELDS = frozenset({
     "body", "source_path", "summary", "role", "readonly", "pure", "equivalence_key", "reuse",
-    "when", "test_args", "success_predicate", "layer", "scope",
+    "when", "test_args", "success_predicate", "layer", "scope", "diagnostic_ref",
 })
 
 

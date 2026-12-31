@@ -6090,6 +6090,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       + "tool: def <name>(args) returning JSON (or role='library' for a reusable multi-function/class Python module exported to .harness_tools/<name>.py); optional test_args runs a real pre-publish verification call (for role='library': {code} or {fn, args?, kwargs?}); preflight/invariant-> {'ok': bool}; checker-> {'done': bool}; sensor/digest runs on input ({task,sequence}, use args.get('receipt')) & receipt; others mount natively + .harness_tools/. "
       + "Optional pure=true marks a deterministic tool component whose results may be reused by execution identity; equivalence_key and reuse={input_version, seed, env_version, evaluator_version, scope} supply optional reuse-key metadata. "
       + "source_path: instead of body, pass a workspace-relative path to a file you already wrote and ran (define/redefine/upsert only); the host reads it as the body, so a script that worked can be promoted without re-typing it. "
+      + "diagnostic_ref: the observation this change answers, as failure:<signature> or component:<kind>/<name>; resolved against the host's diagnostics and recorded with the proposal. Advisory: a missing or unresolved reference is recorded, never rejected. "
       + "memory: <=2000 chars; check:tool:<name> receives {task, receipt, sequence, body, summary, memory} and returns {\"status\":\"supported\"|\"counterexample\"|\"unknown\",\"witness\":\"...\"} (common synonyms accepted). "
       + "skill: when= supports invalid_streak, no_progress, contradictions, unit, hypotheses, supported_laws, phase==<NAME>, always, never. "
       + "subagent: <=4000 chars via consult. "
@@ -6121,8 +6122,33 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         require_adoption: Type.Optional(Type.Boolean()),
       })),
       layer: Type.Optional(Type.Union([Type.Literal("L1"), Type.Literal("L2"), Type.Literal("L3"), Type.Literal("L4"), Type.Literal("L5")])),
+      diagnostic_ref: Type.Optional(Type.String()),
       scope: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("run"), Type.Literal("level"), Type.Literal("game")])) }),
     execute: (_id: string, rawArgs: Record<string, any>) => reflectComponent(rawArgs),
+  };
+  // A proposal should name the observation it answers. Resolved against the host's own aggregates so
+  // the reference is checkable without asking the agent to be believed, and recorded either way
+  // without refusing: a new guard runs advisory until the record shows it never fires on a good
+  // proposal. `would_block` is what the toothed version would have done, not a verdict on the change.
+  const resolveDiagnosticRef = (raw: unknown) => {
+    const ref = typeof raw === "string" ? raw.trim() : "";
+    if (!ref) return { diagnostic_ref: null, resolution: "missing", would_block: true };
+    const failure = /^failure:(.+)$/s.exec(ref);
+    const component = /^component:([a-z_]+)\/([a-z0-9_]+)$/.exec(ref);
+    if (!failure && !component) return { diagnostic_ref: ref, resolution: "unparsed", would_block: true };
+    const diagnostics = system.diagnostics();
+    if (failure) {
+      // Signatures are clipped before the agent sees them, so a prefix of a live signature resolves.
+      const needle = failure[1].trim();
+      const hit = diagnostics.stagnation.repeatedFailureSignatures.find(item =>
+        item.signature === needle || item.signature.startsWith(needle) || needle.startsWith(item.signature));
+      return { diagnostic_ref: ref, resolution: hit ? "resolved" : "unresolved", would_block: !hit,
+        ...(hit ? { observed: { signature: hit.signature, count: hit.count, last_sequence: hit.lastSeq } } : {}) };
+    }
+    const prefix = `${component![1]}/${component![2]}@`;
+    const hit = diagnostics.capabilityFriction.failingTools.find(item => item.ref.startsWith(prefix));
+    return { diagnostic_ref: ref, resolution: hit ? "resolved" : "unresolved", would_block: !hit,
+      ...(hit ? { observed: { ref: hit.ref, errors: hit.errors, attempts: hit.attempts } } : {}) };
   };
   const reflectComponent = async (rawArgs: any) => {
     if (!allowComponentPublication) {
@@ -6341,6 +6367,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         unitsSinceL4L5Action = 0;
       }
       recordProcess({ type: "component_change", kind: item.kind, name: item.name, version: item.version, op: args.op });
+      if (args.op === "define" || args.op === "redefine") {
+        recordProcess({ type: "diagnostic_ref_check", component: `${item.kind}/${item.name}@v${item.version}`,
+          ...resolveDiagnosticRef(args.diagnostic_ref) });
+      }
       if (normalizedPredicate && args.op !== "retire") {
         recordProcess({
           type: "predicate_declared",

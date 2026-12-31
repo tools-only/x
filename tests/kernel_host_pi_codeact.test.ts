@@ -6117,6 +6117,83 @@ test("the CodeAct arm withdraws the reflect_component form and evolves through c
   assert.deepEqual(await componentHead(code.tools, "helper"), { version: 2, retired: false });
 });
 
+test("a proposal's diagnostic reference is checked against the host's own aggregates and recorded, never refused", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-diagnostic-ref-"));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  let unitId = 0;
+  const { tools, commands, hooks } = makeAdaptCapableHost(root, workspaceRoot, {}, {
+    adapter: {
+      domainId: "dsl_test",
+      describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
+      onInput: (raw: any) => [{ unitId: ++unitId, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
+      onReceipt: (raw: any) => [{ unitId, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: false } }],
+      closeUnit: () => ({ unitId, valid: false, done: false, failures: 1, provenance: "evaluator",
+        summary: "settled", failureSignature: "ValueError: boom" }),
+    },
+  });
+  const settleInvalidUnit = async (sequence: number) => {
+    writeInput(root, sequence, { target: "x.py" });
+    await commands.get("_cognitive_sync").handler(String(sequence));
+    const sub = await tools.get("submit_candidate").execute(`s${sequence}`, { action: { v: sequence } });
+    writeReceipt(root, sequence + 1, { action_id: sub.details.action_id, status: "rejected", episode_complete: true, run_complete: false });
+    await commands.get("_cognitive_sync").handler(String(sequence + 1));
+  };
+  const propose = async (diagnosticRef?: string) => {
+    const res = await tools.get("reflect_component").execute("f", { op: "upsert", kind: "prompt", name: "method",
+      body: "weigh the residuals", summary: "method", ...(diagnosticRef === undefined ? {} : { diagnostic_ref: diagnosticRef }) });
+    assert.equal(Boolean(res.isError), false, JSON.stringify(res));
+  };
+  const checks = () => processRecords(root).filter(item => item.type === "diagnostic_ref_check");
+  try {
+    // Two invalid units with one signature are what makes a failure: reference resolvable at all.
+    await settleInvalidUnit(1);
+    await settleInvalidUnit(3);
+    const flaky = await tools.get("reflect_component").execute("t", { op: "define", kind: "tool", name: "flaky",
+      body: "def flaky(args):\n    raise ValueError('boom')", summary: "fails" });
+    assert.equal(Boolean(flaky.isError), false, JSON.stringify(flaky));
+    assert.equal((await tools.get("flaky").execute("c", { args: {} })).isError, true,
+      "the failing call is what puts tool/flaky in capability friction");
+
+    await propose("failure:ValueError: boom");
+    await propose("failure:ValueError");
+    await propose("failure:KeyError: absent");
+    await propose("component:tool/flaky");
+    await propose("component:tool/never_published");
+    await propose("the output just looked wrong");
+    await propose();
+
+    // Re-proposing the same body is deduped to one version, so the component ref repeats by design.
+    assert.deepEqual(checks().map(item => [item.component, item.diagnostic_ref, item.resolution, item.would_block]), [
+      ["tool/flaky@v1", null, "missing", true],
+      ["prompt/method@v1", "failure:ValueError: boom", "resolved", false],
+      ["prompt/method@v1", "failure:ValueError", "resolved", false],
+      ["prompt/method@v1", "failure:KeyError: absent", "unresolved", true],
+      ["prompt/method@v1", "component:tool/flaky", "resolved", false],
+      ["prompt/method@v1", "component:tool/never_published", "unresolved", true],
+      ["prompt/method@v1", "the output just looked wrong", "unparsed", true],
+      ["prompt/method@v1", null, "missing", true],
+    ], "every proposal is recorded, and five of these would have been blocked by a toothed version");
+    const observed = checks().map(item => item.observed);
+    assert.deepEqual(observed.filter(Boolean).map(item => item.signature ?? item.ref.replace(/:.*$/, "")),
+      ["ValueError: boom", "ValueError: boom", "tool/flaky@v1"],
+      "only a resolved reference carries the aggregate it resolved to");
+    assert.deepEqual([checks()[1].observed.count, checks()[4].observed.errors, checks()[4].observed.attempts], [2, 1, 1]);
+    assert.equal(typeof checks()[1].observed.last_sequence, "number");
+
+    // Only a proposal carries a reference: restoring or retiring is not a claim about a diagnosis.
+    const before = checks().length;
+    await tools.get("reflect_component").execute("r", { op: "restore", kind: "prompt", name: "method", version: 1 });
+    assert.equal(checks().length, before, "restore must not record a reference check");
+
+    const code = await probeJson(tools,
+      `ctx.revise('tool', 'flaky', body=${pyBody("flaky", "v2")}, diagnostic_ref='failure:ValueError: boom')`);
+    assert.deepEqual(code.payload.rejected, [], JSON.stringify(code.payload));
+    assert.deepEqual(checks().at(-1) && [checks().at(-1).component, checks().at(-1).resolution],
+      ["tool/flaky@v2", "resolved"], "the code form carries the reference through the same handler");
+  } finally { hooks.get("session_shutdown")?.(); }
+});
+
 test("the CodeAct arm is refused where no probe would be registered to replace the form", () => {
   const root = mkdtempSync(join(tmpdir(), "codeact-arm-misconfig-"));
   const workspaceRoot = join(root, "workspace");
