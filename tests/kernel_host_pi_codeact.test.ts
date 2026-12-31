@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createSelfEvolutionSystem } from "../packages/cognitive-harness/src/kernel/kernel_runtime.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1291,6 +1292,117 @@ test("bound_use recorded for direct mounted tool calls and automatic sensor role
   assert.ok((directRow!.used_units?.length ?? 0) >= 1, `direct_probe must carry used_units: ${JSON.stringify(directRow)}`);
   assert.ok(sensorRow, `sensor_probe missing from dossier components: ${JSON.stringify(rows.map(r => r.id))}`);
   assert.ok((sensorRow!.used ?? 0) >= 1, `sensor_probe must show used>=1: ${JSON.stringify(sensorRow)}`);
+});
+
+async function automaticUseHost(prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const workspaceRoot = join(root, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  const host = makeHost({ root, workspaceRoot, evolutionEnabled: true, prime: [true, true, true, true],
+    workspacePolicy: { workspaceRoot, enableWorkTool: false, enablePythonTool: true } });
+  const ctx = { model: { id: "fixture", provider: "fixture" }, modelRegistry: { streamSimple: () => ({
+    result: async () => ({ stopReason: "stop", usage: {}, content: [{ type: "text", text: "ok" }] }) }) } };
+  let call = 0;
+  const run = async (tool: string, args: unknown) => {
+    const got = await host.tools.get(tool).execute(`call-${++call}`, args, undefined, undefined, ctx);
+    assert.equal(Boolean(got.isError), false, JSON.stringify(got));
+    return got;
+  };
+  const define = (kind: string, name: string, body: string, extra: Record<string, unknown> = {}) =>
+    run("reflect_component", { op: "define", kind, name, body, summary: name, ...extra });
+  const events = () => readFileSync(join(root, "events.jsonl"), "utf8").trim().split(/\r?\n/).filter(Boolean)
+    .map((line: string) => JSON.parse(line));
+  // The kernel's own input/receipt tool runs are not awaited by the sync handler.
+  const quiet = async () => {
+    for (let seen = -1, now = events().length; seen !== now; seen = now, now = events().length)
+      await new Promise(done => setTimeout(done, 1500));
+  };
+  let sequence = 0;
+  const input = async () => {
+    writeInput(root, ++sequence);
+    await host.commands.get("_cognitive_sync").handler(String(sequence));
+    await quiet();
+  };
+  const settle = async () => {
+    const sub = await run("submit_candidate", { action: { answer: "x" } });
+    writeReceipt(root, ++sequence, { action_id: sub.details.action_id, status: "executed", episode_complete: true, run_complete: false });
+    await host.commands.get("_cognitive_sync").handler(String(sequence));
+    await quiet();
+  };
+  const taskPrompt = async () => (await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx)).systemPrompt as string;
+  const system = () => {
+    const copy = mkdtempSync(join(tmpdir(), `${prefix}read-`));
+    cpSync(root, copy, { recursive: true });
+    return createSelfEvolutionSystem({ adapter: host.options.adapter, runDir: copy,
+      components: new LayeredComponents(join(copy, "components")) });
+  };
+  const attribution = (name: string) => {
+    const row = system().componentAttribution(100).find(item => item.ref.includes(`/${name}@`));
+    assert.ok(row, `no attribution row for ${name}`);
+    return row;
+  };
+  return { run, define, events, input, settle, taskPrompt, system, attribution };
+}
+
+test("a sensor the host runs on input and receipt is not counted as the agent reaching for it", async () => {
+  const host = await automaticUseHost("codeact-auto-sensor-");
+  await host.input();
+  await host.define("tool", "sensor_probe", "def sensor_probe(args):\n    return {'note': 'observed'}\n",
+    { layer: "L3", role: "sensor" });
+  await host.input();
+  await host.settle();
+  const row = host.attribution("sensor_probe");
+  assert.equal(row.used_explicit, 0, JSON.stringify(row));
+  assert.equal(row.invocations_manual, 0, JSON.stringify(row));
+  assert.ok(row.invocations_automatic > 0, JSON.stringify(row));
+  assert.equal(row.invocations_automatic, row.invocations);
+});
+
+test("workflow-driven calls count automatic, the agent's own consult stays manual, and a failed afterSettle tool is reported", async () => {
+  const host = await automaticUseHost("codeact-auto-workflow-");
+  await host.input();
+  await host.taskPrompt();
+  await host.define("subagent", "flow_reviewer", "You review.", { layer: "L4" });
+  await host.define("subagent", "own_reviewer", "You review.", { layer: "L4" });
+  await host.define("tool", "settle_probe", "def settle_probe(args):\n    raise ValueError('boom')\n", { layer: "L3" });
+  await host.define("orchestration", "flow", [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  await ctx.runAgent('flow_reviewer', { question: 'solve' });",
+    "  return await ctx.submit(null);",
+    "}",
+    "export async function beforeSubmit(candidate, ctx) {",
+    "  await ctx.runAgent('flow_reviewer', { question: 'pre' });",
+    "  return { ok: true };",
+    "}",
+    "export async function afterSettle(outcome, ctx) {",
+    "  await ctx.runTool('settle_probe', {});",
+    "  await ctx.runAgent('flow_reviewer', { question: 'post' });",
+    "  return null;",
+    "}",
+  ].join("\n"), { layer: "L5" });
+  await host.input();
+  await host.run("consult", { name: "own_reviewer", question: "native" });
+  await host.run("python", { code: "harness.consult('own_reviewer', 'from python')" });
+  await host.settle();
+
+  const flow = host.attribution("flow_reviewer");
+  assert.equal(flow.used_explicit, 0, JSON.stringify(flow));
+  assert.equal(flow.invocations_manual, 0, JSON.stringify(flow));
+  assert.equal(flow.invocations_automatic, 3, "solveStep, beforeSubmit and afterSettle");
+  const own = host.attribution("own_reviewer");
+  assert.equal(own.invocations_manual, 2, JSON.stringify(own));
+  assert.equal(own.invocations_automatic, 0, JSON.stringify(own));
+
+  const settleUses = host.events().filter((event: any) => event.kind === "bound_use" && event.payload.component?.name === "settle_probe");
+  assert.equal(settleUses.length, 1);
+  assert.equal(settleUses[0].payload.automatic, true);
+  assert.equal(settleUses[0].payload.ok, false);
+  assert.deepEqual(host.system().diagnostics().capabilityFriction.failingTools.map(item => item.errors), [1]);
+  // The TASK surface is told the same count the review surface is: a failing tool the host ran is
+  // still a failing tool, and tool errors are one of the signals the prompt says to request a
+  // diagnosis from.
+  assert.match(await host.taskPrompt(), /failing_tools=1/);
 });
 
 test("bound tool reported result is outcome evidence, not an invocation failure, and the next call learns a successful sample", async () => {

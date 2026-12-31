@@ -3881,6 +3881,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     readonlyVerify?: boolean,
     isolatedWorkdir?: boolean,
     seedFiles?: string[],
+    workflowDriven?: boolean,
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
     if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) {
@@ -4140,7 +4141,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       unitsSinceL4L5Action = 0;
       if (!transient && name) {
         components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
-        if (role) recordBoundUse(role, true);
+        if (role) recordBoundUse(role, true, workflowDriven ? { automatic: true } : {});
       }
       return answer;
     } catch (error) {
@@ -4150,7 +4151,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       if (!transient && name) {
         components.recordInvocation("subagent", name, cycle, cycle, { ok: false, witness: String(error) });
-        if (role) recordBoundUse(role, false);
+        if (role) recordBoundUse(role, false, workflowDriven ? { automatic: true } : {});
       }
       throw error;
     }
@@ -4568,7 +4569,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, undefined, undefined, undefined, true);
                       plan.agentNotes.push({ agent: opts.name, answer: String(ans).slice(0, 350) });
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
@@ -5220,6 +5221,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       ? await pythonSubprocessInvoke(tool.name, tool.body, args)
                       : (await python.run({ invoke: { name: tool.name, source: tool.body, args } },
                         async () => ({ error: "host access disabled during workflow check" }))).result;
+                    const errText = checked.error ? String(checked.error) : "";
+                    components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
+                    markToolRun(tool.name, !errText);
+                    system.append([{
+                      unitId: system.continuity.snapshot().unitId,
+                      actor: "system",
+                      kind: "bound_use",
+                      payload: { component: tool, via: "workflow_after_settle", trigger: "automatic", automatic: true, ok: !errText,
+                        workflow: { component: orchestration!.name, version: orchestration!.version, hash: orchestration!.hash } },
+                    }]);
                     return checked.error ? { ok: false, error: checked.error } : { ok: true, value: checked.value };
                   },
                   runAgent: async opts => {
@@ -5227,7 +5238,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, undefined, undefined, undefined, true);
                       return { ok: true, value: { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
@@ -7369,7 +7380,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   try {
                     const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                       memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                    });
+                    }, undefined, undefined, undefined, true);
                     return { ok: true, value: { answer: ans } };
                   } catch (err) {
                     return { ok: false, error: String(err) };

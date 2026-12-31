@@ -121,8 +121,10 @@ export function createSelfEvolutionSystem(options: {
     && (options.allowedCarriers ?? CARRIER_KINDS).includes("skill")
     && (options.allowedLayers ?? CAPABILITY_LAYERS).includes("L4")
     ? seedMethodSkill(store) : undefined;
+  // The only definition of "the host made this use, not the agent": every counter reads it.
   const automaticUse = (payload: Record<string, unknown>) => payload.automatic === true
     || payload.trigger === "automatic"
+    || payload.invocation_mode === "automatic"
     || payload.via === "workflow" || payload.via === "workflow_step"
     || (payload.via === "precheck" && payload.trigger !== "requested");
   const componentUsage = (kind: Kind, name: string) => {
@@ -372,7 +374,7 @@ export function createSelfEvolutionSystem(options: {
     && (options.toolAllowed?.(item) ?? true)
     && (!policySource || store.current(policySource.kind, policySource.name)?.hash !== policySource.hash
       || effective.use.tools.componentAllow.some(ref => ref.name === item.name && ref.version === item.version && ref.hash === item.hash));
-  const invoke = async (item: Component, args: unknown, requestId?: string) => {
+  const invoke = async (item: Component, args: unknown, requestId?: string, host?: { automatic: true; standing?: true }) => {
     const started = Date.now();
     let output: unknown, error: string | undefined;
     try {
@@ -382,7 +384,7 @@ export function createSelfEvolutionSystem(options: {
       output = await options.runTool(item, args);
     } catch (caught) { error = String(caught); }
     const [event] = append([{ unitId: continuity.snapshot().unitId, requestId, actor: "system", kind: "bound_use",
-      payload: { component: item, ok: !error, output, error, elapsed_ms: Date.now() - started } }]);
+      payload: { component: item, ok: !error, output, error, elapsed_ms: Date.now() - started, ...host } }]);
     store.recordInvocation(item.kind, item.name, 0, continuity.snapshot().unitId, { ok: !error, witness: error });
     return { output, error, event };
   };
@@ -396,7 +398,7 @@ export function createSelfEvolutionSystem(options: {
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
       receipt: verify ? (events.at(-1)?.payload ?? raw) : null };
     for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
-      const result = await invoke(item, args, requestId);
+      const result = await invoke(item, args, requestId, { automatic: true, standing: true });
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
         append([
@@ -426,7 +428,8 @@ export function createSelfEvolutionSystem(options: {
             summary: memory.summary,
             memory: { name: memory.name, version: memory.version, body: memory.body, summary: memory.summary, status: memory.status },
           };
-          const result = await invoke(tool, checkArgs, requestId);
+          // Not standing: the call is made on the memory's behalf.
+          const result = await invoke(tool, checkArgs, requestId, { automatic: true });
           const ref = `events.jsonl#${result.event.seq}`;
           evidenceRefs.push(ref);
           // Only an explicit conclusion from the checker counts, under whatever spelling it used
@@ -543,8 +546,7 @@ export function createSelfEvolutionSystem(options: {
         } else if (event.kind === "bound_use" && event.payload.ok !== false) {
           const row = rowFor(ref, event.seq, event.ts);
           row.invocations++;
-          const isAuto = automaticUse(event.payload) || event.payload.invocation_mode === "automatic";
-          if (isAuto) { row.invocations_automatic++; row.used_automatic++; }
+          if (automaticUse(event.payload)) { row.invocations_automatic++; row.used_automatic++; }
           else { row.invocations_manual++; row.used_explicit++; }
           if (event.payload.intervened === true || event.payload.action_producing === true) {
             row.interventions++;
@@ -859,7 +861,7 @@ export function createSelfEvolutionSystem(options: {
           facts.invocations++;
           // Same predicate componentAttribution uses, so the two systems cannot disagree on what
           // counts as the agent's own call.
-          if (automaticUse(event.payload) || event.payload.invocation_mode === "automatic") facts.invocations_automatic++;
+          if (automaticUse(event.payload)) facts.invocations_automatic++;
           else facts.invocations_manual++;
           // A standing call is one the host made because the component is installed, with no
           // per-call decision by the agent or by another component. A workflow calling a tool is
@@ -963,7 +965,7 @@ export function createSelfEvolutionSystem(options: {
       const guards = [...live().filter(item => item.kind === "tool" && isInvariantRole(item._host?.auto_scope?.role) && toolAllowed(item)),
         ...(effective.guards?.preflightTools ?? []).map(ref => store.read(ref.kind, ref.name, ref.version))];
       for (const item of [...new Map(guards.map(item => [`${item.kind}/${item.name}@v${item.version}:${item.hash}`, item])).values()]) {
-        const invoked = await invoke(item, call.args);
+        const invoked = await invoke(item, call.args, undefined, { automatic: true, standing: true });
         const result = invoked.output as { ok?: boolean; reason?: string } | undefined;
         const valid = !invoked.error && result?.ok === true;
         append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: item, valid } }]);
