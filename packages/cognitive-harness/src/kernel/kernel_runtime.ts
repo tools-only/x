@@ -13,6 +13,7 @@ import { defaultPolicy } from "./default_policy.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { resolvePolicy, isAutoRole, isInvariantRole, isSensorRole, isWorkflowSource, type Policy, type EffectivePolicy, type HostBounds, type LoopView } from "../layered_orchestration_contract.ts";
 import { diagnosticSnapshot, renderDiagnosticSummary } from "./diagnostic_snapshot.ts";
+import { frictionCounts, type FrictionCount } from "./friction_counts.ts";
 import { CAPABILITY_LAYERS, CARRIER_KINDS, type CapabilityLayer, type CarrierKind } from "../capability_model.ts";
 import { workspaceToolCandidate, type WorkspaceToolRequest } from "../workspace_tool_bridge.ts";
 import type { TaskPythonRuntime } from "../pi_task_python.ts";
@@ -71,6 +72,42 @@ export function normalizeCheckVerdict(value: unknown): CheckVerdict {
     return { status: "unknown", witness: `checker returned only a local boolean (${record.ok ? "true" : "false"})`, explicit: false };
   return { status: "unknown", witness, explicit: false };
 }
+/** Per-version active sequence windows, one producer for every per-version comparison. */
+function publicationWindows(events: readonly KernelEvent[]): Map<string, { startSeq: number; endSeq: number }> {
+  // Compute per-version active sequence windows [startSeq, endSeq] from publication events so
+  // outcomes occurring after a version is superseded or retired never count toward it.
+  const windows = new Map<string, { startSeq: number; endSeq: number }>();
+  const openByFamily = new Map<string, string>();
+  for (const event of events) {
+    if (event.kind !== "publication") continue;
+    const p = event.payload as Partial<Component> & { retired?: boolean };
+    if (typeof p?.kind !== "string" || typeof p?.name !== "string" || typeof p?.version !== "number") continue;
+    const key = `${p.kind}/${p.name}@v${p.version}`;
+    const family = `${p.kind}/${p.name}`;
+    if (p.retired === true) {
+      const win = windows.get(key);
+      if (win) win.endSeq = Math.min(win.endSeq, event.seq);
+      else windows.set(key, { startSeq: event.seq, endSeq: event.seq });
+      const openKey = openByFamily.get(family);
+      if (openKey) {
+        const openWin = windows.get(openKey);
+        if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
+        openByFamily.delete(family);
+      }
+    } else {
+      const openKey = openByFamily.get(family);
+      if (openKey && openKey !== key) {
+        const openWin = windows.get(openKey);
+        if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
+      }
+      const existing = windows.get(key);
+      windows.set(key, { startSeq: existing ? Math.min(existing.startSeq, event.seq) : event.seq, endSeq: existing?.endSeq ?? Infinity });
+      openByFamily.set(family, key);
+    }
+  }
+  return windows;
+}
+
 export type ComponentAttribution = {
   ref: string; hash?: string; trial_status?: string; shown: number; used_explicit: number; used_automatic: number;
   reads: number; invocations: number; invocations_manual: number; invocations_automatic: number; interventions: number; action_producing: number;
@@ -475,37 +512,7 @@ export function createSelfEvolutionSystem(options: {
     type Row = ComponentAttribution & { _key: string; _hash: string; _anchorSeq?: number; _endSeq: number; _anchorTs?: number; _lastSeq: number; _baseline?: number; _bestBefore?: number; _bestAfter?: number; _first?: number; _scores: number[];
       _usedUnitIds: Set<number>; _usedUnits: NonNullable<ComponentAttribution["used_units"]> };
     const events = log.list();
-    // Compute per-version active sequence windows [startSeq, endSeq] from publication events so
-    // outcomes occurring after a version is superseded or retired never pollute its score_delta.
-    const windows = new Map<string, { startSeq: number; endSeq: number }>();
-    const openByFamily = new Map<string, string>();
-    for (const event of events) {
-      if (event.kind !== "publication") continue;
-      const p = event.payload as Partial<Component> & { retired?: boolean };
-      if (typeof p?.kind !== "string" || typeof p?.name !== "string" || typeof p?.version !== "number") continue;
-      const key = `${p.kind}/${p.name}@v${p.version}`;
-      const family = `${p.kind}/${p.name}`;
-      if (p.retired === true) {
-        const win = windows.get(key);
-        if (win) win.endSeq = Math.min(win.endSeq, event.seq);
-        else windows.set(key, { startSeq: event.seq, endSeq: event.seq });
-        const openKey = openByFamily.get(family);
-        if (openKey) {
-          const openWin = windows.get(openKey);
-          if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
-          openByFamily.delete(family);
-        }
-      } else {
-        const openKey = openByFamily.get(family);
-        if (openKey && openKey !== key) {
-          const openWin = windows.get(openKey);
-          if (openWin) openWin.endSeq = Math.min(openWin.endSeq, event.seq);
-        }
-        const existing = windows.get(key);
-        windows.set(key, { startSeq: existing ? Math.min(existing.startSeq, event.seq) : event.seq, endSeq: existing?.endSeq ?? Infinity });
-        openByFamily.set(family, key);
-      }
-    }
+    const windows = publicationWindows(events);
     const rows = new Map<string, Row>();
     const rowFor = (ref: Partial<Component>, seq: number, ts: string) => {
       const key = `${String(ref.kind)}/${String(ref.name)}@v${String(ref.version)}`;
@@ -648,6 +655,10 @@ export function createSelfEvolutionSystem(options: {
   const system = {
     adapter: options.adapter, log, continuity, store, trials, policies, gate, control, facts,
     append, activate, live, componentUsage, componentAttribution,
+    frictionCounts(): FrictionCount[] {
+      const events = log.list();
+      return frictionCounts({ events, windows: publicationWindows(events), continuity: continuity.snapshot() });
+    },
     lastDryRunReport(kind: Kind, name: string): DryRunReport | undefined {
       return dryRunReports.get(`${kind}/${name}`);
     },

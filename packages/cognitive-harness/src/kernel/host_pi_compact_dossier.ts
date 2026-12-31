@@ -362,6 +362,13 @@ export function crossTrackAlert(input: Record<string, any>): string | undefined 
   return facts.length ? facts.join(" ") : undefined;
 }
 
+/** The latest rows only; the count of the rest is stated so the list does not read as complete. */
+export function frictionSection(system: { frictionCounts?: () => unknown[] }): Record<string, unknown> {
+  const rows = system.frictionCounts?.() ?? [];
+  if (!rows.length) return {};
+  return { friction_counts: { rows: rows.slice(-6), ...(rows.length > 6 ? { older_rows_not_listed: rows.length - 6 } : {}) } };
+}
+
 export function buildCompactDossier(input: Record<string, any>): string {
   const passTrack: Track = input.passTrack;
   const limit = COMPACT_DOSSIER_LIMITS[passTrack];
@@ -554,6 +561,7 @@ export function buildCompactDossier(input: Record<string, any>): string {
     ...(passTrack !== "unified" ? { cross_track_alert: crossTrackAlert(input) } : {}),
     objective_facts: objectiveFacts,
     ...(trialWindows.length > 0 ? { trial_windows: trialWindows } : {}),
+    ...frictionSection(system),
     components,
     open_findings: openFindings,
     workflow_use: workflowUse,
@@ -1062,6 +1070,12 @@ export function buildCompactDossier(input: Record<string, any>): string {
   const protectedSections = passTrack === "unified"
     ? new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "objective_facts", "trial_windows", "evolution_policy", "control_surface", "l4_and_continuity", "components", "latest_receipt"])
     : new Set(["workflow_use", "review_continuation", "task_experiments", "task_demands", "trigger_mode", "trajectory_ledger", "control_surface", "l4_and_continuity"]);
+  // friction_counts is the newest section, so it yields before any older section is dropped.
+  if (output.length > limit && dossier.friction_counts !== undefined) {
+    delete dossier.friction_counts;
+    omittedSections.push("friction_counts");
+    output = serialize(clean());
+  }
   // In compact dual_track passes under tight 6000-char caps, shed redundant objective_facts/trial_windows
   // before dropping control_surface or l4_and_continuity (unified mode keeps them protected).
   if (output.length > limit && passTrack !== "unified") {

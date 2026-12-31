@@ -14,7 +14,7 @@ export const DIAGNOSTIC_LENSES = [
 
 export type DiagnosticLens = (typeof DIAGNOSTIC_LENSES)[number];
 
-const componentRef = (ref: { kind: string; name: string; version: number; hash: string }) => `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
+export const componentRef = (ref: { kind: string; name: string; version: number; hash: string }) => `${ref.kind}/${ref.name}@v${ref.version}:${ref.hash}`;
 
 export interface DiagnosticSnapshot {
   unitId: number;
@@ -41,21 +41,25 @@ export interface DiagnosticSnapshot {
   };
 }
 
-export function diagnosticSnapshot(options: { log: EventLogView; continuity: ContinuityState; rejectedLineageHashes?: readonly string[]; gateRejections?: number }): DiagnosticSnapshot {
+export function actionFingerprint(payload: Record<string, unknown>): string {
+  const action = payload.action && typeof payload.action === "object" ? payload.action as Record<string, unknown> : undefined;
+  // Support both structured action payloads (op/code/args) and Pi host tool payloads (tool/args).
+  const opName = action?.op ?? (typeof payload.action === "string" ? payload.action : undefined) ?? payload.tool;
+  const opCode = action?.code ?? payload.code;
+  const opArgs = action?.args ?? payload.arguments ?? payload.args;
+  return typeof payload.fingerprint === "string" ? payload.fingerprint : createHash("sha256")
+    .update(JSON.stringify([opName, opCode, opArgs],
+      (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)).digest("hex");
+}
+
+export function diagnosticSnapshot(options: { log: Pick<EventLogView, "list" | "associateComponents" | "resourceBreakdown">; continuity: ContinuityState; rejectedLineageHashes?: readonly string[]; gateRejections?: number }): DiagnosticSnapshot {
   const events = options.log.list();
   const actions = events.filter(event => event.kind === "action");
   const groups = new Map<string, DiagnosticSnapshot["repetition"]["repeatedActionFingerprints"][number]>();
   for (const event of actions) {
     const payload = event.payload;
-    const action = payload.action && typeof payload.action === "object" ? payload.action as Record<string, unknown> : undefined;
-    // Support both structured action payloads (op/code/args) and Pi host tool payloads (tool/args).
-    const opName = action?.op ?? (typeof payload.action === "string" ? payload.action : undefined) ?? payload.tool;
-    const opCode = action?.code ?? payload.code;
-    const opArgs = action?.args ?? payload.arguments ?? payload.args;
-    const fingerprint = typeof payload.fingerprint === "string" ? payload.fingerprint : createHash("sha256")
-      .update(JSON.stringify([opName, opCode, opArgs],
-        (_key, value) => value && typeof value === "object" && !Array.isArray(value)
-          ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)).digest("hex");
+    const fingerprint = actionFingerprint(payload);
     const group = groups.get(fingerprint) ?? { fingerprint, count: 0, totalElapsedMs: 0, sampleSeqs: [] };
     group.count++;
     if (typeof payload.elapsed_ms === "number") group.totalElapsedMs += payload.elapsed_ms;

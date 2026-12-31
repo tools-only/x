@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { buildCompactDossier, formatExperimentOutcome, omitEmpty } from "./host_pi_compact_dossier.ts";
+import { buildCompactDossier, formatExperimentOutcome, frictionSection, omitEmpty } from "./host_pi_compact_dossier.ts";
 import { summarizeToolWaits, type ToolWait } from "./host_pi_tool_time.ts";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -3513,6 +3513,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ...(evolutionPolicy ? { evolution_policy: evolutionPolicy.snapshotForDossier() } : {}),
       kernel_cadence: boundary.cadenceSnapshot,
       component_attribution: system.componentAttribution(), diagnostics: system.diagnostics(),
+      ...frictionSection(system),
       ...(workspacePolicy ? { workspace_files: workspaceFileSummary() } : {}),
       last_eval_elapsed_s: lastEvalElapsed, last_official_eval_s: lastEvalElapsed,
       unit_tool_summary: unitToolSummary,

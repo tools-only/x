@@ -59,33 +59,35 @@ export class EventLog {
     return pageProcessEvidence(this.events, query);
   }
   resourceBreakdown(sinceSeq = 0) { return processResourceBreakdown(this.events, sinceSeq); }
-  associateComponents() {
-    const exposures: ProcessExposure[] = [];
-    const outcomesByRequest = new Map<string, ProcessOutcome>();
-    const calls: Array<{ requestId: string; component: ProcessExposure["components"][number]; ok: boolean }> = [];
-    const closedAt = new Map(this.events.filter(event => event.kind === "unit_outcome").map(event => [event.unitId, event.seq]));
-    for (const event of this.events) {
-      if (!event.requestId) continue;
-      const payload = event.payload;
-      // An exposure appended after its unit closed has had no unit in which to be used.
-      if (event.kind === "component_exposure") exposures.push({ requestId: event.requestId,
-        settled: (closedAt.get(event.unitId) ?? 0) > event.seq,
-        components: payload.component ? [payload.component as ProcessExposure["components"][number]] : payload.components as ProcessExposure["components"] });
-      if (event.kind === "receipt" || event.kind === "unit_outcome") {
-        const targetRequestId = typeof payload.proposalRequestId === "string" && payload.proposalRequestId
-          ? payload.proposalRequestId : event.requestId;
-        const previous = outcomesByRequest.get(targetRequestId) ?? { requestId: targetRequestId };
-        if (event.provenance === "evaluator")
-          outcomesByRequest.set(targetRequestId, { ...previous, ...payload, requestId: targetRequestId,
-            checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] } as ProcessOutcome);
-        else if (event.provenance === "agent_precheck")
-          outcomesByRequest.set(targetRequestId, { ...previous,
-            checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] });
-      }
-      if (event.kind === "bound_use" || event.kind === "component_read" && event.actor !== "review") calls.push({
-        requestId: typeof payload.proposalRequestId === "string" && payload.proposalRequestId ? payload.proposalRequestId : event.requestId,
-        component: payload.component as ProcessExposure["components"][number], ok: event.kind === "component_read" || payload.ok === true });
+  associateComponents() { return associateEventComponents(this.events); }
+}
+
+export function associateEventComponents(events: readonly KernelEvent[]) {
+  const exposures: ProcessExposure[] = [];
+  const outcomesByRequest = new Map<string, ProcessOutcome>();
+  const calls: Array<{ requestId: string; component: ProcessExposure["components"][number]; ok: boolean }> = [];
+  const closedAt = new Map(events.filter(event => event.kind === "unit_outcome").map(event => [event.unitId, event.seq]));
+  for (const event of events) {
+    if (!event.requestId) continue;
+    const payload = event.payload;
+    // An exposure appended after its unit closed has had no unit in which to be used.
+    if (event.kind === "component_exposure") exposures.push({ requestId: event.requestId,
+      settled: (closedAt.get(event.unitId) ?? 0) > event.seq,
+      components: payload.component ? [payload.component as ProcessExposure["components"][number]] : payload.components as ProcessExposure["components"] });
+    if (event.kind === "receipt" || event.kind === "unit_outcome") {
+      const targetRequestId = typeof payload.proposalRequestId === "string" && payload.proposalRequestId
+        ? payload.proposalRequestId : event.requestId;
+      const previous = outcomesByRequest.get(targetRequestId) ?? { requestId: targetRequestId };
+      if (event.provenance === "evaluator")
+        outcomesByRequest.set(targetRequestId, { ...previous, ...payload, requestId: targetRequestId,
+          checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] } as ProcessOutcome);
+      else if (event.provenance === "agent_precheck")
+        outcomesByRequest.set(targetRequestId, { ...previous,
+          checks: [...(previous.checks ?? []), ...((payload.checks as ProcessOutcome["checks"]) ?? [])] });
     }
-    return associateComponentOutcomes(exposures, [...outcomesByRequest.values()], calls);
+    if (event.kind === "bound_use" || event.kind === "component_read" && event.actor !== "review") calls.push({
+      requestId: typeof payload.proposalRequestId === "string" && payload.proposalRequestId ? payload.proposalRequestId : event.requestId,
+      component: payload.component as ProcessExposure["components"][number], ok: event.kind === "component_read" || payload.ok === true });
   }
+  return associateComponentOutcomes(exposures, [...outcomesByRequest.values()], calls);
 }

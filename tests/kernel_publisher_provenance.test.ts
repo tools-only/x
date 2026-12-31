@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
 import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { buildCompactDossier, COMPACT_DOSSIER_LIMITS } from "../packages/cognitive-harness/src/kernel/host_pi_compact_dossier.ts";
 
 type Publish = Record<string, unknown>;
 
@@ -18,13 +19,14 @@ function makeHost(overrides: Partial<PiHostOptions> = {}) {
     registerCommand: (name: string, command: any) => commands.set(name, command),
   };
   let unitId = 0;
+  const verdict = { valid: false, provenance: "evaluator" as "evaluator" | "host" };
   installPiHost(pi, {
     root, adapter: {
       domainId: "publisher_test",
       describe: () => ({ taskPrompt: "", nativeTools: [{ name: "submit_candidate" }], unitName: "unit", budgets: {} }),
       onInput: (raw: any) => [{ unitId: ++unitId, actor: "system", kind: "input", payload: { goalSummary: "task", ...raw } }],
-      onReceipt: (raw: any) => [{ unitId, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: false } }],
-      closeUnit: () => ({ unitId, valid: false, done: false, failures: 1, provenance: "evaluator", summary: "settled" }),
+      onReceipt: (raw: any) => [{ unitId, actor: "system", kind: "receipt", payload: { ...(raw.receipt ?? raw), valid: verdict.valid } }],
+      closeUnit: () => ({ unitId, valid: verdict.valid, done: false, failures: verdict.valid ? 0 : 1, provenance: verdict.provenance, summary: "settled" }),
     },
     reviewPrompt: "ADAPT review", prime: [true, true, true, true], evolutionEnabled: true,
     submission: { name: "submit_candidate", detailsKey: "candidate" }, queryMarker: "## Current task query",
@@ -50,8 +52,10 @@ function makeHost(overrides: Partial<PiHostOptions> = {}) {
   };
   const nativeReview = async (publications: Publish[]) => {
     await commands.get("_cognitive_adapt_begin").handler("");
+    const surface = JSON.parse(JSON.parse(readFileSync(join(root, "adapt-begin.json"), "utf8")).prompt_message);
     for (const args of publications) await call("reflect_component", args);
     await commands.get("_cognitive_adapt_end").handler("");
+    return surface;
   };
   const commandReview = async (...passes: Publish[][]) => {
     let asked = 0;
@@ -68,7 +72,7 @@ function makeHost(overrides: Partial<PiHostOptions> = {}) {
   const record = (kind: string, name: string, version: number) =>
     JSON.parse(readFileSync(join(root, "components", kind, name, `v${version}.json`), "utf8"));
   const openedBy = (kind: string, name: string, version: number) => record(kind, name, version)._host?.opened_by;
-  return { root, call, unit, nativeReview, commandReview, record, openedBy };
+  return { root, call, unit, nativeReview, commandReview, record, openedBy, verdict };
 }
 
 const tool = (op: string, value: number, extra: Publish = {}): Publish => ({ op, kind: "tool", name: "probe_tool", layer: "L3",
@@ -162,4 +166,77 @@ test("a version copied from an earlier one does not carry its publisher", () => 
   assert.equal(restored.body, "first");
   assert.deepEqual(restored._host, { binding_state: "bound" });
   assert.equal(store.read("skill", "note_skill", 1)._host?.opened_by?.review_boundary, 1);
+});
+
+const rejectedRow = (version: number, window_units: number, before: number, after: number) => ({ ref: `tool/probe_tool@v${version}`,
+  pass_named: "invalid_units", counted: "units settled with valid=false", window_units, before, after });
+
+test("the friction a pass named is counted over equal windows on both sides of the publication", async () => {
+  const host = makeHost();
+  for (let n = 0; n < 2; n++) { await host.unit(); await host.nativeReview([]); }
+  await host.unit(() => host.call("request_evolution", request));
+  await host.nativeReview([tool("define", 1)]);
+
+  await host.unit();
+  assert.deepEqual((await host.nativeReview([])).friction_counts, { rows: [rejectedRow(1, 1, 1, 1)] });
+
+  host.verdict.valid = true;
+  const seen = [];
+  for (let n = 0; n < 4; n++) { await host.unit(); seen.push((await host.nativeReview([])).friction_counts.rows[0]); }
+  // Three units existed before publication, so neither side ever grows past three.
+  assert.deepEqual(seen, [rejectedRow(1, 2, 2, 1), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1), rejectedRow(1, 3, 3, 1)]);
+});
+
+test("a publication with no graded unit after it reports an insufficient window, not a comparison", async () => {
+  const host = makeHost();
+  await host.unit();
+  await host.nativeReview([]);
+  await host.unit(() => host.call("request_evolution", request));
+  await host.nativeReview([tool("define", 1)]);
+  host.verdict.provenance = "host";
+  await host.unit();
+  assert.deepEqual((await host.nativeReview([])).friction_counts, { rows: [{ ref: "tool/probe_tool@v1",
+    pass_named: "invalid_units", window: "insufficient-window", units_before: 2, units_after: 0 }] });
+});
+
+test("a version with no named friction gets no friction claim", async () => {
+  const host = makeHost();
+  await host.unit(() => host.call("reflect_component", tool("define", 1)));
+  await host.nativeReview([skill("periodic_note")]);
+  await host.unit();
+  const surface = await host.nativeReview([]);
+  assert.equal(host.openedBy("tool", "probe_tool", 1), undefined);
+  assert.ok(host.openedBy("skill", "periodic_note", 1));
+  assert.equal(Object.hasOwn(surface, "friction_counts"), false);
+});
+
+test("a named friction that matched no signal is recorded as not counted", async () => {
+  const host = makeHost();
+  await host.unit(() => host.call("request_evolution", { ...request, diagnostic_ref: "made_up_friction" }));
+  await host.nativeReview([tool("define", 1)]);
+  await host.unit();
+  assert.deepEqual((await host.nativeReview([])).friction_counts, { rows: [{ ref: "tool/probe_tool@v1",
+    pass_named: "made_up_friction", not_counted: "the name matched no diagnostic signal when it was given" }] });
+});
+
+test("an over-cap dossier gives up friction_counts before any older section", () => {
+  const rows = Array.from({ length: 8 }, (_, i) => rejectedRow(i + 1, 3, 3, 1));
+  const build = (filler: number, frictionCounts?: () => unknown[]) => JSON.parse(buildCompactDossier({
+    passTrack: "engineering_l1_l3", passSignals: ["periodic"],
+    boundary: { sequence: 2, task: { prompt: "task" }, cadenceSnapshot: { review_boundary: 1 }, policy: {} },
+    brief: { run_health: { note: "R".repeat(filler) } },
+    system: { store: { list: () => [] }, control: { getControls: () => ({}) }, componentAttribution: () => [],
+      continuity: { snapshot: () => ({}) }, trials: { all: () => [] }, frictionCounts },
+    processEvents: [], unitMetaByIndex: new Map(), lastTaskSequence: 1, roleOf: () => undefined,
+    records: () => [], root: tmpdir(),
+  }));
+  const roomy = build(10, () => rows);
+  assert.equal(roomy.friction_counts.rows.length, 6);
+  assert.equal(roomy.friction_counts.older_rows_not_listed, 2);
+
+  const filler = COMPACT_DOSSIER_LIMITS.engineering_l1_l3 - JSON.stringify(build(1)).length - 100;
+  const without = build(filler);
+  const { omitted_sections, ...kept } = build(filler, () => rows);
+  assert.deepEqual(omitted_sections, ["friction_counts"]);
+  assert.deepEqual(kept, without);
 });
