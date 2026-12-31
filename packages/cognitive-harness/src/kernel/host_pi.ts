@@ -552,6 +552,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     unitUsedVersions.set(`${id}@v${item.version}`, { kind: item.kind, name: item.name, version: item.version });
     evolutionEconomics.markUsed(id);
   };
+  // For run paths that bypass markExactComponentUsed: count the run in economics without granting evolution-policy credit.
+  const markToolRun = (name: string, ok: boolean) => {
+    if (ok && !isAdaptActive()) unitUsedComponents.add(`tool/${name}`);
+  };
   const unitShownComponents = new Set<string>();
   const unitShownMaterialVersions = new Map<string, { kind: string; name: string; version: number }>();
   const unitIndexedMaterialVersions = new Map<string, { kind: string; name: string; version: number }>();
@@ -2189,6 +2193,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           ...(errText ? { error: errText } : {}),
         },
       }]);
+      markToolRun(item.name, ok);
       try {
         components.recordInvocation("tool", item.name, cycle, cycle, { ok, action_producing: false, ...(errText ? { witness: errText } : {}) });
       } catch { /* best-effort mirror */ }
@@ -4184,6 +4189,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         const ok = request.ok === true;
         components.recordInvocation("skill", name, cycle, cycle, { ok, witness: String(request.error ?? "").slice(0, 300) });
         components.recordInvocation("tool", tool.name, cycle, cycle, { ok });
+        markToolRun(tool.name, ok);
         recordProcess({ type: "tool", tool: tool.name, component_version: tool.version, ok, via: "harness.run_skill" });
         recordProcess({ type: "tool", tool: name, component_id: `skill/${name}`, component_version: skill.version, ok, via: "harness.run_skill" });
         return { result: { recorded: true } };
@@ -4536,6 +4542,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                         async () => ({ error: "host access disabled during workflow step" }))).result;
                     const errText = checked.error ? String(checked.error) : "";
                     components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !errText, witness: errText });
+                    markToolRun(tool.name, !errText);
                     system.append([{
                       unitId: system.continuity.snapshot().unitId,
                       actor: "system",
@@ -4679,6 +4686,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             ? await pythonSubprocessInvoke(tool.name, tool.body, memoryArgs)
             : (await python.run({ invoke: { name: tool.name, source: tool.body, args: memoryArgs } },
               async () => ({ error: "host access is disabled during memory check" }))).result;
+          markToolRun(tool.name, !memoryResult.error);
           if (memoryResult.error) witness = memoryResult.error;
           else {
             const verdict = normalizeCheckVerdict(memoryResult.value);
@@ -4725,6 +4733,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             if (run.error) error = run.error;
             else output = run.value;
             components.recordInvocation("tool", tool.name, cycle, cycle, { ok: !error, witness: error });
+            markToolRun(tool.name, !error);
           }
           if (skillName && skill) components.recordInvocation("skill", skillName, cycle, cycle, { ok: !error, witness: error });
           latestMethod = { sequence, skill: loop.method, status: error ? "error" : "ok",
@@ -4757,6 +4766,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               error = "";
             } else error = "completion check must return {done: boolean, progress?: finite number}";
             components.recordInvocation("tool", tool.name, cycle, cycle, { ok: status !== "error", witness: error });
+            markToolRun(tool.name, status !== "error");
           }
           latestCompletion = { sequence, tool: loop.completion_check, status,
             ...(completionProgress === undefined ? {} : { progress: completionProgress }), ...(error ? { error } : {}) };
@@ -6603,6 +6613,14 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           : {}),
       });
     }
+    // Registered tools stay in the provider context until deactivated, including ones retired or turned into a library since.
+    const activeToolNames = typeof pi.getActiveTools === "function" ? new Set(pi.getActiveTools()) : undefined;
+    for (const [name, description] of mountedDescriptions) {
+      if (activeToolNames && !activeToolNames.has(name)) continue;
+      const cid = `tool/${name}`;
+      unitShownComponents.add(cid);
+      exposedTaxItems.push({ id: cid, chars: name.length + description.length });
+    }
     if (exposedTaxItems.length > 0) evolutionEconomics.recordContextExposure(exposedTaxItems);
     const controls = { ...system.control.getControls(), ...(activeDeclaredControls ?? {}), ...(activePolicy?.controls ?? {}) } as Record<string, unknown>;
     const factPriorityOrder: FactKind[] = Array.isArray(controls.factPriorityOrder)
@@ -7295,6 +7313,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           payload: { component: guard, ok: !guardResult.error, via: "precheck", automatic: true, standing: true, trigger: "automatic", invoked: true, invocation_mode: "automatic", intervened: !valid, action_producing: !valid, output, error: guardResult.error } },
           { unitId: system.continuity.snapshot().unitId, actor: "system", kind: "receipt", provenance: "agent_precheck", payload: { component: guard, valid } }]);
         components.recordInvocation("tool", guard.name, cycle, cycle, { ok: valid, action_producing: !valid, witness: guardFailure });
+        markToolRun(guard.name, !guardResult.error);
         if (!valid) return result(guardFailure, true);
       }
       if (prime[2]) {

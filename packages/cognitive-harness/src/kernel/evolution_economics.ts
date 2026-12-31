@@ -334,7 +334,8 @@ export class EvolutionEconomicsStore {
       entry.shown_units += 1;
       if (!usedSet.has(id)) {
         entry.unused_streak += 1;
-        if (threshold !== null && !entry.demoted && entry.unused_streak >= threshold) {
+        // A tool has no on-demand form to fall back to, so a demoted flag would report something that never happens.
+        if (threshold !== null && !entry.demoted && !id.startsWith("tool/") && entry.unused_streak >= threshold) {
           entry.demoted = true;
           newlyDemoted.push(id);
         }
@@ -466,7 +467,7 @@ export class EvolutionEconomicsStore {
       if (entry.cum_tax_tokens <= 0) continue;
       const kind = id.split("/")[0];
       taxByKind[kind] = (taxByKind[kind] ?? 0) + entry.cum_tax_tokens;
-      // Not a net value: for inline prompt/memory, no explicit use record does not mean zero benefit (AGENTS.md:28); it says more about skills, which need read_component.
+      // Not a net value: for inline prompt/memory, no explicit use record does not mean zero benefit (AGENTS.md:28); it says more about skills and tools, which need read_component or a run.
       if (entry.used_units === 0) {
         taxedWithoutUse.count += 1;
         taxedWithoutUse.cum_tax_tokens += entry.cum_tax_tokens;
