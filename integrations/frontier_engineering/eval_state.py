@@ -1655,6 +1655,43 @@ def _git_revision_meta(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _harness_revision_meta(output_dir: Path) -> dict[str, Any]:
+    """Git state of the checkout ``autoresearch_pi`` was imported from (never raises)."""
+    import subprocess
+
+    meta: dict[str, Any] = {}
+    try:
+        import autoresearch_pi
+
+        module_file = Path(autoresearch_pi.__file__).resolve()
+        meta["module_file"] = str(module_file)
+        # An installed copy is not a source checkout: walking up would report whatever repo encloses the venv.
+        if module_file.parents[1].name != "src":
+            return meta
+        root = module_file.parents[2]
+        revision = _git_revision_meta(root)
+        meta.update({key: revision[key] for key in ("git_head", "git_branch", "git_dirty", "worktree_path")})
+        if meta["git_head"] is None:
+            meta["git_dirty"] = None
+        if not meta["git_dirty"]:
+            return meta
+
+        def git(*args: str) -> bytes:
+            return subprocess.run(["git", *args], cwd=str(root), capture_output=True,
+                                  timeout=60, check=True).stdout
+
+        status = git("status", "--porcelain", "-z", "--untracked-files=all")
+        meta["untracked_files"] = [entry[3:].decode("utf-8", "replace")
+                                   for entry in status.split(b"\0") if entry.startswith(b"?? ")]
+        diff = git("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD")
+        (output_dir / "harness_dirty.diff").write_bytes(diff)
+        meta["diff_file"] = "harness_dirty.diff"
+        meta["diff_sha256"] = hashlib.sha256(diff).hexdigest()
+    except Exception:  # noqa: BLE001
+        pass
+    return meta
+
+
 @dataclass
 class EvaluationSample:
     """One scored (or rejected) evaluation returned by the evaluator."""
@@ -1859,6 +1896,7 @@ class FrontierEvalTracker:
                 self.run_meta["git"] = _git_revision_meta(Path(repo_root))
             except Exception:  # noqa: BLE001
                 self.run_meta["git"] = {}
+        self.run_meta["harness"] = _harness_revision_meta(self.output_dir)
         if run_meta:
             self.run_meta.update(dict(run_meta))
         self.run_meta_initial = copy.deepcopy(self.run_meta)
