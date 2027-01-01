@@ -45,7 +45,7 @@ import {
 } from "./task_state.ts";
 import {
   breakdownDifference, deriveScoreProgress, deriveScoreSummary, evaluateReceipt, extractPublicBreakdown, extractReceiptMeasures,
-  formatMeasuresSummary, isCacheHitReceipt, receiptRef, receiptScope, summarizeReceiptGrounding,
+  formatMeasuresSummary, isCacheHitReceipt, receiptRef, receiptScope, receiptScore, summarizeReceiptGrounding,
   summarizeReceiptMeasures,
 } from "./task_signals.ts";
 import {
@@ -680,6 +680,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   };
   const incubationsForWorkflow = (): IncubationRound[] => incubationRounds.map(round => ({ ...round,
     seeded: [...round.seeded], wrote: [...round.wrote] }));
+  // Counted over every receipt, including ones that were unsettled, invalid, duplicate or an infra
+  // error. noProgressStreak deliberately holds on all of those, which is right for review cadence
+  // and wrong for noticing a stall: across the historical runs 45% of real units move it not at all,
+  // and in the worst cases it is silent outright — one run sat unscored for 90 units while the host
+  // counter read 1. These are what stays legible when little is reaching the evaluator.
+  const receiptProgress = () => {
+    let best = -Infinity, sinceBest = 0, units = 0, unscored = 0;
+    for (const raw of publicReceipts) {
+      if (!raw || typeof raw !== "object") continue;
+      units++;
+      const score = receiptScore(raw as Record<string, any>);
+      if (score === undefined) unscored++;
+      if (score !== undefined && score > best) { best = score; sinceBest = 0; } else sinceBest++;
+    }
+    return { units, units_since_new_best: sinceBest, unscored_units: unscored };
+  };
   /** Raw quantities handed to every role run, so a detector can express a predicate over the run
    *  rather than only the current unit. Not the dossier's objective_facts (host_pi_compact_dossier):
    *  that one is richer and only built at an ADAPT boundary. Counts only — reading them is the
@@ -691,10 +707,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     review_boundary: reviewBoundary,
     no_progress_streak: noProgressStreak,
     reviews_since_last_improvement: reviewsSinceLastImprovement,
-    small_positive_gain_streak: smallPositiveGainStreak,
     consecutive_incomplete_reviews: consecutiveIncompleteReviews,
     units_since_strategy_review: unitsSinceStrategyReview,
     units_since_l4_l5_action: unitsSinceL4L5Action,
+    ...receiptProgress(),
+    // Scored units only, so where little reaches the evaluator this is ten numbers that stop
+    // changing while units keep passing. units and units_since_new_best are what say so.
     scores: deriveScoreSummary(publicReceipts).scored.slice(-10).map(entry => entry.score),
     fires: Object.fromEntries([...detectorFires].map(([tool, units]) => [tool, units.length])),
   });

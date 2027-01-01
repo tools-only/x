@@ -695,6 +695,8 @@ test("a detector reads the run's own counters through run_facts", async () => {
     { op: "define", kind: "tool", name: "facts_detector", role: "digest", summary: "echoes run_facts",
       body: "def facts_detector(args):\n    f = args['run_facts']\n"
         + "    return {'fired': True, 'seen_seq': f['input_sequence'], 'seen_streak': f['no_progress_streak'],\n"
+        + "            'seen_units': f['units'], 'seen_since_best': f['units_since_new_best'],\n"
+        + "            'seen_unscored': f['unscored_units'],\n"
         + "            'seen_scores': f['scores'], 'seen_fires': f['fires'].get('facts_detector', 0)}\n" },
   ]);
   await unit(tools, commands, root, 3, 2, { status: "executed", valid: true, improved: false, score: 0.4 }, "c3");
@@ -707,8 +709,21 @@ test("a detector reads the run's own counters through run_facts", async () => {
   // host has counted, and this detector's own fires on the two units before this one. seen_seq is
   // on firedAt's clock, so a detector can tell those fires apart from one on the unit in flight.
   assert.deepEqual(seen.at(-1), {
-    fired: true, seen_seq: 7, seen_streak: 2, seen_scores: [0.4, 0.7], seen_fires: 2,
+    fired: true, seen_seq: 7, seen_streak: 2, seen_units: 3, seen_since_best: 0, seen_unscored: 1,
+    seen_scores: [0.4, 0.7], seen_fires: 2,
   });
+
+  // Two units that reach no verdict. no_progress_streak holds across both, which is correct for
+  // review cadence and is exactly why it cannot see a stall: the unconditional counters keep going.
+  for (const [seq, iter] of [[9, 5], [11, 6], [13, 7]] as const) {
+    await unit(tools, commands, root, seq, iter, { status: "rejected", valid: false }, `c${seq}`);
+  }
+  const stalled = processEvents(root).filter(event => event.type === "workflow_evolve_request")
+    .map(event => JSON.parse(event.trigger)).at(-1);
+  assert.equal(stalled.seen_streak, 3, "the host's streak is frozen by unsettled units");
+  assert.equal(stalled.seen_since_best, 2, "units since the last new best keeps counting anyway");
+  assert.equal(stalled.seen_units, 6);
+  assert.deepEqual(stalled.seen_scores, [0.4, 0.7, 0.9], "scores stops changing while units pass");
 });
 
 const detectorAfterSettle = [
