@@ -376,6 +376,15 @@ G 轨、σ 标定、强开默认工作流。
 | `c618d87` | **E-0**：workflow 的生命周期 abort 接到内层回合（三个 `runAgent` handler 本来把 runtime 递来的 signal 丢了，给 consult 传 `undefined`）；sync 派发的两个入口改为从 180s RPC 天花板推导同一份预算 | 190/190；tsc 43。失败注入：只回退 solveStep 一处即变红，且耗时从 2.9s 跳到 5.5s——孤儿会话在熬那 5 秒排空上限 |
 | `bfcd5dc` | **D2**：`run_facts` 进入每次 role 运行的 `args`——各条 streak、review_boundary、最近十个分数、各探测器自己的触发次数 | 190/190；tsc 43。`input_sequence` 用 `firedAt` 的时钟，注入 `continuity.unitId` 变红（1 对 7） |
 | `ff0c36d` | **D3（只做 agent 侧）**：`ctx.incubations()` 回放最近 8 轮隔离回合（所在单元、目录、seeded/wrote），外层据此决定要不要接着孵 | 193/193；tsc 43。**在只含本笔改动的独立检出上验证**，因为另一会话当时在同样几个文件里有未提交工作 |
+| `af7ae88` | **T 回头修 D2**：删掉 `small_positive_gain_streak`，改为按**全部收据**计的 `units` / `units_since_new_best` / `unscored_units` | 161/161；tsc 43。测试同时钉住两边：streak 冻在 3 而 `units_since_new_best` 继续走到 2 |
+
+**T（轨迹分析）已做**，口径：`/d/layered-harness/runs` 里 63 个 `harness_pi` 目录、732 条收据、1262 条宿主计数器记录。它直接判了我 D2 的字段表——**那张表是读代码挑的，不是读数据挑的**，两项没撑住：
+
+- `small_positive_gain_streak` **按构造就是死的**：只在「有效、非重复、带数值 `delta_vs_parent`」的收据上更新（732 条里 232 条），而 `delta_vs_parent` 是候选相对父代的**绝对差距**不是步进增量——9 个单元的冻结期里它每轮都读 0.1426，高于 0.05 的门，于是每轮清零。49 个有收据的运行里，它只在 2 个达到过自己阈值 2，有 29 个从头到尾没更新过一次
+- `no_progress_streak` **恰恰在最该响的运行里是哑的**：`evaluateReceipt` 对未结算/无效/重复直接返回 `improved: undefined`（`task_signals.ts:133-139`），而 undefined 是「保持」；infra 错误整段跳过。**45% 的真实单元根本不动它**。`fe-energy-kt100` 有 100 个单元、后 90 个全是 `status: unknown`，收据自带的 streak 字段爬到 90，宿主计数器最高读到 1
+- 10 个以 ≥5 单元停滞收尾的运行里，`units_since_new_best >= 8` 命中 9 个，`no_progress_streak >= 8` 只命中 5 个，且前者提前量多约一半
+
+另外两条顺带查实、**本轮未改**：①宿主自己的 `progress_slowing` 触发器读的就是那个死变量、过的就是那道坏门（`host_pi.ts:5575`）；②`feedbackGroundingOf` 在 `:3512` 算出 `scored_units`/`rejected_or_error_units`/`executed_unscored_units`，`:5546` 调用后**丢掉**，没有任何一条路把它交给 agent。
 
 **环境备忘**：测试须用 `node --experimental-transform-types --test`；类型检查在工作树根执行 `node ../../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.harness.json`，基线 43 错误。**未补**：以上各笔都欠 `AGENTS.md:4` 的变更记录。
 
