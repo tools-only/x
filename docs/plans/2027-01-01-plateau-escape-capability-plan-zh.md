@@ -161,6 +161,16 @@ if (ctx.signal("search_converges_early")) {
 
 两者都在**任务搜索层**，不在组件判决层（§7 的错位教训）。
 
+**rev8 更正与落地（`ff0c36d`，用户 2027-01-01 拍板）**：上面把缺口写成「`plateau_switch_after` 是 0」，这是**写错了该动谁**。
+
+- 那套机制不是没实现：`eval_state.py:2310 select_parent_for_submission` 在 `plateau_switch_after > 0` 且 `no_progress_streak` 到阈值时会轮换到非最优父代，类默认就是 2，是 `pi_algorithm.py:105` 覆盖成 0 的
+- 但 `config/ablations/phase3_pure_meta.json` 的第一条 gate criterion 要求 A/B0/B1 三臂 `plateau_switches=0, keep_draft_releases=0`，`tools/audit_frontier_run.py` 实测这两个数。D3 的两个旋钮正好都被这条盖住
+- 打开它等于**让宿主去做平台期逃逸**：既改臂的行为（§3.4 自己禁止的），又把变异授权从 agent 收回宿主，与双轴定位相反
+
+**决定：只做 agent 侧，宿主那套保持关闭**，`pi_algorithm.py` 与 `phase3_pure_meta.json` 都不动。`ctx.incubations()` 给外层代码回放最近 8 轮隔离回合（所在单元、目录、seeded/wrote），隔离目录本就留在盘上、`seedFiles` 本就能从工作区读，所以「用上一轮产物接着孵」一直物理可行，缺的只是跨单元的记忆。**宿主不提供「距上次公测几轮」这种计数，也不设配额、不碰提交路径**——还要不要接着孵是程序自己的判断。
+
+「连续 N 轮不交公测」因此不是一个宿主旋钮，而是外层代码拿 `incubations()` 与 `run_facts` 自己算得出的东西。
+
 ### 2.8 风险与边界
 
 - 探测器是 Agent 写的代码、每事件都跑 → 需要界限（超时、失败降级、数量上限）
@@ -363,7 +373,13 @@ G 轨、σ 标定、强开默认工作流。
 | `5e5a564` | afterSettle 取单元边界 prune **之前**的探测器快照 | 提交时无覆盖并写明；已由 `81f2660` 补上 |
 | `81f2660` | afterSettle 改走 `activeWorkflow()` 而非进程内记名（见更正 #23）；补齐 settle 侧红绿测试 | 189/189；tsc 43 与基线一致；两处改动各自失败注入均变红 |
 
+| `c618d87` | **E-0**：workflow 的生命周期 abort 接到内层回合（三个 `runAgent` handler 本来把 runtime 递来的 signal 丢了，给 consult 传 `undefined`）；sync 派发的两个入口改为从 180s RPC 天花板推导同一份预算 | 190/190；tsc 43。失败注入：只回退 solveStep 一处即变红，且耗时从 2.9s 跳到 5.5s——孤儿会话在熬那 5 秒排空上限 |
+| `bfcd5dc` | **D2**：`run_facts` 进入每次 role 运行的 `args`——各条 streak、review_boundary、最近十个分数、各探测器自己的触发次数 | 190/190；tsc 43。`input_sequence` 用 `firedAt` 的时钟，注入 `continuity.unitId` 变红（1 对 7） |
+| `ff0c36d` | **D3（只做 agent 侧）**：`ctx.incubations()` 回放最近 8 轮隔离回合（所在单元、目录、seeded/wrote），外层据此决定要不要接着孵 | 193/193；tsc 43。**在只含本笔改动的独立检出上验证**，因为另一会话当时在同样几个文件里有未提交工作 |
+
 **环境备忘**：测试须用 `node --experimental-transform-types --test`；类型检查在工作树根执行 `node ../../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.harness.json`，基线 43 错误。**未补**：以上各笔都欠 `AGENTS.md:4` 的变更记录。
+
+**共享工作树的一条操作教训**：`ff0c36d` 提交前，另一会话在 `host_pi.ts` / `workflow_abi.d.ts` / `workflow_runtime.ts` / `layered_orchestration_worker.ts` 四个文件里都有未提交改动，和我的混在一起。按内容把 hunk 拆开后**第一次拆错了**——`workflow_runtime.ts` 还 import 了对方的 `policyStateError`，跟着进了暂存区，只含我改动的那棵树 tsc 报 44 而不是 43。是「先把暂存树单独拉出来检」这一步抓到的。以后在这棵树上提交，只要共享文件有他人改动，就必须过这一关，不能只看合并态的绿。
 
 **实现中发现的一处摩擦（未改，记录备查）**：`SignalView.output` 类型是 `Json`，因此工作流里直接写 `s.output.fired` **过不了发布门的类型检查**（`reflect_component` 回 `TS2339`）。这正是 `ctx.signal(name)` 存在的理由，读「是否触发」应走它；要读探测器的其他字段则需按常规 JSON 收窄。**不打算再加一个 `fired` 字段**——同一个问题两种问法，与 `AGENTS.md:6`「先比较简化与复用」相冲。
 
@@ -396,6 +412,8 @@ G 轨、σ 标定、强开默认工作流。
 | 21 | **E-5「隔离工位只有 Python，C++/系统优化类任务直接哑火」** | **归类错了**。`python_probe` 是裸 `spawn(python, ["-"])`（`host_pi.ts:78-79`），不带 `-I`、继承 `process.env`，从中 `subprocess` 调编译器可达。故 E-5 不是工程工位项，而是**提示词 + 产物/超时护栏项**，优先级下调。见切片 §1.3 |
 | 22 | **（本轮实现中发现，随即自我更正）把 `loopComponentName` 当成「第二道门」** | afterSettle 与 `workflow_schedule` 共用门 `orchestration && isWorkflowSource(...)`，`orchestration` 源自 `loopComponentName`（`:5296`）。三次搭夹具都没能让它有值，我据此一度判为 C-0 之外的第二道门——**这是过度推断**。`:6479`/`:6482` 表明任何 orchestration 发布（未退役）都会设它，无额外条件，故真实路径大概率正常，问题出在我的夹具且未定位。**仍然成立的事实**：`5e5a564`（afterSettle 取 prune 前快照）因此没有测试覆盖，提交信息已写明。**尾句「真实路径大概率正常」仍是错的，见 #23** |
 | 23 | **（用户更正 #22，已核实）「真实路径大概率正常，问题只在我的夹具」** | **又错，且错在更保守的方向**。`loopComponentName` 的四个写点（`:5293`/`:6460`/`:6479`/`:6482`）全在进程内，**从磁盘恢复时不初始化**；而 solveStep 取工作流走的是 `system.activeWorkflow()`（`:4682`），与它无关。于是只要组件库跨会话带过来、而本轮没再发生一次 reflect 发布，**工作流照常给每个单元备课，却永远等不到 afterSettle，连 `workflow_schedule` 证据都不写**。`81f2660` 改为记名为空时回落到真正被派发的那个对象，并补齐 `5e5a564` 欠的红绿测试：两处改动各自回退都变红 |
+| 24 | **D3「缺口就是 `plateau_switch_after: 0`」** | **该动的对象错了**。那套非最优父代轮换在 `eval_state.py:2310` 是完整实现的（类默认 2），而 `phase3_pure_meta.json` 的首条 gate criterion 要求 A/B0/B1 的 `plateau_switches=0`、`keep_draft_releases=0`，`audit_frontier_run.py` 实测。打开它既改臂的行为又把变异授权收回宿主。已拍板只做 agent 侧（`ff0c36d`），见 §2.7 rev8 |
+| 25 | **E-0「三个超时数字倒挂」** | **说浅了，真正的断点是取消没接上**。`executeWorkflow` 把 `lifecycle.signal` 作为第二参数递给 `runAgent` handler，`consult` 第三参数也本就收 `AbortSignal`——但三个 handler 都写成 `async opts =>`，把它丢了。于是入口超时后 abort 发出去没人理，5 秒排空上限一弹就返回，内层顶着自己 240s 的预算变成孤儿，继续往共享运行状态里写，正是那段排空注释明令禁止的事。数字也确实要改，但得先让 deadline 真的管得住内层，否则对齐数字只是换一种孤儿（`c618d87`） |
 
 ---
 
