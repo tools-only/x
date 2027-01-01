@@ -384,3 +384,24 @@ def test_slice6_note_need_and_needs_excluded_from_local_ledger(tmp_path, monkeyp
     assert "ctx.note_need(" not in ctx.help()
     monkeypatch.setenv("HARNESS_STARTER_PACK", "1")
     assert "note_need" in ctx.help()
+
+
+def test_help_names_the_outer_code_surface_in_both_arms(monkeypatch):
+    # The TypeScript WorkflowCtx is reachable from Python only as a body string passed to
+    # ctx.revise("orchestration", ...). Nothing in the run announces it, and help() has no host call
+    # site, so naming it here is the on-demand channel that costs no resident prompt bytes.
+    ctx = _load_ctx()
+    members = [
+        "ctx.state()", "ctx.components(", "ctx.matched(", "ctx.signals()", "ctx.signal(name)",
+        "ctx.incubations()", "ctx.recall()", "ctx.remember(obj)", "ctx.step(", "ctx.deliver(",
+        "ctx.runTool(", "ctx.runAgent(", "ctx.evolve(", "ctx.submit(",
+    ]
+    for starter_pack in ("0", "1"):
+        monkeypatch.setenv("HARNESS_STARTER_PACK", starter_pack)
+        text = ctx.help()
+        assert "// workflow-ts-v1" in text, starter_pack
+        assert "solveStep(ctx)" in text and "afterSettle(outcome, ctx)" in text, starter_pack
+        for member in members:
+            assert member in text, f"{member} missing from help() with starter_pack={starter_pack}"
+        # The one trap that silently rejects a publish.
+        assert "s.output.fired" in text and "TS2339" in text, starter_pack

@@ -1418,6 +1418,77 @@ test("reflect_component folds names, routes upsert, and accepts an object body",
   assert.equal(Boolean(retired.isError), false, JSON.stringify(retired));
 });
 
+test("the WorkflowCtx surface reaches the agent through reflect_component results and costs no resident bytes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codeact-ctx-surface-"));
+  const { tools, hooks } = makeHost({ root });
+  const reflect = tools.get("reflect_component");
+  const marker = "[WorkflowCtx surface for // workflow-ts-v1 bodies";
+
+  // 1. A clean workflow publish hands the surface back, so the one moment we know the agent is
+  //    writing outer code is also the moment it learns what that code may call.
+  const body = [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    '  await ctx.step({ instruction: "x" });',
+    "  return { ok: true };",
+    "}",
+  ].join("\n");
+  const published = await reflect.execute("p1", { op: "define", kind: "orchestration", name: "surface_wf", body });
+  assert.equal(Boolean(published.isError), false, JSON.stringify(published));
+  const publishedText = String(published.content[0].text);
+  assert.match(publishedText, /^orchestration\/surface_wf v1 active/);
+  assert.ok(publishedText.includes(marker), `a successful orchestration publish must carry the ctx surface:\n${publishedText}`);
+
+  // 2. A rejected orchestration still carries it, alongside the minimal templates.
+  const rejected = await reflect.execute("p2", { op: "define", kind: "orchestration", name: "broken_wf",
+    body: "// workflow-ts-v1\nexport async function solveStep(ctx) { return ctx.nope(); }" });
+  assert.equal(Boolean(rejected.isError), true, JSON.stringify(rejected));
+  const rejectedText = String(rejected.content[0].text);
+  assert.ok(rejectedText.includes("[Minimal valid orchestration templates]"), rejectedText);
+  assert.ok(rejectedText.includes(marker), `a rejected orchestration must carry the ctx surface:\n${rejectedText}`);
+
+  // 3. Every member it names exists on WorkflowCtx, and none is missing: a reference that drifts
+  //    from the ABI teaches the agent to write bodies the publish gate will reject.
+  const abi = readFileSync(join(import.meta.dirname, "..", "packages", "cognitive-harness", "src", "kernel", "workflow_abi.d.ts"), "utf8");
+  const iface = abi.slice(abi.indexOf("export interface WorkflowCtx"));
+  const abiMembers = new Set([...iface.matchAll(/^\s{2}(\w+)[(<]/gm)].map(match => match[1]));
+  assert.ok(abiMembers.size >= 10, `failed to parse WorkflowCtx members: ${JSON.stringify([...abiMembers])}`);
+  const surface = publishedText.slice(publishedText.indexOf(marker));
+  const namedMembers = new Set([...surface.matchAll(/\bctx\.(\w+)\(/g)].map(match => match[1]));
+  assert.deepEqual([...namedMembers].filter(name => !abiMembers.has(name)), [],
+    "the reference must not name a member WorkflowCtx does not have");
+  assert.deepEqual([...abiMembers].filter(name => !namedMembers.has(name)), [],
+    "every WorkflowCtx member must appear in the reference");
+
+  // 4. The documented gotcha is the one that actually bites: s.output is Json, so the publish gate
+  //    rejects s.output.fired and ctx.signal(name) is the supported way to read firing.
+  const gotcha = await reflect.execute("p3", { op: "define", kind: "orchestration", name: "gotcha_wf",
+    body: [
+      "// workflow-ts-v1",
+      "export async function solveStep(ctx) {",
+      "  const s = ctx.signals().d;",
+      '  await ctx.step({ instruction: s && s.output.fired ? "fired" : "quiet" });',
+      "  return { ok: true };",
+      "}",
+    ].join("\n") });
+  assert.equal(Boolean(gotcha.isError), true, JSON.stringify(gotcha));
+  assert.match(String(gotcha.content[0].text), /TS2339/);
+  assert.ok(surface.includes("ctx.signal(name)"), surface);
+
+  // 5. It is a tool result, not a prompt: no arm pays resident bytes for it, and a component of
+  //    another kind does not get it either.
+  const toolPublish = await reflect.execute("p4", { op: "define", kind: "tool", name: "noop_tool",
+    body: "def noop_tool(args):\n    return {'ok': True}\n" });
+  assert.equal(Boolean(toolPublish.isError), false, JSON.stringify(toolPublish));
+  assert.equal(String(toolPublish.content[0].text).includes(marker), false, String(toolPublish.content[0].text));
+  const started = await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {
+    model: { id: "mock-model", provider: "mock" }, thinkingLevel: "off",
+    modelRegistry: { streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "stop", usage: {}, content: [] }) }) },
+  });
+  assert.equal(String(started.systemPrompt ?? "").includes(marker), false,
+    "the ctx surface must never enter a system prompt");
+});
+
 test("a receipt that reports valid:false under an unknown status settles the unit as a failure", async () => {
   // The bridge reports a turn that produced no evaluated artifact as
   // {"status": "unknown", "valid": false, ...}. Reading only the status left that unit unsettled,

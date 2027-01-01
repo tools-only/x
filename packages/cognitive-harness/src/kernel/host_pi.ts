@@ -283,6 +283,35 @@ const MINIMAL_TOOL_TEMPLATE = `
 def <name>(args):
     # args is a dict; for role="preflight" or "invariant", return {"ok": True} or {"ok": False, "error": "..."}
     return {"ok": True}`;
+/**
+ * The `// workflow-ts-v1` call surface, mirrored from `workflow_abi.d.ts` and the bindings built in
+ * `layered_orchestration_worker.ts`. It is returned from reflect_component results (the failure hint
+ * and a successful orchestration publish), never injected into a prompt: without it the only ctx
+ * members an agent on this host ever sees are `step` and `deliver` from the template below, so the
+ * rest of the wire is built but undiscoverable.
+ */
+const WORKFLOW_CTX_REFERENCE = `
+
+[WorkflowCtx surface for // workflow-ts-v1 bodies; types are pre-bound, imports are rejected]
+Entrypoints, export any of: solveStep(ctx) | beforeSubmit(candidate, ctx) | afterSettle(outcome, ctx)
+Reads from the snapshot (no op charged):
+  ctx.state() -> {unitId, phase, invalidStreak, noProgressStreak, contradictions, facts, supportedLaws, hypotheses, refuted, refutedIds, hypothesisIds}
+  ctx.components(kind?, {role?, readonly?}) -> [{kind, name, version, hash, layer?, role?, when?, summary?}]
+  ctx.matched("skill"|"prompt") -> string[]
+  ctx.signals() -> {toolName: {role, version?, sequence?, status, output?, error?, fires?, firedAt?, firedThisUnit?}}, every detector's latest run
+  ctx.signal(name) -> boolean, true only when that detector last ran ok and set output.fired === true
+  ctx.incubations() -> [{input_sequence, dir, seeded, wrote}], the last 8 isolated consult rounds
+  ctx.recall() -> Record<string, Json>, what remember() last stored; {} when never written
+Awaited ops, 16 per entrypoint call, each -> {ok, value?, error?}:
+  ctx.remember(obj) replaces the whole policy state (no merge); JSON object only, <=4096 UTF-8 bytes, otherwise ok:false and the old value stays
+  ctx.step({instruction?, feedback?, skills?, prompts?, memories?, tools?, phase?}) stages material for the next TASK prompt; solveStep only
+  ctx.deliver(value, label?) puts a value this code computed into the next TASK prompt; solveStep only
+  ctx.runTool(name, args?) invokes one of your published tools
+  ctx.runAgent(name, {question, isolatedWorkdir?, seedFiles?, readonlyVerify?, memories?, skills?, tools?}); value has {answer, termination_reason, error_detail?, partial_findings?, next_experiment?} plus {isolated_dir, seeded_files, written_files} when isolated
+  ctx.evolve({trigger?, focus?}) requests an ADAPT review round
+  ctx.submit(payload) is recorded only; the native submission tool still makes the action
+Publish gate: a solveStep that makes no step, deliver or submit call is rejected by the dry run.
+Gotcha: SignalView.output is typed Json, so s.output.fired does not type-check and the publish is rejected (TS2339). Read "did it fire" through ctx.signal(name), and narrow any other output field yourself.`;
 const MINIMAL_ORCHESTRATION_TEMPLATES = `
 
 [Minimal valid orchestration templates]
@@ -294,7 +323,7 @@ export function initialState(){return null;}
 export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{onSettle:"inherit"},evolution:{everyNUnits:0,maxRounds:6},controls:{}}};}
 3) Executable // workflow-ts-v1 (ABI types are pre-bound by runtime; no imports needed):
 // workflow-ts-v1
-export async function solveStep(ctx){await ctx.step({instruction:"..."});return await ctx.deliver("what this step computed","note");}`;
+export async function solveStep(ctx){await ctx.step({instruction:"..."});return await ctx.deliver("what this step computed","note");}${WORKFLOW_CTX_REFERENCE}`;
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
 /**
  * Slice 4 (format grace): a rejection is a *format* slip when it is about how the request was
@@ -6664,7 +6693,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const dryRunNote = dryRunReport && dryRunReport.samplesTested > 0
         ? ` | replay: tested=${dryRunReport.samplesTested}, caught=${dryRunReport.caughtFailures ?? 0}/${dryRunReport.negativesTested ?? 0}, fp=${dryRunReport.falsePositives}, ms=${dryRunReport.latencyMs ?? 0}${dryRunReport.advisory ? ` (${dryRunReport.advisory})` : ""}`
         : "";
-      return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}${unverifiedMemoryNotice}${dryRunNote}`);
+      // An orchestration that published cleanly is the one moment we know the agent is writing outer
+      // code, so the call surface travels back with the receipt instead of only with a rejection.
+      const ctxReference = item.kind === "orchestration" && !item.retired ? WORKFLOW_CTX_REFERENCE : "";
+      return result(`${item.kind}/${item.name} v${item.version} ${item.retired ? "retired" : "active"}${verifiedWithTestArgs ? " (verified with test_args)" : ""}${unverifiedMemoryNotice}${dryRunNote}${ctxReference}`);
     } catch (error) {
       const failure = String(error);
       if (args.kind === "tool") components.recordPublishFailure(args.name, cycle, cycle, failure);

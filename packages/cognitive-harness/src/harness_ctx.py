@@ -2069,6 +2069,27 @@ def cache_summary() -> dict[str, Any]:
     }
 
 
+# Mirrors packages/cognitive-harness/src/kernel/workflow_abi.d.ts and the bindings built in
+# layered_orchestration_worker.ts. help() has no host call site, so this text reaches the Agent only
+# when it asks; the outer-code surface is otherwise invisible from the Python side, which can publish
+# an orchestration but cannot execute one.
+_WORKFLOW_CTX_REFERENCE = (
+    "\nOuter code: ctx.revise('orchestration', name, body=\"// workflow-ts-v1 ...\") publishes a program the host runs\n"
+    "around your turns. Export any of solveStep(ctx) / beforeSubmit(candidate, ctx) / afterSettle(outcome, ctx).\n"
+    "Its ctx (TypeScript, not this module; types pre-bound, imports rejected):\n"
+    "  reads, no op charged: ctx.state() | ctx.components(kind?, {role?, readonly?}) | ctx.matched('skill'|'prompt')\n"
+    "    ctx.signals() -> {toolName: {role, version?, sequence?, status, output?, error?, fires?, firedAt?, firedThisUnit?}}\n"
+    "    ctx.signal(name) -> bool  # that detector last ran ok and set output.fired === true\n"
+    "    ctx.incubations() -> [{input_sequence, dir, seeded, wrote}]  # last 8 isolated consult rounds\n"
+    "    ctx.recall() -> object  # what remember() last stored, {} when never written; also readable here as ctx.task_state()['policy_state']\n"
+    "  awaited ops, 16 per entrypoint call: ctx.remember(obj) (whole-state replace, <=4096 UTF-8 bytes)\n"
+    "    ctx.step({instruction?, feedback?, skills?, prompts?, memories?, tools?, phase?}) and ctx.deliver(value, label?), solveStep only\n"
+    "    ctx.runTool(name, args?) | ctx.runAgent(name, {question, isolatedWorkdir?, seedFiles?, readonlyVerify?}) | ctx.evolve({trigger?, focus?}) | ctx.submit(payload)\n"
+    "  publish gate: a solveStep that makes no step, deliver or submit call is rejected by the dry run\n"
+    "  gotcha: SignalView.output is typed Json, so s.output.fired fails the publish type check (TS2339); read firing via ctx.signal(name)"
+)
+
+
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
     if os.environ.get("HARNESS_STARTER_PACK", "0").strip() != "1":
@@ -2084,6 +2105,7 @@ def help() -> str:  # noqa: A001 - intentional public helper name
             "  ctx.revise(kind, name, body=..., success_predicate=...) / ctx.restore(kind, name, version) / ctx.retire(kind, name) in a python_probe: reflect_component operations, applied after the probe exits\n"
             "  ctx.cache_key(val) / ctx.cache_put(ns, key, val, meta=..., ttl_s=...) / ctx.cache_get(ns, key) / ctx.cache_list(ns=None) / ctx.cache_delete(ns, key) / ctx.cache_summary()\n"
             "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(...) / ctx.cache_reuse(execution_identity, compute, ...)"
+            + _WORKFLOW_CTX_REFERENCE
         )
     return (
         "harness_ctx (CodeAct state helper; official=RO, local=append-only):\n"
@@ -2110,4 +2132,5 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.execution_identity(artifact_hash=..., equivalence_key=...) / ctx.reuse_key(execution_identity, input_version=..., params=..., seed=..., env_version=..., evaluator_version=..., scope='run') / ctx.cache_reuse(execution_identity, compute, ...) -> {hit, value, result_ref, ...}\n"
         "  ref: iter int/'itN', 'best'/'top', 'fast'/'compact'/'distinct', sha prefix, or workspace path\n"
         "  (optional legacy helpers: ctx.plateau_view(), ctx.cost_gain_view())"
+        + _WORKFLOW_CTX_REFERENCE
     )
