@@ -86,6 +86,11 @@ export type SignalView = {
   status: "ok" | "error";
   output?: Json;
   error?: string;
+  /** How many units this detector declared `fired: true` on, and their input sequences. Raw counts,
+   *  not a rate: whether "4 of the last 5" means a bottleneck is the program's reading, not the
+   *  host's. Counted once per unit, not once per event, so input and receipt do not double it. */
+  fires?: number;
+  firedAt?: number[];
 };
 
 export interface WorkflowCtx {

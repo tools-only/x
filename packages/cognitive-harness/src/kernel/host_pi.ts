@@ -620,6 +620,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // digest produced on the receipt, and several observers overwrote one another inside one run, so an
   // automatically mounted observer could do its work and still deliver nothing to the next prompt.
   const latestRoleOutputs = new Map<string, RoleOutput>();
+  /** Input sequences on which each detector declared `fired: true`. latestRoleOutputs holds only the
+   *  newest result and is cleared per role and at the unit boundary, so a rate needs its own history.
+   *  Raw sequences rather than a rate: "fired on 4 of the last 5" is the agent's reading to make, and
+   *  it is also the evidence on which it decides whether to call request_evolution — under pure_meta
+   *  the host schedules no review of its own (onEvents is empty), by design. */
+  const detectorFires = new Map<string, number[]>();
+  const MAX_TRACKED_DETECTORS = 12;
+  const MAX_FIRES_PER_DETECTOR = 20;
+  const recordDetectorFire = (tool: string, unit: number) => {
+    const units = detectorFires.get(tool) ?? [];
+    if (units.at(-1) === unit) return;
+    units.push(unit);
+    if (units.length > MAX_FIRES_PER_DETECTOR) units.splice(0, units.length - MAX_FIRES_PER_DETECTOR);
+    detectorFires.set(tool, units);
+    while (detectorFires.size > MAX_TRACKED_DETECTORS) {
+      detectorFires.delete(detectorFires.keys().next().value as string);
+    }
+  };
   /** Detector view handed to outer policy code. The host already runs these every event and keeps the
    *  last result; until now nothing read it, so an agent-authored predicate could not steer anything.
    *  Keyed by tool name rather than `role:tool` because the workflow names the detector, not its role. */
@@ -628,11 +646,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     for (const entry of latestRoleOutputs.values()) {
       const seen = view[entry.tool];
       if (seen && seen.unit > entry.sequence) continue;
+      const firedUnits = detectorFires.get(entry.tool);
       // A role output already crossed a JSON boundary on its way out of the tool, so it is Json.
       view[entry.tool] = { role: entry.role, version: entry.version, unit: entry.sequence,
         status: entry.status === "ok" ? "ok" : "error",
         ...(entry.output !== undefined ? { output: entry.output as Json } : {}),
-        ...(entry.error ? { error: entry.error } : {}) };
+        ...(entry.error ? { error: entry.error } : {}),
+        ...(firedUnits?.length ? { fires: firedUnits.length, firedAt: [...firedUnits] } : {}) };
+    }
+    // A detector that has fired before but whose latest run was cleared still has a rate worth
+    // reading, so it stays visible with its history and no current output.
+    for (const [tool, firedUnits] of detectorFires) {
+      if (view[tool] || !firedUnits.length) continue;
+      view[tool] = { role: "digest", version: 0, unit: firedUnits.at(-1)!, status: "ok",
+        fires: firedUnits.length, firedAt: [...firedUnits] };
     }
     return view;
   };
@@ -2396,6 +2423,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       // Nothing reads `done` or `violations` and the submission proceeds either way, so a checker's
       // verdict is an observation, not a block or a rewrite of the action.
       const checkerReported = !wantSensor && Boolean(valid && (output.done === true || (Array.isArray(output.violations) && output.violations.length > 0)));
+      // The same declared flag ctx.signal() reads, counted here so a rate exists at all. Keyed by the
+      // unit's input sequence, not by the public event: a detector runs on both the input and the
+      // receipt of one unit, and counting both would report two occurrences where there was one.
+      if (valid && output && typeof output === "object" && !Array.isArray(output) && output.fired === true) {
+        recordDetectorFire(item.name, lastTaskSequence);
+      }
       components.recordInvocation("tool", item.name, cycle, cycle, { ok: Boolean(valid), action_producing: false, witness: error });
       // Automatic role runs happen on the input/receipt sync itself, so this records against
       // the live unitId and actor "task"; no separate event payload fold is needed.
@@ -7028,7 +7061,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       return kept.length ? `\n${kept.join("\n")}` : "";
     })();
-    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${roleObservations}`;
+    // Reported apart from the latest outputs above, which are cleared at the unit boundary: a rate is
+    // only useful if it survives the unit that produced it. Counts and sequences, not a verdict — and
+    // under pure_meta the host schedules no review, so acting on this is request_evolution's job.
+    const detectorFireSummary = (() => {
+      const rows = [...detectorFires.entries()].filter(([, units]) => units.length > 0).slice(-6);
+      if (!rows.length) return "";
+      return `\nDetector fires: ${rows.map(([tool, units]) => `${tool} ${units.length}x at ${units.slice(-6).join(",")}`).join("; ")}`;
+    })();
+    const systemPrompt = `${event.systemPrompt}${executionSurface ? `\n${executionSurface}` : ""}${unitEconomics ? `\n${unitEconomics}` : ""}${selfViewBlock ? `\n${selfViewBlock}` : ""}${renderedContinuity}\n${inline}${candidates ? `\n${candidates}` : ""}${adaptHandoff ? `\n${adaptHandoff}` : ""}${autoActiveSummary ? `\nAuto-active components: ${autoActiveSummary}` : ""}\n${index ? `Callable/on-demand components:\n${index}` : ""}${review ? `\nComponents needing review (not active):\n${review}` : ""}${prime[2] && loop ? `\nCurrent loop phase: ${controls.phase ?? loop.phase}${loop.goal ? `; goal: ${loop.goal}` : ""}${loop.method ? `; method: ${loop.method}` : ""}` : controls.phase ? `\nCurrent loop phase: ${controls.phase}` : ""}${controlHints.length ? `\nActive loop controls: ${controlHints.join(", ")}` : ""}${latestCheck ? `\nLatest memory check at public event ${latestCheck.sequence}: ${latestCheck.memory}@v${latestCheck.version} ${latestCheck.status}: ${latestCheck.witness}` : ""}${latestMethod ? `\nAuthor method at public event ${latestMethod.sequence}: ${latestMethod.skill} ${latestMethod.status}${latestMethod.error ? `: ${latestMethod.error}` : `: ${JSON.stringify(latestMethod.output).slice(0, 500)}`}` : ""}${latestCompletion ? `\nAuthor completion check at public event ${latestCompletion.sequence}: ${latestCompletion.tool} ${latestCompletion.status}${latestCompletion.error ? `: ${latestCompletion.error}` : ""}` : ""}${roleObservations}${detectorFireSummary}`;
     // The TASK system prompt is assembled from independently bounded segments with no aggregate cap.
     // Sizing each one is the input an assembly budget and an explicit drop order need; the residual
     // covers the loop phase, control hints and latest-* lines that the template renders inline.

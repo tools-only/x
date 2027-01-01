@@ -642,6 +642,40 @@ test("a detector's output reaches outer workflow code as a signal", async () => 
   });
 });
 
+test("a detector's fire history accumulates per unit and reaches both the program and the prompt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-fires-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root, workspaceRoot: ws,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 10 } });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false }, "c1");
+  await publishWorkflow(commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const s = ctx.signals()['streak_detector'];",
+    "  await ctx.step({ instruction: 'branch' });",
+    "  await ctx.evolve({ trigger: JSON.stringify({ fires: s && s.fires, at: s && s.firedAt }) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [
+    { op: "define", kind: "tool", name: "streak_detector", role: "digest", summary: "always fires",
+      body: "def streak_detector(args):\n    return {'fired': True}\n" },
+  ]);
+  await unit(tools, commands, root, 3, 2, { status: "rejected", valid: false }, "c3");
+  await unit(tools, commands, root, 5, 3, { status: "rejected", valid: false }, "c5");
+
+  // One occurrence per unit even though the detector runs on that unit's input and its receipt.
+  const seen = processEvents(root).filter(event => event.type === "workflow_evolve_request")
+    .map(event => JSON.parse(event.trigger));
+  assert.deepEqual(seen.at(-1), { fires: 2, at: [3, 5] });
+
+  const start = await hooks.get("before_agent_start")({ systemPrompt: "BASE" },
+    makeAdaptCtx(() => ({ role: "assistant", stopReason: "stop", usage: {}, content: [{ type: "text", text: "" }] })));
+  // Reported even though the unit boundary cleared the latest output: the rate is the point.
+  assert.match(String(start.systemPrompt), /Detector fires: streak_detector 2x at 3,5/);
+  await hooks.get("session_shutdown")?.({});
+});
+
 test("under budget, staged materials, tool summaries and agent notes are unchanged", async () => {
   const answer = "n".repeat(400);
   const { prompt, events } = await nextTaskPrompt([
