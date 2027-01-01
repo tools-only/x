@@ -373,6 +373,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const stateIntegrity = new StateIntegrity(resolve(root, "state-integrity.json"), fact => onStateFact(fact));
   const system = createSelfEvolutionSystem({ adapter, runDir: root,
     episodes,
+    hostOwnsSensorRoles: true, // runRole("digest") below is this host's sensor hook; see the option's note
     stateIntegrity,
     controlBudgets: options.controlBudgets,
     components: new LayeredComponents(resolve(root, "components"), {
@@ -4536,7 +4537,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "input") {
         beforeSubmitCalls.clear();
         replaysThisUnit = 0;
-        system.input(event);
+        // Left unawaited, the kernel's own automatic work (memory verification, the only writer of
+        // recordProof on this path) landed at an arbitrary point in this sync and raced the host's
+        // memory-check block below, which mutates the same component statuses.
+        await system.input(event);
         rollingSummary.recordInput(system.continuity.snapshot().unitId, String(event.task?.prompt ?? ""));
         lastTask = event.task ?? {};
         lastTaskSequence = sequence;
@@ -4599,7 +4603,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         publicReceipts.push(receipt);
         recordComputationReuseResult(receipt as Record<string, any>);
-        system.receipt(event);
+        await system.receipt(event);
         const receiptSettlement = settlementOf(receipt);
         if (receiptSettlement.settled || receipt.episode_complete) {
           rollingSummary.recordReceipt(system.continuity.snapshot().unitId, {

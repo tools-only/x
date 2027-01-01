@@ -94,6 +94,13 @@ export function createSelfEvolutionSystem(options: {
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
+  /** Set when the host runs the sensor/digest hook itself. host_pi does, with policy filtering, role
+   *  bookkeeping and role-checks.jsonl, and it calls system.input/receipt as well — so both ran every
+   *  sensor twice per event, with the two halves disagreeing about attribution (the kernel appended a
+   *  receipt marked changed_action, the host records intervened: false). The host's hook is the
+   *  richer one, so the kernel stands down rather than the other way round. Memory verification is
+   *  not covered by this: kernel_runtime is the only writer of recordProof on that path. */
+  hostOwnsSensorRoles?: boolean;
   toolAllowed?: (item: Component) => boolean;
   dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
   controlBudgets?: ControlBudgets;
@@ -398,7 +405,10 @@ export function createSelfEvolutionSystem(options: {
     // which phase it is running in, and `args.get("receipt")` never KeyErrors.
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
       receipt: verify ? (events.at(-1)?.payload ?? raw) : null };
-    for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
+    const sensors = options.hostOwnsSensorRoles
+      ? []
+      : live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item));
+    for (const item of sensors) {
       const result = await invoke(item, args, requestId);
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);
