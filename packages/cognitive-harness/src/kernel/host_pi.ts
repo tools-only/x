@@ -5295,9 +5295,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         const candidate = prime[2] && loopComponentName ? components.current("orchestration", loopComponentName) : undefined;
         let orchestration = candidate && eligible(candidate) ? candidate : undefined;
-        // Workflow dispatch and its evidence must select the same live object.
+        // Workflow dispatch and its evidence must select the same live object. solveStep reaches the
+        // workflow through activeWorkflow() alone, but afterSettle used to reach it through
+        // loopComponentName, which is only ever assigned by a reflect pass in this process and is
+        // never hydrated from disk — so on any resumed run afterSettle silently stopped firing while
+        // solveStep kept working. Fall back to the dispatched object rather than the remembered name.
         const selectedWorkflow = prime[2] ? system.activeWorkflow() : undefined;
-        if (orchestration && isWorkflowSource(orchestration.body) && selectedWorkflow?.component)
+        if (selectedWorkflow?.component && (!orchestration || isWorkflowSource(orchestration.body)))
           orchestration = selectedWorkflow.component;
         const receipt = event.receipt ?? event;
         const failed = settlement.failed;

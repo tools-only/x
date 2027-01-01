@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -674,6 +674,56 @@ test("a detector's fire history accumulates per unit and reaches both the progra
   // Reported even though the unit boundary cleared the latest output: the rate is the point.
   assert.match(String(start.systemPrompt), /Detector fires: streak_detector 2x at 3,5/);
   await hooks.get("session_shutdown")?.({});
+});
+
+const detectorAfterSettle = [
+  "// workflow-ts-v1",
+  "export async function solveStep(ctx) {",
+  "  await ctx.step({ instruction: 'prepare' });",
+  "  return { ok: true };",
+  "}",
+  "export async function afterSettle(outcome, ctx) {",
+  "  const seen = ctx.signals()['settle_detector'];",
+  "  const fires = seen ? (seen.fires || 0) : 0;",
+  "  if (ctx.signal('settle_detector') && fires >= 1) await ctx.evolve({ trigger: 'detector' });",
+  "  return { ok: true };",
+  "}",
+].join("\n");
+
+test("afterSettle reads the settled unit's detectors, and keeps running on a carried-over store", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-after-settle-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const evolution = { mode: "on_events" as const, onEvents: ["invalid"], maxRounds: 10 };
+  const first = makeHost({ root, workspaceRoot: ws, defaultEvolution: evolution });
+  await unit(first.tools, first.commands, root, 1, 1, { status: "rejected", valid: false }, "c1");
+  await publishWorkflow(first.commands, detectorAfterSettle, [
+    { op: "define", kind: "tool", name: "settle_detector", role: "digest", summary: "always fires",
+      body: "def settle_detector(args):\n    return {'fired': True}\n" },
+  ]);
+
+  // Valid but unimproved, and only "invalid" is an event: the default path schedules nothing, so a
+  // due review can only come from afterSettle reading the detector that fired on this very unit.
+  await unit(first.tools, first.commands, root, 3, 2, { status: "executed", valid: true, improved: false }, "c3");
+  assert.equal(readJson(join(root, "sync-4.json")).adapt_due, true,
+    "the unit boundary prunes detector outputs; afterSettle must still see its own unit's");
+  const scheduled = (r: string) => processEvents(r).filter(event => event.type === "workflow_schedule").at(-1);
+  assert.equal(scheduled(root)!.after_settle, "executed");
+
+  // A later session carries the component store forward but starts a fresh run. The workflow is
+  // live from disk, so solveStep dispatches it through activeWorkflow() — and afterSettle, which
+  // used to reach it only through the process-local loopComponentName, must dispatch it too.
+  const carried = mkdtempSync(join(tmpdir(), "wf-after-settle-carried-"));
+  cpSync(join(root, "components"), join(carried, "components"), { recursive: true });
+  const carriedWs = join(carried, "ws");
+  mkdirSync(carriedWs, { recursive: true });
+  const next = makeHost({ root: carried, workspaceRoot: carriedWs, defaultEvolution: evolution });
+  await unit(next.tools, next.commands, carried, 1, 1, { status: "executed", valid: true, improved: false }, "n1");
+  assert.ok(processEvents(carried).some(event => event.type === "workflow_solve_step"),
+    "the carried-over workflow is the active one");
+  assert.equal(scheduled(carried)!.after_settle, "executed",
+    "afterSettle must not depend on a name only this process could have set");
+  assert.equal(readJson(join(carried, "sync-2.json")).adapt_due, true);
 });
 
 test("under budget, staged materials, tool summaries and agent notes are unchanged", async () => {
