@@ -357,12 +357,29 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 三项需要**可执行探针**而非读码确认（本文标为推断的那几条）：
 
-1. 子代 probe 里 `import harness_ctx; ctx.task_state()` 确实能返回父代状态（§2.3）。
-2. 子代 probe 里 `subprocess` 能调到编译器（§1.3）。
+1. ~~子代 probe 里 `import harness_ctx; ctx.task_state()` 确实能返回父代状态（§2.3）。~~ **已验，见 §5.1。**
+2. ~~子代 probe 里 `subprocess` 能调到编译器（§1.3）。~~ **已验，见 §5.1。**
 3. **C1① 的红灯测试（rev2 已按收窄后的口径重写）**：在 afterSettle 里断言三件事——`ctx.signals()[d].fires` 有值（回退分支生效）、`ctx.signals()[d].output === undefined`、**`ctx.signal(d) === false`**。修复后第三条转真。注意 `d09f33a` 已有的 `tests/kernel_workflow_use_tracking.test.ts` 测的是 solveStep 侧与跨单元计数，**没有覆盖 afterSettle 的 `ctx.signal`**——这正是它漏过这个缺口的原因。
 4. **A6 的红灯测试**：构造 `facts`/`adapt` 双双吃满的状态，断言 `state stale` 与 `respond_proposal` 两行**今天就会被切掉**（即：不依赖 A1/A2 也能复现）。这一条先于 A1/A2 跑，用来证明 A6 不是为 A1/A2 新造的需求。
 
 > 前两条属「先造真生产者 + 假模型的廉价探针」那一类，不要只靠读码下结论。
+
+### 5.1 两条探针的实测结果（`tests/kernel_isolated_child_reach.test.ts`，5 项 / Windows 4 过 1 跳、WSL 5 过）
+
+经真宿主（`installFrontierPi`）+ 假模型执行，**两条都成立，各带一个条件**。
+
+**① 子代能经 SDK 读到父代状态——条件是 `exportToolsDir` 已配。**
+实测 `import harness_ctx` 后拿到 `task_state()['task']['hypothesis'] == "PARENT-HYPOTHESIS"`、`solutions()`、`refuted_directions()`，且 `os.path.samefile(dirname(ctx.__file__), HARNESS_TOOLS_DIR)` 为真。条件满足性：`pi_algorithm.py:2195` **总是**设 `export_tools_dir`，`pi_extension.ts:560` 透传，故真实 Frontier 运行一律满足；裸 `installPiHost` 不配时报 `No module named 'harness_ctx'`，但 `HARNESS_TASK_STATE_FILE` 仍可直接 `open()` 读到原始 JSON。两种情形各有一条断言钉住。
+
+> **更正 §2.3 的一处不准确**：那里把三项读取都归给 `HARNESS_TASK_STATE_FILE`。实际只有 `task_state()` 用它；`solutions()` 读 `HARNESS_STATE_FILE`，`refuted_directions()` 读 `HARNESS_LEDGER_FILE`，两者都可回落到 `HARNESS_WORKSPACE` 下的路径。
+
+**② 子代不止能跑 Python。** `subprocess` 调 PATH 上任意二进制成功（实测用 `node -e`，rc=0）。**编译**在 WSL 通过（`gcc seven.c -o seven.exe` → build rc=0、run rc=7），**且在 bwrap 下同样通过**；本机 Windows 上 gcc/g++/cc/clang/cl/tcc/rustc **一个都没装**，故该用例在 Windows 跳过。**结论：§1.3 的降级判断对 Linux 真实运行成立**；在 Windows 上得先装编译器。未覆盖：完整 launcher 带 mask 与清洗过的环境。
+
+**③ 附带三项一并验实：** `@ctx.tool` 在子代确为静默 no-op（退出码 0、stderr 空、无任何发布痕迹；对照组：同一装饰器在父代 probe 里确实发布）；`ctx.revise/restore/retire` 则**抛错**而非静默。子代环境缺 `HARNESS_PUBLISH_REQUESTS_FILE` / `HARNESS_REFLECT_REQUESTS_FILE` / `HARNESS_PROBE_SOURCE_FILE`，其余 11 个 `HARNESS_*` 都在。
+
+> **由此发现两件原方案没写的事，都该进 A4：**
+> - **抛错文案是假的**：`RuntimeError: ctx.revise/restore/retire work only inside a python_probe`——可子代这个工具**就叫 `python_probe`**。照字面读，Agent 会以为自己已经在 probe 里而困惑。文案该说「只在父代的 probe 里」。
+> - **「隔离」只隔了写文件，没隔账本**：子代继承父代真实的 `HARNESS_LEDGER_FILE` 与 cache 路径，故子代调 `ctx.log_experiment()` **会写进父代的账本**（读码推断，未执行验证）。A4 给子代写提示词时**不得**引导它去 `log_experiment`，否则隔离候选的实验记录会混进父代正式账本。
 
 ---
 
