@@ -251,6 +251,9 @@ export type PiHostOptions = {
     maxIsolatedRounds?: number;
     isolatedTimeoutMs?: number;
   };
+  /** Lifecycle budget for one workflow entrypoint. Defaults below the runner's sync RPC ceiling;
+   *  raise only together with that ceiling, since the sync cannot reply until the entrypoint drains. */
+  workflowEntryTimeoutMs?: number;
   /** L5 control keys surfaced in the self-view; the domain policy supplies them. */
   wiredControlKeys?: readonly string[];
   /** Dossier projection mode: compact_dual_track (default, so the workflow-use feedback line is visible without opt-in) or legacy (rollback knob). */
@@ -673,6 +676,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const SOURCE_PATH_MAX_CHARS = 12000;
   const WORKFLOW_PLAN_TOTAL_CHARS = 4000;
   const WORKFLOW_PLAN_CUT_MARK = " [cut]";
+  // The runner calls _cognitive_sync with response_timeout=180 (pi_algorithm.py), and both solveStep
+  // and afterSettle are dispatched inside that call, so an entrypoint must run, abort its in-flight
+  // handlers and let the sync reply within it. The lifecycle timer is also the real bound on an inner
+  // turn the workflow dispatches, now that the abort reaches consult: 30s here could not fit one model
+  // turn, so outer code could never dispatch a candidate and read its artifacts back.
+  const SYNC_RPC_CEILING_MS = 180_000;
+  const WORKFLOW_HANDLER_DRAIN_MS = 5_000; // executeWorkflow's cap on awaiting in-flight handlers
+  const WORKFLOW_ENTRY_TIMEOUT_MS = options.workflowEntryTimeoutMs
+    ?? SYNC_RPC_CEILING_MS - WORKFLOW_HANDLER_DRAIN_MS - 55_000;
   type WorkflowPlanOmission = { items: number; cut: number; chars: number };
   const workflowPlanHeader = (component: string, version: number) => `[Workflow Plan (${component}@v${version})]`;
   const workflowPlanNotice = (omitted: WorkflowPlanOmission) =>
@@ -4748,7 +4760,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               const wfRes = await system.runWorkflow("solveStep", {
                 optional: true,
                 noProgressStreak,
-                timeoutMs: 30_000,
+                timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: signalsForWorkflow(),
                 handlers: {
                   step: stepOpts => inCallOrder(async turn => {
@@ -4817,10 +4829,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     if (text !== undefined) plan.toolOutputs.push({ tool: name, summary: text });
                     return errText ? { ok: false, error: errText } : { ok: true, value: checked.value };
                   }),
-                  runAgent: opts => inCallOrder(async turn => {
+                  runAgent: (opts, signal) => inCallOrder(async turn => {
                     if (!prime[3] || !consultContext) return { ok: false, error: "consult unavailable at unit start" };
                     try {
-                      const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                      // The workflow's lifecycle timer is the only thing bounding this inner turn. Dropped,
+                      // the turn keeps its own far larger budget and runs on after the workflow that asked
+                      // for it timed out and the sync returned, spending tokens nothing is waiting for.
+                      const ans = await consult(opts.name, opts.question, signal, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
                       }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
                       await turn;
@@ -5486,6 +5501,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } else try {
               let wfEvolve = false;
               const wfRes = await system.runWorkflow("afterSettle", {
+                timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: settledSignals ?? signalsForWorkflow(),
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
@@ -5503,10 +5519,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                         async () => ({ error: "host access disabled during workflow check" }))).result;
                     return checked.error ? { ok: false, error: checked.error } : { ok: true, value: checked.value };
                   },
-                  runAgent: async opts => {
+                  runAgent: async (opts, signal) => {
                     if (!prime[3]) return { ok: false, error: "consult requires P4" };
                     try {
-                      const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                      const ans = await consult(opts.name, opts.question, signal, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
                       }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
                       return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };
@@ -7646,10 +7662,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   });
                   return errText ? { ok: false, error: errText } : { ok: true, value: checked.value };
                 },
-                runAgent: async opts => {
+                runAgent: async (opts, signal) => {
                   if (!prime[3]) return { ok: false, error: "consult requires P4" };
                   try {
-                    const ans = await consult(opts.name, opts.question, undefined, consultContext, {
+                    const ans = await consult(opts.name, opts.question, signal, consultContext, {
                       memories: opts.memories, skills: opts.skills, tools: opts.tools,
                     }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
                     return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };

@@ -758,3 +758,45 @@ test("under budget, staged materials, tool summaries and agent notes are unchang
   assert.equal(prepared.tools[0].truncated, true);
   assert.equal(events.find(event => event.type === "workflow_plan_truncated"), undefined);
 });
+
+test("a timed-out workflow aborts the inner agent turn it was still waiting on", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-agent-abort-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root, workspaceRoot: ws, workflowEntryTimeoutMs: 1500,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 10 } });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false });
+  await publishWorkflow(commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  await ctx.step({ instruction: 'consult before the unit starts' });",
+    "  await ctx.runAgent('hang_agent', { question: 'why' });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [{ op: "define", kind: "subagent", name: "hang_agent", summary: "never answers", body: "Answer briefly." }]);
+
+  let seen: AbortSignal | undefined;
+  const ctx = {
+    model: { id: "mock-model", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: (_model: any, _input: any, opts?: { signal?: AbortSignal }) => ({
+        result: () => new Promise(resolve => {
+          seen = opts?.signal;
+          const reply = { role: "assistant", stopReason: "aborted", content: [], usage: {} };
+          const fallback = setTimeout(() => resolve(reply), 4000);
+          seen?.addEventListener("abort", () => { clearTimeout(fallback); resolve(reply); }, { once: true });
+        }),
+      }),
+    },
+  };
+  // consultContext only exists once a TASK turn has started; without it runAgent refuses before any model call.
+  await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, ctx);
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("3");
+
+  assert.equal(processEvents(root).find(event => event.type === "orchestration_error")?.error, "Error: workflow timeout",
+    "the workflow must have run and been ended by its lifecycle timer, not refused before the model call");
+  assert.ok(seen, "the inner agent turn must receive the workflow's lifecycle signal, not undefined");
+  assert.equal(seen!.aborted, true, "the lifecycle timer must abort the inner turn the workflow was waiting on");
+});
