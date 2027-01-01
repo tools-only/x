@@ -403,6 +403,18 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 **证据边界**：以上全部是 mock-model 下的功能与接线证据。**未验证**：真实模型是否会去读 `tried_history`、恢复出来的尾部是否改变它的下一步动作。按 `AGENTS.md:5`，这两项需要真实 provider 运行。
 
+### 6.5.1 P1 两项（SDK 侧，零提示词成本）
+
+趁 `host_pi.ts` 被另一会话占用时做的、文件完全不重叠的一批，只动 `packages/cognitive-harness/src/harness_ctx.py`。
+
+- **两侧键名对齐**：`ctx.refuted_directions()` 增补 `id`（取自行的 `experiment_id`）与 `branch`，使其成为 TS 侧 `experiment_ledger.ts:100` 那组键的超集。**只改 Python 侧**——TS 侧那份会渲染进 ADAPT dossier，加字段等于花臂的提示词预算；Python 返回值不花。去重键与顺序未动。
+- **两份账本可对账**：`log_experiment(parent_sha=...)` 此前是不校验的自由字符串，于是"本地说它派生自 X"与官方账本无法联接。新增 `_resolve_parent_sha`：按 `sha8` 前缀匹配 `ctx.solutions()`，命中写 `parent_sha_resolved: true` + `parent_sha8` + `parent_iter`，未命中写 `false`，**官方账本读不到时三个字段一概不写**。**绝不拒绝、绝不抛错、绝不丢行**——宿主记录事实，不审查 Agent 的声明；`log_experiment` 不得因此多出一种失败方式。
+- **配套的调用点**：`parent_sha` 原本不在 `ctx.help()` 的签名行里，没人会填它，新字段就是悬空产物（`AGENTS.md:7`）。已补进 `help()` 文本——该文本是 Agent 按需调用才返回的，**全仓无宿主调用点，故不占常驻提示词**。
+
+**验证**：`PYTHONPATH=src python -m pytest`，新增 `tests/test_harness_ctx_ledger_join.py`。`test_harness_ctx_ledger_join` + `test_harness_ctx` + `test_harness_ctx_cache` = **39 passed**。失败注入三项（删 `id` 行 / 删 `branch` 行 / 把 `record.update(_resolve_parent_sha(...))` 换成 `pass`）各自转红、复原转绿。四种匹配情形另经直接冒烟核对：命中（含大小写与 8 位精确）、未命中、非 hex、无官方账本。
+
+**一处既有失败与本批无关（已独立核实）**：`test_auto_research_self_harness_smoke.py::test_non_blocking_experiment_request_reaches_parent_inbox_and_status` 抛 `JSONDecodeError`。在 `git archive HEAD` 的纯净导出上同样复现，且该文件 **0 处引用 `harness_ctx`**。未修，也不在本切片范围。
+
 ---
 
 ## 7. 与母案的关系

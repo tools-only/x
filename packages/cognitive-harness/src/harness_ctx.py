@@ -431,6 +431,37 @@ def ledger(
     return rows
 
 
+def _resolve_parent_sha(parent_sha: str) -> dict[str, Any]:
+    """Fields saying whether parent_sha names an official solution; none if there is nothing to check."""
+    # Records a fact about the claim; any failure here must not cost the caller the ledger row.
+    try:
+        snap = state()
+        wanted = parent_sha.strip().lower()
+        is_sha = _re.fullmatch(r"[0-9a-f]{8,64}", wanted) is not None
+        known = False
+        for key in ("solutions", "trajectory_rows", "history_tail"):
+            rows = snap.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                full = str(row.get("sha256") or "").strip().lower()
+                sha8 = str(row.get("sha8") or "").strip().lower() or full[:8]
+                if len(sha8) != 8:
+                    continue
+                known = True
+                if is_sha and wanted.startswith(sha8) and (not full or full.startswith(wanted)):
+                    found: dict[str, Any] = {"parent_sha_resolved": True, "parent_sha8": sha8}
+                    iteration = row.get("iter", row.get("iteration"))
+                    if iteration is not None:
+                        found["parent_iter"] = iteration
+                    return found
+        return {"parent_sha_resolved": False} if known else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def log_experiment(
     *,
     hypothesis: str,
@@ -495,6 +526,8 @@ def log_experiment(
         "conclusion": str(conclusion or "")[:240],
         "next_step": str(next_step or "")[:200],
     }
+    if parent_sha and str(parent_sha).strip():
+        record.update(_resolve_parent_sha(str(parent_sha)))
     if isinstance(resolved_need, str) and resolved_need.strip():
         record["resolved_need"] = resolved_need.strip()[:64]
     if _ignored.get("bench") is not None:
@@ -662,6 +695,8 @@ def refuted_directions(limit: int = 10) -> list[dict[str, Any]]:
             "conclusion": str(row.get("conclusion") or ""),
             "artifact_ref": row.get("artifact_ref"),
             "iteration": row.get("iteration"),
+            "id": str(row.get("experiment_id") or "").strip() or None,
+            "branch": str(row.get("branch") or "").strip() or None,
         })
         if len(out) >= limit:
             break
@@ -2058,7 +2093,8 @@ def help() -> str:  # noqa: A001 - intentional public helper name
         "  ctx.official_ledger(limit=None) -> list[dict]  # source='official'\n"
         "  ctx.local_ledger(limit=None, branch=None, verdict=None, lever_class=None)\n"
         "  ctx.ledger(limit=None, source=None, branch=None, lever_class=None)\n"
-        "  ctx.log_experiment(hypothesis=..., artifact=..., lever_class=..., metrics=..., verdict=..., conclusion=..., refuted=False, next_step=..., resolved_need=None)\n"
+        "  ctx.log_experiment(hypothesis=..., artifact=..., lever_class=..., metrics=..., verdict=..., conclusion=..., refuted=False, next_step=..., resolved_need=None, parent_sha=None)\n"
+        "    parent_sha: the official solution this descends from; matched against ctx.solutions() and recorded as parent_sha_resolved either way\n"
         "  ctx.branches() -> list[dict]  # ./work branches + diff_vs_best + draft_backups\n"
         "  ctx.refuted_directions(limit=10) -> list[dict]\n"
         "  ctx.artifact_digest(path=None) -> dict  # AST signatures/imports/constants/lines/sha12\n"

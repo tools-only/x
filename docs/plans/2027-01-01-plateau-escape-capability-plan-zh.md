@@ -308,6 +308,13 @@ G 轨、σ 标定、强开默认工作流。
 
 历史轨迹证明不了「改完后真实模型会自发用这套机制」。故在电线贯通后，**挑 1 个曾经卡死的任务**做极小范围真跑对照。
 
+**第一观察项（用户指定）：ADAPT 唤醒仍是一个「软循环」。** §3.4 论证了宿主不该自动唤醒，唤醒要靠 Agent 看见触发计数后自己调 `request_evolution`；但「看见 → 去叫」这一步在离线夹具里**根本测不出来**——假模型不会自发去叫。因此真跑要先看的不是分数，而是：
+
+1. `Detector fires:` 行出现后，Agent 是否真的调了 `request_evolution`（或在 afterSettle 里 `ctx.evolve`）？
+2. 若没有，是没看见、看见了不信、还是看见了不知道能叫？三者对应三种完全不同的修法（呈现位置 / 计数口径 / 工具可发现性）。
+
+在这条观察拿到之前，不要把「平台期能自动唤醒评审」当成已具备的能力写进任何验收。
+
 ### 9.3 反事实：同前缀分叉 + H1–H4
 
 **原设计的漏洞**：新结构或新认识一旦产出，中途摘掉组件无法撤销已获得的知识。**正确做法**是从该能力首次影响决策之前的同一前缀分叉重跑。
@@ -351,8 +358,14 @@ G 轨、σ 标定、强开默认工作流。
 |---|---|---|
 | `68efac9` | 同步四笔底座修复到 `codeact`；`f13e316` 手工移植 | 44/44 通过。**失败注入**：`hostOwnsSensorRoles` 翻 `false` 变红，翻回变绿 |
 | `2824afc` | `runAgent` 透传 `readonlyVerify`/`isolatedWorkdir`/`seedFiles`；隔离回合对象原样返回 | 154/154 通过；tsc 43 错误与基线一致 |
+| `badba36` | **D1**：探测器输出经 `ctx.signals()` / `ctx.signal()` 到达外层代码 | 179/179 |
+| `d09f33a` | **D4**：按单元计触发次数，回报给程序（`fires`/`firedAt`）与提示词（`Detector fires:` 行） | 184/184 |
+| `5e5a564` | afterSettle 取单元边界 prune **之前**的探测器快照 | 提交时无覆盖并写明；已由 `81f2660` 补上 |
+| `81f2660` | afterSettle 改走 `activeWorkflow()` 而非进程内记名（见更正 #23）；补齐 settle 侧红绿测试 | 189/189；tsc 43 与基线一致；两处改动各自失败注入均变红 |
 
-**环境备忘**：测试须用 `node --experimental-transform-types --test`；类型检查用 `tsconfig.harness.json`，基线 43 错误。**未补**：两笔都欠 `AGENTS.md:4` 的变更记录。
+**环境备忘**：测试须用 `node --experimental-transform-types --test`；类型检查在工作树根执行 `node ../../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.harness.json`，基线 43 错误。**未补**：以上各笔都欠 `AGENTS.md:4` 的变更记录。
+
+**实现中发现的一处摩擦（未改，记录备查）**：`SignalView.output` 类型是 `Json`，因此工作流里直接写 `s.output.fired` **过不了发布门的类型检查**（`reflect_component` 回 `TS2339`）。这正是 `ctx.signal(name)` 存在的理由，读「是否触发」应走它；要读探测器的其他字段则需按常规 JSON 收窄。**不打算再加一个 `fired` 字段**——同一个问题两种问法，与 `AGENTS.md:6`「先比较简化与复用」相冲。
 
 ---
 
@@ -381,7 +394,8 @@ G 轨、σ 标定、强开默认工作流。
 | 19 | **把「跨轮压缩后认知连续性」当作待封口的缺口** | **活路径压缩是关闭的**：`pi_algorithm.py:2485` 写 `{"compaction": {"enabled": False}}`，`host_pi.ts` 不 import `semantic_compaction.ts`（`anchors()` 唯一消费者挂在旧路线 `host_serve.ts`）。认知靠每轮从 `task-state.json` 重建状态块，故要补的是**那份记录本身的覆盖语义与尾切**，不是抗压缩锚点。见切片 §1.1、§2.2 |
 | 20 | **P0 的 B 项「解开 `refuted_directions` 2×80 截断」** | **同名两义，修错了对象**。被 `host_pi_compact_dossier.ts:1021-1023` 砍的是 FactLedger 派生的那个（`kind==="refuted"` 的事实），且只在整份 dossier 超预算时触发；Agent 自己经 `ctx.log_experiment` 写的那份**本就是结构化对象**（`experiment_ledger.ts:100`），走另一条路。**B 项降 P2**；真问题是 TS/Python 两侧键名不一致 + 与官方账本无 id 关联。见切片 §1.2 |
 | 21 | **E-5「隔离工位只有 Python，C++/系统优化类任务直接哑火」** | **归类错了**。`python_probe` 是裸 `spawn(python, ["-"])`（`host_pi.ts:78-79`），不带 `-I`、继承 `process.env`，从中 `subprocess` 调编译器可达。故 E-5 不是工程工位项，而是**提示词 + 产物/超时护栏项**，优先级下调。见切片 §1.3 |
-| 22 | **（本轮实现中发现，随即自我更正）把 `loopComponentName` 当成「第二道门」** | afterSettle 与 `workflow_schedule` 共用门 `orchestration && isWorkflowSource(...)`，`orchestration` 源自 `loopComponentName`（`:5296`）。三次搭夹具都没能让它有值，我据此一度判为 C-0 之外的第二道门——**这是过度推断**。`:6479`/`:6482` 表明任何 orchestration 发布（未退役）都会设它，无额外条件，故真实路径大概率正常，问题出在我的夹具且未定位。**仍然成立的事实**：`5e5a564`（afterSettle 取 prune 前快照）因此没有测试覆盖，提交信息已写明 |
+| 22 | **（本轮实现中发现，随即自我更正）把 `loopComponentName` 当成「第二道门」** | afterSettle 与 `workflow_schedule` 共用门 `orchestration && isWorkflowSource(...)`，`orchestration` 源自 `loopComponentName`（`:5296`）。三次搭夹具都没能让它有值，我据此一度判为 C-0 之外的第二道门——**这是过度推断**。`:6479`/`:6482` 表明任何 orchestration 发布（未退役）都会设它，无额外条件，故真实路径大概率正常，问题出在我的夹具且未定位。**仍然成立的事实**：`5e5a564`（afterSettle 取 prune 前快照）因此没有测试覆盖，提交信息已写明。**尾句「真实路径大概率正常」仍是错的，见 #23** |
+| 23 | **（用户更正 #22，已核实）「真实路径大概率正常，问题只在我的夹具」** | **又错，且错在更保守的方向**。`loopComponentName` 的四个写点（`:5293`/`:6460`/`:6479`/`:6482`）全在进程内，**从磁盘恢复时不初始化**；而 solveStep 取工作流走的是 `system.activeWorkflow()`（`:4682`），与它无关。于是只要组件库跨会话带过来、而本轮没再发生一次 reflect 发布，**工作流照常给每个单元备课，却永远等不到 afterSettle，连 `workflow_schedule` 证据都不写**。`81f2660` 改为记名为空时回落到真正被派发的那个对象，并补齐 `5e5a564` 欠的红绿测试：两处改动各自回退都变红 |
 
 ---
 
