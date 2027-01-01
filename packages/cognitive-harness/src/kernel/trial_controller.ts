@@ -595,7 +595,9 @@ export class TrialController {
     if (count > 0) this.unused.set(key, count);
     else this.unused.delete(key);
     const status = count >= (this.options.dormantAfter ?? 3) ? "dormant" : "active";
-    if (status === "dormant" && !this.options.advisoryOnly && head?.version === ref.version && head.hash === ref.hash)
+    // A lease lapses on an invocation fact, not on a score. `advisoryOnly` withholds verdict
+    // authority while outcomes are unverified, which is no reason to hold a lease open.
+    if (status === "dormant" && head?.version === ref.version && head.hash === ref.hash)
       this.options.store!.markStatus(ref.kind, ref.name, "dormant");
     return { status };
   }

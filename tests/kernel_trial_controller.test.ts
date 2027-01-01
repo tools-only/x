@@ -132,13 +132,30 @@ test("trial controller makes unused on-demand components dormant after repeated 
   assert.equal(result.status, "dormant");
 });
 
-test("advisory observations do not disable an agent-retained component", () => {
+test("advisory withholds verdict authority but not lease expiry", () => {
   const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-advisory-unused-")), "components"));
   const item = store.reflect("add", "skill", "playbook", "Use when relevant", "playbook");
-  const controller = new core.TrialController({ store, dormantAfter: 2, advisoryOnly: true });
+  const controller = new core.TrialController({ store, window: 2, dormantAfter: 2, advisoryOnly: true });
   controller.observeOnDemand(item, { shown: true, used: false });
   assert.equal(controller.observeOnDemand(item, { shown: true, used: false }).status, "dormant");
-  assert.equal(store.current("skill", "playbook")?.status, "active");
+  assert.equal(store.current("skill", "playbook")?.status, "dormant");
+
+  // The same controller still refuses to promote on an unverified outcome, however good it looks.
+  const winner = store.reflect("add", "tool", "winner", "def winner(a): return {'ok': True}", "winner");
+  controller.activate(winner, 1, { baselineScore: 0.1 });
+  controller.record({ unitId: 1, valid: true, failures: 0, score: 9, interventions: 3 });
+  assert.equal(controller.record({ unitId: 2, valid: true, failures: 0, score: 9.5, interventions: 3 }).verdict, "inconclusive");
+  assert.equal(store.current("tool", "winner")?.status, "active");
+});
+
+test("a lease is renewed by invocation before it lapses", () => {
+  const store = new core.LayeredComponents(join(mkdtempSync(join(tmpdir(), "trial-lease-renew-")), "components"));
+  const item = store.reflect("add", "tool", "helper", "def helper(a): return {}", "helper");
+  const controller = new core.TrialController({ store, dormantAfter: 2, advisoryOnly: true });
+  controller.observeOnDemand(item, { shown: true, used: false });
+  controller.observeOnDemand(item, { shown: true, used: true });
+  assert.equal(controller.observeOnDemand(item, { shown: true, used: false }).status, "active");
+  assert.equal(store.current("tool", "helper")?.status, "active");
 });
 
 test("passive prompt trial without score gain over baseline remains inconclusive while active tool can promote", () => {

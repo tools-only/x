@@ -118,7 +118,8 @@
 |---|---|---|---|---|
 | S1 σ | ✗ | 见 P0 | 同 P0 | — |
 | S2 留出/密封集 | ✗ | 全仓 NOT FOUND；`task_signals.ts:23` 的 `"public-set@v1"` 只是作用域标签 | 任务分割；密封集只用于最终报数 | 否 |
-| S3 租期 | ◐ | dormancy 标记要求 `!advisoryOnly`（`trial_controller.ts:540`），默认路径关闭 | 租期衰减与 advisory 解耦；宿主侧策略，不走 Agent 提案 | 否 |
+| S3 租期 | ◐ → 解耦已落地（2026-12-31） | ~~dormancy 标记要求 `!advisoryOnly`，默认路径关闭~~ → 该条件已去掉：租期按调用事实到期，与 advisory 无关。**但见下一行 S10：Pi 路径上 advisory 本身恒真，这才是它此前从不生效的真正原因** | 判决/回滚仍保持 advisory 不变（用户 2026-12-31 拍板只解耦租期）。常驻防回归：`kernel_trial_controller.test.ts` 的「advisory withholds verdict authority but not lease expiry」一测同时钉住两半 | 否 |
+| S10 判决授权在 Pi 路径恒关 | ✗ **（2026-12-31 新发现，经探针证实）** | `host_pi.ts:377` 的 `advisoryTrials: options.advisoryTrials === true \|\| !verifiedOutcome()`，而 `verifiedOutcome()` 读 `options.successPredicate`——**全仓无任何生产调用方提供它**（唯一出现是 `tests/kernel_attribution_layers.test.ts:28`）。故该表达式恒为 `true`，配置里的 `advisory_trials: false` 被静默覆盖；Frontier 默认本就是 `True`（`pi_algorithm.py:98`）。探针 `tmp/s3_lease_probe.ts`（真 store + 真 controller，无 mock）实测：advisory 下必胜试验判 `inconclusive`、必败试验**保留候选 body 不回滚** | 三层缺陷：①门的输入未接线；②门在**构造期一次性求值**，即使接线了活信号也会被冻住（`host_serve.ts:395` 的 `objectiveCompleted` 是函数故无此病，`host_pi.ts:206` 自述两者本应等价）；③已解耦的租期（见上行） | 否 |
 | S5 记录 | ◐ | 纵向有；横向边已可记（同 V5）；**拒绝已落盘（同 V2，`ec1fd4c`）** | 余下为 V5 前置二（陈旧 import）解决后方可读数 | 否 |
 | S6 预注册 | ◐ | 机制存在且设计正确（Agent 声明、宿主机械求值） | 补 `target`/`min_delta`/`evidence_channel`（同 P3） | 否 |
 | S7 外部评价 | ✓ / ◐ | provenance 机制完整（`kernel_runtime.ts:290-291`、`:885`）。但 `evolution_gate.ts:357-360` 以**存在** `verify` 对象（而非该规则通过）判定 verified | 收紧为"规则通过"；并加 V4 的 surrogate 禁令 | 否 |
@@ -229,7 +230,9 @@
 
 **两条线并行，不是串行。** 上一版把变异轴全挂在 σ 之后，是错的。
 
-- **A 线（不依赖 σ，可立即开工）**：~~V5 横向组合边~~（`3ddb0fe`/`271d939`）+ `unconsumed_signals`（**受阻，见下**）→ **S3 租期 + 零改写绑定（同批，见 §6.7）** → V4 surrogate 记录与禁令 → ~~V2 拒绝落盘~~（`ec1fd4c`）→ ~~V1 诊断量接入~~（`8930257`，触发口定位 `e262fa4`）→ ~~P1、P3~~（`420d011`）。
+- **A 线（不依赖 σ，可立即开工）**：**S10 判决授权恒关（队首，用户 2026-12-31 拍板顶掉 S3）** → ~~V5 横向组合边~~（`3ddb0fe`/`271d939`）+ `unconsumed_signals`（**受阻，见下**）→ **~~S3 租期~~（解耦已落地）+ 零改写绑定（同批，见 §6.7）** → V4 surrogate 记录与禁令 → ~~V2 拒绝落盘~~（`ec1fd4c`）→ ~~V1 诊断量接入~~（`8930257`，触发口定位 `e262fa4`）→ ~~P1、P3~~（`420d011`）。
+
+  > **为什么 S10 顶掉 S3 的队首位置（2026-12-31）**：S3 排队首的理由是「同时解锁两轴」，但租期标记原本就压在 `advisoryOnly` 之下，而该 flag 在 Pi 路径上恒真。**不先处理 S10，单做 S3 在真实运行里不会生效**——解耦本身已落地，可一旦判决授权仍恒关，它解锁的也只是两轴中已经能跑的那半。S10 的修法是产品决定（接线 + 改为惰性求值会让判决与回滚在 Frontier 臂上真正生效），须自带变更记录与有界评测，不得顺手改默认值。
 
   > **`unconsumed_signals` 受阻（2026-12-30 实测）**：本项原估「最便宜」，前提是产生面与引用面同在 EventLog。**该前提不成立**——`evidence_refs` 写在 `process-evidence.jsonl`，18 份 `events.jsonl`（474 条事件）里一条都没有；且 `evidence_refs` 中的 `seq:<n>` 是**公开回执序号**，与 EventLog 的 `seq` 不是一套编号。按现状硬算差集，结果恒等于「产生过的信号总数」，面板会谎称全部无人消费。
   > 两条路：**A** 把 `state_update`/`proposal_*` 也写进 EventLog（动 `host_pi.ts` 的事件写入面，不新增账本）；**B** 让 `diagnosticSnapshot` 读第二本账（与冗余收敛方向相反）。**已选 A，管道已落地（`6b49d2d`，镜像为 `decision` 事件，`process-evidence.jsonl` 逐字节不变）。编号无须重编**——`seq:<n>` 用的公开序号在写入时就加进了记录，对账走 `payload.sequence`。
