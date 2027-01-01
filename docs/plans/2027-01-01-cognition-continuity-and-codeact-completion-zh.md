@@ -486,6 +486,34 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 **一处既有失败与本批无关（已独立核实）**：`test_auto_research_self_harness_smoke.py::test_non_blocking_experiment_request_reaches_parent_inbox_and_status` 抛 `JSONDecodeError`。在 `git archive HEAD` 的纯净导出上同样复现，且该文件 **0 处引用 `harness_ctx`**。未修，也不在本切片范围。
 
+### 6.5.3 把建成的东西接到台面上：ABI 可见性、首轮派发、内层归因
+
+三件事，主题是同一个——**载体已经封口，但 Agent 够不着**。
+
+**① 外层 ctx 的调用面此前在活路径上零出现（本切片最大的一处悬空）。** `workflow_abi.d.ts` 的全文只经 `host_serve.ts:2649/:2659` 的 `api` 字段返回，那是旧路线；`host_pi.ts` 对它**零读取**。活路径上 Agent 唯一能看到的是 `MINIMAL_ORCHESTRATION_TEMPLATES`（`host_pi.ts:286`），而它只演示 `ctx.step` 与 `ctx.deliver`。于是 `ctx.signals()` / `ctx.signal()` / `ctx.incubations()` / `ctx.recall()` / `ctx.remember()` / `ctx.runAgent(…,{isolatedWorkdir})` 这一整条 P0 电线**建好了、通了、没人知道它在**——正是母案 §0 与 `AGENTS.md:7` 要拦的形态。
+
+修法走**两条都是工具返回值**的通道，**不花常驻字节**：失败提示（`:6671`，经模板）与**成功发布 orchestration 的回执**（`reflect_component` 的返回处）。注册工具的描述、schema、系统提示一律未动，`registerTool` 仍 23。同一份文案另加进 `harness_ctx.help()`——该文本全仓无宿主调用点，Agent 问了才返回，成本为零（沿用 §6.5.1 给 `parent_sha` 立的先例）；Python 侧**能发布不能执行** orchestration，恰恰是最需要被告知的一侧。
+
+文案里有两条不是成员、但不写就会让首稿撞墙的事实：**发布门**——`solveStep` 不调 step/deliver/submit 会被 dry run 拒（`workflow_runtime.ts:447`）；以及母案 §11 记下的那个坑——`SignalView.output` 类型是 `Json`，`s.output.fired` 过不了发布期类型检查（TS2339），读「是否触发」必须走 `ctx.signal(name)`。另外 `ctx.submit` 按它在本宿主上的**实际行为**写：solveStep 的 handler 返回 `deferred_to_native_submission`，动作仍由原生提交工具做。
+
+测试用**机械方式**钉准确性，而不是靠人眼核对：从 `workflow_abi.d.ts` 的 `interface WorkflowCtx` 解析成员集，从返回文案解析 `ctx.X(` 成员集，断言**两集合相等**（双向，既防多写也防漏写）；另发布一份用 `s.output.fired` 的 body 断言回 TS2339；再断言该标记**从不出现在 systemPrompt 里**。
+
+**② E-3：首轮 `solveStep` 派不出内层回合。** `consultContext` 唯一的赋值点在 `before_agent_start`，而外层程序的 solveStep 跑在 `_cognitive_sync` 命令里（`host_pi.ts:4711` 注册，输入事件分支在其后）——**它先于本次运行的第一个模型回合**，于是那条 `!consultContext` 守卫恒真，首轮 `ctx.runAgent()` 返回 `consult unavailable at unit start`。
+
+**不是无解，也不需要伪造上下文**：Pi 的 `RegisteredCommand.handler` 签名本就是 `(args, ctx: ExtensionCommandContext)`，而 `ExtensionCommandContext extends ExtensionContext`，带着同一个 `model` / `modelRegistry` / `thinkingLevel`；`pi_extension.ts:853` 的 wrapper 也早就把 `ctx` 透传给了内层 handler。所以改为：sync 开头在**尚无可用上下文时**接收这个真上下文（`!consultContext?.model && commandCtx?.model`）。不覆盖已有的那个，不编造任何字段。
+
+**③ E-4：内层回合的账记不出是谁派的。** `child-usage.jsonl` 原本只有 `kind`（`consult` / `consult_verify` / `consult_isolated`），而外层程序派发与 Agent 自己调工具**产生完全相同的 `kind`**，账上无从区分，母案 §9.3 的 H1/H2 因此没有归因面。新增 `via`，取值 `workflow_solveStep` / `workflow_afterSettle` / `workflow_beforeSubmit` / `agent_tool` / `agent_probe`（最后一个是 `workspace_tool_bridge.py:72` 那条 harness op）。**从五个调用点各自传进来，不在写入处猜**；未标注的行表示「这个调用方还没被教会说」，刻意不默认成 `agent_tool`——缺席好过贴错标签。ADAPT 评审自己那条 usage 行不带 `kind`、也不是 consult 意义上的子回合，未动。
+
+**④ 冻结门（`tests/kernel_substrate_graduation.test.ts`）四选三转真。** `[C2]`（`ctx.remember`/`ctx.recall` 跨进程携带后逐字读回，并断言 TASK 的 patch 写不进 `policy_state`）与 `[E-2/A3]`（provider 抛错的隔离子代返回 `termination_reason: "error"` + `error_detail`，且具名子代不被记为成功调用）本就已在 `153d771` 落地，现改为真执行；`[E-3]` 随 ② 一并转真，夹具走**跨进程携带组件库**的真实形态——新进程的第一次 sync 就跑 solveStep，全程不调 `before_agent_start`。`[Fail-Loud]` 按要求保留为 todo。
+
+**验证**：`kernel_substrate_graduation` + `kernel_workflow_policy_state` + `kernel_consult_handoff` + `kernel_settle_outcome_fields` + `kernel_host_pi_codeact` + `kernel_workflow_use_tracking` + `kernel_workflow_runtime` + `kernel_isolated_child_reach` = **190 项，188 过、0 失败、1 跳过、1 todo**（改动前为 188 项 / 183 过 / 4 todo）。`tsc -p tsconfig.harness.json --noEmit`：**43 errors，与基线一致**。`test_harness_ctx` + `test_harness_ctx_ledger_join` = 30 过。`registerTool` 仍 23。
+
+**失败注入七项，均红→绿复原**：①模板去掉 ctx 文案 → 被拒发布的断言红；②成功回执处置空 → 成功发布的断言红；③`help()` 非 starter-pack 分支去掉 → Python 断言红；④回退 sync 的上下文接收 → E-3 报 `consult unavailable at unit start`；⑤`child-usage` 去掉 `via` → graduation 4 红；⑥把 solveStep 派发标成 `agent_tool` → 同一测试的「两者必须不同」红；⑦`policyStateForWorkflow` 返回 `undefined` → C2 的携带后逐字读回红。
+
+**与本批无关的既有失败（已用 `git archive HEAD` 的纯净导出复核，HEAD 上同样红）**：`clbench_extension` / `clbench_domain_policy` / `kernel_pure_meta_primitives` 三个文件里共 10 项，以及 `test_harness_ctx_cache.py::test_clean_slate_stub_preserves_harness_cache`。未修，不在本切片范围。
+
+**证据边界**：以上全部是 mock-model 下的功能与接线证据。**未验证**：真实模型看到这份 ctx 文案后会不会去写带 `ctx.signal()` 分支的外层程序、首轮派发的隔离候选是否改变它的下一步。按 `AGENTS.md:5`，这两项需要真实 provider 运行。
+
 ---
 
 ## 7. 与母案的关系

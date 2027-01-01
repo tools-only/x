@@ -324,6 +324,8 @@ export function reduce(_event,state,_view){return {state,policy:{use:{},flow:{on
 3) Executable // workflow-ts-v1 (ABI types are pre-bound by runtime; no imports needed):
 // workflow-ts-v1
 export async function solveStep(ctx){await ctx.step({instruction:"..."});return await ctx.deliver("what this step computed","note");}${WORKFLOW_CTX_REFERENCE}`;
+/** Who asked for an inner turn: one of the three workflow entrypoints, or the agent itself. */
+type ChildUsageVia = "workflow_solveStep" | "workflow_afterSettle" | "workflow_beforeSubmit" | "agent_tool" | "agent_probe";
 const WIRED_CONTROL_KEYS = ["phase", "verifyBeforeSubmit", "unitTurnBudget"];
 /**
  * Slice 4 (format grace): a rejection is a *format* slip when it is about how the request was
@@ -4177,6 +4179,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     readonlyVerify?: boolean,
     isolatedWorkdir?: boolean,
     seedFiles?: string[],
+    via?: ChildUsageVia,
   ) => {
     if (!prime[3]) throw new Error("consult requires P4");
     if ((activePolicy?.controls ?? activeDeclaredControls)?.allowConsult === false) {
@@ -4228,6 +4231,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const recordChildUsage = (usage: unknown, incomplete = false) => {
       writeFileSync(resolve(root, "child-usage.jsonl"), JSON.stringify({ model: ctx.model.id,
         provider: ctx.model.provider, kind: usageKind,
+        // `kind` says what sort of child session this was; `via` says who asked for it, which is the
+        // only way to tell outer-program dispatch apart from a turn the agent called itself. Threaded
+        // from each call site: an unlabelled row means a caller we have not taught to say, not a
+        // direct agent call.
+        ...(via ? { via } : {}),
         ...(verifyEnabled ? { max_rounds: consultPolicy.maxVerifyRounds ?? 4 } : {}),
         ...(useIsolated ? { max_rounds: consultPolicy.maxIsolatedRounds ?? 10 } : {}),
         usage: usage ?? {}, ...(incomplete ? { incomplete: true } : {}) }) + "\n", { flag: "a" });
@@ -4554,7 +4562,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           memories: Array.isArray(request.memories) ? request.memories.map(String) : undefined,
           skills: Array.isArray(request.skills) ? request.skills.map(String) : undefined,
           tools: Array.isArray(request.tools) ? request.tools.map(String) : undefined,
-        }, request.readonly_verify === true) };
+        }, request.readonly_verify === true, undefined, undefined, "agent_probe") };
       }
       throw new Error(`unknown harness op: ${request.op}`);
     } catch (error) { return { error: String(error) }; }
@@ -4739,7 +4747,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
 
   pi.registerCommand?.("_cognitive_sync", {
     description: "Apply a committed public task event without starting a model turn.",
-    handler: async (args: string) => {
+    handler: async (args: string, commandCtx?: any) => {
+      // The outer program's solveStep runs inside this sync, before the first agent turn of the run
+      // and therefore before `before_agent_start` ever hands us a context. A command context is the
+      // same session context with the same selected model, so adopt it rather than leaving the
+      // first unit's ctx.runAgent() with nothing to dispatch into.
+      if (!consultContext?.model && commandCtx?.model) consultContext = commandCtx;
       const sequence = Number(args.trim());
       try {
       const events = history();
@@ -4987,7 +5000,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       // for it timed out and the sync returned, spending tokens nothing is waiting for.
                       const ans = await consult(opts.name, opts.question, signal, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
+                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles, "workflow_solveStep");
                       await turn;
                       // An isolated consult answers with an object whose artifact paths are the part
                       // outer code compares across inner turns, so the value travels whole and only
@@ -5681,7 +5694,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, signal, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
+                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles, "workflow_afterSettle");
                       return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
@@ -6897,7 +6910,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       try {
         return result(await consult(args.name, args.question, signal, ctx, {
           memories: args.memories, skills: args.skills, tools: args.tools,
-        }, args.readonly_verify === true, args.isolated_workdir === true, args.seed_files));
+        }, args.readonly_verify === true, args.isolated_workdir === true, args.seed_files, "agent_tool"));
       } catch (error) { return result(String(error), true); }
     },
   });
@@ -7830,7 +7843,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   try {
                     const ans = await consult(opts.name, opts.question, signal, consultContext, {
                       memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                    }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
+                    }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles, "workflow_beforeSubmit");
                     return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };
                   } catch (err) {
                     return { ok: false, error: String(err) };

@@ -3,6 +3,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
 import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 // Independent, end-to-end substrate graduation suite.
@@ -86,9 +87,12 @@ function makeGraduationHost(root: string, workspaceRoot: string) {
 
 type GraduationHost = ReturnType<typeof makeGraduationHost>;
 
-async function syncEvent(host: GraduationHost, event: Record<string, unknown> & { sequence: number }) {
+// Pi hands every command handler a session context (RegisteredCommand.handler: (args, ctx)); the
+// second argument here is that context, which is how a sync that runs before any agent turn still
+// has a model to dispatch an inner turn with.
+async function syncEvent(host: GraduationHost, event: Record<string, unknown> & { sequence: number }, commandCtx?: unknown) {
   appendFileSync(join(host.root, "public-events.jsonl"), JSON.stringify(event) + "\n");
-  await host.commands.get("_cognitive_sync").handler(String(event.sequence));
+  await host.commands.get("_cognitive_sync").handler(String(event.sequence), commandCtx);
 }
 
 async function runUnit(
@@ -97,8 +101,9 @@ async function runUnit(
   iteration: number,
   answer = "v",
   status: "executed" | "rejected" = "executed",
+  commandCtx?: unknown,
 ) {
-  await syncEvent(host, { sequence, type: "input", task: { prompt: "opt", iteration } });
+  await syncEvent(host, { sequence, type: "input", task: { prompt: "opt", iteration } }, commandCtx);
   const submitted = await host.tools.get("submit_candidate").execute(`call-${sequence}`, { action: { answer } });
   assert.equal(Boolean(submitted.isError), false, JSON.stringify(submitted));
   await syncEvent(host, {
@@ -111,7 +116,7 @@ async function runUnit(
       episode_complete: true,
       iteration,
     },
-  });
+  }, commandCtx);
   return submitted;
 }
 
@@ -599,17 +604,221 @@ test("graduation 3: detector firing count is once-per-unit and clock fields adva
   });
 });
 
-test("[C2] ctx.remember(json) in afterSettle persists across carry-over and returns verbatim via ctx.recall() in next unit solveStep", {
-  todo: "pending C2: persistent workflow policy_state (ctx.recall/ctx.remember)",
-}, () => {});
+const policyStateWorkflowBody = [
+  "// workflow-ts-v1",
+  "export async function solveStep(ctx) {",
+  '  await ctx.step({ instruction: "policy step" });',
+  '  await ctx.evolve({ trigger: JSON.stringify({ where: "solveStep", recalled: ctx.recall() }) });',
+  "  return { ok: true };",
+  "}",
+  "export async function afterSettle(_outcome, ctx) {",
+  "  const prev = ctx.recall();",
+  '  const round = typeof prev.round === "number" ? prev.round : 0;',
+  '  await ctx.remember({ branch: "B", round: round + 1, nested: { list: [1, 2, "x"], flag: true, nil: null } });',
+  "  return { ok: true };",
+  "}",
+].join("\n");
 
-test("[E-2 / A3] provider failure in isolated child returns structured termination_reason and error_detail, never silently ok:true", {
-  todo: "pending E-2 / A3: propagate termination_reason & error_detail from isolated consult",
-}, () => {});
+const solveStepRecalls = (root: string) =>
+  readJsonl(join(root, "process-evidence.jsonl"))
+    .filter(ev => ev.type === "workflow_evolve_request" && typeof ev.trigger === "string")
+    .map(ev => JSON.parse(String(ev.trigger)))
+    .filter(req => req.where === "solveStep")
+    .map(req => req.recalled);
 
-test("[E-3] first-turn solveStep before before_agent_start can dispatch runAgent({ isolatedWorkdir: true })", {
-  todo: "pending E-3: initialize consultContext before first-turn solveStep",
-}, () => {});
+test("[C2] ctx.remember(json) in afterSettle persists across carry-over and returns verbatim via ctx.recall() in next unit solveStep", async () => {
+  await withCleanEnv(async () => {
+    const root = mkdtempSync(join(tmpdir(), "substrate-grad-policy-"));
+    const workspaceRoot = join(root, "ws");
+    mkdirSync(join(workspaceRoot, "work"), { recursive: true });
+
+    const host1 = makeGraduationHost(root, workspaceRoot);
+    await runUnit(host1, 1, 1, "v", "rejected");
+    await publishComponents(host1, [
+      { kind: "orchestration", name: "policy_wf", summary: "remember/recall across units", body: policyStateWorkflowBody },
+    ]);
+
+    // Unit 2: solveStep recalls nothing yet, afterSettle writes round 1.
+    await runUnit(host1, 3, 2, "v", "executed");
+    const remembered = { branch: "B", round: 1, nested: { list: [1, 2, "x"], flag: true, nil: null } };
+    const state1 = JSON.parse(readFileSync(join(root, "task-state.json"), "utf8"));
+    assert.deepEqual(state1.policy_state, remembered,
+      `afterSettle's remember() must land in task-state.json: ${JSON.stringify(state1.policy_state)}`);
+    assert.deepEqual(solveStepRecalls(root), [{}], "the first solveStep must recall an empty object, not undefined");
+    await host1.hooks.get("session_shutdown")?.({});
+
+    // Fresh run directory carrying over only components/ and task-state.json.
+    const carried = mkdtempSync(join(tmpdir(), "substrate-grad-policy-carried-"));
+    const carriedWs = join(carried, "ws");
+    mkdirSync(join(carriedWs, "work"), { recursive: true });
+    cpSync(join(root, "components"), join(carried, "components"), { recursive: true });
+    cpSync(join(root, "task-state.json"), join(carried, "task-state.json"));
+
+    const host2 = makeGraduationHost(carried, carriedWs);
+    await runUnit(host2, 1, 3, "v", "executed");
+
+    // The next run's solveStep reads back exactly what the previous run's afterSettle stored.
+    assert.deepEqual(solveStepRecalls(carried), [remembered],
+      "a carried-over run's solveStep must recall the stored policy state verbatim");
+    const state2 = JSON.parse(readFileSync(join(carried, "task-state.json"), "utf8"));
+    assert.deepEqual(state2.policy_state, { ...remembered, round: 2 },
+      "remember() replaces the whole state, so the counter advances on the carried run too");
+
+    // The state is the outer program's; a TASK patch must not be able to write it (host-owned).
+    const patched = await host2.tools.get("update_task_state").execute("u-policy", { policy_state: { branch: "HIJACK" } });
+    assert.equal(Boolean(patched.isError), false, JSON.stringify(patched));
+    const state3 = JSON.parse(readFileSync(join(carried, "task-state.json"), "utf8"));
+    assert.deepEqual(state3.policy_state, { ...remembered, round: 2 }, "TASK must not be able to overwrite policy_state");
+
+    await host2.hooks.get("session_shutdown")?.({});
+  });
+});
+
+test("[E-2 / A3] provider failure in isolated child returns structured termination_reason and error_detail, never silently ok:true", async () => {
+  await withCleanEnv(async () => {
+    const root = mkdtempSync(join(tmpdir(), "substrate-grad-childfail-"));
+    const workspaceRoot = join(root, "ws");
+    mkdirSync(join(workspaceRoot, "work"), { recursive: true });
+    const host = makeGraduationHost(root, workspaceRoot);
+
+    const defined = await host.tools.get("reflect_component").execute("s1",
+      { op: "define", kind: "subagent", name: "failing_scout", body: "Explore one variant and report." });
+    assert.equal(Boolean(defined.isError), false, JSON.stringify(defined));
+
+    const explodingCtx = {
+      model: { id: "mock-model", provider: "mock" },
+      thinkingLevel: "off",
+      modelRegistry: { streamSimple: () => { throw new Error("provider 503 upstream_unavailable"); } },
+    };
+    const failed = await host.tools.get("consult").execute("c1",
+      { name: "failing_scout", question: "explore", isolated_workdir: true }, undefined, undefined, explodingCtx);
+    assert.equal(Boolean(failed.isError), false, JSON.stringify(failed));
+    const payload = JSON.parse(failed.content[0].text);
+
+    // The whole point: a provider failure is not reported with the same words as a clean finish.
+    assert.equal(payload.termination_reason, "error", JSON.stringify(payload));
+    assert.match(String(payload.error_detail), /provider 503 upstream_unavailable/);
+    assert.equal(payload.answer, "isolated consult finished: incomplete");
+
+    // ... and it is not booked as a successful use of the named subagent.
+    const stats = new LayeredComponents(join(root, "components")).stats("subagent", "failing_scout")!;
+    assert.equal(stats.total.invocations, 1, JSON.stringify(stats));
+    assert.equal(stats.total.ok, 0, "a failed child session must not count as a successful subagent use");
+    assert.match(String(stats.last_failure_witness), /consult error/);
+
+    const errorRows = readJsonl(join(root, "process-evidence.jsonl")).filter(row => row.type === "consult_child_error");
+    assert.equal(errorRows.length, 1, JSON.stringify(errorRows));
+    assert.equal(errorRows[0]!.termination_reason, "error");
+    assert.equal(errorRows[0]!.actor, "task_child");
+
+    // A clean finish over the same wire keeps its own distinct shape.
+    const cleanCtx = {
+      model: { id: "mock-model", provider: "mock" },
+      thinkingLevel: "off",
+      modelRegistry: {
+        streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1 },
+          content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note: "nothing there" } }] }) }),
+      },
+    };
+    const clean = await host.tools.get("consult").execute("c2",
+      { name: "failing_scout", question: "explore again", isolated_workdir: true }, undefined, undefined, cleanCtx);
+    const cleanPayload = JSON.parse(clean.content[0].text);
+    assert.equal(cleanPayload.termination_reason, "explicit_finish");
+    assert.equal(cleanPayload.error_detail, undefined);
+    assert.equal(cleanPayload.answer, "nothing there");
+
+    await host.hooks.get("session_shutdown")?.({});
+  });
+});
+
+const firstTurnWorkflowBody = [
+  "// workflow-ts-v1",
+  "export async function solveStep(ctx) {",
+  '  await ctx.step({ instruction: "first turn" });',
+  '  const r = await ctx.runAgent("first_turn_scout", { question: "probe before any agent turn", isolatedWorkdir: true });',
+  "  await ctx.evolve({ trigger: JSON.stringify({ ok: r.ok, error: r.error ?? null, value: r.value ?? null }) });",
+  "  return { ok: true };",
+  "}",
+].join("\n");
+
+function finishingChildCtx(note: string) {
+  return {
+    model: { id: "mock-model", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "toolUse", usage: { input: 7, output: 3 },
+        content: [{ type: "toolCall", id: "fin", name: "finish_evolution", arguments: { decision: "no_change", note } }] }) }),
+    },
+  };
+}
+
+/** Publishes the first-turn workflow, then carries it into a fresh run dir whose very first sync
+ *  happens before any agent turn — the real ordering in which solveStep precedes before_agent_start. */
+async function carryFirstTurnWorkflow(label: string) {
+  const root = mkdtempSync(join(tmpdir(), `substrate-grad-${label}-src-`));
+  const workspaceRoot = join(root, "ws");
+  mkdirSync(join(workspaceRoot, "work"), { recursive: true });
+  const host1 = makeGraduationHost(root, workspaceRoot);
+  await runUnit(host1, 1, 1, "v", "rejected");
+  await publishComponents(host1, [
+    { kind: "subagent", name: "first_turn_scout", summary: "probe at unit start", body: "Probe one thing and report." },
+    { kind: "orchestration", name: "first_turn_wf", summary: "dispatch an inner turn at unit start", body: firstTurnWorkflowBody },
+  ]);
+  await host1.hooks.get("session_shutdown")?.({});
+
+  const carried = mkdtempSync(join(tmpdir(), `substrate-grad-${label}-`));
+  const carriedWs = join(carried, "ws");
+  mkdirSync(join(carriedWs, "work"), { recursive: true });
+  cpSync(join(root, "components"), join(carried, "components"), { recursive: true });
+  return { carried, carriedWs, host: makeGraduationHost(carried, carriedWs) };
+}
+
+test("[E-3] first-turn solveStep before before_agent_start can dispatch runAgent({ isolatedWorkdir: true })", async () => {
+  await withCleanEnv(async () => {
+    const { carried, host } = await carryFirstTurnWorkflow("firstturn");
+
+    // No before_agent_start anywhere in this process: the only context the host has ever seen is the
+    // one the sync command itself carries.
+    await runUnit(host, 1, 1, "v", "executed", finishingChildCtx("scouted at unit start"));
+
+    const dispatched = readJsonl(join(carried, "process-evidence.jsonl"))
+      .filter(ev => ev.type === "workflow_evolve_request" && typeof ev.trigger === "string")
+      .map(ev => JSON.parse(String(ev.trigger)));
+    assert.equal(dispatched.length, 1, JSON.stringify(dispatched));
+    const [first] = dispatched;
+    assert.equal(first.ok, true, `first-turn runAgent must dispatch, got ${JSON.stringify(first)}`);
+    assert.equal(first.error, null, JSON.stringify(first));
+    assert.equal(first.value?.answer, "scouted at unit start", JSON.stringify(first));
+    assert.equal(first.value?.termination_reason, "explicit_finish", JSON.stringify(first));
+    assert.match(String(first.value?.isolated_dir), /^work\/_isolated_/, JSON.stringify(first));
+    assert.ok(existsSync(join(carried, "ws", String(first.value.isolated_dir))), "the isolated directory must exist on disk");
+
+    await host.hooks.get("session_shutdown")?.({});
+  });
+});
+
+test("graduation 4: an inner turn records which entrypoint dispatched it, or that the agent called it directly", async () => {
+  await withCleanEnv(async () => {
+    const { carried, host } = await carryFirstTurnWorkflow("via");
+    const childCtx = finishingChildCtx("scouted");
+
+    await runUnit(host, 1, 1, "v", "executed", childCtx);
+    const direct = await host.tools.get("consult").execute("c-direct",
+      { question: "a turn the agent asked for itself", isolated_workdir: true }, undefined, undefined, childCtx);
+    assert.equal(Boolean(direct.isError), false, JSON.stringify(direct));
+
+    const rows = readJsonl(join(carried, "child-usage.jsonl")).filter(row => row.kind === "consult_isolated");
+    assert.equal(rows.length, 2, JSON.stringify(rows));
+    // Same kind, same model, same isolated machinery: `via` is the only thing that tells the outer
+    // program's dispatch apart from a turn the agent called itself.
+    assert.equal(rows[0]!.via, "workflow_solveStep", JSON.stringify(rows[0]));
+    assert.equal(rows[1]!.via, "agent_tool", JSON.stringify(rows[1]));
+    assert.notEqual(rows[0]!.via, rows[1]!.via);
+    assert.equal(rows[0]!.kind, rows[1]!.kind, "kind cannot carry this distinction; both rows are consult_isolated");
+
+    await host.hooks.get("session_shutdown")?.({});
+  });
+});
 
 test("[Fail-Loud] dead checker role removed or executed; @ctx.tool in isolated child raises; afterSettle ctx.evolve forwards focus/inquiry", {
   todo: "pending Fail-Loud cleanup before substrate-v1 freeze tag",
