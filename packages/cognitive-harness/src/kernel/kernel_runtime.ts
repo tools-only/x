@@ -130,6 +130,8 @@ export function createSelfEvolutionSystem(options: {
   enforceUsageForRevise?: "always" | "after_exposure" | "off";
   objectiveCompleted?: () => boolean;
   runTool?: (item: Component, args: unknown) => Promise<unknown>;
+  /** The host runs sensor/digest tools itself, so running them on input/receipt here would execute each twice. */
+  hostRunsSensors?: boolean;
   toolAllowed?: (item: Component) => boolean;
   dryRun?: { enabled?: boolean; buildToolArgs?: (sample: DryRunSample) => unknown; validatePolicy?: (effective: EffectivePolicy) => void };
   controlBudgets?: ControlBudgets;
@@ -436,7 +438,9 @@ export function createSelfEvolutionSystem(options: {
     // which phase it is running in, and `args.get("receipt")` never KeyErrors.
     const args = { ...(raw && typeof raw === "object" ? raw : {}), raw, sequence: continuity.snapshot().unitId,
       receipt: verify ? (events.at(-1)?.payload ?? raw) : null };
-    for (const item of live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item))) {
+    const sensors = options.hostRunsSensors ? []
+      : live().filter(item => item.kind === "tool" && isSensorRole(item._host?.auto_scope?.role) && toolAllowed(item));
+    for (const item of sensors) {
       const result = await invoke(item, args, requestId, { automatic: true, standing: true });
       if (!result.error && result.output && typeof result.output === "object" && !Array.isArray(result.output)) {
         continuity.recordDigest(`tool/${item.name}@v${item.version}:${item.hash}`, JSON.stringify(result.output), result.event.seq);

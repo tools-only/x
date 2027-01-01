@@ -380,6 +380,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (!runToolForKernel) throw Error("tool runner unavailable");
       return await runToolForKernel(item, args);
     },
+    hostRunsSensors: true,
     dryRun: { enabled: true } });
   const components = system.store;
   const historyPath = resolve(root, "public-events.jsonl");
@@ -4422,7 +4423,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       if (event.type === "input") {
         beforeSubmitCalls.clear();
         replaysThisUnit = 0;
-        system.input(event);
+        await system.input(event);
         rollingSummary.recordInput(system.continuity.snapshot().unitId, String(event.task?.prompt ?? ""));
         lastTask = event.task ?? {};
         lastTaskSequence = sequence;
@@ -4485,7 +4486,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
         publicReceipts.push(receipt);
         recordComputationReuseResult(receipt as Record<string, any>);
-        system.receipt(event);
+        await system.receipt(event);
         const receiptSettlement = settlementOf(receipt);
         if (receiptSettlement.settled || receipt.episode_complete) {
           rollingSummary.recordReceipt(system.continuity.snapshot().unitId, {

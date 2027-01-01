@@ -135,3 +135,13 @@ for (const [label, role] of [["C1", "preflight"], ["C2", "invariant"]]) {
     assert.equal(h.uses("reject_bad", 2).filter(use => use.intervened === true).length, 1);
   });
 }
+
+test("S1 a sensor runs exactly once per input and once per receipt", async t => {
+  const h = await publishAndRun(t, { name: "watch", role: "sensor", summary: "watch",
+    body: "def watch(args):\n    return {'seen': True}" }, 1);
+  const uses = h.uses("watch", 2);
+  assert.deepEqual(uses.map(use => [use.via, use.ok, use.standing]), [["digest", true, true], ["digest", true, true]],
+    JSON.stringify(uses));
+  assert.equal(h.componentFacts("watch", 2)?.invocations, 2);
+  assert.equal(h.componentFacts("watch", 2)?.interventions, 0);
+});
