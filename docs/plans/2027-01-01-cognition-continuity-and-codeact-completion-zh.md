@@ -383,11 +383,35 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 ---
 
+## 5.2 统一系统测试（全部设计项实现完成后，2027-01-02）
+
+按"先做完全部设计、再统一测"执行。受影响面＝`tests/kernel_*.test.ts` 全部 56 个文件。
+
+| 项 | 结果 |
+|---|---|
+| **kernel 全套** | **637 项：629 过、3 失败、1 跳过** |
+| `harness_ctx` Python（`test_harness_ctx` + `_cache` + `_ledger_join`） | **40 过** |
+| `tsc -p tsconfig.harness.json` | **43 errors，与基线一致** |
+| 本切片新增测试文件 | `kernel_task_state_continuity`(4) / `kernel_signal_view_clock`(2) / `kernel_isolated_child_reach`(5，1 跳) / `kernel_consult_handoff`(5) / `kernel_workflow_policy_state`(8) / `kernel_settle_outcome_fields`(4) / `test_harness_ctx_ledger_join`(25) |
+
+**3 项失败已归因，与本切片无关：**
+
+- `kernel_host_serve_resilience`：`P3: evolve repairs malformed batch changes in-turn...`、`Cut 1: evolve partial batch applies valid memory and skill...`
+- `kernel_review_schedule`：`a workflow afterSettle trigger cannot force a review onto a cycle the cadence did not claim`
+
+归因方法：用 `git archive <commit>` 导出纯净副本逐个重跑，而非靠读码判断。三项在 **`2824afc`（本轮会话开始前的 HEAD）** 上就**原样全红**，在 `5e5a564`、`bfcd5dc`、`b75e220` 上同样全红。故它们早于今天的全部改动，**不是本批引入**，也不在本切片范围内。
+
+> **环境坑（花了三次尝试）**：`codeact` 工作树**自己没有 `node_modules`**，测试能跑是因为 Node 沿目录向上找到了 `x/node_modules`。所以把副本导到 `/tmp` 下跑会全文件报 `Cannot find package 'typebox'`——那是基线环境没搭好，不是代码坏了。副本必须软链到 `x/node_modules`（不是工作树目录）。
+
+**未覆盖**：`arc_*`（151 个文件，旧路线，本切片未触及）与 `clbench_*`（已知 8 项先存失败，上一批已用纯净副本证实与改动无关）。
+
+---
+
 ## 6. 证据层级声明
 
 | 层级 | 状态 | Provider / 环境 | 边界 |
 |---|---|---|---|
-| 功能正确 | **未开始** | — | 本文是设计，尚无任何实现 |
+| 功能正确 | **通过** | mock-model，Windows | 全部设计项已实现，见 §5.2：kernel 637 项 629 过，3 项先存失败已归因到 `2824afc`；tsc 43 与基线一致 |
 | 全链路可达 | 未验证 | — | §5 的三项探针未跑 |
 | 自主采用 | 未验证 | — | — |
 | 净收益 | 未验证 | — | — |
