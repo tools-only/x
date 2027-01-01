@@ -50,6 +50,11 @@ export type AgentOptions = {
   skills?: string[];
   tools?: string[];
   readonlyVerify?: boolean;
+  /** Run the agent in its own writable directory under work/, with the main target files read-only.
+   *  The result then carries isolated_dir, seeded_files and written_files alongside the answer, which
+   *  is what lets outer code dispatch several inner turns and compare the artifacts they produced. */
+  isolatedWorkdir?: boolean;
+  seedFiles?: string[];
 };
 
 export type EvolveOptions = {

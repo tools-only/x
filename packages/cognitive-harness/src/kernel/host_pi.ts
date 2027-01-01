@@ -4768,11 +4768,16 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
+                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
                       await turn;
-                      const { text } = admit(`agent(${opts.name}): `, String(ans).slice(0, 350));
+                      // An isolated consult answers with an object whose artifact paths are the part
+                      // outer code compares across inner turns, so the value travels whole and only
+                      // the plan note is flattened to text.
+                      const detailed = ans !== null && typeof ans === "object";
+                      const note = detailed ? String((ans as { answer?: unknown }).answer ?? "") : String(ans);
+                      const { text } = admit(`agent(${opts.name}): `, note.slice(0, 350));
                       if (text !== undefined) plan.agentNotes.push({ agent: opts.name, answer: text });
-                      return { ok: true, value: { answer: ans } };
+                      return { ok: true, value: detailed ? ans : { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
                     }
@@ -5440,8 +5445,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                     try {
                       const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                         memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                      });
-                      return { ok: true, value: { answer: ans } };
+                      }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
+                      return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };
                     } catch (err) {
                       return { ok: false, error: String(err) };
                     }
@@ -7574,8 +7579,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   try {
                     const ans = await consult(opts.name, opts.question, undefined, consultContext, {
                       memories: opts.memories, skills: opts.skills, tools: opts.tools,
-                    });
-                    return { ok: true, value: { answer: ans } };
+                    }, opts.readonlyVerify, opts.isolatedWorkdir, opts.seedFiles);
+                    return { ok: true, value: ans !== null && typeof ans === "object" ? ans : { answer: ans } };
                   } catch (err) {
                     return { ok: false, error: String(err) };
                   }
