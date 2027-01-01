@@ -191,7 +191,7 @@ def _request_reflect(op: str, kind: str, name: str, fields: dict[str, Any], **re
         raise TypeError(f"unknown component field(s): {', '.join(unknown)}")
     log_path = _probe_reflect_request_path()
     if log_path is None:
-        raise RuntimeError("ctx.revise/restore/retire work only inside a python_probe")
+        raise RuntimeError("ctx.revise/restore/retire work only in the parent run's python_probe, not inside an isolated consult")
     publish_path = _probe_publish_request_path()
     # Where this call falls among the @ctx.tool publications, so the host applies both in call order.
     after = publish_path.stat().st_size if publish_path is not None and publish_path.exists() else 0

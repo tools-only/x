@@ -434,6 +434,22 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 **两点余留**：①`workflow_abi.d.ts` 的文本经 `host_serve.ts:2649/:2659` 的 `api` 字段返回，故这些文档注释会出现在**旧路线**的提示里（`host_pi.ts` 无此读取）；②`solveStep` 里回退分支罕见——探测器在每个输入前重跑，单元边界清掉的通常立刻被填回，测试是靠 6 条输出上限才够到它的。
 
+### 6.5.2 A3/A4/A5、C2 与 P1 收尾
+
+**A3（consult 不再把失败说成成功）**：`runEvolutionSession` 早就产出的 `termination_reason` / `error_detail` / `partial_findings` / `next_experiment` 现在透传出来，隔离路径与 `readonlyVerify` 路径都改。此前超时、轮次耗尽、正常结束但没写 note 三者返回同一句 `isolated consult finished: incomplete`。另外，超时的具名子代此前被记为 `ok: true`，现改为按真实结束原因记账。工具描述与 `AgentOptions` 注释各加一行点名新字段——不写等于悬空产物。
+
+**A4（告诉子代它能读什么）**：隔离子代系统提示新增三句事实——可在 `python_probe` 里 `import harness_ctx` 调 `task_state()/solutions()/refuted_directions()`；**不能发布**（`@ctx.tool` 无效、`revise/restore/retire` 抛错）；**绝不可调 `log_experiment()`**（见 §5.1 的账本继承发现）。dossier 复用 `summarizeExperimentLedger` 带上父代最近 3 条证伪方向，空则整键省略。具名 consult 走 `role.body`，这段话只到达临时 consult——按设计如此，未注入 `role.body`。顺带把 `harness_ctx.py` 那句自相矛盾的报错文案改成"父代运行的 probe"。
+
+**A5（子代做过什么要留痕）**：`write_isolated_file` 与子代的 tool/finish/error 事件现在都经 `recordProcess` 落 `process-evidence.jsonl`，一律带 `actor: "task_child"`——否则 `recordProcess` 默认记成 `task`，子代的活会算在父代头上。只记名称、计数、引用与状态，不记文件内容与模型输出。
+
+**C2（外层终于记得住事）**：`ctx.recall()`（读快照，零 op）/ `ctx.remember(value)`（RPC，花 1 op），存在 `task-state.json` 的 `policy_state`（host-owned，TASK/ADAPT 的 patch 会被 `filterTaskStatePatch` 丢弃，内层经 `ctx.task_state()` 只读可见）。守卫 `POLICY_STATE_MAX_BYTES = 4096`，**超限或非法一律拒绝并保留旧值**，不截断——截断后的 JSON 不可解析，程序会误以为存住了。不进 `TaskStateView`、不进渲染块。写入记 `policy_state_write`（只记字节数），**刻意不发 `state_update` 事件**，因为 ADAPT dossier 按该类型列 `recent_state_updates`。
+
+> **C2 落地中改掉的两处**：①`recall(): Json` 在 strict 编译下让 `ctx.recall().myCounter` 直接发布失败（子代理前三稿被静默拒、工作流根本没跑）。收窄为 `Record<string, Json>`，守卫同步强制"必须是对象"，否则签名就是谎话。改完测试 body 少了三行样板。②我自己写的 `policy_state_write.bytes` 用了 `.length`（UTF-16 码元），与守卫的 `Buffer.byteLength` 口径不一致，非 ASCII 会对不上，已改。
+
+**P1 `SettleOutcome`**：补 `improved` / `noProgress`。默认 afterSettle 一直在读 `outcome.improved`，活路径恒 `undefined`，那些分支从来走不到。**三值语义**：不可比时两个键**一并缺席**，缺席 ≠ 未改进。`modelFailure` 仍不填——活路径没有这个概念，不编造。
+
+**P1 `friction_counts.ts` 移植：决定不做。** 它测的是**组件发布前后窗口的摩擦**（按 review pass、按评测单元、带 `pass_named`），与 `detectorFires`（Agent 自写探测器每单元触发次数）**不是同一批对象**。母案列它只是说 D4 有"现成形状"可借，而 D4 已用 `detectorFires` 另行实现。现在移植等于为本切片零消费端的需求引入第二套测量子系统，还会拖进 `diagnostic_snapshot` / `process_evidence` 并改动 dossier——正是 `AGENTS.md:6`「加机制前先比较简化与复用、并计入运行成本」要拦的那类。
+
 ### 6.5.1 P1 两项（SDK 侧，零提示词成本）
 
 趁 `host_pi.ts` 被另一会话占用时做的、文件完全不重叠的一批，只动 `packages/cognitive-harness/src/harness_ctx.py`。

@@ -52,7 +52,9 @@ export type AgentOptions = {
   readonlyVerify?: boolean;
   /** Run the agent in its own writable directory under work/, with the main target files read-only.
    *  The result then carries isolated_dir, seeded_files and written_files alongside the answer, which
-   *  is what lets outer code dispatch several inner turns and compare the artifacts they produced. */
+   *  is what lets outer code dispatch several inner turns and compare the artifacts they produced.
+   *  Both this mode and readonlyVerify also carry termination_reason (and error_detail, partial_findings,
+   *  next_experiment when present), so a timeout is distinguishable from a clean finish. */
   isolatedWorkdir?: boolean;
   seedFiles?: string[];
 };
@@ -127,6 +129,16 @@ export interface WorkflowCtx {
   /** The isolated consult rounds this run has completed, newest last, most recent 8. Empty when
    *  there have been none. Read from the snapshot, so it costs no op. */
   incubations(): IncubationRound[];
+  /** The policy state as last written by remember(), in any entrypoint of any unit; an empty object
+   *  when never written. Read from the snapshot, so it costs no op. An object rather than bare Json
+   *  so that `ctx.recall().myCounter` type-checks under the strict compile every body goes through;
+   *  narrow each value yourself, e.g. `const n = typeof s.tries === "number" ? s.tries : 0`. */
+  recall(): Record<string, Json>;
+  /** Replace the whole policy state (no merge); the host stores it without reading it, and the inner agent can
+   *  read it as ctx.task_state()["policy_state"]. Costs one op. Pi host only. Must be a JSON object, matching
+   *  what recall() returns; a non-object, a value that is not JSON, or JSON over 4096 UTF-8 bytes returns
+   *  ok:false and leaves the previous state in place. */
+  remember(value: Record<string, Json>): Promise<RpcResult>;
   /** In the Pi host solveStep this stages material for the next TASK prompt without calling the model, and the value is
    *  { staged, skills, prompts, memories, instruction?, feedback? }, the last two as { offered_chars, accepted_chars }. */
   step(options?: StepOptions): Promise<RpcResult>;

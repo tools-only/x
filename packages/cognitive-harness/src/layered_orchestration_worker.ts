@@ -444,6 +444,14 @@ const ctx={
   signals:()=>parse(serialize(__snapshot.signals||{})),
   signal:(name)=>{const s=(__snapshot.signals||{})[name];return Boolean(s&&s.status==="ok"&&s.output&&s.output.fired===true);},
   incubations:()=>parse(serialize(__snapshot.incubations||[])),
+  recall:()=>parse(serialize(__snapshot.policyState===undefined?{}:__snapshot.policyState)),
+  remember:async(value)=>{
+    let copy;
+    try{copy=strictJson(value);}catch(e){return {ok:false,error:"policy state is not JSON-serialisable ("+e.message+"); the previous value is kept"};}
+    const res=await __callRpc("remember",{value:copy});
+    if(res.ok)__snapshot.policyState=copy;
+    return res;
+  },
   step:(opts)=>__callRpc("step",opts||{}),
   runTool:(name,args)=>__callRpc("runTool",{name,args:args===undefined?{}:args}),
   runAgent:(name,opts)=>__callRpc("runAgent",{name,...(opts||{})}),

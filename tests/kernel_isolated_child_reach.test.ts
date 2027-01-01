@@ -240,7 +240,7 @@ test("the isolated child has no request-path variables: @ctx.tool is a silent no
     }
 
     assert.equal(seen.same_function, true);
-    const raised = "RuntimeError: ctx.revise/restore/retire work only inside a python_probe";
+    const raised = "RuntimeError: ctx.revise/restore/retire work only in the parent run's python_probe, not inside an isolated consult";
     assert.deepEqual(seen.errors, { revise: raised, restore: raised, retire: raised });
 
     assert.doesNotMatch(reply.raw, /published|rejected/, "the probe result does not mention the dropped publication");

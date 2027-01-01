@@ -5,7 +5,8 @@ import { policyWorker } from "../layered_orchestration_worker_client.ts";
 import type { DryRunReport } from "./dry_run_verifier.ts";
 import type { PublishCandidate } from "./evolution_gate.ts";
 import type { WorldStateSnapshot } from "./world_state.ts";
-import type { AgentOptions, EvolveOptions, IncubationRound, SettleOutcome, SignalView, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
+import { policyStateError } from "./task_state.ts";
+import type { AgentOptions, EvolveOptions, IncubationRound, Json, SettleOutcome,SignalView, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
 
 const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
 /** Default decision-point method text; WORKFLOW_CONFIG.planMethod overrides it with a one-key patch. */
@@ -76,6 +77,8 @@ export type WorkflowSnapshot = {
   /** Completed isolated consult rounds, newest last. Travels in the snapshot for the same reason
    *  signals does: reading it costs neither an op nor a round trip. */
   incubations?: IncubationRound[];
+  /** What the program last stored with remember(). Absent when never written; null is a stored value. */
+  policyState?: Json;
 };
 
 export type RpcHandlerResult = { ok: boolean; value?: unknown; error?: string };
@@ -87,6 +90,7 @@ export type WorkflowHandlers = {
   evolve?: (options: EvolveOptions) => Promise<RpcHandlerResult> | RpcHandlerResult;
   submit?: (payload: unknown) => Promise<RpcHandlerResult> | RpcHandlerResult;
   deliver?: (input: { value?: unknown; label?: unknown }) => Promise<RpcHandlerResult> | RpcHandlerResult;
+  remember?: (value: unknown) => Promise<RpcHandlerResult> | RpcHandlerResult;
 };
 
 export type WorkflowOpRecord = {
@@ -326,6 +330,10 @@ export async function executeWorkflow(options: {
           res = options.handlers.deliver
             ? await options.handlers.deliver(args ?? {})
             : { ok: false, error: "deliver handler unavailable" };
+        } else if (op === "remember") {
+          res = options.handlers.remember
+            ? await options.handlers.remember(args?.value)
+            : { ok: false, error: "remember handler unavailable" };
         } else {
           res = { ok: false, error: `unsupported workflow op: ${op}` };
         }
@@ -420,6 +428,10 @@ export async function dryRunWorkflowCandidate(options: {
       evolve: opts => ({ ok: true, value: { scheduled: true, ...opts } }),
       submit: payload => ({ ok: true, value: payload ?? null }),
       deliver: () => ({ ok: true, value: { staged: true, offered_chars: 0, accepted_chars: 0 } }),
+      remember: value => {
+        const error = policyStateError(value);
+        return error ? { ok: false, error } : { ok: true, value: { stored: true } };
+      },
     };
     let tested = 0;
     if (compiled.entrypoints.solveStep) {

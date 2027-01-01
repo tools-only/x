@@ -39,7 +39,7 @@ export { normalizeAblationArm, resolveAblationPreset, CANONICAL_ABLATION_ARMS, t
 export { EvolutionPolicyStore, ALL_EVOLUTION_LAYERS, type EvolutionLayer, type EvolutionPolicyMode, type EvolutionPolicyDossierSnapshot } from "./evolution_policy.ts";
 export { EvolutionEconomicsStore, type TokenLedger, type PaybackGateDecision, type EvolutionEconomicsDossierSnapshot } from "./evolution_economics.ts";
 import {
-  activeProposals, appendProposal, filterTaskStatePatch, mergeTaskState, normalizeTaskStatePatch, orientTriggers,
+  activeProposals, appendProposal, filterTaskStatePatch, mergeTaskState, normalizeTaskStatePatch, orientTriggers, policyStateError,
   readProposals, readTaskState, renderDecisionBrief, renderSharedTaskStateBlock, summarizeProposalFunnel, taskStateView,
   transitionProposal, writeTaskState, type TaskProposal, type TaskState, type TaskStateActor, type TaskStatePatch,
 } from "./task_state.ts";
@@ -2830,12 +2830,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   const recordTaskStateFromTask = (
     patch: TaskStatePatch,
     actor: TaskStateActor = "task",
-    opts: { evidence_refs?: string[] } = {},
+    opts: { evidence_refs?: string[]; record?: boolean } = {},
   ) => {
     const { accepted, acceptedFields, ignoredFields } = filterTaskStatePatch(patch, actor);
     const merged = mergeTaskState(readTaskStateSafe(), accepted, actor, currentUnitNumber());
     if (acceptedFields.length > 0) writeTaskState(taskStatePath, merged);
-    recordStateUpdate(actor, acceptedFields, ignoredFields, opts.evidence_refs ?? []);
+    if (opts.record !== false) recordStateUpdate(actor, acceptedFields, ignoredFields, opts.evidence_refs ?? []);
     const ownerHint = actor === "adapt"
       ? "ADAPT owns bottlenecks, tried, observations (propose experiments via finish_evolution)"
       : "TASK owns hypothesis, next_step, working_set, active_proposal, stale_after_unit";
@@ -2845,6 +2845,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       ignored_fields: ignoredFields,
       ...(ignoredFields.length > 0 ? { note: `ignored non-${actor}-owned field(s): ${ignoredFields.join(", ")}; ${ownerHint}` } : {}),
     };
+  };
+  const policyStateForWorkflow = () => readTaskStateSafe().policy_state;
+  const rememberPolicyState = (value: unknown) => {
+    const error = policyStateError(value);
+    if (error) return { ok: false, error };
+    // Not a state_update event: the ADAPT dossier lists those, and the outer program's own notes
+    // must not spend an arm's prompt budget. Its own type keeps the write auditable in process
+    // evidence while staying out of every projection — size only, never the contents.
+    recordTaskStateFromTask({ policy_state: value as Json }, "host", { record: false });
+    // Byte length, the measure the size guard refuses on; .length is UTF-16 code units and would
+    // disagree with the limit the program was told about for anything non-ASCII.
+    recordProcess({ type: "policy_state_write", bytes: Buffer.byteLength(JSON.stringify(value ?? null), "utf8") });
+    return { ok: true, value: { stored: true } };
   };
   const createProposalFromAdapt = (boundarySequence: number, exp: PinnedExperimentInput | undefined, track: string) => {
     if (!exp) return undefined;
@@ -4191,6 +4204,20 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         usage: usage ?? {}, ...(incomplete ? { incomplete: true } : {}) }) + "\n", { flag: "a" });
     };
     let usageRecorded = false;
+    // A timeout, an exhausted round budget and a clean finish are three different outcomes; without
+    // these fields the caller sees the same "finished: incomplete" string for all three.
+    let childFailure: string | undefined;
+    const childOutcome = (session: Awaited<ReturnType<typeof runEvolutionSession>>) => {
+      if (session.termination_reason === "timeout" || session.termination_reason === "abort" || session.termination_reason === "error") {
+        childFailure = `consult ${session.termination_reason}${session.error_detail ? `: ${session.error_detail}` : ""}`;
+      }
+      return {
+        termination_reason: session.termination_reason,
+        ...(session.error_detail ? { error_detail: session.error_detail } : {}),
+        ...(session.partial_findings?.length ? { partial_findings: session.partial_findings } : {}),
+        ...(session.next_experiment ? { next_experiment: session.next_experiment } : {}),
+      };
+    };
     try {
       let answer: any = "";
       if (useIsolated) {
@@ -4265,6 +4292,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 writeFileSync(dest, args.content, "utf8");
                 const relOut = relative(wsRoot!, dest).replace(/\\/g, "/");
                 writtenFiles.add(relOut);
+                recordProcess({ type: "consult_child_write", actor: "task_child", kind: "consult_isolated",
+                  isolated_dir: isoRel, path: relOut, bytes: Buffer.byteLength(args.content, "utf8") });
                 return result({ ok: true, path: relOut, bytes: Buffer.byteLength(args.content, "utf8") });
               } catch (error) { return result(String(error), true); }
             } },
@@ -4294,17 +4323,48 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         ];
         const maxIsolatedRounds = consultPolicy.maxIsolatedRounds ?? 10;
         const isolatedTimeoutMs = consultPolicy.isolatedTimeoutMs ?? 240_000;
+        // The same refuted set the parent reads, bounded: a child that re-walks a ruled-out path
+        // spends its whole budget reproducing a known negative.
+        const refutedForChild = (() => {
+          const ledgerPath = workspacePolicy?.experimentLedgerPath ?? resolve(root, "work", "experiment_ledger.jsonl");
+          if (!workspacePolicy?.experimentLedgerPath && !workspacePolicy?.branchesDir && !existsSync(ledgerPath)) return [];
+          try {
+            return summarizeExperimentLedger({
+              ledgerPath,
+              branchesDir: workspacePolicy?.branchesDir ?? resolve(root, "work"),
+              stateFilePath: workspacePolicy?.stateFilePath,
+              cacheDir: harnessCacheDir,
+            }).refuted_directions.slice(-3).map(item => ({
+              hypothesis: item.hypothesis,
+              ...(item.lever_class ? { lever_class: item.lever_class } : {}),
+              ...(item.conclusion ? { conclusion: item.conclusion } : {}),
+            }));
+          } catch { return []; }
+        })();
         const session = await runEvolutionSession({
           model: ctx.model, modelRegistry: ctx.modelRegistry,
           thinking: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
           systemPrompt: slicedPrompt,
-          dossier: JSON.stringify({ question, isolated_dir: isoRel, seeded_files: seededFiles }),
+          dossier: JSON.stringify({ question, isolated_dir: isoRel, seeded_files: seededFiles,
+            ...(refutedForChild.length ? { refuted_directions: refutedForChild } : {}) }),
           tools: isoTools, signal, timeoutMs: isolatedTimeoutMs, maxRounds: maxIsolatedRounds,
           record: item => {
             if (item.type === "usage") {
               recordChildUsage(item.usage);
               recordProcess({ type: "usage", actor: "task_child", kind: "consult_isolated", usage: item.usage ?? {} });
               usageRecorded = true;
+            } else if (item.type === "tool") {
+              // Names, counts and refs only: the child's own output is its context, not the parent's log.
+              recordProcess({ type: "consult_child_tool", actor: "task_child", kind: "consult_isolated",
+                isolated_dir: isoRel, tool: String(item.name ?? ""), round: item.round, ok: item.ok !== false,
+                ...(typeof item.result_chars === "number" ? { result_chars: item.result_chars } : {}) });
+            } else if (item.type === "finish") {
+              recordProcess({ type: "consult_child_finish", actor: "task_child", kind: "consult_isolated",
+                isolated_dir: isoRel, decision: item.decision, termination_reason: item.termination_reason,
+                written_files: writtenFiles.size, probes: probeCount });
+            } else if (item.type === "error") {
+              recordProcess({ type: "consult_child_error", actor: "task_child", kind: "consult_isolated",
+                isolated_dir: isoRel, termination_reason: item.termination_reason, error: String(item.error ?? "").slice(0, 200) });
             }
           },
         });
@@ -4313,6 +4373,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           seeded_files: seededFiles,
           written_files: [...writtenFiles],
           answer: session.note?.trim() || `isolated consult finished: ${session.decision}`,
+          ...childOutcome(session),
         };
         recordIncubationRound({ input_sequence: lastTaskSequence, dir: isoRel,
           seeded: [...seededFiles], wrote: [...writtenFiles] });
@@ -4381,7 +4442,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             }
           },
         });
-        answer = session.note?.trim() || `consult finished: ${session.decision}`;
+        answer = {
+          answer: session.note?.trim() || `consult finished: ${session.decision}`,
+          ...childOutcome(session),
+        };
       } else {
         const reply: any = await ctx.modelRegistry.streamSimple(ctx.model, {
           systemPrompt: slicedPrompt, messages: [{ role: "user", content: [{ type: "text", text: question }], timestamp: Date.now() }], tools: [],
@@ -4395,8 +4459,11 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       }
       unitsSinceL4L5Action = 0;
       if (!transient && name) {
-        components.recordInvocation("subagent", name, cycle, cycle, { ok: true });
-        if (role) recordBoundUse(role, true);
+        // A child session that timed out, aborted or errored returned no usable review; counting it
+        // as a successful invocation is what made a timed-out subagent look healthy.
+        components.recordInvocation("subagent", name, cycle, cycle,
+          childFailure ? { ok: false, witness: childFailure } : { ok: true });
+        if (role) recordBoundUse(role, !childFailure);
       }
       return answer;
     } catch (error) {
@@ -4814,7 +4881,9 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: signalsForWorkflow(),
                 incubations: incubationsForWorkflow(),
+                policyState: policyStateForWorkflow(),
                 handlers: {
+                  remember: rememberPolicyState,
                   step: stepOpts => inCallOrder(async turn => {
                     await turn;
                     const skills = pushUnique(plan.skills, stepOpts.skills);
@@ -5556,13 +5625,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: settledSignals ?? signalsForWorkflow(),
                 incubations: incubationsForWorkflow(),
+                policyState: policyStateForWorkflow(),
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
                   score: typeof receipt.score === "number" ? receipt.score : null,
                   summary: String(receipt.status ?? ""),
+                  // The default afterSettle branches on both of these; leaving them unset made those
+                  // branches unreachable on the live path. Three-valued like the streak above: absent
+                  // means the receipt was not comparable, which is not the same as no improvement.
+                  ...(improvement !== undefined ? { improved: improvement, noProgress: improvement === false } : {}),
                 },
                 handlers: {
+                  remember: rememberPolicyState,
                   runTool: async ({ name, args }) => {
                     const tool = components.current("tool", name);
                     if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };
@@ -6775,7 +6850,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     });
   }
   pi.registerTool({ name: "consult", label: "consult", executionMode: "sequential",
-    description: "Ask the selected model for a clean-context review, read-only verification (`readonly_verify=true`), or an isolated writable workspace (`isolated_workdir=true`, optional `seed_files=[...]`). Isolated mode writes strictly inside `./work/_isolated_*`, keeps main target files read-only, runs local `python_probe`, and returns `{isolated_dir, seeded_files, written_files, answer}`.",
+    description: "Ask the selected model for a clean-context review, read-only verification (`readonly_verify=true`), or an isolated writable workspace (`isolated_workdir=true`, optional `seed_files=[...]`). Isolated mode writes strictly inside `./work/_isolated_*`, keeps main target files read-only, runs local `python_probe`, and returns `{isolated_dir, seeded_files, written_files, answer}`. Both session modes also return `termination_reason` (explicit_finish|text_exit|round_budget|error|timeout|abort) plus `error_detail`, `partial_findings` and `next_experiment` when present.",
     parameters: Type.Object({
       name: Type.Optional(Type.String()),
       question: Type.String(),
@@ -7695,10 +7770,12 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               optional: true,
               signals: signalsForWorkflow(),
               incubations: incubationsForWorkflow(),
+              policyState: policyStateForWorkflow(),
               candidate: guardArgs,
               requestId: `beforeSubmit:${lastTaskSequence}:${toolCallId}`,
               timeoutMs: 60_000,
               handlers: {
+                remember: rememberPolicyState,
                 runTool: async ({ name, args }) => {
                   const tool = components.current("tool", name);
                   if (!eligible(tool) || !tool) return { ok: false, error: `tool unavailable: ${name}` };

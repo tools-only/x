@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import type { Json } from "./workflow_abi.ts";
 
 export type TaskBottleneck = {
   id?: string;
@@ -104,6 +105,10 @@ export type TaskState = {
   updated_at?: string;
   best?: TaskStateBest;
   last_receipt?: TaskStateLastReceipt;
+  /** Outer workflow code's own memory, written only by `ctx.remember` and stored uninterpreted. The
+   *  inner agent reaches it through `ctx.task_state()`, which reads this file directly, so it is
+   *  deliberately absent from `TaskStateView` and from every rendered block (see `tried_history`). */
+  policy_state?: Json;
   task?: TaskStateTaskLayer;
   adapt?: TaskStateAdaptLayer;
 };
@@ -121,6 +126,7 @@ export type TaskStatePatch = {
   last_receipt?: TaskStateLastReceipt;
   last_orient?: TaskOrientRecord;
   probe_result?: TaskProbeResult;
+  policy_state?: Json;
 };
 
 /** Flat projection used for rendering and the ADAPT dossier (backward compatible with the
@@ -195,10 +201,31 @@ export type TaskProposal = {
 
 export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit", "last_orient", "probe_result"] as const;
 export const ADAPT_OWNED_FIELDS = ["bottlenecks", "tried", "observations"] as const;
-export const HOST_OWNED_FIELDS = ["best", "last_receipt"] as const;
+export const HOST_OWNED_FIELDS = ["best", "last_receipt", "policy_state"] as const;
 /** Written by whichever of TASK/ADAPT is active, never by the host. The field stays physically in the
  *  adapt layer, so every reader, view and dossier projection is unchanged. */
 export const SHARED_OWNED_FIELDS = ["tried"] as const;
+
+/** UTF-8 bytes of the compact JSON. Room for counters and short notes, not for a transcript. */
+export const POLICY_STATE_MAX_BYTES = 4096;
+
+/** Structural check only; what the value means is the program's business. An oversize value is
+ *  refused rather than cut, because cut JSON no longer parses and the program would believe it
+ *  stored something it did not. */
+export function policyStateError(value: unknown): string | undefined {
+  // An object, because that is what recall() promises to hand back; letting an array or a scalar
+  // through would make that signature a lie the next entrypoint discovers.
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return "policy state must be a JSON object, as recall() returns; the previous value is kept";
+  }
+  let serialized: string | undefined;
+  try { serialized = JSON.stringify(value); } catch { /* reported below */ }
+  if (serialized === undefined) return "policy state is not JSON-serialisable; the previous value is kept";
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  return bytes > POLICY_STATE_MAX_BYTES
+    ? `policy state is ${bytes} bytes, over the ${POLICY_STATE_MAX_BYTES}-byte limit; the previous value is kept`
+    : undefined;
+}
 
 const clip = (value: unknown, limit: number): string => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -291,6 +318,7 @@ export function normalizeTaskState(raw: unknown): TaskState {
   if (best) state.best = best;
   const lastReceipt = normalizeLastReceipt(obj.last_receipt);
   if (lastReceipt) state.last_receipt = lastReceipt;
+  if (obj.policy_state !== undefined) state.policy_state = obj.policy_state as Json;
 
   const taskSrc = obj.task && typeof obj.task === "object" && !Array.isArray(obj.task) ? obj.task : obj;
   const adaptSrc = obj.adapt && typeof obj.adapt === "object" && !Array.isArray(obj.adapt) ? obj.adapt : obj;
@@ -374,6 +402,7 @@ export function normalizeTaskStatePatch(raw: Record<string, unknown>): TaskState
   if (best) patch.best = best;
   const lastReceipt = normalizeLastReceipt(raw.last_receipt);
   if (lastReceipt) patch.last_receipt = lastReceipt;
+  if (raw.policy_state !== undefined) patch.policy_state = raw.policy_state as Json;
   if (raw.last_orient && typeof raw.last_orient === "object" && !Array.isArray(raw.last_orient)) {
     const orient = raw.last_orient as Record<string, unknown>;
     if (typeof orient.decision === "string" && orient.decision.trim()) {
@@ -482,6 +511,10 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
   } else {
     if (accepted.best !== undefined) next.best = { ...(next.best ?? {}), ...accepted.best };
     if (accepted.last_receipt !== undefined) next.last_receipt = { ...accepted.last_receipt };
+    if (accepted.policy_state !== undefined) next.policy_state = accepted.policy_state;
+    // The stamps below are projected into the dossier and say who last touched the shared facts; the
+    // outer program saving its own notes is neither.
+    if (acceptedFields.every(field => field === "policy_state")) return next;
   }
   if (accepted.tried !== undefined) applyTried(accepted.tried);
   next.updated_by = actor;
