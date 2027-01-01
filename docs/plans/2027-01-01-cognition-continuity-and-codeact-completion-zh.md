@@ -403,6 +403,20 @@ P0-a / P0-b 各项都以**失败注入**验收（母案 §11 的做法）：改�
 
 **证据边界**：以上全部是 mock-model 下的功能与接线证据。**未验证**：真实模型是否会去读 `tried_history`、恢复出来的尾部是否改变它的下一步动作。按 `AGENTS.md:5`，这两项需要真实 provider 运行。
 
+### 6.5.0 C1 三条的结局（两条已修，一条由我撤回）
+
+| | 结局 |
+|---|---|
+| **C1①** `ctx.signal()` 在 afterSettle 恒假 | **已由另一会话修掉**：`5e5a564` 在 prune 前快照 `settledSignals`。其后 `81f2660` 又发现更深一层——`loopComponentName` 四个写点全在进程内、从磁盘恢复时不初始化，故凡是带着组件库跨会话的运行，**afterSettle 从来就没跑过**，连 `workflow_schedule` 证据都不写。改为记名为空时回落到真正被派发的对象，并补上 `5e5a564` 欠的红绿测试 |
+| **C1②** `unit` 字段装两种钟 | **本轮已修**，见下 |
+| **C1③** 键名冲突 | **我撤回，这不成立**。`runRole` 只以 `"digest"` 与 `"checker"` 两种钩子角色调用，而一个组件只有一个 role，故 `digest:X` 与 `checker:X` 不可能并存，按 `entry.tool` 归并不会撞。**同理，回退条目里 `role:"digest"` 也不是捏造**——活路径存进 `latestRoleOutputs` 的本就是钩子角色，同样是 `"digest"`。原 rev2 把防御性的去重循环读成了冲突证据 |
+
+**C1② 的修法**（`workflow_abi.d.ts` + `host_pi.ts` 的 `signalsForWorkflow`）：`unit` 拆成两个诚实的字段——`sequence?`（最新一次运行的**公共事件序号**，回退条目没有最新运行，故**不写**）与文档写明的 `firedAt`（**单元输入序号**，另一条序列，不可与 `sequence` 相比，也都不是 unitId）。回退条目不再捏造 `version: 0`，该字段改为可选并省略。新增 `firedThisUnit?`：`firedAt` 末元素是否等于在飞单元的输入序号——这是策略代码真正需要、而此前无法做出的比较，属**机械事实**（与 `fires` 同类），不是判断，宿主不得为它附加任何解读措辞。去重改为同类相比，且无 `sequence` 的条目永不顶掉有 `sequence` 的。
+
+**验证**：新增 `tests/kernel_signal_view_clock.test.ts`（2）+ `kernel_workflow_use_tracking`(17) + `kernel_workflow_runtime`(25) + `kernel_host_pi_codeact`(114) + `kernel_automatic_role_once`(1) + `kernel_pure_meta_primitives`(6) = **165/165**。tsc 43，与基线一致。失败注入两种（置 `undefined`；改成与 `unitId` 相比）各自转红，复原转绿。`registerTool` 仍 23，`Detector fires:` 提示行字节未动。
+
+**两点余留**：①`workflow_abi.d.ts` 的文本经 `host_serve.ts:2649/:2659` 的 `api` 字段返回，故这些文档注释会出现在**旧路线**的提示里（`host_pi.ts` 无此读取）；②`solveStep` 里回退分支罕见——探测器在每个输入前重跑，单元边界清掉的通常立刻被填回，测试是靠 6 条输出上限才够到它的。
+
 ### 6.5.1 P1 两项（SDK 侧，零提示词成本）
 
 趁 `host_pi.ts` 被另一会话占用时做的、文件完全不重叠的一批，只动 `packages/cognitive-harness/src/harness_ctx.py`。

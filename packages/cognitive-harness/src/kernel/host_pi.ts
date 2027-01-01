@@ -645,21 +645,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     const view: Record<string, SignalView> = {};
     for (const entry of latestRoleOutputs.values()) {
       const seen = view[entry.tool];
-      if (seen && seen.unit > entry.sequence) continue;
+      if (seen?.sequence !== undefined && seen.sequence > entry.sequence) continue;
       const firedUnits = detectorFires.get(entry.tool);
       // A role output already crossed a JSON boundary on its way out of the tool, so it is Json.
-      view[entry.tool] = { role: entry.role, version: entry.version, unit: entry.sequence,
+      view[entry.tool] = { role: entry.role, version: entry.version, sequence: entry.sequence,
         status: entry.status === "ok" ? "ok" : "error",
         ...(entry.output !== undefined ? { output: entry.output as Json } : {}),
         ...(entry.error ? { error: entry.error } : {}),
-        ...(firedUnits?.length ? { fires: firedUnits.length, firedAt: [...firedUnits] } : {}) };
+        ...(firedUnits?.length ? { fires: firedUnits.length, firedAt: [...firedUnits],
+          firedThisUnit: firedUnits.at(-1) === lastTaskSequence } : {}) };
     }
     // A detector that has fired before but whose latest run was cleared still has a rate worth
     // reading, so it stays visible with its history and no current output.
     for (const [tool, firedUnits] of detectorFires) {
       if (view[tool] || !firedUnits.length) continue;
-      view[tool] = { role: "digest", version: 0, unit: firedUnits.at(-1)!, status: "ok",
-        fires: firedUnits.length, firedAt: [...firedUnits] };
+      view[tool] = { role: "digest", status: "ok", fires: firedUnits.length, firedAt: [...firedUnits],
+        firedThisUnit: firedUnits.at(-1) === lastTaskSequence };
     }
     return view;
   };

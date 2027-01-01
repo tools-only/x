@@ -81,16 +81,23 @@ export type SettleOutcome = {
  */
 export type SignalView = {
   role: string;
-  version: number;
-  unit: number;
+  /** Component version of the latest run. Absent when no latest run is held. */
+  version?: number;
+  /** Public event sequence of the latest run. Absent when no latest run is held. */
+  sequence?: number;
   status: "ok" | "error";
   output?: Json;
   error?: string;
-  /** How many units this detector declared `fired: true` on, and their input sequences. Raw counts,
-   *  not a rate: whether "4 of the last 5" means a bottleneck is the program's reading, not the
-   *  host's. Counted once per unit, not once per event, so input and receipt do not double it. */
+  /** How many units this detector declared `fired: true` on. A raw count, not a rate: whether
+   *  "4 of the last 5" means a bottleneck is the program's reading, not the host's. Counted once per
+   *  unit, not once per event, so input and receipt do not double it. */
   fires?: number;
+  /** Unit input sequences of those units: the public event that opened each one. A different series
+   *  from `sequence`, which also advances on receipts, and not unit ids; do not compare them. */
   firedAt?: number[];
+  /** True when the last element of `firedAt` is the input sequence of the unit currently in flight.
+   *  Absent, like `fires` and `firedAt`, when no firing is recorded. */
+  firedThisUnit?: boolean;
 };
 
 export interface WorkflowCtx {
