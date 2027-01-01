@@ -271,7 +271,8 @@ export function createSelfEvolutionSystem(options: {
   const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
     layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
     verification: item.kind === "memory" ? item._host?.proof?.counterexample ? "counterexample" : item._host?.proof?.outcome ?? "unverified" : undefined })));
-  const buildWorkflowSnapshot = (noProgressStreak?: number, signals?: WorkflowSnapshot["signals"]): WorkflowSnapshot => {
+  const buildWorkflowSnapshot = (noProgressStreak?: number, signals?: WorkflowSnapshot["signals"],
+    incubations?: WorkflowSnapshot["incubations"]): WorkflowSnapshot => {
     const ws = projectWorldState({ log, continuity: continuity.snapshot(), store, phase: control.getControls().phase, noProgressStreak });
     const items = live();
     const refs: WorkflowComponentRef[] = items.map(item => {
@@ -299,6 +300,7 @@ export function createSelfEvolutionSystem(options: {
         prompt: items.filter(item => item.kind === "prompt" && matchesWhen(item.when, ws)).map(item => item.name),
       },
       ...(signals && Object.keys(signals).length ? { signals } : {}),
+      ...(incubations && incubations.length ? { incubations } : {}),
     };
   };
   const activate = () => {
@@ -705,13 +707,14 @@ export function createSelfEvolutionSystem(options: {
     async runWorkflow(entrypoint: "solveStep" | "beforeSubmit" | "afterSettle", opts: {
       handlers: WorkflowHandlers; outcome?: SettleOutcome; candidate?: Record<string, unknown>; noProgressStreak?: number; timeoutMs?: number;
       signal?: AbortSignal; requestId?: string; optional?: boolean; signals?: WorkflowSnapshot["signals"];
+      incubations?: WorkflowSnapshot["incubations"];
     }) {
       const active = system.activeWorkflow();
       const compiled = await compileWorkflow(active.body, 15000, opts.signal);
       if (!compiled.entrypoints[entrypoint] && (opts.optional || entrypoint === "afterSettle" || entrypoint === "beforeSubmit")) {
         return { value: { skipped: true, reason: `no ${entrypoint} entrypoint` }, ops: [], compiled, skipped: true, source: active.component };
       }
-      const snapshot = buildWorkflowSnapshot(opts.noProgressStreak, opts.signals);
+      const snapshot = buildWorkflowSnapshot(opts.noProgressStreak, opts.signals, opts.incubations);
       const res = await executeWorkflow({
         compiled,
         entrypoint,

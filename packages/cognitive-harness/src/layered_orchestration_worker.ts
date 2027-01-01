@@ -443,6 +443,7 @@ const ctx={
   matched:(kind)=>parse(serialize((__snapshot.matched&&__snapshot.matched[kind])||[])),
   signals:()=>parse(serialize(__snapshot.signals||{})),
   signal:(name)=>{const s=(__snapshot.signals||{})[name];return Boolean(s&&s.status==="ok"&&s.output&&s.output.fired===true);},
+  incubations:()=>parse(serialize(__snapshot.incubations||[])),
   step:(opts)=>__callRpc("step",opts||{}),
   runTool:(name,args)=>__callRpc("runTool",{name,args:args===undefined?{}:args}),
   runAgent:(name,opts)=>__callRpc("runAgent",{name,...(opts||{})}),

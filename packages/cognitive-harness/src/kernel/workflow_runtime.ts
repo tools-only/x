@@ -5,7 +5,7 @@ import { policyWorker } from "../layered_orchestration_worker_client.ts";
 import type { DryRunReport } from "./dry_run_verifier.ts";
 import type { PublishCandidate } from "./evolution_gate.ts";
 import type { WorldStateSnapshot } from "./world_state.ts";
-import type { AgentOptions, EvolveOptions, SettleOutcome, SignalView, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
+import type { AgentOptions, EvolveOptions, IncubationRound, SettleOutcome, SignalView, StepOptions, WorkflowComponentRef } from "./workflow_abi.ts";
 
 const WORKFLOW_CONFIG_START = "// __WORKFLOW_CONFIG_START__";
 /** Default decision-point method text; WORKFLOW_CONFIG.planMethod overrides it with a one-key patch. */
@@ -73,6 +73,9 @@ export type WorkflowSnapshot = {
   /** Latest detector run per tool name. Travels in the snapshot rather than over RPC, so reading a
    *  signal costs neither an op from the budget nor a round trip. */
   signals?: Record<string, SignalView>;
+  /** Completed isolated consult rounds, newest last. Travels in the snapshot for the same reason
+   *  signals does: reading it costs neither an op nor a round trip. */
+  incubations?: IncubationRound[];
 };
 
 export type RpcHandlerResult = { ok: boolean; value?: unknown; error?: string };

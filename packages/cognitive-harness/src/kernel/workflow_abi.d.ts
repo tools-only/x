@@ -100,6 +100,20 @@ export type SignalView = {
   firedThisUnit?: boolean;
 };
 
+/**
+ * One completed isolated consult round: where it ran and which files it seeded and wrote. Quantities
+ * only — the host records that the round happened and says nothing about whether another one is
+ * worth running, which is the program's reading to make.
+ */
+export type IncubationRound = {
+  /** Input sequence of the unit the round ran on; the same clock as SignalView.firedAt. */
+  input_sequence: number;
+  /** Workspace-relative isolated directory, which stays on disk and can be seeded from again. */
+  dir: string;
+  seeded: string[];
+  wrote: string[];
+};
+
 export interface WorkflowCtx {
   state(): WorldStateSnapshot;
   components(kind?: ComponentKind, filter?: { role?: string; readonly?: boolean }): WorkflowComponentRef[];
@@ -110,6 +124,9 @@ export interface WorkflowCtx {
    *  A detector that never sets `fired` is still readable through signals(); it simply never
    *  makes this return true, so the host is matching a declared flag rather than guessing. */
   signal(name: string): boolean;
+  /** The isolated consult rounds this run has completed, newest last, most recent 8. Empty when
+   *  there have been none. Read from the snapshot, so it costs no op. */
+  incubations(): IncubationRound[];
   /** In the Pi host solveStep this stages material for the next TASK prompt without calling the model, and the value is
    *  { staged, skills, prompts, memories, instruction?, feedback? }, the last two as { offered_chars, accepted_chars }. */
   step(options?: StepOptions): Promise<RpcResult>;

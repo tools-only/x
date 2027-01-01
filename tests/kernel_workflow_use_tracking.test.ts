@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -834,4 +834,73 @@ test("a timed-out workflow aborts the inner agent turn it was still waiting on",
     "the workflow must have run and been ended by its lifecycle timer, not refused before the model call");
   assert.ok(seen, "the inner agent turn must receive the workflow's lifecycle signal, not undefined");
   assert.equal(seen!.aborted, true, "the lifecycle timer must abort the inner turn the workflow was waiting on");
+});
+
+test("a later unit reads back the isolated round an earlier unit incubated", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-incubations-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, hooks, commands } = makeHost({ root,
+    workspacePolicy: { workspaceRoot: ws, enableWorkTool: false, enablePythonTool: false },
+    consultPolicy: { allowTransient: true, enableIsolatedWorkdir: true, maxIsolatedRounds: 4 },
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 10 } });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false }, "c1");
+  await publishWorkflow(commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const past = ctx.incubations();",
+    "  if (past.length === 0) {",
+    "    await ctx.runAgent('inc_agent', { question: 'draft a variant', isolatedWorkdir: true });",
+    "  }",
+    "  await ctx.step({ instruction: 'incubate' });",
+    "  await ctx.evolve({ trigger: JSON.stringify(past.map(r =>",
+    "    ({ seq: r.input_sequence, dir: r.dir, seeded: r.seeded, wrote: r.wrote }))) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [
+    { op: "define", kind: "subagent", name: "inc_agent", summary: "drafts a variant", body: "Draft one variant." },
+  ]);
+
+  let round = 0;
+  const consultCtx = {
+    model: { id: "mock-model", provider: "mock" },
+    thinkingLevel: "off",
+    modelRegistry: {
+      streamSimple: () => ({
+        result: async () => ++round === 1
+          ? { role: "assistant", stopReason: "toolUse", usage: {},
+            content: [{ type: "toolCall", id: "w1", name: "write_isolated_file",
+              arguments: { path: "variant.py", content: "print(1)\n" } }] }
+          : { role: "assistant", stopReason: "stop", usage: {}, content: [{ type: "text", text: "drafted" }] },
+      }),
+    },
+  };
+  // consultContext only exists once a TASK turn has started; without it runAgent refuses.
+  await hooks.get("before_agent_start")({ systemPrompt: "BASE" }, consultCtx);
+
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 3, type: "input", task: { prompt: "opt", iteration: 2 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("3");
+  const actionId = await submitAction(tools, "c3");
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 4, type: "receipt", receipt: {
+    action_id: actionId, status: "executed", valid: true, episode_complete: true, iteration: 2,
+  } }) + "\n");
+  await commands.get("_cognitive_sync").handler("4");
+
+  // The round really ran: the inner turn's file is on disk under the directory that is reported.
+  assert.ok(existsSync(join(ws, "work", "_isolated_2_1", "variant.py")), "the inner turn must have written a file");
+  const recorded = processEvents(root).filter(event => event.type === "incubation_round");
+  assert.equal(recorded.length, 1);
+  assert.deepEqual([recorded[0]!.input_sequence, recorded[0]!.dir, recorded[0]!.seeded, recorded[0]!.wrote],
+    [3, "work/_isolated_2_1", [], ["work/_isolated_2_1/variant.py"]]);
+
+  appendFileSync(join(root, "public-events.jsonl"), JSON.stringify({ sequence: 5, type: "input", task: { prompt: "opt", iteration: 3 } }) + "\n");
+  await commands.get("_cognitive_sync").handler("5");
+  const triggers = processEvents(root).filter(event => event.type === "workflow_evolve_request")
+    .map(event => JSON.parse(event.trigger));
+  // input_sequence is the firedAt clock, which is why it is 3 while the directory name carries the
+  // sequence synced when the round started; the unit that incubated is still identifiable.
+  assert.deepEqual(triggers.at(-1), [{
+    seq: 3, dir: "work/_isolated_2_1", seeded: [], wrote: ["work/_isolated_2_1/variant.py"],
+  }]);
+  assert.deepEqual(triggers.at(-2), [], "the unit that dispatched the round saw no earlier one");
 });

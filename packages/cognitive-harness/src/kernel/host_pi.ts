@@ -26,7 +26,7 @@ import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView, type Policy } from "../layered_orchestration_contract.ts";
 import { renderWorldState } from "./world_state.ts";
-import type { Json, SignalView } from "./workflow_abi.ts";
+import type { IncubationRound, Json, SignalView } from "./workflow_abi.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { VALID_FACT_KINDS, type FactKind } from "../fact_ledger.ts";
@@ -667,6 +667,19 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return view;
   };
+  /** Isolated consult rounds this run has completed, oldest first. A workflow entrypoint is called
+   *  fresh each unit, so without this it cannot tell that a line of work is already under way in a
+   *  directory it could seed from. Quantities only: no counter of rounds since the last submission,
+   *  no quota, nothing that judges whether incubating longer is a good idea. */
+  const incubationRounds: IncubationRound[] = [];
+  const MAX_INCUBATION_ROUNDS = 8;
+  const recordIncubationRound = (round: IncubationRound) => {
+    incubationRounds.push(round);
+    if (incubationRounds.length > MAX_INCUBATION_ROUNDS) incubationRounds.splice(0, incubationRounds.length - MAX_INCUBATION_ROUNDS);
+    recordProcess({ type: "incubation_round", ...round });
+  };
+  const incubationsForWorkflow = (): IncubationRound[] => incubationRounds.map(round => ({ ...round,
+    seeded: [...round.seeded], wrote: [...round.wrote] }));
   /** Raw quantities handed to every role run, so a detector can express a predicate over the run
    *  rather than only the current unit. Not the dossier's objective_facts (host_pi_compact_dossier):
    *  that one is richer and only built at an ADAPT boundary. Counts only — reading them is the
@@ -4283,6 +4296,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           written_files: [...writtenFiles],
           answer: session.note?.trim() || `isolated consult finished: ${session.decision}`,
         };
+        recordIncubationRound({ input_sequence: lastTaskSequence, dir: isoRel,
+          seeded: [...seededFiles], wrote: [...writtenFiles] });
       } else if (verifyEnabled) {
         const probeDir = resolve(root, "consult_probes");
         mkdirSync(probeDir, { recursive: true });
@@ -4780,6 +4795,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 noProgressStreak,
                 timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: signalsForWorkflow(),
+                incubations: incubationsForWorkflow(),
                 handlers: {
                   step: stepOpts => inCallOrder(async turn => {
                     await turn;
@@ -5521,6 +5537,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               const wfRes = await system.runWorkflow("afterSettle", {
                 timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: settledSignals ?? signalsForWorkflow(),
+                incubations: incubationsForWorkflow(),
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
@@ -7659,6 +7676,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             const wfBefore = await system.runWorkflow("beforeSubmit", {
               optional: true,
               signals: signalsForWorkflow(),
+              incubations: incubationsForWorkflow(),
               candidate: guardArgs,
               requestId: `beforeSubmit:${lastTaskSequence}:${toolCallId}`,
               timeoutMs: 60_000,
