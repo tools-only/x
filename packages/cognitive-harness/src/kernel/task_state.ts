@@ -69,6 +69,11 @@ export type TaskStateAdaptLayer = {
   bottlenecks?: TaskBottleneck[];
   bottleneck_history?: TaskClaimHistoryEntry[];
   tried?: TaskTried[];
+  /** Strategies displaced by a later `tried` overwrite, with their outcome — the record of what did
+   *  not work. Reached on demand through `ctx.task_state()`, which reads this file directly, so it
+   *  is deliberately absent from `TaskStateView`: the ADAPT dossier spreads that view verbatim and
+   *  would spend its budget on a history nobody asked for. */
+  tried_history?: TaskClaimHistoryEntry[];
   observations?: string[];
   updated_at?: string;
 };
@@ -191,6 +196,9 @@ export type TaskProposal = {
 export const TASK_OWNED_FIELDS = ["hypothesis", "next_step", "working_set", "active_proposal", "stale_after_unit", "last_orient", "probe_result"] as const;
 export const ADAPT_OWNED_FIELDS = ["bottlenecks", "tried", "observations"] as const;
 export const HOST_OWNED_FIELDS = ["best", "last_receipt"] as const;
+/** Written by whichever of TASK/ADAPT is active, never by the host. The field stays physically in the
+ *  adapt layer, so every reader, view and dossier projection is unchanged. */
+export const SHARED_OWNED_FIELDS = ["tried"] as const;
 
 const clip = (value: unknown, limit: number): string => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -325,6 +333,8 @@ export function normalizeTaskState(raw: unknown): TaskState {
   if (bottleneckHistory.length) adapt.bottleneck_history = bottleneckHistory;
   const tried = normalizeTried(adaptSrc.tried);
   if (Array.isArray(adaptSrc.tried)) adapt.tried = tried;
+  const triedHistory = normalizeClaimHistory(adaptSrc.tried_history);
+  if (triedHistory.length) adapt.tried_history = triedHistory;
   const observations = stringList(adaptSrc.observations, 6, 180);
   if (Array.isArray(adaptSrc.observations)) adapt.observations = observations;
   if (typeof adaptSrc.updated_at === "string" && obj.adapt) adapt.updated_at = adaptSrc.updated_at;
@@ -386,8 +396,8 @@ export function filterTaskStatePatch(
   actor: TaskStateActor,
 ): { accepted: TaskStatePatch; acceptedFields: string[]; ignoredFields: string[] } {
   const allowed: readonly string[] = actor === "task"
-    ? TASK_OWNED_FIELDS
-    : actor === "adapt" ? ADAPT_OWNED_FIELDS : HOST_OWNED_FIELDS;
+    ? [...TASK_OWNED_FIELDS, ...SHARED_OWNED_FIELDS]
+    : actor === "adapt" ? [...ADAPT_OWNED_FIELDS, ...SHARED_OWNED_FIELDS] : HOST_OWNED_FIELDS;
   const accepted: TaskStatePatch = {};
   const acceptedFields: string[] = [];
   const ignoredFields: string[] = [];
@@ -416,6 +426,24 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
     [...(list ?? []), entry].slice(-6);
   const now = new Date().toISOString();
   const atUnit = typeof unit === "number" && unit > 0 ? { unit } : {};
+  /** `tried` is shared: TASK and ADAPT both write it, and it lands in the adapt layer either way. */
+  const applyTried = (entries: TaskTried[]) => {
+    const adapt: TaskStateAdaptLayer = { ...(next.adapt ?? {}) };
+    const same = (left: TaskTried, right: TaskTried) =>
+      left.outcome && right.outcome
+        ? left.strategy === right.strategy && left.outcome === right.outcome
+        : left.strategy === right.strategy;
+    for (const prior of adapt.tried ?? []) {
+      if (entries.some(item => same(prior, item))) continue;
+      adapt.tried_history = pushHistory(adapt.tried_history, {
+        text: prior.outcome ? `${prior.strategy} -> ${prior.outcome}` : prior.strategy,
+        status: "superseded", ...atUnit, at: now,
+      });
+    }
+    adapt.tried = entries;
+    adapt.updated_at = now;
+    next.adapt = adapt;
+  };
   if (actor === "task") {
     const task: TaskStateTaskLayer = { ...(next.task ?? {}) };
     if (accepted.hypothesis !== undefined) {
@@ -448,7 +476,6 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
       }
       adapt.bottlenecks = accepted.bottlenecks;
     }
-    if (accepted.tried !== undefined) adapt.tried = accepted.tried;
     if (accepted.observations !== undefined) adapt.observations = accepted.observations;
     adapt.updated_at = now;
     next.adapt = adapt;
@@ -456,6 +483,7 @@ export function mergeTaskState(current: TaskState, patch: TaskStatePatch, actor:
     if (accepted.best !== undefined) next.best = { ...(next.best ?? {}), ...accepted.best };
     if (accepted.last_receipt !== undefined) next.last_receipt = { ...accepted.last_receipt };
   }
+  if (accepted.tried !== undefined) applyTried(accepted.tried);
   next.updated_by = actor;
   next.updated_at = now;
   if (typeof unit === "number" && unit > 0) next.unit = unit;
@@ -665,10 +693,33 @@ const renderProposalLine = (
   return parts.join("; ");
 };
 
+// `tried_history` is deliberately absent: its call point is the on-demand SDK read `ctx.task_state()`,
+// which reads the raw state file, so the agent can reach it the moment it is written without spending
+// any of this block's char budget (AGENTS.md "no dangling artifacts").
 const claimHistoryEntries = (view: TaskStateView) => [
   ...(view.hypothesis_history ?? []).map(item => ({ kind: "hypothesis", ...item })),
   ...(view.bottleneck_history ?? []).map(item => ({ kind: "bottleneck", ...item })),
 ];
+
+/** Fit the block prefix into `budget`, keeping its strict line order, and state the cut as a fact.
+ *  The count is resolved by iteration because the notice itself consumes budget. */
+const fitTaskStatePrefix = (text: string, budget: number): string => {
+  if (!text) return "";
+  if (text.length <= budget) return text;
+  const noticeFor = (omitted: number) => `block trimmed: ${omitted} chars of the earlier sections omitted`;
+  let omitted = text.length;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const notice = noticeFor(omitted);
+    if (notice.length > budget) return "";
+    const room = budget - notice.length - 1;
+    const kept = room > 0 ? text.slice(0, room) : "";
+    const nextOmitted = text.length - kept.length;
+    if (nextOmitted === omitted) return kept ? `${kept}\n${notice}` : notice;
+    omitted = nextOmitted;
+  }
+  const notice = noticeFor(omitted);
+  return notice.length <= budget ? notice : "";
+};
 
 /** One bounded TASK-side projection: facts/signals, TASK commitment, ADAPT bottlenecks,
  *  active experiment, proposals and recent experiment outcomes. */
@@ -685,7 +736,10 @@ export function renderSharedTaskStateBlock(
     charLimit?: number;
   } = {},
 ): string {
+  // `lines` is the prefix (state the agent reads); `tail` is what asks the agent to act and must
+  // survive the char limit intact — the prefix is trimmed for it, never the other way round.
   const lines: string[] = [];
+  const tail: string[] = [];
   const view = taskStateView(state, opts.resolveBasis ? { resolveBasis: opts.resolveBasis } : {});
   const facts = opts.signalSummary ? signalFacts(opts.signalSummary) : [];
   const active = activeProposals(proposals);
@@ -697,7 +751,7 @@ export function renderSharedTaskStateBlock(
     || (opts.experimentOutcomeLines?.length ?? 0) > 0 || facts.length > 0;
   if (!hasContent) return "";
   lines.push("[Shared Task State]");
-  lines.push("owners: TASK owns hypothesis/next_step/working_set/active_proposal (update_task_state); ADAPT owns bottlenecks/observations/tried (update_task_state during ADAPT); host owns best/last_receipt facts from official receipts. ADAPT proposes, TASK decides with respond_proposal.");
+  lines.push("owners: TASK owns hypothesis/next_step/working_set/active_proposal (update_task_state); ADAPT owns bottlenecks/observations (update_task_state during ADAPT); tried is written by whichever of TASK/ADAPT is active; host owns best/last_receipt facts from official receipts. ADAPT proposes, TASK decides with respond_proposal.");
   if (facts.length) lines.push(`facts: ${facts.join("; ")}`.slice(0, 900));
   const taskParts: string[] = [];
   if (view.hypothesis) taskParts.push(`hypothesis: ${clip(view.hypothesis, 200)}`);
@@ -736,30 +790,36 @@ export function renderSharedTaskStateBlock(
   if (opts.activeExperiment) {
     const exp = opts.activeExperiment;
     const attempt = (typeof exp.age === "number" ? exp.age : 0) + 1;
-    lines.push(`active_experiment: ${exp.id} (proposal ${exp.proposal_id ?? "?"}, attempt ${attempt}/${exp.ttl ?? "?"}): hypothesis: ${clip(exp.hypothesis, 140)}; test: ${clip(exp.test, 160)}; expected: ${clip(exp.expected, 120)}${exp.falsifier ? `; falsifier: ${clip(exp.falsifier, 100)}` : ""}`);
-    lines.push("the next submission is linked to this accepted experiment; only its settled receipt evaluates the proposal");
+    tail.push(`active_experiment: ${exp.id} (proposal ${exp.proposal_id ?? "?"}, attempt ${attempt}/${exp.ttl ?? "?"}): hypothesis: ${clip(exp.hypothesis, 140)}; test: ${clip(exp.test, 160)}; expected: ${clip(exp.expected, 120)}${exp.falsifier ? `; falsifier: ${clip(exp.falsifier, 100)}` : ""}`);
+    tail.push("the next submission is linked to this accepted experiment; only its settled receipt evaluates the proposal");
   }
   for (const proposal of active) {
-    lines.push(renderProposalLine(proposal, opts));
+    tail.push(renderProposalLine(proposal, opts));
     if (proposal.status === "proposed" || proposal.status === "deferred") {
-      lines.push(`respond with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...)`);
+      tail.push(`respond with respond_proposal(id="${proposal.id}", decision="accept"|"reject"|"defer", reason=...)`);
     }
   }
   for (const proposal of recentlySettled) {
-    lines.push(renderProposalLine(proposal, opts));
+    tail.push(renderProposalLine(proposal, opts));
   }
   if (opts.experimentOutcomeLines?.length) {
-    lines.push("recent_experiments:");
-    for (const line of opts.experimentOutcomeLines) lines.push(line);
+    tail.push("recent_experiments:");
+    for (const line of opts.experimentOutcomeLines) tail.push(line);
   }
   const taskUnit = view.task_unit ?? view.unit;
   if (typeof view.stale_after_unit === "number" && typeof taskUnit === "number"
     && opts.currentUnit !== undefined && opts.currentUnit - taskUnit >= view.stale_after_unit) {
-    lines.push(`state stale: TASK state last updated at unit ${taskUnit}; review/update before continuing`);
+    tail.push(`state stale: TASK state last updated at unit ${taskUnit}; review/update before continuing`);
   }
-  const text = lines.join("\n");
   const limit = opts.charLimit ?? 1800;
-  return text.length <= limit ? text : `${text.slice(0, Math.max(0, limit - 3))}...`;
+  const prefixText = lines.join("\n");
+  const tailText = tail.join("\n");
+  const whole = prefixText && tailText ? `${prefixText}\n${tailText}` : prefixText || tailText;
+  if (whole.length <= limit) return whole;
+  if (!tailText) return fitTaskStatePrefix(prefixText, limit);
+  const fittedPrefix = fitTaskStatePrefix(prefixText, limit - tailText.length - 1);
+  if (fittedPrefix) return `${fittedPrefix}\n${tailText}`;
+  return tailText.length <= limit ? tailText : `${tailText.slice(0, Math.max(0, limit - 3))}...`;
 }
 
 /** Backward-compatible wrapper for callers of the old single-block renderer. */

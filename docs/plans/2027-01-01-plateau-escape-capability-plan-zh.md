@@ -17,6 +17,8 @@
 | rev4 | 推翻 rev3 两个过强断言；新增 proxy 不得挂 `preflight`、C-0 无法靠取消跳过修复、H1–H4 |
 | rev5 | 转向机制层：探测器机制；取消付费运行 |
 | **rev6** | **推翻 rev5 两处**：①`when` 只驱动散文，探测器必须接**外层代码**而非 `when`（否则兜回散文提醒）；②真实轨迹确实存在（`/d/layered-harness/runs`，170 个）。**把「接线 + 孵化」从 P1 提进 P0**；恢复最终一次极小真跑作为验收 |
+| **rev7** | **D1 已于 `badba36` 完成**。下级切片 [任务认知一致性与 CodeAct 外层的补齐方案](2027-01-01-cognition-continuity-and-codeact-completion-zh.md) **推翻本案三处前提**（更正 19–21）：①活路径压缩已关闭 → 「抗压缩」撤销立项；②`refuted_directions` 是两个同名物，B 项修错对象 → 降 P2；③E-5 改为提示词+护栏项。该切片另提出本案未列的两项最高性价比改动（A1/A2） |
+| **rev7.1** | 对齐 `d09f33a`：**D4 亦已完成**。切片 rev2 **自我收窄一处**——D4 的回退分支让触发率熬过了单元边界清理，故「探测器在 afterSettle 不可见」应收窄为「`output` 丢失 ⇒ `ctx.signal()` 恒假」。新增 §A6 尾切保护（**该隐患今天已存在，非 A1/A2 引入**）。**§3.4「不新增宿主侧自动唤醒」维持不变**：唤醒源的剩余缺口（跨轮清理与策略归因）列为切片 §4.5 待裁决，倾向由 Agent 发布的编排代码调 `ctx.evolve()`，不动宿主默认值 |
 
 ---
 
@@ -88,7 +90,9 @@ def search_converges_early(args):
 
 词汇表性质由此改变：从**宿主定义的 6 个数值计数器**（`no_progress`、`invalid_streak`…）变为 **Agent 用 Python 写的任意谓词**。宿主只负责跑它、记它、计数它——不定义语义、不做判断。
 
-**附带解决任务认知**：探测器**不受上下文压缩影响**。散文证伪记录会被裁到 80 字；探测器只要条件再现就再触发。认知从「模型必须记住的东西」变成「宿主替它跑的代码」。
+**附带解决任务认知**：认知从「模型必须记住的东西」变成「宿主替它跑的代码」——条件再现就再触发，不依赖模型记性，也不依赖任何一份记录被完整送达。
+
+> 原文此处用「不受上下文压缩影响」作论据，**该论据已作废**（更正 19：活路径压缩是关闭的）。论点不变，理由改为「认知被编译成可执行代码」，与压缩开关无关。
 
 ### 2.2 消费端必须是外层代码，不是 `when`
 
@@ -273,12 +277,13 @@ ADAPT 禁 `write`/`edit`/`bash`/`codemode`/jobs（`:1000`），整轮 120s，**�
 | 项 | 内容 | 依赖 |
 |---|---|---|
 | **T** | 轨迹分析：用 `/d/layered-harness/runs` 的真实轨迹摸清「以前为什么卡死」与「探测器需要哪些量」，产出 D2 的清单 | — |
-| **D1** | `ctx.signals()` / `ctx.signal()` 进 WorkflowCtx ABI，读 `latestRoleOutputs`（**不经 `when`**） | — |
+| **D1** | ~~`ctx.signals()` / `ctx.signal()` 进 WorkflowCtx ABI，读 `latestRoleOutputs`（**不经 `when`**）~~ **已完成（`badba36`）**。三个口径坑待收口，见切片 §3.4 / C1 | — |
 | **D2** | 观察面加宽——只给量，不给标签 | T |
 | **D3** | **孵化空间**：非最优父代分叉 + 连续 N 轮不交公测的配额（任务搜索层） | — |
-| **D4** | **触发计数 + 回报给 Agent**（§2.6 第 4、5 条）。**从 P1 提进 P0**：没有它，反馈看不见，且 §3.4 的 ADAPT 唤醒路径没有依据 | 需从 tesla 移植 `friction_counts.ts` |
+| **D4** | ~~**触发计数 + 回报给 Agent**（§2.6 第 4、5 条）。**从 P1 提进 P0**~~ **已完成（`d09f33a`）**：按单元（非按事件）计次 + 输入序号，经独立提示行回报，刻意熬过单元边界清理。**未从 tesla 移植 `friction_counts.ts`**，是另写的 `detectorFires` | — |
 | **S1** | E-0 超时对齐 + E-1..E-4 + 假模型验收 | — |
-| **B** | 解开 `refuted_directions` 2×80 截断（`host_pi_compact_dossier.ts:1021-1022`） | — |
+| ~~**B**~~ | ~~解开 `refuted_directions` 2×80 截断（`host_pi_compact_dossier.ts:1021-1022`）~~ **降 P2：修错对象，见更正 20** | — |
+| **A1/A2** | 切片新增、判为最高性价比：`tried`/`observations` 补 history；`tried` 移进 `TASK_OWNED_FIELDS`（ADAPT 默认不被唤醒，唯一在场者是 TASK）。见切片 §2.2、§4 | — |
 | **M（薄）** | 只两件：①SDK/组件调用轻量日志；②隔离候选 hash ↔ 正式提交 hash 关联 | — |
 
 **P0 的验收不是逐项通过，而是一条电线打通**：假模型下，探测器触发 → 计数可见 → 外层代码读到信号 → 派隔离候选 → 代理预筛 → 择优交付 → 触发率变化可读，整条链在测试里跑通。
@@ -373,6 +378,10 @@ G 轨、σ 标定、强开默认工作流。
 | 16 | **「真实轨迹不在仓库」** | **错。`/d/layered-harness/runs` 有 170 个，含 `glm-5.3-flash`/`deepseek-v4.1-flash` 真实运行** |
 | 17 | **P0 只修报警器与小黑屋** | **两者之间没有电线，孵化空间在 P1 → 打不出突破。已把 D1 消费端与 D3 孵化提进 P0** |
 | 18 | **查出「进化触发多层关闭」却没排如何唤醒** | **§3.4 补：pure_meta 默认 `onEvents: []` 且非 periodic，宿主永不自动唤醒——这是定义而非 bug。`request_evolution` 可用（两分支均未设 `lockPeriodic`），故缺的是让 Agent 知道该叫。触发计数（D4）因此必须在 P0** |
+| 19 | **把「跨轮压缩后认知连续性」当作待封口的缺口** | **活路径压缩是关闭的**：`pi_algorithm.py:2485` 写 `{"compaction": {"enabled": False}}`，`host_pi.ts` 不 import `semantic_compaction.ts`（`anchors()` 唯一消费者挂在旧路线 `host_serve.ts`）。认知靠每轮从 `task-state.json` 重建状态块，故要补的是**那份记录本身的覆盖语义与尾切**，不是抗压缩锚点。见切片 §1.1、§2.2 |
+| 20 | **P0 的 B 项「解开 `refuted_directions` 2×80 截断」** | **同名两义，修错了对象**。被 `host_pi_compact_dossier.ts:1021-1023` 砍的是 FactLedger 派生的那个（`kind==="refuted"` 的事实），且只在整份 dossier 超预算时触发；Agent 自己经 `ctx.log_experiment` 写的那份**本就是结构化对象**（`experiment_ledger.ts:100`），走另一条路。**B 项降 P2**；真问题是 TS/Python 两侧键名不一致 + 与官方账本无 id 关联。见切片 §1.2 |
+| 21 | **E-5「隔离工位只有 Python，C++/系统优化类任务直接哑火」** | **归类错了**。`python_probe` 是裸 `spawn(python, ["-"])`（`host_pi.ts:78-79`），不带 `-I`、继承 `process.env`，从中 `subprocess` 调编译器可达。故 E-5 不是工程工位项，而是**提示词 + 产物/超时护栏项**，优先级下调。见切片 §1.3 |
+| 22 | **（本轮实现中发现，随即自我更正）把 `loopComponentName` 当成「第二道门」** | afterSettle 与 `workflow_schedule` 共用门 `orchestration && isWorkflowSource(...)`，`orchestration` 源自 `loopComponentName`（`:5296`）。三次搭夹具都没能让它有值，我据此一度判为 C-0 之外的第二道门——**这是过度推断**。`:6479`/`:6482` 表明任何 orchestration 发布（未退役）都会设它，无额外条件，故真实路径大概率正常，问题出在我的夹具且未定位。**仍然成立的事实**：`5e5a564`（afterSettle 取 prune 前快照）因此没有测试覆盖，提交信息已写明 |
 
 ---
 
