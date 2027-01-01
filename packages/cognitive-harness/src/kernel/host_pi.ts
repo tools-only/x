@@ -663,6 +663,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return view;
   };
+  /** Detector view captured at settlement, before the prune that the next unit's prompt relies on. */
+  let settledSignals: Record<string, SignalView> | undefined;
   const MAX_ROLE_OUTPUTS = 6;
   const ROLE_OUTPUT_CHARS = 500;
   const ROLE_OUTPUTS_TOTAL_CHARS = 1200;
@@ -5274,6 +5276,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           cycle + 1,
           options.scopeTransitionMode === "same_scope_local_only" ? { sameScopeLocalOnly: true } : undefined,
         );
+        // afterSettle runs later in this same sync, and the prune below would otherwise hand it a view
+        // with this unit's detectors already removed — the one moment it most needs them. Captured
+        // here rather than moving the prune, which the next unit's prompt depends on.
+        settledSignals = signalsForWorkflow();
         // The checker runs at submit, so the next unit's prompt is the first that can show its verdict.
         for (const [key, entry] of latestRoleOutputs) if (entry.role !== "checker") latestRoleOutputs.delete(key);
         if (loopComponentName && components.current("orchestration", loopComponentName)?.status === "dormant") {
@@ -5475,7 +5481,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } else try {
               let wfEvolve = false;
               const wfRes = await system.runWorkflow("afterSettle", {
-                signals: signalsForWorkflow(),
+                signals: settledSignals ?? signalsForWorkflow(),
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
