@@ -73,10 +73,31 @@ export type SettleOutcome = {
   summary?: string;
 };
 
+/**
+ * One agent-authored detector's latest run. A detector is an ordinary sensor/digest tool: the host
+ * runs it on every event and keeps the last result per tool. Exposing it here is what lets outer
+ * policy code branch on the agent's own predicate instead of the six numeric counters the `when`
+ * clause offers — and `when` only gates skill/prompt prose injection, never executable work.
+ */
+export type SignalView = {
+  role: string;
+  version: number;
+  unit: number;
+  status: "ok" | "error";
+  output?: Json;
+  error?: string;
+};
+
 export interface WorkflowCtx {
   state(): WorldStateSnapshot;
   components(kind?: ComponentKind, filter?: { role?: string; readonly?: boolean }): WorkflowComponentRef[];
   matched(kind: "skill" | "prompt"): string[];
+  /** Every detector's latest run, keyed by tool name. Read from the snapshot, so it costs no op. */
+  signals(): Record<string, SignalView>;
+  /** Convenience over signals(): true only when the detector ran cleanly and set `fired: true`.
+   *  A detector that never sets `fired` is still readable through signals(); it simply never
+   *  makes this return true, so the host is matching a declared flag rather than guessing. */
+  signal(name: string): boolean;
   /** In the Pi host solveStep this stages material for the next TASK prompt without calling the model, and the value is
    *  { staged, skills, prompts, memories, instruction?, feedback? }, the last two as { offered_chars, accepted_chars }. */
   step(options?: StepOptions): Promise<RpcResult>;

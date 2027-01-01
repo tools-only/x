@@ -26,6 +26,7 @@ import { compilePolicy } from "../layered_orchestration_compiler.ts";
 import { evaluateDomainPolicy, isExecutablePolicy } from "../domain_policy.ts";
 import { POLICY_FORMAT, WORKFLOW_FORMAT, TOOL_ROLES, isSensorRole, isInvariantRole, isWorkflowSource, type EffectivePolicy, type ExactRef, type LoopView, type Policy } from "../layered_orchestration_contract.ts";
 import { renderWorldState } from "./world_state.ts";
+import type { Json, SignalView } from "./workflow_abi.ts";
 import { dryRunPolicyCandidate } from "./dry_run_verifier.ts";
 import { EpisodeStore } from "../episodic_store.ts";
 import { VALID_FACT_KINDS, type FactKind } from "../fact_ledger.ts";
@@ -619,6 +620,22 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   // digest produced on the receipt, and several observers overwrote one another inside one run, so an
   // automatically mounted observer could do its work and still deliver nothing to the next prompt.
   const latestRoleOutputs = new Map<string, RoleOutput>();
+  /** Detector view handed to outer policy code. The host already runs these every event and keeps the
+   *  last result; until now nothing read it, so an agent-authored predicate could not steer anything.
+   *  Keyed by tool name rather than `role:tool` because the workflow names the detector, not its role. */
+  const signalsForWorkflow = (): Record<string, SignalView> => {
+    const view: Record<string, SignalView> = {};
+    for (const entry of latestRoleOutputs.values()) {
+      const seen = view[entry.tool];
+      if (seen && seen.unit > entry.sequence) continue;
+      // A role output already crossed a JSON boundary on its way out of the tool, so it is Json.
+      view[entry.tool] = { role: entry.role, version: entry.version, unit: entry.sequence,
+        status: entry.status === "ok" ? "ok" : "error",
+        ...(entry.output !== undefined ? { output: entry.output as Json } : {}),
+        ...(entry.error ? { error: entry.error } : {}) };
+    }
+    return view;
+  };
   const MAX_ROLE_OUTPUTS = 6;
   const ROLE_OUTPUT_CHARS = 500;
   const ROLE_OUTPUTS_TOTAL_CHARS = 1200;
@@ -4696,6 +4713,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 optional: true,
                 noProgressStreak,
                 timeoutMs: 30_000,
+                signals: signalsForWorkflow(),
                 handlers: {
                   step: stepOpts => inCallOrder(async turn => {
                     await turn;
@@ -5424,6 +5442,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
             } else try {
               let wfEvolve = false;
               const wfRes = await system.runWorkflow("afterSettle", {
+                signals: signalsForWorkflow(),
                 outcome: {
                   unitId: system.continuity.snapshot().unitId,
                   valid: !failed && !contradicted,
@@ -7553,6 +7572,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           try {
             const wfBefore = await system.runWorkflow("beforeSubmit", {
               optional: true,
+              signals: signalsForWorkflow(),
               candidate: guardArgs,
               requestId: `beforeSubmit:${lastTaskSequence}:${toolCallId}`,
               timeoutMs: 60_000,

@@ -607,6 +607,41 @@ test("step reports what reached the plan instead of always claiming success", as
   assert.equal(events.find(event => event.type === "workflow_plan_truncated"), undefined);
 });
 
+test("a detector's output reaches outer workflow code as a signal", async () => {
+  const { events } = await nextTaskPrompt([
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const all = ctx.signals();",
+    "  const seen = all['conv_detector'];",
+    "  await ctx.step({ instruction: 'branch on the detector' });",
+    "  await ctx.evolve({ trigger: JSON.stringify({",
+    "    fired: ctx.signal('conv_detector'),",
+    "    absent: ctx.signal('no_such_detector'),",
+    "    quiet: ctx.signal('quiet_detector'),",
+    "    output: seen && seen.output,",
+    "    role: seen && seen.role,",
+    "    quietReadable: Boolean(all['quiet_detector']),",
+    "  }) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [
+    { op: "define", kind: "tool", name: "conv_detector", role: "digest", summary: "fires",
+      body: "def conv_detector(args):\n    return {'fired': True, 'converged_at_s': 12}\n" },
+    { op: "define", kind: "tool", name: "quiet_detector", role: "digest", summary: "stays quiet",
+      body: "def quiet_detector(args):\n    return {'fired': False, 'converged_at_s': 99}\n" },
+  ]);
+  // signal() is true only on a declared `fired`, so a detector that ran quietly and one that does
+  // not exist are both false — while signals() still carries the quiet one for the program to read.
+  assert.deepEqual(receiptsFrom(events), {
+    fired: true,
+    absent: false,
+    quiet: false,
+    output: { fired: true, converged_at_s: 12 },
+    role: "digest",
+    quietReadable: true,
+  });
+});
+
 test("under budget, staged materials, tool summaries and agent notes are unchanged", async () => {
   const answer = "n".repeat(400);
   const { prompt, events } = await nextTaskPrompt([
