@@ -857,3 +857,34 @@ test("method prior carries the WIP continuation and anti-ossification principles
   assert.match(METHOD_SKILL_BODY, /falsifiable priors bounded by remaining budget/i);
   assert.doesNotMatch(METHOD_SKILL_BODY, /\b(ARC|grid|colour|color|game|SHA-NI|SHA256)\b/);
 });
+
+test("the active workflow is the most recently activated one, not the most recently first-published name", async () => {
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-order-")) });
+  const body = (note: string) => `// workflow-ts-v1\nexport const solveStep = async ctx => await ctx.step({ instruction: "${note}" });`;
+  const write = async (op: string, name: string, note: string) => {
+    await applySystemChanges(system, [{ op, kind: "orchestration", name, layer: "L5", summary: name, body: body(note) }]);
+    system.activate();
+  };
+  await write("add", "first", "a");
+  await write("add", "second", "b");
+  assert.equal(system.activeWorkflow().name, "second");
+  await write("revise", "first", "c");
+  assert.equal(system.activeWorkflow().name, "first");
+});
+
+test("a rolled-back workflow keeps its standing over a rival that was activated earlier", async () => {
+  const system = core.createSelfEvolutionSystem({ adapter: makeMinimalAdapter(), runDir: mkdtempSync(join(tmpdir(), "wf-restore-")) });
+  const body = (note: string) => `// workflow-ts-v1\nexport const solveStep = async ctx => await ctx.step({ instruction: "${note}" });`;
+  const write = async (op: string, name: string, note: string) => {
+    await applySystemChanges(system, [{ op, kind: "orchestration", name, layer: "L5", summary: name, body: body(note) }]);
+    system.activate();
+  };
+  await write("add", "rival", "a");
+  await write("add", "subject", "b");
+  await write("revise", "subject", "c");
+  assert.equal(system.activeWorkflow().name, "subject");
+  // A trial rollback restores straight through the store, so the restored head carries neither a
+  // publication nor an activation event. Reverting the body must not hand selection to the rival.
+  system.store.reflect("restore", "orchestration", "subject", undefined, "", 1);
+  assert.equal(system.activeWorkflow().name, "subject");
+});

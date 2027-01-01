@@ -212,7 +212,21 @@ A1 落地后，**此前所有"谓词未满足 → 回滚"的历史结论都应�
 - **G-b · 执行前审视的边界语义**。见 §4.D2。在定案前 Proactive 不实现。
 - **G-c · 零值呈现的切分点与默认顺序**（原 G2 + C6）。阻塞 B1 与排序截断的处置。需要一个不构成宿主关注对象暗示的顺序方案。
 - **G-d · CL-Bench 兜底的最终选项**。推荐 (a)+(b)，见 §3.C3。合入 `main` 前须有结论。
-- **沿用中的原待决**：G1（adapter 指标表的声明与校验）、G3（过程账本与领域质量在臂级比较中的权重）、G4（cassette 分歧续跑默认值）、C2（`live().at(-1)` 的替代所有权规则，需在切片 7 之前定案）、C3（`pending` 移除前三个消费者的替代方案）。
+- **沿用中的原待决**：G1（adapter 指标表的声明与校验）、G3（过程账本与领域质量在臂级比较中的权重）、G4（cassette 分歧续跑默认值）、C3（`pending` 移除前三个消费者的替代方案）。
+
+### 7.1 已解决（2027-01-01，基线 `5fd7618`，工作树未提交）
+
+- **C2 · `live().at(-1)` 的替代所有权规则 —— 已定案并实现。** 规则：**最近激活 → 最近发布 → 版本号 → 名称**，四级确定性排序，不再依赖 `Map` 首次插入序。实现为 `kernel_runtime.ts:305` 的 `latestOrchestration(accepts)`，应用于 `:404`（可执行策略）、`:725`（activeWorkflow）、`:831`（策略源回填），三处各自保留原谓词。证据：新增用例「the active workflow is the most recently activated one, not the most recently first-published name」通过；聚焦回归 62/62。
+
+  **回滚子问题已定案：激活序按「名字」取，不按精确版本。** 起因是 `trial_controller.ts:570` 的回滚直接调 `store.reflect("restore", …)`，绕开了 `kernel_runtime.ts:421` 的 `recordPublication`，因此恢复出来的 head 既无 `publication` 也无 `activation` 事件；若按精确版本匹配，它的激活序为 0，会输给任何激活过的同类编排——**即回滚一个编排会把选主让给另一个名字的旧编排**。这条安全性由两个既有事实保证：`arc_layered_components.ts:581` 的 `list()` 每个 (kind,name) 只返回一个 head，且 `live()`（`kernel_runtime.ts:301-303`）会扣留尚未激活的自动组件，所以按名字取不可能借到一个从未生效版本的资格。新增反例用例「a rolled-back workflow keeps its standing over a rival that was activated earlier」；已验证该用例在旧的精确版本匹配下失败（选主错成 `rival`），修复后通过。
+
+  **`host_pi.ts:5115`、`:6310` 两处 `.at(-1)` 经核查属不同机制，有意不动。** 它们选的是 `loopComponentName`，主路径走显式维护的 `orchestrationOrder`（`.slice().reverse().find(eligible)`，且 `:5106` 会把 dormant 的条目 splice 掉），`.at(-1)` 只是该列表全部不可用时的最后兜底，不是内核那三处「唯一选主依据就是 `Map` 插入序」的缺陷。要改须先定 `orchestrationOrder` 为空时的归属规则，属另一议题；按 §0「重复断点才扩大结构修改」不在本次并入。
+- **P4 · `sensor`/`digest` 双跑与未 await 竞态 —— 已修。** 起因：`8b8dcb6` 为 dry-run 给内核加了 `runTool`，副作用是内核 `automatic()` 这条 sensor 路径被一并打开，与宿主 `runRole("digest")` 重复执行；实测一次 input+receipt 产生 4 个 `bound_use` 而非 2 个。处置：确定**宿主 `runRole` 为唯一执行者**（它施加 `prime[0]`/`autoBind` 门禁、校验输出、更新组件状态并供给模型可见的 role 输出），内核侧以 `kernel_runtime.ts:136` 的 `hostRunsSensors` 跳过 sensor 循环（memory `verify` 检查仍在内核跑）；`host_pi.ts:384` 置位，`:4488`/`:4551` 的 `system.input`/`system.receipt` 改为 `await`。`host_serve.ts` 仍走内核路径，不受影响。
+  **行为变化（须在消融解读中计入）**：`autoBind` 关闭或无 P1 时，sensor 现在确实不执行——此前内核那条路会绕过门禁照跑。连带：sensor 事件计数下降；sensor trial 的干预数变为 0（仍可凭自动运行晋升，但以 `interventions` 为谓词的会读到 0）；sensor 的 `bound_use` 不再携带 `output`/`elapsed_ms`（输出仍在 `observation` 事件上）。
+- **证据层级**：两项均为「功能正确（定向回归）」。全链路可达、自主采用、净收益**均未验证**——无真实 provider 轨迹。既存基线未动：21 个既存失败测试中 17 个仍失败（失败名集合无新增），tsc 错误数维持基线量级，按 §5「不假装修好既存基线」只作比对。
+- **同期核销（非缺陷，不实现）**：`workflow_runtime.ts:130` 的不变式 fail-open——崩溃并非静默，已三路上报（`host_pi.ts:4646` 渲染 `error:` 给模型、`bound_use ok:false`、计入 `failing_tools`），且「不阻断」由 `tests/kernel_workflow_runtime.test.ts:272` 刻意固化（fail-closed 会让 Agent 自己发布的崩溃不变式锁死每次提交）。该项经用户 2026-12-31 确认关闭。
+
+  **更正（2027-01-01）**：本节初稿还把 `trial_controller.ts:598` 的 `!advisoryOnly` 租期守卫一并列为「非缺陷」，理由是按未调用下架违反 AGENTS.md「Unused capabilities get call points, not removal」。**该判断错误，已由 `7948be1` 推翻并解耦。** 遗漏的事实是 S10：`host_pi.ts:377` 的 `advisoryTrials` 恒为 `true`（它 OR 进 `!verifiedOutcome()`，而 `verifiedOutcome()` 依赖的 `successPredicate` 无任何生产调用方提供），故租期标记从未生效——担心的「激进下架」与事实相反。判决与回滚仍保持 advisory 不变。详见 [机制定位表](2026-12-30-self-evolution-mechanism-positioning-zh.md) S3 / S10 两行。
 
 ---
 

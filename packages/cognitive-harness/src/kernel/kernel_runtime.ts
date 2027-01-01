@@ -296,6 +296,24 @@ export function createSelfEvolutionSystem(options: {
   const live = () => store.list().filter(item => !["dormant", "contradicted", "quarantined", "variant_broken"].includes(item.status ?? "")
     && !pending.some(ref => ref.kind === item.kind && ref.name === item.name && ref.hash === item.hash
       && automaticComponent(ref)));
+  // live() is in the order names were first published, which a revision never moves; recency is only in the log.
+  const latestOrchestration = (accepts: (body: string) => boolean): Component | undefined => {
+    const candidates = live().filter(item => item.kind === "orchestration" && accepts(item.body));
+    if (candidates.length < 2) return candidates[0];
+    const events = log.list();
+    // Matched by name, not by version: a trial rollback restores through the store directly, so the
+    // restored head carries neither event and would otherwise lose its standing to any activated rival.
+    // Candidates are one head per name, and live() withholds an unactivated automatic one, so this cannot
+    // borrow standing from a version that never took effect.
+    const lastSeq = (kind: "activation" | "publication", item: Component) => events.findLast(event => {
+      const ref = (kind === "activation" ? event.payload.component : event.payload) as Partial<Component> | undefined;
+      return event.kind === kind && ref?.kind === item.kind && ref.name === item.name;
+    })?.seq ?? 0;
+    return candidates.map(item => ({ item, activated: lastSeq("activation", item), published: lastSeq("publication", item) }))
+      .sort((a, b) => a.activated - b.activated || a.published - b.published || a.item.version - b.item.version
+        || (a.item.name < b.item.name ? -1 : 1))
+      .at(-1)!.item;
+  };
   if (seededMethod) append([{ unitId: continuity.snapshot().unitId, actor: "system", kind: "publication", payload: { ...seededMethod } }]);
   const syncCapabilities = () => continuity.setCapabilities(store.list().map(item => ({ kind: item.kind, name: item.name, version: item.version, hash: item.hash,
     layer: item.layer ?? "L1", status: item.status ?? "active", role: item._host?.auto_scope?.role as string | undefined,
@@ -382,7 +400,7 @@ export function createSelfEvolutionSystem(options: {
   let policyEventId = log.list().length;
   let policyContext: { source?: Component; view?: LoopView; bounds?: HostBounds; validate?: (effective: EffectivePolicy) => void } | undefined;
   const policies = new PolicyEngine({ ...defaultPolicy, evolution: description.defaultEvolution }, async event => {
-    const source = policyContext?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
+    const source = policyContext?.source ?? latestOrchestration(isExecutablePolicy);
     let policy: Policy = { ...defaultPolicy, evolution: description.defaultEvolution };
     if (source) {
       const state = continuity.snapshot(), outcome = state.operational.latestAuthoritativeOutcome;
@@ -674,7 +692,7 @@ export function createSelfEvolutionSystem(options: {
       return live().filter(item => item.kind === kind && matchesWhen(item.when, ws));
     },
     activeWorkflow(): { component?: Component; name: string; version: number; body: string; isDefault: boolean } {
-      const wf = live().filter(item => item.kind === "orchestration" && isWorkflowSource(item.body)).at(-1);
+      const wf = latestOrchestration(isWorkflowSource);
       if (wf) return { component: wf, name: wf.name, version: wf.version, body: wf.body, isDefault: false };
       return { name: "default", version: 0, body: options.seedMethodSkill === false ? DEFAULT_WORKFLOW_WITHOUT_METHOD : DEFAULT_WORKFLOW_V0, isDefault: true };
     },
@@ -780,7 +798,7 @@ export function createSelfEvolutionSystem(options: {
       const previous = JSON.stringify(effective);
       const result = await policies.evaluate(event);
       policyContext = undefined;
-      policySource = result.fallback ? undefined : context?.source ?? live().filter(item => item.kind === "orchestration" && isExecutablePolicy(item.body)).at(-1);
+      policySource = result.fallback ? undefined : context?.source ?? latestOrchestration(isExecutablePolicy);
       if (result.fallback) effective = resolvePolicy(inherit(defaultPolicy), live(), bounds());
       const source = policySource;
       // The default (source-less) on_events schedule resolves matched event names after the policy
