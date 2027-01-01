@@ -676,6 +676,41 @@ test("a detector's fire history accumulates per unit and reaches both the progra
   await hooks.get("session_shutdown")?.({});
 });
 
+test("a detector reads the run's own counters through run_facts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wf-run-facts-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws, { recursive: true });
+  const { tools, commands } = makeHost({ root, workspaceRoot: ws,
+    defaultEvolution: { mode: "on_events", onEvents: ["invalid"], maxRounds: 10 } });
+  await unit(tools, commands, root, 1, 1, { status: "rejected", valid: false }, "c1");
+  await publishWorkflow(commands, [
+    "// workflow-ts-v1",
+    "export async function solveStep(ctx) {",
+    "  const s = ctx.signals()['facts_detector'];",
+    "  await ctx.step({ instruction: 'branch' });",
+    "  await ctx.evolve({ trigger: JSON.stringify(s ? s.output ?? null : null) });",
+    "  return { ok: true };",
+    "}",
+  ].join("\n"), [
+    { op: "define", kind: "tool", name: "facts_detector", role: "digest", summary: "echoes run_facts",
+      body: "def facts_detector(args):\n    f = args['run_facts']\n"
+        + "    return {'fired': True, 'seen_seq': f['input_sequence'], 'seen_streak': f['no_progress_streak'],\n"
+        + "            'seen_scores': f['scores'], 'seen_fires': f['fires'].get('facts_detector', 0)}\n" },
+  ]);
+  await unit(tools, commands, root, 3, 2, { status: "executed", valid: true, improved: false, score: 0.4 }, "c3");
+  await unit(tools, commands, root, 5, 3, { status: "executed", valid: true, improved: false, score: 0.7 }, "c5");
+  await unit(tools, commands, root, 7, 4, { status: "executed", valid: true, improved: false, score: 0.9 }, "c7");
+
+  const seen = processEvents(root).filter(event => event.type === "workflow_evolve_request")
+    .map(event => JSON.parse(event.trigger));
+  // Unit 4's preparation: the two earlier scored receipts in order, the two unimproved units the
+  // host has counted, and this detector's own fires on the two units before this one. seen_seq is
+  // on firedAt's clock, so a detector can tell those fires apart from one on the unit in flight.
+  assert.deepEqual(seen.at(-1), {
+    fired: true, seen_seq: 7, seen_streak: 2, seen_scores: [0.4, 0.7], seen_fires: 2,
+  });
+});
+
 const detectorAfterSettle = [
   "// workflow-ts-v1",
   "export async function solveStep(ctx) {",

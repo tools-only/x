@@ -667,6 +667,24 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     return view;
   };
+  /** Raw quantities handed to every role run, so a detector can express a predicate over the run
+   *  rather than only the current unit. Not the dossier's objective_facts (host_pi_compact_dossier):
+   *  that one is richer and only built at an ADAPT boundary. Counts only — reading them is the
+   *  agent's job, so nothing here is a label, a verdict or a threshold. */
+  const runFacts = () => ({
+    // The clock SignalView.firedAt uses, so "have I already fired on this unit" is answerable.
+    // continuity's unitId is a third clock that agrees with neither and belongs in neither.
+    input_sequence: lastTaskSequence,
+    review_boundary: reviewBoundary,
+    no_progress_streak: noProgressStreak,
+    reviews_since_last_improvement: reviewsSinceLastImprovement,
+    small_positive_gain_streak: smallPositiveGainStreak,
+    consecutive_incomplete_reviews: consecutiveIncompleteReviews,
+    units_since_strategy_review: unitsSinceStrategyReview,
+    units_since_l4_l5_action: unitsSinceL4L5Action,
+    scores: deriveScoreSummary(publicReceipts).scored.slice(-10).map(entry => entry.score),
+    fires: Object.fromEntries([...detectorFires].map(([tool, units]) => [tool, units.length])),
+  });
   /** Detector view captured at settlement, before the prune that the next unit's prompt relies on. */
   let settledSignals: Record<string, SignalView> | undefined;
   const MAX_ROLE_OUTPUTS = 6;
@@ -4128,7 +4146,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     }
     const basePrompt = transient
       ? (useIsolated
-        ? "You are operating inside an isolated writable directory with read-only access to the workspace. Write files strictly via write_isolated_file and run checks via python_probe. Return a concise factual summary of your work and outputs."
+        ? "You are operating inside an isolated writable directory with read-only access to the workspace. Write files strictly via write_isolated_file and run checks via python_probe. Inside python_probe you may `import harness_ctx as ctx` and read the parent run's state with ctx.task_state(), ctx.solutions() and ctx.refuted_directions(). You cannot publish from here: @ctx.tool does nothing and ctx.revise/restore/retire fail. Never call ctx.log_experiment(): the probe inherits the parent's real ledger file, so the entry would land in the parent's official ledger. Return a concise factual summary of your work and outputs."
         : "You are a clean-context independent reviewer/researcher. Challenge assumptions with concrete evidence, read workspace files, or run verification probes when useful.")
       : role.body;
     const slicedPrompt = sliceTexts.length ? `${basePrompt}\n\n${sliceTexts.join("\n\n")}` : basePrompt;
@@ -4690,7 +4708,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         solveStepEvolveRequest = undefined;
         taskEvolutionRequest = undefined;
         workflowCallsThisUnit = 0;
-        await runRole("digest", { task: lastTask, sequence }, sequence);
+        await runRole("digest", { task: lastTask, sequence, run_facts: runFacts() }, sequence);
         if (prime[2]) {
           const wf = system.activeWorkflow();
           if (!wf.isDefault && wf.component) {
@@ -4955,7 +4973,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
         }
       }
-      if (event.type === "receipt") await runRole("digest", { task: lastTask, receipt: event.receipt ?? event, sequence }, sequence);
+      if (event.type === "receipt") await runRole("digest", { task: lastTask, receipt: event.receipt ?? event, sequence, run_facts: runFacts() }, sequence);
       if (event.type === "receipt" && prime[1]) for (const item of components.list("memory").filter(item => eligible(item))) {
         const binding = /(?:^|[\s`"'(-])check:tool:([a-z][a-z0-9_]*)\b/.exec(item.body);
         if (!binding) continue;
@@ -7724,7 +7742,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         }
       }
       }
-      await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence }, syncedSequence);
+      await runRole("checker", { task: lastTask, draft: action, sequence: syncedSequence, run_facts: runFacts() }, syncedSequence);
       jobManager?.cancelAllRunning("unit_submitted");
       const linkedPin = readPinnedExperiment();
       const linkedProposal = linkedPin ? (linkedPin.proposal_id ?? proposalIdForPin(linkedPin.id)) : undefined;
