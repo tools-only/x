@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LayeredComponents } from "../packages/cognitive-harness/src/arc_layered_components.ts";
-import { installPiHost, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
+import { installPiHost, runNativePythonSubprocess, type PiHostOptions } from "../packages/cognitive-harness/src/kernel/host_pi.ts";
 
 // Independent, end-to-end substrate graduation suite.
 // Exercises same-process multi-unit execution, cross-process components/task-state carry-over
@@ -820,6 +821,223 @@ test("graduation 4: an inner turn records which entrypoint dispatched it, or tha
   });
 });
 
-test("[Fail-Loud] dead checker role removed or executed; @ctx.tool in isolated child raises; afterSettle ctx.evolve forwards focus/inquiry", {
-  todo: "pending Fail-Loud cleanup before substrate-v1 freeze tag",
-}, () => {});
+test("[Fail-Loud] unknown role fails; checker surfaces post-submit; @ctx.tool/log_experiment raise in isolated child; afterSettle forwards evolve payload", async () => {
+  await withCleanEnv(async () => {
+    const root = mkdtempSync(join(tmpdir(), "substrate-grad-failloud-"));
+    const workspaceRoot = join(root, "ws");
+    mkdirSync(join(workspaceRoot, "work"), { recursive: true });
+
+    const evolvePayloadWf = [
+      "// workflow-ts-v1",
+      "export async function solveStep(ctx) {",
+      '  await ctx.step({ instruction: "fail-loud step" });',
+      "  return { ok: true };",
+      "}",
+      "export async function afterSettle(_outcome, ctx) {",
+      '  await ctx.evolve({ trigger: "stall_detected", focus: ["switch_family"], inquiry: { reason: "plateau" } });',
+      "  return { ok: true };",
+      "}",
+    ].join("\n");
+
+    const host = makeGraduationHost(root, workspaceRoot);
+    await runUnit(host, 1, 1, "v1", "rejected");
+    await publishComponents(host, [
+      {
+        kind: "tool",
+        name: "grad_checker",
+        role: "checker",
+        summary: "post-submit observation checker",
+        body: "def grad_checker(args):\n    return {'done': False, 'violations': ['CHECK_OBS_MARKER']}\n",
+      },
+      {
+        kind: "orchestration",
+        name: "failloud_wf",
+        summary: "forward afterSettle evolve payload",
+        body: evolvePayloadWf,
+      },
+    ]);
+
+    // 1. Unknown @ctx.tool role fails loudly in parent python_probe.
+    const bogusFile = join(root, "bogus_src.py");
+    const bogusCode = "import harness_ctx as ctx\n@ctx.tool(role='bogus')\ndef bad_fn(args):\n    return {'ok': True}\n";
+    writeFileSync(bogusFile, bogusCode, "utf8");
+    const badRoleRes = await runNativePythonSubprocess(bogusCode, {
+      cwd: workspaceRoot,
+      env: {
+        ...process.env,
+        HARNESS_PUBLISH_REQUESTS_FILE: join(root, "probe-publish-requests.jsonl"),
+        HARNESS_PROBE_SOURCE_FILE: bogusFile,
+      },
+    });
+    assert.notEqual(badRoleRes.exit_code, 0, `expected bogus role to fail loudly: ${badRoleRes.stdout}`);
+    assert.match(badRoleRes.stderr, /invalid @tool role/);
+
+    // 2. role="checker" runs post-submit and surfaces CHECKER observation in next unit prompt.
+    await runUnit(host, 3, 2, "v2", "executed");
+    const nextStart = await host.hooks.get("before_agent_start")({ systemPrompt: "BASE" }, {
+      model: { id: "mock-model", provider: "mock" },
+      thinkingLevel: "off",
+      modelRegistry: { streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "stop", usage: {}, content: [] }) }) },
+    });
+    assert.match(String(nextStart.systemPrompt ?? ""), /CHECKER at public event 3: grad_checker ok: .*CHECK_OBS_MARKER/);
+
+    // 3. afterSettle ctx.evolve({ trigger, focus, inquiry }) forwards payload into process-evidence.jsonl and orchestration-decisions.jsonl.
+    const settleReq = readJsonl(join(root, "process-evidence.jsonl"))
+      .filter(ev => ev.type === "workflow_evolve_request" && ev.entrypoint === "afterSettle")
+      .at(-1);
+    assert.ok(settleReq, "expected workflow_evolve_request with entrypoint=afterSettle");
+    assert.equal(settleReq.trigger, "stall_detected");
+    assert.deepEqual(settleReq.focus, ["switch_family"]);
+    assert.deepEqual(settleReq.inquiry, { reason: "plateau" });
+    assert.equal(settleReq.consumed, true);
+
+    const decisionRow = readJsonl(join(root, "orchestration-decisions.jsonl"))
+      .filter(ev => ev.boundary === 2 && ev.adapt_due === true)
+      .at(-1);
+    assert.ok(decisionRow, "expected boundary 2 decision row with adapt_due=true");
+    assert.deepEqual(decisionRow.agent_request, {
+      source: "workflow_after_settle",
+      trigger: "stall_detected",
+      focus: ["switch_family"],
+      inquiry: { reason: "plateau" },
+    });
+
+    // 4. Inside isolated consult, @ctx.tool and ctx.log_experiment() fail loudly with RuntimeError.
+    let childProbeText = "";
+    let childTurn = 0;
+    const childCtx = {
+      model: { id: "mock-model", provider: "mock" },
+      thinkingLevel: "off",
+      modelRegistry: {
+        streamSimple: (_model: any, req: any) => ({
+          result: async () => {
+            const reply = (req.messages ?? []).filter((m: any) => m.role === "toolResult").at(-1);
+            if (reply && !childProbeText) childProbeText = String(reply.content?.[0]?.text ?? "");
+            childTurn++;
+            if (childTurn === 1) {
+              return {
+                role: "assistant",
+                stopReason: "toolUse",
+                usage: { input: 4, output: 4 },
+                content: [{
+                  type: "toolCall",
+                  id: "fl-probe",
+                  name: "python_probe",
+                  arguments: {
+                    code: [
+                      "import json, harness_ctx as ctx",
+                      "def fn(args): return 1",
+                      "errs = {}",
+                      "for k, f in [('tool', lambda: ctx.tool(fn)), ('log_experiment', lambda: ctx.log_experiment(hypothesis='h', verdict='refuted'))]:",
+                      "    try: f(); errs[k] = None",
+                      "    except Exception as e: errs[k] = f'{type(e).__name__}: {e}'",
+                      "print(json.dumps(errs))",
+                    ].join("\n"),
+                  },
+                }],
+              };
+            }
+            return {
+              role: "assistant",
+              stopReason: "toolUse",
+              usage: { input: 2, output: 2 },
+              content: [{ type: "toolCall", id: "fl-fin", name: "finish_evolution", arguments: { decision: "no_change", note: "checked" } }],
+            };
+          },
+        }),
+      },
+    };
+    const iso = await host.tools.get("consult").execute("fl-iso", { question: "fail-loud check", isolated_workdir: true }, undefined, undefined, childCtx);
+    assert.equal(Boolean(iso.isError), false, JSON.stringify(iso));
+    const parsedProbe = JSON.parse(childProbeText);
+    assert.equal(parsedProbe.exit_code, 0, childProbeText);
+    const errs = JSON.parse(String(parsedProbe.stdout));
+    assert.match(errs.tool, /^RuntimeError: @ctx\.tool/);
+    assert.match(errs.log_experiment, /^RuntimeError: ctx\.log_experiment\(\)/);
+
+    await host.hooks.get("session_shutdown")?.({});
+  });
+});
+
+test("graduation 5: thin M-track logs SDK reads without nested double-counting and joins isolated artifact sha256 to submission", async () => {
+  await withCleanEnv(async () => {
+    const root = mkdtempSync(join(tmpdir(), "substrate-grad-mtrack-"));
+    const workspaceRoot = join(root, "ws");
+    mkdirSync(join(workspaceRoot, "work"), { recursive: true });
+    writeFileSync(join(workspaceRoot, "x.py"), "VALUE = 1\n", "utf8");
+    const stateFile = join(workspaceRoot, ".frontier_state.json");
+    writeFileSync(stateFile, JSON.stringify({ iteration: 1, solutions: [{ iter: 1, sha8: "deadbeef", valid: true, score: 1.0 }] }), "utf8");
+
+    const host = makeGraduationHost(root, workspaceRoot);
+    process.env.HARNESS_STATE_FILE = stateFile;
+
+    // 1. Parent calls ctx.solutions() (which calls state() internally) -> log ONLY "solutions" with actor="task".
+    const parentCall = await runNativePythonSubprocess(
+      "import harness_ctx as ctx\nrows = ctx.solutions()\nassert len(rows) == 1\n",
+      { cwd: workspaceRoot, env: { ...process.env } },
+    );
+    assert.equal(parentCall.exit_code, 0, parentCall.stderr);
+
+    // 2. Isolated child reads ctx.task_state() and writes variant_m.py ("VALUE = 777\n").
+    const artifactContent = "VALUE = 777\n";
+    const expectedSha = createHash("sha256").update(artifactContent, "utf8").digest("hex");
+    let turn = 0;
+    const childCtx = {
+      model: { id: "mock-model", provider: "mock" },
+      thinkingLevel: "off",
+      modelRegistry: {
+        streamSimple: () => ({
+          result: async () => {
+            turn++;
+            const wrap = (name: string, args: Record<string, unknown>) => ({
+              role: "assistant",
+              stopReason: "toolUse",
+              usage: { input: 5, output: 5 },
+              content: [{ type: "toolCall", id: `m-${turn}`, name, arguments: args }],
+            });
+            if (turn === 1) return wrap("python_probe", { code: "import harness_ctx as ctx\n_ = ctx.task_state()\nprint('ok')\n" });
+            if (turn === 2) return wrap("write_isolated_file", { path: "variant_m.py", content: artifactContent });
+            return wrap("finish_evolution", { decision: "no_change", note: "m_done" });
+          },
+        }),
+      },
+    };
+    await syncEvent(host, { sequence: 1, type: "input", task: { prompt: "opt", iteration: 1 } });
+    const iso = await host.tools.get("consult").execute("m-iso", { question: "m-track test", isolated_workdir: true }, undefined, undefined, childCtx);
+    assert.equal(Boolean(iso.isError), false, JSON.stringify(iso));
+    const isoBody = JSON.parse(String(iso.content?.[0]?.text ?? "{}"));
+
+    // Verify sdk-use.jsonl (M1): no double-counted nested state(), actor separated cleanly.
+    const sdkRows = readJsonl(join(root, "sdk-use.jsonl"));
+    assert.deepEqual(
+      sdkRows.map(r => [r.fn, r.actor]),
+      [["solutions", "task"], ["task_state", "task_child"]],
+      JSON.stringify(sdkRows),
+    );
+
+    // Verify isolated-artifacts.jsonl and consult_child_write sha256 (M2).
+    const isoArtifacts = readJsonl(join(root, "isolated-artifacts.jsonl"));
+    assert.equal(isoArtifacts.length, 1, JSON.stringify(isoArtifacts));
+    assert.equal(isoArtifacts[0]!.sha256, expectedSha);
+    assert.equal(isoArtifacts[0]!.isolated_dir, isoBody.isolated_dir);
+    assert.equal(isoArtifacts[0]!.path, `${isoBody.isolated_dir}/variant_m.py`);
+
+    const childWrite = readJsonl(join(root, "process-evidence.jsonl"))
+      .find(ev => ev.type === "consult_child_write");
+    assert.ok(childWrite, "expected consult_child_write process event");
+    assert.equal(childWrite.sha256, expectedSha);
+
+    // 3. Parent submits the exact artifact content -> process-evidence.jsonl joins submission_from_isolated.
+    const sub = await host.tools.get("submit_candidate").execute("m-sub", { action: { code: artifactContent } });
+    assert.equal(Boolean(sub.isError), false, JSON.stringify(sub));
+    const joined = readJsonl(join(root, "process-evidence.jsonl"))
+      .find(ev => ev.type === "submission_from_isolated");
+    assert.ok(joined, "expected submission_from_isolated join event");
+    assert.equal(joined.sha256, expectedSha);
+    assert.equal(joined.isolated_dir, isoBody.isolated_dir);
+    assert.equal(joined.path, `${isoBody.isolated_dir}/variant_m.py`);
+    assert.equal(joined.action_id, String(sub.details.action_id));
+
+    await host.hooks.get("session_shutdown")?.({});
+  });
+});

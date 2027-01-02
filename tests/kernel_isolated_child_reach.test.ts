@@ -203,17 +203,19 @@ test("Claim 2, compiler: the isolated child can compile a C file in its director
   });
 });
 
-test("the isolated child has no request-path variables: @ctx.tool is a silent no-op and revise/restore/retire raise", async t => {
+test("the isolated child has no request-path variables: @ctx.tool, revise/restore/retire and log_experiment fail loudly", async t => {
   await withCleanEnv(async () => {
     const { root, exportDir, tools } = frontierHost("iso-reach-publish-");
     const decorated = (name: string) => `import harness_ctx as ctx\n@ctx.tool\ndef ${name}(args):\n    return {'v': 1}\n`;
 
     const reply = await probeInIsolatedChild(tools, [
-      decorated("child_tool"),
       "import json, os",
+      "import harness_ctx as ctx",
       "def plain(args): return 1",
       "errors = {}",
       "for op, call in {",
+      "    'tool': lambda: ctx.tool(plain),",
+      "    'log_experiment': lambda: ctx.log_experiment(hypothesis='child', verdict='refuted'),",
       "    'revise': lambda: ctx.revise('tool', 'child_tool', body='def child_tool(args):\\n    return 2'),",
       "    'restore': lambda: ctx.restore('tool', 'child_tool', 1),",
       "    'retire': lambda: ctx.retire('tool', 'child_tool'),",
@@ -222,28 +224,33 @@ test("the isolated child has no request-path variables: @ctx.tool is a silent no
       "        call(); errors[op] = None",
       "    except Exception as error:",
       "        errors[op] = type(error).__name__ + ': ' + str(error)",
-      "print(json.dumps({'same_function': ctx.tool(plain) is plain, 'errors': errors,",
+      "print(json.dumps({'errors': errors,",
       "    'env': sorted(k for k in os.environ if k.startswith('HARNESS_'))}))",
     ].join("\n"));
     t.diagnostic(`probe stdout: ${reply.stdout.trim()}`);
     assert.equal(reply.isError, false, reply.raw);
     assert.equal(reply.exit_code, 0, reply.stderr);
-    assert.equal(reply.stderr, "", "the no-op gives the child no warning");
     const seen = JSON.parse(reply.stdout);
 
     for (const absent of ["HARNESS_PUBLISH_REQUESTS_FILE", "HARNESS_REFLECT_REQUESTS_FILE", "HARNESS_PROBE_SOURCE_FILE"]) {
       assert.equal(seen.env.includes(absent), false, `${absent} must be absent from the child`);
     }
     for (const present of ["HARNESS_ISOLATED_DIR", "HARNESS_WORKSPACE", "HARNESS_TOOLS_DIR", "HARNESS_TASK_STATE_FILE",
-      "HARNESS_PROPOSALS_FILE", "HARNESS_STATE_FILE", "HARNESS_LEDGER_FILE"]) {
+      "HARNESS_PROPOSALS_FILE", "HARNESS_STATE_FILE", "HARNESS_LEDGER_FILE", "HARNESS_SDK_USE_LOG"]) {
       assert.ok(seen.env.includes(present), `${present} must be inherited by the child`);
     }
 
-    assert.equal(seen.same_function, true);
-    const raised = "RuntimeError: ctx.revise/restore/retire work only in the parent run's python_probe, not inside an isolated consult";
-    assert.deepEqual(seen.errors, { revise: raised, restore: raised, retire: raised });
+    const raisedReflect = "RuntimeError: ctx.revise/restore/retire work only in the parent run's python_probe, not inside an isolated consult";
+    const raisedTool = "RuntimeError: @ctx.tool works only in the parent run's python_probe, not inside an isolated consult";
+    const raisedLog = "RuntimeError: ctx.log_experiment() is disabled inside an isolated consult so child experiments cannot pollute the parent ledger";
+    assert.deepEqual(seen.errors, {
+      tool: raisedTool,
+      log_experiment: raisedLog,
+      revise: raisedReflect,
+      restore: raisedReflect,
+      retire: raisedReflect,
+    });
 
-    assert.doesNotMatch(reply.raw, /published|rejected/, "the probe result does not mention the dropped publication");
     assert.equal(existsSync(join(root, "probe-publish-requests.jsonl")), false);
     assert.equal(existsSync(join(root, "probe-reflect-requests.jsonl")), false);
     assert.equal(tools.has("child_tool"), false);

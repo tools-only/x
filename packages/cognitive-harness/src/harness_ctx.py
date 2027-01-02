@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import datetime as _dt
 import difflib
+import functools as _functools
 import hashlib
 import importlib.util
 import inspect
@@ -38,6 +39,45 @@ _DEFAULT_LEDGER_NAME = "experiment_ledger.jsonl"
 _DEFAULT_CACHE_NAME = ".harness_cache"
 _MAX_DIFF_BYTES = 512 * 1024
 _SAFE_PART_RE = _re.compile(r"^[A-Za-z0-9._-]+$")
+_SDK_LOG_DEPTH = 0
+
+
+def _in_isolated_consult() -> bool:
+    return bool((os.environ.get("HARNESS_ISOLATED_DIR") or "").strip())
+
+
+def _sdk_use_log_path() -> Path | None:
+    raw = os.environ.get("HARNESS_SDK_USE_LOG") or ""
+    return Path(raw.strip()) if raw.strip() else None
+
+
+def _sdk_tracked(fn_name: str):
+    def _wrap(fn):
+        @_functools.wraps(fn)
+        def _inner(*args: Any, **kwargs: Any):
+            global _SDK_LOG_DEPTH
+            is_top = _SDK_LOG_DEPTH == 0
+            _SDK_LOG_DEPTH += 1
+            if is_top:
+                try:
+                    lp = _sdk_use_log_path()
+                    if lp is not None:
+                        lp.parent.mkdir(parents=True, exist_ok=True)
+                        row = {
+                            "fn": fn_name,
+                            "ts": int(_time.time() * 1000),
+                            "actor": "task_child" if _in_isolated_consult() else "task",
+                        }
+                        with lp.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                except Exception:  # noqa: BLE001 - best-effort telemetry only
+                    pass
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _SDK_LOG_DEPTH -= 1
+        return _inner
+    return _wrap
 
 
 def _workspace_dir() -> Path:
@@ -154,6 +194,8 @@ def tool(fn=None, *extra, scope="run", layer=None, role=None, **unknown):
     log_path = _probe_publish_request_path()
     source_raw = os.environ.get("HARNESS_PROBE_SOURCE_FILE") or ""
     if log_path is None or not source_raw.strip():
+        if _in_isolated_consult():
+            raise RuntimeError("@ctx.tool works only in the parent run's python_probe, not inside an isolated consult")
         return fn
     try:
         if unknown:
@@ -216,6 +258,7 @@ def retire(kind: str, name: str) -> None:
     _request_reflect("retire", kind, name, {})
 
 
+@_sdk_tracked("state")
 def state() -> dict[str, Any]:
     """Read the host-maintained read-only state snapshot live from disk."""
     sf = _state_file_path()
@@ -231,6 +274,7 @@ def state() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+@_sdk_tracked("task_state")
 def task_state() -> dict[str, Any]:
     """Read the host-maintained owner-layered shared task state (read-only)."""
     raw = os.environ.get("HARNESS_TASK_STATE_FILE") or ""
@@ -277,6 +321,7 @@ def proposals(*, active_only: bool = False) -> list[dict[str, Any]]:
     return rows
 
 
+@_sdk_tracked("official_ledger")
 def official_ledger(limit: int | None = None) -> list[dict[str, Any]]:
     """Return official evaluation rows from the read-only state snapshot."""
     snap = state()
@@ -384,6 +429,7 @@ def needs(limit: int = 5) -> list[dict[str, Any]]:
     return rows
 
 
+@_sdk_tracked("local_ledger")
 def local_ledger(
     limit: int | None = None,
     *,
@@ -478,6 +524,10 @@ def log_experiment(
     **_ignored: Any,
 ) -> dict[str, Any]:
     """Append one local experiment record (always forced to source='local_agent')."""
+    if _in_isolated_consult():
+        raise RuntimeError(
+            "ctx.log_experiment() is disabled inside an isolated consult so child experiments cannot pollute the parent ledger"
+        )
     lp = _ledger_file_path()
     lp.parent.mkdir(parents=True, exist_ok=True)
     ws = _workspace_dir()
@@ -560,6 +610,7 @@ def _diff_counts_vs_best(path: Path, best_lines: list[str] | None) -> dict[str, 
     return {"added": added, "removed": removed}
 
 
+@_sdk_tracked("branches")
 def branches() -> list[dict[str, Any]]:
     """List persistent workspace branches in HARNESS_BRANCHES_DIR plus read-only draft backups."""
     ws = _workspace_dir()
@@ -676,6 +727,7 @@ def branches() -> list[dict[str, Any]]:
     return items
 
 
+@_sdk_tracked("refuted_directions")
 def refuted_directions(limit: int = 10) -> list[dict[str, Any]]:
     """Deduplicated list of refuted local experiments."""
     seen: set[tuple[str, str]] = set()
@@ -704,6 +756,7 @@ def refuted_directions(limit: int = 10) -> list[dict[str, Any]]:
     return out
 
 
+@_sdk_tracked("plateau_view")
 def plateau_view() -> dict[str, Any]:
     """Structured diagnostic combining official plateau facts with local experiments and branches."""
     snap = state()
@@ -896,6 +949,7 @@ def _solutions_internal() -> list[dict[str, Any]]:
     return out
 
 
+@_sdk_tracked("solutions")
 def solutions(limit: int | None = None, valid_only: bool = False) -> list[dict[str, Any]]:
     """Official evaluated solution lineage from the read-only state snapshot."""
     rows = _solutions_internal()
@@ -924,6 +978,7 @@ def _solution_text(ref: Any) -> tuple[dict[str, Any], str]:
     return sol, path.read_text(encoding="utf-8", errors="replace")
 
 
+@_sdk_tracked("solution_view")
 def solution_view(ref: int | str = "best") -> dict[str, Any]:
     """Metadata for one solution ref (solution lineage row + file stats)."""
     sol = _resolve_solution_ref(ref)
@@ -939,6 +994,7 @@ def solution_view(ref: int | str = "best") -> dict[str, Any]:
     return out
 
 
+@_sdk_tracked("read_solution")
 def read_solution(ref: int | str = "best", *, max_chars: int = 200000) -> str:
     """Read solution source (workspace-relative archive file only)."""
     try:
@@ -975,6 +1031,7 @@ def _symbol_ranges(text: str) -> dict[str, tuple[int, int]]:
     return out
 
 
+@_sdk_tracked("diff_solutions")
 def diff_solutions(
     ref_a: int | str,
     ref_b: int | str = "best",
@@ -1042,6 +1099,7 @@ def diff_solutions(
     }
 
 
+@_sdk_tracked("extract_symbol")
 def extract_symbol(ref: int | str, symbol_name: str) -> str:
     """Extract one top-level def/async def/class (decorators included) from an official solution."""
     _s, text = _solution_text(ref)
@@ -1063,6 +1121,7 @@ def extract_symbol(ref: int | str, symbol_name: str) -> str:
     return "\n".join(lines[start - 1:end]) + "\n"
 
 
+@_sdk_tracked("cost_gain_view")
 def cost_gain_view() -> dict[str, Any]:
     """Cost/gain summary across official solution lineage + local evidence."""
     snap = state()
@@ -1180,6 +1239,7 @@ def _resolve_cache_identity(
     return exec_id, rkey
 
 
+@_sdk_tracked("profile")
 def profile(target: Any, *args: Any, top_n: int = 12, sort_by: str = "cumtime",
             timeout_s: float = 60.0, cwd: str | Path | None = None,
             use_cache: bool = True) -> dict[str, Any]:
@@ -1413,6 +1473,7 @@ def _sample_host_load() -> dict[str, Any]:
     return out
 
 
+@_sdk_tracked("run_bench")
 def run_bench(target: Any, *, repeats: int = 3, timeout_s: float = 60.0,
               parse_fn: Any = None, hypothesis: str = "", artifact: str | None = None,
               branch: str | None = None, lever_class: str | None = None,
@@ -2090,6 +2151,7 @@ _WORKFLOW_CTX_REFERENCE = (
 )
 
 
+@_sdk_tracked("help")
 def help() -> str:  # noqa: A001 - intentional public helper name
     """Compact API summary for CodeAct callers."""
     if os.environ.get("HARNESS_STARTER_PACK", "0").strip() != "1":

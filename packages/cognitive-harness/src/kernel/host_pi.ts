@@ -558,8 +558,23 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     evaluatorVersion?: string;
     scope?: string;
     proposalId?: string;
+    fromIsolated?: { sha256: string; isolated_dir: string; path: string; input_sequence: number };
   };
   const submissionReuseById = new Map<string, SubmissionReuseMeta>();
+  const isolatedArtifactsPath = resolve(root, "isolated-artifacts.jsonl");
+  const isolatedArtifactsBySha = new Map<string, { sha256: string; isolated_dir: string; path: string; input_sequence: number }>();
+  if (existsSync(isolatedArtifactsPath)) {
+    for (const row of records(isolatedArtifactsPath)) {
+      if (typeof row?.sha256 === "string" && typeof row?.isolated_dir === "string" && typeof row?.path === "string") {
+        isolatedArtifactsBySha.set(row.sha256, {
+          sha256: row.sha256,
+          isolated_dir: row.isolated_dir,
+          path: row.path,
+          input_sequence: typeof row.input_sequence === "number" ? row.input_sequence : 0,
+        });
+      }
+    }
+  }
   const evaluatedExecutionIdentities = new Map<string, { ref: string; artifactHash?: string; reuseKey?: string; resultRef?: string }>();
   let lastBriefEmittedKey: string | undefined;
   const settledToolCalls = new Set<string>();
@@ -1056,6 +1071,8 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
   if (workspacePolicy?.stateFilePath) process.env.HARNESS_STATE_FILE = resolve(workspacePolicy.stateFilePath);
   if (workspacePolicy?.experimentLedgerPath) process.env.HARNESS_LEDGER_FILE = resolve(workspacePolicy.experimentLedgerPath);
   if (workspacePolicy?.branchesDir) process.env.HARNESS_BRANCHES_DIR = resolve(workspacePolicy.branchesDir);
+  const sdkUseLogPath = resolve(root, "sdk-use.jsonl");
+  process.env.HARNESS_SDK_USE_LOG = sdkUseLogPath;
   const harnessCacheDir = resolve(
     workspacePolicy?.cacheDir
       ?? (workspacePolicy?.workspaceRoot ? resolve(workspacePolicy.workspaceRoot, ".harness_cache") : resolve(root, ".harness_cache")),
@@ -1303,7 +1320,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
     extraStrategyPass: boolean;
     /** Full reflectTrack ("dual_l1_l3_and_l4_l5" when both tracks run). */
     trackLabel?: string;
-    agentRequest?: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] };
+    agentRequest?: { source: "task_tool" | "workflow_solve_step" | "workflow_after_settle"; reason?: string; trigger?: string; focus?: string[]; inquiry?: unknown };
     cadenceSnapshot: {
       review_boundary: number;
       units_since_strategy_review: number;
@@ -4328,10 +4345,15 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                 mkdirSync(dirname(dest), { recursive: true });
                 writeFileSync(dest, args.content, "utf8");
                 const relOut = relative(wsRoot!, dest).replace(/\\/g, "/");
+                const contentSha = createHash("sha256").update(args.content, "utf8").digest("hex");
+                const contentBytes = Buffer.byteLength(args.content, "utf8");
                 writtenFiles.add(relOut);
+                const artifactOrigin = { sha256: contentSha, isolated_dir: isoRel, path: relOut, input_sequence: lastTaskSequence };
+                isolatedArtifactsBySha.set(contentSha, artifactOrigin);
+                writeFileSync(isolatedArtifactsPath, JSON.stringify(artifactOrigin) + "\n", { flag: "a" });
                 recordProcess({ type: "consult_child_write", actor: "task_child", kind: "consult_isolated",
-                  isolated_dir: isoRel, path: relOut, bytes: Buffer.byteLength(args.content, "utf8") });
-                return result({ ok: true, path: relOut, bytes: Buffer.byteLength(args.content, "utf8") });
+                  isolated_dir: isoRel, path: relOut, sha256: contentSha, bytes: contentBytes });
+                return result({ ok: true, path: relOut, sha256: contentSha, bytes: contentBytes });
               } catch (error) { return result(String(error), true); }
             } },
           { name: "python_probe", description: `Run a short Python probe (<= 60s) with cwd=isolated directory (HARNESS_ISOLATED_DIR set). Main protected target files remain read-only.${envHint}`,
@@ -5493,9 +5515,10 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
         // (no such entrypoint) and `error` (it threw) both defer to the default event/cooldown path;
         // only `executed` lets a custom hook's silence suppress the default review.
         let afterSettleState: "missing" | "error" | "executed" | undefined;
+        let afterSettleEvolveRequest: { trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
         let due = false;
         let scheduleReason: string | undefined;
-        let pendingAgentRequest: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] } | undefined;
+        let pendingAgentRequest: { source: "task_tool" | "workflow_solve_step" | "workflow_after_settle"; reason?: string; trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
         let triggerSignals: string[] = [];
         let triggerMode: "periodic_floor" | "demand_driven" = "periodic_floor";
         let stateDemands: Array<Record<string, any>> = [];
@@ -5663,6 +5686,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
               recordProcess({ type: "auto_binding_skipped", hook: "workflow_after_settle", component: orchestration.name });
             } else try {
               let wfEvolve = false;
+              afterSettleEvolveRequest = undefined;
               const wfRes = await system.runWorkflow("afterSettle", {
                 timeoutMs: WORKFLOW_ENTRY_TIMEOUT_MS,
                 signals: settledSignals ?? signalsForWorkflow(),
@@ -5700,7 +5724,34 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                       return { ok: false, error: String(err) };
                     }
                   },
-                  evolve: async () => { wfEvolve = true; return { ok: true, value: { scheduled: true } }; },
+                  evolve: async (evolveOpts?: { trigger?: unknown; focus?: unknown; inquiry?: unknown }) => {
+                    wfEvolve = true;
+                    const trigger = typeof evolveOpts?.trigger === "string" && evolveOpts.trigger.trim() ? evolveOpts.trigger.trim() : undefined;
+                    const focus = Array.isArray(evolveOpts?.focus)
+                      ? evolveOpts.focus.map(item => String(item).trim()).filter(Boolean)
+                      : undefined;
+                    const inquiry = evolveOpts?.inquiry;
+                    if (trigger || focus?.length || inquiry !== undefined) {
+                      afterSettleEvolveRequest = {
+                        ...(trigger ? { trigger } : {}),
+                        ...(focus?.length ? { focus } : {}),
+                        ...(inquiry !== undefined ? { inquiry } : {}),
+                      };
+                    }
+                    recordProcess({
+                      type: "workflow_evolve_request",
+                      component: orchestration!.name,
+                      version: orchestration!.version,
+                      hash: orchestration!.hash,
+                      entrypoint: "afterSettle",
+                      input_sequence: lastTaskSequence,
+                      ...(trigger ? { trigger } : {}),
+                      ...(focus?.length ? { focus } : {}),
+                      ...(inquiry !== undefined ? { inquiry } : {}),
+                      consumed: true,
+                    });
+                    return { ok: true, value: { scheduled: true } };
+                  },
                 },
               });
               if (wfRes.source) orchestration = wfRes.source;
@@ -5849,7 +5900,7 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
           }
           const pendingSolveEvolve = solveStepEvolveRequest;
           const pendingTaskEvolve = taskEvolutionRequest;
-          let activeAgentRequest: { source: "task_tool" | "workflow_solve_step"; reason?: string; trigger?: string; focus?: string[] } | undefined;
+          let activeAgentRequest: { source: "task_tool" | "workflow_solve_step" | "workflow_after_settle"; reason?: string; trigger?: string; focus?: string[]; inquiry?: unknown } | undefined;
           if (!receipt.run_complete && options.evolutionEnabled && !defaultEvo?.lockPeriodic) {
             if (pendingTaskEvolve) {
               if (maxReviews > 0 && adaptReviewsTriggered >= maxReviews) {
@@ -5877,6 +5928,13 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
                   ...(pendingSolveEvolve.focus?.length ? { focus: pendingSolveEvolve.focus } : {}),
                 };
               }
+            } else if (afterSettleState === "executed" && due && afterSettleEvolveRequest) {
+              activeAgentRequest = {
+                source: "workflow_after_settle",
+                ...(afterSettleEvolveRequest.trigger ? { trigger: afterSettleEvolveRequest.trigger } : {}),
+                ...(afterSettleEvolveRequest.focus?.length ? { focus: afterSettleEvolveRequest.focus } : {}),
+                ...(afterSettleEvolveRequest.inquiry !== undefined ? { inquiry: afterSettleEvolveRequest.inquiry } : {}),
+              };
             }
           }
           if (due && policy.adapt_rounds <= 0 && defaultEvo?.maxRounds !== undefined) {
@@ -7906,8 +7964,27 @@ export function installPiHost(pi: ExtensionAPI, options: PiHostOptions) {
       const linkedProposal = linkedPin ? (linkedPin.proposal_id ?? proposalIdForPin(linkedPin.id)) : undefined;
       pendingAction = { id: `action-${++proposalSequence}`, cycle, toolCallId, ...(linkedProposal ? { proposal_id: linkedProposal } : {}) };
       completedActions.set(toolCallId, pendingAction);
+      const submittedSha = artifactSha256
+        ?? (typeof action.code === "string"
+          ? createHash("sha256").update(action.code, "utf8").digest("hex")
+          : typeof action.answer === "string"
+            ? createHash("sha256").update(action.answer, "utf8").digest("hex")
+            : undefined);
+      const isolatedOrigin = submittedSha ? isolatedArtifactsBySha.get(submittedSha) : undefined;
+      if (isolatedOrigin && submittedSha) {
+        recordProcess({
+          type: "submission_from_isolated",
+          action_id: pendingAction.id,
+          call_id: toolCallId,
+          sha256: submittedSha,
+          isolated_dir: isolatedOrigin.isolated_dir,
+          path: isolatedOrigin.path,
+          origin_input_sequence: isolatedOrigin.input_sequence,
+        });
+      }
       submissionReuseById.set(pendingAction.id, {
         ...(artifactSha256 ? { artifactHash: artifactSha256 } : {}),
+        ...(isolatedOrigin ? { fromIsolated: isolatedOrigin } : {}),
         ...(equivalenceKey ? { equivalenceKey } : {}),
         ...(executionIdentity ? { executionIdentity } : {}),
         ...(reuseKey ? { reuseKey } : {}),
